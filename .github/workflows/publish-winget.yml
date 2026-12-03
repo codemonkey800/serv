@@ -1,13 +1,70 @@
 name: Publish winget
+
 on:
   workflow_call:
     inputs:
       plan:
         required: true
         type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, e.g. v0.1.0"
+        required: true
+        type: string
+
 permissions: {}
+
+env:
+  # Komac 2.17.2 (https://github.com/russellbanks/Komac/releases/tag/v2.17.2),
+  # linux x86_64 build, checked against the release's SHA256SUMS.
+  KOMAC_VERSION: 2.17.2
+  KOMAC_SHA256: b03b020eec98acfb0b53e284a6e21815b884be33de6785b97e7a120f0e748966
+
 jobs:
-  stub:
+  winget:
     runs-on: ubuntu-latest
+    permissions: {}
+    env:
+      TAG: ${{ inputs.tag || fromJson(inputs.plan || '{}').announcement_tag }}
+      WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
     steps:
-      - run: echo "not implemented yet"
+      - name: Check for WINGET_TOKEN
+        id: gate
+        run: |
+          if [[ -z "$WINGET_TOKEN" ]]; then
+            echo "::notice::WINGET_TOKEN is not set; skipping the winget-pkgs submission."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Komac
+        if: steps.gate.outputs.enabled == 'true'
+        run: |
+          set -euo pipefail
+          archive="komac-${KOMAC_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/russellbanks/Komac/releases/download/v${KOMAC_VERSION}/${archive}"
+          echo "${KOMAC_SHA256}  $RUNNER_TEMP/$archive" | sha256sum --check -
+          mkdir -p "$RUNNER_TEMP/komac"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/komac" komac
+          echo "$RUNNER_TEMP/komac" >> "$GITHUB_PATH"
+
+      - name: Submit winget-pkgs update PR
+        if: steps.gate.outputs.enabled == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+(\.[0-9]+)*([-+][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::bad release tag: $TAG"
+            exit 1
+          fi
+          version="${TAG#v}"
+          base="https://github.com/codemonkey800/serv/releases/download/${TAG}"
+          komac update codemonkey800.serv-cli \
+            --version "$version" \
+            --urls "$base/serv-cli-x86_64-pc-windows-msvc.zip" "$base/serv-cli-aarch64-pc-windows-msvc.zip" \
+            --release-notes-url "https://github.com/codemonkey800/serv/releases/tag/${TAG}" \
+            --submit
