@@ -317,7 +317,8 @@ phases:
           - T2
         files:
           - .github/workflows/ci.yml
-        status: todo
+        status: done
+        commit: 264d4e08ac0f19000883ea60e62711df51297c93
         body: |-
           The repo has no CI. Add `.github/workflows/ci.yml`, named `CI`, for pull requests and
           pushes to `main`.

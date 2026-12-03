@@ -243,3 +243,16 @@ Verified:
 - Checks: `cargo fmt --check` is clean, clippy with `-D warnings` is clean, and every `test result:` line in the test run is ok with 0 failed.
 - Not verified: the dirty-tree refusal (exit 1). I didn't run that path.
 - I didn't check any web docs, since this task needed no tool flags beyond cargo's `--allow-dirty` and `--locked`, which the existing runs confirmed on this host.
+
+### 2026-12-03 · T5 · done
+The earlier result block gave `HEAD` where the sha belonged. `b10f048` is the commit "ci: add PR workflow".
+
+Verified on this host:
+- actionlint passes on `.github/workflows/ci.yml`.
+- `cargo fmt --check` is clean.
+- Clippy with `-D warnings` is clean.
+- `pnpm --dir web run typecheck` is clean, and `pnpm --dir web test` passes (515 tests).
+- `packaging/crate.sh check` passes on the clean tree.
+- `cargo test --locked -- --skip html_change_sends_reload` passes both with a real UI build under `SERV_WEB_PREBUILT=1` and under `SERV_SKIP_WEB_BUILD=1`.
+
+Not verified: the macOS and Windows `test` jobs, and the workflow itself on GitHub runners. This host is Linux only, and nothing was pushed.
