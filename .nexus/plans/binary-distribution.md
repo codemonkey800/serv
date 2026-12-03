@@ -517,3 +517,17 @@ Cause: dist 0.34.0 emits `uses: $/.github/workflows/X.yml` for custom jobs. I pa
 Added tests/release_workflow.rs, which fails on any `uses: $…` in release.yml.
 Ran: `dist plan` (0.34.0 from target/tools) passes with allow-dirty (it complained "out of date" before). actionlint on release.yml shows only the SC2001 style warning from dist's own script at line 344, left alone. fmt, clippy -D warnings and the full test suite pass.
 Not verified: the actual GitHub release run, because nothing was pushed. Windows perf-test defect was already fixed by T13 in ci.yml; untouched.
+
+### 2026-12-03 · T13 · done
+Nothing changed in this attempt. Remote runs are stale (head fee0c08, before the fixes), so the R1 and Windows-skip fixes are unverified until the user pushes again.
+Runs: Release https://github.com/codemonkey800/serv/actions/runs/47216295429 startup_failure, 0 jobs. CI https://github.com/codemonkey800/serv/actions/runs/47216295011: crate, lint, web, test (ubuntu), test (macos) passed; test (windows) failed on the perf test, now skipped on Windows in ci.yml.
+Local checks: no `uses: $` lines in release.yml; allow-dirty = ["ci"] present; actionlint release.yml and ci.yml show only shellcheck style notes in dist's scripts.
+Not verified: artifact download, smoke.sh, `file` per binary, web-build-before-cargo order (Release never ran a job). `dist plan` and the three cargo checks were not re-run (R1 reported them passing; target/tools/dist is absent).
+Re-patch `uses:` lines in release.yml after any future `dist generate`.
+
+Defects:
+
+- not blocking · tests/perf.rs big_folder_listing_is_complete_ordered_and_filtered fails on Windows (filename `<b>&.txt` invalid) · tests/perf.rs:27
+  write test file: Os { code: 123, kind: InvalidFilename }; skipped on Windows in ci.yml with a comment (unverified until push)
+
+No commits: nothing to integrate.

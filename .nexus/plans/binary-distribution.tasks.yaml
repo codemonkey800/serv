@@ -798,7 +798,6 @@ phases:
         title: Read the PR runs and fix what failed
         after:
           - H2
-          - R1
         files:
           - .github/
           - dist-workspace.toml
@@ -808,10 +807,8 @@ phases:
           - packaging/
           - docs/releasing.md
           - README.md
-        status: todo
-        round:
-          number: 2
-          after: R1
+        status: done
+        commit: fcb66f978a52027f84d6c352113af412cf671151
         body: |-
           The user pushed `feat/binary-distribution` and opened a draft PR. Read the results
           of its `CI` and `Release` workflow runs and fix every failure. Read only: `gh pr
