@@ -226,3 +226,20 @@ Verified:
 - `SERV_SKIP_WEB_BUILD=1 cargo clippy --locked --all-targets -- -D warnings`: clean.
 - `SERV_SKIP_WEB_BUILD=1 cargo test --locked -- --skip html_change_sends_reload`: every `test result:` line is ok, 0 failed.
 - Not run: `cargo install --git …` with no package argument. The single package with a single bin is unchanged by the rename, so it should still work.
+
+### 2026-12-03 · T2 · done
+`build.rs` picks its mode in this order: `SERV_SKIP_WEB_BUILD`, then prebuilt (`SERV_WEB_PREBUILT` truthy or no `web/package.json`), then pnpm. One `truthy()` helper replaces `skip_requested`, with the same rule. Prebuilt and pnpm modes both call `check_dist`, which panics unless `web/dist/index.html` contains `/__serv/assets/immutable/`. The panic names the mode that ran and gives the fix. Prebuilt mode never looks for pnpm and never writes under `web/`. `rerun-if-changed` is emitted only for paths that exist, and prebuilt mode watches `web/dist`. `rerun-if-env-changed=SERV_WEB_PREBUILT` is added.
+
+`Cargo.toml` gets the `include` list. I also removed `homepage`, which T1 added, because it equals `repository` and cargo warned `redundant_homepage`.
+
+`packaging/crate.sh` does the five steps in the task. The `.crate` file is located at `target/package/serv-cli-<ver>.crate`. The version comes from `cargo metadata`, parsed with python3.
+
+Verified:
+- No `web/dist`: `SERV_SKIP_WEB_BUILD=1 cargo build` passed. `SERV_WEB_PREBUILT=1 cargo build` panicked with the new message.
+- Placeholder-only `web/dist`: `SERV_WEB_PREBUILT=1 cargo build` panicked.
+- After a real UI build: `SERV_WEB_PREBUILT=1 cargo build` passed, and so did a plain `cargo build`.
+- `SERV_CRATE_ALLOW_DIRTY=1 packaging/crate.sh check` passed: 238 files, `.crate` 2,825,453 bytes (about 2.8 MB). The packaged build ran with the pnpm stub first on `PATH`, and the exclusion checks passed.
+- `packaging/crate.sh publish --dry-run` on the clean tree passed; cargo reported "aborting upload due to dry run".
+- Checks: `cargo fmt --check` is clean, clippy with `-D warnings` is clean, and every `test result:` line in the test run is ok with 0 failed.
+- Not verified: the dirty-tree refusal (exit 1). I didn't run that path.
+- I didn't check any web docs, since this task needed no tool flags beyond cargo's `--allow-dirty` and `--locked`, which the existing runs confirmed on this host.

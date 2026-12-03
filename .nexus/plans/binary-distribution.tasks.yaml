@@ -79,7 +79,8 @@ phases:
           - build.rs
           - Cargo.toml
           - packaging/crate.sh
-        status: todo
+        status: done
+        commit: 1561d511b5c35191984af792fe16fecc91ed6bbd
         body: |-
           Make the crates.io package build without pnpm, and add the script that checks and
           publishes it.
