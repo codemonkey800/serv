@@ -558,7 +558,8 @@ phases:
         files:
           - packaging/scoop/
           - .github/workflows/publish-scoop.yml
-        status: todo
+        status: done
+        commit: 26576c7b2ef46eba5e80327fb0a51e5966c71239
         body: |-
           Publish a Scoop manifest to the user's bucket repo `codemonkey800/scoop-bucket` on
           each release. Users run `scoop bucket add codemonkey800

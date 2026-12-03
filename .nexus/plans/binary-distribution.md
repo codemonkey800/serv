@@ -345,3 +345,28 @@ Decisions:
 - Pre-release versions map - to _ in pkgver; the download URLs keep the real version.
 - Workflow permissions are {} at top level, because the caller job in release.yml grants only id-token and packages; asking for contents: read would fail as a permission escalation. Checkout of the public repo works without a token. The only action used is actions/checkout, pinned to the same v7.0.1 SHA as ci.yml.
 - Checked: the Arch wiki page for host fingerprints, the AUR RPC, and local makepkg behaviour. No other web docs.
+
+### 2026-12-03 · T9 · done
+Design: `render.sh <version> <outfile> [--base-url URL] [--extract-dir DIR]`. It fills `serv-cli.json.tmpl` with sed and pipes the result through jq. It leading-`v`-strips the version, and validates each hash as 64 hex characters, reading the first field of the `.sha256` file.
+The manifest `url` fields always point at the GitHub release; `--base-url` only changes where hashes are read from. It accepts `file://`, a plain directory, or `https://`.
+`bin` is `serv.exe`. The zips are flat per T4, so `extract_dir` is omitted. `--extract-dir X` sets `extract_dir` and `bin: X/serv.exe`.
+The workflow takes the tag from `inputs.tag || fromJson(inputs.plan).announcement_tag`. It checks out serv and the bucket repo, runs `render.sh` (which reads hashes from the public release), and commits only if `git diff --cached` is non-empty.
+
+Verification, each command and its outcome:
+- Render against a folder of fake zips and `.sha256` files, with different content per arch: `render.sh 9.9.9 /tmp/out.json --base-url file://<dir>`, run from `/tmp`. It produced valid JSON, and the 64bit and arm64 hashes matched their own `.sha256` files.
+- Plain-directory base URL with a `v9.9.9` version and `--extract-dir serv-x`: gave `bin=serv-x/serv.exe` and `extract_dir=serv-x`.
+- Schema: a venv with `jsonschema` is in `target/tools/venv`. I downloaded `schema.json` from ScoopInstaller/Scoop master into `target/tools/scoop-schema.json`. `jsonschema.validate` (Draft 7) on the rendered manifest passed.
+- actionlint (`rhysd/actionlint:latest`) on `publish-scoop.yml`: no output.
+- Workflow rules: actions are pinned to a full SHA (`actions/checkout` v7.0.1, the SHA already used in `ci.yml`). Top-level `permissions` is `contents: read`. The token is read only through `secrets.*`.
+
+Not verified:
+- The push step: nothing was pushed, per the hard rule.
+- The empty-token notice path and the `workflow_dispatch` / `workflow_call` runs, since I can't run workflows.
+- The manifest against a real release: no Windows assets exist yet.
+- `fromJson(inputs.plan)` is not evaluated on dispatch. This relies on `||` short-circuiting, which I believe GitHub does but did not run.
+- I did not look up current docs for the checkver/autoupdate keys. I relied on the schema validation.
+
+Things later tasks should know:
+- The release tag is regex-checked as semver-like before rendering.
+- The job needs the bucket repo to have `bucket/` created. The workflow runs `mkdir -p`, so a README-only repo works.
+- `SCOOP_BUCKET_TOKEN` needs push rights to `codemonkey800/scoop-bucket`.
