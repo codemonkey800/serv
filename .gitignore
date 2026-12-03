@@ -1,4 +1,5 @@
 /target
 /web/node_modules
 /web/dist
-/.nexus
+/.nexus/*
+!/.nexus/plans/
