@@ -478,3 +478,6 @@ Not verified: asset names against a real release (none exists); live winget/scoo
 
 ### 2026-12-03 · H1 · approved
 Approved.
+
+### 2026-12-03 · H2 · approved
+Approved.

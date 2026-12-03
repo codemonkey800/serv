@@ -779,7 +779,7 @@ phases:
           - T12
         files:
           - docs/releasing.md
-        status: todo
+        status: approved
         body: |-
           Agents can't push. This PR is the first time any workflow runs on GitHub: `CI` tests
           on Linux, macOS and Windows, and `Release` builds all six targets plus the `.deb`
