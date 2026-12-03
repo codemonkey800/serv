@@ -57,7 +57,7 @@ phases:
         title: Create the Homebrew tap and Scoop bucket repos and their token
         after: []
         files: []
-        status: todo
+        status: approved
         body: |-
           Only you can create repos and tokens. The first release pushes to both repos.
 
