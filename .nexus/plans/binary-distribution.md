@@ -531,3 +531,58 @@ Defects:
   write test file: Os { code: 123, kind: InvalidFilename }; skipped on Windows in ci.yml with a comment (unverified until push)
 
 No commits: nothing to integrate.
+
+### 2026-12-03 · Phase 1 · review cycle 1
+Pass 1 (T1, T2, T5, T3, T4, T6, T8): Pass 1 (T1, T2, T3, T4, T5, T6, T8) is functionally sound: build.rs modes, crate.sh, smoke/musl/package scripts and the workflows match their task bodies, and every pinned action SHA matches its tag. Only two P2 notes: build-musl.sh resolves a relative outdir against the repo root, and T2 dropped the homepage T1 required, so the Homebrew formula has none.
+Pass 2 (T9, T10, T7, T11, T12, T13, R1): One P0 in this slice: publish-scoop.yml asks for contents: read but its caller in release.yml grants only id-token and packages. GitHub should reject the whole Release run at startup, so R1's uses-path fix is not enough to get Release running. Two P2 doc defects in docs/releasing.md: the dist-update steps leave out the needed hand patch, and the setup says to create 'empty' tap and bucket repos.
+Seams pass: Seams pass found one disagreement between tasks: publish-scoop.yml (T9) asks for `contents: read`, but release.yml's custom-publish-scoop caller (T4) passes no contents permission. GitHub rejects that at startup, so the Release workflow can't start. Every other seam checked matches.
+Consolidation: Pass 2 and the seams pass reported one P0, merged here: publish-scoop.yml asks for contents: read, but its release.yml caller grants contents: none, so every Release run fails at startup even after R1's path fix. Four P2 notes remain: two docs/releasing.md gaps, build-musl.sh resolving a relative outdir from the repo root, and the homepage dropped from the Homebrew formula.
+
+- F1 · P0 · Scoop workflow asks for more permissions than its caller grants, so Release fails at startup — .github/workflows/publish-scoop.yml:13 → R2
+
+Notes:
+- F2 · P2 · releasing.md's dist-update steps leave out the needed hand patch of release.yml — docs/releasing.md:176
+- F3 · P2 · Setup says to create 'empty' tap and bucket repos, which the publish jobs likely can't check out — docs/releasing.md:140
+- F4 · P2 · build-musl.sh resolves a relative outdir against the repo root — packaging/build-musl.sh:7
+- F5 · P2 · homepage removed, so the Homebrew formula has no homepage — Cargo.toml:8
+
+Suspicions:
+- Windows CI test job fails on big_folder_listing_is_complete_ordered_and_filtered — .github/workflows/ci.yml:53 · PR CI run 47216295011 at fee0c08: test (windows-latest) panics at tests\common\mod.rs:54:37. The ubuntu, macOS, lint, web and crate jobs pass. This is in T13's scope. · confirm by: Run `gh run view 47216295011 --log-failed` on codemonkey800/serv, then check whether T13 fixed or skipped the test.
+- aarch64-unknown-linux-musl may run in a container that can't run the Node build-setup — dist-workspace.toml:40 · T4 asked to put aarch64-unknown-linux-musl on ubuntu-24.04-arm unless dist's default works without a container. Only aarch64-pc-windows-msvc has a custom runner. If the default is a container (e.g. musl/alpine), the pnpm/setup-node steps injected from build-setup.yml may fail. · confirm by: Run `dist plan --output-format=json` and read ci.github.artifacts_matrix for that target's runner and container, or read the first Release run that gets past startup.
+- allow-dirty = ["ci"] may stop dist from regenerating release.yml at all — dist-workspace.toml:38 · If dist skips writing allow-dirty files, later changes to dist-workspace.toml (targets, runners, custom job permissions, including the Scoop permission fix) won't reach release.yml, and `dist generate --check` won't flag the drift. · confirm by: Change one setting in dist-workspace.toml, run `target/tools/dist generate`, and check whether release.yml changes.
+- Scoop's TAG expression relies on || short-circuiting when called by workflow_dispatch — .github/workflows/publish-scoop.yml:20 · `inputs.tag || fromJson(inputs.plan).announcement_tag` runs fromJson on an undefined input in dispatch runs unless GitHub skips the second operand. publish-winget guards this with `inputs.plan || '{}'`; Scoop doesn't. · confirm by: Run publish-scoop.yml once by workflow_dispatch, or add the same `|| '{}'` guard.
+- AUR serv-cli assumes the source.tar.gz top-level directory is serv-cli-<ver> — packaging/aur/serv-cli/PKGBUILD.in:20 · prepare/build/package cd into $srcdir/serv-cli-$_ver. Nothing in the diff sets the top-level directory name inside dist's source.tar.gz (T4), and dist may use a different name. · confirm by: Run `tar -tzf` on a dist-built source.tar.gz (from a PR run's artifacts-build-global, or a local `dist build --artifacts=global`) and check that the first path component is serv-cli-0.1.0/.
+- Unsigned .rpm is refused by Fedora rpm/dnf without signature override — packaging/linux/build-packages.sh:61 · T6 notes say `rpm -i` in fedora:latest needs --nosignature and `dnf install` of the local file needs --nogpgcheck, so a user who follows a plain install line hits an error. · confirm by: Check that the README and docs/releasing.md (T12) give the override flags, or add rpm signing.
+
+Spec check:
+- missing: use [dist.github-custom-runners] to put aarch64-unknown-linux-musl on ubuntu-24.04-arm ... unless dist's default for that target already works without a container (dist-workspace.toml) — Only the Windows arm runner is set. The notes the reviewer had were truncated and don't show whether dist's default works without a container.
+- misunderstood: homepage = "https://github.com/codemonkey800/serv" (T1) (Cargo.toml) — T2 removed it to silence a cargo lint; see the P2 finding.
+- unverifiable: Paste the runner chosen for each target (T4) (T4 notes) — That part of the notes is cut off in the packet. A person should confirm the runner/container list from `dist plan`.
+- unverifiable: macOS and Windows test jobs (T5) (.github/workflows/ci.yml) — The PR run shows macOS passing and Windows failing one test; fixing that is T13's job.
+- unverifiable: AUR clone/commit/push and empty-key notice path (T8) (.github/workflows/publish-aur.yml) — Not run locally, by design (no pushes).
+- unverifiable: Find out from the crates.io Trusted Publishing docs which workflow filename the user must enter (.github/workflows/publish-crates.yml) — The answer is release.yml. Someone should confirm it in the current crates.io docs before enabling Trusted Publishing.
+- unverifiable: Validate each file against the matching winget manifest JSON schema (packaging/winget/render.sh) — Schema 1.28.0 is used, and the validation run is only claimed in the notes. Check that winget-pkgs accepts 1.28.0.
+- unverifiable: Fix what failed ... Your fixes are unverified until the user pushes again (.github/workflows/release.yml) — The next push needs a Release run that gets past startup, and the Scoop permission finding has to be fixed first.
+
+Declined to judge:
+- release.yml custom jobs used `uses: $/.github/workflows/...` (invalid) — Already fixed by later commit ea1e429; release.yml now uses ./.github/workflows/...
+- dist-generated release.yml pins actions by tag, not SHA, and has shellcheck style notes — Generated code, not hand-edited; the SHA rule in Done means applies to hand-written workflows, and T13 reports the shellcheck notes as style only.
+- serv-cli PKGBUILD lists provides=('serv-cli') on pkgname serv-cli — Redundant but harmless.
+- crate.sh assumes target/package under the repo (ignores CARGO_TARGET_DIR) and uses GNU stat — Only reachable with a custom target dir or on macOS; CI runs on ubuntu.
+- linux-packages.yml runs cargo install of cargo-deb/cargo-generate-rpm on every PR run — A cost, not a defect.
+- winget render.sh uses --base-url for InstallerUrl (scoop always uses the release URL) and hard-codes the Publisher/Author name — Only file:// test runs differ, and the default output is correct; the name matches the maintainer identity the task asks for (style only).
+- dnf --nogpgcheck in the README — Explained deviation; the .rpm files are unsigned (T6).
+- Correctness of single-task code in the seams pass — The seams pass checks only cross-task seams; passes 1 and 2 cover each task's own code.
+
+Checked:
+- Reusable-workflow permissions vs caller job grants — .github/workflows/release.yml custom-* jobs vs publish-*.yml, linux-packages.yml: crates matches its caller's grant (contents read, id-token write). aur and winget ask for {}. linux-packages asks for contents read and gets contents write from the top level, so no escalation. scoop asks for contents read but gets none: the P0.
+- Action SHAs match the version comments — .github/workflows/ci.yml, linux-packages.yml, publish-aur.yml, .github/build-setup.yml: gh api: checkout v7.0.1, setup-node v7.2.0, pnpm/action-setup v6.1.1, upload-artifact v7.0.2, download-artifact v8.0.2 and rust-cache v2.9.3 all resolve to the pinned SHAs.
+- pnpm/action-setup cache / cache_dependency_path inputs exist (T5 pnpm store caching) — pnpm/action-setup action.yml at 73e4699: Both inputs exist, so caching is real.
+- Reusable-workflow paths in generated release.yml — .github/workflows/release.yml (current tree): All five custom jobs now use ./.github/workflows/<name>.yml (patched in ea1e429).
+- Linux packages reach the release — .github/workflows/release.yml host job, linux-packages.yml upload name: The host job's needs and if include custom-linux-packages. It is uploaded as artifacts-linux-packages, which the host job's artifacts-* download pattern picks up, and gh release create attaches artifacts/*.
+- build.rs mode order, placeholder rejection, and prebuilt variable name — build.rs, .github/build-setup.yml, packaging/aur/serv-cli/PKGBUILD.in: Order is skip > prebuilt (env or no package.json) > pnpm. check_dist runs in both non-skip modes and requires the immutable marker. Prebuilt mode never calls pnpm. SERV_WEB_PREBUILT is spelled the same in all three files.
+- Packaged crate builds without pnpm and is unaffected by new tests — packaging/crate.sh, Cargo.toml include: include ships web/dist and no web/package.json, so the verify build takes prebuilt mode. The pnpm stub is first on PATH, and the exclusion and size asserts are present. tests/ and .github are excluded from the crate, and the nix/AUR source builds use the GitHub tarball, which has them.
+- Latest PR CI/Release runs — gh runs 47216295011 (CI), 47216295429 (Release): CI: every job passes except test (windows-latest). Release: startup_failure on fee0c08, before R1's path fix (ea1e429, not pushed); no run has hit the Scoop permission error yet.
+- binstall pkg-url/bin-dir and archive layouts agree across consumers — Cargo.toml [package.metadata.binstall], packaging/scoop/render.sh, packaging/aur/serv-cli-bin/PKGBUILD.in: The URLs match the dist asset names. The tar.xz archives have a serv-cli-<target>/serv folder and the Windows zip has serv.exe at its root, and binstall, Scoop and AUR-bin all assume exactly that.
+- Script call signatures at every call site — linux-packages.yml, publish-aur.yml, publish-scoop.yml, docs/releasing.md vs packaging/*.sh: Every call site matches its script: build-packages.sh <target> <binary> <outdir>, aur render.sh <pkg> <version> <outdir>, scoop render.sh <version> <outfile>, crate.sh check/publish, the build-musl.sh target/musl-local default, and smoke.sh's usage.
+- crates.io Trusted Publishing workflow filename for a reusable workflow — .github/workflows/publish-crates.yml header: release.yml, because crates.io reads the workflow_ref claim, which names the top-level workflow. Recalled from memory, not checked live.

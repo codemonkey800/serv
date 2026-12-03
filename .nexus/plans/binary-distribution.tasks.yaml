@@ -1113,3 +1113,35 @@ phases:
           > Local checks: cargo fmt --check ok; clippy -D warnings ok; tests 308 pass, 0 fail. Fixes are unverified until the user pushes again.
 
           Fix only this defect. Add a test that fails without the fix where one can; then T13 runs again to re-check.
+  - key: R2
+    name: Review remediation
+    tasks:
+      - id: R2
+        title: P0 Scoop workflow asks for more permissions than its caller grants, so Release fails at startup
+        after: []
+        files:
+          - .github/workflows/publish-scoop.yml
+        status: todo
+        body: |-
+          Finding: F1 (P0)
+
+          From the review of phase 1 (cycle 1): a P0 finding.
+
+          Where: .github/workflows/publish-scoop.yml:13
+
+          Why: publish-scoop.yml sets top-level `permissions: contents: read`, but release.yml's custom-publish-scoop job grants only `id-token: write` and `packages: write`, so contents resolves to none. A called workflow can only keep or lower the caller's GITHUB_TOKEN permissions, and dist-workspace.toml's github-custom-job-permissions covers only publish-crates.
+
+          Failure scenario: Push the branch or a v* tag after R1's path fix. GitHub expands the reusable workflows when the run starts and rejects it with 'The nested job publish is requesting contents: read, but is only allowed contents: none'. Release ends in startup_failure with zero jobs, including the PR upload-mode run T13 expects to go green, so v0.1.0 can't ship.
+
+          Suggested fix: Either add `"publish-scoop" = { contents = "read" }` to github-custom-job-permissions in dist-workspace.toml, regenerate release.yml and re-apply the `./.github` uses patch, or set publish-scoop.yml to `permissions: {}` like publish-aur.yml (the repo is public and the bucket push uses SCOOP_BUCKET_TOKEN). Then check that every called workflow asks for no more than its caller job grants, and confirm with a PR run that Release gets past startup.
+
+          How to fix it:
+          1. First write a test that reproduces the failure scenario and fails on the
+             current code, in the package's test style, beside the tests the file
+             already has. Keep it: it is the regression test.
+          2. Then change the code so it passes, and run the plan's checks.
+          3. If you cannot make the scenario fail — the guard, type, or test that
+             already covers it — change nothing: delete the attempted test, leave the
+             tree clean, commit nothing, and report `status: done` with `commits: []`.
+             Open `notes` with `Not reproduced:` and say where the behaviour is covered.
+             The runner drops the finding on your word.
