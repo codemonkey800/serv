@@ -2,14 +2,14 @@
 
 **A fast, single-binary static file server with a file browser and viewers built in.**
 
-serv is a drop-in replacement for NPM's [`http-server`](https://github.com/http-party/http-server). It takes the same flags, so it works in existing scripts. Point it at a folder and you get a modern web UI for browsing, searching and previewing files. Every path still serves the raw file, exactly like http-server.
+serv is a Rust alternative to NPM's [`http-server`](https://github.com/http-party/http-server), which inspired it. Point it at a folder and you get a modern web UI for browsing, searching and previewing files. Every path still serves the raw file, so it works anywhere a plain static server does.
 
 ![serv's file browser in grid view, showing a folder of images](docs/images/browser-grid.jpg)
 
 ## Highlights
 
 - **One binary, no runtime.** The web UI is compiled into the executable. There is nothing else to install or ship.
-- **Works like http-server.** Same flag names, same raw-file URLs, plus SPA mode, a proxy fallback, HTTPS and basic auth.
+- **A full static server.** Raw-file URLs, SPA mode, a proxy fallback, compression, CORS, HTTPS and basic auth.
 - **A real file browser.** List and grid views, thumbnails, sorting, filters, and a virtualized list that stays smooth past 10,000 entries.
 - **Viewers for most file types.** Images, video, audio, PDF, Markdown, code, CSV, JSON, fonts, zip archives and HTML all open in the browser.
 - **Fuzzy search.** Press `/` to search the folder you're in, or everything under the root.
@@ -173,47 +173,45 @@ serv -S -C cert.pem -K key.pem .                      # HTTPS
 <details>
 <summary><b>Full flag reference</b></summary>
 
-Flags marked **new** have no http-server equivalent. A flag with an optional value takes it only after `=`, as in `--spa=app.html`. That way `serv --spa dist` serves `dist`.
+A flag with an optional value takes it only after `=`, as in `--spa=app.html`. That way `serv --spa dist` serves `dist`.
 
-| serv flag                         | http-server               | What it does |
-| --------------------------------- | ------------------------- | ------------ |
-| `[path]`                          | `[path]`                  | Folder to serve. Default `./public` if it exists, else `.` |
-| `-p`, `--port <PORT>`             | `-p`, `--port`            | Port. `0` picks a free one |
-| `-a`, `--address <IP>`            | `-a`                      | Address to bind. Default `0.0.0.0` |
-| `-d <BOOL>`                       | `-d`                      | Show folder listings. Default `true` |
-| `-i <BOOL>`                       | `-i`                      | Serve `index.html` for folders. Default `true` |
-| `-g`, `--gzip`                    | `-g`, `--gzip`            | Serve a `.gz` sibling when the client accepts gzip |
-| `-b`, `--brotli`                  | `-b`, `--brotli`          | Serve a `.br` sibling when the client accepts brotli |
-| `--no-compress`                   | **new**                   | Turn off on-the-fly brotli and gzip compression |
-| `-e`, `--ext <EXT>`               | `-e`, `--ext`             | Extension tried for extension-less paths. Default `html` |
-| `-s`, `--silent`                  | `-s`, `--silent`          | No request log and no banner |
-| `--cors[=HEADERS]`                | `--cors`                  | Enable CORS, optionally with extra allowed headers |
-| `-o[=PATH]`                       | `-o [path]`               | Open the browser after starting |
-| `-c <SECS>`                       | `-c`                      | Cache-Control max-age. `-1` sends `no-store`. Unset sends `no-cache` with an ETag, where http-server defaults to 3600 |
-| `-U`, `--utc`                     | `-U`, `--utc`             | Log dates in UTC |
-| `--log-ip`                        | `--log-ip`                | Log the client IP address |
-| `-P`, `--proxy <URL>`             | `-P`, `--proxy`           | Proxy requests that resolve to nothing |
-| `--spa[=FILE]`                    | **new**                   | Serve this root file, default `index.html`, for unknown extension-less HTML requests |
-| `--username <USER>`               | `--username`              | Basic auth user. Also `SERV_USERNAME` |
-| `--password <PASS>`               | `--password`              | Basic auth password. Also `SERV_PASSWORD` |
-| `-S`, `--tls`, `--ssl`            | `-S`, `--tls`, `--ssl`    | Serve HTTPS |
-| `-C`, `--cert <FILE>`             | `-C`, `--cert`            | TLS certificate. Default `cert.pem` |
-| `-K`, `--key <FILE>`              | `-K`, `--key`             | TLS private key. Default `key.pem` |
-| `-r`, `--robots[=TXT]`            | `-r`, `--robots`          | Serve `/robots.txt`, optionally with custom content |
-| `--no-dotfiles`                   | `--no-dotfiles`           | Hide and refuse dotfiles |
-| `--mimetypes <FILE>`              | `--mimetypes`             | Extra MIME mappings in Apache `.types` format |
-| `--live-reload`                   | **new**                   | Reload open pages when files change |
-| `--write`                         | **new**                   | Write mode: upload, new folder, rename, delete |
-| `--unsafe-open-write`             | **new**                   | Allow `--write` on a non-loopback address without auth |
-| `--max-upload <SIZE>`             | **new**                   | Upload size limit, like `500M` or `2G`. Default unlimited |
-| `--follow-external-symlinks`      | **new**                   | Serve symlinks that point outside the root |
-| `--cache-dir <DIR>`               | **new**                   | Thumbnail cache. Default the OS cache folder plus `/serv`. Also `SERV_CACHE_DIR` |
-| `--no-thumbs`                     | **new**                   | Turn off thumbnails |
-| `--no-qr`                         | **new**                   | Don't print a QR code in the banner |
-| `-v`, `--version`                 | `-v`, `--version`         | Print the version |
-| `-h`, `--help`                    | `-h`, `--help`            | Print help |
-
-http-server's `-t` timeout, `--proxy-options` and `--proxy-config` aren't supported.
+| Flag | What it does |
+| --------------------------------- | ------------ |
+| `[path]`                          | Folder to serve. Default `./public` if it exists, else `.` |
+| `-p`, `--port <PORT>`             | Port. `0` picks a free one |
+| `-a`, `--address <IP>`            | Address to bind. Default `0.0.0.0` |
+| `-d <BOOL>`                       | Show folder listings. Default `true` |
+| `-i <BOOL>`                       | Serve `index.html` for folders. Default `true` |
+| `-g`, `--gzip`                    | Serve a `.gz` sibling when the client accepts gzip |
+| `-b`, `--brotli`                  | Serve a `.br` sibling when the client accepts brotli |
+| `--no-compress`                   | Turn off on-the-fly brotli and gzip compression |
+| `-e`, `--ext <EXT>`               | Extension tried for extension-less paths. Default `html` |
+| `-s`, `--silent`                  | No request log and no banner |
+| `--cors[=HEADERS]`                | Enable CORS, optionally with extra allowed headers |
+| `-o[=PATH]`                       | Open the browser after starting |
+| `-c <SECS>`                       | Cache-Control max-age. `-1` sends `no-store`. Unset sends `no-cache` with an ETag |
+| `-U`, `--utc`                     | Log dates in UTC |
+| `--log-ip`                        | Log the client IP address |
+| `-P`, `--proxy <URL>`             | Proxy requests that resolve to nothing |
+| `--spa[=FILE]`                    | Serve this root file, default `index.html`, for unknown extension-less HTML requests |
+| `--username <USER>`               | Basic auth user. Also `SERV_USERNAME` |
+| `--password <PASS>`               | Basic auth password. Also `SERV_PASSWORD` |
+| `-S`, `--tls`, `--ssl`            | Serve HTTPS |
+| `-C`, `--cert <FILE>`             | TLS certificate. Default `cert.pem` |
+| `-K`, `--key <FILE>`              | TLS private key. Default `key.pem` |
+| `-r`, `--robots[=TXT]`            | Serve `/robots.txt`, optionally with custom content |
+| `--no-dotfiles`                   | Hide and refuse dotfiles |
+| `--mimetypes <FILE>`              | Extra MIME mappings in Apache `.types` format |
+| `--live-reload`                   | Reload open pages when files change |
+| `--write`                         | Write mode: upload, new folder, rename, delete |
+| `--unsafe-open-write`             | Allow `--write` on a non-loopback address without auth |
+| `--max-upload <SIZE>`             | Upload size limit, like `500M` or `2G`. Default unlimited |
+| `--follow-external-symlinks`      | Serve symlinks that point outside the root |
+| `--cache-dir <DIR>`               | Thumbnail cache. Default the OS cache folder plus `/serv`. Also `SERV_CACHE_DIR` |
+| `--no-thumbs`                     | Turn off thumbnails |
+| `--no-qr`                         | Don't print a QR code in the banner |
+| `-v`, `--version`                 | Print the version |
+| `-h`, `--help`                    | Print help |
 
 </details>
 
@@ -331,7 +329,7 @@ The heavier features keep work off the request path:
 ```text
 src/
   main.rs, lib.rs   entry point and app assembly
-  cli.rs, config.rs http-server compatible flags and validated config
+  cli.rs, config.rs CLI flags and validated config
   api/              /__serv/ route table and JSON handlers
   files/            raw file responses: Range, ETag, MIME, precompressed siblings
   safe_path.rs      path decoding and root containment
@@ -430,7 +428,7 @@ When you make a change:
 
 A few project conventions:
 
-- **Keep http-server compatibility.** Existing flags should behave like http-server's unless there's a documented reason. New flags go in the flag table and are marked **new**.
+- **Document every flag.** New flags go in the flag table in this README.
 - **Every path goes through `safe_path`.** Any new code that turns user input into a filesystem path must use it.
 - **Write routes stay locked down.** Changes to write mode must keep the header, origin, host and auth checks described above.
 - **The browser decodes media.** serv doesn't transcode. A format the browser can't play should get a clear fallback, not a server-side conversion.
