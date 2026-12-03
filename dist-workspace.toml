@@ -22,6 +22,8 @@ publish-jobs = ["homebrew", "./publish-scoop", "./publish-aur", "./publish-winge
 # Global artifacts jobs to run in CI
 global-artifacts-jobs = ["./linux-packages"]
 github-build-setup = "../build-setup.yml"
+# publish-crates needs contents (checkout) and id-token (crates.io Trusted Publishing)
+github-custom-job-permissions = { "publish-crates" = { contents = "read", id-token = "write" } }
 # Which actions to run on pull requests
 pr-run-mode = "upload"
 # Path that installers should place binaries in

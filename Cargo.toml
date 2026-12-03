@@ -74,6 +74,25 @@ reqwest = { version = "0.13.5", default-features = false, features = ["rustls", 
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["test-util"] }
 
+# cargo-binstall: fetch the dist release archives. The suffix is spelled out
+# because binstall renders { archive-suffix } for txz as both .txz and .tar.xz.
+# The Linux archives are musl only; binstall also tries the musl target on glibc
+# hosts, so no gnu override is needed.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }.tar.xz"
+pkg-fmt = "txz"
+bin-dir = "{ name }-{ target }/{ bin }{ binary-ext }"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }.zip"
+pkg-fmt = "zip"
+bin-dir = "{ bin }{ binary-ext }"
+
+[package.metadata.binstall.overrides.aarch64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }.zip"
+pkg-fmt = "zip"
+bin-dir = "{ bin }{ binary-ext }"
+
 # The profile that 'dist' will build with
 [profile.dist]
 inherits = "release"
