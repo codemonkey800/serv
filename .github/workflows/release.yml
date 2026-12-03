@@ -242,7 +242,7 @@ jobs:
     needs:
       - plan
       - build-local-artifacts
-    uses: $/.github/workflows/linux-packages.yml
+    uses: ./.github/workflows/linux-packages.yml
     with:
       plan: ${{ needs.plan.outputs.val }}
     secrets: inherit
@@ -365,7 +365,7 @@ jobs:
       - plan
       - host
     if: ${{ !fromJson(needs.plan.outputs.val).announcement_is_prerelease || fromJson(needs.plan.outputs.val).publish_prereleases }}
-    uses: $/.github/workflows/publish-scoop.yml
+    uses: ./.github/workflows/publish-scoop.yml
     with:
       plan: ${{ needs.plan.outputs.val }}
     secrets: inherit
@@ -379,7 +379,7 @@ jobs:
       - plan
       - host
     if: ${{ !fromJson(needs.plan.outputs.val).announcement_is_prerelease || fromJson(needs.plan.outputs.val).publish_prereleases }}
-    uses: $/.github/workflows/publish-aur.yml
+    uses: ./.github/workflows/publish-aur.yml
     with:
       plan: ${{ needs.plan.outputs.val }}
     secrets: inherit
@@ -393,7 +393,7 @@ jobs:
       - plan
       - host
     if: ${{ !fromJson(needs.plan.outputs.val).announcement_is_prerelease || fromJson(needs.plan.outputs.val).publish_prereleases }}
-    uses: $/.github/workflows/publish-winget.yml
+    uses: ./.github/workflows/publish-winget.yml
     with:
       plan: ${{ needs.plan.outputs.val }}
     secrets: inherit
@@ -407,7 +407,7 @@ jobs:
       - plan
       - host
     if: ${{ !fromJson(needs.plan.outputs.val).announcement_is_prerelease || fromJson(needs.plan.outputs.val).publish_prereleases }}
-    uses: $/.github/workflows/publish-crates.yml
+    uses: ./.github/workflows/publish-crates.yml
     with:
       plan: ${{ needs.plan.outputs.val }}
     secrets: inherit

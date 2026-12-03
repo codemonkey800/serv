@@ -32,6 +32,10 @@ install-path = ["$XDG_BIN_HOME/", "$XDG_DATA_HOME/../bin", "~/.local/bin"]
 install-updater = false
 # Whether to enable GitHub Attestations
 github-attestations = true
+# dist 0.34.0 emits `uses: $/.github/workflows/...` for custom jobs, which GitHub
+# rejects (startup_failure). release.yml is patched to `./.github/...` by hand, so
+# tell dist not to treat that as drift. Re-patch after every `dist generate`.
+allow-dirty = ["ci"]
 
 [dist.github-custom-runners]
 aarch64-pc-windows-msvc = "windows-11-arm"
