@@ -428,7 +428,8 @@ phases:
         files:
           - Cargo.toml
           - .github/workflows/publish-crates.yml
-        status: todo
+        status: done
+        commit: d663b42e5b0282704dcadb5c1aa9b66ed2adeca8
         body: |-
           The user publishes `serv-cli` 0.1.0 to crates.io by hand. Later releases publish
           from CI with crates.io Trusted Publishing (OIDC, no stored token). Also let

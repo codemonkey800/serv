@@ -405,3 +405,13 @@ Things later tasks should know:
 - `komac update` needs an earlier version of `codemonkey800.serv-cli` already in winget-pkgs, so the user's first manual PR must be merged before the token is added. Until then the job just prints the notice.
 - Komac's `update` command may not carry over the portable/nested-installer settings correctly if it can't detect them in a zip. I read its code (it carries `NestedInstallerFiles` over from the previous version), but it is untested here. Check the first CI-opened PR's manifests.
 - Prereleases skip this job already, through T4's `release.yml` conditions.
+
+### 2026-12-03 · T7 · done
+The earlier report stands. In the crates.io Trusted Publishing settings the user enters the workflow filename `release.yml`, the caller, not `publish-crates.yml`.
+- crates.io matches the `workflow_ref` claim, which names the top-level workflow.
+- I added `github-custom-job-permissions` for `publish-crates` in `dist-workspace.toml` and regenerated `release.yml`, so the job gets `contents: read` and `id-token: write`.
+- `Cargo.toml` has the binstall metadata. `pkg-url` spells out `.tar.xz` and `.zip` instead of `{ archive-suffix }`. binstall falls back from `*-linux-gnu` to the musl archive on its own, so no gnu override is needed.
+- actionlint and `dist generate --check` pass.
+- `packaging/crate.sh publish --dry-run` passes on the clean tree with `SERV_CRATE_ALLOW_DIRTY` unset.
+- fmt, clippy and tests pass.
+- Not verified: a live workflow run and a live `cargo binstall`, since no release exists yet.
