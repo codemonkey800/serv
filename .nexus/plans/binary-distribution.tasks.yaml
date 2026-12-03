@@ -1,0 +1,1071 @@
+nexus-tasks: 1
+phases:
+  - key: '1'
+    name: Build and pipelines
+    tasks:
+      - id: T1
+        title: Rename the package to `serv-cli`
+        after: []
+        files:
+          - Cargo.toml
+          - Cargo.lock
+          - tests/cli.rs
+        status: todo
+        body: |-
+          Rename the Cargo package to `serv-cli`. The binary and the library crate stay `serv`.
+
+          Edit `Cargo.toml`:
+          ```toml
+          [package]
+          name = "serv-cli"
+          # keep version, edition, description, license, repository, readme as they are
+          homepage = "https://github.com/codemonkey800/serv"
+          authors = ["<maintainer identity from Context>"]
+          keywords = ["http", "server", "static", "file-server", "cli"]
+          categories = ["command-line-utilities", "web-programming::http-server"]
+
+          [lib]
+          name = "serv"
+          path = "src/lib.rs"
+
+          [[bin]]
+          name = "serv"
+          path = "src/main.rs"
+          ```
+          Then refresh `Cargo.lock`. Only the root package's `name` line may change there: no
+          dependency version may move. Check with `git diff Cargo.lock`.
+
+          Edge cases:
+          - `src/main.rs` sets the log filter `serv=info`, which matches the library crate
+            name. It must keep working, so the lib name must be exactly `serv`.
+          - `tests/` and `examples/bench.rs` import `serv::…`. Don't edit those imports.
+          - `cargo install --git https://github.com/codemonkey800/serv` must still need no
+            package argument: keep one package with one binary.
+          - Don't add `rust-version`: no old toolchain is available here to prove a floor.
+
+          Tests, in `tests/cli.rs`:
+          - `env!("CARGO_PKG_NAME")` is `serv-cli`.
+          - Running the built binary at `env!("CARGO_BIN_EXE_serv")` with `--version` exits 0
+            and prints a line that starts with `serv ` and contains
+            `env!("CARGO_PKG_VERSION")`. Keep whatever exact format it prints at base.
+
+          Verify: `cargo metadata --no-deps --format-version 1` shows package `serv-cli`, a lib
+          target `serv` and a bin target `serv`; `SERV_SKIP_WEB_BUILD=1 cargo build` produces
+          `target/debug/serv`.
+      - id: H1
+        title: Create the Homebrew tap and Scoop bucket repos and their token
+        after: []
+        files: []
+        status: todo
+        body: |-
+          Only you can create repos and tokens. The first release pushes to both repos.
+
+          1. Create the public repo `codemonkey800/homebrew-tap`, initialised with a README.
+          2. Create the public repo `codemonkey800/scoop-bucket`, initialised with a README.
+          3. Create a fine-grained personal access token: resource owner `codemonkey800`,
+             repository access limited to those two repos, permission **Contents: Read and
+             write**. Pick an expiry you'll remember to renew.
+          4. In `codemonkey800/serv` → Settings → Secrets and variables → Actions, add the
+             token twice, as `HOMEBREW_TAP_TOKEN` and as `SCOOP_BUCKET_TOKEN`.
+
+          Approve when all four are done. To use different repo names, request changes and
+          say which names.
+      - id: T2
+        title: Prebuilt web UI mode in `build.rs` and the crate packaging script
+        after:
+          - T1
+        files:
+          - build.rs
+          - Cargo.toml
+          - packaging/crate.sh
+        status: todo
+        body: |-
+          Make the crates.io package build without pnpm, and add the script that checks and
+          publishes it.
+
+          **`build.rs` modes**, decided in this order:
+
+          | Condition | Behaviour |
+          | --- | --- |
+          | `SERV_SKIP_WEB_BUILD` is truthy | Unchanged: write the placeholder `web/dist/index.html` if none exists, run nothing. |
+          | `SERV_WEB_PREBUILT` is truthy, or `web/package.json` does not exist | Use `web/dist` as it is. Never look for or run pnpm. Never write under the source directory. |
+          | Otherwise | Unchanged: `pnpm --dir web install --frozen-lockfile` when `web/node_modules` is missing, then `pnpm --dir web run build`. |
+
+          - "Truthy" keeps the existing `skip_requested` rule: anything but empty, `0`, `false`.
+          - In the second and third modes, panic unless `web/dist/index.html` exists and
+            contains `/__serv/assets/immutable/`. The placeholder page does not contain it, so
+            a release build can never embed the placeholder. The message must say which mode
+            ran and how to fix it.
+          - The crates.io package ships `web/dist` and no web sources, which is why a missing
+            `web/package.json` selects prebuilt mode.
+          - Emit `cargo::rerun-if-changed` only for paths that exist (a missing path makes
+            cargo rerun the script on every build). In prebuilt mode watch `web/dist`. Add
+            `cargo::rerun-if-env-changed=SERV_WEB_PREBUILT`.
+
+          **`Cargo.toml`**: add to `[package]`
+          ```toml
+          include = ["/src/**", "/build.rs", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE", "/web/dist/**"]
+          ```
+          `include` overrides `.gitignore`, so the gitignored `web/dist` is packaged. Cargo then
+          counts those files as uncommitted and refuses to package without `--allow-dirty`
+          (checked with cargo 1.100).
+
+          **`packaging/crate.sh <check|publish> [extra cargo args]`**:
+          1. Exit 1 if `git status --porcelain` prints anything. This replaces the protection
+             `--allow-dirty` removes. `SERV_CRATE_ALLOW_DIRTY=1` skips this step in `check`
+             mode only, so it can run before a commit.
+          2. Build the UI: `pnpm --dir web install --frozen-lockfile && pnpm --dir web run build`.
+          3. `cargo package --locked --allow-dirty`, run with a `PATH` whose first entry holds
+             a `pnpm` stub that exits 1. Cargo's verify step builds the unpacked crate, so
+             this proves the packaged build never calls pnpm.
+          4. Assert on `cargo package --list --allow-dirty`: it has `web/dist/index.html` and at
+             least one `web/dist/immutable/` file, and nothing under `web/src/`, `tests/`,
+             `docs/` or `examples/`. Assert the `.crate` file is under 10 MB (crates.io's
+             limit; expect 3 to 4 MB).
+          5. `publish` only: `cargo publish --locked --allow-dirty` plus any extra args. `check`
+             never publishes. Print a one-line summary at the end.
+
+          You may run `packaging/crate.sh check` and `publish --dry-run`. Never run `publish`
+          without `--dry-run`.
+
+          Verify, and report each in `notes`:
+          - With no `web/dist`: `SERV_SKIP_WEB_BUILD=1 cargo build` passes; `SERV_WEB_PREBUILT=1
+            cargo build` fails with the new message.
+          - With only the placeholder in `web/dist`: `SERV_WEB_PREBUILT=1 cargo build` fails.
+          - After a real UI build: `SERV_WEB_PREBUILT=1 cargo build` passes, and so does a plain
+            `cargo build`.
+          - `SERV_CRATE_ALLOW_DIRTY=1 packaging/crate.sh check` passes; report the `.crate` size.
+      - id: T3
+        title: mimalloc on musl, a local musl build script and a smoke script
+        after:
+          - T2
+        files:
+          - Cargo.toml
+          - Cargo.lock
+          - src/main.rs
+          - packaging/build-musl.sh
+          - packaging/smoke.sh
+        status: todo
+        body: |-
+          Linux release binaries are static musl builds. musl's allocator is slow when many
+          threads allocate, so use mimalloc there. This host has no musl target, so also add
+          the Docker script later tasks use to get a real musl binary.
+
+          **Allocator.** In `Cargo.toml`:
+          ```toml
+          [target.'cfg(target_env = "musl")'.dependencies]
+          mimalloc = "<latest stable>"
+          ```
+          In `src/main.rs`:
+          ```rust
+          #[cfg(target_env = "musl")]
+          #[global_allocator]
+          static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+          ```
+          Other targets must compile exactly as before. Update `Cargo.lock`; only the mimalloc
+          crates may be added.
+
+          **`packaging/smoke.sh <path-to-serv>`**: proves a binary runs and embeds the real UI.
+          - `<bin> --version` exits 0 and prints the version.
+          - Start it on a free loopback port over an empty temp folder (`-a 127.0.0.1 -p 0`;
+            read the port from the banner), fetch `/__serv/assets/index.html`, and require the
+            body to contain `/__serv/assets/immutable/`. Then fetch one of the referenced
+            `immutable/` URLs and require HTTP 200.
+          - Always stop the server and delete the temp folder, also on failure. Needs only
+            bash and curl, because CI runs it too.
+
+          **`packaging/build-musl.sh [outdir]`**: builds `x86_64-unknown-linux-musl` in Docker
+          and copies the binary to `outdir/serv` (default `target/musl-local/`).
+          - Build the UI on the host first, then build in the container with
+            `SERV_WEB_PREBUILT=1`, so the image needs no Node.
+          - Use a pinned `rust:<version>-alpine` image and install what the C dependencies
+            need (`aws-lc-sys` wants cmake and a C compiler; `zstd-sys` and
+            `libmimalloc-sys` want a C compiler).
+          - Follow the Docker rules in Context: read-only mount, copy inside the container
+            without `target/` and `web/node_modules`, `cargo build --release --locked`, get
+            the binary out with `docker cp`, remove the container.
+
+          Verify, and report in `notes`: the script produces the binary; `file` reports it as
+          statically linked; `packaging/smoke.sh target/musl-local/serv` passes;
+          `packaging/smoke.sh` fails on a binary built with `SERV_SKIP_WEB_BUILD=1` and no
+          `web/dist`. Report the binary size and the build time.
+      - id: T4
+        title: dist config, release workflow and web build setup
+        after:
+          - T2
+        files:
+          - dist-workspace.toml
+          - Cargo.toml
+          - .github/build-setup.yml
+          - .github/workflows/release.yml
+          - .github/workflows/linux-packages.yml
+          - .github/workflows/publish-aur.yml
+          - .github/workflows/publish-scoop.yml
+          - .github/workflows/publish-winget.yml
+          - .github/workflows/publish-crates.yml
+        status: todo
+        body: |-
+          Set up dist 0.34.0 (formerly cargo-dist) so a `v<version>` tag builds and publishes a
+          GitHub release. Install dist as Context says. Read the dist book's config reference
+          and CI customization pages first.
+
+          **`dist-workspace.toml`**:
+          ```toml
+          [workspace]
+          members = ["cargo:."]
+
+          [dist]
+          cargo-dist-version = "0.34.0"
+          ci = "github"
+          hosting = "github"
+          installers = ["shell", "powershell", "homebrew"]
+          targets = [
+            "aarch64-apple-darwin", "x86_64-apple-darwin",
+            "aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl",
+            "aarch64-pc-windows-msvc", "x86_64-pc-windows-msvc",
+          ]
+          tap = "codemonkey800/homebrew-tap"
+          formula = "serv-cli"
+          publish-jobs = ["homebrew", "./publish-scoop", "./publish-aur", "./publish-winget", "./publish-crates"]
+          global-artifacts-jobs = ["./linux-packages"]
+          github-build-setup = "../build-setup.yml"
+          pr-run-mode = "upload"
+          install-path = ["$XDG_BIN_HOME/", "$XDG_DATA_HOME/../bin", "~/.local/bin"]
+          install-updater = false
+          github-attestations = true
+          ```
+          - No MSI and no npm installer.
+          - Runners: read `ci.github.artifacts_matrix` in `dist plan --output-format=json` to
+            see the runner, container and `packages_install` each target gets. Both musl
+            targets must get a musl C toolchain. Prefer native runners over containers,
+            because the build setup below needs Node: use `[dist.github-custom-runners]` to
+            put `aarch64-unknown-linux-musl` on `ubuntu-24.04-arm` and
+            `aarch64-pc-windows-msvc` on `windows-11-arm`, unless dist's default for that
+            target already works without a container.
+          - `Cargo.toml` gets `[profile.dist]` with `inherits = "release"`, `lto = "thin"` and
+            `strip = true`.
+
+          **`.github/build-setup.yml`**: steps dist injects after checkout in every build job.
+          The UI must be built with pnpm before cargo on every target.
+          ```yaml
+          - name: Install pnpm
+            uses: pnpm/action-setup@<full sha> # vX.Y.Z
+            with:
+              version: 12
+          - name: Install Node
+            uses: actions/setup-node@<full sha> # vX.Y.Z
+            with:
+              node-version: 24
+          - name: Build web UI
+            shell: bash
+            run: |
+              pnpm --dir web install --frozen-lockfile
+              pnpm --dir web run build
+              echo "SERV_WEB_PREBUILT=1" >> "$GITHUB_ENV"
+          ```
+          `SERV_WEB_PREBUILT=1` makes `build.rs` use that build and fail if it is missing or
+          is the placeholder page. Use only `|` block scalars: dist mangles `>` and `|-`. Don't
+          add a `packageManager` field to `web/package.json`.
+
+          **Custom job stubs.** dist calls `.github/workflows/<name>.yml` for each `./<name>`
+          above. Create each of the five as a valid stub so later tasks can fill them in
+          without touching dist's files:
+          ```yaml
+          name: <Human name>
+          on:
+            workflow_call:
+              inputs:
+                plan:
+                  required: true
+                  type: string
+          permissions: {}
+          jobs:
+            stub:
+              runs-on: ubuntu-latest
+              steps:
+                - run: echo "not implemented yet"
+          ```
+
+          **Generate** `.github/workflows/release.yml` with dist (`dist init --yes`, then
+          `dist generate`). Don't hand-edit it and don't set `allow-dirty`.
+
+          Verify, and report in `notes`:
+          - dist's check mode for `dist generate` reports the workflow is in sync.
+          - `dist plan` lists exactly the dist-built assets named in Context: six archives,
+            the two installers, `serv-cli.rb`, `source.tar.gz`, `sha256.sum`.
+          - Paste the runner chosen for each target.
+          - In `release.yml`: the build-setup steps appear in `build-local-artifacts`; the
+            `host` job needs `custom-linux-packages` and downloads artifacts by the pattern
+            `artifacts-*`; each custom job gets `plan` and `secrets: inherit`; publish jobs
+            are skipped for prereleases. Report the job names and the permissions custom
+            publish jobs receive.
+          - Try `dist build --artifacts=global` and inspect `target/distrib/`: report the
+            top-level folder inside `source.tar.gz`, where the shell installer installs to,
+            and that the formula installs a binary named `serv`. Report the layout inside a
+            `.tar.xz` and a `.zip` archive (top-level folder or flat) from the dist docs or
+            the plan output. Later tasks rely on these notes.
+          - actionlint passes on the five stubs.
+
+          Known risk, not yours to fix now: `aws-lc-sys` needs NASM on x86_64 Windows and
+          clang on aarch64 Windows. If dist offers a documented way to install them, note it;
+          a later task fixes real build failures from the first PR run.
+      - id: T5
+        title: PR CI workflow
+        after:
+          - T2
+        files:
+          - .github/workflows/ci.yml
+        status: todo
+        body: |-
+          The repo has no CI. Add `.github/workflows/ci.yml`, named `CI`, for pull requests and
+          pushes to `main`.
+
+          Jobs:
+          - **test**, a matrix over `ubuntu-latest`, `macos-latest` and `windows-latest`:
+            install pnpm 12 and Node 24, build the UI
+            (`pnpm --dir web install --frozen-lockfile && pnpm --dir web run build`), set
+            `SERV_WEB_PREBUILT=1` for the rest of the job, then
+            `cargo test --locked -- --skip html_change_sends_reload`. That test fails at base;
+            say so in a comment beside the flag. `fail-fast: false`.
+          - **lint**, Ubuntu: `cargo fmt --check` and
+            `SERV_SKIP_WEB_BUILD=1 cargo clippy --locked --all-targets -- -D warnings`.
+          - **web**, Ubuntu: `pnpm --dir web run typecheck` and `pnpm --dir web test`.
+          - **crate**, Ubuntu: `packaging/crate.sh check`. It builds the UI itself and proves
+            the crates.io package builds without pnpm.
+
+          Details:
+          - `SERV_WEB_PREBUILT=1` makes `build.rs` use the built `web/dist` and fail if it is
+            missing or is the placeholder page.
+          - Use the runner's rustup stable toolchain. Cache cargo and the pnpm store.
+          - `concurrency` cancels superseded runs of the same ref. `permissions: contents: read`.
+          - Windows: set `shell: bash` on multi-line `run` steps.
+
+          Verify: actionlint passes; every `run` command that can run on this host does
+          (lint, web, crate with `SERV_CRATE_ALLOW_DIRTY=1`, and the test command after a real
+          UI build). Report in `notes` that the macOS and Windows jobs are not verified.
+      - id: T6
+        title: '`.deb` and `.rpm` packages'
+        after:
+          - T3
+          - T4
+        files:
+          - Cargo.toml
+          - packaging/linux/build-packages.sh
+          - .github/workflows/linux-packages.yml
+        status: todo
+        body: |-
+          Attach four Linux packages to every release, built from the musl binaries dist
+          already produced: `serv-cli_<ver>-1_amd64.deb`, `serv-cli_<ver>-1_arm64.deb`,
+          `serv-cli-<ver>-1.x86_64.rpm`, `serv-cli-<ver>-1.aarch64.rpm`. Use cargo-deb and
+          cargo-generate-rpm at pinned versions (3.8.0 and 0.21.1 were current on 2026-12-03);
+          read their current READMEs for key names.
+
+          **`Cargo.toml` metadata** (a sketch; confirm the keys):
+          ```toml
+          [package.metadata.deb]
+          maintainer = "<maintainer identity from Context>"
+          section = "web"
+          priority = "optional"
+          depends = ""          # static binary: no shared library dependencies
+          suggests = "ffmpeg"   # optional: video thumbnails and metadata
+          assets = [
+            ["target/release/serv", "usr/bin/", "755"],
+            ["README.md", "usr/share/doc/serv-cli/", "644"],
+            ["LICENSE", "usr/share/doc/serv-cli/", "644"],
+          ]
+
+          [package.metadata.generate-rpm]
+          assets = [
+            { source = "target/release/serv", dest = "/usr/bin/serv", mode = "755" },
+            { source = "LICENSE", dest = "/usr/share/licenses/serv-cli/LICENSE", mode = "644" },
+            { source = "README.md", dest = "/usr/share/doc/serv-cli/README.md", mode = "644", doc = true },
+          ]
+          ```
+          Package name `serv-cli`, binary `/usr/bin/serv`, release `1`. ffmpeg is a weak
+          dependency in both formats, never a hard one.
+
+          **`packaging/linux/build-packages.sh <target-triple> <serv-binary> <outdir>`**: puts
+          the given binary where the tools expect it for that target, runs both tools without
+          compiling and without stripping (the host `strip` can't handle the other
+          architecture), and leaves the two packages in `<outdir>` under the fixed names above.
+          Fail clearly if either tool is not on `PATH`.
+
+          **`.github/workflows/linux-packages.yml`** replaces the stub. dist calls it with
+          `workflow_call` and a `plan` input, after its build jobs.
+          - Download the build artifacts whose names match `artifacts-build-local-*`. They
+            hold `serv-cli-x86_64-unknown-linux-musl.tar.xz` and the aarch64 one. Extract
+            `serv` from each.
+          - Install both tools, run the script once per target.
+          - Smoke test on the runner: install the amd64 `.deb` with `dpkg -i`, run
+            `packaging/smoke.sh /usr/bin/serv` (it checks `--version` and that the real web UI
+            is embedded), and print `dpkg-deb --info` and `rpm -qip` for all four.
+          - Upload the four files as one artifact named `artifacts-linux-packages`. dist's
+            `host` job downloads every `artifacts-*` artifact and attaches all files to the
+            GitHub release. Confirm that in `.github/workflows/release.yml`.
+          - On a tag run, missing archives are an error. On a `pull_request` run where dist
+            built nothing, exit successfully with a notice.
+
+          Verify locally, and report in `notes`:
+          - Build a real binary with `packaging/build-musl.sh`, install the two tools into
+            `target/tools`, and run the script for `x86_64-unknown-linux-musl`. Run it for
+            `aarch64-unknown-linux-musl` with the same binary too, only to check the file
+            names and the architecture fields.
+          - In Docker (read-only mount of the output folder): `dpkg -i` the amd64 `.deb` in
+            `debian:stable-slim` and run `serv --version`; `rpm -i` the x86_64 `.rpm` in
+            `fedora:latest` and run `serv --version`. List both packages' contents.
+          - actionlint passes on the workflow.
+      - id: T7
+        title: crates.io publish job and cargo-binstall metadata
+        after:
+          - T2
+          - T4
+        files:
+          - Cargo.toml
+          - .github/workflows/publish-crates.yml
+        status: todo
+        body: |-
+          The user publishes `serv-cli` 0.1.0 to crates.io by hand. Later releases publish
+          from CI with crates.io Trusted Publishing (OIDC, no stored token). Also let
+          `cargo binstall serv-cli` find the release archives.
+
+          **`.github/workflows/publish-crates.yml`** replaces the stub. dist calls it as a
+          publish job (`workflow_call`, `plan` input) after the GitHub release exists, for
+          stable releases only.
+          - The job runs only when the repo variable `CRATES_IO_PUBLISH` is `true`
+            (`if: vars.CRATES_IO_PUBLISH == 'true'`). The user sets it after enabling Trusted
+            Publishing, so the first release skips this job.
+          - If the version is already on crates.io
+            (`https://crates.io/api/v1/crates/serv-cli/<version>` answers 200), print a notice
+            and succeed.
+          - Otherwise: install pnpm 12 and Node 24, get a short-lived token with
+            `rust-lang/crates-io-auth-action`, and run `packaging/crate.sh publish` with it as
+            `CARGO_REGISTRY_TOKEN`. That script builds the UI, packages with the prebuilt
+            `web/dist`, verifies and publishes.
+          - Needs `id-token: write` and `contents: read`. Check in `release.yml` that dist
+            grants `id-token: write` to custom publish jobs.
+          - Find out from the crates.io Trusted Publishing docs which workflow filename the
+            user must enter when the publish step runs in a reusable workflow called from
+            `release.yml`. Put the answer in `notes`; the release doc needs it.
+
+          **`Cargo.toml`**:
+          ```toml
+          [package.metadata.binstall]
+          pkg-url = "{ repo }/releases/download/v{ version }/serv-cli-{ target }{ archive-suffix }"
+          pkg-fmt = "txz"
+          bin-dir = "serv-cli-{ target }/{ bin }{ binary-ext }"
+
+          [package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+          pkg-fmt = "zip"
+          bin-dir = "{ bin }{ binary-ext }"
+
+          [package.metadata.binstall.overrides.aarch64-pc-windows-msvc]
+          pkg-fmt = "zip"
+          bin-dir = "{ bin }{ binary-ext }"
+          ```
+          This is a sketch. Use the archive layouts the dist task reported, and the current
+          cargo-binstall docs for the keys. There are no glibc Linux archives: confirm
+          binstall falls back from `*-linux-gnu` to the `*-linux-musl` archive on its own, or
+          add overrides.
+
+          Verify, and report in `notes`: actionlint passes; `packaging/crate.sh publish
+          --dry-run` works with `SERV_CRATE_ALLOW_DIRTY` unset on a clean tree or is reported
+          as not verified; write out the URL binstall would fetch for
+          `x86_64-unknown-linux-musl`, `aarch64-apple-darwin` and `x86_64-pc-windows-msvc` at
+          version 0.1.0 and check each against the asset names in Context. No release exists
+          yet, so a live binstall run is not possible here.
+      - id: T8
+        title: AUR packages `serv-cli-bin` and `serv-cli`, and their bump job
+        after:
+          - T3
+          - T4
+        files:
+          - packaging/aur/
+          - .github/workflows/publish-aur.yml
+        status: todo
+        body: |-
+          Add two AUR packages and the CI job that bumps both on each release.
+
+          **Templates** in `packaging/aur/serv-cli-bin/` and `packaging/aur/serv-cli/`, and
+          **`packaging/aur/render.sh <pkgname> <version> <outdir> [--base-url URL]`**, which
+          writes a complete `PKGBUILD` into `<outdir>`.
+          - The default base URL is
+            `https://github.com/codemonkey800/serv/releases/download/v<version>`. Read
+            checksums from the `.sha256` files beside each asset there. `--base-url file:///…`
+            points at a local folder for testing.
+          - The `# Maintainer:` line is the maintainer identity from Context.
+
+          `serv-cli-bin`:
+          - `arch=('x86_64' 'aarch64')`, with `source_x86_64` and `source_aarch64` pointing at
+            `serv-cli-<arch>-unknown-linux-musl.tar.xz` and their `sha256sums_*`.
+          - `provides=('serv-cli')`, `conflicts=('serv-cli' 'serv-bin')`. AUR `serv-bin` is an
+            unrelated tool that also installs a `serv` binary. Query the AUR RPC (read-only)
+            for other packages that provide `/usr/bin/serv` and add them.
+          - Installs `/usr/bin/serv`, the license under `/usr/share/licenses/serv-cli-bin/` and
+            the README under `/usr/share/doc/`. `optdepends=('ffmpeg: video thumbnails and
+            metadata')`. No `depends`: the binary is static.
+
+          `serv-cli` (source):
+          - Source is the release asset `source.tar.gz`, saved as
+            `serv-cli-<version>.tar.gz`. Use the top-level folder name the dist task reported.
+          - `makedepends=('cargo' 'nodejs' 'pnpm')`, `depends` for a glibc build,
+            `conflicts=('serv-cli-bin' 'serv-bin')`, same `optdepends`.
+          - `prepare()` fetches cargo and pnpm dependencies with their lockfiles;
+            `build()` builds the UI, then `SERV_WEB_PREBUILT=1 cargo build --frozen --release`
+            (that variable makes `build.rs` use the built `web/dist`). Follow the Arch Rust
+            packaging guidelines. Skip `check()` with a comment: the tests open sockets.
+
+          **`.github/workflows/publish-aur.yml`** replaces the stub.
+          ```yaml
+          on:
+            workflow_call:
+              inputs:
+                plan: { required: true, type: string }
+            workflow_dispatch:
+              inputs:
+                tag: { description: "Release tag, e.g. v0.1.0", required: true, type: string }
+          ```
+          - The tag comes from `fromJson(inputs.plan).announcement_tag` or the dispatch input.
+          - When `secrets.AUR_SSH_PRIVATE_KEY` is empty, print a notice and succeed. The first
+            release runs before the user has an AUR account.
+          - For both packages: render, generate `.SRCINFO` with `makepkg --printsrcinfo` (in
+            an Arch container, not as root), clone `ssh://aur@aur.archlinux.org/<pkg>.git`,
+            commit `PKGBUILD` and `.SRCINFO` as the maintainer identity, push `master`.
+          - Verify AUR's SSH host key against its published fingerprints. Never disable host
+            key checking. A reviewed, SHA-pinned third-party action is fine if it meets
+            these rules.
+
+          Verify locally with `makepkg` (never as root, never `-i`), and report in `notes`:
+          - Make a fake release folder under `target/`: the musl binary from
+            `packaging/build-musl.sh` packed as `serv-cli-x86_64-unknown-linux-musl.tar.xz` in
+            the archive layout the dist task reported, a `source.tar.gz` from `git archive`,
+            and `.sha256` files.
+          - Render both packages with `--base-url file://…`; `makepkg -f -d` builds each (the
+            source build compiles the project, so allow several minutes);
+            `makepkg --printsrcinfo` works; list each built package and confirm `usr/bin/serv`
+            and the license file.
+          - actionlint passes. The push steps are not verified; say so.
+      - id: T9
+        title: Scoop manifest and its bump job
+        after:
+          - T4
+        files:
+          - packaging/scoop/
+          - .github/workflows/publish-scoop.yml
+        status: todo
+        body: |-
+          Publish a Scoop manifest to the user's bucket repo `codemonkey800/scoop-bucket` on
+          each release. Users run `scoop bucket add codemonkey800
+          https://github.com/codemonkey800/scoop-bucket`, then `scoop install serv-cli`.
+
+          **`packaging/scoop/render.sh <version> <outfile> [--base-url URL]`** writes
+          `serv-cli.json` from a template in `packaging/scoop/`:
+          - `architecture.64bit` and `architecture.arm64`, each with `url`
+            (`serv-cli-<arch>-pc-windows-msvc.zip` under
+            `https://github.com/codemonkey800/serv/releases/download/v<version>`) and `hash`
+            read from the `.sha256` file beside the asset.
+          - `bin` is `serv.exe`, or the right path if the dist task reported a top-level
+            folder in the zip (then use `extract_dir`).
+          - `version`, `description`, `homepage`, `license: MIT`,
+            `suggest: { "ffmpeg": "ffmpeg" }`.
+          - `checkver` on the GitHub repo and an `autoupdate` block with the same URLs using
+            `$version` and `hash.url` set to `$url.sha256`.
+
+          **`.github/workflows/publish-scoop.yml`** replaces the stub.
+          ```yaml
+          on:
+            workflow_call:
+              inputs:
+                plan: { required: true, type: string }
+            workflow_dispatch:
+              inputs:
+                tag: { description: "Release tag, e.g. v0.1.0", required: true, type: string }
+          ```
+          - The tag comes from `fromJson(inputs.plan).announcement_tag` or the dispatch input.
+          - When `secrets.SCOOP_BUCKET_TOKEN` is empty, print a notice and succeed.
+          - Check out `codemonkey800/scoop-bucket` with that token, write
+            `bucket/serv-cli.json`, commit `serv-cli: update to <version>` and push. The repo
+            starts with only a README. A run that changes nothing succeeds without a commit.
+
+          Verify, and report in `notes`:
+          - Render against a local folder of fake zips and `.sha256` files
+            (`--base-url file://…`); the output is valid JSON with the right hashes.
+          - Validate it against Scoop's `schema.json` (from the ScoopInstaller/Scoop repo).
+            Install a validator into `target/tools` (a Python venv with `jsonschema` works).
+          - actionlint passes. The push step is not verified; say so.
+      - id: T10
+        title: winget manifests and their bump job
+        after:
+          - T4
+        files:
+          - packaging/winget/
+          - .github/workflows/publish-winget.yml
+        status: todo
+        body: |-
+          Prepare winget package `codemonkey800.serv-cli`. The user opens the first PR to
+          `microsoft/winget-pkgs` by hand; CI submits later versions.
+
+          **`packaging/winget/render.sh <version> <outdir> [--base-url URL]`** writes the three
+          manifest files (version, installer, `en-US` default locale) at the current manifest
+          schema version, into the layout winget-pkgs uses:
+          `<outdir>/manifests/c/codemonkey800/serv-cli/<version>/`.
+          - Installers: `x64` and `arm64`, `InstallerType: zip` with
+            `NestedInstallerType: portable`, `NestedInstallerFiles` pointing at `serv.exe`
+            (use the zip layout the dist task reported) with `PortableCommandAlias: serv`.
+          - `InstallerUrl` is `serv-cli-<arch>-pc-windows-msvc.zip` under
+            `https://github.com/codemonkey800/serv/releases/download/v<version>`;
+            `InstallerSha256` comes from the `.sha256` file beside it, upper-cased.
+          - Publisher and author: the name from the maintainer identity in Context, no email.
+            `PackageName: serv`, `Moniker: serv-cli`, `License: MIT`, license and homepage
+            URLs, the description from `Cargo.toml`, tags, `ReleaseNotesUrl`.
+
+          **`.github/workflows/publish-winget.yml`** replaces the stub.
+          ```yaml
+          on:
+            workflow_call:
+              inputs:
+                plan: { required: true, type: string }
+            workflow_dispatch:
+              inputs:
+                tag: { description: "Release tag, e.g. v0.1.0", required: true, type: string }
+          ```
+          - The tag comes from `fromJson(inputs.plan).announcement_tag` or the dispatch input.
+          - When `secrets.WINGET_TOKEN` is empty, print a notice and succeed. The user adds
+            the token only after the first PR is merged.
+          - Submit the update PR with Komac (`komac update codemonkey800.serv-cli …
+            --submit`) or a SHA-pinned action that wraps it. Read Komac's current README for
+            the flags, the token type and scopes it needs, and how it uses the user's fork
+            of winget-pkgs. Put the token requirements in `notes`; the release doc needs them.
+
+          Verify, and report in `notes`:
+          - Render against a local folder of fake zips and `.sha256` files
+            (`--base-url file://…`).
+          - Validate each file against the matching winget manifest JSON schema for the
+            schema version you used. Install a validator into `target/tools`.
+          - actionlint passes. The submit step is not verified; say so.
+      - id: T11
+        title: nixpkgs `package.nix`, built in a Nix container
+        after:
+          - T3
+        files:
+          - packaging/nix/
+        status: todo
+        body: |-
+          Prepare `packaging/nix/package.nix` for the user to submit to nixpkgs as
+          `pkgs/by-name/se/serv-cli/package.nix`, and prove it builds. A later task fills in
+          the source hash once the `v0.1.0` tag exists.
+
+          Shape: `rustPlatform.buildRustPackage (finalAttrs: { … })` with
+          - `pname = "serv-cli"`, `version = "0.1.0"`, `src = fetchFromGitHub { owner =
+            "codemonkey800"; repo = "serv"; tag = "v${finalAttrs.version}"; hash = …; }`;
+          - `cargoHash`;
+          - the web UI built from source: `pnpmRoot = "web"`, `pnpmDeps` from the pnpm
+            fetcher for `web/pnpm-lock.yaml` (lockfile version 9.0), and `nodejs`, pnpm and
+            the pnpm config hook in `nativeBuildInputs`. With `web/node_modules` installed by
+            the hook and pnpm on `PATH`, `build.rs` runs `pnpm --dir web run build` itself.
+            If that doesn't work offline in the sandbox, build the UI in `preBuild` and set
+            `SERV_WEB_PREBUILT=1`, which makes `build.rs` use the built `web/dist`;
+          - tests: run them if they pass in the sandbox, skipping
+            `html_change_sends_reload` (it fails at base); otherwise `doCheck = false` with a
+            comment saying why;
+          - a version check on `serv --version`, an update script in `passthru`;
+          - `meta`: description, homepage, changelog, `license = lib.licenses.mit`,
+            `mainProgram = "serv"`, `maintainers = [ ]` with a comment for the user to add
+            themself, platforms.
+          Read the current nixpkgs manual (Rust and JavaScript/pnpm sections) for attribute
+          names: the pnpm fetcher and its `fetcherVersion` changed during 2026.
+
+          Also write `packaging/nix/README.md`: how to submit (fork nixpkgs, add a maintainer
+          entry, copy the file to the by-name path, build with `nix-build -A serv-cli`, PR
+          title `serv-cli: init at 0.1.0`) and how to rebuild locally.
+
+          Verify in a pinned `nixos/nix` Docker image with a recent nixpkgs-unstable, and
+          report in `notes`:
+          - Export the committed tree (`git archive HEAD`) to a temp folder, mount it
+            read-only, and build the package with `src` overridden to that folder.
+          - Get real values for `cargoHash` and the pnpm deps hash and commit them. Leave
+            `src.hash` as `lib.fakeHash` with a comment that the release task fills it in.
+          - `result/bin/serv --version` prints `0.1.0`, and the built binary serves the real
+            UI: `/__serv/assets/index.html` contains `/__serv/assets/immutable/`.
+          - Report the image tag, the nixpkgs revision and the build time. Remove any Docker
+            volumes you created.
+      - id: T12
+        title: README install instructions and the release doc
+        after:
+          - T4
+          - T6
+          - T7
+          - T8
+          - T9
+          - T10
+          - T11
+        files:
+          - README.md
+          - docs/releasing.md
+        status: todo
+        body: |-
+          Document how users install serv and how the maintainer releases it. Use the results
+          of the earlier tasks for exact names; don't guess.
+
+          **`README.md`**: replace the `## Install` section (it now says to build from source).
+          Lead with one sentence that the package is `serv-cli` and the command is `serv`.
+          Then one short block per channel, in this order:
+
+          | Channel | Command |
+          | --- | --- |
+          | Homebrew (macOS, Linux) | `brew install codemonkey800/tap/serv-cli` |
+          | Shell installer (macOS, Linux) | `curl --proto '=https' --tlsv1.2 -LsSf https://github.com/codemonkey800/serv/releases/latest/download/serv-cli-installer.sh \| sh` |
+          | PowerShell installer (Windows) | `powershell -ExecutionPolicy Bypass -c "irm https://github.com/codemonkey800/serv/releases/latest/download/serv-cli-installer.ps1 \| iex"` |
+          | Scoop | `scoop bucket add codemonkey800 https://github.com/codemonkey800/scoop-bucket`, then `scoop install serv-cli` |
+          | winget | `winget install codemonkey800.serv-cli` |
+          | Debian, Ubuntu | download the `.deb` from the latest release, `sudo apt install ./serv-cli_<ver>-1_amd64.deb` |
+          | Fedora, RHEL | `sudo dnf install` with the `.rpm` URL |
+          | Arch (AUR) | `serv-cli-bin` or `serv-cli`, with an AUR helper example |
+          | Nix | `nix-shell -p serv-cli` |
+          | Cargo | `cargo binstall serv-cli` (prebuilt) or `cargo install serv-cli` (builds; needs only Rust) |
+          | From source | the existing git instructions; needs Rust, Node 24 and pnpm |
+
+          - Say where the installers put the binary (`~/.local/bin`).
+          - winget and Nix depend on reviews in other projects. Mark each with one line:
+            available once its first submission is merged.
+          - Keep the ffmpeg note. Linux packages are static builds for x86_64 and aarch64.
+          - Update `## Development` where it is now wrong: mention `SERV_WEB_PREBUILT`, and
+            that the checks also run in CI. Keep the README's tone and formatting. Don't
+            touch other sections.
+
+          **`docs/releasing.md`**, for the maintainer:
+          - How to cut a release: bump `version` in `Cargo.toml`, refresh `Cargo.lock`, commit,
+            tag `v<version>`, push the tag. What the release workflow then does, as a table
+            of jobs.
+          - Secrets and variables table: name, what uses it, how to create it, what happens
+            when it is missing (the job skips). `HOMEBREW_TAP_TOKEN`, `SCOOP_BUCKET_TOKEN`,
+            `AUR_SSH_PRIVATE_KEY`, `WINGET_TOKEN`, variable `CRATES_IO_PUBLISH`.
+          - First-time setup per channel, with copy-paste commands built on the render
+            scripts: AUR (account, SSH key, clone each package repo, render, `.SRCINFO`,
+            test build, push, then add the secret), winget (render, PR to
+            `microsoft/winget-pkgs`, then add the token), crates.io (`cargo login`,
+            `packaging/crate.sh publish` from the tag, enable Trusted Publishing with the
+            workflow filename the crates task reported, set `CRATES_IO_PUBLISH=true`),
+            nixpkgs (point to `packaging/nix/README.md`).
+          - How to rerun one publish job by hand (`workflow_dispatch` with a tag), how to
+            update dist (edit `dist-workspace.toml`, regenerate `release.yml`), and that
+            `pr-run-mode = "upload"` builds every target on each PR.
+          - Local checks: `packaging/crate.sh check`, `packaging/build-musl.sh`,
+            `packaging/smoke.sh`, `packaging/linux/build-packages.sh`.
+
+          Verify: every command and file name in both documents matches the scripts, workflows
+          and asset names in the repo. List in `notes` anything you could not confirm.
+      - id: H2
+        title: Push the run branch and open a draft PR
+        after:
+          - T5
+          - T6
+          - T7
+          - T8
+          - T9
+          - T10
+          - T11
+          - T12
+        files:
+          - docs/releasing.md
+        status: todo
+        body: |-
+          Agents can't push. This PR is the first time any workflow runs on GitHub: `CI` tests
+          on Linux, macOS and Windows, and `Release` builds all six targets plus the `.deb`
+          and `.rpm` packages without creating a release.
+
+          ```sh
+          git push -u origin feat/binary-distribution
+          gh pr create --draft --base main --head feat/binary-distribution \
+            --title "feat: binary distribution" \
+            --body "Release pipeline. Don't merge here; the Nexus run lands it."
+          ```
+
+          Wait until the `CI` and `Release` runs on the PR have finished, pass or fail, then
+          approve. Don't merge the PR. The next task reads the results and fixes what failed.
+      - id: T13
+        title: Read the PR runs and fix what failed
+        after:
+          - H2
+        files:
+          - .github/
+          - dist-workspace.toml
+          - Cargo.toml
+          - Cargo.lock
+          - build.rs
+          - packaging/
+          - docs/releasing.md
+          - README.md
+        status: todo
+        body: |-
+          The user pushed `feat/binary-distribution` and opened a draft PR. Read the results
+          of its `CI` and `Release` workflow runs and fix every failure. Read only: `gh pr
+          checks feat/binary-distribution`, `gh run list --branch feat/binary-distribution`,
+          `gh run view <id> --log-failed`, `gh run download`.
+
+          Check, and report each in `notes`:
+          - Every job of both workflows: passed, failed or skipped, with the run URL.
+          - `Release` ran in upload mode: download its artifacts to `target/pr-artifacts/`.
+            All six archives exist under the names in Context, with the installers and the
+            four Linux packages.
+          - `packaging/smoke.sh` passes on `serv` from
+            `serv-cli-x86_64-unknown-linux-musl.tar.xz`.
+          - `file` on each binary: static ELF for x86-64 and aarch64, Mach-O for x86_64 and
+            arm64, PE for x86-64 and Aarch64.
+          - The build logs show the web UI build step ran before cargo on every target.
+
+          Fix what failed, in the repo. Likely places: runner choice and musl toolchain in
+          `dist-workspace.toml` (regenerate `release.yml` with dist, never hand-edit it), the
+          steps in `.github/build-setup.yml`, C dependency tooling on Windows (`aws-lc-sys`
+          needs NASM on x86_64 and clang on aarch64), the custom job workflows, `ci.yml`.
+          - A test that fails only on macOS or Windows in `CI` is an existing product bug,
+            not yours to fix: skip that test on that OS in `ci.yml` with a comment, and list
+            it as a defect.
+          - Don't swap the TLS provider or drop a target to get green; report it instead.
+
+          Result: list each failure and its fix under `defects:`. Your fixes are unverified
+          until the user pushes again; say that plainly. If everything passed, say so and
+          change nothing.
+  - key: '2'
+    name: First release
+    tasks:
+      - id: H3
+        title: Push the fixes, confirm the PR is green, then tag v0.1.0
+        after:
+          - T13
+        files:
+          - docs/releasing.md
+        status: todo
+        body: |-
+          Only you can push and tag. `HOMEBREW_TAP_TOKEN` and `SCOOP_BUCKET_TOKEN` must be
+          set (the first checkpoint). The other secrets stay unset for now; their jobs skip.
+
+          1. Push the branch again and wait for the PR's `CI` and `Release` runs:
+             ```sh
+             git push origin feat/binary-distribution
+             ```
+             If a run is red, request changes here with the run URL instead of tagging.
+          2. When both are green, tag the branch head and push the tag:
+             ```sh
+             git tag v0.1.0 feat/binary-distribution
+             git push origin v0.1.0
+             ```
+          3. Wait for the tag's `Release` run to finish, then approve and paste its URL,
+             whether it passed or failed. The next task checks the release.
+
+          Leave the PR open and unmerged; landing the run brings these commits to `main`.
+      - id: T14
+        title: Verify the v0.1.0 release
+        after:
+          - H3
+        files: []
+        status: todo
+        body: |-
+          The user pushed tag `v0.1.0`. Check the release end to end. Change nothing in the
+          repo: report problems as `defects:`. Read only: `gh run view`, `gh release view`,
+          `gh release download`, `gh api` GET. Download into `target/release-check/`.
+
+          Check, and report each in `notes`:
+          - The tag's `Release` run: every job passed or skipped as designed (AUR, winget and
+            crates.io jobs skip on the first release). Give the run URL.
+          - `gh release view v0.1.0 --json assets`: every asset named in Context is there,
+            nothing is missing, and it is not a prerelease or draft.
+          - Each archive's SHA-256 matches its `.sha256` file and `sha256.sum`.
+          - `packaging/smoke.sh` passes on `serv` from the x86_64 musl archive, and
+            `serv --version` prints `0.1.0`. `file` output for the other five binaries.
+          - `.deb`: `dpkg -i` in `debian:stable-slim`, then `serv --version`. `.rpm`:
+            `rpm -i` in `fedora:latest`, then `serv --version`. Mount downloads read-only.
+          - Shell installer: in a clean `ubuntu:24.04` container, run the README's curl
+            command, then `serv --version` from `~/.local/bin`.
+          - Homebrew: `Formula/serv-cli.rb` exists in `codemonkey800/homebrew-tap`; its URLs
+            and SHA-256 values match the release; it installs a binary named `serv`.
+          - Scoop: `bucket/serv-cli.json` exists in `codemonkey800/scoop-bucket` with the right
+            URLs and hashes.
+          - cargo-binstall: download a cargo-binstall binary into `target/tools` and run
+            `cargo binstall --manifest-path . --no-confirm --install-path
+            target/release-check/binstall serv-cli` against the live release; the installed
+            `serv --version` prints `0.1.0`.
+          - Attestation: `gh attestation verify` on one archive.
+          - Every install command in `README.md` matches a real asset name or package name.
+
+          A problem in a released asset can only be fixed by a new tag. Mark those defects
+          "needs v0.1.1". macOS and Windows binaries can't be run here; say they are not
+          verified beyond `file` and the PR's CI tests.
+      - id: T15
+        title: Fill in the nixpkgs source hash and rebuild from the tag
+        after:
+          - H3
+        files:
+          - packaging/nix/
+        status: todo
+        body: |-
+          `packaging/nix/package.nix` builds serv for nixpkgs. Its `src` fetches tag `v0.1.0`
+          from `github.com/codemonkey800/serv`, and its `hash` is still `lib.fakeHash` because
+          the tag didn't exist when the file was written. The tag exists now.
+
+          - In a pinned `nixos/nix` Docker image with a recent nixpkgs-unstable, build the
+            package with no `src` override. Use the hash Nix reports to replace
+            `lib.fakeHash`, and remove the placeholder comment.
+          - If `cargoHash` or the pnpm deps hash no longer match (the lockfiles changed after
+            the file was written), update them the same way.
+          - Rebuild until it succeeds. `result/bin/serv --version` prints `0.1.0`, and the
+            binary serves the real UI: `/__serv/assets/index.html` contains
+            `/__serv/assets/immutable/`.
+          - Run nixpkgs' formatter (`nixfmt`) on the file.
+          - Update `packaging/nix/README.md` if the submit steps changed.
+
+          Report in `notes`: the three hashes, the nixpkgs revision, the image tag and the
+          build time. If the build needs a source change, that is a defect that "needs
+          v0.1.1": report it, don't work around it in the nix file. Remove any Docker volumes
+          you created.
+      - id: T16
+        title: Test the AUR and winget first submissions against the live release
+        after:
+          - H3
+        files:
+          - packaging/aur/
+          - packaging/winget/
+        status: todo
+        body: |-
+          The user will push two AUR packages and open a winget PR by hand, using
+          `packaging/aur/render.sh <pkgname> <version> <outdir>` and
+          `packaging/winget/render.sh <version> <outdir>`. Both read the release at
+          `https://github.com/codemonkey800/serv/releases/download/v<version>` by default.
+          Tag `v0.1.0` is released now. Run both scripts against it, and fix the scripts or
+          templates if they are wrong. Work under `target/first-submission/`.
+
+          AUR, for `serv-cli-bin` and `serv-cli` (never as root, never `makepkg -i`):
+          - Render at `0.1.0` with the default URL.
+          - `makepkg -f -d` downloads the real sources, verifies the checksums and builds.
+            The source package compiles the project; allow several minutes.
+          - `makepkg --printsrcinfo` succeeds. List each built package: `usr/bin/serv` and
+            the license file are there. Run `usr/bin/serv --version` from the extracted
+            package: `0.1.0`.
+
+          winget:
+          - Render at `0.1.0`. Each `InstallerSha256` equals the SHA-256 of the zip you
+            download yourself. Each `InstallerUrl` answers 200.
+          - Validate the three files against the winget manifest JSON schemas for the schema
+            version used. Install a validator into `target/tools`.
+          - Confirm `serv.exe` sits in the zip at the path `NestedInstallerFiles` names.
+
+          Report in `notes`: each command and result, and the exact commands the user should
+          run for each first submission. If `docs/releasing.md` gives different commands, say
+          so as a defect.
+      - id: H4
+        title: Publish serv-cli 0.1.0 to crates.io and enable Trusted Publishing
+        after:
+          - T14
+        files:
+          - docs/releasing.md
+        status: todo
+        body: |-
+          Only you can publish. A crates.io version can never be replaced, so do this only if
+          the release check found nothing that needs `v0.1.1`.
+
+          1. `cargo login`, with a crates.io API token.
+          2. Publish from the tag, in a clean worktree. The script checks the tree is clean,
+             builds the web UI, verifies the package builds without pnpm, then publishes:
+             ```sh
+             git worktree add /tmp/serv-v0.1.0 v0.1.0
+             cd /tmp/serv-v0.1.0 && packaging/crate.sh publish
+             ```
+          3. On crates.io: `serv-cli` → Settings → Trusted Publishing → add GitHub, owner
+             `codemonkey800`, repo `serv`, and the workflow filename given in
+             `docs/releasing.md`.
+          4. In `codemonkey800/serv` → Settings → Secrets and variables → Actions → Variables,
+             add `CRATES_IO_PUBLISH` = `true`. Later releases then publish from CI.
+          5. `git worktree remove /tmp/serv-v0.1.0`.
+
+          Approve when `cargo install serv-cli` works.
+      - id: H5
+        title: Create the AUR account and push both packages
+        after:
+          - T16
+        files:
+          - docs/releasing.md
+        status: todo
+        body: |-
+          Only you can create the AUR account and make the first pushes. The first push of a
+          new name creates the package. `docs/releasing.md` has the full commands; the task
+          before this one tested them against the live release.
+
+          1. Create an account at aur.archlinux.org.
+          2. Make a key just for AUR, for example
+             `ssh-keygen -t ed25519 -f ~/.ssh/aur -C aur`, and add the public key to your AUR
+             account.
+          3. For `serv-cli-bin` and then `serv-cli`: clone
+             `ssh://aur@aur.archlinux.org/<pkg>.git`, run
+             `packaging/aur/render.sh <pkg> 0.1.0 <clone dir>`, run
+             `makepkg --printsrcinfo > .SRCINFO`, test with `makepkg -f`, commit `PKGBUILD` and
+             `.SRCINFO`, and push.
+          4. Add the private key as the secret `AUR_SSH_PRIVATE_KEY` in `codemonkey800/serv`.
+             Later releases then bump both packages from CI.
+
+          Approve when both packages show on aur.archlinux.org.
+      - id: H6
+        title: Open the first winget-pkgs PR
+        after:
+          - T16
+        files:
+          - docs/releasing.md
+        status: todo
+        body: |-
+          Only you can open the PR. The first version of a winget package is submitted by
+          hand; `docs/releasing.md` has the full commands.
+
+          1. Fork `microsoft/winget-pkgs`.
+          2. Run `packaging/winget/render.sh 0.1.0 <your fork's checkout>`. It writes
+             `manifests/c/codemonkey800/serv-cli/0.1.0/`.
+          3. Commit on a branch and open a PR titled
+             `New package: codemonkey800.serv-cli version 0.1.0`. Sign the CLA when the bot asks.
+          4. After the PR is merged, create the token `docs/releasing.md` describes and add it
+             as the secret `WINGET_TOKEN`. Later releases then submit their own PRs.
+
+          Approve once the PR is open; you don't need to wait for the merge. Paste its URL.
+      - id: H7
+        title: Open the nixpkgs PR
+        after:
+          - T15
+        files:
+          - packaging/nix/README.md
+          - packaging/nix/package.nix
+        status: todo
+        body: |-
+          Only you can open the PR. `packaging/nix/package.nix` was built from tag `v0.1.0` in
+          a Nix container; `packaging/nix/README.md` has the steps.
+
+          1. Fork `NixOS/nixpkgs`. If you aren't a maintainer yet, add yourself to
+             `maintainers/maintainer-list.nix` in a first commit.
+          2. Copy the file to `pkgs/by-name/se/serv-cli/package.nix` and put your handle in
+             `meta.maintainers`.
+          3. Build it if you have Nix (`nix-build -A serv-cli`), then open a PR titled
+             `serv-cli: init at 0.1.0`.
+
+          Approve once the PR is open; you don't need to wait for the merge. Paste its URL.
+      - id: T17
+        title: Switch PR runs of the release workflow to plan mode
+        after:
+          - T14
+        files:
+          - dist-workspace.toml
+          - .github/workflows/release.yml
+          - docs/releasing.md
+        status: todo
+        body: |-
+          `dist-workspace.toml` sets `pr-run-mode = "upload"`, which makes the dist-generated
+          `Release` workflow build all six targets on every pull request. That was needed to
+          test the pipeline before the first tag. `v0.1.0` is released now, and `CI`
+          (`.github/workflows/ci.yml`) already tests every PR on three OSes.
+
+          - Set `pr-run-mode = "plan"`. Install dist 0.34.0 as Context says and regenerate
+            `.github/workflows/release.yml` with `dist generate`; never hand-edit that file.
+            It may not change at all, because the mode is read from the plan at run time.
+          - In `docs/releasing.md`, replace the note about upload mode: say PRs now only run
+            `dist plan`, and that anyone changing `dist-workspace.toml`,
+            `.github/build-setup.yml` or a custom job should set `pr-run-mode = "upload"` on
+            their branch to build every target before merging.
+          - `.github/workflows/linux-packages.yml` must still succeed on a pull request where
+            dist built nothing. Read it and confirm; if it would fail, report a defect.
+
+          Verify: dist's check mode for `dist generate` reports the workflow is in sync, and
+          `dist plan` still lists the same assets. Report both in `notes`.

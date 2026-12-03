@@ -1,0 +1,215 @@
+---
+nexus-plan: 2
+title: Binary distribution for serv
+branch: feat/binary-distribution
+base: main
+checks:
+  - "cargo fmt --check"
+  - "SERV_SKIP_WEB_BUILD=1 cargo clippy --locked --all-targets -- -D warnings"
+  - "SERV_SKIP_WEB_BUILD=1 cargo test --locked -- --skip html_change_sends_reload"
+parallel: 3
+review: per-phase
+commit-style: "conventional commits, scope optional, e.g. feat(dist): …, ci: …, docs: …"
+---
+
+# Binary distribution for serv
+
+## Goal
+serv can only be installed by building it from source with Rust, Node and pnpm. Ship
+prebuilt binaries instead: a tag push builds archives for x86_64 and aarch64 on macOS,
+Linux (static musl) and Windows, with shell and PowerShell installers, a Homebrew
+formula, `.deb` and `.rpm` packages, and automatic bumps for AUR, Scoop, winget and
+crates.io. Make `cargo install serv-cli` work without pnpm, prepare a nixpkgs
+`package.nix`, and document every install path in the README. The package is named
+`serv-cli` everywhere; the binary stays `serv`. The run ends with `v0.1.0` released and
+each first-time submission handed to the user.
+
+## Decisions
+- **Package name `serv-cli`, binary and library crate `serv`.** crates.io `serv` and AUR
+  `serv-bin` are taken by other projects, so AUR packages declare `conflicts`.
+- **dist 0.34 drives releases.** Targets: x86_64 and aarch64 for macOS, Linux musl and
+  Windows. Installers: shell, PowerShell, Homebrew (tap `codemonkey800/homebrew-tap`).
+- **No MSI, no Chocolatey.** winget and Scoop install from the zip. An MSI would be
+  unsigned. Also ruled out: Snap, Flatpak, self-hosted apt/yum repos.
+- **Both AUR packages**: `serv-cli-bin` (release tarball) and `serv-cli` (source build).
+- **No rehearsal release.** The first tag is `v0.1.0`. Before it, the user pushes the
+  run branch and opens a draft PR; dist builds every target in `pr-run-mode = "upload"`
+  and an agent reads the results. The tag goes on the run branch head; Land follows.
+- **crates.io**: the package ships a prebuilt `web/dist`; `build.rs` uses it when the web
+  sources are absent. The user publishes `0.1.0` by hand; later releases publish from CI
+  with Trusted Publishing, switched on by the repo variable `CRATES_IO_PUBLISH`.
+- **mimalloc is the allocator on musl targets only.** musl's allocator is slow under
+  concurrent load.
+- **A PR CI workflow is added** (fmt, clippy, tests on three OSes, web tests, crate check).
+- **Installers put `serv` in `~/.local/bin`** (`$XDG_BIN_HOME` first), not `~/.cargo/bin`.
+- **Maintainer identity** in package metadata is the name and email on the repo's commits.
+- **Downstream jobs skip when their secret is missing**, so the first release needs only
+  the tap and bucket token. AUR and winget get their secrets after the user's first push
+  or PR.
+- **Planner's choices, not asked**: GitHub artifact attestations on; Scoop bucket repo
+  `codemonkey800/scoop-bucket`; winget id `codemonkey800.serv-cli`; binaries stripped;
+  no shell completions or man page.
+
+## Context
+- serv is a Rust (edition 2024, axum) static file server. `build.rs` builds the SolidJS
+  UI in `web/` with pnpm and Vite into `web/dist` (gitignored); `src/ui.rs` embeds it
+  with rust-embed. `SERV_SKIP_WEB_BUILD=1` skips that and embeds a placeholder page: use
+  it for every Rust-only build. A real UI build is
+  `pnpm --dir web install --frozen-lockfile && pnpm --dir web run build` (about 10 s).
+- The Cargo package becomes `serv-cli`; the binary and library crate stay `serv` (tests
+  do `use serv::…`). Repo: `github.com/codemonkey800/serv`, public. Tags are `v<version>`.
+- Layout: `Cargo.toml`, `build.rs`, `src/`, `tests/` (one file per area, harness in
+  `tests/common/mod.rs`), `web/`, `README.md`, `docs/`. New work goes in
+  `dist-workspace.toml`, `.github/`, `packaging/<channel>/` and `docs/releasing.md`.
+- Tests: `SERV_SKIP_WEB_BUILD=1 cargo test --locked -- --skip html_change_sends_reload`;
+  read each `test result:` line (306 pass at base). `html_change_sends_reload` in
+  `tests/livereload.rs` fails at base; leave it alone.
+- Host: Arch Linux x86_64, system Rust 1.100 (no rustup, no musl or cross targets),
+  Node 26, pnpm 12, Docker without sudo, `makepkg`, `gh` (logged in). No nix, dpkg, rpm.
+  Put downloaded tools in `target/tools/` (gitignored), never in `~/.cargo/bin`. dist:
+  `mkdir -p target/tools && curl -sSfL https://github.com/axodotdev/cargo-dist/releases/download/v0.34.0/cargo-dist-x86_64-unknown-linux-gnu.tar.xz | tar -xJ --strip-components=1 -C target/tools`,
+  then `target/tools/dist`.
+- Docker: mount the worktree read-only (`-v "$PWD":/src:ro`) and copy it inside the
+  container; a read-write mount leaves root-owned files. Use `--rm` and unique names.
+- Lint hand-written workflows:
+  `docker run --rm -v "$PWD":/repo:ro -w /repo rhysd/actionlint:latest <files>`.
+- Hard rule: never push, publish or open anything. No `git push`, `gh pr create`,
+  `gh release create|upload|edit|delete`, `gh repo create`, `gh secret|variable set`,
+  `gh workflow run`, `cargo publish` without `--dry-run`, `dist host`, or pushes to AUR,
+  the tap or the bucket. `gh` is for reading (`gh run view`, `gh release view|download`,
+  `gh api` GET). If a step needs one of these, stop and report it.
+- Fixed names. Assets: `serv-cli-<target>.tar.xz` for `x86_64-unknown-linux-musl`,
+  `aarch64-unknown-linux-musl`, `x86_64-apple-darwin`, `aarch64-apple-darwin`;
+  `serv-cli-<target>.zip` for `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`; a
+  `.sha256` beside each; `serv-cli-installer.sh`, `serv-cli-installer.ps1`,
+  `source.tar.gz`, `sha256.sum`; `serv-cli_<ver>-1_amd64.deb`, `serv-cli_<ver>-1_arm64.deb`,
+  `serv-cli-<ver>-1.x86_64.rpm`, `serv-cli-<ver>-1.aarch64.rpm`. Repos
+  `codemonkey800/homebrew-tap`, `codemonkey800/scoop-bucket`. winget id
+  `codemonkey800.serv-cli`. Secrets `HOMEBREW_TAP_TOKEN`, `SCOOP_BUCKET_TOKEN`,
+  `AUR_SSH_PRIVATE_KEY`, `WINGET_TOKEN`; variable `CRATES_IO_PUBLISH`.
+- Maintainer identity for package metadata: `git log -1 --format='%an <%ae>' main`.
+- These tools change often. Check current docs before relying on a flag or key from
+  memory, and say in `notes` what you checked.
+
+## Done means
+- Every file the task changed is in its `files` list, and the files its body names exist.
+- The three checks pass.
+- Every verification step the body names was run. The result's `notes` give each command
+  and its outcome, and list any step that could not be run as "not verified" with the
+  reason.
+- Hand-written workflow files pass actionlint, pin every action to a full commit SHA
+  with the version in a comment, set top-level `permissions` to the least they need, and
+  read secrets only through `secrets.*`.
+- Shell scripts start with `set -euo pipefail` and work from any directory.
+- Nothing was pushed, published or opened on GitHub, AUR or any registry, and no token
+  or private key is in the diff.
+
+## Planner notes
+- Base state, measured on `main` at `edce803`: `cargo fmt --check` and clippy with
+  `-D warnings` pass; `cargo test` runs 307 tests and one fails every time,
+  `html_change_sends_reload` (`tests/livereload.rs:233`, the first SSE event is the new
+  `pages` folder, not `pages/a.html`). The test check skips it. Web: 515 Vitest tests and
+  `tsc --noEmit` pass. A cold `cargo test` build takes about 2.5 minutes.
+- `web/dist` is 12 MB, 2.7 MB as a tar.gz, so the crate fits crates.io's 10 MB limit.
+- Verified with cargo 1.100: `package.include` pulls in a gitignored `web/dist`, but
+  cargo then reports those files as uncommitted and needs `--allow-dirty`. Hence
+  `packaging/crate.sh`, which checks `git status` itself.
+- dist 0.34.0 (2026-11-02) facts read from its own `release.yml` and config: the `host`
+  job downloads every artifact matching `artifacts-*` and passes all files to
+  `gh release create`, so a custom `global-artifacts-jobs` job that uploads
+  `artifacts-linux-packages` gets its files on the release. Custom publish jobs get
+  `plan` and `secrets: inherit`, run after `host`, and are skipped for prereleases.
+  `github-build-setup` injects steps after checkout in `build-local-artifacts`.
+- C dependencies that must build on every target: `aws-lc-sys` (cmake; NASM on x86_64
+  Windows, clang on aarch64 Windows), `zstd-sys`, `ring`, and `libmimalloc-sys` on musl.
+  The PR run is the first place the macOS, Windows and aarch64 builds are tried.
+- `gh` in agent sessions is authenticated with `repo` and `workflow` scopes, so the
+  no-push rule in Context is the only guard. `codemonkey800/homebrew-tap` and
+  `codemonkey800/scoop-bucket` did not exist on 2026-12-03.
+- Open point for T7: which workflow filename crates.io checks when `cargo publish` runs
+  in a reusable workflow called from `release.yml`. Not confirmed by search.
+- If T14 finds a defect in the released assets, the fix needs a `v0.1.1` tag: add an H
+  task for the user to push it, then rerun T14.
+- Not planned: fixing the livereload test, shell completions, man pages, code signing.
+
+### State when the planner's context was cleared (2026-12-03)
+- The plan pair is written, `nexus_plan_check` returned ok (24 tasks, 7 human, 2 phases),
+  and it is attached to draft run `nexus-run:e07ee7de-9db9-425c-a6ab-1cb7f38f457b`
+  (agent claude, model `fable`, effort high, parallel 3; those came from
+  `nexus_plan_new`, so the frontmatter sets no `model:`). The run is not started. The
+  user has the summary and has not replied. No open questions, no change requests.
+- The brief came from chat session `bb84d635-22c5-4d8f-872a-89bef67a3b87`; it holds
+  nothing beyond the brief itself.
+- The main checkout now has a `target/` build cache (gitignored). Nothing else changed.
+
+### Interview answers, verbatim where it matters
+- MSI: no. Chocolatey: no. AUR: both packages. Rehearsal: "Straight to v0.1.0" (the user
+  turned down an rc prerelease), then said yes to a draft-PR check before the tag.
+- crates.io later releases: CI via Trusted Publishing. musl allocator: mimalloc. PR CI:
+  yes. Installer path: `~/.local/bin`.
+- Maintainer identity: the user typed "my email" instead of picking an option. Read as
+  the name and email on the repo's git commits. Tasks read it from `git log`, so the
+  plan text carries no email. If the user meant something else, T1, T6, T8 and T10 are
+  the tasks that write it.
+
+### Why the plan is shaped this way
+- T4 creates stub workflows for all five custom jobs so T6 to T10 each own one workflow
+  file and never touch `dist-workspace.toml` or the generated `release.yml`. Otherwise
+  they would all serialize on those two files.
+- `Cargo.toml` is edited by T1, T2, T3, T4, T6 and T7, which the file lock runs one at a
+  time. T5, T8, T9, T10 and T11 fill the other slots.
+- `SERV_WEB_PREBUILT=1` exists so CI never ships the placeholder page:
+  `SERV_SKIP_WEB_BUILD=1` would silently embed it if the web build step were lost.
+  `build.rs` refuses any non-skip build whose `index.html` lacks
+  `/__serv/assets/immutable/`.
+- The `.deb`/`.rpm` job is a `global-artifacts-jobs` custom job, not post-announce, so
+  the packages are attached when the release is created and a failed smoke test stops
+  the release. Fallback if dist stops collecting `artifacts-*`: a post-announce job
+  that runs `gh release upload`.
+- Publish jobs skip when their secret is empty because the user wants to make the first
+  AUR push and winget PR by hand. crates.io uses the variable `CRATES_IO_PUBLISH`
+  because Trusted Publishing has no secret to test for. `publish-crates.yml` has no
+  `workflow_dispatch`: a direct run would present a different workflow filename.
+- The tag goes on the run branch head because Land happens at the end of the run. The
+  draft PR must stay unmerged; a squash merge would conflict with Land.
+- T17 flips `pr-run-mode` to `plan` after the release; `upload` is only there for H2.
+- The nix work is split: T11 proves the build in a sandbox with local source and fixes
+  `cargoHash` and the pnpm hash; T15 can only fill `src.hash` once the tag exists.
+- The source AUR package uses dist's `source.tar.gz` release asset (stable checksum),
+  not GitHub's generated tag archive.
+
+### Ruled out, and why
+- `packageManager` in `web/package.json`: pnpm would try to download that exact version,
+  which breaks the nix sandbox and offline AUR builds. CI pins pnpm 12 in the action.
+- Committing `web/dist`, or publishing with a bare `--allow-dirty`: see the crate script.
+- Swapping aws-lc for ring to ease cross builds: ring needs clang on aarch64 Windows too.
+- A Scoop "Excavator" workflow inside the bucket repo: agents can't push there, and one
+  bump mechanism (push from the release workflow) is simpler.
+- `rust-version` in `Cargo.toml`: no old toolchain here to prove the README's 1.85 claim.
+- Running the web tests in the plan's checks: no task edits `web/src`.
+
+### Unverified, for whoever steers
+- Runner names `ubuntu-24.04-arm` and `windows-11-arm`, and the exact
+  `[dist.github-custom-runners]` syntax in 0.34 (dist's own config uses a table form with
+  `runner =` or `container = { image, host }`). T4 must confirm with `dist plan`.
+- Whether dist runs custom global-artifacts jobs on PR runs in plan mode. T6 makes the
+  job tolerate it and T17 rechecks.
+- cargo-deb and cargo-generate-rpm key names and output file names with a musl target;
+  Komac flags and token type (search suggests a classic PAT with `public_repo`, and that
+  winget-releaser can only update an existing package); the nixpkgs pnpm fetcher
+  (`fetchPnpmDeps`, `pnpmConfigHook`, `fetcherVersion = 3` per a 2026 search).
+- Versions seen on crates.io on 2026-12-03: cargo-dist 0.34.0, cargo-deb 3.8.0,
+  cargo-generate-rpm 0.21.1, cargo-binstall 1.29.0. `serv-cli` was free there.
+
+### Steering hints
+- T13's fixes are unverified until H3's push. If H3 comes back as "request changes",
+  the R task should follow T13's rules (regenerate `release.yml`, never hand-edit).
+- A T14 defect marked "needs v0.1.1": add a task to bump `Cargo.toml` and `Cargo.lock`
+  to 0.1.1, an H task to push and tag, then set T14, T15 and T16 back to `todo` with
+  0.1.1 in their bodies. H4 must not be approved before T14 is clean.
+- If the user renames the tap or bucket repo at H1, update Context's fixed names and
+  the bodies of T4, T9, T12 and T14.
+
+## Log
+<!-- Written by Nexus: findings, review cycles, checkpoint verdicts, the final report,
+     the rollout record. Humans may add notes here too. -->
