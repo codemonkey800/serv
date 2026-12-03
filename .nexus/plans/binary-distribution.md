@@ -213,3 +213,16 @@ each first-time submission handed to the user.
 ## Log
 <!-- Written by Nexus: findings, review cycles, checkpoint verdicts, the final report,
      the rollout record. Humans may add notes here too. -->
+
+### 2026-12-03 · T1 · done
+Package is now `serv-cli`, with `[lib] name="serv"` and `[[bin]] name="serv"`. I added homepage, authors, keywords and categories. Authors is `Jeremy Asuncion <2176050+codemonkey800@users.noreply.github.com>`, from `git log -1 --format='%an <%ae>' main`. I did not add `rust-version`.
+`src/cli.rs` pins `#[command(name = "serv")]`, so `--version` still prints `serv 0.1.0` and not `serv-cli`. Later tasks can rely on that format.
+Tests added in `tests/cli.rs`: `package_is_named_serv_cli` and `binary_prints_version`. The second runs `CARGO_BIN_EXE_serv --version` and checks exit 0 and a first line starting with `serv ` and containing the package version.
+Verified:
+- `cargo metadata --no-deps --format-version 1`: package `serv-cli`, lib target `serv`, bin target `serv`.
+- `SERV_SKIP_WEB_BUILD=1 cargo build`: produces `target/debug/serv`.
+- `git diff Cargo.lock`: only the root package `name` line changed, and no dependency version moved.
+- `cargo fmt --check`: clean.
+- `SERV_SKIP_WEB_BUILD=1 cargo clippy --locked --all-targets -- -D warnings`: clean.
+- `SERV_SKIP_WEB_BUILD=1 cargo test --locked -- --skip html_change_sends_reload`: every `test result:` line is ok, 0 failed.
+- Not run: `cargo install --git …` with no package argument. The single package with a single bin is unchanged by the rename, so it should still work.

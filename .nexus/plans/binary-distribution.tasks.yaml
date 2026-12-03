@@ -10,7 +10,8 @@ phases:
           - Cargo.toml
           - Cargo.lock
           - tests/cli.rs
-        status: todo
+        status: done
+        commit: 017154cd4e5d638dc64e47490a1b7b4f569feb46
         body: |-
           Rename the Cargo package to `serv-cli`. The binary and the library crate stay `serv`.
 
