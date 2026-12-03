@@ -1,0 +1,585 @@
+import { fireEvent, render, screen } from '@solidjs/testing-library';
+import { flush } from 'solid-js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { listings } from '../api/cache';
+import type { Entry, Listing } from '../api/types';
+import { Browser } from '../browser';
+import { setView } from '../browser/order';
+import { selection } from '../browser/selection';
+import { entry, fakeLayout, go, INFO, listing, press, resetAll, settle, stubServer } from '../browser/testutil';
+import { ToastHost } from '../lib/toast';
+import { WriteLayer } from '.';
+import type { SendRequest, Transfer } from './uploads';
+
+const D = '/d/';
+let restoreLayout: () => void;
+beforeEach(() => {
+  resetAll();
+  restoreLayout = fakeLayout();
+});
+afterEach(() => {
+  restoreLayout();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+interface WriteCall {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  body: Record<string, unknown>;
+}
+
+/**
+ * A fake server with a mutable folder. Write routes apply to it; everything else goes to the
+ * browser's stub. `fail` makes the next write answer with that status and message.
+ */
+function server(initial: Entry[], opts: { writable?: boolean; maxUpload?: number | null } = {}) {
+  const state = { entries: [...initial], fail: null as null | { status: number; error: string; message: string } };
+  const lists: Record<string, Listing> = {};
+  const sync = () => (lists[D] = listing(D, state.entries));
+  sync();
+  const base = stubServer({
+    info: { ...INFO, writable: opts.writable ?? true, maxUpload: opts.maxUpload ?? null },
+    lists,
+    size: () => ({ bytes: 5 * 1024 * 1024, files: 12, partial: false }),
+  });
+  const writes: WriteCall[] = [];
+  const json = (b: unknown, status = 200) =>
+    new Response(JSON.stringify(b), { status, headers: { 'Content-Type': 'application/json' } });
+  const fn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (!url.startsWith('/__serv/api/fs/')) {
+      sync();
+      return base(input, init);
+    }
+    const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+    writes.push({ url, method: init?.method ?? 'GET', headers: { ...(init?.headers as Record<string, string>) }, body });
+    if (state.fail) {
+      const f = state.fail;
+      state.fail = null;
+      return json({ error: f.error, message: f.message }, f.status);
+    }
+    const target = decodeURIComponent(String(body.path));
+    if (url.endsWith('/mkdir')) {
+      const e = entry(target, String(body.name), 'directory');
+      state.entries.push(e);
+      return json(e);
+    }
+    if (url.endsWith('/rename')) {
+      const old = state.entries.find((e) => e.path === target)!;
+      const e = entry(D, String(body.newName), old.kind, { isDir: old.isDir });
+      if (old.isDir) e.path = D + body.newName + '/';
+      state.entries = state.entries.map((x) => (x === old ? e : x));
+      return json(e);
+    }
+    if (url.endsWith('/delete')) {
+      state.entries = state.entries.filter((e) => e.path !== target);
+      return json({ ok: true });
+    }
+    return json({ error: 'not_found', message: 'not found' }, 404);
+  });
+  vi.stubGlobal('fetch', fn);
+  return { state, writes, fn };
+}
+
+const files = () => [
+  entry(D, 'a.txt', 'text', { size: 10 }),
+  entry(D, 'b.txt', 'text', { size: 20 }),
+  entry(D, 'c.txt', 'text', { size: 30 }),
+  entry(D, 'sub', 'directory'),
+];
+
+/** A manual upload sender, so tests control each request. */
+function sender() {
+  const calls: { req: SendRequest; reply: (s: number, b?: unknown) => void; aborted: boolean }[] = [];
+  const send = vi.fn((req: SendRequest): Transfer => {
+    let ok!: (r: { status: number; body: string }) => void;
+    const done = new Promise<{ status: number; body: string }>((r) => (ok = r));
+    const c = {
+      req,
+      aborted: false,
+      reply: (s: number, b: unknown = {}) => ok({ status: s, body: JSON.stringify(b) }),
+    };
+    calls.push(c);
+    return {
+      abort: () => {
+        c.aborted = true;
+        ok({ status: -1, body: '' });
+      },
+      done,
+    };
+  });
+  return { send, calls };
+}
+
+async function mount(entries: Entry[] = files(), opts: Parameters<typeof server>[1] = {}, send = sender().send) {
+  const s = server(entries, opts);
+  go(D);
+  const r = render(() => (
+    <div class="app">
+      <Browser />
+      <WriteLayer send={send} />
+      <ToastHost />
+    </div>
+  ));
+  await settle();
+  return { ...r, ...s };
+}
+
+const names = (c: HTMLElement) => [...c.querySelectorAll('[role=option]')].map((r) => r.getAttribute('data-path'));
+const toasts = () => [...document.querySelectorAll('.toast')].map((t) => t.textContent);
+
+describe('write layer gating', () => {
+  it('renders nothing when the server is not writable', async () => {
+    const { container } = await mount(files(), { writable: false });
+    expect(container.querySelector('[data-write]')).toBeNull();
+    expect(container.querySelector('.c-acts')).toBeNull();
+    expect(container.querySelector('.scroll.w')).toBeNull();
+    press('N', { shiftKey: true });
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('adds buttons and row actions when writable', async () => {
+    const { container } = await mount();
+    expect(container.querySelector('[data-write]')).not.toBeNull();
+    expect(screen.getByRole('button', { name: /New folder/ })).toBeInTheDocument();
+    expect(container.querySelectorAll('.c-acts')).toHaveLength(4);
+    expect(container.querySelector('.scroll.w')).not.toBeNull();
+  });
+});
+
+describe('new folder', () => {
+  it('opens from the button, validates, creates, refreshes and selects', async () => {
+    const { container, writes } = await mount();
+    fireEvent.click(screen.getByRole('button', { name: /New folder/ }));
+    flush();
+    const input = screen.getByLabelText('Folder name') as HTMLInputElement;
+    expect(input.value).toBe('New folder');
+    const create = screen.getByRole('button', { name: 'Create folder' });
+
+    fireEvent.input(input, { target: { value: 'sub' } });
+    flush();
+    expect(screen.getByText('An item named “sub” already exists here.')).toBeInTheDocument();
+    expect(create).toBeDisabled();
+    fireEvent.input(input, { target: { value: 'a/b' } });
+    flush();
+    expect(create).toBeDisabled();
+
+    fireEvent.input(input, { target: { value: 'new one' } });
+    flush();
+    expect(create).not.toBeDisabled();
+    fireEvent.submit(input.closest('form')!);
+    await settle();
+    expect(writes).toHaveLength(1);
+    expect(writes[0]).toMatchObject({ method: 'POST', body: { path: '/d/', name: 'new one' } });
+    expect(writes[0].headers['X-Serv-Write']).toBe('1');
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(names(container)).toContain('/d/new one/');
+    expect(selection()).toBe('/d/new one/');
+  });
+
+  it('opens with Shift+N and closes with Escape', async () => {
+    await mount();
+    press('N', { shiftKey: true });
+    expect(screen.getByRole('dialog', { name: 'New folder' })).toBeInTheDocument();
+    press('Escape');
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('shows the server message as a toast and keeps the dialog open', async () => {
+    const { state } = await mount();
+    press('N', { shiftKey: true });
+    state.fail = { status: 403, error: 'forbidden', message: 'dotfiles are disabled' };
+    fireEvent.input(screen.getByLabelText('Folder name'), { target: { value: '.hidden' } });
+    flush();
+    fireEvent.submit(screen.getByRole('dialog'));
+    await settle();
+    expect(toasts().some((t) => t?.includes('dotfiles are disabled'))).toBe(true);
+    expect(screen.getByRole('dialog')).toHaveTextContent('dotfiles are disabled');
+  });
+
+  it('percent-encodes the folder path in the body', async () => {
+    const s = server([]);
+    const lists = { '/a b/': listing('/a b/', []) };
+    const base = stubServer({ info: { ...INFO, writable: true }, lists });
+    const fn = vi.fn(async (u: RequestInfo | URL, init?: RequestInit) =>
+      String(u).startsWith('/__serv/api/fs/')
+        ? new Response(JSON.stringify(entry('/a b/', 'x', 'directory')), { status: 200 })
+        : base(u, init),
+    );
+    vi.stubGlobal('fetch', fn);
+    void s;
+    go('/a%20b/');
+    render(() => (
+      <div class="app">
+        <Browser />
+        <WriteLayer />
+      </div>
+    ));
+    await settle();
+    press('N', { shiftKey: true });
+    fireEvent.submit(screen.getByRole('dialog'));
+    await settle();
+    const call = fn.mock.calls.find((c) => String(c[0]).endsWith('/mkdir'))!;
+    expect(JSON.parse(String(call[1]?.body))).toEqual({ path: '/a%20b/', name: 'New folder' });
+  });
+});
+
+describe('rename', () => {
+  it('F2 edits inline in the list; Enter commits and keeps it selected', async () => {
+    const { container, writes } = await mount();
+    press('j');
+    press('j');
+    expect(selection()).toBe('/d/a.txt');
+    press('F2');
+    const input = screen.getByLabelText('Rename a.txt') as HTMLInputElement;
+    expect(input.closest('.row')?.getAttribute('data-path')).toBe('/d/a.txt');
+    expect(document.activeElement).toBe(input);
+    expect([input.selectionStart, input.selectionEnd]).toEqual([0, 1]);
+    // Browser shortcuts don't fire while typing.
+    fireEvent.keyDown(input, { key: 'j' });
+    expect(selection()).toBe('/d/a.txt');
+    input.value = 'z.txt';
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await settle();
+    expect(writes[0].body).toEqual({ path: '/d/a.txt', newName: 'z.txt' });
+    expect(writes[0].headers['X-Serv-Write']).toBe('1');
+    expect(container.querySelector('.ren')).toBeNull();
+    expect(names(container)).toContain('/d/z.txt');
+    expect(selection()).toBe('/d/z.txt');
+  });
+
+  it('Esc cancels an inline rename without a request', async () => {
+    const { container, writes } = await mount();
+    press('j');
+    press('j');
+    press('F2');
+    const input = screen.getByLabelText('Rename a.txt') as HTMLInputElement;
+    input.value = 'zzz';
+    fireEvent.keyDown(input, { key: 'Escape' });
+    await settle();
+    expect(container.querySelector('.ren')).toBeNull();
+    expect(writes).toHaveLength(0);
+  });
+
+  it('rejects a taken name inline without a request', async () => {
+    const { writes } = await mount();
+    press('j');
+    press('j');
+    press('F2');
+    const input = screen.getByLabelText('Rename a.txt') as HTMLInputElement;
+    input.value = 'b.txt';
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await settle();
+    expect(writes).toHaveLength(0);
+    expect(input.getAttribute('aria-invalid')).toBe('true');
+    expect(toasts().some((t) => t?.includes('already exists'))).toBe(true);
+  });
+
+  it('the row button starts the inline edit', async () => {
+    const { container } = await mount();
+    const row = container.querySelector('[data-path="/d/b.txt"]')!;
+    fireEvent.click(row.querySelector('[aria-label=Rename]')!);
+    flush();
+    expect(screen.getByLabelText('Rename b.txt')).toBeInTheDocument();
+  });
+
+  it('uses a dialog in the grid view', async () => {
+    const { writes } = await mount();
+    setView('grid');
+    flush();
+    press('ArrowRight');
+    press('ArrowRight');
+    expect(selection()).toBe('/d/a.txt');
+    press('F2');
+    const dlg = screen.getByRole('dialog', { name: 'Rename' });
+    const input = screen.getByLabelText('New name') as HTMLInputElement;
+    expect(input.value).toBe('a.txt');
+    fireEvent.input(input, { target: { value: 'q.txt' } });
+    flush();
+    fireEvent.submit(dlg);
+    await settle();
+    expect(writes[0].body).toEqual({ path: '/d/a.txt', newName: 'q.txt' });
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(selection()).toBe('/d/q.txt');
+  });
+
+  it('opens from the row context menu', async () => {
+    const { container } = await mount();
+    const row = container.querySelector('[data-path="/d/c.txt"]')!;
+    fireEvent.contextMenu(row, { clientX: 20, clientY: 30 });
+    flush();
+    expect(selection()).toBe('/d/c.txt');
+    const menu = screen.getByRole('menu');
+    fireEvent.click(screen.getByRole('menuitem', { name: /Rename/ }));
+    flush();
+    expect(menu.isConnected).toBe(false);
+    expect(screen.getByLabelText('Rename c.txt')).toBeInTheDocument();
+  });
+});
+
+describe('delete', () => {
+  it('Delete asks, names the item, says it is permanent, then deletes and selects the next', async () => {
+    const { container, writes } = await mount();
+    press('j');
+    press('j');
+    expect(selection()).toBe('/d/a.txt');
+    press('Delete');
+    const dlg = screen.getByRole('alertdialog');
+    expect(dlg).toHaveTextContent('Delete “a.txt” permanently?');
+    expect(dlg).toHaveTextContent("This can't be undone.");
+    expect(writes).toHaveLength(0);
+    fireEvent.click(screen.getByRole('button', { name: /Delete permanently/ }));
+    await settle();
+    expect(writes[0].body).toEqual({ path: '/d/a.txt', recursive: false });
+    expect(writes[0].headers['X-Serv-Write']).toBe('1');
+    expect(names(container)).not.toContain('/d/a.txt');
+    expect(selection()).toBe('/d/b.txt');
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+  });
+
+  it('⌘⌫ opens it too, and Keep cancels', async () => {
+    const { writes } = await mount();
+    press('j');
+    press('Backspace', { metaKey: true });
+    expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /^Keep/ }));
+    flush();
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(writes).toHaveLength(0);
+  });
+
+  it('a folder shows its computed size first, then deletes recursively', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const { fn, writes } = await mount();
+    const real = fn.getMockImplementation()!;
+    fn.mockImplementation(async (u, init) => {
+      if (String(u).startsWith('/__serv/api/size')) await gate;
+      return real(u, init);
+    });
+    // Folders sort first: the first row is sub/.
+    press('j');
+    expect(selection()).toBe('/d/sub/');
+    press('Delete');
+    const del = screen.getByRole('button', { name: /Delete permanently/ });
+    expect(del).toBeDisabled();
+    expect(screen.getByRole('alertdialog')).toHaveTextContent('Delete “sub” permanently?');
+    release();
+    await settle();
+    expect(screen.getByRole('alertdialog')).toHaveTextContent('5.0 MB · 12 files');
+    expect(del).not.toBeDisabled();
+    fireEvent.click(del);
+    await settle();
+    expect(writes[0].body).toEqual({ path: '/d/sub/', recursive: true });
+  });
+
+  it('the last entry deleted leaves the previous one selected', async () => {
+    const { container } = await mount();
+    press('G', { shiftKey: true });
+    expect(selection()).toBe('/d/c.txt');
+    const row = container.querySelector('[data-path="/d/c.txt"]')!;
+    fireEvent.click(row.querySelector('[aria-label=Delete]')!);
+    flush();
+    fireEvent.click(screen.getByRole('button', { name: /Delete permanently/ }));
+    await settle();
+    expect(selection()).toBe('/d/b.txt');
+  });
+
+  it('a server error shows as a toast', async () => {
+    const { state } = await mount();
+    press('j');
+    press('j');
+    press('Delete');
+    state.fail = { status: 409, error: 'conflict', message: "the folder isn't empty" };
+    fireEvent.click(screen.getByRole('button', { name: /Delete permanently/ }));
+    await settle();
+    expect(toasts().some((t) => t?.includes("the folder isn't empty"))).toBe(true);
+  });
+});
+
+describe('cache invalidation', () => {
+  async function setup() {
+    const r = await mount();
+    const listCount = () => r.fn.mock.calls.filter((c) => String(c[0]).startsWith('/__serv/api/list')).length;
+    const inv = vi.spyOn(listings, 'invalidate');
+    const clear = vi.spyOn(listings, 'clear');
+    return { ...r, listCount, inv, clear, before: listCount() };
+  }
+
+  it('after mkdir: drops the folder listing and refetches it', async () => {
+    const { listCount, inv, before } = await setup();
+    press('N', { shiftKey: true });
+    fireEvent.submit(screen.getByRole('dialog'));
+    await settle();
+    expect(inv).toHaveBeenCalledWith('/d/');
+    expect(listCount()).toBe(before + 1);
+    expect(listings.get('/d/')?.entries.some((e) => e.name === 'New folder')).toBe(true);
+  });
+
+  it('after renaming a file: drops the folder listing and refetches it', async () => {
+    const { listCount, inv, before } = await setup();
+    press('j');
+    press('j');
+    press('F2');
+    const input = document.querySelector('.ren input') as HTMLInputElement;
+    input.value = 'renamed.txt';
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await settle();
+    expect(inv).toHaveBeenCalledWith('/d/');
+    expect(listCount()).toBe(before + 1);
+    expect(listings.get('/d/')?.entries.some((e) => e.name === 'renamed.txt')).toBe(true);
+  });
+
+  it('after deleting a folder: drops every listing, since its subtree is gone', async () => {
+    const { listCount, clear, before } = await setup();
+    listings.set('/d/sub/', false, listing('/d/sub/', []));
+    press('j');
+    press('Delete');
+    await settle();
+    fireEvent.click(screen.getByRole('button', { name: /Delete permanently/ }));
+    await settle();
+    expect(clear).toHaveBeenCalled();
+    expect(listings.get('/d/sub/')).toBeUndefined();
+    expect(listCount()).toBe(before + 1);
+  });
+});
+
+describe('uploads', () => {
+  function dragEvent(type: string, items: unknown[] = []) {
+    const ev = new Event(type, { bubbles: true, cancelable: true }) as DragEvent;
+    const dt = {
+      types: ['Files'],
+      items: items.map((e) => ({ kind: 'file', webkitGetAsEntry: () => e })),
+      files: [],
+      dropEffect: 'none',
+    };
+    Object.defineProperty(ev, 'dataTransfer', { value: dt });
+    return ev;
+  }
+  const fileEntry = (name: string) => ({
+    isFile: true,
+    isDirectory: false,
+    name,
+    file: (ok: (f: File) => void) => ok(new File([name], name)),
+  });
+  const dirEntry = (name: string, kids: unknown[]) => ({
+    isFile: false,
+    isDirectory: true,
+    name,
+    createReader: () => {
+      let done = false;
+      return { readEntries: (ok: (l: unknown[]) => void) => ok(done ? [] : ((done = true), kids)) };
+    },
+  });
+
+  it('shows the drop overlay while dragging files and uploads a dropped folder', async () => {
+    const { send, calls } = sender();
+    const { container } = await mount(files(), {}, send);
+    const root = container.querySelector('[data-browser]')!;
+    root.dispatchEvent(dragEvent('dragenter', [{}, {}]));
+    flush();
+    const overlay = container.querySelector('[data-drop]')!;
+    expect(overlay).toHaveTextContent('Drop to upload');
+    expect(overlay).toHaveTextContent('/d/');
+    expect(overlay).toHaveTextContent('2 items');
+    root.dispatchEvent(dragEvent('dragleave'));
+    flush();
+    expect(container.querySelector('[data-drop]')).toBeNull();
+
+    root.dispatchEvent(dragEvent('dragenter'));
+    const drop = dragEvent('drop', [dirEntry('trip', [fileEntry('a.jpg'), dirEntry('day', [fileEntry('b.jpg')])]), fileEntry('x.md')]);
+    root.dispatchEvent(drop);
+    expect(drop.defaultPrevented).toBe(true);
+    await settle();
+    expect(container.querySelector('[data-drop]')).toBeNull();
+    expect(calls.map((c) => [c.req.dir, c.req.name])).toEqual([
+      ['/d/', 'trip/a.jpg'],
+      ['/d/', 'trip/day/b.jpg'],
+      ['/d/', 'x.md'],
+    ]);
+    const panel = screen.getByRole('region', { name: 'Uploads' });
+    expect(panel).toHaveTextContent('Uploading');
+    expect(panel.querySelectorAll('.q-i')).toHaveLength(3);
+  });
+
+  it('the picker queues files, a finished upload refreshes the folder, and cancel works', async () => {
+    const { send, calls } = sender();
+    const { container, state, fn } = await mount(files(), {}, send);
+    const input = container.querySelector('[data-upload-input]') as HTMLInputElement;
+    const f = [new File(['1'], 'n1.txt'), new File(['2'], 'n2.txt'), new File(['3'], 'n3.txt'), new File(['4'], 'n4.txt')];
+    Object.defineProperty(input, 'files', { value: f, configurable: true });
+    fireEvent.change(input);
+    flush();
+    expect(calls).toHaveLength(3);
+    const panel = screen.getByRole('region', { name: 'Uploads' });
+    expect(panel.querySelector('[data-status=waiting]')).toHaveTextContent('n4.txt');
+
+    const lists = () => fn.mock.calls.filter((c) => String(c[0]).startsWith('/__serv/api/list')).length;
+    const before = lists();
+    state.entries.push(entry(D, 'n1.txt'));
+    calls[0].reply(200, entry(D, 'n1.txt'));
+    await settle();
+    expect(lists()).toBe(before + 1);
+    expect(names(container)).toContain('/d/n1.txt');
+    expect(panel.querySelector('[data-status=done]')).toHaveTextContent('Done');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel upload of n2.txt' }));
+    flush();
+    expect(calls[1].aborted).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel all' }));
+    await settle();
+    expect(calls.filter((c) => c.aborted)).toHaveLength(calls.length - 1);
+    expect(panel).toHaveTextContent('Uploaded 1 of 4');
+  });
+
+  async function conflict() {
+    const { send, calls } = sender();
+    const r = await mount(files(), {}, send);
+    const input = r.container.querySelector('[data-upload-input]') as HTMLInputElement;
+    Object.defineProperty(input, 'files', { value: [new File(['x'], 'a.txt')], configurable: true });
+    fireEvent.change(input);
+    flush();
+    calls[0].reply(409, { error: 'conflict', message: 'exists' });
+    await settle();
+    return { ...r, calls };
+  }
+
+  it('a 409 asks; Overwrite resends with overwrite', async () => {
+    const { calls } = await conflict();
+    expect(screen.getByRole('alertdialog')).toHaveTextContent('“a.txt” already exists');
+    fireEvent.click(screen.getByRole('button', { name: 'Overwrite' }));
+    flush();
+    expect(calls[1].req).toMatchObject({ name: 'a.txt', overwrite: true });
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+  });
+
+  it('Keep both retries as a numbered copy', async () => {
+    const { calls } = await conflict();
+    fireEvent.click(screen.getByRole('button', { name: 'Keep both' }));
+    flush();
+    expect(calls[1].req).toMatchObject({ name: 'a (1).txt', overwrite: false });
+  });
+
+  it('Skip, or Escape, sends nothing more', async () => {
+    const { calls } = await conflict();
+    press('Escape');
+    await settle();
+    expect(calls).toHaveLength(1);
+    expect(screen.getByRole('region', { name: 'Uploads' })).toHaveTextContent('Skipped');
+  });
+
+  it('a 413 shows the max upload size', async () => {
+    const { send, calls } = sender();
+    const { container } = await mount(files(), { maxUpload: 1024 * 1024 }, send);
+    const input = container.querySelector('[data-upload-input]') as HTMLInputElement;
+    Object.defineProperty(input, 'files', { value: [new File(['x'], 'big.bin')], configurable: true });
+    fireEvent.change(input);
+    flush();
+    calls[0].reply(413, { error: 'too_large', message: 'too large' });
+    await settle();
+    expect(screen.getByRole('region', { name: 'Uploads' })).toHaveTextContent('The upload limit is 1.0 MB');
+    expect(toasts().some((t) => t?.includes('The upload limit is 1.0 MB'))).toBe(true);
+  });
+});

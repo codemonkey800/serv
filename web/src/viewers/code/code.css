@@ -1,0 +1,29 @@
+/* Code and text viewer, from docs/design/mockups/viewers.html (#code). */
+.cv{flex:1;min-height:0;display:flex;flex-direction:column;position:relative;background:var(--c-code-bg)}
+.cv .dtool{display:flex;align-items:center;gap:var(--s-2);padding:8px var(--s-4);background:var(--c-bg);border-bottom:1px solid var(--c-border);flex-wrap:wrap;position:sticky;top:0;z-index:4}
+.cv .dtool .sp,.cv .rangebar .sp{flex:1}
+.cv .dtool .meta{font:var(--fw-regular) var(--fs-xs) var(--font-mono);color:var(--c-text-3)}
+.cv .chip{height:26px;padding:0 10px;border-radius:var(--r-sm);border:1px solid var(--c-border);background:var(--c-surface-2);font-size:var(--fs-xs);display:inline-flex;gap:6px;align-items:center;white-space:nowrap;color:var(--c-text-2);flex:none}
+.cv .rangebar{display:flex;align-items:center;gap:var(--s-3);padding:6px var(--s-4);background:var(--c-accent-soft);border-bottom:1px solid var(--c-border);font-size:var(--fs-sm)}
+.cv .rangebar b{font:var(--fw-medium) var(--fs-sm) var(--font-mono)}
+.cv .rangebar .btn{height:26px;padding:0 10px}
+.cv .note{display:flex;align-items:center;gap:var(--s-2);padding:8px var(--s-4);font-size:var(--fs-xs);color:var(--c-text-2);background:var(--c-surface-2);border-bottom:1px solid var(--c-border)}
+.cv .note a{color:var(--c-accent)}
+.cv .code{flex:1;background:var(--c-code-bg);font:var(--fw-regular) var(--fs-sm)/1.7 var(--font-mono);padding:var(--s-3) 0;overflow:auto;min-height:0;color:var(--c-text);scrollbar-width:thin}
+.cv .code.virt{padding:0}
+.cv .vrows{position:relative;min-width:max-content}
+.cv .vrows .cl{position:absolute;top:0;left:0;min-width:100%}
+.cv .cl{display:grid;grid-template-columns:var(--gw,64px) 1fr;min-width:max-content}
+.cv .cl .ln{text-align:right;padding-right:var(--s-4);color:var(--c-text-3);user-select:none;box-shadow:inset 2px 0 0 transparent;transition:color var(--dur-fast)}
+.cv .cl pre{font:inherit;margin:0;white-space:pre;padding-right:var(--s-5);min-height:1.7em}
+.cv .cl.hi{background:var(--c-accent-soft)}
+.cv .cl.hi .ln{color:var(--c-text);box-shadow:inset 2px 0 0 var(--c-accent)}
+.cv .cl .ln:hover{color:var(--c-accent);cursor:pointer}
+.cv.wrap .cl{min-width:0}
+.cv.wrap .vrows{min-width:0}
+.cv.wrap .vrows .cl{right:0}
+.cv.wrap .cl pre{white-space:pre-wrap;overflow-wrap:anywhere}
+@container (max-width:700px){
+  .cv .dtool{padding:8px var(--s-3)}
+  .cv .rangebar{padding:6px var(--s-3)}
+}

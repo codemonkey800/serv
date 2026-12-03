@@ -1,0 +1,622 @@
+//! Recursive fuzzy search index and folder sizes.
+//!
+//! The index is built lazily on the first query, in a blocking task, and rebuilt in the
+//! background when a query arrives after it went stale. Queries score every entry with
+//! `nucleo-matcher` on a blocking thread and keep the best `limit` with a bounded heap.
+
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use lru::LruCache;
+use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo_matcher::{Matcher, Utf32Str};
+use serde::Serialize;
+use tokio::sync::{Semaphore, watch};
+
+use crate::config::Config;
+use crate::kind::{self, Kind};
+use crate::safe_path::{self, PathError, ResolveOpts, Root};
+
+/// Most entries the index holds. Past this the index is cut short and reports `truncated`.
+pub const MAX_ENTRIES: usize = 1_000_000;
+/// Default and maximum `limit` for a query.
+pub const DEFAULT_LIMIT: usize = 100;
+pub const MAX_LIMIT: usize = 1000;
+/// How long the first query waits for the initial build before answering `indexing: true`.
+pub const FIRST_QUERY_WAIT: Duration = Duration::from_millis(300);
+/// How long a folder size stays cached.
+pub const SIZE_TTL: Duration = Duration::from_secs(30);
+/// Most folder size walks running at once.
+pub const MAX_SIZE_WALKS: usize = 2;
+const SIZE_CACHE_ENTRIES: usize = 4096;
+
+/// One indexed file or folder.
+#[derive(Debug, Clone)]
+pub struct IndexEntry {
+    /// Root-relative path with a leading `/`, and a trailing `/` for folders.
+    pub path: String,
+    /// Byte range of the name within `path`.
+    name_start: usize,
+    name_end: usize,
+    /// Char offset of the name within `path`, for match indices.
+    name_char_start: u32,
+    pub is_dir: bool,
+    pub kind: Kind,
+    /// True when any segment is a dotfile.
+    pub hidden: bool,
+}
+
+impl IndexEntry {
+    pub fn name(&self) -> &str {
+        &self.path[self.name_start..self.name_end]
+    }
+}
+
+/// A snapshot of every path under the root.
+#[derive(Debug, Default)]
+pub struct Index {
+    pub entries: Vec<IndexEntry>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct IndexOpts {
+    /// Include dotfiles (false with `--no-dotfiles`).
+    pub dotfiles: bool,
+    pub follow_external_symlinks: bool,
+    pub max_entries: usize,
+}
+
+/// Walks `root` (canonical) and collects every entry under it. Symlinks are never descended;
+/// ones whose target leaves the root are dropped unless `follow_external_symlinks`, and
+/// broken ones are dropped. Non-UTF-8 names are skipped.
+pub fn build_index(root: &Path, opts: IndexOpts) -> Index {
+    let mut walk = ignore::WalkBuilder::new(root);
+    walk.standard_filters(false)
+        .hidden(!opts.dotfiles)
+        .follow_links(false)
+        .sort_by_file_name(|a, b| a.cmp(b));
+    let mut index = Index::default();
+    for result in walk.build() {
+        let Ok(entry) = result else { continue };
+        if entry.depth() == 0 {
+            continue;
+        }
+        let Some(file_type) = entry.file_type() else {
+            continue;
+        };
+        let is_dir = if file_type.is_symlink() {
+            let Ok(canon) = std::fs::canonicalize(entry.path()) else {
+                continue;
+            };
+            if !canon.starts_with(root) && !opts.follow_external_symlinks {
+                continue;
+            }
+            match std::fs::metadata(&canon) {
+                Ok(m) => m.is_dir(),
+                Err(_) => continue,
+            }
+        } else {
+            file_type.is_dir()
+        };
+        let Some(entry) = make_entry(root, entry.path(), is_dir) else {
+            continue;
+        };
+        if index.entries.len() >= opts.max_entries {
+            index.truncated = true;
+            break;
+        }
+        index.entries.push(entry);
+    }
+    index
+}
+
+fn make_entry(root: &Path, path: &Path, is_dir: bool) -> Option<IndexEntry> {
+    let rel = path.strip_prefix(root).ok()?;
+    let mut out = String::from("/");
+    let mut hidden = false;
+    let mut name_start = 1;
+    for (i, comp) in rel.components().enumerate() {
+        let seg = comp.as_os_str().to_str()?;
+        if i > 0 {
+            out.push('/');
+        }
+        name_start = out.len();
+        hidden |= seg.starts_with('.');
+        out.push_str(seg);
+    }
+    let name_end = out.len();
+    if name_end == name_start {
+        return None;
+    }
+    let name = &out[name_start..name_end];
+    let kind = kind::classify(name, is_dir);
+    let name_char_start = out[..name_start].chars().count() as u32;
+    if is_dir {
+        out.push('/');
+    }
+    Some(IndexEntry {
+        path: out,
+        name_start,
+        name_end,
+        name_char_start,
+        is_dir,
+        kind,
+        hidden,
+    })
+}
+
+/// Query parameters, already decoded except `path`.
+#[derive(Debug, Clone, Default)]
+pub struct SearchQuery {
+    pub q: String,
+    /// Percent-encoded folder to scope results to, as accepted by [`safe_path::resolve`].
+    pub path: Option<String>,
+    pub limit: Option<usize>,
+    pub hidden: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchHit {
+    pub path: String,
+    pub name: String,
+    pub kind: Kind,
+    pub is_dir: bool,
+    pub score: u32,
+    /// Char positions within `path` that matched, sorted.
+    pub indices: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct SearchResponse {
+    pub results: Vec<SearchHit>,
+    pub truncated: bool,
+    pub indexing: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum QueryError {
+    #[error("q is required")]
+    EmptyQuery,
+    #[error("path must be a folder")]
+    NotAFolder,
+    #[error(transparent)]
+    Path(#[from] PathError),
+    #[error("search failed")]
+    Internal,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+pub struct SizeResponse {
+    pub bytes: u64,
+    pub files: u64,
+    pub partial: bool,
+}
+
+#[derive(Default)]
+struct IndexState {
+    index: Option<Arc<Index>>,
+    built_at: Option<Instant>,
+    /// Set while a build runs; flips to `true` when it finishes.
+    building: Option<watch::Receiver<bool>>,
+}
+
+pub struct Search {
+    index_opts: IndexOpts,
+    dotfiles: bool,
+    resolve_opts: ResolveOpts,
+    stale_after: Duration,
+    first_wait: Duration,
+    size_deadline: Duration,
+    state: Arc<Mutex<IndexState>>,
+    sizes: Mutex<LruCache<PathBuf, (Instant, SizeResponse)>>,
+    size_walks: Semaphore,
+}
+
+impl std::fmt::Debug for Search {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Search").finish_non_exhaustive()
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Search {
+    pub fn new(config: &Config) -> Search {
+        Search {
+            index_opts: IndexOpts {
+                dotfiles: config.dotfiles,
+                follow_external_symlinks: config.follow_external_symlinks,
+                max_entries: MAX_ENTRIES,
+            },
+            dotfiles: config.dotfiles,
+            resolve_opts: config.resolve_opts(),
+            stale_after: config.search_stale_after,
+            first_wait: FIRST_QUERY_WAIT,
+            size_deadline: config.size_deadline,
+            state: Arc::default(),
+            sizes: Mutex::new(LruCache::new(
+                NonZeroUsize::new(SIZE_CACHE_ENTRIES).unwrap_or(NonZeroUsize::MIN),
+            )),
+            size_walks: Semaphore::new(MAX_SIZE_WALKS),
+        }
+    }
+
+    /// Test hook: cap the index at `n` entries.
+    pub fn with_max_entries(mut self, n: usize) -> Search {
+        self.index_opts.max_entries = n;
+        self
+    }
+
+    /// Test hook: how long a query with no index yet waits for the build.
+    pub fn with_first_wait(mut self, wait: Duration) -> Search {
+        self.first_wait = wait;
+        self
+    }
+
+    /// Test hook: the folder size deadline.
+    pub fn with_size_deadline(mut self, deadline: Duration) -> Search {
+        self.size_deadline = deadline;
+        self
+    }
+
+    /// Starts a build unless one is running. Call with the state locked.
+    fn start_build(&self, st: &mut IndexState, root: &Root) {
+        if st.building.is_some() {
+            return;
+        }
+        let (tx, rx) = watch::channel(false);
+        st.building = Some(rx);
+        let state = Arc::clone(&self.state);
+        let root = root.canon.clone();
+        let opts = self.index_opts;
+        tokio::spawn(async move {
+            let built = tokio::task::spawn_blocking(move || build_index(&root, opts)).await;
+            {
+                let mut st = lock(&state);
+                match built {
+                    Ok(index) => {
+                        st.index = Some(Arc::new(index));
+                        st.built_at = Some(Instant::now());
+                    }
+                    Err(e) => tracing::warn!("search index build failed: {e}"),
+                }
+                st.building = None;
+            }
+            tx.send_replace(true);
+        });
+    }
+
+    /// The current index, starting a build when there is none or it went stale. Without an
+    /// index, returns the receiver of the running build.
+    fn current(&self, root: &Root) -> Result<Arc<Index>, watch::Receiver<bool>> {
+        let mut st = lock(&self.state);
+        if let Some(index) = st.index.clone() {
+            let stale = st.built_at.is_none_or(|at| at.elapsed() > self.stale_after);
+            if stale {
+                self.start_build(&mut st, root);
+            }
+            return Ok(index);
+        }
+        self.start_build(&mut st, root);
+        match &st.building {
+            Some(rx) => Err(rx.clone()),
+            None => Err(watch::channel(true).1),
+        }
+    }
+
+    /// Runs a query. Concurrent first queries share one build.
+    pub async fn query(&self, root: &Root, q: &SearchQuery) -> Result<SearchResponse, QueryError> {
+        let pattern = Pattern::parse(&q.q, CaseMatching::Smart, Normalization::Smart);
+        if q.q.trim().is_empty() || pattern.atoms.is_empty() {
+            return Err(QueryError::EmptyQuery);
+        }
+        let prefix = match q.path.as_deref() {
+            None | Some("") => None,
+            Some(p) => {
+                let (root2, p2, opts) = (root.clone(), p.to_owned(), self.resolve_opts);
+                let resolved =
+                    tokio::task::spawn_blocking(move || safe_path::resolve(&root2, &p2, &opts))
+                        .await
+                        .map_err(|_| QueryError::Internal)??;
+                if !resolved.is_dir() {
+                    return Err(QueryError::NotAFolder);
+                }
+                (resolved.rel != "/").then_some(resolved.rel)
+            }
+        };
+        let limit = q.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+        let hidden = q.hidden && self.dotfiles;
+
+        let index = match self.current(root) {
+            Ok(index) => index,
+            Err(mut rx) => {
+                if !self.first_wait.is_zero() {
+                    let _ = tokio::time::timeout(self.first_wait, rx.wait_for(|done| *done)).await;
+                }
+                match lock(&self.state).index.clone() {
+                    Some(index) => index,
+                    None => {
+                        return Ok(SearchResponse {
+                            results: Vec::new(),
+                            truncated: false,
+                            indexing: true,
+                        });
+                    }
+                }
+            }
+        };
+        let truncated = index.truncated;
+        let results = tokio::task::spawn_blocking(move || {
+            run_query(&index, &pattern, prefix.as_deref(), hidden, limit)
+        })
+        .await
+        .map_err(|_| QueryError::Internal)?;
+        Ok(SearchResponse {
+            results,
+            truncated,
+            indexing: false,
+        })
+    }
+
+    /// Recursive size of the folder at `path` (percent-encoded). Cached for [`SIZE_TTL`].
+    pub async fn size(&self, root: &Root, path: &str) -> Result<SizeResponse, QueryError> {
+        let (root2, p, opts) = (root.clone(), path.to_owned(), self.resolve_opts);
+        let resolved = tokio::task::spawn_blocking(move || safe_path::resolve(&root2, &p, &opts))
+            .await
+            .map_err(|_| QueryError::Internal)??;
+        if !resolved.is_dir() {
+            return Err(QueryError::NotAFolder);
+        }
+        let key = resolved.fs_path;
+        if let Some((at, hit)) = lock(&self.sizes).get(&key).copied()
+            && at.elapsed() < SIZE_TTL
+        {
+            return Ok(hit);
+        }
+        let _permit = self
+            .size_walks
+            .acquire()
+            .await
+            .map_err(|_| QueryError::Internal)?;
+        let (dir, deadline, dotfiles) = (key.clone(), self.size_deadline, self.dotfiles);
+        let size = tokio::task::spawn_blocking(move || dir_size(&dir, deadline, dotfiles))
+            .await
+            .map_err(|_| QueryError::Internal)?;
+        lock(&self.sizes).put(key, (Instant::now(), size));
+        Ok(size)
+    }
+}
+
+/// Sums regular file sizes under `dir` without following symlinks, stopping at `deadline`.
+pub fn dir_size(dir: &Path, deadline: Duration, dotfiles: bool) -> SizeResponse {
+    let end = Instant::now() + deadline;
+    let mut out = SizeResponse {
+        bytes: 0,
+        files: 0,
+        partial: false,
+    };
+    let walk = walkdir::WalkDir::new(dir)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            dotfiles || e.depth() == 0 || !e.file_name().as_encoded_bytes().starts_with(b".")
+        });
+    for entry in walk {
+        if Instant::now() >= end {
+            out.partial = true;
+            break;
+        }
+        let Ok(entry) = entry else { continue };
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            out.bytes += meta.len();
+            out.files += 1;
+        }
+    }
+    out
+}
+
+/// Ordering key: higher score first, then shorter path, then index order.
+type Key = (u32, Reverse<usize>, Reverse<usize>);
+
+/// Indexes with more entries than this are scanned on several threads.
+const PARALLEL_QUERY_MIN: usize = 32_768;
+/// Most threads one query uses.
+const MAX_QUERY_THREADS: usize = 4;
+
+fn run_query(
+    index: &Index,
+    pattern: &Pattern,
+    prefix: Option<&str>,
+    hidden: bool,
+    limit: usize,
+) -> Vec<SearchHit> {
+    let n = index.entries.len();
+    let threads = if n < PARALLEL_QUERY_MIN {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map_or(1, |t| t.get())
+            .clamp(1, MAX_QUERY_THREADS)
+    };
+    // Each chunk keeps its own best `limit`; the overall best `limit` are among them, and
+    // the key includes the entry's index, so the result is the same as one pass.
+    let mut keys: Vec<Key> = if threads == 1 {
+        top_keys(index, 0..n, pattern, prefix, hidden, limit)
+    } else {
+        let per = n.div_ceil(threads);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..threads)
+                .map(|t| {
+                    let range = (t * per).min(n)..((t + 1) * per).min(n);
+                    scope.spawn(move || top_keys(index, range, pattern, prefix, hidden, limit))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap_or_default())
+                .collect()
+        })
+    };
+    keys.sort_unstable_by(|a, b| b.cmp(a));
+    keys.truncate(limit);
+    let mut matcher = Matcher::new(nucleo_matcher::Config::DEFAULT.match_paths());
+    let mut buf = Vec::new();
+    keys.into_iter()
+        .filter_map(|(_, _, Reverse(i))| {
+            let e = &index.entries[i];
+            let mut indices = Vec::new();
+            let score = score_entry(e, pattern, &mut matcher, &mut buf, Some(&mut indices))?;
+            Some(SearchHit {
+                path: e.path.clone(),
+                name: e.name().to_owned(),
+                kind: e.kind,
+                is_dir: e.is_dir,
+                score,
+                indices,
+            })
+        })
+        .collect()
+}
+
+/// The best `limit` keys among `index.entries[range]`, unordered.
+fn top_keys(
+    index: &Index,
+    range: std::ops::Range<usize>,
+    pattern: &Pattern,
+    prefix: Option<&str>,
+    hidden: bool,
+    limit: usize,
+) -> Vec<Key> {
+    let mut matcher = Matcher::new(nucleo_matcher::Config::DEFAULT.match_paths());
+    let mut buf = Vec::new();
+    let mut heap: BinaryHeap<Reverse<Key>> = BinaryHeap::with_capacity(limit + 1);
+    for i in range {
+        let e = &index.entries[i];
+        if !hidden && e.hidden {
+            continue;
+        }
+        if let Some(p) = prefix
+            && !(e.path.starts_with(p) && e.path.len() > p.len())
+        {
+            continue;
+        }
+        let Some(score) = score_entry(e, pattern, &mut matcher, &mut buf, None) else {
+            continue;
+        };
+        let key = (score, Reverse(e.path.len()), Reverse(i));
+        if heap.len() < limit {
+            heap.push(Reverse(key));
+        } else if heap.peek().is_some_and(|min| key > min.0) {
+            heap.pop();
+            heap.push(Reverse(key));
+        }
+    }
+    heap.into_iter().map(|r| r.0).collect()
+}
+
+/// Scores against the full path, plus a bonus when the whole pattern matches the name.
+/// With `indices`, fills them from the name match when there is one, else the path match.
+fn score_entry(
+    e: &IndexEntry,
+    pattern: &Pattern,
+    matcher: &mut Matcher,
+    buf: &mut Vec<char>,
+    indices: Option<&mut Vec<u32>>,
+) -> Option<u32> {
+    let path_score = pattern.score(Utf32Str::new(&e.path, buf), matcher)?;
+    let name = e.name();
+    match indices {
+        None => {
+            let name_score = pattern.score(Utf32Str::new(name, buf), matcher);
+            Some(path_score + name_score.unwrap_or(0))
+        }
+        Some(out) => {
+            let name_score = pattern.indices(Utf32Str::new(name, buf), matcher, out);
+            match name_score {
+                Some(ns) => {
+                    for i in out.iter_mut() {
+                        *i += e.name_char_start;
+                    }
+                    out.sort_unstable();
+                    out.dedup();
+                    Some(path_score + ns)
+                }
+                None => {
+                    out.clear();
+                    pattern.indices(Utf32Str::new(&e.path, buf), matcher, out);
+                    out.sort_unstable();
+                    out.dedup();
+                    Some(path_score)
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One pass over the whole index, the way queries ran before they were split.
+    fn single_pass(index: &Index, q: &str, prefix: Option<&str>, limit: usize) -> Vec<String> {
+        let pattern = Pattern::parse(q, CaseMatching::Smart, Normalization::Smart);
+        let mut keys = top_keys(
+            index,
+            0..index.entries.len(),
+            &pattern,
+            prefix,
+            false,
+            limit,
+        );
+        keys.sort_unstable_by(|a, b| b.cmp(a));
+        keys.into_iter()
+            .map(|(_, _, Reverse(i))| index.entries[i].path.clone())
+            .collect()
+    }
+
+    #[test]
+    fn parallel_query_matches_single_pass() {
+        let root = Path::new("/r");
+        let mut index = Index::default();
+        for i in 0..PARALLEL_QUERY_MIN * 2 + 123 {
+            let p = format!(
+                "/r/dir{}/sub{}/file_{i}_needle{}.txt",
+                i % 97,
+                i % 13,
+                i % 5
+            );
+            index.entries.extend(make_entry(root, Path::new(&p), false));
+            if i % 50 == 0 {
+                let d = format!("/r/dir{}/hidden.{i}", i % 97);
+                index.entries.extend(make_entry(root, Path::new(&d), true));
+            }
+        }
+        assert!(index.entries.len() > PARALLEL_QUERY_MIN);
+        for (q, prefix, limit) in [
+            ("needle3", None, 100),
+            ("file 7", None, 1),
+            ("sub1 txt", Some("/dir4/"), 1000),
+            ("zzzz", None, 100),
+            ("d", None, 1000),
+        ] {
+            let pattern = Pattern::parse(q, CaseMatching::Smart, Normalization::Smart);
+            let got: Vec<String> = run_query(&index, &pattern, prefix, false, limit)
+                .into_iter()
+                .map(|h| h.path)
+                .collect();
+            assert_eq!(got, single_pass(&index, q, prefix, limit), "{q}");
+            assert!(got.len() <= limit);
+        }
+    }
+}

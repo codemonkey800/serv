@@ -1,0 +1,15 @@
+# serv design mockups
+
+- [mockups/browser.html](mockups/browser.html): folder browser as stacked sections (list, grid, share, sort and theme menus, search palette, empty, 404, 403, upload overlay and queue, new folder, rename, delete), each in light and dark, desktop and 390 px mobile.
+- [mockups/viewers.html](mockups/viewers.html): shared viewer chrome on image, video, audio, PDF, Markdown, code, CSV, JSON, archive, font and unsupported-format viewers, plus slideshow, speed menu, raw Markdown, filtered CSV and collapsed JSON states, each in light and dark, with mobile frames.
+
+Both files are static and script-free (no `<script>`, no `on*=` handlers), so they render in the review tool's sandboxed iframe. Light and dark sit side by side in `[data-theme]` containers.
+
+Both files carry an identical `<style id="tokens">` block. Copy it verbatim into the web app.
+
+## Visual direction: Sheet and biro
+
+- **Look:** white sheets, hairline rules, ink type and one blue accent, with sharp 4/6/8 px radii. Shadows appear only on popovers and on a hovered card. Selection, links, focus and the primary button are the only blue.
+- **Type:** Geist for text and Geist Mono for sizes, dates and paths, at weights 400 and 500. Both are open-licensed (SIL OFL). The app bundles `Geist` and `Geist Mono` variable woff2 files, for example from the `@fontsource-variable` packages. The mockups do not load fonts and fall back to the system sans and mono stacks in the tokens.
+- **Palette:** Sheet and biro (`#FFFFFF`, ink `#111111`, accent `#1A4BE0`) in light, and Night and sky blue (`#0A0D14`, `#E9EDF3`, accent `#5AB9FC`) in dark.
+- **Icons:** interface glyphs are Lucide (ISC). File types are the full-colour vscode-icons set (MIT) and are never tinted. In dark they sit on a light tile so every colour reads.

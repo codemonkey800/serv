@@ -1,0 +1,119 @@
+import { createSignal } from 'solid-js';
+
+export type Mode = 'browse' | 'view';
+
+export interface Route {
+  path: string;
+  mode: Mode;
+  entry: string | null;
+  hash: string;
+}
+
+function decodeSegment(s: string): string {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s; // malformed escape: keep it literal
+  }
+}
+
+/** Parses a pathname, search string and hash into the route signals' values. */
+export function parseLocation(pathname: string, search: string, hash: string): Route {
+  const path = pathname.split('/').map(decodeSegment).join('/') || '/';
+  const params = new URLSearchParams(search);
+  return {
+    path,
+    // `?view` marks a file in the viewer; everything else is the browser.
+    mode: params.has('view') ? 'view' : 'browse',
+    entry: params.get('entry'),
+    hash,
+  };
+}
+
+const read = (): Route => parseLocation(location.pathname, location.search, location.hash);
+
+const initial = read();
+const [path, setPath] = createSignal(initial.path);
+const [mode, setMode] = createSignal<Mode>(initial.mode);
+const [entry, setEntry] = createSignal<string | null>(initial.entry);
+const [hash, setHash] = createSignal(initial.hash);
+
+export { path, mode, entry, hash };
+
+/** Re-reads `location` into the signals. */
+export function syncRoute() {
+  const r = read();
+  setPath(r.path);
+  setMode(r.mode);
+  setEntry(r.entry);
+  setHash(r.hash);
+}
+
+/** The folder being browsed, or the folder holding the viewed file. */
+export function dir(): string {
+  const p = path();
+  return p.endsWith('/') ? p : p.slice(0, p.lastIndexOf('/') + 1) || '/';
+}
+
+export function navigate(url: string, opts: { replace?: boolean } = {}) {
+  const target = new URL(url, location.href);
+  if (target.origin !== location.origin) {
+    location.assign(target.href);
+    return;
+  }
+  const rel = target.pathname + target.search + target.hash;
+  if (opts.replace) history.replaceState(null, '', rel);
+  else history.pushState(null, '', rel);
+  syncRoute();
+}
+
+// ---- URL helpers ----
+
+/** Encodes each segment of a root-relative path, so `#`, `?`, spaces and unicode are safe. */
+export function rawUrl(p: string): string {
+  const abs = p.startsWith('/') ? p : '/' + p;
+  return abs.split('/').map(encodeURIComponent).join('/');
+}
+
+/** Viewer URL for a file, or for an entry inside an archive. */
+export function viewUrl(p: string, zipEntry?: string): string {
+  return rawUrl(p) + '?view' + (zipEntry != null ? '&entry=' + encodeURIComponent(zipEntry) : '');
+}
+
+/** Browser URL for a folder. */
+export function browseUrl(d: string): string {
+  const u = rawUrl(d);
+  return u.endsWith('/') ? u : u + '/';
+}
+
+// ---- global wiring ----
+
+/** True when a click on `a` should be handled by the router. */
+function shouldIntercept(e: MouseEvent, a: HTMLAnchorElement): boolean {
+  if (e.defaultPrevented || e.button !== 0) return false;
+  if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return false;
+  if (a.target && a.target !== '_self') return false;
+  if (a.hasAttribute('download') || a.hasAttribute('data-external')) return false;
+  const u = new URL(a.href, location.href);
+  if (u.origin !== location.origin) return false;
+  // Internal routes (assets, thumbs, downloads, ...) are real requests.
+  return !u.pathname.startsWith('/__serv/');
+}
+
+function onClick(e: MouseEvent) {
+  const a = (e.target as Element | null)?.closest?.('a');
+  if (!a || !a.hasAttribute('href') || !shouldIntercept(e, a)) return;
+  e.preventDefault();
+  navigate(a.href);
+}
+
+/** Starts listening for popstate and link clicks. Returns a function that stops. */
+export function startRouter(): () => void {
+  syncRoute();
+  window.addEventListener('popstate', syncRoute);
+  document.addEventListener('click', onClick);
+  return () => {
+    window.removeEventListener('popstate', syncRoute);
+    document.removeEventListener('click', onClick);
+  };
+}

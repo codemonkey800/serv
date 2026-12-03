@@ -1,0 +1,313 @@
+//! What happens when a path resolves to nothing: SPA file, proxy, 404.html, plain 404.
+//!
+//! Rules apply in order: `--spa`, then `-P` proxy, then a root `404.html`, then the
+//! built-in 404 (JSON or a small HTML page).
+
+use std::net::SocketAddr;
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::extract::{ConnectInfo, Request};
+use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
+use axum::http::{Method, StatusCode, Uri};
+use axum::response::Response;
+use bytes::Bytes;
+use hyper_rustls::HttpsConnector;
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::TokioExecutor;
+use percent_encoding::percent_decode_str;
+
+use crate::files::{accepts_html, prefers_json};
+use crate::safe_path::{self, Resolved};
+use crate::state::AppState;
+
+type ProxyClient = Client<HttpsConnector<HttpConnector>, Body>;
+
+/// Headers that describe one connection and are never forwarded (RFC 9110 7.6.1).
+const HOP_BY_HOP: [&str; 8] = [
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
+
+pub async fn not_found(s: &AppState, req: Request) -> Response {
+    if let Some(spa) = &s.config.spa
+        && wants_spa(&req)
+        && let Some(res) = serve_spa(s, spa).await
+    {
+        return res;
+    }
+    if let Some(upstream) = &s.config.proxy {
+        return proxy(s, upstream, req).await;
+    }
+    let path = req.uri().path().to_owned();
+    if let Some(res) = serve_404_html(s).await {
+        return res;
+    }
+    if prefers_json(req.headers()) {
+        return crate::api::error(StatusCode::NOT_FOUND, "not_found", "not found");
+    }
+    default_page(&path)
+}
+
+/// A GET/HEAD that accepts HTML and whose last segment has no extension.
+fn wants_spa(req: &Request) -> bool {
+    let method = req.method();
+    if method != Method::GET && method != Method::HEAD {
+        return false;
+    }
+    if !accepts_html(req.headers()) {
+        return false;
+    }
+    let last = req.uri().path().rsplit('/').next().unwrap_or("");
+    !percent_decode_str(last).decode_utf8_lossy().contains('.')
+}
+
+async fn serve_spa(s: &AppState, spa: &str) -> Option<Response> {
+    let file = resolve_root_file(s, spa).await?;
+    let bytes = read(&file).await?;
+    let bytes = crate::livereload::maybe_inject(s, bytes.clone()).unwrap_or(bytes);
+    let ct = crate::files::mime::content_type(file.rel.rsplit('/').next().unwrap_or(""), None);
+    Some(html_response(StatusCode::OK, &ct, bytes))
+}
+
+async fn serve_404_html(s: &AppState) -> Option<Response> {
+    let file = resolve_root_file(s, "404.html").await?;
+    let bytes = read(&file).await?;
+    let bytes = crate::livereload::maybe_inject(s, bytes.clone()).unwrap_or(bytes);
+    Some(html_response(
+        StatusCode::NOT_FOUND,
+        "text/html; charset=utf-8",
+        bytes,
+    ))
+}
+
+/// Resolves a root-relative file name through `safe_path`; folders don't count.
+async fn resolve_root_file(s: &AppState, rel: &str) -> Option<Resolved> {
+    let path = format!("/{}", rel.trim_start_matches('/'));
+    let root = s.root.clone();
+    let opts = s.config.resolve_opts();
+    let r = tokio::task::spawn_blocking(move || safe_path::resolve(&root, &path, &opts))
+        .await
+        .ok()?
+        .ok()?;
+    (!r.is_dir()).then_some(r)
+}
+
+async fn read(file: &Resolved) -> Option<Bytes> {
+    tokio::fs::read(&file.fs_path).await.ok().map(Bytes::from)
+}
+
+fn html_response(status: StatusCode, content_type: &str, body: Bytes) -> Response {
+    let mut res = Response::new(Body::from(body));
+    *res.status_mut() = status;
+    let h = res.headers_mut();
+    if let Ok(v) = HeaderValue::from_str(content_type) {
+        h.insert(header::CONTENT_TYPE, v);
+    }
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    res
+}
+
+/// The built-in 404 page: the path and a link home, in light and dark.
+fn default_page(path: &str) -> Response {
+    let shown = escape_html(&percent_decode_str(path).decode_utf8_lossy());
+    let html = format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>404 Not Found</title>
+<style>
+:root {{ --bg: #fafafa; --fg: #1c1c1e; --muted: #6b6b70; --accent: #0a66d8; --code: #ececef; }}
+@media (prefers-color-scheme: dark) {{
+  :root {{ --bg: #141416; --fg: #ececef; --muted: #9a9aa0; --accent: #5aa2ff; --code: #26262a; }}
+}}
+html, body {{ height: 100%; margin: 0; }}
+body {{ display: grid; place-items: center; background: var(--bg); color: var(--fg);
+  font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }}
+main {{ max-width: 36rem; padding: 2rem; text-align: center; }}
+h1 {{ font-size: 3rem; margin: 0 0 .25rem; letter-spacing: -.02em; }}
+p {{ color: var(--muted); margin: .5rem 0; }}
+code {{ background: var(--code); color: var(--fg); padding: .1rem .4rem; border-radius: 4px;
+  word-break: break-all; }}
+a {{ color: var(--accent); text-decoration: none; }}
+a:hover {{ text-decoration: underline; }}
+</style>
+</head>
+<body>
+<main>
+<h1>404</h1>
+<p>Nothing at <code>{shown}</code></p>
+<p><a href="/">Go to /</a></p>
+</main>
+</body>
+</html>
+"#
+    );
+    html_response(
+        StatusCode::NOT_FOUND,
+        "text/html; charset=utf-8",
+        Bytes::from(html),
+    )
+}
+
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn client() -> Option<&'static ProxyClient> {
+    static CLIENT: OnceLock<Option<ProxyClient>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            let mut http = HttpConnector::new();
+            http.enforce_http(false);
+            http.set_connect_timeout(Some(Duration::from_secs(10)));
+            let https = match hyper_rustls::HttpsConnectorBuilder::new().with_native_roots() {
+                Ok(b) => b.https_or_http().enable_http1().wrap_connector(http),
+                Err(e) => {
+                    tracing::warn!("proxy: cannot load native TLS roots: {e}");
+                    return None;
+                }
+            };
+            Some(Client::builder(TokioExecutor::new()).build(https))
+        })
+        .as_ref()
+}
+
+fn bad_gateway(message: &str) -> Response {
+    crate::api::error(StatusCode::BAD_GATEWAY, "bad_gateway", message)
+}
+
+/// Forwards the request to `upstream` + path and query, streaming both bodies.
+async fn proxy(s: &AppState, upstream: &str, req: Request) -> Response {
+    let Some(client) = client() else {
+        return bad_gateway("proxy is unavailable");
+    };
+    let (parts, body) = req.into_parts();
+    let pq = parts
+        .uri
+        .path_and_query()
+        .map(|p| p.as_str())
+        .unwrap_or("/");
+    let Ok(uri) = format!("{}{pq}", upstream.trim_end_matches('/')).parse::<Uri>() else {
+        return bad_gateway("invalid proxy target");
+    };
+
+    let mut headers = parts.headers;
+    let original_host = headers.remove(header::HOST);
+    strip_hop_by_hop(&mut headers);
+    let client_ip = parts
+        .extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(a)| a.ip().to_string());
+    if let Some(ip) = client_ip {
+        let xff = match headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            Some(prev) if !prev.trim().is_empty() => format!("{prev}, {ip}"),
+            _ => ip,
+        };
+        if let Ok(v) = HeaderValue::from_str(&xff) {
+            headers.insert(HeaderName::from_static("x-forwarded-for"), v);
+        }
+    }
+    let host = original_host
+        .or_else(|| parts.uri.authority().and_then(|a| a.as_str().parse().ok()))
+        .unwrap_or_else(|| {
+            HeaderValue::from_str(&s.local_addr.to_string())
+                .unwrap_or(HeaderValue::from_static("localhost"))
+        });
+    headers.insert(HeaderName::from_static("x-forwarded-host"), host);
+    headers.insert(
+        HeaderName::from_static("x-forwarded-proto"),
+        HeaderValue::from_static(s.config.scheme()),
+    );
+
+    let mut out = axum::http::Request::new(body);
+    *out.method_mut() = parts.method;
+    *out.uri_mut() = uri;
+    *out.headers_mut() = headers;
+
+    match client.request(out).await {
+        Ok(res) => {
+            let (mut parts, incoming) = res.into_parts();
+            strip_hop_by_hop(&mut parts.headers);
+            Response::from_parts(parts, Body::new(incoming))
+        }
+        Err(e) => {
+            tracing::debug!("proxy to {upstream} failed: {e}");
+            bad_gateway("upstream unreachable")
+        }
+    }
+}
+
+/// Removes the fixed hop-by-hop headers and any named in `Connection`.
+fn strip_hop_by_hop(headers: &mut HeaderMap) {
+    let named: Vec<String> = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    for name in HOP_BY_HOP
+        .iter()
+        .copied()
+        .chain(named.iter().map(String::as_str))
+    {
+        headers.remove(name);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_hop_by_hop_and_connection_named() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::CONNECTION,
+            HeaderValue::from_static("close, x-custom"),
+        );
+        h.insert("x-custom", HeaderValue::from_static("1"));
+        h.insert(header::TE, HeaderValue::from_static("trailers"));
+        h.insert("keep-alive", HeaderValue::from_static("timeout=5"));
+        h.insert(header::ACCEPT, HeaderValue::from_static("*/*"));
+        strip_hop_by_hop(&mut h);
+        assert_eq!(h.len(), 1);
+        assert!(h.contains_key(header::ACCEPT));
+    }
+
+    #[test]
+    fn escapes_html() {
+        assert_eq!(
+            escape_html("<a href=\"x\">&'"),
+            "&lt;a href=&quot;x&quot;&gt;&amp;&#39;"
+        );
+    }
+}

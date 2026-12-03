@@ -1,0 +1,257 @@
+//! Streams a folder as a zip built on the fly.
+//!
+//! A blocking walker feeds a bounded channel; an async task writes each file into an
+//! async_zip writer over a duplex pipe, and the pipe's read half is the response body. Every
+//! stage is bounded, so a slow client slows the walk, and a dropped client breaks the pipe,
+//! which ends the writer task, which closes the channel, which stops the walker.
+
+use std::fs;
+use std::io;
+use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
+
+use async_zip::tokio::write::ZipFileWriter;
+use async_zip::{Compression, ZipDateTimeBuilder, ZipEntryBuilder};
+use bytes::Bytes;
+use futures_util::{Stream, StreamExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt as _};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::compat::FuturesAsyncWriteCompatExt;
+use tokio_util::io::ReaderStream;
+
+use crate::kind::{self, Kind};
+
+const PIPE_BYTES: usize = 64 * 1024;
+const READ_CHUNK: usize = 64 * 1024;
+const WALK_QUEUE: usize = 64;
+
+/// What to include in a folder download.
+#[derive(Debug, Clone)]
+pub struct WalkOpts {
+    /// The canonical served root; symlinks resolving outside it are skipped.
+    pub root: PathBuf,
+    /// Include dotfiles and dot-folders.
+    pub dotfiles: bool,
+    /// Follow symlinks that leave the root (`--follow-external-symlinks`).
+    pub follow_external_symlinks: bool,
+}
+
+struct Item {
+    /// Path inside the zip, `/`-separated, without a trailing `/`.
+    rel: String,
+    path: PathBuf,
+    is_dir: bool,
+    mtime: Option<SystemTime>,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    mode: u32,
+}
+
+/// Starts zipping the folder `dir` (canonical) and returns the zip bytes as a stream. A
+/// failure after the first byte surfaces as a stream error, so the client sees a broken
+/// download rather than a silently truncated one.
+pub fn stream_folder(dir: PathBuf, opts: WalkOpts) -> impl Stream<Item = io::Result<Bytes>> {
+    let (items_tx, items_rx) = mpsc::channel(WALK_QUEUE);
+    tokio::task::spawn_blocking(move || walk(&dir, &opts, &items_tx));
+
+    let (pipe_w, pipe_r) = tokio::io::duplex(PIPE_BYTES);
+    let (err_tx, err_rx) = oneshot::channel::<io::Error>();
+    tokio::spawn(async move {
+        if let Err(e) = write_zip(pipe_w, items_rx).await {
+            if e.kind() == io::ErrorKind::BrokenPipe {
+                tracing::debug!("folder download stopped: the client went away");
+            } else {
+                tracing::warn!("folder download failed: {e}");
+                let _ = err_tx.send(e);
+            }
+        }
+    });
+
+    let tail = futures_util::stream::once(async move { err_rx.await.ok().map(Err) })
+        .filter_map(|e| async move { e });
+    ReaderStream::with_capacity(pipe_r, PIPE_BYTES).chain(tail)
+}
+
+fn zip_err(e: async_zip::error::ZipError) -> io::Error {
+    match e {
+        async_zip::error::ZipError::UpstreamReadError(e) => e,
+        other => io::Error::other(other.to_string()),
+    }
+}
+
+async fn write_zip<W: AsyncWrite + Unpin>(
+    out: W,
+    mut items: mpsc::Receiver<Item>,
+) -> io::Result<()> {
+    let mut zip = ZipFileWriter::with_tokio(out);
+    let mut buf = vec![0u8; READ_CHUNK];
+    while let Some(item) = items.recv().await {
+        if item.is_dir {
+            let entry = builder(format!("{}/", item.rel), Compression::Stored, &item, 0o755);
+            zip.write_entry_whole(entry, &[]).await.map_err(zip_err)?;
+            continue;
+        }
+        let mut file = match tokio::fs::File::open(&item.path).await {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::debug!("skipping {} in a download: {e}", item.path.display());
+                continue;
+            }
+        };
+        let method = if stored(&item.rel) {
+            Compression::Stored
+        } else {
+            Compression::Deflate
+        };
+        let entry = builder(item.rel.clone(), method, &item, 0o644);
+        let mut writer = zip
+            .write_entry_stream(entry)
+            .await
+            .map_err(zip_err)?
+            .compat_write();
+        loop {
+            let n = file.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            writer.write_all(&buf[..n]).await?;
+        }
+        writer.into_inner().close().await.map_err(zip_err)?;
+    }
+    let mut out = zip.close().await.map_err(zip_err)?.into_inner();
+    out.shutdown().await
+}
+
+fn builder(name: String, method: Compression, item: &Item, default_mode: u32) -> ZipEntryBuilder {
+    #[cfg(unix)]
+    let mode = item.mode & 0o7777;
+    #[cfg(not(unix))]
+    let mode = default_mode;
+    let mode = if mode == 0 { default_mode } else { mode };
+    let kind_bits = if item.is_dir { 0o040000 } else { 0o100000 };
+    let mut b =
+        ZipEntryBuilder::new(name.into(), method).unix_permissions((kind_bits | mode) as u16);
+    if let Some(t) = item.mtime {
+        let (y, m, d, hh, mm, ss) = super::civil(t);
+        // Zip dates start in 1980; older files get the earliest representable date.
+        let (y, m, d, hh, mm, ss) = if y < 1980 {
+            (1980, 1, 1, 0, 0, 0)
+        } else {
+            (y, m, d, hh, mm, ss)
+        };
+        let dt = ZipDateTimeBuilder::new()
+            .year(y as i32)
+            .month(m)
+            .day(d)
+            .hour(hh)
+            .minute(mm)
+            .second(ss)
+            .build();
+        b = b.last_modification_date(dt);
+    }
+    b
+}
+
+/// Formats that are already compressed get stored; everything else is deflated.
+pub fn stored(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let ext = lower.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    match kind::classify(&lower, false) {
+        Kind::Image => !matches!(ext, "svg" | "bmp" | "tif" | "tiff" | "ico"),
+        Kind::Video | Kind::Audio | Kind::Archive => !matches!(ext, "wav"),
+        Kind::Font => ext == "woff2" || ext == "woff",
+        _ => matches!(
+            ext,
+            "gz" | "tgz"
+                | "bz2"
+                | "xz"
+                | "zst"
+                | "br"
+                | "7z"
+                | "rar"
+                | "lz4"
+                | "apk"
+                | "docx"
+                | "xlsx"
+                | "pptx"
+                | "odt"
+                | "epub"
+        ),
+    }
+}
+
+/// Walks `dir` in name order and sends every folder and regular file. Runs on a blocking
+/// thread and returns as soon as the receiver is gone.
+fn walk(dir: &Path, opts: &WalkOpts, tx: &mpsc::Sender<Item>) {
+    let it = walkdir::WalkDir::new(dir)
+        .follow_links(true)
+        .min_depth(1)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|e| {
+            if !opts.dotfiles && e.file_name().to_string_lossy().starts_with('.') {
+                return false;
+            }
+            if e.path_is_symlink() && !opts.follow_external_symlinks {
+                return fs::canonicalize(e.path())
+                    .map(|c| c.starts_with(&opts.root))
+                    .unwrap_or(false);
+            }
+            true
+        });
+    for entry in it {
+        // Unreadable entries and symlink loops are skipped.
+        let Ok(entry) = entry else { continue };
+        let Ok(meta) = entry.metadata() else { continue };
+        // Only folders and regular files: never block on a FIFO or a device.
+        if !meta.is_dir() && !meta.is_file() {
+            continue;
+        }
+        let Some(rel) = zip_name(entry.path(), dir) else {
+            continue;
+        };
+        #[cfg(unix)]
+        let mode = std::os::unix::fs::PermissionsExt::mode(&meta.permissions());
+        #[cfg(not(unix))]
+        let mode = 0;
+        let item = Item {
+            rel,
+            path: entry.path().to_path_buf(),
+            is_dir: meta.is_dir(),
+            mtime: meta.modified().ok(),
+            mode,
+        };
+        if tx.blocking_send(item).is_err() {
+            return;
+        }
+    }
+}
+
+/// The `/`-separated path of `path` under `base`.
+fn zip_name(path: &Path, base: &Path) -> Option<String> {
+    let rel = path.strip_prefix(base).ok()?;
+    let mut parts = Vec::new();
+    for c in rel.components() {
+        match c {
+            Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
+            _ => return None,
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stored;
+
+    #[test]
+    fn stores_compressed_formats() {
+        for n in [
+            "a.JPG", "b.png", "c.mp4", "d.mp3", "e.zip", "f.woff2", "g.gz",
+        ] {
+            assert!(stored(n), "{n}");
+        }
+        for n in ["a.txt", "b.svg", "c.json", "d", "e.wav", "f.ttf"] {
+            assert!(!stored(n), "{n}");
+        }
+    }
+}

@@ -1,0 +1,593 @@
+//! Raw file responder: the fallback for every GET/HEAD outside `/__serv/`.
+
+pub mod mime;
+pub mod range;
+
+use std::fs::Metadata;
+use std::io::SeekFrom;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
+use axum::http::{Method, StatusCode};
+use axum::response::Response;
+use bytes::Bytes;
+use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio_util::io::ReaderStream;
+
+use crate::safe_path::{self, PathError, Resolved};
+use crate::state::AppState;
+
+use self::range::RangeOutcome;
+
+/// Characters escaped when a path segment goes back into a URL (`Location`).
+const SEGMENT: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'%')
+    .add(b'<')
+    .add(b'>')
+    .add(b'?')
+    .add(b'`')
+    .add(b'{')
+    .add(b'}')
+    .add(b'\\')
+    .add(b'^')
+    .add(b'|')
+    .add(b'[')
+    .add(b']')
+    .add(b'/');
+
+/// RFC 5987 `attr-char` complement: everything but ALPHA / DIGIT / `!#$&+-.^_`|~`.
+const ATTR: &AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'!')
+    .remove(b'#')
+    .remove(b'$')
+    .remove(b'&')
+    .remove(b'+')
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'^')
+    .remove(b'_')
+    .remove(b'`')
+    .remove(b'|')
+    .remove(b'~');
+
+const CHUNK: usize = 64 * 1024;
+
+/// The query flags this handler cares about.
+#[derive(Debug, Default, Clone, Copy)]
+struct Flags {
+    view: bool,
+    browse: bool,
+    download: bool,
+    hidden: bool,
+}
+
+impl Flags {
+    fn parse(query: Option<&str>) -> Flags {
+        let mut f = Flags::default();
+        for pair in query.unwrap_or("").split('&') {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            let k = percent_decode_str(k).decode_utf8_lossy();
+            match k.as_ref() {
+                "view" => f.view = true,
+                "browse" => f.browse = true,
+                "download" => f.download = true,
+                "hidden" => f.hidden = v == "1",
+                _ => {}
+            }
+        }
+        f
+    }
+}
+
+/// Everything about the request the responders need, so `Request` can go to the fallback.
+struct Ctx {
+    head: bool,
+    path: String,
+    query: Option<String>,
+    headers: HeaderMap,
+    flags: Flags,
+}
+
+pub async fn handle(State(s): State<AppState>, req: Request) -> Response {
+    let method = req.method().clone();
+    if method != Method::GET && method != Method::HEAD {
+        // With `-P`, other methods on a missing path go to the proxy. Existing files never do.
+        if s.config.proxy.is_some() {
+            match resolve(&s, req.uri().path().to_owned()).await {
+                Err(PathError::NotFound) => return crate::fallback::not_found(&s, req).await,
+                Err(e) => return crate::api::path_error(e),
+                Ok(_) => {}
+            }
+        }
+        let mut res = crate::api::error(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "bad_request",
+            "method not allowed",
+        );
+        res.headers_mut()
+            .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+        return res;
+    }
+    let query = req.uri().query().map(str::to_owned);
+    let ctx = Ctx {
+        head: method == Method::HEAD,
+        path: req.uri().path().to_owned(),
+        flags: Flags::parse(query.as_deref()),
+        query,
+        headers: req.headers().clone(),
+    };
+    match resolve(&s, ctx.path.clone()).await {
+        Ok(r) if r.is_dir() => serve_dir(&s, &ctx, r, req).await,
+        Ok(r) => serve_file(&s, &ctx, r).await,
+        Err(PathError::NotFound) => {
+            if let Some(alt) = with_default_ext(&ctx.path, &s.config.ext)
+                && let Ok(r) = resolve(&s, alt).await
+                && !r.is_dir()
+            {
+                return serve_file(&s, &ctx, r).await;
+            }
+            crate::fallback::not_found(&s, req).await
+        }
+        Err(e) => crate::api::path_error(e),
+    }
+}
+
+/// `safe_path::resolve` off the async runtime.
+async fn resolve(s: &AppState, path: String) -> Result<Resolved, PathError> {
+    let root = s.root.clone();
+    let opts = s.config.resolve_opts();
+    tokio::task::spawn_blocking(move || safe_path::resolve(&root, &path, &opts))
+        .await
+        .unwrap_or(Err(PathError::NotFound))
+}
+
+/// `<path>.<ext>` when the last segment of a missing path has no extension.
+fn with_default_ext(path: &str, ext: &str) -> Option<String> {
+    if ext.is_empty() || path.ends_with('/') {
+        return None;
+    }
+    let last = path.rsplit('/').next().unwrap_or("");
+    let last = percent_decode_str(last).decode_utf8_lossy();
+    if last.is_empty() || last.contains('.') {
+        return None;
+    }
+    Some(format!("{path}.{}", utf8_percent_encode(ext, SEGMENT)))
+}
+
+async fn serve_dir(s: &AppState, ctx: &Ctx, dir: Resolved, req: Request) -> Response {
+    if !ctx.path.ends_with('/') {
+        return redirect_to_slash(&dir.rel, ctx.query.as_deref());
+    }
+    if s.config.index && !ctx.flags.browse {
+        let index = format!("{}index.html", ctx.path);
+        if let Ok(r) = resolve(s, index).await
+            && !r.is_dir()
+        {
+            return serve_file(s, ctx, r).await;
+        }
+    }
+    if !s.config.show_dir {
+        return crate::fallback::not_found(s, req).await;
+    }
+    if prefers_json(&ctx.headers) {
+        return crate::api::list::listing_json(s, &dir, ctx.flags.hidden).await;
+    }
+    crate::ui::shell(s)
+}
+
+/// 301 to the folder's slash form. Built from the resolved segments, so the target always
+/// stays on this origin.
+fn redirect_to_slash(rel: &str, query: Option<&str>) -> Response {
+    let mut loc = String::from("/");
+    for seg in rel.split('/').filter(|s| !s.is_empty()) {
+        loc.push_str(&utf8_percent_encode(seg, SEGMENT).to_string());
+        loc.push('/');
+    }
+    if let Some(q) = query {
+        loc.push('?');
+        loc.push_str(q);
+    }
+    let mut res = Response::new(Body::empty());
+    *res.status_mut() = StatusCode::MOVED_PERMANENTLY;
+    match HeaderValue::from_str(&loc) {
+        Ok(v) => {
+            res.headers_mut().insert(header::LOCATION, v);
+            res
+        }
+        Err(_) => crate::api::error(StatusCode::BAD_REQUEST, "bad_request", "invalid path"),
+    }
+}
+
+/// One servable representation: the file itself or a precompressed sibling.
+struct Variant {
+    path: PathBuf,
+    meta: Metadata,
+    encoding: Option<&'static str>,
+}
+
+async fn serve_file(s: &AppState, ctx: &Ctx, file: Resolved) -> Response {
+    let name = file.rel.rsplit('/').next().unwrap_or_default().to_string();
+    let content_type = content_type_for(s, &name).await;
+
+    if ctx.flags.view && accepts_html(&ctx.headers) {
+        return crate::ui::shell(s);
+    }
+
+    let is_html = mime::essence(&content_type) == "text/html";
+    let inject = s.config.live_reload && is_html;
+    let has_range = ctx.headers.contains_key(header::RANGE);
+    let precompress = s.config.brotli || s.config.gzip;
+
+    let variant = if precompress && !has_range && !inject {
+        pick_sibling(s, &ctx.headers, &file).await
+    } else {
+        None
+    }
+    .unwrap_or(Variant {
+        path: file.fs_path.clone(),
+        meta: file.meta.clone(),
+        encoding: None,
+    });
+
+    let mtime = variant.meta.modified().unwrap_or(UNIX_EPOCH);
+    let etag = etag(variant.meta.len(), mtime);
+    let mut headers = HeaderMap::new();
+    set(&mut headers, header::CONTENT_TYPE, &content_type);
+    set(&mut headers, header::ETAG, &etag);
+    set(
+        &mut headers,
+        header::LAST_MODIFIED,
+        &httpdate::fmt_http_date(mtime),
+    );
+    set(
+        &mut headers,
+        header::CACHE_CONTROL,
+        &cache_control(s.config.cache),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::ACCEPT_RANGES,
+        HeaderValue::from_static(if inject { "none" } else { "bytes" }),
+    );
+    if precompress {
+        headers.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+    }
+    if let Some(enc) = variant.encoding {
+        headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static(enc));
+    }
+    if ctx.flags.download {
+        set(
+            &mut headers,
+            header::CONTENT_DISPOSITION,
+            &content_disposition(&name),
+        );
+    }
+
+    if not_modified(&ctx.headers, &etag, mtime) {
+        return respond(StatusCode::NOT_MODIFIED, headers, Body::empty());
+    }
+
+    if inject {
+        return serve_injected(s, ctx, &variant, headers).await;
+    }
+
+    let len = variant.meta.len();
+    let mut status = StatusCode::OK;
+    let (mut start, mut count) = (0, len);
+    if let Some(range) = ctx.headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        let applies = match ctx.headers.get(header::IF_RANGE) {
+            None => true,
+            Some(v) => v
+                .to_str()
+                .is_ok_and(|v| range::if_range_matches(v, &etag, mtime)),
+        };
+        if applies {
+            match range::parse(range, len) {
+                RangeOutcome::Full => {}
+                RangeOutcome::Partial { start: a, end: b } => {
+                    status = StatusCode::PARTIAL_CONTENT;
+                    start = a;
+                    count = b - a + 1;
+                    set(
+                        &mut headers,
+                        header::CONTENT_RANGE,
+                        &format!("bytes {a}-{b}/{len}"),
+                    );
+                }
+                RangeOutcome::Unsatisfiable => {
+                    let mut res = crate::api::error(
+                        StatusCode::RANGE_NOT_SATISFIABLE,
+                        "bad_request",
+                        "range not satisfiable",
+                    );
+                    let h = res.headers_mut();
+                    set(h, header::CONTENT_RANGE, &format!("bytes */{len}"));
+                    h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+                    return res;
+                }
+            }
+        }
+    }
+    set(&mut headers, header::CONTENT_LENGTH, &count.to_string());
+
+    if ctx.head {
+        return respond(status, headers, Body::empty());
+    }
+    let mut f = match tokio::fs::File::open(&variant.path).await {
+        Ok(f) => f,
+        Err(_) => return crate::api::path_error(PathError::NotFound),
+    };
+    if start > 0 && f.seek(SeekFrom::Start(start)).await.is_err() {
+        return crate::api::path_error(PathError::NotFound);
+    }
+    let body = Body::from_stream(ReaderStream::with_capacity(f.take(count), CHUNK));
+    respond(status, headers, body)
+}
+
+/// HTML with live reload: read it whole, inject, serve without Range support.
+async fn serve_injected(
+    s: &AppState,
+    ctx: &Ctx,
+    variant: &Variant,
+    mut headers: HeaderMap,
+) -> Response {
+    let html = match tokio::fs::read(&variant.path).await {
+        Ok(b) => Bytes::from(b),
+        Err(_) => return crate::api::path_error(PathError::NotFound),
+    };
+    let html = crate::livereload::maybe_inject(s, html.clone()).unwrap_or(html);
+    set(
+        &mut headers,
+        header::CONTENT_LENGTH,
+        &html.len().to_string(),
+    );
+    let body = if ctx.head {
+        Body::empty()
+    } else {
+        Body::from(html)
+    };
+    respond(StatusCode::OK, headers, body)
+}
+
+fn respond(status: StatusCode, headers: HeaderMap, body: Body) -> Response {
+    let mut res = Response::new(body);
+    *res.status_mut() = status;
+    *res.headers_mut() = headers;
+    res
+}
+
+fn set(headers: &mut HeaderMap, name: HeaderName, value: &str) {
+    if let Ok(v) = HeaderValue::from_str(value) {
+        headers.insert(name, v);
+    }
+}
+
+async fn content_type_for(s: &AppState, name: &str) -> String {
+    let overrides = match &s.config.mimetypes {
+        Some(p) => {
+            let p = p.clone();
+            tokio::task::spawn_blocking(move || mime::load_overrides(&p))
+                .await
+                .ok()
+        }
+        None => None,
+    };
+    mime::content_type(name, overrides.as_deref())
+}
+
+/// `"<len hex>-<mtime nanos hex>"`.
+pub fn etag(len: u64, mtime: SystemTime) -> String {
+    let nanos = mtime.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    format!("\"{len:x}-{nanos:x}\"")
+}
+
+fn cache_control(cache: Option<i64>) -> String {
+    match cache {
+        None => "no-cache".into(),
+        Some(n) if n >= 0 => format!("max-age={n}"),
+        Some(_) => "no-store".into(),
+    }
+}
+
+/// `If-None-Match` wins over `If-Modified-Since`.
+fn not_modified(headers: &HeaderMap, etag: &str, mtime: SystemTime) -> bool {
+    if let Some(inm) = headers.get(header::IF_NONE_MATCH) {
+        let Ok(inm) = inm.to_str() else { return false };
+        let ours = etag.trim_start_matches("W/");
+        return inm
+            .split(',')
+            .map(str::trim)
+            .any(|t| t == "*" || t.trim_start_matches("W/") == ours);
+    }
+    if let Some(ims) = headers
+        .get(header::IF_MODIFIED_SINCE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| httpdate::parse_http_date(v).ok())
+    {
+        return range::secs(mtime) <= range::secs(ims);
+    }
+    false
+}
+
+/// `attachment` with an ASCII fallback name and an RFC 5987 `filename*`.
+fn content_disposition(name: &str) -> String {
+    let ascii: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() && c != '"' && c != '\\' || c == ' ' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let encoded = utf8_percent_encode(name, ATTR);
+    format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
+}
+
+/// Finds an allowed `.br` (preferred) or `.gz` sibling that is a file inside the root.
+async fn pick_sibling(s: &AppState, headers: &HeaderMap, file: &Resolved) -> Option<Variant> {
+    let accept = headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let mut wanted: Vec<(&'static str, &'static str)> = Vec::new();
+    if s.config.brotli && accepts_encoding(&accept, "br") {
+        wanted.push(("br", "br"));
+    }
+    if s.config.gzip && accepts_encoding(&accept, "gzip") {
+        wanted.push(("gzip", "gz"));
+    }
+    if wanted.is_empty() {
+        return None;
+    }
+    let base = file.fs_path.clone();
+    let root = s.root.canon.clone();
+    let follow = s.config.follow_external_symlinks;
+    tokio::task::spawn_blocking(move || {
+        wanted.into_iter().find_map(|(enc, ext)| {
+            let mut p = base.clone().into_os_string();
+            p.push(".");
+            p.push(ext);
+            let canon = std::fs::canonicalize(PathBuf::from(p)).ok()?;
+            if !follow && !canon.starts_with(&root) {
+                return None;
+            }
+            let meta = std::fs::metadata(&canon).ok()?;
+            meta.is_file().then_some(Variant {
+                path: canon,
+                meta,
+                encoding: Some(enc),
+            })
+        })
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Splits a header list into `(token, q)` pairs.
+fn qlist(header: &str) -> impl Iterator<Item = (String, f32)> + '_ {
+    header.split(',').filter_map(|item| {
+        let mut parts = item.split(';');
+        let token = parts.next()?.trim().to_ascii_lowercase();
+        if token.is_empty() {
+            return None;
+        }
+        let q = parts
+            .filter_map(|p| p.trim().strip_prefix("q=").or(p.trim().strip_prefix("Q=")))
+            .find_map(|v| v.trim().parse::<f32>().ok())
+            .unwrap_or(1.0);
+        Some((token, q))
+    })
+}
+
+fn accepts_encoding(header: &str, coding: &str) -> bool {
+    let mut star = None;
+    for (token, q) in qlist(header) {
+        if token == coding {
+            return q > 0.0;
+        }
+        if token == "*" {
+            star = Some(q);
+        }
+    }
+    star.is_some_and(|q| q > 0.0)
+}
+
+/// The q value and position of an exact media type in `Accept`.
+fn accept_q(headers: &HeaderMap, ty: &str) -> Option<(f32, usize)> {
+    let accept = headers.get(header::ACCEPT)?.to_str().ok()?;
+    qlist(accept)
+        .enumerate()
+        .find(|(_, (t, _))| t == ty)
+        .map(|(i, (_, q))| (q, i))
+}
+
+pub(crate) fn accepts_html(headers: &HeaderMap) -> bool {
+    accept_q(headers, "text/html").is_some_and(|(q, _)| q > 0.0)
+}
+
+/// JSON is listed with q > 0 and beats `text/html` (by q, then by order).
+pub(crate) fn prefers_json(headers: &HeaderMap) -> bool {
+    let Some((jq, ji)) = accept_q(headers, "application/json") else {
+        return false;
+    };
+    if jq <= 0.0 {
+        return false;
+    }
+    match accept_q(headers, "text/html") {
+        None => true,
+        Some((hq, hi)) => jq > hq || (jq == hq && ji < hi),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn h(name: HeaderName, v: &str) -> HeaderMap {
+        let mut m = HeaderMap::new();
+        m.insert(name, HeaderValue::from_str(v).unwrap());
+        m
+    }
+
+    #[test]
+    fn json_preference() {
+        assert!(prefers_json(&h(header::ACCEPT, "application/json")));
+        assert!(prefers_json(&h(
+            header::ACCEPT,
+            "application/json, text/html"
+        )));
+        assert!(!prefers_json(&h(
+            header::ACCEPT,
+            "text/html, application/json"
+        )));
+        assert!(prefers_json(&h(
+            header::ACCEPT,
+            "text/html;q=0.5, application/json"
+        )));
+        assert!(!prefers_json(&h(header::ACCEPT, "*/*")));
+        assert!(!prefers_json(&h(header::ACCEPT, "application/json;q=0")));
+        assert!(!prefers_json(&HeaderMap::new()));
+    }
+
+    #[test]
+    fn encodings() {
+        assert!(accepts_encoding("gzip, br", "br"));
+        assert!(accepts_encoding("*", "br"));
+        assert!(!accepts_encoding("br;q=0, *", "br"));
+        assert!(!accepts_encoding("gzip", "br"));
+        assert!(!accepts_encoding("", "gzip"));
+    }
+
+    #[test]
+    fn default_ext() {
+        assert_eq!(
+            with_default_ext("/a/page", "html").as_deref(),
+            Some("/a/page.html")
+        );
+        assert_eq!(with_default_ext("/a/page.txt", "html"), None);
+        assert_eq!(with_default_ext("/a/", "html"), None);
+        assert_eq!(with_default_ext("/a/page", ""), None);
+    }
+
+    #[test]
+    fn disposition() {
+        assert_eq!(
+            content_disposition("na\"me é.txt"),
+            "attachment; filename=\"na_me _.txt\"; filename*=UTF-8''na%22me%20%C3%A9.txt"
+        );
+    }
+}

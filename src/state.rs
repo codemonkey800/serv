@@ -1,0 +1,47 @@
+//! Shared state handed to every handler.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+
+use crate::archive::ZipCache;
+use crate::config::Config;
+use crate::livereload::Reload;
+use crate::safe_path::Root;
+use crate::search::Search;
+use crate::thumbs::Thumbs;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub config: Arc<Config>,
+    /// The canonical root folder.
+    pub root: Arc<Root>,
+    /// The address the server is bound to (the real port when `-p 0`).
+    pub local_addr: SocketAddr,
+    pub ffmpeg: Option<PathBuf>,
+    pub ffprobe: Option<PathBuf>,
+    pub thumbs: Arc<Thumbs>,
+    pub search: Arc<Search>,
+    pub zip: Arc<ZipCache>,
+    pub reload: Arc<Reload>,
+}
+
+impl AppState {
+    pub fn new(config: Config, local_addr: SocketAddr) -> Result<AppState> {
+        let canon = std::fs::canonicalize(&config.root)
+            .with_context(|| format!("cannot open root folder {}", config.root.display()))?;
+        Ok(AppState {
+            root: Arc::new(Root { canon }),
+            local_addr,
+            ffmpeg: which::which("ffmpeg").ok(),
+            ffprobe: which::which("ffprobe").ok(),
+            thumbs: Arc::new(Thumbs::new(&config)),
+            search: Arc::new(Search::new(&config)),
+            zip: Arc::new(ZipCache::new(&config)),
+            reload: Arc::new(Reload::new(&config)),
+            config: Arc::new(config),
+        })
+    }
+}

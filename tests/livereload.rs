@@ -1,0 +1,263 @@
+mod common;
+
+use std::time::Duration;
+
+use bytes::Bytes;
+use futures_util::StreamExt;
+use reqwest::StatusCode;
+use serv::livereload::{SCRIPT_TAG, inject, maybe_inject};
+use serv::state::AppState;
+
+const TAG: &str = SCRIPT_TAG;
+
+fn state(live: bool) -> (AppState, tempfile::TempDir) {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = serv::config::Config::for_root(root.path());
+    c.cache_dir = root.path().join(".cache-not-used");
+    c.live_reload = live;
+    let s = AppState::new(c, "127.0.0.1:0".parse().unwrap()).unwrap();
+    (s, root)
+}
+
+fn inj(html: &str) -> String {
+    String::from_utf8(inject(html.as_bytes()).to_vec()).unwrap()
+}
+
+#[test]
+fn injects_before_last_body() {
+    assert_eq!(
+        inj("<html><body>a</body><!-- </body> --></BODY></html>"),
+        format!("<html><body>a</body><!-- </body> -->{TAG}</BODY></html>")
+    );
+}
+
+#[test]
+fn falls_back_to_last_html() {
+    assert_eq!(
+        inj("<html>a</html>b</HTML>"),
+        format!("<html>a</html>b{TAG}</HTML>")
+    );
+}
+
+#[test]
+fn appends_when_no_closing_tags() {
+    assert_eq!(inj("<p>hi"), format!("<p>hi{TAG}"));
+    assert_eq!(inj(""), TAG);
+}
+
+#[tokio::test]
+async fn maybe_inject_respects_the_flag() {
+    let (off, _r1) = state(false);
+    assert!(maybe_inject(&off, Bytes::from_static(b"<body></body>")).is_none());
+    let (on, _r2) = state(true);
+    let out = maybe_inject(&on, Bytes::from_static(b"<body></body>")).unwrap();
+    assert_eq!(out, format!("<body>{TAG}</body>").into_bytes());
+}
+
+#[tokio::test]
+async fn served_html_is_injected_with_matching_length() {
+    let s = common::spawn(|c| c.live_reload = true).await;
+    s.write("index.html", b"<html><body><h1>x</h1></body></html>");
+    s.write("page.htm", b"<p>no tags");
+    for (path, want) in [
+        (
+            "/index.html",
+            format!("<html><body><h1>x</h1>{TAG}</body></html>"),
+        ),
+        ("/", format!("<html><body><h1>x</h1>{TAG}</body></html>")),
+        ("/page.htm", format!("<p>no tags{TAG}")),
+    ] {
+        let res = s.get(path).await;
+        assert_eq!(res.status(), StatusCode::OK, "{path}");
+        let len: usize = res.headers()["content-length"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let body = res.text().await.unwrap();
+        assert_eq!(body, want, "{path}");
+        assert_eq!(len, body.len(), "{path}");
+    }
+    // Non-HTML is untouched.
+    s.write("a.txt", b"</body>");
+    assert_eq!(s.get("/a.txt").await.text().await.unwrap(), "</body>");
+}
+
+#[tokio::test]
+async fn html_is_not_injected_without_the_flag() {
+    let s = common::spawn(|_| {}).await;
+    s.write("index.html", b"<body></body>");
+    assert_eq!(
+        s.get("/index.html").await.text().await.unwrap(),
+        "<body></body>"
+    );
+}
+
+#[tokio::test]
+async fn routes_404_without_the_flag() {
+    let s = common::spawn(|_| {}).await;
+    for path in ["/__serv/livereload", "/__serv/livereload.js"] {
+        let res = s.get(path).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "{path}");
+        let body: serde_json::Value = res.json().await.unwrap();
+        assert_eq!(body["error"], "not_found", "{path}");
+    }
+}
+
+#[tokio::test]
+async fn script_is_served_no_cache() {
+    let s = common::spawn(|c| c.live_reload = true).await;
+    let res = s.get("/__serv/livereload.js").await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["cache-control"], "no-cache");
+    assert!(
+        res.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .contains("javascript")
+    );
+    let js = res.text().await.unwrap();
+    assert!(js.contains("new EventSource('/__serv/livereload')"));
+    assert!(js.contains("location.reload()"));
+    assert!(js.contains("stylesheet"));
+}
+
+/// Reads `(event, data)` pairs off an open SSE response.
+struct Sse {
+    stream: std::pin::Pin<Box<dyn futures_util::Stream<Item = reqwest::Result<Bytes>> + Send>>,
+    buf: String,
+}
+
+impl Sse {
+    async fn open(s: &common::TestServer) -> Sse {
+        let res = s.get("/__serv/livereload").await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(
+            res.headers()["content-type"]
+                .to_str()
+                .unwrap()
+                .starts_with("text/event-stream")
+        );
+        Sse {
+            stream: Box::pin(res.bytes_stream()),
+            buf: String::new(),
+        }
+    }
+
+    /// The next `(event, data)` pair. Panics if the stream ends.
+    async fn next(&mut self) -> (String, String) {
+        loop {
+            while let Some(end) = self.buf.find("\n\n") {
+                let block: String = self.buf.drain(..end + 2).collect();
+                let mut event = None;
+                let mut data = None;
+                for line in block.lines() {
+                    if let Some(v) = line.strip_prefix("event:") {
+                        event = Some(v.trim().to_string());
+                    } else if let Some(v) = line.strip_prefix("data:") {
+                        data = Some(v.trim().to_string());
+                    }
+                }
+                if let (Some(e), Some(d)) = (event, data) {
+                    return (e, d);
+                }
+            }
+            let chunk = self.stream.next().await.expect("SSE stream ended");
+            self.buf.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+        }
+    }
+
+    /// Flushes events left over from test setup so they can't share a batch with the
+    /// test's own change.
+    ///
+    /// macOS FSEvents reports the temp root and folders made during setup late, even
+    /// when they existed before the watcher started. It holds them until the next real
+    /// change and delivers them with it, so within `DEBOUNCE` they join that change's
+    /// batch and a CSS-only write turns into "reload". Writing a primer file pulls them
+    /// out ahead of time; then we drain until nothing arrives for `QUIET`.
+    async fn settle(&mut self, s: &common::TestServer) {
+        const PRIMER: &str = "settle-primer.txt";
+        const QUIET: Duration = Duration::from_millis(400);
+        // Give the OS watcher a moment to start before the primer write.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        s.write(PRIMER, b"settle");
+        let drain = async {
+            while self.next().await.1 != PRIMER {}
+            while tokio::time::timeout(QUIET, self.next()).await.is_ok() {}
+        };
+        tokio::time::timeout(Duration::from_secs(5), drain)
+            .await
+            .expect("watcher settles within 5 s");
+    }
+}
+
+/// Opens the SSE stream, waits for setup events to settle, runs `act`, and returns the
+/// first `(event, data)` pair whose data `want` accepts.
+async fn event_where(
+    s: &common::TestServer,
+    act: impl FnOnce(),
+    want: impl Fn(&str) -> bool,
+) -> (String, String) {
+    let mut sse = Sse::open(s).await;
+    sse.settle(s).await;
+    act();
+    let read = async {
+        loop {
+            let (e, d) = sse.next().await;
+            if want(&d) {
+                return (e, d);
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(2), read)
+        .await
+        .expect("an SSE event within 2 s")
+}
+
+/// The first `(event, data)` pair after `act` runs.
+async fn next_event(s: &common::TestServer, act: impl FnOnce()) -> (String, String) {
+    event_where(s, act, |_| true).await
+}
+
+/// The first event whose data is `path` after `act` runs, skipping any other, such as
+/// a late event for the root folder.
+async fn event_for(s: &common::TestServer, path: &str, act: impl FnOnce()) -> (String, String) {
+    event_where(s, act, |d| d == path).await
+}
+
+#[tokio::test]
+async fn html_change_sends_reload() {
+    let s = common::spawn(|c| c.live_reload = true).await;
+    let (event, data) = next_event(&s, || s.write("pages/a.html", b"<p>hi")).await;
+    assert_eq!(event, "reload");
+    assert!(data.ends_with("a.html"), "{data}");
+}
+
+#[tokio::test]
+async fn css_change_sends_css() {
+    // Create the folder before the watcher starts, so the only change after spawn is the
+    // CSS write. Any late setup event is flushed by `Sse::settle`.
+    let s = common::spawn(|c| {
+        c.live_reload = true;
+        std::fs::create_dir(c.root.join("styles")).unwrap();
+    })
+    .await;
+    let (event, data) = event_for(&s, "styles/site.css", || {
+        s.write("styles/site.css", b"body{}")
+    })
+    .await;
+    assert_eq!(event, "css");
+    assert_eq!(data, "styles/site.css");
+}
+
+#[tokio::test]
+async fn upload_part_files_are_ignored() {
+    let s = common::spawn(|c| c.live_reload = true).await;
+    let (event, data) = next_event(&s, || {
+        s.write(".serv-upload-123.part", b"partial");
+        std::thread::sleep(Duration::from_millis(250));
+        s.write("x.css", b"a{}");
+    })
+    .await;
+    assert_eq!((event.as_str(), data.as_str()), ("css", "x.css"));
+}

@@ -1,0 +1,268 @@
+//! Runtime configuration, built from the CLI with [`Config::from_args`] or for tests with
+//! [`Config::for_root`].
+
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Result, bail};
+
+use crate::cli::Cli;
+use crate::safe_path::ResolveOpts;
+
+pub const DEFAULT_ROBOTS: &str = "User-agent: *\nDisallow: /";
+
+/// First port tried when `-p` is omitted, and the last one before giving up.
+pub const AUTO_PORT_START: u16 = 8080;
+pub const AUTO_PORT_END: u16 = 8100;
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// Folder to serve, as given (not canonicalized).
+    pub root: PathBuf,
+    /// `None` walks 8080..=8100 for a free port. `Some(0)` is ephemeral.
+    pub port: Option<u16>,
+    pub address: IpAddr,
+    /// `-d`: directory listings.
+    pub show_dir: bool,
+    /// `-i`: serve index.html for folders.
+    pub index: bool,
+    /// `-g`: serve precompressed `.gz` siblings.
+    pub gzip: bool,
+    /// `-b`: serve precompressed `.br` siblings.
+    pub brotli: bool,
+    /// On-the-fly compression (off with `--no-compress`).
+    pub compress: bool,
+    /// `-e`: default extension, without the dot.
+    pub ext: String,
+    pub silent: bool,
+    /// `--cors`: `None` = off, `Some(extra allowed headers)` = on.
+    pub cors: Option<Vec<String>>,
+    /// `-o`: path to open in the browser after start.
+    pub open: Option<String>,
+    /// `-c`: `None` = no-cache + ETag, `Some(-1)` = no-store, `Some(n)` = max-age=n.
+    pub cache: Option<i64>,
+    pub utc: bool,
+    pub log_ip: bool,
+    pub proxy: Option<String>,
+    /// `--spa`: root-relative fallback file.
+    pub spa: Option<String>,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub tls: bool,
+    pub cert: PathBuf,
+    pub key: PathBuf,
+    /// `-r`: robots.txt body.
+    pub robots: Option<String>,
+    /// Serve dotfiles (false with `--no-dotfiles`).
+    pub dotfiles: bool,
+    pub mimetypes: Option<PathBuf>,
+    pub live_reload: bool,
+    pub write: bool,
+    pub unsafe_open_write: bool,
+    /// Raw `--max-upload` value. Use [`Config::max_upload_bytes`].
+    pub max_upload: Option<String>,
+    pub follow_external_symlinks: bool,
+    pub cache_dir: PathBuf,
+    pub thumbs: bool,
+    pub qr: bool,
+    /// Age after which a search query triggers an index rebuild. Tests shorten it.
+    pub search_stale_after: Duration,
+    /// Deadline for a folder size walk. Tests shorten it.
+    pub size_deadline: Duration,
+}
+
+impl Config {
+    pub fn from_args(cli: Cli) -> Config {
+        let root = cli.path.unwrap_or_else(|| default_root_in(Path::new(".")));
+        let cors = cli.cors.map(|s| {
+            s.split(',')
+                .map(str::trim)
+                .filter(|h| !h.is_empty())
+                .map(String::from)
+                .collect()
+        });
+        let ext = cli.ext.trim_start_matches('.').to_string();
+        Config {
+            root,
+            port: cli.port,
+            address: cli.address,
+            show_dir: cli.show_dir,
+            index: cli.index,
+            gzip: cli.gzip,
+            brotli: cli.brotli,
+            compress: !cli.no_compress,
+            ext,
+            silent: cli.silent,
+            cors,
+            open: cli.open,
+            cache: cli.cache,
+            utc: cli.utc,
+            log_ip: cli.log_ip,
+            proxy: cli.proxy,
+            spa: cli.spa,
+            username: cli.username,
+            password: cli.password,
+            tls: cli.tls,
+            cert: cli.cert,
+            key: cli.key,
+            robots: cli.robots,
+            dotfiles: !cli.no_dotfiles,
+            mimetypes: cli.mimetypes,
+            live_reload: cli.live_reload,
+            write: cli.write,
+            unsafe_open_write: cli.unsafe_open_write,
+            max_upload: cli.max_upload,
+            follow_external_symlinks: cli.follow_external_symlinks,
+            cache_dir: cli.cache_dir.unwrap_or_else(default_cache_dir),
+            thumbs: !cli.no_thumbs,
+            qr: !cli.no_qr,
+            search_stale_after: Duration::from_secs(10),
+            size_deadline: Duration::from_secs(2),
+        }
+    }
+
+    /// Defaults for tests: loopback, ephemeral port, silent, no QR, cache in the temp dir.
+    pub fn for_root(path: impl AsRef<Path>) -> Config {
+        Config {
+            root: path.as_ref().to_path_buf(),
+            port: Some(0),
+            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            show_dir: true,
+            index: true,
+            gzip: false,
+            brotli: false,
+            compress: true,
+            ext: "html".into(),
+            silent: true,
+            cors: None,
+            open: None,
+            cache: None,
+            utc: false,
+            log_ip: false,
+            proxy: None,
+            spa: None,
+            username: None,
+            password: None,
+            tls: false,
+            cert: PathBuf::from("cert.pem"),
+            key: PathBuf::from("key.pem"),
+            robots: None,
+            dotfiles: true,
+            mimetypes: None,
+            live_reload: false,
+            write: false,
+            unsafe_open_write: false,
+            max_upload: None,
+            follow_external_symlinks: false,
+            cache_dir: std::env::temp_dir().join("serv-test-cache"),
+            thumbs: true,
+            qr: false,
+            search_stale_after: Duration::from_secs(10),
+            size_deadline: Duration::from_secs(2),
+        }
+    }
+
+    /// Checks flag combinations that can't work or aren't safe.
+    pub fn validate(&self) -> Result<()> {
+        if !self.root.is_dir() {
+            bail!("root folder {} does not exist", self.root.display());
+        }
+        match (&self.username, &self.password) {
+            (Some(_), None) => bail!("--username is set but --password is missing"),
+            (None, Some(_)) => bail!("--password is set but --username is missing"),
+            _ => {}
+        }
+        if self.tls {
+            for (flag, path) in [("--cert", &self.cert), ("--key", &self.key)] {
+                if !path.is_file() {
+                    bail!(
+                        "--tls needs a {flag} file, but {} was not found",
+                        path.display()
+                    );
+                }
+            }
+        }
+        if let Some(raw) = &self.max_upload
+            && parse_size(raw).is_none()
+        {
+            bail!(
+                "--max-upload {raw:?} is not a size; use a number with an optional K, M, G or T suffix, like 500M"
+            );
+        }
+        if self.write && !self.address.is_loopback() && !self.has_auth() && !self.unsafe_open_write
+        {
+            bail!(
+                "--write on {} would let anyone on the network change files. \
+                 Set --username and --password, or pass --unsafe-open-write \
+                 (or bind to loopback with -a 127.0.0.1)",
+                self.address
+            );
+        }
+        Ok(())
+    }
+
+    pub fn has_auth(&self) -> bool {
+        self.username.is_some() && self.password.is_some()
+    }
+
+    /// `--max-upload` in bytes; `None` when unlimited (or invalid, which `validate` rejects).
+    pub fn max_upload_bytes(&self) -> Option<u64> {
+        self.max_upload.as_deref().and_then(parse_size)
+    }
+
+    /// Path-resolution options for reads.
+    pub fn resolve_opts(&self) -> ResolveOpts {
+        ResolveOpts {
+            allow_dotfiles: self.dotfiles,
+            follow_external_symlinks: self.follow_external_symlinks,
+        }
+    }
+
+    pub fn scheme(&self) -> &'static str {
+        if self.tls { "https" } else { "http" }
+    }
+}
+
+/// Parses sizes like `500`, `500K`, `500M`, `2G`, `1T`, `1.5G`, `10MB`, `10MiB`.
+/// Suffixes are binary (1K = 1024) and case-insensitive.
+pub fn parse_size(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let split = s
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(s.len());
+    let (num, unit) = s.split_at(split);
+    if num.is_empty() {
+        return None;
+    }
+    let mult: u64 = match unit.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "kb" | "kib" => 1 << 10,
+        "m" | "mb" | "mib" => 1 << 20,
+        "g" | "gb" | "gib" => 1 << 30,
+        "t" | "tb" | "tib" => 1 << 40,
+        _ => return None,
+    };
+    if let Ok(n) = num.parse::<u64>() {
+        return n.checked_mul(mult);
+    }
+    let f: f64 = num.parse().ok()?;
+    let bytes = f * mult as f64;
+    (bytes.is_finite() && bytes >= 0.0 && bytes < u64::MAX as f64).then_some(bytes as u64)
+}
+
+/// The root used when no PATH is given: `<base>/public` if it is a folder, else `base`.
+pub fn default_root_in(base: &Path) -> PathBuf {
+    let public = base.join("public");
+    if public.is_dir() {
+        public
+    } else {
+        base.to_path_buf()
+    }
+}
+
+fn default_cache_dir() -> PathBuf {
+    directories::BaseDirs::new()
+        .map(|d| d.cache_dir().join("serv"))
+        .unwrap_or_else(|| std::env::temp_dir().join("serv-cache"))
+}

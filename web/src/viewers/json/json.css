@@ -1,0 +1,29 @@
+/* JSON tree, from docs/design/mockups/viewers.html (#json). The toolbar shares table.css's rules. */
+@import '../table/table.css';
+.jsonv{flex:1;display:flex;flex-direction:column;min-height:0;min-width:0;width:100%;background:var(--c-code-bg)}
+.jsonv .dtool .btn{height:28px}
+.jsonv .dtool .btn[aria-pressed=true]{background:var(--c-text);border-color:var(--c-text);color:var(--c-bg)}
+.jsonv .tree{flex:1;overflow:auto;background:var(--c-code-bg);padding:var(--s-3) var(--s-4);font:var(--fw-regular) var(--fs-sm)/24px var(--font-mono);min-height:0}
+.jsonv .tin{position:relative;min-width:100%;width:max-content}
+.jsonv .row{position:absolute;left:0;right:0;height:24px;display:flex;align-items:baseline;gap:4px;border-radius:var(--r-xs);white-space:nowrap;padding-right:var(--s-4);cursor:default}
+.jsonv .row:hover{background:var(--c-hover)}
+.jsonv .row[aria-expanded]{cursor:pointer}
+.jsonv .tg{width:14px;display:inline-grid;place-items:center;color:var(--c-text-3);align-self:center;transition:transform var(--dur-fast)}
+.jsonv .tg .i{width:12px;height:12px;stroke-width:2.4}
+.jsonv .row.closed .tg{transform:rotate(-90deg)}
+.jsonv .cnt{color:var(--c-text-3);margin-left:6px}
+.jsonv .key{color:var(--c-syn-fn);cursor:pointer;border-radius:var(--r-xs)}
+.jsonv .key:hover{text-decoration:underline}
+.jsonv .str{color:var(--c-syn-str)}
+.jsonv .num{color:var(--c-syn-num)}
+.jsonv .bool{color:var(--c-syn-kw)}
+.jsonv .nul{color:var(--c-text-3);font-style:italic}
+.jsonv .br{color:var(--c-text-2)}
+.jsonv .pathbar{font:var(--fw-regular) var(--fs-xs) var(--font-mono);color:var(--c-text-2);background:var(--c-sunken);border:1px solid var(--c-border);padding:3px 8px;border-radius:var(--r-xs);max-width:50%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.jsonv .jbad{flex:1;display:flex;flex-direction:column;min-height:0}
+.jsonv .jerr{flex:none;display:flex;flex-direction:column;gap:2px;padding:var(--s-3) var(--s-4);border-bottom:1px solid var(--c-border);background:var(--c-bg);font-size:var(--fs-sm)}
+.jsonv .jerr b{color:var(--c-danger);font-weight:var(--fw-medium)}
+.jsonv .jerr span{font:var(--fw-regular) var(--fs-xs) var(--font-mono);color:var(--c-text-2)}
+.jsonv .jraw{flex:1;margin:0;overflow:auto;min-height:0;padding:var(--s-3) var(--s-4);background:var(--c-code-bg);color:var(--c-text);font:var(--fw-regular) var(--fs-sm)/24px var(--font-mono)}
+.jsonv .rin{position:relative;min-width:100%;width:max-content}
+.jsonv .rl{position:absolute;left:0;height:24px;margin:0;font:inherit;white-space:pre;padding-right:var(--s-4)}

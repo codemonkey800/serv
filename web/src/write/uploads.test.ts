@@ -1,0 +1,314 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { PickedFile } from './drop';
+import { tooLargeMessage, UploadQueue, uploadUrl, xhrSend, type SendRequest, type Transfer } from './uploads';
+
+/** A sender whose requests the test answers by hand. */
+function manualSender() {
+  const calls: {
+    req: SendRequest;
+    progress: (n: number) => void;
+    reply: (status: number, body?: unknown) => void;
+    aborted: boolean;
+  }[] = [];
+  const send = vi.fn((req: SendRequest, progress: (n: number) => void): Transfer => {
+    let ok!: (r: { status: number; body: string }) => void;
+    const done = new Promise<{ status: number; body: string }>((r) => (ok = r));
+    const call = {
+      req,
+      progress,
+      aborted: false,
+      reply: (status: number, body: unknown = {}) =>
+        ok({ status, body: typeof body === 'string' ? body : JSON.stringify(body) }),
+    };
+    calls.push(call);
+    return {
+      abort: () => {
+        call.aborted = true;
+        ok({ status: -1, body: '' });
+      },
+      done,
+    };
+  });
+  return { send, calls };
+}
+
+const tick = () => new Promise((r) => setTimeout(r, 0));
+const pick = (...names: string[]): PickedFile[] => names.map((n) => ({ file: new File([n], n), name: n }));
+const statuses = (q: UploadQueue) => q.items.map((i) => i.status);
+
+describe('UploadQueue concurrency', () => {
+  it('runs at most 3 uploads at once and starts the next as one finishes', async () => {
+    const { send, calls } = manualSender();
+    const q = new UploadQueue({ send });
+    q.add(pick('a', 'b', 'c', 'd', 'e'), '/d/');
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(statuses(q)).toEqual(['uploading', 'uploading', 'uploading', 'waiting', 'waiting']);
+    calls[1].reply(200, { path: '/d/b' });
+    await tick();
+    expect(send).toHaveBeenCalledTimes(4);
+    expect(calls[3].req.name).toBe('d');
+    expect(statuses(q)).toEqual(['uploading', 'done', 'uploading', 'uploading', 'waiting']);
+    calls[0].reply(200);
+    calls[2].reply(200);
+    calls[3].reply(200);
+    await tick();
+    calls[4].reply(200);
+    await tick();
+    expect(statuses(q).every((s) => s === 'done')).toBe(true);
+    expect(q.stats().busy).toBe(false);
+  });
+
+  it('tracks per-file and total progress', async () => {
+    const { send, calls } = manualSender();
+    const q = new UploadQueue({ send });
+    q.add([{ file: new File(['x'.repeat(100)], 'a'), name: 'a' }, { file: new File(['y'.repeat(300)], 'b'), name: 'b' }], '/');
+    calls[0].progress(50);
+    calls[1].progress(100);
+    expect(q.items[0].loaded).toBe(50);
+    const s = q.stats();
+    expect(s.bytes).toBe(400);
+    expect(s.loaded).toBe(150);
+    calls[0].reply(200);
+    await tick();
+    expect(q.stats().loaded).toBe(200);
+  });
+
+  it('reports done items and server errors with the server message', async () => {
+    const { send, calls } = manualSender();
+    const onDone = vi.fn();
+    const onError = vi.fn();
+    const q = new UploadQueue({ send, onDone, onError });
+    q.add(pick('a', 'b', 'c'), '/d/');
+    calls[0].reply(200, { name: 'a', path: '/d/a' });
+    calls[1].reply(403, { error: 'forbidden', message: 'dotfiles are disabled' });
+    calls[2].reply(0, '');
+    await tick();
+    expect(onDone).toHaveBeenCalledOnce();
+    expect(q.items[0].entry?.path).toBe('/d/a');
+    expect(q.items[1].error).toBe('dotfiles are disabled');
+    expect(q.items[2].error).toMatch(/Network error/);
+    expect(onError).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('UploadQueue cancel', () => {
+  it('aborts one in-flight upload and starts the next waiting one', async () => {
+    const { send, calls } = manualSender();
+    const q = new UploadQueue({ send });
+    const [a] = q.add(pick('a', 'b', 'c', 'd'), '/');
+    q.cancel(a.id);
+    expect(calls[0].aborted).toBe(true);
+    expect(q.items[0].status).toBe('canceled');
+    expect(send).toHaveBeenCalledTimes(4);
+    await tick();
+    expect(q.items[0].status).toBe('canceled');
+  });
+
+  it('cancels a waiting upload without sending it', () => {
+    const { send } = manualSender();
+    const q = new UploadQueue({ send });
+    const items = q.add(pick('a', 'b', 'c', 'd'), '/');
+    q.cancel(items[3].id);
+    expect(items[3].status).toBe('canceled');
+    expect(send).toHaveBeenCalledTimes(3);
+  });
+
+  it('cancel all aborts every request and drops the waiting ones', async () => {
+    const { send, calls } = manualSender();
+    const q = new UploadQueue({ send });
+    q.add(pick('a', 'b', 'c', 'd', 'e'), '/');
+    q.cancelAll();
+    expect(calls.every((c) => c.aborted)).toBe(true);
+    await tick();
+    expect(statuses(q).every((s) => s === 'canceled')).toBe(true);
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(q.busy).toBe(false);
+  });
+
+  it('retries a failed or canceled upload', async () => {
+    const { send, calls } = manualSender();
+    const q = new UploadQueue({ send });
+    const [a] = q.add(pick('a'), '/');
+    calls[0].reply(500, { message: 'boom' });
+    await tick();
+    expect(a.status).toBe('failed');
+    q.retry(a.id);
+    expect(a.status).toBe('uploading');
+    calls[1].reply(200);
+    await tick();
+    expect(a.status).toBe('done');
+  });
+
+  it('clear keeps open items only', async () => {
+    const { send, calls } = manualSender();
+    const q = new UploadQueue({ send, limit: 1 });
+    q.add(pick('a', 'b'), '/');
+    calls[0].reply(200);
+    await tick();
+    q.clear();
+    expect(q.items.map((i) => i.name)).toEqual(['b']);
+  });
+});
+
+describe('UploadQueue conflicts', () => {
+  async function conflicted(names = ['photo.jpg']) {
+    const { send, calls } = manualSender();
+    const q = new UploadQueue({ send });
+    q.add(pick(...names), '/d/');
+    calls.forEach((c) => c.reply(409, { error: 'conflict', message: 'exists' }));
+    await tick();
+    return { q, send, calls };
+  }
+
+  it('a 409 waits for an answer', async () => {
+    const { q } = await conflicted();
+    expect(q.items[0].status).toBe('conflict');
+    expect(q.conflict).toBe(q.items[0]);
+    expect(q.busy).toBe(true);
+  });
+
+  it('Overwrite resends with overwrite=1', async () => {
+    const { q, calls } = await conflicted();
+    q.resolve(q.items[0].id, 'overwrite');
+    expect(calls[1].req).toMatchObject({ name: 'photo.jpg', overwrite: true });
+    calls[1].reply(200);
+    await tick();
+    expect(q.items[0].status).toBe('done');
+  });
+
+  it('Skip drops the file', async () => {
+    const { q, send } = await conflicted();
+    q.resolve(q.items[0].id, 'skip');
+    expect(q.items[0].status).toBe('skipped');
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(q.busy).toBe(false);
+  });
+
+  it('Keep both retries as name (1).ext, then (2) if that is taken too', async () => {
+    const { q, calls } = await conflicted();
+    q.resolve(q.items[0].id, 'keep');
+    expect(calls[1].req).toMatchObject({ name: 'photo (1).jpg', overwrite: false });
+    calls[1].reply(409);
+    await tick();
+    expect(calls[2].req.name).toBe('photo (2).jpg');
+    expect(q.items[0].status).toBe('uploading');
+    calls[2].reply(200);
+    await tick();
+    expect(q.items[0].status).toBe('done');
+    expect(q.items[0].original).toBe('photo.jpg');
+  });
+
+  it('an answer for all applies to the open conflicts and later ones', async () => {
+    const { send, calls } = manualSender();
+    const q = new UploadQueue({ send });
+    q.add(pick('a', 'b', 'c', 'd'), '/');
+    calls[0].reply(409);
+    calls[1].reply(409);
+    await tick();
+    q.resolve(q.items[0].id, 'skip', true);
+    expect(statuses(q).slice(0, 2)).toEqual(['skipped', 'skipped']);
+    calls[2].reply(409);
+    await tick();
+    expect(q.items[2].status).toBe('skipped');
+  });
+
+  for (const all of [false, true]) {
+    it(`a 409 after Overwrite fails with the server message (all=${all})`, async () => {
+      const onError = vi.fn();
+      const { send, calls } = manualSender();
+      const q = new UploadQueue({ send, onError });
+      q.add(pick('a'), '/d/');
+      calls[0].reply(409, { error: 'conflict', message: 'already exists' });
+      await tick();
+      q.resolve(q.items[0].id, 'overwrite', all);
+      expect(calls[1].req.overwrite).toBe(true);
+      calls[1].reply(409, { error: 'conflict', message: 'a folder has that name' });
+      await tick();
+      await tick();
+      expect(q.items[0].status).toBe('failed');
+      expect(q.items[0].error).toBe('a folder has that name');
+      expect(q.conflict).toBeUndefined();
+      expect(q.busy).toBe(false);
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(onError).toHaveBeenCalledWith(q.items[0]);
+    });
+  }
+});
+
+describe('413', () => {
+  it('names the max upload size from info', async () => {
+    const { send, calls } = manualSender();
+    const onError = vi.fn();
+    const q = new UploadQueue({ send, onError, maxUpload: () => 10 * 1024 * 1024 });
+    q.add(pick('big.iso'), '/');
+    calls[0].reply(413, { error: 'too_large', message: 'too large' });
+    await tick();
+    expect(q.items[0].status).toBe('failed');
+    expect(q.items[0].error).toBe('Too large. The upload limit is 10 MB.');
+    expect(onError).toHaveBeenCalledOnce();
+  });
+
+  it('tooLargeMessage without a limit', () => {
+    expect(tooLargeMessage(null)).toBe('Too large for this server.');
+  });
+});
+
+describe('xhrSend', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  class FakeXhr {
+    static last: FakeXhr;
+    method = '';
+    url = '';
+    headers: Record<string, string> = {};
+    body: unknown;
+    status = 0;
+    responseText = '';
+    upload: { onprogress: ((e: { loaded: number }) => void) | null } = { onprogress: null };
+    onload: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    onabort: (() => void) | null = null;
+    constructor() {
+      FakeXhr.last = this;
+    }
+    open(m: string, u: string) {
+      this.method = m;
+      this.url = u;
+    }
+    setRequestHeader(k: string, v: string) {
+      this.headers[k] = v;
+    }
+    send(b: unknown) {
+      this.body = b;
+    }
+    abort() {
+      this.onabort?.();
+    }
+  }
+
+  it('PUTs the body with the write header, the encoded URL and progress', async () => {
+    vi.stubGlobal('XMLHttpRequest', FakeXhr);
+    const file = new File(['abc'], 'x');
+    const progress = vi.fn();
+    const t = xhrSend({ dir: '/a b/', name: 'trip/c d.txt', overwrite: true, file }, progress);
+    const x = FakeXhr.last;
+    expect(x.method).toBe('PUT');
+    expect(x.url).toBe('/__serv/api/fs/upload?path=/a%20b/&name=trip%2Fc%20d.txt&overwrite=1');
+    expect(x.headers['X-Serv-Write']).toBe('1');
+    expect(x.body).toBe(file);
+    x.upload.onprogress?.({ loaded: 2 });
+    expect(progress).toHaveBeenCalledWith(2);
+    x.status = 200;
+    x.responseText = '{"name":"c d.txt"}';
+    x.onload?.();
+    expect(await t.done).toEqual({ status: 200, body: '{"name":"c d.txt"}' });
+  });
+
+  it('reports an abort as -1', async () => {
+    vi.stubGlobal('XMLHttpRequest', FakeXhr);
+    const t = xhrSend({ dir: '/', name: 'x', overwrite: false, file: new Blob() }, () => {});
+    t.abort();
+    expect((await t.done).status).toBe(-1);
+    expect(uploadUrl('/', 'x', false)).toBe('/__serv/api/fs/upload?path=/&name=x');
+  });
+});

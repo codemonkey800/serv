@@ -1,0 +1,309 @@
+import { Match, Portal, Show, Switch } from '@solidjs/web';
+import { createEffect, createMemo, createSignal, onSettled } from 'solid-js';
+import { list, listings } from '../api/cache';
+import { ApiError, isAbort, isApiError } from '../api/error';
+import { info } from '../api/info';
+import type { Entry, Listing } from '../api/types';
+import { browseUrl, dir, hash, mode, navigate, path, viewUrl } from '../app/router';
+import { formatSize } from '../lib/format';
+import { useShortcut } from '../lib/keys';
+import { Controls, SubBar } from './Controls';
+import { Grid } from './Grid';
+import { List } from './List';
+import { browserOrder, filterEntries, groupOf, setFilter, setShowHidden, showHidden, sortEntries, view } from './order';
+import { registerBrowser } from './hooks';
+import { childToward, recall, remember, select, selection } from './selection';
+import type { ViewHandle } from './shared';
+import { Empty, Failed, Forbidden, Loading, NotFound } from './States';
+import './browser.css';
+
+export { browserOrder, orderEntries } from './order';
+export { selection } from './selection';
+export { browserHandle, rowSlot, setRowSlot, type BrowserHandle, type RowSlot } from './hooks';
+
+type Load =
+  | { status: 'loading'; dir: string }
+  | { status: 'ok'; dir: string; listing: Listing }
+  | { status: 'error'; dir: string; error: ApiError };
+
+const parentOf = (d: string): string | null => {
+  if (d === '/') return null;
+  const t = d.slice(0, -1);
+  return t.slice(0, t.lastIndexOf('/') + 1) || '/';
+};
+
+const entriesOf = (l: Listing): Entry[] => (Array.isArray(l?.entries) ? l.entries : []);
+
+/** The entry name a `#name` hash points at, or null when empty or malformed. */
+export function hashName(h: string): string | null {
+  const raw = h.startsWith('#') ? h.slice(1) : h;
+  if (!raw) return null;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
+/** The folder browser: list or grid of the router's folder, with sort, filter and keyboard. */
+export function Browser() {
+  const [load, setLoad] = createSignal<Load>({ status: 'loading', dir: dir() }, { ownedWrite: true });
+  const [retry, setRetry] = createSignal(0, { ownedWrite: true });
+  const [hdr, setHdr] = createSignal<HTMLElement | null>(null, { ownedWrite: true });
+  let root: HTMLElement | undefined;
+  let handle: ViewHandle | undefined;
+
+  info().catch(() => {});
+
+  // ---- data ----
+  const key = createMemo(() => `${dir()}\n${showHidden() ? 1 : 0}\n${retry()}`);
+  createEffect(key, (k) => {
+    const [d, h] = k.split('\n');
+    const hidden = h === '1';
+    const hit = listings.get(d, hidden);
+    if (hit) {
+      setLoad({ status: 'ok', dir: d, listing: hit });
+      return;
+    }
+    setLoad({ status: 'loading', dir: d });
+    const ctrl = new AbortController();
+    list(d, { hidden }, ctrl.signal).then(
+      (l) => {
+        if (!ctrl.signal.aborted) setLoad({ status: 'ok', dir: d, listing: l });
+      },
+      (e) => {
+        if (isAbort(e) || ctrl.signal.aborted) return;
+        const error = isApiError(e) ? e : new ApiError('unknown', String(e), 0);
+        setLoad({ status: 'error', dir: d, error });
+      },
+    );
+    return () => ctrl.abort();
+  });
+
+  const entries = createMemo(() => {
+    const l = load();
+    return l.status === 'ok' ? entriesOf(l.listing) : [];
+  });
+  const shown = createMemo(() => sortEntries(filterEntries(entries(), browserOrder().filter), browserOrder().sort));
+  const indexOf = createMemo(() => new Map(shown().map((e, i) => [e.path, i] as const)));
+  const selectedIndex = createMemo(() => {
+    const s = selection();
+    return s == null ? -1 : (indexOf().get(s) ?? -1);
+  });
+
+  // A filter whose kind is gone from this folder falls back to All.
+  createEffect(
+    () => {
+      const f = browserOrder().filter;
+      return load().status === 'ok' && f !== 'all' && !entries().some((e) => groupOf(e) === f);
+    },
+    (stale) => {
+      if (stale) setFilter('all');
+    },
+  );
+
+  // ---- selection memory ----
+  createEffect(dir, (d, prev) => {
+    if (prev !== undefined && prev !== d) {
+      // Going up restores the folder we came from; a new folder starts unfiltered.
+      const child = childToward(prev, d);
+      if (child) remember(d, child);
+      setFilter('all');
+    }
+    select(d, recall(d));
+  });
+  // While a file is open in the viewer, it is the selection, so closing the viewer lands on it.
+  createEffect(
+    () => (mode() === 'view' ? path() : null),
+    (p) => {
+      if (p) select(dir(), p);
+    },
+  );
+  // `#name` selects that entry when the listing loads or the hash changes, over any remembered
+  // selection. Entries the hidden toggle or the type filter leave out are not selected.
+  createEffect(
+    () => {
+      const l = load();
+      return mode() === 'browse' && l.status === 'ok' && l.dir === dir() ? `${l.dir}\n${hash()}` : null;
+    },
+    (k) => {
+      if (k == null) return;
+      const name = hashName(hash());
+      if (name == null) return;
+      const i = shown().findIndex((e) => e.name === name);
+      if (i < 0) return;
+      select(dir(), shown()[i].path);
+      queueMicrotask(() => handle?.scrollTo(i));
+    },
+  );
+  // Keep the selection on screen when it moves, the order changes, or the view switches.
+  createEffect(
+    () => [selectedIndex(), view(), load().status] as const,
+    ([i]) => {
+      if (i < 0) return;
+      queueMicrotask(() => handle?.scrollTo(i));
+    },
+  );
+
+  // ---- actions ----
+  const selectAt = (i: number) => {
+    const e = shown()[i];
+    if (e) select(dir(), e.path);
+  };
+  const open = (i: number) => {
+    const e = shown()[i];
+    if (!e) return;
+    select(dir(), e.path);
+    navigate(e.isDir ? browseUrl(e.path) : viewUrl(e.path));
+  };
+  const move = (delta: number) => {
+    const n = shown().length;
+    if (!n) return;
+    const cur = selectedIndex();
+    selectAt(cur < 0 ? 0 : Math.min(n - 1, Math.max(0, cur + delta)));
+  };
+  const rowStep = () => handle?.columns() ?? 1;
+  const toParent = () => {
+    const p = parentOf(dir());
+    if (p) navigate(browseUrl(p));
+  };
+
+  const opts = { scope: 'browser' as const };
+  useShortcut('j', () => move(rowStep()), opts);
+  useShortcut('ArrowDown', () => move(rowStep()), opts);
+  useShortcut('k', () => move(-rowStep()), opts);
+  useShortcut('ArrowUp', () => move(-rowStep()), opts);
+  useShortcut('ArrowRight', () => view() === 'grid' && move(1), opts);
+  useShortcut('ArrowLeft', () => view() === 'grid' && move(-1), opts);
+  useShortcut('Enter', () => open(selectedIndex()), opts);
+  useShortcut('o', () => open(selectedIndex()), opts);
+  useShortcut('Backspace', toParent, opts);
+  useShortcut('h', toParent, opts);
+  useShortcut('g', () => shown().length && selectAt(0), opts);
+  useShortcut('shift+g', () => shown().length && selectAt(shown().length - 1), opts);
+
+  // ---- header slots ----
+  onSettled(() => {
+    setHdr((root?.closest('.app')?.querySelector('.hdr') as HTMLElement | null) ?? null);
+  });
+
+  // ---- write hooks: refresh in place, and the handle the write layer reads ----
+  let refreshCtrl: AbortController | undefined;
+  const refresh = (): Promise<void> => {
+    const d = dir();
+    const hidden = showHidden();
+    listings.invalidate(d);
+    refreshCtrl?.abort();
+    const ctrl = (refreshCtrl = new AbortController());
+    return list(d, { hidden }, ctrl.signal).then(
+      (l) => {
+        if (!ctrl.signal.aborted && dir() === d) setLoad({ status: 'ok', dir: d, listing: l });
+      },
+      (e) => {
+        if (isAbort(e) || ctrl.signal.aborted || dir() !== d) return;
+        setLoad({ status: 'error', dir: d, error: isApiError(e) ? e : new ApiError('unknown', String(e), 0) });
+      },
+    );
+  };
+  onSettled(() => {
+    if (!root) return;
+    return registerBrowser({
+      dir,
+      entries,
+      shown,
+      selected: () => shown()[selectedIndex()],
+      select: (p) => select(dir(), p),
+      view,
+      root,
+      refresh,
+    });
+  });
+
+  const viewProps = {
+    entries: shown,
+    selectedIndex,
+    select: selectAt,
+    open,
+    bind: (h: ViewHandle) => (handle = h),
+  };
+
+  const errorOf = () => {
+    const l = load();
+    return l.status === 'error' ? l.error : null;
+  };
+  const sub = () => <SubBar entries={entries()} shown={shown()} filter={browserOrder().filter} />;
+  const selectedEntry = () => shown()[selectedIndex()];
+
+  return (
+    <section class="browser" ref={(el) => (root = el)} aria-label="Folder" data-browser>
+      <Show when={mode() === 'browse'}>
+        <Show
+          when={hdr()}
+          fallback={
+            <div class="bbar">
+              {sub()}
+              <Controls />
+            </div>
+          }
+        >
+          {(h) => (
+            <>
+              <Portal mount={h().querySelector('.hdr-top .actions') ?? h()}>
+                <Controls />
+              </Portal>
+              <Portal mount={h()}>{sub()}</Portal>
+            </>
+          )}
+        </Show>
+      </Show>
+      <Switch>
+        <Match when={load().status === 'loading'}>
+          <Loading />
+        </Match>
+        <Match when={errorOf()?.status === 404}>
+          <NotFound dir={load().dir} />
+        </Match>
+        <Match when={errorOf()?.status === 403}>
+          <Forbidden dir={load().dir} />
+        </Match>
+        <Match when={errorOf()}>
+          {(err) => <Failed dir={load().dir} error={err()} onRetry={() => setRetry(retry() + 1)} />}
+        </Match>
+        <Match when={entries().length === 0}>
+          <Empty hiddenOff={!showHidden()} onShowHidden={() => setShowHidden(true)} />
+        </Match>
+        <Match when={view() === 'grid'}>
+          <Grid {...viewProps} />
+        </Match>
+        <Match when={true}>
+          <List {...viewProps} />
+        </Match>
+      </Switch>
+      <Show when={load().status === 'ok' && entries().length > 0}>
+        <div class="foot">
+          <span>
+            <kbd>j</kbd>
+            <kbd>k</kbd> move
+          </span>
+          <span>
+            <kbd>↵</kbd> open
+          </span>
+          <span>
+            <kbd>h</kbd> up
+          </span>
+          <span>
+            <kbd>/</kbd> search
+          </span>
+          <Show when={selectedEntry()}>
+            {(e) => (
+              <span class="sp">
+                {e().name}
+                {e().isDir ? '' : ' · ' + formatSize(e().size)}
+              </span>
+            )}
+          </Show>
+        </div>
+      </Show>
+    </section>
+  );
+}

@@ -1,0 +1,41 @@
+/* Search palette, from docs/design/mockups/browser.html (#search). */
+.pal-wrap{position:fixed;align-items:start;justify-items:center;padding-top:72px;z-index:60}
+.pal{width:min(660px,calc(100% - 24px));background:var(--c-surface);border:1px solid var(--c-border-strong);border-radius:var(--r-lg);box-shadow:var(--sh-pop);overflow:hidden;container-type:inline-size}
+.pal-in{display:flex;align-items:center;gap:var(--s-3);padding:0 var(--s-4);height:56px;border-bottom:1px solid var(--c-border)}
+.pal-in input{flex:1;min-width:0;border:0;outline:0;background:none;color:var(--c-text);font-size:var(--fs-lg);letter-spacing:var(--ls-tight)}
+.pal-in .i{color:var(--c-text-3)}
+.pal-scope{white-space:nowrap}
+.pal-scope button{height:24px;font-size:var(--fs-xs)}
+.pal-res{max-height:340px;overflow:auto;padding:6px}
+.pal-res:empty{display:none}
+.pr{display:grid;grid-template-columns:28px minmax(0,1fr) auto;align-items:center;gap:var(--s-3);padding:8px 10px;border-radius:var(--r-sm);cursor:pointer}
+.pr.on{background:var(--c-accent-soft);box-shadow:inset 2px 0 0 var(--c-accent)}
+.pr .pn{min-width:0}
+.pr .pn b{display:block;font-weight:var(--fw-regular);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pr .pn small{display:block;color:var(--c-text-3);font:var(--fw-regular) var(--fs-xs) var(--font-mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pr .pk{font-size:var(--fs-xs);color:var(--c-text-3)}
+.pal-none{padding:var(--s-6) var(--s-5);color:var(--c-text-2);line-height:1.6}
+.pal-none b{color:var(--c-text);font-weight:var(--fw-medium)}
+.pal-foot{display:flex;align-items:center;gap:var(--s-3);padding:10px var(--s-4);border-top:1px solid var(--c-border);background:var(--c-surface-2);font-size:var(--fs-xs);color:var(--c-text-2)}
+.pal-sp{flex:1}
+.idx{display:flex;flex-direction:column;gap:6px;flex:1;min-width:0}
+.idx span{display:flex;align-items:center;gap:var(--s-2)}
+.idx b{font-weight:var(--fw-medium);color:var(--c-text)}
+.bar{height:3px;border-radius:var(--r-xs);background:var(--c-border);overflow:hidden}
+.bar i{display:block;height:100%;background:var(--c-accent);border-radius:inherit}
+.bar.ind i{width:35%;margin-left:30%;animation:pal-bar 1.2s ease-in-out infinite}
+.spin{width:12px;height:12px;border-radius:50%;border:2px solid var(--c-border-strong);border-top-color:var(--c-accent);flex:none;animation:pal-spin .8s linear infinite}
+.pal-foot .keys{display:flex;gap:var(--s-3);align-items:center;white-space:nowrap}
+@keyframes pal-spin{to{transform:rotate(360deg)}}
+@keyframes pal-bar{0%{margin-left:-35%}100%{margin-left:100%}}
+@media (prefers-reduced-motion:reduce){.spin,.bar.ind i{animation:none}}
+@container (max-width:480px){.pal-in{gap:var(--s-2);padding:0 var(--s-3)}.pal-scope button{padding:0 6px}}
+
+/* Header search trigger, from docs/design/mockups/browser.html (.search-trigger).
+   Doubled with .btn so it wins over base.css's button rules regardless of load order. */
+.btn.search-trigger{display:flex;align-items:center;justify-content:flex-start;gap:var(--s-2);height:var(--ctl-h);width:260px;padding:0 var(--s-2) 0 var(--s-3);border:1px solid var(--c-border-strong);border-radius:var(--r-sm);background:transparent;color:var(--c-text-3);font-size:var(--fs-sm);font-weight:var(--fw-regular);text-align:left;transition:border-color var(--dur),box-shadow var(--dur)}
+.btn.search-trigger:hover{background:transparent;border-color:var(--c-text);color:var(--c-text-2);transform:none}
+.btn.search-trigger:active{transform:none}
+.btn.search-trigger span{flex:1}
+.btn.search-trigger:focus-visible{outline:2px solid var(--c-focus);outline-offset:2px}
+@container (max-width:640px){.btn.search-trigger{width:var(--hit);height:var(--hit);padding:0;justify-content:center}}

@@ -1,0 +1,189 @@
+# serv HTTP API
+
+This is the contract between the server and the web UI. Every route, query parameter and JSON
+field is listed here. All internal routes live under `/__serv/`; every other path serves files.
+
+## Conventions
+
+- **Paths** are root-relative and start with `/`. Folders end with `/`. The root is `/`.
+  Paths sent to serv, in query strings and JSON bodies, are URL-encoded. Paths in JSON
+  responses (Entry, Listing, search results) are plain, not encoded; encode them before
+  putting them in a URL. The exception is `subtitles`, whose `path` and `src` are already
+  URL-encoded so `src` can be used as is.
+- **Booleans** in query strings are `1` for true; absent means false (`hidden=1`).
+- **Times** are epoch milliseconds.
+- **JSON** responses use `Content-Type: application/json` and `X-Content-Type-Options:
+  nosniff`. Inside strings, `<`, `>` and `&` are written as `\u003c`, `\u003e` and
+  `\u0026`, so a file name can never be read as HTML. Any JSON parser reads them back.
+- **Basic auth**: with `--username` and `--password`, every route, including `/__serv/`,
+  needs the credentials. Without them a request gets 401 `unauthorized` with
+  `WWW-Authenticate: Basic realm="serv"`.
+- **`-d false`** turns off listings. Then `list`, `search`, `size` and `download` return 404
+  `not_found` before looking at their parameters.
+
+## Shapes
+
+### Entry
+
+```json
+{
+  "name": "photo.jpg",
+  "path": "/pics/photo.jpg",
+  "kind": "image",
+  "mime": "image/jpeg",
+  "size": 48213,
+  "mtime": 1764547200000,
+  "isDir": false,
+  "isSymlink": false,
+  "hidden": false
+}
+```
+
+- `kind` is one of `directory`, `image`, `video`, `audio`, `pdf`, `markdown`, `code`, `text`,
+  `csv`, `json`, `font`, `archive`, `html`, `other`.
+- `size` is 0 for folders. `hidden` is true for dotfiles.
+
+### Listing
+
+```json
+{ "path": "/pics/", "parent": "/", "writable": false, "entries": [Entry, ...] }
+```
+
+`parent` is `null` at the root. `writable` mirrors `--write`.
+
+### Error
+
+```json
+{ "error": "not_found", "message": "not found" }
+```
+
+| code              | status | meaning                                         |
+| ----------------- | ------ | ----------------------------------------------- |
+| `bad_request`     | 400    | malformed path or parameter (405 for a method, 416 for an unsatisfiable `Range`) |
+| `unauthorized`    | 401    | basic auth missing or wrong                     |
+| `forbidden`       | 403    | the path is outside what serv may serve         |
+| `not_found`       | 404    | nothing there                                   |
+| `conflict`        | 409    | the target exists, or a folder isn't empty      |
+| `too_large`       | 413    | the upload exceeds `--max-upload`, or a subtitle file is over 32 MiB |
+| `unsupported`     | 415    | an archive that is unreadable, encrypted, uses an unsupported compression method, or has more than 200,000 entries |
+| `write_disabled`  | 403    | a write route without `--write`, or a failed write guard |
+| `internal`        | 500    | unexpected server error                         |
+| `bad_gateway`     | 502    | proxy upstream unreachable                      |
+| `not_implemented` | 501    | the route isn't built yet; no v1 route returns it |
+
+## Routes
+
+```
+GET  /__serv/api/info        {version, rootName, writable, auth, tls, liveReload, thumbs, ffmpeg, lanUrls[], maxUpload|null}
+GET  /__serv/api/list?path=&hidden=1   Listing  (also: GET /<dir>/ with Accept: application/json)
+GET  /__serv/api/search?q=&path=&limit=&hidden=1   {results:[{path,name,kind,isDir,score,indices[]}], truncated, indexing}
+GET  /__serv/api/size?path=          {bytes, files, partial}
+GET  /__serv/api/meta?path=          {width?, height?, exif: {label: value}|null, orientation?, video?: {codec, width, height, durationMs}}
+GET  /__serv/api/subtitles?path=     {tracks:[{path, src, lang|null, label, format: "vtt"|"srt"}]}
+GET  /__serv/api/zip/list?path=&prefix=   {prefix, entries:[{name, entry, isDir, size, compressedSize, mtime|null, kind}]}
+GET  /__serv/zip/entry?path=&entry=  raw decompressed entry bytes
+GET  /__serv/thumb?path=&size=128|256|512   image/jpeg or image/png; 404 = no thumbnail
+GET  /__serv/vtt?path=               text/vtt (converts .srt)
+GET  /__serv/download?path=          streamed application/zip of a folder
+PUT  /__serv/api/fs/upload?path=<dir>&name=<rel name>&overwrite=1   raw body -> Entry
+POST /__serv/api/fs/mkdir   {path, name}         -> Entry
+POST /__serv/api/fs/rename  {path, newName}      -> Entry
+POST /__serv/api/fs/delete  {path, recursive}    -> {ok: true}
+GET  /__serv/livereload      text/event-stream (event: reload | css, data: root-relative path, no leading /)
+GET  /__serv/livereload.js
+GET  /__serv/assets/*file    embedded UI assets
+GET|HEAD /<anything else>    raw files; ?view / ?browse -> UI; ?download -> attachment
+```
+
+Any other path under `/__serv/` returns 404 `not_found`. A known route called with the wrong
+method returns 405 with code `bad_request`.
+
+### Notes per route
+
+- **info**: `rootName` is the root folder's name, or its full path when it has none. `auth` is true when basic auth is on.
+  `thumbs` is false with `--no-thumbs`. `ffmpeg` is true when ffmpeg was found on PATH.
+  `lanUrls` is the list the banner prints. `maxUpload` is in bytes, or `null` when unlimited.
+- **list**: `path` defaults to `/` and must be a folder; a file gives 400 `bad_request`.
+  Dotfiles are listed only with `hidden=1`, and never with `--no-dotfiles`. Folders sort
+  first, then natural case-insensitive name order. Names that aren't UTF-8, broken symlinks,
+  and symlinks leaving the root (without `--follow-external-symlinks`) are left out. A folder
+  serv can't read gives 403 `forbidden`.
+- **search**: `q` is required (400 when empty). `limit` defaults to 100 and is clamped to
+  1..1000; a non-number gives 400. `path` scopes results to a folder; a file gives 400.
+  `hidden=1` includes dotfiles, and is ignored with `--no-dotfiles`. `indices` are sorted
+  char positions within `path` that matched. `indexing` is true, with empty `results`, when
+  the first index build takes longer than 300 ms. `truncated` is true when the index hit its
+  cap of 1,000,000 entries, not when `limit` cut the results.
+- **size**: totals for a folder, recursive, without following symlinks. `path` defaults to
+  `/`; a file gives 400. `partial` is true when the walk hit its deadline. Results are cached
+  for 30 seconds.
+- **meta**: `path` is required. Fields present depend on the kind. Images get `width` and
+  `height` when readable, `exif` (an object of display labels, or `null` without EXIF) and
+  `orientation` when EXIF has one. Videos get `video` only when ffprobe is on PATH and reads
+  the file; its fields can each be `null`. Other kinds return `{}`.
+- **subtitles**: same-folder sidecars of a video; `path` must be a file. Tracks without a
+  language sort first. `path` and `src` are URL-encoded. `src` is a `/__serv/vtt?path=` URL
+  for srt, or the raw file URL for vtt.
+- **vtt**: `path` must end in `.srt` or `.vtt` (400 otherwise). Files over 32 MiB give 413
+  `too_large`.
+- **zip/list**: one level under `prefix` (default the archive root). A `prefix` that isn't a
+  folder in the archive gives 404. `entry` is the exact name to pass to `zip/entry`. `mtime`
+  is `null` when the archive has no time for the entry.
+- **zip/entry**: `entry` is required. Sends `Content-Length` and `Accept-Ranges: none`.
+- **thumb**: any other `size` gives 400. With `--no-thumbs`, every request gets 404.
+  Responses carry an `ETag` and `Cache-Control: private, max-age=86400`; a matching
+  `If-None-Match` gets 304.
+- **download**: `path` must be a folder. `Content-Disposition: attachment;
+  filename="<dir>.zip"`, plus `filename*` for non-ASCII names. No Content-Length, and
+  `Cache-Control: no-store`.
+- **livereload**: both routes return 404 `not_found` without `--live-reload`. Changes are
+  debounced for 100 ms into one event. The event is `css` when every changed file is a
+  `.css`, else `reload`. Upload temp files are ignored. With `--live-reload`, served HTML
+  gets `<script src="/__serv/livereload.js">` before `</body>`.
+
+### Raw files
+
+- `?view` on a file, with an `Accept` header that includes `text/html`, returns the UI viewer.
+- A folder path without a trailing `/` gets a 301 to the slash form.
+- A folder without `index.html` returns the UI browser; `?browse` forces it even when
+  `index.html` exists. A folder request whose `Accept` prefers `application/json` over
+  `text/html` returns a Listing; `hidden=1` works there too.
+- `?download` adds `Content-Disposition: attachment`.
+- Methods other than GET and HEAD get 405 `bad_request` with `Allow: GET, HEAD`. With `-P`,
+  they go to the proxy when the path doesn't exist.
+- A path that resolves to nothing tries, in order: the `--spa` file (GET or HEAD that
+  accepts HTML, last segment without an extension), the `-P` proxy (502 `bad_gateway` when
+  unreachable), a root `404.html`, then a built-in 404: JSON when the client prefers it,
+  else a small HTML page.
+
+### Write routes
+
+The `/__serv/api/fs/*` routes check these guards in order. Each failure is 403
+`write_disabled`:
+
+1. `--write` must be on.
+2. The header `X-Serv-Write: 1` must be present.
+3. An `Origin` header, when sent, must match the request's host: scheme defaults aside,
+   the same host and port as `Host` (or the URI authority on HTTP/2). No `Origin` passes.
+4. Without `--username`, the host must be an IPv4 or bracketed IPv6 literal, `localhost`,
+   or a `*.localhost` name, compared case-insensitively with the port and a trailing dot
+   dropped. It comes from `Host`, else the URI authority; none at all fails. This blocks DNS
+   rebinding, where an attacker's hostname resolves to serv and so looks same-origin.
+
+They never get CORS headers, even with `--cors`.
+
+At startup, `--write` on a non-loopback address refuses to run without `--username` and
+`--password`, unless `--unsafe-open-write` is given.
+
+- **upload**: `path` defaults to `/` and must be a folder. `name` is required and may hold
+  `/`, which creates the missing folders. The body streams to a temp file that is moved into
+  place when complete. An existing file gives 409 unless `overwrite=1`; a folder with the
+  name always gives 409. A `Content-Length` over `--max-upload` gives 413 before the body is
+  read.
+- **mkdir**: `name` is a single segment. An existing name gives 409.
+- **rename**: within the same folder, never replacing anything: an existing `newName` gives
+  409. A case-only rename works on case-insensitive filesystems.
+- **delete**: permanent; there is no trash. `recursive` defaults to false, and a non-empty
+  folder without it gives 409. A symlink loses only the link.
+- The root can't be renamed or deleted (400). With `--no-dotfiles`, new dotfile names give
+  403 `forbidden`. JSON bodies are limited to 64 KiB; a bigger or malformed one gives 400.

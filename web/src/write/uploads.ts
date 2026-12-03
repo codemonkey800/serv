@@ -1,0 +1,356 @@
+// The upload queue: XMLHttpRequest PUTs (fetch can't report upload progress), a few at a time,
+// with cancel, retry and the 409 Overwrite / Skip / Keep both choice.
+import { createSignal } from 'solid-js';
+import { encodePath } from '../api/client';
+import type { Entry } from '../api/types';
+import { formatSize } from '../lib/format';
+import type { PickedFile } from './drop';
+import { keepBothName } from './names';
+
+export type UploadStatus = 'waiting' | 'uploading' | 'done' | 'failed' | 'canceled' | 'skipped' | 'conflict';
+export type Resolution = 'overwrite' | 'skip' | 'keep';
+
+export interface UploadItem {
+  readonly id: number;
+  readonly file: Blob;
+  /** Target folder, ending in `/`. */
+  readonly dir: string;
+  /** The name as picked or dropped, `/`-separated below `dir`. */
+  readonly original: string;
+  /** The name being sent: `original`, or a `name (n).ext` copy after Keep both. */
+  name: string;
+  size: number;
+  loaded: number;
+  status: UploadStatus;
+  error?: string;
+  overwrite: boolean;
+  /** The `(n)` of a Keep both copy, 0 otherwise. */
+  copy: number;
+  startedAt: number;
+  entry?: Entry;
+}
+
+export interface SendRequest {
+  dir: string;
+  name: string;
+  overwrite: boolean;
+  file: Blob;
+}
+
+/** One request in flight. `status` -1 means aborted, 0 means a network error. */
+export interface Transfer {
+  abort(): void;
+  done: Promise<{ status: number; body: string }>;
+}
+
+export type Sender = (req: SendRequest, onProgress: (loaded: number) => void) => Transfer;
+
+/** The upload URL from docs/api.md: the folder is a path, the name a fully encoded value. */
+export function uploadUrl(dir: string, name: string, overwrite: boolean): string {
+  return (
+    `/__serv/api/fs/upload?path=${encodePath(dir)}&name=${encodeURIComponent(name)}` + (overwrite ? '&overwrite=1' : '')
+  );
+}
+
+/** Sends one upload with XMLHttpRequest, with the write guard header. */
+export const xhrSend: Sender = (req, onProgress) => {
+  const xhr = new XMLHttpRequest();
+  const done = new Promise<{ status: number; body: string }>((ok) => {
+    xhr.onload = () => ok({ status: xhr.status, body: String(xhr.responseText ?? '') });
+    xhr.onerror = () => ok({ status: 0, body: '' });
+    xhr.onabort = () => ok({ status: -1, body: '' });
+  });
+  xhr.open('PUT', uploadUrl(req.dir, req.name, req.overwrite));
+  xhr.setRequestHeader('X-Serv-Write', '1');
+  xhr.setRequestHeader('Accept', 'application/json');
+  if (xhr.upload) xhr.upload.onprogress = (e) => onProgress(e.loaded);
+  xhr.send(req.file);
+  return { abort: () => xhr.abort(), done };
+};
+
+/** The 413 message, naming the limit when the server has one. */
+export function tooLargeMessage(max: number | null | undefined): string {
+  return max != null ? `Too large. The upload limit is ${formatSize(max)}.` : 'Too large for this server.';
+}
+
+function serverMessage(body: string, status: number): string {
+  try {
+    const j = JSON.parse(body) as { message?: unknown };
+    if (typeof j.message === 'string' && j.message) return j.message;
+  } catch {
+    // not JSON
+  }
+  return `HTTP ${status}`;
+}
+
+export interface QueueOptions {
+  limit?: number;
+  send?: Sender;
+  maxUpload?: () => number | null | undefined;
+  /** After each finished upload. */
+  onDone?: (item: UploadItem) => void;
+  /** After each failure, with the message shown on the item. */
+  onError?: (item: UploadItem) => void;
+}
+
+export interface QueueStats {
+  total: number;
+  done: number;
+  uploading: number;
+  waiting: number;
+  failed: number;
+  /** Items that have started: done, failed, skipped, canceled or in flight. */
+  started: number;
+  bytes: number;
+  loaded: number;
+  /** Bytes per second since this batch began, 0 when idle. */
+  speed: number;
+  busy: boolean;
+}
+
+const OPEN: ReadonlySet<UploadStatus> = new Set(['waiting', 'uploading', 'conflict']);
+
+export class UploadQueue {
+  items: UploadItem[] = [];
+  readonly limit: number;
+  private send: Sender;
+  private transfers = new Map<number, Transfer>();
+  private policy: Resolution | null = null;
+  private nextId = 1;
+  private batchStart = 0;
+  private batchBase = 0;
+  private pending = false;
+  /** Reactive version: read it to track changes. */
+  readonly version: () => number;
+  private setVersion: (f: (n: number) => number) => void;
+
+  constructor(private opts: QueueOptions = {}) {
+    this.limit = opts.limit ?? 3;
+    this.send = opts.send ?? xhrSend;
+    const [v, setV] = createSignal(0, { ownedWrite: true });
+    this.version = v;
+    this.setVersion = setV;
+  }
+
+  private bump() {
+    this.pending = false;
+    this.setVersion((n) => n + 1);
+  }
+
+  /** Progress events come fast; coalesce them to a few renders per second. */
+  private bumpSoon() {
+    if (this.pending) return;
+    this.pending = true;
+    setTimeout(() => this.pending && this.bump(), 100);
+  }
+
+  get busy(): boolean {
+    return this.items.some((i) => OPEN.has(i.status));
+  }
+
+  /** The first upload waiting on an Overwrite / Skip / Keep both answer. */
+  get conflict(): UploadItem | undefined {
+    return this.items.find((i) => i.status === 'conflict');
+  }
+
+  add(files: PickedFile[], dir: string): UploadItem[] {
+    if (!files.length) return [];
+    if (!this.busy) {
+      this.batchStart = Date.now();
+      this.batchBase = this.items.reduce((s, i) => s + i.loaded, 0);
+      this.policy = null;
+    }
+    const added = files.map<UploadItem>((f) => ({
+      id: this.nextId++,
+      file: f.file,
+      dir,
+      original: f.name,
+      name: f.name,
+      size: f.file.size,
+      loaded: 0,
+      status: 'waiting',
+      overwrite: false,
+      copy: 0,
+      startedAt: 0,
+    }));
+    this.items.push(...added);
+    this.pump();
+    this.bump();
+    return added;
+  }
+
+  private pump() {
+    while (this.transfers.size < this.limit) {
+      const next = this.items.find((i) => i.status === 'waiting');
+      if (!next) break;
+      this.start(next);
+    }
+  }
+
+  private start(item: UploadItem) {
+    item.status = 'uploading';
+    item.loaded = 0;
+    item.error = undefined;
+    item.startedAt = Date.now();
+    const t = this.send({ dir: item.dir, name: item.name, overwrite: item.overwrite, file: item.file }, (n) => {
+      if (item.status !== 'uploading') return;
+      item.loaded = Math.min(n, item.size);
+      this.bumpSoon();
+    });
+    this.transfers.set(item.id, t);
+    t.done.then(
+      (r) => this.finish(item, t, r.status, r.body),
+      () => this.finish(item, t, 0, ''),
+    );
+  }
+
+  private finish(item: UploadItem, t: Transfer, status: number, body: string) {
+    if (this.transfers.get(item.id) !== t) return;
+    this.transfers.delete(item.id);
+    if (item.status !== 'uploading') {
+      // Canceled while in flight; its status is already set.
+    } else if (status >= 200 && status < 300) {
+      item.status = 'done';
+      item.loaded = item.size;
+      try {
+        item.entry = JSON.parse(body) as Entry;
+      } catch {
+        item.entry = undefined;
+      }
+      this.opts.onDone?.(item);
+    } else if (status === 409) {
+      this.onConflict(item, body);
+    } else if (status === -1) {
+      item.status = 'canceled';
+    } else {
+      item.status = 'failed';
+      item.loaded = 0;
+      item.error =
+        status === 413
+          ? tooLargeMessage(this.opts.maxUpload?.())
+          : status === 0
+            ? 'Network error. Check the connection and retry.'
+            : serverMessage(body, status);
+      this.opts.onError?.(item);
+    }
+    this.pump();
+    this.bump();
+  }
+
+  private onConflict(item: UploadItem, body: string) {
+    item.loaded = 0;
+    if (item.overwrite) {
+      // Overwrite still conflicts: a folder holds the name, and asking again can't help.
+      item.status = 'failed';
+      item.error = serverMessage(body, 409);
+      this.opts.onError?.(item);
+    } else if (item.copy > 0) {
+      // A Keep both copy that also exists: try the next number.
+      this.apply(item, 'keep');
+    } else if (this.policy) {
+      this.apply(item, this.policy);
+    } else {
+      item.status = 'conflict';
+    }
+  }
+
+  private apply(item: UploadItem, r: Resolution) {
+    if (r === 'skip') {
+      item.status = 'skipped';
+      return;
+    }
+    if (r === 'overwrite') {
+      item.overwrite = true;
+    } else {
+      item.copy += 1;
+      item.name = keepBothName(item.original, item.copy);
+    }
+    item.status = 'waiting';
+  }
+
+  /** Answers a 409. With `all`, the same answer goes to every other conflict in this batch. */
+  resolve(id: number, r: Resolution, all = false) {
+    const item = this.items.find((i) => i.id === id);
+    if (!item || item.status !== 'conflict') return;
+    this.apply(item, r);
+    if (all) {
+      this.policy = r;
+      for (const i of this.items) if (i.status === 'conflict') this.apply(i, r);
+    }
+    this.pump();
+    this.bump();
+  }
+
+  cancel(id: number) {
+    const item = this.items.find((i) => i.id === id);
+    if (!item || !OPEN.has(item.status)) return;
+    item.status = 'canceled';
+    item.loaded = 0;
+    const t = this.transfers.get(id);
+    if (t) {
+      this.transfers.delete(id);
+      t.abort();
+    }
+    this.pump();
+    this.bump();
+  }
+
+  cancelAll() {
+    for (const i of this.items) {
+      if (!OPEN.has(i.status)) continue;
+      i.status = 'canceled';
+      i.loaded = 0;
+    }
+    const ts = [...this.transfers.values()];
+    this.transfers.clear();
+    ts.forEach((t) => t.abort());
+    this.bump();
+  }
+
+  retry(id: number) {
+    const item = this.items.find((i) => i.id === id);
+    if (!item || !(item.status === 'failed' || item.status === 'canceled')) return;
+    if (!this.busy) {
+      this.batchStart = Date.now();
+      this.batchBase = this.items.reduce((s, i) => s + i.loaded, 0);
+    }
+    item.status = 'waiting';
+    item.error = undefined;
+    this.pump();
+    this.bump();
+  }
+
+  /** Drops every finished item. Open ones stay. */
+  clear() {
+    this.items = this.items.filter((i) => OPEN.has(i.status));
+    this.bump();
+  }
+
+  stats(now = Date.now()): QueueStats {
+    const s: QueueStats = {
+      total: this.items.length,
+      done: 0,
+      uploading: 0,
+      waiting: 0,
+      failed: 0,
+      started: 0,
+      bytes: 0,
+      loaded: 0,
+      speed: 0,
+      busy: false,
+    };
+    for (const i of this.items) {
+      s.bytes += i.size;
+      s.loaded += i.status === 'done' ? i.size : i.loaded;
+      if (i.status === 'done') s.done++;
+      else if (i.status === 'uploading') s.uploading++;
+      else if (i.status === 'waiting' || i.status === 'conflict') s.waiting++;
+      else if (i.status === 'failed') s.failed++;
+      if (i.status !== 'waiting' && i.status !== 'conflict') s.started++;
+    }
+    s.busy = s.uploading + s.waiting > 0;
+    const secs = (now - this.batchStart) / 1000;
+    if (s.busy && secs > 0.25) s.speed = Math.max(0, (s.loaded - this.batchBase) / secs);
+    return s;
+  }
+}

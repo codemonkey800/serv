@@ -1,0 +1,196 @@
+import DOMPurify from 'dompurify';
+import MarkdownIt from 'markdown-it';
+import anchor from 'markdown-it-anchor';
+import footnote from 'markdown-it-footnote';
+import taskLists from 'markdown-it-task-lists';
+import { zipEntryUrl } from '../../api/client';
+import { browseUrl, rawUrl, viewUrl } from '../../app/router';
+import { langFor } from '../../lib/highlight';
+
+/** DOMPurify prefixes every id and name with this, so document content can't clobber globals. */
+export const ID_PREFIX = 'user-content-';
+
+// The mockup's link icon, shown beside a heading on hover.
+const LINK_ICON =
+  '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path fill="none" stroke="currentColor" ' +
+  'stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="m11 6l1.5-1.5a5 5 0 0 1 8.415 ' +
+  '3.51A5 5 0 0 1 19.5 11.5L18 13m-5 5l-1.5 1.5a5 5 0 0 1-8.415-3.51A5 5 0 0 1 4.5 12.5L6 11m3 4l6-6"/></svg>';
+
+/** GitHub's heading slug: lowercase, punctuation dropped, spaces to hyphens. */
+export function slugify(s: string): string {
+  return s
+    .trim()
+    .toLowerCase()
+    .replace(/[^\p{L}\p{M}\p{N}\p{Pc} -]/gu, '')
+    .replace(/ /g, '-');
+}
+
+/** The Shiki grammar id for a fence's info string, e.g. `ts` or `rust`. */
+export function fenceLang(info: string): string | null {
+  const l = info.trim().split(/\s+/)[0]?.toLowerCase() ?? '';
+  if (!l) return null;
+  if (l === 'shell' || l === 'console') return 'shellscript';
+  return langFor(l) ?? langFor('x.' + l) ?? l;
+}
+
+type Parser = InstanceType<typeof MarkdownIt>;
+
+function createParser(): Parser {
+  const md = new MarkdownIt({ html: true, linkify: false, typographer: false });
+  md.use(taskLists, { enabled: false });
+  md.use(footnote);
+  md.use(anchor, {
+    slugify,
+    tabIndex: false,
+    permalink: anchor.permalink.linkInsideHeader({
+      symbol: LINK_ICON,
+      placement: 'before',
+      class: 'anchor',
+      ariaHidden: true,
+      space: false,
+    }),
+  });
+  // Fences render as placeholders; the viewer highlights them, or draws Mermaid, after mount.
+  md.renderer.rules.fence = (tokens, idx) => {
+    const t = tokens[idx];
+    const info = t.info ? md.utils.unescapeAll(t.info).trim() : '';
+    const code = md.utils.escapeHtml(t.content);
+    if (info.split(/\s+/)[0]?.toLowerCase() === 'mermaid') {
+      return (
+        '<div class="mmd" data-mermaid=""><span class="tag">mermaid</span>' +
+        `<pre class="mmd-src"><code>${code}</code></pre></div>\n`
+      );
+    }
+    const lang = fenceLang(info);
+    const attr = lang ? ` data-lang="${md.utils.escapeHtml(lang)}"` : '';
+    return `<pre class="fence"${attr}><code>${code}</code></pre>\n`;
+  };
+  return md;
+}
+
+let parser: Parser | undefined;
+
+/** Markdown to HTML, unsanitized. */
+export function toHtml(src: string): string {
+  parser ??= createParser();
+  return parser.render(src);
+}
+
+/** True when the source has a ```mermaid fence, so the viewer knows to import Mermaid. */
+export function hasMermaid(src: string): boolean {
+  return /^ {0,3}(`{3,}|~{3,})\s*mermaid\b/im.test(src);
+}
+
+/** Drops script, iframe and the like, plus every event handler. Ids get `ID_PREFIX`. */
+export function sanitize(html: string): DocumentFragment {
+  return DOMPurify.sanitize(html, {
+    RETURN_DOM_FRAGMENT: true,
+    SANITIZE_NAMED_PROPS: true,
+    FORBID_TAGS: ['script', 'iframe', 'frame', 'frameset', 'object', 'embed', 'base', 'meta', 'link', 'style', 'form'],
+    ADD_ATTR: ['target'],
+  });
+}
+
+/** Where a document lives: its folder, and the archive holding it if it's a zip entry. */
+export interface DocBase {
+  /** Folder path, starting and ending with `/`. Inside an archive it's relative to the archive root. */
+  dir: string;
+  archive: string | null;
+}
+
+/** The base for a viewer's file: a zip entry's `src` names its archive. */
+export function docBase(entryPath: string, src: string): DocBase {
+  let archive: string | null = null;
+  if (src.startsWith('/__serv/zip/entry?')) archive = new URLSearchParams(src.slice(src.indexOf('?'))).get('path');
+  const p = entryPath.startsWith('/') ? entryPath : '/' + entryPath;
+  return { dir: p.slice(0, p.lastIndexOf('/') + 1), archive };
+}
+
+const SCHEME = /^[a-z][a-z0-9+.-]*:/i;
+
+function decodeSegment(s: string): string {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+}
+
+/** Resolves a relative reference against the folder. Returns null for absolute URLs and pure fragments. */
+export function resolveRef(ref: string, base: DocBase): { path: string; search: string; hash: string } | null {
+  const r = ref.trim();
+  if (!r || r.startsWith('#') || r.startsWith('//') || SCHEME.test(r)) return null;
+  let u: URL;
+  try {
+    u = new URL(r, 'http://doc' + rawUrl(base.dir));
+  } catch {
+    return null;
+  }
+  return { path: u.pathname.split('/').map(decodeSegment).join('/'), search: u.search, hash: u.hash };
+}
+
+/** Raw bytes URL for a relative image or media `src`. */
+export function rawRef(ref: string, base: DocBase): string | null {
+  const r = resolveRef(ref, base);
+  if (!r) return null;
+  if (base.archive != null) return zipEntryUrl(base.archive, r.path.slice(1));
+  return rawUrl(r.path) + r.search;
+}
+
+/** In-app URL for a relative link: a file's viewer, or a folder's browser when it ends in `/`. */
+export function linkRef(ref: string, base: DocBase): string | null {
+  const r = resolveRef(ref, base);
+  if (!r) return null;
+  if (base.archive != null) {
+    const inner = r.path.slice(1);
+    // Folders inside an archive open the archive's own listing.
+    return inner && !inner.endsWith('/') ? viewUrl(base.archive, inner) + r.hash : viewUrl(base.archive);
+  }
+  // A link with its own query (`?download`, `?raw`) keeps it and goes to the server as written.
+  if (r.search) return rawUrl(r.path) + r.search + r.hash;
+  if (r.path.endsWith('/')) return browseUrl(r.path) + r.hash;
+  return viewUrl(r.path) + r.hash;
+}
+
+function isExternal(href: string): boolean {
+  return /^https?:\/\//i.test(href) || href.startsWith('//');
+}
+
+/** Rewrites links and media in the sanitized fragment for this document's folder. */
+export function rewrite(frag: DocumentFragment, base: DocBase): void {
+  for (const el of frag.querySelectorAll<HTMLElement>('img[src], video[src], audio[src], source[src], video[poster]')) {
+    for (const attr of ['src', 'poster']) {
+      const v = el.getAttribute(attr);
+      if (v == null) continue;
+      const u = rawRef(v, base);
+      if (u) el.setAttribute(attr, u);
+    }
+  }
+  for (const a of frag.querySelectorAll<HTMLAnchorElement>('a[href]')) {
+    const href = a.getAttribute('href') ?? '';
+    if (href.startsWith('#')) {
+      a.setAttribute('data-hash', '');
+      continue;
+    }
+    if (isExternal(href)) {
+      a.setAttribute('target', '_blank');
+      a.setAttribute('rel', 'noopener noreferrer');
+      a.setAttribute('data-external', '');
+      continue;
+    }
+    if (SCHEME.test(href)) continue;
+    const u = linkRef(href, base);
+    if (u) {
+      a.setAttribute('href', u);
+      a.setAttribute('data-internal', '');
+      a.removeAttribute('target');
+    }
+  }
+}
+
+/** Markdown source to a sanitized, rewritten fragment ready to insert. */
+export function renderMarkdown(src: string, base: DocBase): DocumentFragment {
+  const frag = sanitize(toHtml(src));
+  rewrite(frag, base);
+  return frag;
+}

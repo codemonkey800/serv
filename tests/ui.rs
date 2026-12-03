@@ -1,0 +1,160 @@
+//! The embedded UI shell and `/__serv/assets/*`.
+
+mod common;
+
+use axum::body::to_bytes;
+use axum::http::StatusCode;
+use axum::http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE};
+use serv::config::Config;
+use serv::state::AppState;
+
+/// Calls `ui::shell` directly: routing `?view`/`?browse` to it belongs to the file responder.
+async fn shell_html() -> (axum::http::HeaderMap, String) {
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let mut config = Config::for_root(root.path());
+    config.cache_dir = cache.path().to_path_buf();
+    let state = AppState::new(config, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let res = serv::ui::shell(&state);
+    assert_eq!(res.status(), StatusCode::OK);
+    let headers = res.headers().clone();
+    let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+    (headers, String::from_utf8(body.to_vec()).unwrap())
+}
+
+/// The first hashed `/__serv/assets/immutable/...` URL in the shell's `src` or `href` attributes.
+/// Unhashed files such as `theme-boot.js` are skipped.
+fn first_asset(html: &str) -> Option<String> {
+    for attr in ["src=\"", "href=\""] {
+        for part in html.split(attr).skip(1) {
+            let url = part.split('"').next().unwrap_or("");
+            if url.starts_with("/__serv/assets/immutable/") {
+                return Some(url.to_string());
+            }
+        }
+    }
+    None
+}
+
+#[tokio::test]
+async fn shell_has_html_no_cache_and_strict_csp() {
+    let (headers, body) = shell_html().await;
+    assert_eq!(headers[CONTENT_TYPE], "text/html; charset=utf-8");
+    assert_eq!(headers[CACHE_CONTROL], "no-cache");
+    let csp = headers[CONTENT_SECURITY_POLICY].to_str().unwrap();
+    for directive in [
+        "default-src 'self'",
+        "img-src * data: blob:",
+        "media-src 'self' blob:",
+        "style-src 'self' 'unsafe-inline'",
+        "script-src 'self' 'wasm-unsafe-eval'",
+        "worker-src 'self' blob:",
+        "font-src 'self' blob: data:",
+        "frame-src 'self'",
+    ] {
+        assert!(
+            csp.split(';').any(|d| d.trim() == directive),
+            "CSP {csp:?} lacks {directive:?}"
+        );
+    }
+    let script_src = csp
+        .split(';')
+        .map(str::trim)
+        .find(|d| d.starts_with("script-src"))
+        .unwrap();
+    for token in script_src.split_whitespace() {
+        assert!(
+            token != "'unsafe-inline'" && token != "'unsafe-eval'",
+            "script-src allows {token}"
+        );
+    }
+    assert!(body.contains("<html"), "shell body: {body}");
+}
+
+#[tokio::test]
+async fn shell_has_no_inline_scripts() {
+    let (_, body) = shell_html().await;
+    for tag in body.split("<script").skip(1) {
+        let open = tag.split('>').next().unwrap_or("");
+        assert!(
+            open.contains("src="),
+            "inline <script> in shell: <script{tag}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn hashed_asset_is_immutable_with_mime_and_etag() {
+    let (_, html) = shell_html().await;
+    let Some(url) = first_asset(&html) else {
+        eprintln!(
+            "note: skipping, the shell references no assets (built with SERV_SKIP_WEB_BUILD)"
+        );
+        return;
+    };
+    let s = common::spawn(|_| {}).await;
+    let res = s.get(&url).await;
+    assert_eq!(res.status(), 200, "GET {url}");
+    let h = res.headers().clone();
+    let ct = h[CONTENT_TYPE.as_str()].to_str().unwrap();
+    if url.ends_with(".js") {
+        assert!(ct.contains("javascript"), "{url} has Content-Type {ct}");
+    } else if url.ends_with(".css") {
+        assert!(ct.starts_with("text/css"), "{url} has Content-Type {ct}");
+    }
+    assert_eq!(
+        h[CACHE_CONTROL.as_str()],
+        "public, max-age=31536000, immutable"
+    );
+    let etag = h["etag"].to_str().unwrap().to_string();
+    assert!(etag.starts_with('"') && etag.ends_with('"'), "etag {etag}");
+
+    let again = s
+        .client
+        .get(s.at(&url))
+        .header("If-None-Match", &etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(again.status(), 304);
+}
+
+#[tokio::test]
+async fn unhashed_asset_is_no_cache() {
+    let s = common::spawn(|_| {}).await;
+    let res = s.get("/__serv/assets/index.html").await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.headers()[CACHE_CONTROL.as_str()], "no-cache");
+    assert!(
+        res.headers()[CONTENT_TYPE.as_str()]
+            .to_str()
+            .unwrap()
+            .starts_with("text/html")
+    );
+    assert!(res.headers().contains_key("etag"));
+}
+
+#[tokio::test]
+async fn unknown_asset_is_json_404() {
+    let s = common::spawn(|_| {}).await;
+    for path in [
+        "/__serv/assets/immutable/nope-0000.js",
+        "/__serv/assets/missing.css",
+        "/__serv/assets/../Cargo.toml",
+    ] {
+        let res = s.get(path).await;
+        assert_eq!(res.status(), 404, "GET {path}");
+        if path.contains("..") {
+            continue; // the client may normalize this path away from /__serv/assets/
+        }
+        let body: serde_json::Value = res.json().await.unwrap();
+        assert_eq!(body["error"], "not_found", "GET {path}");
+    }
+}
+
+#[test]
+fn only_vite_output_is_hashed() {
+    assert!(serv::ui::is_hashed("immutable/index-B89JeIby.js"));
+    assert!(!serv::ui::is_hashed("index.html"));
+    assert!(!serv::ui::is_hashed("theme-boot.js"));
+}

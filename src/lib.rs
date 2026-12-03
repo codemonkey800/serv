@@ -1,0 +1,80 @@
+//! serv: a fast static file server with a built-in file browser.
+
+pub mod api;
+pub mod archive;
+pub mod banner;
+pub mod cli;
+pub mod config;
+pub mod fallback;
+pub mod files;
+pub mod kind;
+pub mod layers;
+pub mod livereload;
+pub mod media;
+pub mod safe_path;
+pub mod search;
+pub mod server;
+pub mod state;
+pub mod thumbs;
+pub mod ui;
+pub mod write;
+
+use anyhow::{Context, Result};
+use axum::Router;
+use tokio::net::TcpListener;
+
+use crate::config::Config;
+use crate::state::AppState;
+
+/// Builds the full app: route table, state and middleware.
+pub fn app(state: AppState) -> Router {
+    let router = api::routes().with_state(state.clone());
+    layers::apply(router, &state)
+}
+
+/// Validates, binds, prints the banner, opens the browser for `-o`, and serves until Ctrl-C.
+pub async fn run(config: Config) -> Result<()> {
+    config.validate()?;
+    let listener = server::bind(&config)
+        .await
+        .with_context(|| match config.port {
+            Some(p) => format!("cannot listen on {}:{p}", config.address),
+            None => format!("cannot listen on {}", config.address),
+        })?;
+    let port = listener.local_addr()?.port();
+    let root = std::fs::canonicalize(&config.root)?;
+    banner::print(&config, &root, port);
+    if let Some(path) = &config.open {
+        let path = if path.starts_with('/') {
+            path.clone()
+        } else {
+            format!("/{path}")
+        };
+        let url = format!("{}{path}", banner::primary_url(&config, port));
+        if let Err(e) = open::that_detached(&url) {
+            tracing::warn!("could not open the browser at {url}: {e}");
+        }
+    }
+    serve(listener, config).await
+}
+
+/// Serves on a pre-bound listener until Ctrl-C, then shuts down gracefully.
+pub async fn serve(listener: TcpListener, config: Config) -> Result<()> {
+    config.validate()?;
+    let state = AppState::new(config, listener.local_addr()?)?;
+    let tls = state.config.tls;
+    let config = state.config.clone();
+    let app = app(state);
+    if tls {
+        server::serve_tls(listener, app, &config, shutdown_signal()).await
+    } else {
+        server::serve_plain(listener, app, shutdown_signal()).await
+    }
+}
+
+async fn shutdown_signal() {
+    if tokio::signal::ctrl_c().await.is_err() {
+        // No signal handler available: run until the process is killed.
+        std::future::pending::<()>().await;
+    }
+}

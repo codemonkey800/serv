@@ -1,0 +1,19 @@
+/* Video viewer, from docs/design/mockups/viewers.html. The player keeps its dark ground in both themes. */
+.vvwrap{flex:1;min-height:0;display:flex;flex-direction:column;position:relative;background:var(--c-video-bg);color:var(--c-on-overlay)}
+.vvwrap .vvid{flex:1;min-height:0;height:auto}
+.vbar{display:flex;align-items:center;justify-content:flex-end;gap:2px;padding:4px var(--s-3);background:var(--c-overlay)}
+.vbar .ibtn{color:var(--c-on-overlay);position:relative}
+.vbar .ibtn:hover{background:rgba(255,255,255,.18)}
+.vbar .ibtn[aria-expanded=true]{box-shadow:inset 0 -2px 0 var(--c-on-overlay)}
+.vbar .lblbtn{font:var(--fw-medium) var(--fs-sm) var(--font-mono);width:auto;padding:0 8px}
+.vbar .menu{right:0;left:auto;top:auto;bottom:calc(100% + 8px);color:var(--c-text)}
+.vbar .menu .mi{color:var(--c-text)}
+.vbar .menu.spd{min-width:150px}
+.vbar .mhead.note{max-width:260px;white-space:normal}
+.vtoast{position:absolute;left:var(--s-4);bottom:92px;display:flex;align-items:center;gap:var(--s-3);padding:8px 8px 8px var(--s-4);border-radius:var(--r-md);background:var(--c-surface);border:1px solid var(--c-border-strong);color:var(--c-text);box-shadow:var(--sh-pop);font-size:var(--fs-sm);z-index:8}
+.vtoast .btn{height:28px;padding:0 10px}
+@container (max-width:700px){
+  .vbar .ibtn{width:32px}
+  .vbar .lblbtn{width:auto}
+  .vtoast{top:8px;bottom:auto;left:8px;right:8px}
+}

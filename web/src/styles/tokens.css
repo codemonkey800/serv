@@ -1,0 +1,66 @@
+/* serv design tokens. Sheet and biro: white sheets, ink type, one blue accent. Light is the default.
+   Dark applies through prefers-color-scheme, or through [data-theme=dark] on any element, so a container can force a theme. */
+:root,[data-theme=light]{
+  color-scheme:light;
+  /* surfaces */
+  --c-bg:#FFFFFF; --c-surface:#FFFFFF; --c-surface-2:#F7F7F7; --c-sunken:#F1F1F1;
+  --c-border:#E4E4E4; --c-border-strong:#CCCCCC; --c-hover:rgba(17,17,17,.05);
+  /* text */
+  --c-text:#111111; --c-text-2:#484848; --c-text-3:#6B6B6B;
+  /* accent: biro blue, used for the primary button, links, focus and the selected row */
+  --c-accent:#1A4BE0; --c-accent-hover:#1239B8; --c-accent-ink:#FFFFFF; --c-accent-soft:#EAF0FE; --c-focus:#1A4BE0;
+  /* status */
+  --c-danger:#C62828; --c-danger-ink:#FFFFFF; --c-danger-soft:#FCECEC; --c-ok:#1B7F4F; --c-warn:#9A5B00;
+  /* layers and stages */
+  --c-scrim:rgba(17,17,17,.45); --c-code-bg:#F7F7F7; --c-stage:#F1F1F1; --c-paper:#FFFFFF; --c-paper-ink:#1A1A1A;
+  --c-overlay:rgba(10,12,18,.78); --c-on-overlay:#FFFFFF; --c-video-bg:#000000; --c-qr-bg:#FFFFFF; --c-qr-ink:#111111; --c-device:#111111;
+  /* syntax */
+  --c-syn-kw:#C2255C; --c-syn-str:#137333; --c-syn-num:#B45309; --c-syn-com:#6B6B6B; --c-syn-fn:#1A4BE0;
+  /* shadows: only popovers and a hovered card carry one */
+  --sh-1:0 1px 2px rgba(17,17,17,.06);
+  --sh-hover:0 8px 24px rgba(17,17,17,.09);
+  --sh-pop:0 16px 40px rgba(17,17,17,.16),0 2px 6px rgba(17,17,17,.08);
+  /* radius: sharp family */
+  --r-xs:3px; --r-sm:4px; --r-md:6px; --r-lg:8px; --r-pill:999px; --r-device:34px;
+  /* spacing */
+  --s-1:4px; --s-2:8px; --s-3:12px; --s-4:16px; --s-5:24px; --s-6:32px; --s-7:48px; --s-8:64px; --s-9:96px;
+  /* size */
+  --ctl-h:36px; --ctl-h-sm:30px; --row-h:42px; --hit:44px; --icon-w:1.75;
+  /* type: Geist and Geist Mono (OFL), bundled by the app; system faces cover the gap */
+  --font-ui:"Geist","Geist Variable",ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  --font-mono:"Geist Mono","Geist Mono Variable",ui-monospace,"SF Mono",Menlo,Consolas,monospace;
+  --fs-xs:13px; --fs-sm:14px; --fs-md:15px; --fs-lg:18px; --fs-xl:24px; --fs-2xl:32px;
+  --fw-regular:400; --fw-medium:500; --lh-tight:1.2; --lh:1.5; --ls-tight:-.02em; --ls-display:-.03em;
+  /* motion */
+  --dur-fast:90ms; --dur:150ms; --dur-slow:200ms; --ease:cubic-bezier(.22,1,.36,1); --lift:2px;
+}
+[data-theme=dark]{
+  color-scheme:dark;
+  --c-bg:#0A0D14; --c-surface:#121726; --c-surface-2:#171D2E; --c-sunken:#06080D;
+  --c-border:#1F2638; --c-border-strong:#313B52; --c-hover:rgba(233,237,243,.06);
+  --c-text:#E9EDF3; --c-text-2:#B3BBC8; --c-text-3:#8891A1;
+  --c-accent:#5AB9FC; --c-accent-hover:#85CCFD; --c-accent-ink:#0A0D14; --c-accent-soft:#112238; --c-focus:#5AB9FC;
+  --c-danger:#FF7B72; --c-danger-ink:#1A0505; --c-danger-soft:#2D1416; --c-ok:#4CC38C; --c-warn:#E3A64A;
+  --c-scrim:rgba(0,0,0,.66); --c-code-bg:#0D111B; --c-stage:#06080D; --c-paper:#EEF1F5; --c-paper-ink:#1A1A1A;
+  --c-overlay:rgba(10,12,18,.78); --c-on-overlay:#FFFFFF; --c-video-bg:#000000; --c-qr-bg:#FFFFFF; --c-qr-ink:#111111; --c-device:#2A3347;
+  --c-syn-kw:#F28BA8; --c-syn-str:#7FD6A6; --c-syn-num:#F0A15E; --c-syn-com:#8891A1; --c-syn-fn:#5AB9FC;
+  --sh-1:0 1px 2px rgba(0,0,0,.4);
+  --sh-hover:0 8px 24px rgba(0,0,0,.45);
+  --sh-pop:0 16px 40px rgba(0,0,0,.6),0 2px 6px rgba(0,0,0,.45);
+}
+@media (prefers-color-scheme:dark){
+  :root:not([data-theme]){
+    color-scheme:dark;
+    --c-bg:#0A0D14; --c-surface:#121726; --c-surface-2:#171D2E; --c-sunken:#06080D;
+    --c-border:#1F2638; --c-border-strong:#313B52; --c-hover:rgba(233,237,243,.06);
+    --c-text:#E9EDF3; --c-text-2:#B3BBC8; --c-text-3:#8891A1;
+    --c-accent:#5AB9FC; --c-accent-hover:#85CCFD; --c-accent-ink:#0A0D14; --c-accent-soft:#112238; --c-focus:#5AB9FC;
+    --c-danger:#FF7B72; --c-danger-ink:#1A0505; --c-danger-soft:#2D1416; --c-ok:#4CC38C; --c-warn:#E3A64A;
+    --c-scrim:rgba(0,0,0,.66); --c-code-bg:#0D111B; --c-stage:#06080D; --c-paper:#EEF1F5; --c-paper-ink:#1A1A1A;
+    --c-overlay:rgba(10,12,18,.78); --c-on-overlay:#FFFFFF; --c-video-bg:#000000; --c-qr-bg:#FFFFFF; --c-qr-ink:#111111; --c-device:#2A3347;
+    --c-syn-kw:#F28BA8; --c-syn-str:#7FD6A6; --c-syn-num:#F0A15E; --c-syn-com:#8891A1; --c-syn-fn:#5AB9FC;
+    --sh-1:0 1px 2px rgba(0,0,0,.4);
+    --sh-hover:0 8px 24px rgba(0,0,0,.45);
+    --sh-pop:0 16px 40px rgba(0,0,0,.6),0 2px 6px rgba(0,0,0,.45);
+  }
+}

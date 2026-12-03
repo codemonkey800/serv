@@ -1,0 +1,181 @@
+//! `GET /__serv/api/subtitles` and `GET /__serv/vtt`.
+
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use serde::Serialize;
+use serde_json::json;
+
+use crate::media::{self, SubFormat};
+use crate::safe_path::{self, PathError, ResolveOpts, Resolved, Root};
+use crate::state::AppState;
+
+/// Subtitle files larger than this are refused by `/__serv/vtt`.
+const MAX_SUBTITLE_BYTES: u64 = 32 * 1024 * 1024;
+
+const VTT_TYPE: &str = "text/vtt; charset=utf-8";
+
+#[derive(Debug, Serialize)]
+struct Track {
+    path: String,
+    src: String,
+    lang: Option<String>,
+    label: String,
+    format: SubFormat,
+}
+
+pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
+    let resolved = match resolve_param(&s, req.uri().query()).await {
+        Ok(r) => r,
+        Err(res) => return res,
+    };
+    if resolved.is_dir() {
+        return super::error(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "path must be a file",
+        );
+    }
+    let root = s.root.clone();
+    let opts = s.config.resolve_opts();
+    let tracks = tokio::task::spawn_blocking(move || find_tracks(&root, &opts, &resolved))
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!("subtitle scan task failed: {e}");
+            Vec::new()
+        });
+    super::json_ok(&json!({ "tracks": tracks }))
+}
+
+/// Same-folder sidecars of the video at `video`, sorted with the language-less ones first.
+fn find_tracks(root: &Root, opts: &ResolveOpts, video: &Resolved) -> Vec<Track> {
+    // The requested folder and name, not the canonical ones: a symlinked video looks for
+    // sidecars beside the link.
+    let Some((parent_rel, video_name)) = video.rel.rsplit_once('/') else {
+        return Vec::new();
+    };
+    let parent_url = format!("{}/", media::encode_path(parent_rel));
+    let Ok(dir) = safe_path::resolve(root, &parent_url, opts) else {
+        return Vec::new();
+    };
+    let dotfiles = opts.allow_dotfiles;
+    let Ok(read) = std::fs::read_dir(&dir.fs_path) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(String, media::Sidecar)> = read
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            if name == video_name || (!dotfiles && name.starts_with('.')) {
+                return None;
+            }
+            let side = media::match_sidecar(video_name, &name)?;
+            // Follows symlinks; the vtt route re-checks containment through safe_path.
+            std::fs::metadata(e.path())
+                .ok()?
+                .is_file()
+                .then_some((name, side))
+        })
+        .collect();
+    found.sort_by(|a, b| {
+        (a.1.lang.is_some(), a.0.to_lowercase()).cmp(&(b.1.lang.is_some(), b.0.to_lowercase()))
+    });
+    found
+        .into_iter()
+        .map(|(name, side)| {
+            let path = media::encode_path(&format!("{parent_rel}/{name}"));
+            let src = match side.format {
+                SubFormat::Vtt => path.clone(),
+                SubFormat::Srt => format!("/__serv/vtt?path={path}"),
+            };
+            Track {
+                label: side.label(),
+                lang: side.lang,
+                format: side.format,
+                path,
+                src,
+            }
+        })
+        .collect()
+}
+
+pub async fn vtt(State(s): State<AppState>, req: Request) -> Response {
+    let resolved = match resolve_param(&s, req.uri().query()).await {
+        Ok(r) => r,
+        Err(res) => return res,
+    };
+    let lower = resolved.rel.to_ascii_lowercase();
+    let format = if lower.ends_with(".srt") {
+        SubFormat::Srt
+    } else if lower.ends_with(".vtt") {
+        SubFormat::Vtt
+    } else {
+        return super::error(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "path must be a .srt or .vtt file",
+        );
+    };
+    if resolved.is_dir() {
+        return super::error(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "path must be a file",
+        );
+    }
+    if resolved.meta.len() > MAX_SUBTITLE_BYTES {
+        return super::error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too_large",
+            "subtitle file is too large",
+        );
+    }
+    let bytes = match tokio::fs::read(&resolved.fs_path).await {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!("could not read {}: {e}", resolved.fs_path.display());
+            return super::path_error(PathError::NotFound);
+        }
+    };
+    let body = match format {
+        SubFormat::Vtt => Body::from(bytes),
+        SubFormat::Srt => {
+            match tokio::task::spawn_blocking(move || media::srt_to_vtt(&bytes)).await {
+                Ok(text) => Body::from(text),
+                Err(_) => return super::path_error(PathError::NotFound),
+            }
+        }
+    };
+    let mut res = body.into_response();
+    res.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(VTT_TYPE));
+    res
+}
+
+/// Resolves the required `path` query param, or returns the error response.
+async fn resolve_param(s: &AppState, query: Option<&str>) -> Result<Resolved, Response> {
+    // Still percent-encoded (form `+` as `%20`): safe_path decodes it exactly once.
+    let Some(path) = raw_param(query.unwrap_or(""), "path").map(super::search::raw_path) else {
+        return Err(super::error(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "path is required",
+        ));
+    };
+    let root = s.root.clone();
+    let opts = s.config.resolve_opts();
+    match tokio::task::spawn_blocking(move || safe_path::resolve(&root, &path, &opts)).await {
+        Ok(Ok(r)) => Ok(r),
+        Ok(Err(e)) => Err(super::path_error(e)),
+        Err(_) => Err(super::path_error(PathError::NotFound)),
+    }
+}
+
+/// The first `name=` value in a raw query string, not decoded.
+pub(crate) fn raw_param<'a>(query: &'a str, name: &str) -> Option<&'a str> {
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        (k == name).then_some(v)
+    })
+}

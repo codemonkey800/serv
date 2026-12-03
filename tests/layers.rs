@@ -1,0 +1,549 @@
+mod common;
+
+use std::net::SocketAddr;
+
+use axum::Router;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::IntoResponse;
+use axum::routing::get;
+use base64::Engine;
+use serv::config::Config;
+use serv::state::AppState;
+
+const BIG: usize = 8 * 1024;
+
+fn text(n: usize) -> String {
+    "serv compresses text nicely. ".repeat(n / 29 + 1)[..n].to_string()
+}
+
+/// Serves `router` wrapped in `layers::apply` with a test config changed by `f`, so the
+/// compression rules can be checked against fixed responses.
+async fn spawn_layers(f: impl FnOnce(&mut Config)) -> (String, tempfile::TempDir) {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = Config::for_root(root.path());
+    config.cache_dir = root.path().join(".cache");
+    f(&mut config);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let state = AppState::new(config, addr).unwrap();
+    let router = Router::new()
+        .route(
+            "/big.txt",
+            get(|| async { ([(header::CONTENT_TYPE, "text/plain")], text(BIG)) }),
+        )
+        .route(
+            "/small.txt",
+            get(|| async { ([(header::CONTENT_TYPE, "text/plain")], text(500)) }),
+        )
+        .route(
+            "/logo.svg",
+            get(|| async { ([(header::CONTENT_TYPE, "image/svg+xml")], text(BIG)) }),
+        )
+        .route(
+            "/photo.png",
+            get(|| async { ([(header::CONTENT_TYPE, "image/png")], text(BIG)) }),
+        )
+        .route(
+            "/clip.mp4",
+            get(|| async { ([(header::CONTENT_TYPE, "video/mp4")], text(BIG)) }),
+        )
+        .route(
+            "/song.mp3",
+            get(|| async { ([(header::CONTENT_TYPE, "audio/mpeg")], text(BIG)) }),
+        )
+        .route(
+            "/a.zip",
+            get(|| async { ([(header::CONTENT_TYPE, "application/zip")], text(BIG)) }),
+        )
+        .route(
+            "/f.woff2",
+            get(|| async { ([(header::CONTENT_TYPE, "font/woff2")], text(BIG)) }),
+        )
+        .route(
+            "/events",
+            get(|| async { ([(header::CONTENT_TYPE, "text/event-stream")], text(BIG)) }),
+        )
+        .route(
+            "/partial",
+            get(|| async {
+                let mut res = (
+                    StatusCode::PARTIAL_CONTENT,
+                    [(header::CONTENT_TYPE, "text/plain")],
+                    text(BIG),
+                )
+                    .into_response();
+                res.headers_mut().insert(
+                    header::CONTENT_RANGE,
+                    HeaderValue::from_str(&format!("bytes 0-{}/{}", BIG - 1, BIG * 2)).unwrap(),
+                );
+                res
+            }),
+        )
+        .route(
+            "/encoded",
+            get(|| async {
+                (
+                    [
+                        (header::CONTENT_TYPE, "text/plain"),
+                        (header::CONTENT_ENCODING, "gzip"),
+                    ],
+                    text(BIG),
+                )
+            }),
+        );
+    let app = serv::layers::apply(router, &state);
+    tokio::spawn(serv::server::serve_plain(
+        listener,
+        app,
+        std::future::pending(),
+    ));
+    (format!("http://{addr}"), root)
+}
+
+async fn encoding(url: &str, accept: &str) -> (StatusCode, Option<String>, usize) {
+    let res = reqwest::Client::new()
+        .get(url)
+        .header("accept-encoding", accept)
+        .send()
+        .await
+        .unwrap();
+    let status = res.status();
+    let enc = res
+        .headers()
+        .get("content-encoding")
+        .map(|v| v.to_str().unwrap().to_string());
+    let len = res.bytes().await.unwrap().len();
+    (status, enc, len)
+}
+
+#[tokio::test]
+async fn gzip_and_br_apply_to_large_text() {
+    let (url, _root) = spawn_layers(|_| {}).await;
+    let (_, enc, len) = encoding(&format!("{url}/big.txt"), "gzip").await;
+    assert_eq!(enc.as_deref(), Some("gzip"));
+    assert!(len < BIG, "gzip body should be smaller: {len}");
+    let (_, enc, len) = encoding(&format!("{url}/big.txt"), "br").await;
+    assert_eq!(enc.as_deref(), Some("br"));
+    assert!(len < BIG, "br body should be smaller: {len}");
+    let (_, enc, len) = encoding(&format!("{url}/big.txt"), "identity").await;
+    assert_eq!(enc, None);
+    assert_eq!(len, BIG);
+    let (_, enc, _) = encoding(&format!("{url}/logo.svg"), "gzip").await;
+    assert_eq!(enc.as_deref(), Some("gzip"), "svg is compressible");
+}
+
+#[tokio::test]
+async fn compression_skips_small_partial_encoded_and_media() {
+    let (url, _root) = spawn_layers(|_| {}).await;
+    for path in [
+        "/small.txt",
+        "/photo.png",
+        "/clip.mp4",
+        "/song.mp3",
+        "/a.zip",
+        "/f.woff2",
+        "/events",
+    ] {
+        let (status, enc, len) = encoding(&format!("{url}{path}"), "gzip, br").await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert_eq!(enc, None, "{path} must not be compressed");
+        assert!(len > 0, "{path}");
+    }
+    let (status, enc, len) = encoding(&format!("{url}/partial"), "gzip, br").await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(enc, None, "206 must not be compressed");
+    assert_eq!(len, BIG);
+    let (_, enc, len) = encoding(&format!("{url}/encoded"), "gzip, br").await;
+    assert_eq!(enc.as_deref(), Some("gzip"), "existing encoding is kept");
+    assert_eq!(len, BIG, "not compressed twice");
+}
+
+#[tokio::test]
+async fn no_compress_turns_compression_off() {
+    let (url, _root) = spawn_layers(|c| c.compress = false).await;
+    let (_, enc, len) = encoding(&format!("{url}/big.txt"), "gzip, br").await;
+    assert_eq!(enc, None);
+    assert_eq!(len, BIG);
+}
+
+#[tokio::test]
+async fn cors_headers_on_and_off() {
+    let off = common::spawn(|_| {}).await;
+    let res = off
+        .client
+        .get(off.at("/__serv/api/info"))
+        .header("origin", "http://elsewhere.test")
+        .send()
+        .await
+        .unwrap();
+    assert!(res.headers().get("access-control-allow-origin").is_none());
+
+    let on = common::spawn(|c| c.cors = Some(vec!["X-Custom".into()])).await;
+    let res = on
+        .client
+        .get(on.at("/__serv/api/info"))
+        .header("origin", "http://elsewhere.test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.headers()["access-control-allow-origin"], "*");
+
+    let pre = on
+        .client
+        .request(reqwest::Method::OPTIONS, on.at("/some/file.txt"))
+        .header("origin", "http://elsewhere.test")
+        .header("access-control-request-method", "GET")
+        .header("access-control-request-headers", "x-custom")
+        .send()
+        .await
+        .unwrap();
+    assert!(pre.status().is_success(), "{}", pre.status());
+    assert_eq!(pre.headers()["access-control-allow-origin"], "*");
+    let methods = pre.headers()["access-control-allow-methods"]
+        .to_str()
+        .unwrap()
+        .to_ascii_uppercase();
+    for m in ["GET", "HEAD", "OPTIONS"] {
+        assert!(methods.contains(m), "{methods}");
+    }
+    assert!(!methods.contains("POST"), "{methods}");
+    let headers = pre.headers()["access-control-allow-headers"]
+        .to_str()
+        .unwrap()
+        .to_ascii_lowercase();
+    assert!(headers.contains("x-custom"), "{headers}");
+    assert!(headers.contains("range"), "{headers}");
+}
+
+#[tokio::test]
+async fn cors_never_on_fs_routes() {
+    let s = common::spawn(|c| c.cors = Some(vec![])).await;
+    for path in [
+        "/__serv/api/fs/mkdir",
+        "/__serv/api/fs/rename",
+        "/__serv/api/fs/delete",
+    ] {
+        let res = s
+            .client
+            .post(s.at(path))
+            .header("origin", "http://evil.test")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            res.headers().get("access-control-allow-origin").is_none(),
+            "{path}"
+        );
+        let pre = s
+            .client
+            .request(reqwest::Method::OPTIONS, s.at(path))
+            .header("origin", "http://evil.test")
+            .header("access-control-request-method", "POST")
+            .header("access-control-request-headers", "x-serv-write")
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            pre.headers().get("access-control-allow-origin").is_none(),
+            "preflight on {path}"
+        );
+    }
+    let res = s
+        .client
+        .put(s.at("/__serv/api/fs/upload?path=/&name=a"))
+        .header("origin", "http://evil.test")
+        .send()
+        .await
+        .unwrap();
+    assert!(res.headers().get("access-control-allow-origin").is_none());
+}
+
+fn basic(user: &str, pass: &str) -> String {
+    let token = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+    format!("Basic {token}")
+}
+
+#[tokio::test]
+async fn basic_auth_protects_every_route() {
+    let s = common::spawn(|c| {
+        c.username = Some("alice".into());
+        c.password = Some("s3cret".into());
+        c.robots = Some("User-agent: *".into());
+    })
+    .await;
+
+    for path in [
+        "/",
+        "/robots.txt",
+        "/__serv/api/info",
+        "/__serv/assets/app.js",
+        "/__serv/livereload",
+    ] {
+        let res = s.get(path).await;
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{path}");
+        assert_eq!(res.headers()["www-authenticate"], "Basic realm=\"serv\"");
+        let body: serde_json::Value = res.json().await.unwrap();
+        assert_eq!(body["error"], "unauthorized");
+    }
+
+    let opt = s
+        .client
+        .request(reqwest::Method::OPTIONS, s.at("/"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(opt.status(), StatusCode::UNAUTHORIZED, "OPTIONS");
+
+    for auth in [
+        basic("alice", "wrong"),
+        basic("bob", "s3cret"),
+        basic("alice", "s3cret2"),
+        basic("alice", ""),
+        "Basic !!!notbase64".into(),
+        "Bearer abc".into(),
+    ] {
+        let res = s
+            .client
+            .get(s.at("/robots.txt"))
+            .header("authorization", &auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{auth}");
+    }
+
+    let ok = s
+        .client
+        .get(s.at("/robots.txt"))
+        .header("authorization", basic("alice", "s3cret"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    assert_eq!(ok.text().await.unwrap(), "User-agent: *");
+
+    let asset = s
+        .client
+        .get(s.at("/__serv/assets/app.js"))
+        .header("authorization", basic("alice", "s3cret"))
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(asset.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn auth_password_may_contain_colons() {
+    let s = common::spawn(|c| {
+        c.username = Some("u".into());
+        c.password = Some("a:b:c".into());
+        c.robots = Some("x".into());
+    })
+    .await;
+    let ok = s
+        .client
+        .get(s.at("/robots.txt"))
+        .header("authorization", basic("u", "a:b:c"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn robots_body() {
+    let s = common::spawn(|c| c.robots = Some(serv::config::DEFAULT_ROBOTS.into())).await;
+    let res = s.get("/robots.txt").await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(
+        res.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/plain")
+    );
+    assert_eq!(res.text().await.unwrap(), serv::config::DEFAULT_ROBOTS);
+
+    let custom = common::spawn(|c| c.robots = Some("User-agent: *\nAllow: /".into())).await;
+    assert_eq!(
+        custom.get("/robots.txt").await.text().await.unwrap(),
+        "User-agent: *\nAllow: /"
+    );
+}
+
+#[tokio::test]
+async fn tls_serves_with_self_signed_cert() {
+    let certs = tempfile::tempdir().unwrap();
+    let ck =
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".into(), "localhost".into()]).unwrap();
+    let cert_pem = ck.cert.pem();
+    let cert_path = certs.path().join("cert.pem");
+    let key_path = certs.path().join("key.pem");
+    std::fs::write(&cert_path, &cert_pem).unwrap();
+    std::fs::write(&key_path, ck.signing_key.serialize_pem()).unwrap();
+
+    let s = common::spawn(|c| {
+        c.tls = true;
+        c.cert = cert_path.clone();
+        c.key = key_path.clone();
+        c.robots = Some("tls robots".into());
+    })
+    .await;
+    assert!(s.url.starts_with("https://"), "{}", s.url);
+
+    let client = reqwest::Client::builder()
+        .tls_certs_only([reqwest::Certificate::from_pem(cert_pem.as_bytes()).unwrap()])
+        .build()
+        .unwrap();
+    let res = client.get(s.at("/robots.txt")).send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.text().await.unwrap(), "tls robots");
+
+    // A client that doesn't trust the cert is refused.
+    let untrusted = reqwest::Client::new();
+    assert!(untrusted.get(s.at("/robots.txt")).send().await.is_err());
+}
+
+#[tokio::test]
+async fn tls_shuts_down_gracefully() {
+    let certs = tempfile::tempdir().unwrap();
+    let ck = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let mut config = Config::for_root(certs.path());
+    config.cert = certs.path().join("cert.pem");
+    config.key = certs.path().join("key.pem");
+    std::fs::write(&config.cert, ck.cert.pem()).unwrap();
+    std::fs::write(&config.key, ck.signing_key.serialize_pem()).unwrap();
+    config.tls = true;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState::new(config.clone(), addr).unwrap();
+    let app = serv::app(state);
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        serv::server::serve_tls(listener, app, &config, async {
+            let _ = rx.await;
+        })
+        .await
+    });
+    tx.send(()).unwrap();
+    let out = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        .await
+        .expect("server stops after shutdown")
+        .unwrap();
+    assert!(out.is_ok(), "{out:?}");
+}
+
+#[test]
+fn log_line_format() {
+    use axum::http::Method;
+    let line = serv::layers::log_line(
+        "Tue, 01 Dec 2026 18:00:00 GMT",
+        None,
+        &Method::GET,
+        "/a b.txt?x=1",
+        "curl/8",
+    );
+    assert_eq!(
+        line,
+        "[Tue, 01 Dec 2026 18:00:00 GMT] \"GET /a b.txt?x=1\" \"curl/8\""
+    );
+    let line = serv::layers::log_line(
+        "d",
+        Some("10.0.0.2".parse().unwrap()),
+        &Method::HEAD,
+        "/",
+        "",
+    );
+    assert_eq!(line, "[d] 10.0.0.2 \"HEAD /\" \"\"");
+}
+
+#[test]
+fn log_dates_utc_and_local() {
+    use chrono::{FixedOffset, TimeZone, Utc};
+    use serv::layers::{format_local, format_utc};
+    // 2026-12-01T18:00:00Z is a Tuesday.
+    let t = 1_796_148_000;
+    let at = |secs| Utc.timestamp_opt(secs, 0).unwrap();
+    assert_eq!(format_utc(&at(t)), "Tue, 01 Dec 2026 18:00:00 GMT");
+    assert_eq!(format_utc(&at(0)), "Thu, 01 Jan 1970 00:00:00 GMT");
+    assert_eq!(
+        format_utc(&at(951_782_400)),
+        "Tue, 29 Feb 2000 00:00:00 GMT"
+    );
+
+    let pst = FixedOffset::west_opt(8 * 3600).unwrap();
+    assert_eq!(
+        format_local(&at(t).with_timezone(&pst)),
+        "Tue Dec 01 2026 10:00:00 GMT-0800"
+    );
+    let ist = FixedOffset::east_opt(5 * 3600 + 30 * 60).unwrap();
+    assert_eq!(
+        format_local(&at(t).with_timezone(&ist)),
+        "Tue Dec 01 2026 23:30:00 GMT+0530"
+    );
+    let utc = FixedOffset::east_opt(0).unwrap();
+    assert_eq!(
+        format_local(&at(t).with_timezone(&utc)),
+        "Tue Dec 01 2026 18:00:00 GMT+0000"
+    );
+}
+
+/// The system-local formatter keeps the `Www Mmm dd yyyy hh:mm:ss GMT+hhmm` layout.
+#[test]
+fn local_log_date_layout() {
+    let s = serv::layers::format_local(&chrono::Local::now());
+    let b = s.as_bytes();
+    assert_eq!(s.len(), 33, "{s}");
+    for (i, c) in [
+        (3, b' '),
+        (7, b' '),
+        (10, b' '),
+        (15, b' '),
+        (18, b':'),
+        (21, b':'),
+        (24, b' '),
+    ] {
+        assert_eq!(b[i], c, "{s}");
+    }
+    assert_eq!(&s[25..28], "GMT", "{s}");
+    assert!(matches!(b[28], b'+' | b'-'), "{s}");
+    for i in [8, 9, 11, 12, 13, 14, 16, 17, 19, 20, 22, 23, 29, 30, 31, 32] {
+        assert!(b[i].is_ascii_digit(), "{s}");
+    }
+    let days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    assert!(days.contains(&&s[..3]), "{s}");
+    let months = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    assert!(months.contains(&&s[4..7]), "{s}");
+}
+
+#[test]
+fn compressible_types() {
+    use serv::layers::compressible_type;
+    assert!(compressible_type("text/html; charset=utf-8"));
+    assert!(compressible_type("application/json"));
+    assert!(compressible_type("image/svg+xml"));
+    assert!(!compressible_type("image/jpeg"));
+    assert!(!compressible_type("video/webm"));
+    assert!(!compressible_type("audio/ogg"));
+    assert!(!compressible_type("application/zip"));
+    assert!(!compressible_type("font/woff2"));
+    assert!(!compressible_type("text/event-stream"));
+}
+
+#[tokio::test]
+async fn request_log_does_not_disturb_responses() {
+    for utc in [false, true] {
+        let s = common::spawn(|c| {
+            c.silent = false;
+            c.log_ip = true;
+            c.utc = utc;
+            c.robots = Some("logged".into());
+        })
+        .await;
+        let res = s.get("/robots.txt").await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.text().await.unwrap(), "logged");
+    }
+}

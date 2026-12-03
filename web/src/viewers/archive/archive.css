@@ -1,0 +1,35 @@
+/* Archive listing, from docs/design/mockups/viewers.html (#archive). */
+.archv{flex:1;min-height:0;display:flex;flex-direction:column;position:relative;background:var(--c-bg)}
+.archv .dtool{display:flex;align-items:center;gap:var(--s-2);padding:8px var(--s-4);background:var(--c-bg);border-bottom:1px solid var(--c-border);flex-wrap:wrap;position:sticky;top:0;z-index:4}
+.archv .dtool .sp{flex:1}
+.archv .dtool .meta{font:var(--fw-regular) var(--fs-xs) var(--font-mono);color:var(--c-text-3)}
+.archv .dtool .btn{height:28px;text-decoration:none}
+.archv .acrumbs{display:flex;align-items:center;gap:2px;min-width:0;flex-wrap:wrap;font-size:var(--fs-sm)}
+.archv .acrumbs .i{width:14px;height:14px;color:var(--c-text-3);flex:none}
+.archv .acrumbs a{color:var(--c-text-2);text-decoration:none;padding:2px 6px;border-radius:var(--r-sm);max-width:24ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.archv .acrumbs a:hover{background:var(--c-hover);color:var(--c-text)}
+.archv .acrumbs a[aria-current=page]{color:var(--c-text);font-weight:var(--fw-medium)}
+.arch{flex:1;overflow:auto;background:var(--c-bg);min-height:0}
+.arch .ar{display:grid;grid-template-columns:minmax(0,1fr) 96px 96px 132px 36px;align-items:center;padding:0 var(--s-4);height:40px;box-sizing:border-box;border-bottom:1px solid var(--c-border);font-size:var(--fs-sm);transition:background var(--dur-fast)}
+.arch .ar.h{height:36px;position:sticky;top:0;background:var(--c-bg);font-size:var(--fs-xs);font-weight:var(--fw-medium);color:var(--c-text-3);z-index:2;border-bottom-color:var(--c-border-strong)}
+.arch .arows{position:relative;width:100%}
+.arch .arows .ar{position:absolute;left:0;right:0}
+.arch .nm{display:flex;align-items:center;gap:var(--s-2);min-width:0;color:var(--c-text);text-decoration:none}
+/* the name link covers the row; the download button sits above it */
+.arch .nm::after{content:"";position:absolute;inset:0}
+.arch .nm:focus-visible{outline:none}
+.arch .nm:focus-visible::after{outline:2px solid var(--c-accent);outline-offset:-2px}
+.arch .nm .glyph{width:20px;height:20px;flex:none}
+.arch .nm span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.arch .r{text-align:right;color:var(--c-text-2);font:var(--fw-regular) var(--fs-xs) var(--font-mono)}
+.arch .ar.h .r{font-family:var(--font-ui)}
+.arch .ar:not(.h):hover{background:var(--c-hover)}
+.arch .dl{display:flex;justify-content:flex-end;position:relative;z-index:1}
+.arch .dl .ibtn{width:28px;height:28px;color:var(--c-text-3);text-decoration:none}
+.arch .dl .ibtn:hover{color:var(--c-text)}
+.arch .aempty{padding:var(--s-6) var(--s-4);color:var(--c-text-3);font-size:var(--fs-sm);margin:0}
+.archv .note{display:flex;align-items:center;gap:var(--s-2);padding:8px var(--s-4);font-size:var(--fs-xs);color:var(--c-text-2);background:var(--c-surface-2);border-top:1px solid var(--c-border)}
+@container (max-width:640px){
+  .arch .ar{grid-template-columns:minmax(0,1fr) 84px 36px}
+  .archv .dtool .meta{display:none}
+}

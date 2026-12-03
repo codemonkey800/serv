@@ -1,0 +1,113 @@
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::Path;
+
+use serv::banner::{Urls, qr_code, render, urls_for};
+use serv::config::Config;
+
+fn cfg() -> Config {
+    let mut c = Config::for_root(".");
+    c.address = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    c
+}
+
+const LAN: [Ipv4Addr; 2] = [Ipv4Addr::new(192, 168, 1, 5), Ipv4Addr::new(10, 0, 0, 2)];
+
+#[test]
+fn urls_for_unspecified_lists_loopback_and_lan() {
+    let u = urls_for(&cfg(), 8080, &LAN);
+    assert_eq!(u.local.as_deref(), Some("http://127.0.0.1:8080"));
+    assert_eq!(
+        u.lan,
+        vec!["http://192.168.1.5:8080", "http://10.0.0.2:8080"]
+    );
+}
+
+#[test]
+fn urls_for_loopback_has_no_lan() {
+    let mut c = cfg();
+    c.address = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let u = urls_for(&c, 9000, &LAN);
+    assert_eq!(u.local.as_deref(), Some("http://127.0.0.1:9000"));
+    assert!(u.lan.is_empty());
+}
+
+#[test]
+fn urls_for_specific_address_and_tls() {
+    let mut c = cfg();
+    c.address = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5));
+    c.tls = true;
+    let u = urls_for(&c, 443, &LAN);
+    assert_eq!(u.local, None);
+    assert_eq!(u.lan, vec!["https://192.168.1.5:443"]);
+    c.address = "::1".parse().unwrap();
+    assert_eq!(
+        urls_for(&c, 8443, &[]).local.as_deref(),
+        Some("https://[::1]:8443")
+    );
+}
+
+#[test]
+fn interface_ips_skip_loopback_and_link_local() {
+    for ip in serv::banner::interface_ipv4s() {
+        assert!(!ip.is_loopback() && !ip.is_link_local(), "{ip}");
+    }
+}
+
+#[test]
+fn render_shows_name_root_and_urls() {
+    let c = cfg();
+    let urls = urls_for(&c, 8080, &LAN);
+    let out = render(&c, Path::new("/srv/site"), &urls, false);
+    assert!(out.contains(&format!("serv v{}", env!("CARGO_PKG_VERSION"))));
+    assert!(out.contains("/srv/site"));
+    assert!(out.contains("http://127.0.0.1:8080"));
+    assert!(out.contains("http://192.168.1.5:8080"));
+    assert!(out.contains("http://10.0.0.2:8080"));
+    assert!(!out.contains('!'), "no warnings by default:\n{out}");
+    assert!(!out.contains('█'), "no QR when disabled");
+}
+
+#[test]
+fn render_warnings() {
+    let mut c = cfg();
+    c.write = true;
+    c.live_reload = true;
+    let urls = urls_for(&c, 8080, &[]);
+    let out = render(&c, Path::new("/r"), &urls, false);
+    assert!(out.contains("Write mode is ON"), "{out}");
+    assert!(out.contains("No auth"), "{out}");
+    assert!(out.contains("Live reload is ON"), "{out}");
+
+    c.username = Some("u".into());
+    c.password = Some("p".into());
+    let out = render(&c, Path::new("/r"), &urls, false);
+    assert!(out.contains("Write mode is ON"));
+    assert!(!out.contains("No auth"));
+}
+
+#[test]
+fn render_qr_of_first_lan_url() {
+    let c = cfg();
+    let urls = urls_for(&c, 8080, &LAN);
+    let out = render(&c, Path::new("/r"), &urls, true);
+    let qr = qr_code("http://192.168.1.5:8080").unwrap();
+    assert!(out.contains(&qr), "{out}");
+
+    // No LAN URL, no QR.
+    let local_only = Urls {
+        local: Some("http://127.0.0.1:8080".into()),
+        lan: vec![],
+    };
+    let out = render(&c, Path::new("/r"), &local_only, true);
+    assert!(!out.contains('█') && !out.contains('▀') && !out.contains('▄'));
+}
+
+#[test]
+fn qr_uses_half_blocks() {
+    let qr = qr_code("http://10.0.0.2:8080").unwrap();
+    assert!(qr.chars().any(|c| matches!(c, '▀' | '▄' | '█')));
+    // Half blocks pack two rows per line: fewer lines than columns.
+    let lines = qr.lines().count();
+    let cols = qr.lines().next().unwrap().chars().count();
+    assert!(lines < cols, "{lines} lines, {cols} cols");
+}

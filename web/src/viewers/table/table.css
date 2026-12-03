@@ -1,0 +1,30 @@
+/* CSV / TSV table, from docs/design/mockups/viewers.html (#csv). */
+.tblv{flex:1;display:flex;flex-direction:column;min-height:0;min-width:0;width:100%;background:var(--c-bg)}
+.tblv .dtool,.jsonv .dtool{display:flex;align-items:center;gap:var(--s-2);padding:8px var(--s-4);background:var(--c-bg);border-bottom:1px solid var(--c-border);flex-wrap:wrap;flex:none}
+.tblv .dtool .sp,.jsonv .dtool .sp{flex:1}
+.tblv .meta,.jsonv .meta{font:var(--fw-regular) var(--fs-xs) var(--font-mono);color:var(--c-text-3)}
+.tblv .inp,.jsonv .inp{height:var(--ctl-h-sm);border:1px solid var(--c-border-strong);border-radius:var(--r-sm);padding:0 10px;background:var(--c-bg);color:var(--c-text);font-size:var(--fs-sm);min-width:0;width:200px;transition:border-color var(--dur),box-shadow var(--dur)}
+.tblv .inp:focus,.jsonv .inp:focus{outline:none;border-color:var(--c-accent);box-shadow:0 0 0 3px var(--c-accent-soft)}
+.tblv .tnote{flex:none;padding:6px var(--s-4);background:var(--c-accent-soft);border-bottom:1px solid var(--c-border);font-size:var(--fs-sm)}
+.tblv .tmsg,.jsonv .tmsg{padding:var(--s-6) var(--s-4);color:var(--c-text-3);font-size:var(--fs-sm)}
+.tblv .tbl{flex:1;overflow:auto;background:var(--c-bg);min-height:0}
+.tblv table{border-collapse:separate;border-spacing:0;min-width:100%;font:var(--fw-regular) var(--fs-sm) var(--font-ui);font-variant-numeric:tabular-nums}
+.tblv th{position:sticky;top:0;background:var(--c-bg);text-align:left;font-weight:var(--fw-medium);font-size:var(--fs-xs);color:var(--c-text-2);padding:0;border-bottom:1px solid var(--c-border-strong);z-index:2;white-space:nowrap}
+.tblv th button{display:flex;align-items:center;gap:6px;width:100%;padding:10px 14px;font-weight:inherit;text-align:left;transition:background var(--dur-fast)}
+.tblv th button:hover{background:var(--c-hover)}
+.tblv th.r button{justify-content:flex-end}
+.tblv th .i{width:13px;height:13px;color:var(--c-accent);flex:none}
+.tblv th .i.up{transform:rotate(180deg)}
+.tblv th.ix{z-index:3;left:0}
+.tblv th.ix span{display:block;padding:10px 14px}
+.tblv td{height:36px;box-sizing:border-box;padding:0 14px;border-bottom:1px solid var(--c-border);white-space:nowrap;max-width:480px;overflow:hidden;text-overflow:ellipsis}
+.tblv td.r{text-align:right;font-family:var(--font-mono);font-size:var(--fs-xs)}
+.tblv td.ix,.tblv th.ix{color:var(--c-text-3);text-align:right;width:56px;background:var(--c-surface-2);border-right:1px solid var(--c-border);font:var(--fw-regular) var(--fs-xs) var(--font-mono)}
+.tblv tr.pad td{height:auto;padding:0;border:0;background:none}
+.tblv tbody tr:not(.pad):hover td{background:var(--c-hover)}
+.tblv .neg{color:var(--c-danger)}
+.tblv .tfoot{flex:none;display:flex;align-items:center;gap:var(--s-3);padding:6px var(--s-4);border-top:1px solid var(--c-border);background:var(--c-bg);font:var(--fw-regular) var(--fs-xs) var(--font-mono);color:var(--c-text-2)}
+@media (max-width:640px){
+  .tblv .hide-sm{display:none}
+  .tblv .inp{width:140px}
+}

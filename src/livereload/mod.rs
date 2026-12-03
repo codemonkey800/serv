@@ -1,0 +1,226 @@
+//! Live reload: file watcher, SSE events and HTML injection.
+//!
+//! With `--live-reload`, a recursive notify watcher on the root feeds a debounce thread.
+//! Each quiet batch becomes one [`Change`] on a broadcast channel: `css` when every changed
+//! file is a `.css`, else `reload`. Upload temp files (`.serv-upload-*.part`) are ignored.
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use tokio::sync::broadcast;
+
+use crate::config::Config;
+use crate::state::AppState;
+
+/// How long the watcher waits for quiet before publishing a batch.
+pub const DEBOUNCE: Duration = Duration::from_millis(100);
+
+/// The tag inserted into served HTML.
+pub const SCRIPT_TAG: &str = r#"<script src="/__serv/livereload.js"></script>"#;
+
+/// One published change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    /// `"css"` or `"reload"`.
+    pub event: &'static str,
+    /// Root-relative path with `/` separators and no leading slash.
+    pub path: String,
+}
+
+/// Live reload state. Inert (no watcher, no channel) without `--live-reload`.
+pub struct Reload {
+    inner: Option<Inner>,
+}
+
+struct Inner {
+    tx: broadcast::Sender<Change>,
+    /// Kept alive for the watch; dropping it stops the debounce thread too.
+    _watcher: Option<RecommendedWatcher>,
+}
+
+impl std::fmt::Debug for Reload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Reload")
+            .field("enabled", &self.inner.is_some())
+            .finish()
+    }
+}
+
+impl Reload {
+    pub fn new(config: &Config) -> Reload {
+        if !config.live_reload {
+            return Reload { inner: None };
+        }
+        let (tx, _) = broadcast::channel(64);
+        let root = std::fs::canonicalize(&config.root).unwrap_or_else(|_| config.root.clone());
+        let watcher = match start_watcher(&root, &config.root, tx.clone()) {
+            Ok(w) => Some(w),
+            Err(e) => {
+                tracing::warn!("live reload: cannot watch {}: {e}", root.display());
+                None
+            }
+        };
+        Reload {
+            inner: Some(Inner {
+                tx,
+                _watcher: watcher,
+            }),
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.inner.is_some()
+    }
+
+    /// A receiver for future changes, or `None` when live reload is off.
+    pub fn subscribe(&self) -> Option<broadcast::Receiver<Change>> {
+        self.inner.as_ref().map(|i| i.tx.subscribe())
+    }
+}
+
+fn start_watcher(
+    canon: &Path,
+    given: &Path,
+    tx: broadcast::Sender<Change>,
+) -> notify::Result<RecommendedWatcher> {
+    let (raw_tx, raw_rx) = mpsc::channel::<PathBuf>();
+    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        let Ok(ev) = res else { return };
+        if matches!(ev.kind, EventKind::Access(_)) {
+            return;
+        }
+        for p in ev.paths {
+            let _ = raw_tx.send(p);
+        }
+    })?;
+    watcher.watch(canon, RecursiveMode::Recursive)?;
+    let roots = vec![canon.to_path_buf(), given.to_path_buf()];
+    std::thread::Builder::new()
+        .name("serv-livereload".into())
+        .spawn(move || debounce_loop(raw_rx, &roots, &tx))
+        .map_err(|e| notify::Error::generic(&e.to_string()))?;
+    Ok(watcher)
+}
+
+/// Collects paths until [`DEBOUNCE`] passes with nothing new, then publishes one change.
+/// Ends when the watcher (the only sender) is dropped.
+fn debounce_loop(rx: mpsc::Receiver<PathBuf>, roots: &[PathBuf], tx: &broadcast::Sender<Change>) {
+    while let Ok(first) = rx.recv() {
+        let mut batch = vec![first];
+        loop {
+            match rx.recv_timeout(DEBOUNCE) {
+                Ok(p) => batch.push(p),
+                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    if let Some(c) = classify(&batch, roots) {
+                        let _ = tx.send(c);
+                    }
+                    return;
+                }
+            }
+        }
+        if let Some(c) = classify(&batch, roots) {
+            // No subscribers is fine.
+            let _ = tx.send(c);
+        }
+    }
+}
+
+/// Turns a batch of absolute paths into one change, or `None` when every path is ignored.
+pub fn classify(batch: &[PathBuf], roots: &[PathBuf]) -> Option<Change> {
+    let rels: Vec<String> = batch
+        .iter()
+        .filter_map(|p| relative(p, roots))
+        .filter(|rel| !ignored(rel))
+        .collect();
+    let last = rels.last()?.clone();
+    let all_css = rels.iter().all(|r| is_css(r));
+    Some(Change {
+        event: if all_css { "css" } else { "reload" },
+        path: last,
+    })
+}
+
+fn relative(p: &Path, roots: &[PathBuf]) -> Option<String> {
+    let rel = roots.iter().find_map(|r| p.strip_prefix(r).ok())?;
+    let parts: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    Some(parts.join("/"))
+}
+
+/// Upload temp files: a last segment like `.serv-upload-<id>.part`.
+fn ignored(rel: &str) -> bool {
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    name.starts_with(".serv-upload-") && name.ends_with(".part")
+}
+
+fn is_css(rel: &str) -> bool {
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".css")
+}
+
+/// Injects the live reload script into `html`. `None` when live reload is off.
+pub fn maybe_inject(s: &AppState, html: Bytes) -> Option<Bytes> {
+    if !s.config.live_reload {
+        return None;
+    }
+    Some(inject(&html))
+}
+
+/// Inserts [`SCRIPT_TAG`] before the last `</body>`, else the last `</html>`, else at the end.
+/// Matching is ASCII case-insensitive.
+pub fn inject(html: &[u8]) -> Bytes {
+    let at = rfind_ci(html, b"</body>")
+        .or_else(|| rfind_ci(html, b"</html>"))
+        .unwrap_or(html.len());
+    let mut out = Vec::with_capacity(html.len() + SCRIPT_TAG.len());
+    out.extend_from_slice(&html[..at]);
+    out.extend_from_slice(SCRIPT_TAG.as_bytes());
+    out.extend_from_slice(&html[at..]);
+    Bytes::from(out)
+}
+
+fn rfind_ci(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.len() > hay.len() {
+        return None;
+    }
+    (0..=hay.len() - needle.len())
+        .rev()
+        .find(|&i| hay[i..i + needle.len()].eq_ignore_ascii_case(needle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_batches() {
+        let roots = vec![PathBuf::from("/r")];
+        let c = classify(&[PathBuf::from("/r/a/site.css")], &roots).unwrap();
+        assert_eq!(c.event, "css");
+        assert_eq!(c.path, "a/site.css");
+        let c = classify(
+            &[PathBuf::from("/r/site.css"), PathBuf::from("/r/index.html")],
+            &roots,
+        )
+        .unwrap();
+        assert_eq!(c.event, "reload");
+        assert_eq!(c.path, "index.html");
+        assert!(classify(&[PathBuf::from("/r/.serv-upload-abc.part")], &roots).is_none());
+        assert!(classify(&[PathBuf::from("/elsewhere/x.html")], &roots).is_none());
+        let c = classify(
+            &[
+                PathBuf::from("/r/.serv-upload-1.part"),
+                PathBuf::from("/r/b.CSS"),
+            ],
+            &roots,
+        )
+        .unwrap();
+        assert_eq!(c.event, "css");
+    }
+}

@@ -1,0 +1,419 @@
+import { render, screen } from '@solidjs/testing-library';
+import { Show } from '@solidjs/web';
+import { flush } from 'solid-js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ViewerFrame, resetViewer, sameType, setSameType } from '.';
+import type { ZipListing } from '../api/types';
+import { mode, startRouter, viewUrl } from '../app/router';
+import { Browser } from '../browser';
+import { setFilter, setSort } from '../browser/order';
+import { entry, fakeLayout, go, listing, press, resetAll, settle, stubServer } from '../browser/testutil';
+import { dismissToast, toastItems } from '../lib/toast';
+import { clearPreloads } from './preload';
+import { folderSiblings, sameTypeFilter, stepIndex } from './siblings';
+
+const D = '/d/';
+const png = (name: string, size = 0) => entry(D, name, 'image', { mime: 'image/png', size });
+const files = () =>
+  listing(D, [
+    entry(D, 'sub', 'directory'),
+    png('a.png', 30),
+    png('b.png', 10),
+    entry(D, 'c.txt', 'text', { size: 5 }),
+    png('d.png', 20),
+  ]);
+
+const ZIP: ZipListing = {
+  prefix: 'pics/',
+  entries: [
+    { name: 'inner', entry: 'pics/inner/', isDir: true, size: 0, compressedSize: 0, mtime: 0, kind: 'directory' },
+    { name: 'x.png', entry: 'pics/x.png', isDir: false, size: 4, compressedSize: 4, mtime: 0, kind: 'image' },
+    { name: 'y.png', entry: 'pics/y.png', isDir: false, size: 4, compressedSize: 4, mtime: 0, kind: 'image' },
+  ],
+};
+
+const A = '/arch/';
+const archives = () =>
+  listing(A, [
+    entry(A, 'a.zip', 'archive', { mime: 'application/zip' }),
+    entry(A, 'b.zip', 'archive', { mime: 'application/zip' }),
+    entry(A, 'notes.txt', 'text'),
+  ]);
+
+/** Stubs fetch: listings through the browser's stub, plus zip/list and raw text bodies. */
+function server() {
+  const base = stubServer({ lists: { [D]: files(), [A]: archives() } });
+  const zipCalls: string[] = [];
+  const fn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const u = new URL(String(input), 'http://x');
+    if (u.pathname === '/__serv/api/zip/list') {
+      zipCalls.push(u.search);
+      return new Response(JSON.stringify(ZIP), { headers: { 'Content-Type': 'application/json' } });
+    }
+    if (!u.pathname.startsWith('/__serv/')) return new Response('body of ' + u.pathname);
+    return base(input, init);
+  });
+  vi.stubGlobal('fetch', fn);
+  return { fetch: fn, zipCalls };
+}
+
+const preloaded: string[] = [];
+class FakeImage {
+  onload: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  set src(v: string) {
+    preloaded.push(v);
+  }
+}
+
+let stopRouter: () => void;
+beforeEach(() => {
+  resetAll();
+  resetViewer();
+  clearPreloads();
+  preloaded.length = 0;
+  vi.stubGlobal('Image', FakeImage);
+  stopRouter = startRouter();
+  for (const t of toastItems()) dismissToast(t.id);
+});
+afterEach(() => {
+  stopRouter();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+async function open(url: string) {
+  const s = server();
+  go(url);
+  const r = render(() => <ViewerFrame />);
+  await settle();
+  return { ...r, ...s };
+}
+
+const pos = (c: HTMLElement) => c.querySelector('[data-pos]')?.textContent;
+const shownName = (c: HTMLElement) => c.querySelector('[data-name]')?.textContent;
+const where = () => decodeURIComponent(location.pathname) + location.search;
+// The image viewer is lazy, and its first import can take longer than settle().
+const lazyImg = (c: HTMLElement) =>
+  vi.waitFor(() => {
+    const img = c.querySelector('img.vimg');
+    expect(img).not.toBeNull();
+    return img as Element;
+  });
+
+function pointer(target: Element, type: string, x: number, y = 100, pointerType = 'touch') {
+  const e = new MouseEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y });
+  Object.defineProperty(e, 'pointerType', { value: pointerType });
+  Object.defineProperty(e, 'pointerId', { value: 1 });
+  target.dispatchEvent(e);
+  return e;
+}
+function swipe(target: Element, dx: number, opts: { pointerType?: string } = {}) {
+  pointer(target, 'pointerdown', 200, 100, opts.pointerType);
+  pointer(target, 'pointermove', 200 + dx / 2, 100, opts.pointerType);
+  pointer(target, 'pointerup', 200 + dx, 100, opts.pointerType);
+  flush();
+}
+
+describe('sibling helpers', () => {
+  it('orders files like the browser and drops folders', () => {
+    const order = { sort: { key: 'size' as const, dir: 'desc' as const, foldersFirst: true }, filter: 'all' as const };
+    expect(folderSiblings(files().entries, order, '/d/a.png').map((e) => e.name)).toEqual([
+      'a.png',
+      'd.png',
+      'b.png',
+      'c.txt',
+    ]);
+  });
+
+  it('ignores a type filter that would hide the current file', () => {
+    const order = { sort: { key: 'name' as const, dir: 'asc' as const, foldersFirst: true }, filter: 'images' as const };
+    expect(folderSiblings(files().entries, order, '/d/a.png').map((e) => e.name)).toEqual(['a.png', 'b.png', 'd.png']);
+    expect(folderSiblings(files().entries, order, '/d/c.txt').map((e) => e.name)).toEqual([
+      'a.png',
+      'b.png',
+      'c.txt',
+      'd.png',
+    ]);
+  });
+
+  it('filters to the current kind when same type is on', () => {
+    const all = files().entries.filter((e) => !e.isDir);
+    const cur = all[0];
+    expect(sameTypeFilter(all, cur, false)).toHaveLength(4);
+    expect(sameTypeFilter(all, cur, true).map((e) => e.name)).toEqual(['a.png', 'b.png', 'd.png']);
+  });
+
+  it('wraps at both ends', () => {
+    expect(stepIndex(3, 1, 4)).toEqual({ index: 0, wrapped: true });
+    expect(stepIndex(0, -1, 4)).toEqual({ index: 3, wrapped: true });
+    expect(stepIndex(1, 1, 4)).toEqual({ index: 2, wrapped: false });
+  });
+});
+
+describe('viewer frame', () => {
+  it('shows the file with its position among the folder files in browser order', async () => {
+    setSort({ key: 'size', dir: 'desc', foldersFirst: true });
+    const { container } = await open('/d/b.png?view');
+    expect(shownName(container)).toBe('b.png');
+    // a (30), d (20), b (10), c (5)
+    expect(pos(container)).toBe('3 / 4');
+    // The image viewer is lazy, and its first import can take longer than settle().
+    await vi.waitFor(() => expect(container.querySelector('img.vimg')).toHaveAttribute('src', '/d/b.png'));
+  });
+
+  it('steps with the buttons and the arrow keys', async () => {
+    const { container } = await open('/d/a.png?view');
+    expect(pos(container)).toBe('1 / 4');
+    screen.getByLabelText('Next file (→)').click();
+    await settle();
+    expect(where()).toBe('/d/b.png?view');
+    expect(shownName(container)).toBe('b.png');
+    press('ArrowRight');
+    await settle();
+    expect(where()).toBe('/d/c.txt?view');
+    // The code viewer's chunk loads lazily; step once c.txt is showing.
+    await vi.waitFor(() => expect(shownName(container)).toBe('c.txt'), { timeout: 5000 });
+    press('ArrowLeft');
+    await settle();
+    expect(where()).toBe('/d/b.png?view');
+    screen.getByLabelText('Previous file (←)').click();
+    await settle();
+    expect(where()).toBe('/d/a.png?view');
+  });
+
+  it('keeps the viewer mounted while the kind is unchanged', async () => {
+    const { container } = await open('/d/a.png?view');
+    const img = await lazyImg(container);
+    press('ArrowRight');
+    await settle();
+    expect(container.querySelector('img.vimg')).toBe(img);
+    expect(img).toHaveAttribute('src', '/d/b.png');
+  });
+
+  it('pushes a history entry per step, and Back restores the previous file', async () => {
+    const push = vi.spyOn(history, 'pushState');
+    const { container } = await open('/d/a.png?view');
+    press('ArrowRight');
+    await settle();
+    press('ArrowRight');
+    await settle();
+    expect(push).toHaveBeenCalledTimes(2);
+    // The code viewer's chunk loads lazily.
+    await vi.waitFor(() => expect(shownName(container)).toBe('c.txt'), { timeout: 5000 });
+    history.back();
+    await vi.waitFor(() => expect(where()).toBe('/d/b.png?view'));
+    await settle();
+    expect(shownName(container)).toBe('b.png');
+    expect(pos(container)).toBe('2 / 4');
+  });
+
+  it('wraps around at the ends with a toast', async () => {
+    const { container } = await open('/d/d.png?view');
+    expect(pos(container)).toBe('4 / 4');
+    press('ArrowRight');
+    await settle();
+    expect(where()).toBe('/d/a.png?view');
+    expect(toastItems().map((t) => t.message)).toContain('Back to the first file');
+    press('ArrowLeft');
+    await settle();
+    expect(where()).toBe('/d/d.png?view');
+  });
+
+  it('same type only filters siblings to the current kind and persists', async () => {
+    const { container } = await open('/d/b.png?view');
+    const sw = screen.getByRole('switch');
+    expect(sw).toHaveAttribute('aria-checked', 'false');
+    sw.click();
+    flush();
+    expect(sw).toHaveAttribute('aria-checked', 'true');
+    expect(localStorage.getItem('serv:sameType')).toBe('1');
+    expect(sameType()).toBe(true);
+    expect(pos(container)).toBe('2 / 3');
+    press('ArrowRight');
+    await settle();
+    expect(where()).toBe('/d/d.png?view'); // skips c.txt
+    setSameType(false);
+    flush();
+    expect(localStorage.getItem('serv:sameType')).toBe('0');
+  });
+
+  it('a horizontal touch swipe of 50px steps; shorter, vertical or mouse drags do not', async () => {
+    const { container } = await open('/d/b.png?view');
+    const img = await lazyImg(container);
+    swipe(img, -40);
+    swipe(img, -80, { pointerType: 'mouse' });
+    pointer(img, 'pointerdown', 200, 100);
+    pointer(img, 'pointerup', 260, 300);
+    flush();
+    expect(where()).toBe('/d/b.png?view');
+    swipe(img, -60);
+    await settle();
+    expect(where()).toBe('/d/c.txt?view');
+    const stage = container.querySelector('.vstage') as Element;
+    swipe(stage, 60);
+    await settle();
+    expect(where()).toBe('/d/b.png?view');
+  });
+
+  it('ignores a swipe the viewer called preventDefault on', async () => {
+    const { container } = await open('/d/b.png?view');
+    const img = await lazyImg(container);
+    const consume = (e: Event) => e.preventDefault();
+    img.addEventListener('pointermove', consume);
+    swipe(img, -100);
+    await settle();
+    expect(where()).toBe('/d/b.png?view');
+    img.removeEventListener('pointermove', consume);
+    img.addEventListener('pointerdown', consume);
+    swipe(img, -100);
+    await settle();
+    expect(where()).toBe('/d/b.png?view');
+  });
+
+  it('preloads the next image, then the previous one', async () => {
+    await open('/d/b.png?view');
+    // next is c.txt (text, fetched), previous is a.png
+    await settle();
+    expect(preloaded).toContain('/d/a.png');
+    preloaded.length = 0;
+    go('/d/a.png?view');
+    await settle();
+    expect(preloaded[0]).toBe('/d/b.png');
+  });
+
+  it('preloads text-like files with fetch', async () => {
+    const { fetch } = await open('/d/b.png?view');
+    expect(fetch.mock.calls.map((c) => String(c[0]))).toContain('/d/c.txt');
+  });
+
+  it('Download and Open raw point at the file', async () => {
+    await open('/d/a.png?view');
+    expect(screen.getByLabelText('Download')).toHaveAttribute('href', '/d/a.png?download');
+    expect(screen.getByLabelText('Open raw file')).toHaveAttribute('href', '/d/a.png');
+    expect(screen.getByLabelText('Open raw file')).toHaveAttribute('target', '_blank');
+  });
+
+  it('shows actions a viewer sets', async () => {
+    const { container } = await open('/d/page.html?view');
+    await settle();
+    // The HTML viewer is lazy, and its first import can take longer than settle().
+    await vi.waitFor(() =>
+      expect(container.querySelector('[data-action=open-page]')).toHaveTextContent('Open page'),
+    );
+  });
+
+  it('Close and Esc browse to the parent with the file named in the hash', async () => {
+    await open('/d/my%20pic%20%231.png?view');
+    screen.getByLabelText('Close viewer (Esc)').click();
+    flush();
+    expect(location.pathname).toBe('/d/');
+    expect(location.hash).toBe('#' + encodeURIComponent('my pic #1.png'));
+    go('/d/b.png?view');
+    press('Escape');
+    expect(location.pathname + location.hash).toBe('/d/#b.png');
+  });
+
+  it('closing lands on the browser with the file selected', async () => {
+    const restore = fakeLayout();
+    server();
+    go('/d/d.png?view');
+    const { container } = render(() => (
+      <>
+        <Browser />
+        <Show when={mode() === 'view'}>
+          <ViewerFrame />
+        </Show>
+      </>
+    ));
+    await settle();
+    press('ArrowLeft');
+    await settle();
+    press('Escape');
+    await settle();
+    expect(container.querySelector('[data-viewer-frame]')).toBeNull();
+    expect(container.querySelector('[aria-selected=true]')?.getAttribute('data-path')).toBe('/d/c.txt');
+    restore();
+  });
+
+  it('a type filter in the browser does not strand the file', async () => {
+    setFilter('images');
+    const { container } = await open('/d/c.txt?view');
+    expect(pos(container)).toBe('3 / 4');
+  });
+});
+
+describe('zip entry mode', () => {
+  it('shows the entry from the zip route, with the prefix files as siblings', async () => {
+    const { container, zipCalls } = await open(viewUrl('/arch/a.zip', 'pics/x.png'));
+    expect(zipCalls[0]).toBe('?path=/arch/a.zip&prefix=pics%2F');
+    expect(shownName(container)).toBe('x.png');
+    expect(pos(container)).toBe('1 / 2');
+    expect(await lazyImg(container)).toHaveAttribute('src', '/__serv/zip/entry?path=/arch/a.zip&entry=pics%2Fx.png');
+    press('ArrowRight');
+    await settle();
+    expect(location.pathname + location.search).toBe(viewUrl('/arch/a.zip', 'pics/y.png'));
+    expect(shownName(container)).toBe('y.png');
+    expect(zipCalls).toHaveLength(1); // cached
+    expect(preloaded).toContain('/__serv/zip/entry?path=/arch/a.zip&entry=pics%2Fy.png');
+  });
+
+  it('shows the archive viewer, not a zip entry, for a folder inside the archive', async () => {
+    const { container, zipCalls } = await open(viewUrl('/arch/a.zip', 'pics/'));
+    // The archive viewer is a lazy chunk: give a cold transform time to load it.
+    await vi.waitFor(() => expect(container.querySelector('[data-viewer=archive]')).not.toBeNull(), {
+      timeout: 5000,
+    });
+    expect(container.querySelector('[data-viewer=fallback]')).toBeNull();
+    expect(shownName(container)).toBe('a.zip');
+    expect(zipCalls).toContain('?path=/arch/a.zip&prefix=pics%2F');
+  });
+
+  const archiveViewer = (c: HTMLElement) =>
+    // The archive viewer is a lazy chunk: give a cold transform time to load it.
+    vi.waitFor(() => expect(c.querySelector('[data-viewer=archive]')).not.toBeNull(), { timeout: 5000 });
+
+  it('a folder prefix shows the archive itself, stepping through its parent folder', async () => {
+    const { container } = await open('/arch/a.zip?view&entry=docs%2F');
+    await archiveViewer(container);
+    expect(shownName(container)).toBe('a.zip');
+    expect(pos(container)).toBe('1 / 3');
+    expect(screen.getByLabelText('Open raw file')).toHaveAttribute('href', '/arch/a.zip');
+    press('ArrowRight');
+    await settle();
+    expect(where()).toBe('/arch/b.zip?view');
+  });
+
+  it('an empty entry shows the archive itself, not a zip entry', async () => {
+    const { container, fetch } = await open('/arch/a.zip?view&entry=');
+    await archiveViewer(container);
+    expect(container.querySelector('[data-viewer=fallback]')).toBeNull();
+    expect(shownName(container)).toBe('a.zip');
+    expect(container.querySelector('[data-viewer-frame]')).toHaveAttribute('aria-label', 'Viewer: a.zip');
+    expect(pos(container)).toBe('1 / 3');
+    expect(screen.getByLabelText('Open raw file')).toHaveAttribute('href', '/arch/a.zip');
+    expect(fetch.mock.calls.map((c) => String(c[0])).filter((u) => u.includes('/zip/entry'))).toEqual([]);
+  });
+
+  it('swaps between a folder prefix and a file entry without a reload', async () => {
+    const { container } = await open(viewUrl('/arch/a.zip', 'pics/'));
+    await archiveViewer(container);
+    go(viewUrl('/arch/a.zip', 'pics/x.png'));
+    await settle();
+    expect(shownName(container)).toBe('x.png');
+    expect(container.querySelector('[data-viewer=archive]')).toBeNull();
+    expect(await lazyImg(container)).toHaveAttribute('src', '/__serv/zip/entry?path=/arch/a.zip&entry=pics%2Fx.png');
+    expect(pos(container)).toBe('1 / 2');
+    go(viewUrl('/arch/a.zip', 'pics/'));
+    await settle();
+    await archiveViewer(container);
+    expect(shownName(container)).toBe('a.zip');
+    expect(container.querySelector('img.vimg')).toBeNull();
+  });
+
+  it('closes back to the archive', async () => {
+    await open(viewUrl('/arch/a.zip', 'pics/x.png'));
+    press('Escape');
+    expect(location.pathname + location.search).toBe('/arch/a.zip?view');
+  });
+});

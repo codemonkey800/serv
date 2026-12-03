@@ -1,0 +1,277 @@
+//! Middleware stack: compression, CORS, basic auth, request log, robots.
+//!
+//! Outermost first: request log, basic auth, CORS, compression, then the router.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use axum::Router;
+use axum::extract::{ConnectInfo, Request};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use base64::Engine;
+use chrono::{DateTime, Local, TimeZone, Utc};
+use subtle::ConstantTimeEq;
+use tower::{Layer, ServiceExt};
+use tower_http::compression::CompressionLayer;
+use tower_http::compression::predicate::{NotForContentType, Predicate, SizeAbove};
+use tower_http::cors::{AllowOrigin, CorsLayer};
+
+use crate::config::Config;
+use crate::state::AppState;
+
+/// Prefix of the write routes, which never get CORS headers.
+const FS_PREFIX: &str = "/__serv/api/fs/";
+
+/// Bodies smaller than this are sent uncompressed.
+pub const MIN_COMPRESS_SIZE: u64 = 1024;
+
+/// Headers always allowed with `--cors`, as in http-server.
+const DEFAULT_CORS_HEADERS: [&str; 5] = [
+    "origin",
+    "x-requested-with",
+    "content-type",
+    "accept",
+    "range",
+];
+
+pub fn apply(router: Router, s: &AppState) -> Router {
+    let config = &s.config;
+    let mut router = router;
+
+    if let Some(body) = config.robots.clone() {
+        router = router.route(
+            "/robots.txt",
+            get(move || {
+                let body = body.clone();
+                async move { ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], body) }
+            }),
+        );
+    }
+
+    if config.compress {
+        router = router.layer(
+            CompressionLayer::new()
+                .br(true)
+                .gzip(true)
+                .no_deflate()
+                .no_zstd()
+                .compress_when(compress_predicate()),
+        );
+    }
+
+    if let Some(extra) = &config.cors {
+        let cors = Arc::new(cors_layer(extra));
+        router = router.layer(middleware::from_fn(move |req: Request, next: Next| {
+            let cors = cors.clone();
+            async move {
+                if req.uri().path().starts_with(FS_PREFIX) {
+                    return next.run(req).await;
+                }
+                match cors.layer(next).oneshot(req).await {
+                    Ok(res) => res.into_response(),
+                    Err(never) => match never {},
+                }
+            }
+        }));
+    }
+
+    if let (Some(user), Some(pass)) = (&config.username, &config.password) {
+        let expected = Arc::new(Credentials {
+            user: user.as_bytes().to_vec(),
+            pass: pass.as_bytes().to_vec(),
+        });
+        router = router.layer(middleware::from_fn(move |req: Request, next: Next| {
+            let expected = expected.clone();
+            async move {
+                if expected.check(req.headers()) {
+                    next.run(req).await
+                } else {
+                    unauthorized()
+                }
+            }
+        }));
+    }
+
+    if !config.silent {
+        let log = Arc::new(LogOpts::from_config(config));
+        router = router.layer(middleware::from_fn(move |req: Request, next: Next| {
+            let log = log.clone();
+            async move {
+                let ip = req
+                    .extensions()
+                    .get::<ConnectInfo<SocketAddr>>()
+                    .map(|ConnectInfo(addr)| addr.ip());
+                let ua = req
+                    .headers()
+                    .get(header::USER_AGENT)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                let path = req
+                    .uri()
+                    .path_and_query()
+                    .map(|p| p.as_str())
+                    .unwrap_or("/");
+                let line = log_line(
+                    &log.date(),
+                    log.log_ip.then_some(ip).flatten(),
+                    req.method(),
+                    path,
+                    ua,
+                );
+                println!("{line}");
+                next.run(req).await
+            }
+        }));
+    }
+
+    router
+}
+
+/// The `--cors` layer: any origin, GET/HEAD/OPTIONS, the default headers plus `extra`.
+fn cors_layer(extra: &[String]) -> CorsLayer {
+    let headers: Vec<HeaderName> = DEFAULT_CORS_HEADERS
+        .iter()
+        .map(|h| h.to_string())
+        .chain(extra.iter().map(|h| h.to_ascii_lowercase()))
+        .filter_map(|h| HeaderName::try_from(h).ok())
+        .collect();
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::any())
+        .allow_methods([Method::GET, Method::HEAD, Method::OPTIONS])
+        .allow_headers(headers)
+}
+
+/// Compress only bodies of at least 1 KB that aren't partial, already encoded, or media
+/// that is already compressed.
+pub fn compress_predicate() -> impl Predicate {
+    SizeAbove::new(MIN_COMPRESS_SIZE)
+        .and(NotForContentType::IMAGES)
+        .and(|status: StatusCode, _v, headers: &HeaderMap, _e: &_| {
+            status != StatusCode::PARTIAL_CONTENT
+                && !headers.contains_key(header::CONTENT_ENCODING)
+                && !headers.contains_key(header::CONTENT_RANGE)
+                && headers
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_none_or(compressible_type)
+        })
+}
+
+/// False for content types that are already compressed or streamed.
+pub fn compressible_type(content_type: &str) -> bool {
+    let ct = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if ct.starts_with("image/") {
+        return ct == "image/svg+xml";
+    }
+    !(ct.starts_with("video/")
+        || ct.starts_with("audio/")
+        || ct.contains("zip")
+        || ct == "font/woff2"
+        || ct == "application/font-woff2"
+        || ct == "text/event-stream")
+}
+
+struct Credentials {
+    user: Vec<u8>,
+    pass: Vec<u8>,
+}
+
+impl Credentials {
+    fn check(&self, headers: &HeaderMap) -> bool {
+        let Some(raw) = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+        else {
+            return false;
+        };
+        let Some((scheme, b64)) = raw.trim().split_once(' ') else {
+            return false;
+        };
+        if !scheme.eq_ignore_ascii_case("basic") {
+            return false;
+        }
+        let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) else {
+            return false;
+        };
+        let Some(colon) = decoded.iter().position(|&b| b == b':') else {
+            return false;
+        };
+        let (user, pass) = (&decoded[..colon], &decoded[colon + 1..]);
+        // Check both halves so timing doesn't reveal which one was wrong.
+        let ok = user.ct_eq(&self.user) & pass.ct_eq(&self.pass);
+        ok.into()
+    }
+}
+
+fn unauthorized() -> Response {
+    let mut res = crate::api::error(
+        StatusCode::UNAUTHORIZED,
+        "unauthorized",
+        "authentication required",
+    );
+    res.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        HeaderValue::from_static("Basic realm=\"serv\""),
+    );
+    res
+}
+
+struct LogOpts {
+    log_ip: bool,
+    utc: bool,
+}
+
+impl LogOpts {
+    fn from_config(config: &Config) -> LogOpts {
+        LogOpts {
+            log_ip: config.log_ip,
+            utc: config.utc,
+        }
+    }
+
+    /// The current time, read per request so daylight-saving changes are picked up.
+    fn date(&self) -> String {
+        if self.utc {
+            format_utc(&Utc::now())
+        } else {
+            format_local(&Local::now())
+        }
+    }
+}
+
+/// One http-server-style request line: `[date] "GET /path" "ua"`, with the client IP after
+/// the date when given.
+pub fn log_line(
+    date: &str,
+    ip: Option<std::net::IpAddr>,
+    method: &Method,
+    path: &str,
+    user_agent: &str,
+) -> String {
+    match ip {
+        Some(ip) => format!("[{date}] {ip} \"{method} {path}\" \"{user_agent}\""),
+        None => format!("[{date}] \"{method} {path}\" \"{user_agent}\""),
+    }
+}
+
+/// `-U` dates, like JavaScript's `toUTCString()`: `Tue, 01 Dec 2026 18:00:00 GMT`.
+pub fn format_utc(t: &DateTime<Utc>) -> String {
+    t.format("%a, %d %b %Y %H:%M:%S GMT").to_string()
+}
+
+/// Local dates, like JavaScript's `Date` string: `Tue Dec 01 2026 10:00:00 GMT-0800`.
+/// Generic so tests can pass a fixed offset; the log passes `Local::now()`.
+pub fn format_local<Tz: TimeZone>(t: &DateTime<Tz>) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    t.format("%a %b %d %Y %H:%M:%S GMT%z").to_string()
+}

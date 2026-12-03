@@ -1,0 +1,118 @@
+// Shapes from docs/api.md.
+
+export const ENTRY_KINDS = [
+  'directory',
+  'image',
+  'video',
+  'audio',
+  'pdf',
+  'markdown',
+  'code',
+  'text',
+  'csv',
+  'json',
+  'font',
+  'archive',
+  'html',
+  'other',
+] as const;
+export type EntryKind = (typeof ENTRY_KINDS)[number];
+
+export interface Entry {
+  name: string;
+  path: string;
+  kind: EntryKind;
+  mime: string;
+  size: number;
+  mtime: number;
+  isDir: boolean;
+  isSymlink: boolean;
+  hidden: boolean;
+}
+
+export interface Listing {
+  path: string;
+  parent: string | null;
+  writable: boolean;
+  entries: Entry[];
+}
+
+export interface Info {
+  version: string;
+  rootName: string;
+  writable: boolean;
+  auth: boolean;
+  tls: boolean;
+  liveReload: boolean;
+  thumbs: boolean;
+  ffmpeg: boolean;
+  lanUrls: string[];
+  maxUpload: number | null;
+}
+
+export interface SearchResult {
+  path: string;
+  name: string;
+  kind: EntryKind;
+  isDir: boolean;
+  score: number;
+  indices: number[];
+}
+export interface SearchResponse {
+  results: SearchResult[];
+  truncated: boolean;
+  indexing: boolean;
+}
+
+export interface SizeResponse {
+  bytes: number;
+  files: number;
+  partial: boolean;
+}
+
+export interface MetaResponse {
+  width?: number;
+  height?: number;
+  exif?: Record<string, string> | null;
+  orientation?: number;
+  video?: { codec: string; width: number; height: number; durationMs: number };
+}
+
+export interface SubtitleTrack {
+  path: string;
+  src: string;
+  lang: string | null;
+  label: string;
+  format: 'vtt' | 'srt';
+}
+export interface SubtitlesResponse {
+  tracks: SubtitleTrack[];
+}
+
+export interface ZipEntry {
+  name: string;
+  entry: string;
+  isDir: boolean;
+  size: number;
+  compressedSize: number;
+  mtime: number;
+  kind: EntryKind;
+}
+export interface ZipListing {
+  prefix: string;
+  entries: ZipEntry[];
+}
+
+export type ApiErrorCode =
+  | 'bad_request'
+  | 'forbidden'
+  | 'not_found'
+  | 'conflict'
+  | 'too_large'
+  | 'unsupported'
+  | 'write_disabled'
+  | 'not_implemented'
+  /** The request never got an HTTP response. */
+  | 'network'
+  /** The server answered with something that is not the documented error shape. */
+  | 'unknown';

@@ -1,0 +1,437 @@
+mod common;
+
+use serde_json::Value;
+
+async fn list(srv: &common::TestServer, query: &str) -> (u16, Value) {
+    let res = srv.get(&format!("/__serv/api/list{query}")).await;
+    let status = res.status().as_u16();
+    assert!(
+        res.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("application/json"),
+        "{query}"
+    );
+    (status, res.json().await.unwrap())
+}
+
+fn names(body: &Value) -> Vec<String> {
+    body["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn entry<'a>(body: &'a Value, name: &str) -> &'a Value {
+    body["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == name)
+        .unwrap_or_else(|| panic!("no entry {name} in {body}"))
+}
+
+// ---------- shape and order ----------
+
+#[tokio::test]
+async fn listing_shape() {
+    let srv = common::spawn(|_| {}).await;
+    srv.write("pics/photo.jpg", b"12345");
+    srv.mkdir("pics/sub");
+    let (status, body) = list(&srv, "?path=/pics/").await;
+    assert_eq!(status, 200);
+    assert_eq!(body["path"], "/pics/");
+    assert_eq!(body["parent"], "/");
+    assert_eq!(body["writable"], false);
+
+    let photo = entry(&body, "photo.jpg");
+    assert_eq!(photo["path"], "/pics/photo.jpg");
+    assert_eq!(photo["kind"], "image");
+    assert_eq!(photo["mime"], "image/jpeg");
+    assert_eq!(photo["size"], 5);
+    assert_eq!(photo["isDir"], false);
+    assert_eq!(photo["isSymlink"], false);
+    assert_eq!(photo["hidden"], false);
+    let mtime = photo["mtime"].as_u64().unwrap();
+    let expected = std::fs::metadata(srv.path("pics/photo.jpg"))
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    assert_eq!(mtime, expected);
+
+    let sub = entry(&body, "sub");
+    assert_eq!(sub["path"], "/pics/sub/");
+    assert_eq!(sub["kind"], "directory");
+    assert_eq!(sub["size"], 0);
+    assert_eq!(sub["isDir"], true);
+
+    let keys: Vec<&String> = photo.as_object().unwrap().keys().collect();
+    for k in [
+        "name",
+        "path",
+        "kind",
+        "mime",
+        "size",
+        "mtime",
+        "isDir",
+        "isSymlink",
+        "hidden",
+    ] {
+        assert!(photo.get(k).is_some(), "missing {k} in {keys:?}");
+    }
+}
+
+#[tokio::test]
+async fn folders_first_then_natural_case_insensitive() {
+    let srv = common::spawn(|_| {}).await;
+    for f in ["img10.png", "img2.png", "Img1.png", "b.txt", "A.txt"] {
+        srv.write(f, b"x");
+    }
+    srv.mkdir("zdir");
+    srv.mkdir("Adir");
+    srv.mkdir("dir10");
+    srv.mkdir("dir9");
+    let (status, body) = list(&srv, "").await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        names(&body),
+        [
+            "Adir",
+            "dir9",
+            "dir10",
+            "zdir",
+            "A.txt",
+            "b.txt",
+            "Img1.png",
+            "img2.png",
+            "img10.png"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn root_has_null_parent_and_writable_mirrors_write() {
+    let srv = common::spawn(|_| {}).await;
+    let (_, body) = list(&srv, "?path=/").await;
+    assert_eq!(body["path"], "/");
+    assert!(body["parent"].is_null());
+    let (_, body) = list(&srv, "").await;
+    assert!(body["parent"].is_null());
+    assert_eq!(body["writable"], false);
+
+    let srv = common::spawn(|c| c.write = true).await;
+    srv.mkdir("a/b");
+    let (_, body) = list(&srv, "").await;
+    assert_eq!(body["writable"], true);
+    let (_, body) = list(&srv, "?path=/a/b/").await;
+    assert_eq!(body["parent"], "/a/");
+    // Without the trailing slash the path still names the folder.
+    let (_, body) = list(&srv, "?path=/a/b").await;
+    assert_eq!(body["path"], "/a/b/");
+}
+
+#[tokio::test]
+async fn encoded_path_values_decode_once() {
+    let srv = common::spawn(|_| {}).await;
+    srv.write("sub dir/a&b.txt", b"x");
+    let (status, body) = list(&srv, "?path=/sub%20dir/").await;
+    assert_eq!(status, 200);
+    assert_eq!(body["path"], "/sub dir/");
+    assert_eq!(entry(&body, "a&b.txt")["path"], "/sub dir/a&b.txt");
+    let (status, _) = list(&srv, "?path=/sub+dir/").await;
+    assert_eq!(status, 200);
+}
+
+// ---------- dotfiles ----------
+
+#[tokio::test]
+async fn hidden_off_and_on() {
+    let srv = common::spawn(|_| {}).await;
+    srv.write(".env", b"x");
+    srv.mkdir(".git");
+    srv.write("visible.txt", b"x");
+    let (_, body) = list(&srv, "").await;
+    assert_eq!(names(&body), ["visible.txt"]);
+    let (_, body) = list(&srv, "?hidden=0").await;
+    assert_eq!(names(&body), ["visible.txt"]);
+    let (_, body) = list(&srv, "?hidden=1").await;
+    assert_eq!(names(&body), [".git", ".env", "visible.txt"]);
+    assert_eq!(entry(&body, ".env")["hidden"], true);
+    assert_eq!(entry(&body, "visible.txt")["hidden"], false);
+}
+
+#[tokio::test]
+async fn no_dotfiles_never_lists_them() {
+    let srv = common::spawn(|c| c.dotfiles = false).await;
+    srv.write(".env", b"x");
+    srv.write(".hidden/inner.txt", b"x");
+    srv.write("visible.txt", b"x");
+    let (_, body) = list(&srv, "?hidden=1").await;
+    assert_eq!(names(&body), ["visible.txt"]);
+    let (status, body) = list(&srv, "?path=/.hidden/&hidden=1").await;
+    assert_eq!(status, 404);
+    assert_eq!(body["error"], "not_found");
+}
+
+// ---------- symlinks ----------
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlink_inside_root_is_listed() {
+    let srv = common::spawn(|_| {}).await;
+    srv.write("real/file.txt", b"hello");
+    std::os::unix::fs::symlink(srv.path("real/file.txt"), srv.path("link.txt")).unwrap();
+    std::os::unix::fs::symlink(srv.path("real"), srv.path("linkdir")).unwrap();
+    let (_, body) = list(&srv, "").await;
+    let link = entry(&body, "link.txt");
+    assert_eq!(link["isSymlink"], true);
+    assert_eq!(link["size"], 5);
+    assert_eq!(link["isDir"], false);
+    let linkdir = entry(&body, "linkdir");
+    assert_eq!(linkdir["isSymlink"], true);
+    assert_eq!(linkdir["isDir"], true);
+    assert_eq!(linkdir["path"], "/linkdir/");
+    assert_eq!(entry(&body, "real")["isSymlink"], false);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn escaping_symlink_is_omitted_unless_followed() {
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("secret.txt"), b"TOP").unwrap();
+    let srv = common::spawn(|_| {}).await;
+    srv.write("ok.txt", b"x");
+    std::os::unix::fs::symlink(outside.path().join("secret.txt"), srv.path("out.txt")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), srv.path("outdir")).unwrap();
+    let (_, body) = list(&srv, "").await;
+    assert_eq!(names(&body), ["ok.txt"]);
+    let (status, body) = list(&srv, "?path=/outdir/").await;
+    assert_eq!(status, 403);
+    assert_eq!(body["error"], "forbidden");
+
+    let srv = common::spawn(|c| c.follow_external_symlinks = true).await;
+    std::os::unix::fs::symlink(outside.path().join("secret.txt"), srv.path("out.txt")).unwrap();
+    let (_, body) = list(&srv, "").await;
+    assert_eq!(names(&body), ["out.txt"]);
+    assert_eq!(entry(&body, "out.txt")["isSymlink"], true);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn broken_symlink_is_omitted() {
+    let srv = common::spawn(|_| {}).await;
+    srv.write("ok.txt", b"x");
+    std::os::unix::fs::symlink(srv.path("missing.txt"), srv.path("broken.txt")).unwrap();
+    std::os::unix::fs::symlink(srv.path("loop2"), srv.path("loop1")).unwrap();
+    std::os::unix::fs::symlink(srv.path("loop1"), srv.path("loop2")).unwrap();
+    let (status, body) = list(&srv, "").await;
+    assert_eq!(status, 200);
+    assert_eq!(names(&body), ["ok.txt"]);
+}
+
+// ---------- bad paths ----------
+
+#[tokio::test]
+async fn file_path_is_bad_request() {
+    let srv = common::spawn(|_| {}).await;
+    srv.write("a.txt", b"x");
+    let (status, body) = list(&srv, "?path=/a.txt").await;
+    assert_eq!(status, 400);
+    assert_eq!(body["error"], "bad_request");
+    assert!(body["message"].is_string());
+}
+
+#[tokio::test]
+async fn missing_folder_is_not_found() {
+    let srv = common::spawn(|_| {}).await;
+    let (status, body) = list(&srv, "?path=/nope/").await;
+    assert_eq!(status, 404);
+    assert_eq!(body["error"], "not_found");
+}
+
+#[tokio::test]
+async fn show_dir_false_hides_listing() {
+    let srv = common::spawn(|c| c.show_dir = false).await;
+    srv.write("private/secret.txt", b"shh");
+    assert_eq!(srv.get("/private/").await.status().as_u16(), 404);
+    for q in ["?path=/private/", "", "?path=/"] {
+        let (status, body) = list(&srv, q).await;
+        assert_eq!(status, 404, "{q}");
+        assert_eq!(body["error"], "not_found", "{q}");
+        assert!(!body.to_string().contains("secret"), "{q}");
+    }
+}
+
+#[tokio::test]
+async fn traversal_is_rejected() {
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("secret.txt"), b"TOP").unwrap();
+    let srv = common::spawn(|_| {}).await;
+    srv.mkdir("a");
+    let dir = outside.path().file_name().unwrap().to_str().unwrap();
+    for q in [
+        "?path=..".to_string(),
+        "?path=/../".to_string(),
+        format!("?path=/../{dir}/"),
+        format!("?path=/a/../../{dir}/"),
+        format!("?path=/%2e%2e/{dir}/"),
+        format!("?path=%2F..%2F{dir}%2F"),
+        "?path=/a/%00/".to_string(),
+        "?path=/../../../../../../etc/".to_string(),
+    ] {
+        let (status, body) = list(&srv, &q).await;
+        assert!(status == 400 || status == 404, "{q}: {status}");
+        assert!(body["error"].is_string(), "{q}");
+        assert!(body.get("entries").is_none(), "{q}");
+    }
+}
+
+// ---------- folder JSON via the raw route ----------
+
+#[tokio::test]
+async fn folder_accept_json_matches_api() {
+    let srv = common::spawn(|_| {}).await;
+    srv.write("pics/b.png", b"x");
+    srv.write("pics/a.png", b"xy");
+    srv.write("pics/.dot", b"x");
+    srv.mkdir("pics/sub");
+    let raw = |q: &'static str| {
+        let srv = &srv;
+        async move {
+            let res = srv
+                .client
+                .get(srv.at(&format!("/pics/{q}")))
+                .header("accept", "application/json")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), 200);
+            res.json::<Value>().await.unwrap()
+        }
+    };
+    let (_, api) = list(&srv, "?path=/pics/").await;
+    assert_eq!(raw("").await, api);
+    let (_, api_hidden) = list(&srv, "?path=/pics/&hidden=1").await;
+    assert_eq!(raw("?hidden=1").await, api_hidden);
+    assert_ne!(api, api_hidden);
+}
+
+// ---------- large folders ----------
+
+#[tokio::test]
+async fn ten_thousand_files_list_completely() {
+    let srv = common::spawn(|_| {}).await;
+    srv.mkdir("big");
+    for i in 0..10_000 {
+        std::fs::write(srv.path(&format!("big/f{i}.txt")), b"").unwrap();
+    }
+    let (status, body) = list(&srv, "?path=/big/").await;
+    assert_eq!(status, 200);
+    let names = names(&body);
+    assert_eq!(names.len(), 10_000);
+    let expected: Vec<String> = (0..10_000).map(|i| format!("f{i}.txt")).collect();
+    assert_eq!(names, expected);
+}
+
+// ---------- info ----------
+
+async fn info(srv: &common::TestServer) -> Value {
+    let res = srv.get("/__serv/api/info").await;
+    assert_eq!(res.status(), 200);
+    res.json().await.unwrap()
+}
+
+#[tokio::test]
+async fn info_defaults() {
+    let srv = common::spawn(|_| {}).await;
+    let body = info(&srv).await;
+    assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+    let root_name = srv.root_path().file_name().unwrap().to_str().unwrap();
+    assert_eq!(body["rootName"], root_name);
+    assert_eq!(body["writable"], false);
+    assert_eq!(body["auth"], false);
+    assert_eq!(body["tls"], false);
+    assert_eq!(body["liveReload"], false);
+    assert_eq!(body["thumbs"], true);
+    assert_eq!(body["ffmpeg"], which::which("ffmpeg").is_ok());
+    // Loopback binds have no LAN URLs, just like the banner.
+    assert_eq!(body["lanUrls"], serde_json::json!([]));
+    assert!(body["maxUpload"].is_null());
+}
+
+#[tokio::test]
+async fn info_reflects_flags() {
+    let srv = common::spawn(|c| {
+        c.write = true;
+        c.live_reload = true;
+        c.thumbs = false;
+        c.max_upload = Some("2M".into());
+        c.username = Some("u".into());
+        c.password = Some("p".into());
+    })
+    .await;
+    let res = srv
+        .client
+        .get(srv.at("/__serv/api/info"))
+        .basic_auth("u", Some("p"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["writable"], true);
+    assert_eq!(body["auth"], true);
+    assert_eq!(body["liveReload"], true);
+    assert_eq!(body["thumbs"], false);
+    assert_eq!(body["maxUpload"], 2 * 1024 * 1024);
+}
+
+#[tokio::test]
+async fn info_tls() {
+    let certs = tempfile::tempdir().unwrap();
+    let ck = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let cert_pem = ck.cert.pem();
+    let cert_path = certs.path().join("cert.pem");
+    let key_path = certs.path().join("key.pem");
+    std::fs::write(&cert_path, &cert_pem).unwrap();
+    std::fs::write(&key_path, ck.signing_key.serialize_pem()).unwrap();
+    let srv = common::spawn(|c| {
+        c.tls = true;
+        c.cert = cert_path.clone();
+        c.key = key_path.clone();
+    })
+    .await;
+    let client = reqwest::Client::builder()
+        .tls_certs_only([reqwest::Certificate::from_pem(cert_pem.as_bytes()).unwrap()])
+        .build()
+        .unwrap();
+    let res = client.get(srv.at("/__serv/api/info")).send().await.unwrap();
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["tls"], true);
+}
+
+#[tokio::test]
+async fn info_lan_urls_match_banner() {
+    let srv = common::spawn(|c| c.address = "0.0.0.0".parse().unwrap()).await;
+    let port: u16 = srv.url.rsplit(':').next().unwrap().parse().unwrap();
+    // Connect over loopback; the server listens on every interface.
+    let res = srv
+        .client
+        .get(format!("http://127.0.0.1:{port}/__serv/api/info"))
+        .send()
+        .await
+        .unwrap();
+    let body: Value = res.json().await.unwrap();
+    let mut cfg = serv::config::Config::for_root(srv.root_path());
+    cfg.address = "0.0.0.0".parse().unwrap();
+    let expected = serv::banner::lan_urls(&cfg, port);
+    assert_eq!(body["lanUrls"], serde_json::json!(expected));
+    for u in body["lanUrls"].as_array().unwrap() {
+        assert!(u.as_str().unwrap().ends_with(&format!(":{port}")));
+    }
+}

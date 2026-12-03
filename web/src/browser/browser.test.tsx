@@ -1,0 +1,515 @@
+import { fireEvent, render, screen } from '@solidjs/testing-library';
+import { flush } from 'solid-js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Browser } from '.';
+import type { Entry, SizeResponse } from '../api/types';
+import { mode, path } from '../app/router';
+import { browserOrder, setView } from './order';
+import { selection } from './selection';
+import { entry, fakeLayout, go, INFO, listing, press, resetAll, settle, stubServer } from './testutil';
+
+let restoreLayout: () => void;
+beforeEach(() => {
+  resetAll();
+  restoreLayout = fakeLayout();
+});
+afterEach(() => {
+  restoreLayout();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+const rowPaths = (c: HTMLElement) => [...c.querySelectorAll('[role=option]')].map((r) => r.getAttribute('data-path'));
+const selected = (c: HTMLElement) => c.querySelector('[aria-selected=true]')?.getAttribute('data-path') ?? null;
+const listCalls = (fn: ReturnType<typeof stubServer>) =>
+  fn.mock.calls.map((c) => String(c[0])).filter((u) => u.startsWith('/__serv/api/list'));
+const sizeCalls = (fn: ReturnType<typeof stubServer>) =>
+  fn.mock.calls.map((c) => String(c[0])).filter((u) => u.startsWith('/__serv/api/size'));
+
+const D = '/d/';
+const basic = () =>
+  listing(D, [
+    entry(D, 'file10.txt', 'text', { size: 10, mtime: 1 }),
+    entry(D, 'file2.txt', 'text', { size: 30, mtime: 3 }),
+    entry(D, 'pic.png', 'image', { size: 20, mtime: 2, mime: 'image/png' }),
+    entry(D, 'sub', 'directory'),
+  ]);
+
+async function mount(url: string, lists: Parameters<typeof stubServer>[0]) {
+  const fn = stubServer(lists);
+  go(url);
+  const r = render(() => <Browser />);
+  await settle();
+  return { ...r, fn };
+}
+
+function many(n: number, dirs = 0): Entry[] {
+  const out: Entry[] = [];
+  for (let i = 0; i < dirs; i++) out.push(entry(D, `dir${i}`, 'directory'));
+  for (let i = 0; i < n - dirs; i++) out.push(entry(D, `f${i}.png`, 'image', { size: i, mime: 'image/png' }));
+  return out;
+}
+
+describe('states', () => {
+  it('shows loading until the listing arrives', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const real = stubServer({ lists: { [D]: basic() } });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (u: RequestInfo | URL, init?: RequestInit) => {
+        if (String(u).startsWith('/__serv/api/list')) await gate;
+        return real(u, init);
+      }),
+    );
+    go(D);
+    const { container } = render(() => <Browser />);
+    await settle();
+    expect(container.querySelector('[data-state=loading]')).not.toBeNull();
+    release();
+    await settle();
+    expect(container.querySelector('[data-state=loading]')).toBeNull();
+    expect(rowPaths(container)).toHaveLength(4);
+  });
+
+  it('shows the empty state, with a way to show hidden files', async () => {
+    const { container } = await mount(D, { lists: { [D]: listing(D, []) } });
+    expect(container.querySelector('[data-state=empty]')).not.toBeNull();
+    expect(screen.getByText('This folder is empty')).toBeInTheDocument();
+    const state = container.querySelector('[data-state=empty]') as HTMLElement;
+    expect(state.querySelector('button')).toHaveTextContent('Show hidden files');
+  });
+
+  it('shows 404 with a link to the parent', async () => {
+    const { container } = await mount('/a/gone/', { lists: { '/a/gone/': 404 } });
+    expect(container.querySelector('[data-state=not-found]')).not.toBeNull();
+    expect(screen.getByText('404')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Go to /a/' })).toHaveAttribute('href', '/a/');
+  });
+
+  it('shows 403', async () => {
+    const { container } = await mount('/a/private/', { lists: { '/a/private/': 403 } });
+    expect(container.querySelector('[data-state=forbidden]')).not.toBeNull();
+    expect(screen.getByText(/Can't open this folder/)).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: /Back to \/a\// })).toBeInTheDocument();
+  });
+
+  it('shows other errors with a retry', async () => {
+    const lists: Record<string, number | ReturnType<typeof listing>> = { [D]: 500 };
+    const { container, fn } = await mount(D, { lists });
+    expect(container.querySelector('[data-state=error]')).not.toBeNull();
+    expect(screen.getByText('500')).toBeInTheDocument();
+    lists[D] = basic();
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    await settle();
+    expect(listCalls(fn)).toHaveLength(2);
+    expect(rowPaths(container)).toHaveLength(4);
+  });
+
+  it('aborts the old request when the path changes', async () => {
+    const signals: AbortSignal[] = [];
+    const real = stubServer({ lists: { '/b/': listing('/b/', [entry('/b/', 'x.txt')]) } });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((u: RequestInfo | URL, init?: RequestInit) => {
+        if (String(u).includes('path=%2Fa%2F') || String(u).includes('path=/a/')) {
+          signals.push(init!.signal!);
+          return new Promise<Response>((_, reject) =>
+            init!.signal!.addEventListener('abort', () => reject(new DOMException('a', 'AbortError'))),
+          );
+        }
+        return real(u, init);
+      }),
+    );
+    go('/a/');
+    const { container } = render(() => <Browser />);
+    await settle();
+    expect(signals).toHaveLength(1);
+    go('/b/');
+    await settle();
+    expect(signals[0].aborted).toBe(true);
+    expect(rowPaths(container)).toEqual(['/b/x.txt']);
+  });
+});
+
+describe('list view', () => {
+  it('shows icon, name, size, modified and kind columns', async () => {
+    const { container } = await mount(D, { lists: { [D]: basic() } });
+    const row = container.querySelector('[data-path="/d/pic.png"]')!;
+    expect(row.querySelector('.c-ico svg')).not.toBeNull();
+    expect(row.querySelector('.nm')).toHaveTextContent('pic.png');
+    expect(row.querySelector('.nm')).toHaveAttribute('href', '/d/pic.png?view');
+    expect(row.querySelector('.c-size')).toHaveTextContent('20 B');
+    expect(row.querySelector('.c-mod')!.textContent).not.toBe('');
+    expect(row.querySelector('.c-kind')).toHaveTextContent('PNG image');
+  });
+
+  it('sorts from the column headers and persists serv:sort', async () => {
+    const { container } = await mount(D, { lists: { [D]: basic() } });
+    expect(rowPaths(container)).toEqual(['/d/sub/', '/d/file2.txt', '/d/file10.txt', '/d/pic.png']);
+    fireEvent.click(screen.getByRole('button', { name: 'Sort by Size' }));
+    flush();
+    expect(rowPaths(container)).toEqual(['/d/sub/', '/d/file2.txt', '/d/pic.png', '/d/file10.txt']);
+    expect(JSON.parse(localStorage.getItem('serv:sort')!)).toMatchObject({ key: 'size', dir: 'desc' });
+    fireEvent.click(screen.getByRole('button', { name: 'Sort by Size' }));
+    flush();
+    expect(rowPaths(container)).toEqual(['/d/sub/', '/d/file10.txt', '/d/pic.png', '/d/file2.txt']);
+    fireEvent.click(screen.getByRole('button', { name: 'Sort by Modified' }));
+    flush();
+    expect(rowPaths(container)).toEqual(['/d/sub/', '/d/file2.txt', '/d/pic.png', '/d/file10.txt']);
+    fireEvent.click(screen.getByRole('button', { name: 'Sort by Name' }));
+    flush();
+    fireEvent.click(screen.getByRole('button', { name: 'Sort by Name' }));
+    flush();
+    expect(rowPaths(container)).toEqual(['/d/sub/', '/d/pic.png', '/d/file10.txt', '/d/file2.txt']);
+  });
+
+  it('sorts from the sort menu', async () => {
+    const { container } = await mount(D, { lists: { [D]: basic() } });
+    fireEvent.click(screen.getByRole('button', { name: /^Sort:/ }));
+    flush();
+    fireEvent.click(screen.getByRole('menuitemradio', { name: /Kind/ }));
+    flush();
+    expect(browserOrder().sort.key).toBe('kind');
+    fireEvent.click(screen.getByRole('menuitemcheckbox', { name: /Folders first/ }));
+    flush();
+    // Kind labels: Folder, Plain text, PNG image.
+    expect(rowPaths(container)).toEqual(['/d/sub/', '/d/file2.txt', '/d/file10.txt', '/d/pic.png']);
+    expect(browserOrder().sort.foldersFirst).toBe(false);
+    fireEvent.click(screen.getByRole('menuitemradio', { name: 'Z to A' }));
+    flush();
+    expect(rowPaths(container)).toEqual(['/d/pic.png', '/d/file2.txt', '/d/file10.txt', '/d/sub/']);
+  });
+
+  it('filters with chips derived from the kinds present', async () => {
+    const { container } = await mount(D, { lists: { [D]: basic() } });
+    const chips = [...container.querySelectorAll('.chip')].map((c) => c.textContent);
+    expect(chips).toEqual(['All4', 'Folders1', 'Images1', 'Documents2']);
+    fireEvent.click(screen.getByRole('button', { name: /^Images/ }));
+    flush();
+    expect(rowPaths(container)).toEqual(['/d/pic.png']);
+    expect(browserOrder().filter).toBe('images');
+    expect(container.querySelector('.summary')).toHaveTextContent('1 item');
+    fireEvent.click(screen.getByRole('button', { name: /^All/ }));
+    flush();
+    expect(rowPaths(container)).toHaveLength(4);
+  });
+
+  it('the hidden toggle refetches with hidden=1 and is persisted', async () => {
+    const withHidden = listing(D, [...basic().entries, entry(D, '.env', 'text')]);
+    const { container, fn } = await mount(D, { lists: { [D]: basic() }, hiddenLists: { [D]: withHidden } });
+    expect(rowPaths(container)).not.toContain('/d/.env');
+    fireEvent.click(screen.getByRole('button', { name: 'Show hidden files' }));
+    await settle();
+    expect(listCalls(fn).at(-1)).toContain('hidden=1');
+    expect(localStorage.getItem('serv:hidden')).toBe('1');
+    expect(rowPaths(container)).toContain('/d/.env');
+    expect(container.querySelector('[data-path="/d/.env"]')).toHaveClass('dim');
+    fireEvent.click(screen.getByRole('button', { name: 'Hide hidden files' }));
+    await settle();
+    expect(rowPaths(container)).not.toContain('/d/.env');
+    expect(localStorage.getItem('serv:hidden')).toBe('0');
+  });
+
+  it('switches views and persists serv:view', async () => {
+    const { container } = await mount(D, { lists: { [D]: basic() } });
+    expect(container.querySelector('[data-view=list]')).not.toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Grid view' }));
+    flush();
+    expect(container.querySelector('[data-view=grid]')).not.toBeNull();
+    expect(localStorage.getItem('serv:view')).toBe('grid');
+  });
+});
+
+describe('keyboard', () => {
+  it('j/k and arrows move, g/G jump, Enter opens a folder, h goes up', async () => {
+    const { container } = await mount(D, { lists: { [D]: basic(), '/d/sub/': listing('/d/sub/', []), '/': listing('/', [entry('/', 'd', 'directory')]) } });
+    expect(selected(container)).toBeNull();
+    press('j');
+    expect(selected(container)).toBe('/d/sub/');
+    press('j');
+    press('ArrowDown');
+    expect(selected(container)).toBe('/d/file10.txt');
+    press('k');
+    expect(selected(container)).toBe('/d/file2.txt');
+    press('ArrowUp');
+    press('ArrowUp');
+    expect(selected(container)).toBe('/d/sub/');
+    press('G', { shiftKey: true });
+    expect(selected(container)).toBe('/d/pic.png');
+    press('j');
+    expect(selected(container)).toBe('/d/pic.png');
+    press('g');
+    expect(selected(container)).toBe('/d/sub/');
+    press('Enter');
+    await settle();
+    expect(path()).toBe('/d/sub/');
+    press('h');
+    await settle();
+    expect(path()).toBe('/d/');
+    press('Backspace');
+    await settle();
+    expect(path()).toBe('/');
+    expect(selected(container)).toBe('/d/');
+  });
+
+  it('Enter or o on a file opens its ?view URL', async () => {
+    const { container } = await mount(D, { lists: { [D]: basic() } });
+    press('G', { shiftKey: true });
+    press('o');
+    expect(location.pathname + location.search).toBe('/d/pic.png?view');
+    expect(mode()).toBe('view');
+    go(D);
+    press('k');
+    press('Enter');
+    expect(location.pathname + location.search).toBe('/d/file10.txt?view');
+    expect(container).toBeTruthy();
+  });
+
+  const nameLink = (c: HTMLElement, p: string) => c.querySelector<HTMLAnchorElement>(`[role=option][data-path="${p}"] a`)!;
+  const pressOn = (el: Element, key: string) => {
+    el.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+    flush();
+  };
+
+  it('Enter opens the entry after clicking its name link in the list', async () => {
+    const { container } = await mount(D, { lists: { [D]: basic() } });
+    const a = nameLink(container, '/d/file10.txt');
+    fireEvent.click(a);
+    a.focus();
+    flush();
+    expect(selected(container)).toBe('/d/file10.txt');
+    pressOn(a, 'Enter');
+    expect(location.pathname + location.search).toBe('/d/file10.txt?view');
+  });
+
+  it('Enter opens the moved selection, not the clicked name link', async () => {
+    const { container } = await mount(D, { lists: { [D]: basic() } });
+    const a = nameLink(container, '/d/sub/');
+    fireEvent.click(a);
+    a.focus();
+    flush();
+    pressOn(a, 'j');
+    pressOn(a, 'j');
+    expect(selected(container)).toBe('/d/file10.txt');
+    pressOn(a, 'Enter');
+    expect(location.pathname + location.search).toBe('/d/file10.txt?view');
+  });
+
+  it('Enter opens the entry after clicking its name link in the grid', async () => {
+    setView('grid');
+    const { container } = await mount(D, { lists: { [D]: basic() } });
+    const a = nameLink(container, '/d/pic.png');
+    fireEvent.click(a);
+    a.focus();
+    flush();
+    pressOn(a, 'Enter');
+    expect(location.pathname + location.search).toBe('/d/pic.png?view');
+  });
+
+  it('left and right move in the grid', async () => {
+    setView('grid');
+    const { container } = await mount(D, { lists: { [D]: basic() } });
+    press('ArrowRight');
+    expect(selected(container)).toBe('/d/sub/');
+    press('ArrowRight');
+    expect(selected(container)).toBe('/d/file2.txt');
+    press('ArrowLeft');
+    expect(selected(container)).toBe('/d/sub/');
+  });
+
+  it('up and down move a whole row in the grid', async () => {
+    setView('grid');
+    const { container } = await mount(D, { lists: { [D]: listing(D, many(30)) } });
+    const cols = container.querySelector('.grow')!.querySelectorAll('[role=option]').length;
+    expect(cols).toBeGreaterThan(1);
+    press('j');
+    press('j');
+    expect(selected(container)).toBe(rowPaths(container)[cols]);
+    press('k');
+    expect(selected(container)).toBe(rowPaths(container)[0]);
+  });
+
+  it('restores the selection when returning from a viewer', async () => {
+    const { container } = await mount('/d/file10.txt?view', { lists: { [D]: basic() } });
+    expect(selection()).toBe('/d/file10.txt');
+    // The viewer moved to a sibling, then closed.
+    go('/d/pic.png?view');
+    go(D);
+    await settle();
+    expect(selected(container)).toBe('/d/pic.png');
+  });
+
+  it('restores the selection when returning to the parent folder', async () => {
+    const { container } = await mount('/d/sub/', {
+      lists: { [D]: basic(), '/d/sub/': listing('/d/sub/', [entry('/d/sub/', 'x.txt')]) },
+    });
+    press('j');
+    go(D);
+    await settle();
+    expect(selected(container)).toBe('/d/sub/');
+    // Coming back into the subfolder restores its own selection too.
+    go('/d/sub/');
+    await settle();
+    expect(selected(container)).toBe('/d/sub/x.txt');
+  });
+
+  it('scrolls the selection into view', async () => {
+    // jsdom has no scroll height; the virtualizer clamps scrolls to it.
+    vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(5000 * 42 + 36);
+    const { container } = await mount(D, { lists: { [D]: listing(D, many(5000)) } });
+    const scroller = container.querySelector('.scroll') as HTMLElement;
+    const spy = vi.fn((o: ScrollToOptions) => {
+      scroller.scrollTop = o.top ?? 0;
+      scroller.dispatchEvent(new Event('scroll'));
+    });
+    scroller.scrollTo = spy as unknown as typeof scroller.scrollTo;
+    press('G', { shiftKey: true });
+    await settle();
+    expect(spy).toHaveBeenCalled();
+    expect(rowPaths(container)).toContain('/d/f4999.png');
+    expect(rowPaths(container)).not.toContain('/d/f0.png');
+  });
+});
+
+describe('pointer', () => {
+  it('click selects and double click opens', async () => {
+    const { container } = await mount(D, { lists: { [D]: basic() } });
+    const row = container.querySelector('[data-path="/d/pic.png"]') as HTMLElement;
+    fireEvent.click(row);
+    flush();
+    expect(selected(container)).toBe('/d/pic.png');
+    expect(mode()).toBe('browse');
+    fireEvent.dblClick(row);
+    expect(location.pathname + location.search).toBe('/d/pic.png?view');
+  });
+
+  it('tap opens on touch', async () => {
+    const { container } = await mount(D, { lists: { [D]: basic() } });
+    const row = container.querySelector('[data-path="/d/sub/"]') as HTMLElement;
+    fireEvent.pointerDown(row, { pointerType: 'touch' });
+    fireEvent.click(row);
+    await settle();
+    expect(path()).toBe('/d/sub/');
+  });
+});
+
+describe('folder sizes', () => {
+  it('fetches sizes only for rendered folder rows, at most 4 at a time', async () => {
+    let active = 0;
+    let peak = 0;
+    const pending: (() => void)[] = [];
+    const size = () =>
+      new Promise<SizeResponse>((resolve) => {
+        active++;
+        peak = Math.max(peak, active);
+        pending.push(() => {
+          active--;
+          resolve({ bytes: 2048, files: 1, partial: false });
+        });
+      });
+    const { container, fn } = await mount(D, { lists: { [D]: listing(D, many(20_000, 20_000)) }, size });
+    const rendered = container.querySelectorAll('.row.fold').length;
+    expect(rendered).toBeGreaterThan(4);
+    expect(rendered).toBeLessThan(200);
+    expect(sizeCalls(fn)).toHaveLength(4);
+    expect(container.querySelectorAll('.row.fold .spin').length).toBe(rendered);
+    while (pending.length) {
+      pending.splice(0).forEach((p) => p());
+      await settle(2);
+    }
+    expect(peak).toBe(4);
+    expect(sizeCalls(fn)).toHaveLength(rendered);
+    const requested = new Set(sizeCalls(fn).map((u) => decodeURIComponent(new URL(u, 'http://x').searchParams.get('path')!)));
+    const shown = new Set([...container.querySelectorAll('.row.fold')].map((r) => r.getAttribute('data-path')));
+    expect(requested).toEqual(shown);
+    expect(container.querySelector('.row.fold .c-size')).toHaveTextContent('2.0 KB');
+  });
+
+  it('marks a partial size with ≥ and caches results', async () => {
+    const size = vi.fn(() => ({ bytes: 5 * 1024 * 1024, files: 9, partial: true }));
+    const { container } = await mount(D, { lists: { [D]: basic() }, size });
+    await settle();
+    expect(container.querySelector('[data-path="/d/sub/"] .c-size')).toHaveTextContent('≥ 5.0 MB');
+    // Switching to the grid shows the cached size without another request.
+    fireEvent.click(screen.getByRole('button', { name: 'Grid view' }));
+    await settle();
+    expect(size).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('[data-path="/d/sub/"] small')).toHaveTextContent('≥ 5.0 MB');
+  });
+});
+
+describe('grid thumbnails', () => {
+  it('uses lazy, async 256px thumbnails, and the raw URL for SVGs', async () => {
+    setView('grid');
+    const svg = entry(D, 'logo.svg', 'image', { mime: 'image/svg+xml' });
+    const { container } = await mount(D, { lists: { [D]: listing(D, [...basic().entries, svg]) } });
+    const img = container.querySelector('[data-path="/d/pic.png"] img')!;
+    expect(img.getAttribute('src')).toBe('/__serv/thumb?path=/d/pic.png&size=256');
+    expect(img).toHaveAttribute('loading', 'lazy');
+    expect(img).toHaveAttribute('decoding', 'async');
+    expect(container.querySelector('[data-path="/d/logo.svg"] img')).toHaveAttribute('src', '/d/logo.svg');
+    // Text files and folders get their kind icon.
+    expect(container.querySelector('[data-path="/d/file2.txt"] img')).toBeNull();
+    expect(container.querySelector('[data-path="/d/sub/"] .thumb svg.glyph')).not.toBeNull();
+  });
+
+  it('falls back to the kind icon on error and remembers it', async () => {
+    setView('grid');
+    const { container, unmount } = await mount(D, { lists: { [D]: basic() } });
+    const img = container.querySelector('[data-path="/d/pic.png"] img')!;
+    fireEvent.error(img);
+    flush();
+    expect(container.querySelector('[data-path="/d/pic.png"] img')).toBeNull();
+    expect(container.querySelector('[data-path="/d/pic.png"] .thumb svg.glyph')).not.toBeNull();
+    unmount();
+    const again = render(() => <Browser />);
+    await settle();
+    expect(again.container.querySelector('[data-path="/d/pic.png"]')).not.toBeNull();
+    expect(again.container.querySelector('[data-path="/d/pic.png"] img')).toBeNull();
+  });
+
+  it('skips thumbnails when info.thumbs is false', async () => {
+    setView('grid');
+    const { container } = await mount(D, { lists: { [D]: basic() }, info: { ...INFO, thumbs: false } });
+    expect(container.querySelector('img')).toBeNull();
+  });
+});
+
+describe('virtualization', () => {
+  it('renders fewer than 200 rows for 20,000 entries in the list', async () => {
+    const { container } = await mount(D, { lists: { [D]: listing(D, many(20_000)) } });
+    const n = container.querySelectorAll('[role=option]').length;
+    expect(n).toBeGreaterThan(10);
+    expect(n).toBeLessThan(200);
+    expect(container.querySelector('.summary')).toHaveTextContent('20,000 items');
+  });
+
+  it('renders fewer than 200 tiles for 20,000 entries in the grid', async () => {
+    setView('grid');
+    const { container } = await mount(D, { lists: { [D]: listing(D, many(20_000)) } });
+    const n = container.querySelectorAll('[role=option]').length;
+    expect(n).toBeGreaterThan(10);
+    expect(n).toBeLessThan(200);
+  });
+});
+
+describe('inside the app shell', () => {
+  it('puts the view, sort and hidden controls in the header, and the chips below it', async () => {
+    const { App } = await import('../app/App');
+    stubServer({ lists: { [D]: basic() } });
+    go(D);
+    const { container } = render(() => <App />);
+    await settle();
+    const actions = container.querySelector('.hdr-top .actions')!;
+    expect(actions.querySelector('.bctl [aria-label="Grid view"]')).not.toBeNull();
+    expect(container.querySelector('.hdr > .hdr-sub, .hdr > * > .hdr-sub')).not.toBeNull();
+    expect(container.querySelector('.browser .bbar')).toBeNull();
+    expect(rowPaths(container)).toHaveLength(4);
+    // The viewer covers the browser; the header controls go away with it.
+    go('/d/pic.png?view');
+    await settle();
+    expect(container.querySelector('.bctl')).toBeNull();
+    expect(container.querySelector('.hdr-sub')).toBeNull();
+  });
+});

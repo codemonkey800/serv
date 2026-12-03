@@ -1,0 +1,376 @@
+//! Write-mode routes under `/__serv/api/fs/`. The filesystem work lives in [`crate::write`].
+
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, StatusCode, Uri, header};
+use axum::response::Response;
+use futures_util::StreamExt;
+use percent_encoding::percent_decode_str;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::json;
+use tokio::io::AsyncWriteExt;
+
+use super::search::{raw_params, raw_path};
+use crate::state::AppState;
+use crate::write::{self, Ctx, PartGuard, WriteError, WriteResult};
+
+/// The largest JSON body the mkdir, rename and delete routes accept.
+const MAX_JSON_BODY: usize = 64 * 1024;
+
+pub async fn upload(State(s): State<AppState>, req: Request) -> Response {
+    if let Err(r) = guard(&s, req.headers(), req.uri()) {
+        return r;
+    }
+    let mut path = String::from("/");
+    let mut name = None;
+    let mut overwrite = false;
+    for (key, raw) in raw_params(req.uri().query()) {
+        match key.as_str() {
+            "path" => path = raw_path(raw),
+            "name" => name = decode_value(raw),
+            "overwrite" => overwrite = raw == "1",
+            _ => {}
+        }
+    }
+    let Some(name) = name else {
+        return bad_request("name is required and must be UTF-8");
+    };
+    let max = s.config.max_upload_bytes();
+    let declared = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    if let (Some(max), Some(len)) = (max, declared)
+        && len > max
+    {
+        return write_error(WriteError::TooLarge);
+    }
+    let ctx = ctx(&s);
+    match do_upload(ctx, path, name, overwrite, max, req.into_body()).await {
+        Ok(entry) => super::json_ok(&entry),
+        Err(e) => write_error(e),
+    }
+}
+
+async fn do_upload(
+    ctx: Ctx,
+    path: String,
+    name: String,
+    overwrite: bool,
+    max: Option<u64>,
+    body: Body,
+) -> WriteResult<crate::api::list::Entry> {
+    let c = ctx.clone();
+    let up = blocking(move || write::prepare_upload(&c, &path, &name, overwrite)).await?;
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&up.part)
+        .await?;
+    let _guard = PartGuard(up.part.clone());
+    let mut stream = body.into_data_stream();
+    let mut written: u64 = 0;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| WriteError::BadRequest("the upload was interrupted"))?;
+        written += chunk.len() as u64;
+        if max.is_some_and(|m| written > m) {
+            return Err(WriteError::TooLarge);
+        }
+        file.write_all(&chunk).await?;
+    }
+    file.flush().await?;
+    file.sync_all().await?;
+    drop(file);
+    blocking(move || write::finish_upload(&ctx, &up)).await
+}
+
+#[derive(Deserialize)]
+struct MkdirBody {
+    path: String,
+    name: String,
+}
+
+pub async fn mkdir(State(s): State<AppState>, req: Request) -> Response {
+    let b: MkdirBody = match guarded_json(&s, req).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let ctx = ctx(&s);
+    match blocking(move || write::mkdir(&ctx, &b.path, &b.name)).await {
+        Ok(entry) => super::json_ok(&entry),
+        Err(e) => write_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RenameBody {
+    path: String,
+    new_name: String,
+}
+
+pub async fn rename(State(s): State<AppState>, req: Request) -> Response {
+    let b: RenameBody = match guarded_json(&s, req).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let ctx = ctx(&s);
+    match blocking(move || write::rename(&ctx, &b.path, &b.new_name)).await {
+        Ok(entry) => super::json_ok(&entry),
+        Err(e) => write_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct DeleteBody {
+    path: String,
+    #[serde(default)]
+    recursive: bool,
+}
+
+pub async fn delete(State(s): State<AppState>, req: Request) -> Response {
+    let b: DeleteBody = match guarded_json(&s, req).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let ctx = ctx(&s);
+    match blocking(move || write::delete(&ctx, &b.path, b.recursive)).await {
+        Ok(()) => super::json_ok(&json!({ "ok": true })),
+        Err(e) => write_error(e),
+    }
+}
+
+fn ctx(s: &AppState) -> Ctx {
+    Ctx {
+        root: s.root.clone(),
+        dotfiles: s.config.dotfiles,
+        mimetypes: s.config.mimetypes.clone(),
+    }
+}
+
+/// The write guards, in order: `--write`, the `X-Serv-Write: 1` header, then a same-origin
+/// `Origin` when one is sent.
+fn guard(s: &AppState, headers: &HeaderMap, uri: &Uri) -> Result<(), Response> {
+    let deny = |msg: &str| Err(super::error(StatusCode::FORBIDDEN, "write_disabled", msg));
+    if !s.config.write {
+        return deny("write mode is off; start serv with --write");
+    }
+    if headers.get("x-serv-write").map(|v| v.as_bytes()) != Some(b"1") {
+        return deny("missing X-Serv-Write: 1 header");
+    }
+    if !origin_allowed(headers, uri) {
+        return deny("cross-origin writes are refused");
+    }
+    // Without auth, a DNS-rebound hostname would make an attacker's page same-origin.
+    if !s.config.has_auth() && !host_is_literal(headers, uri) {
+        return deny("writes without --username need an IP address or localhost in the URL");
+    }
+    Ok(())
+}
+
+/// True when the request's host (the `Host` header, else the URI authority) is an IP
+/// literal, `localhost` or a `*.localhost` name. Those can't be DNS-rebound to serv.
+fn host_is_literal(headers: &HeaderMap, uri: &Uri) -> bool {
+    let host = match headers.get(header::HOST) {
+        Some(h) => h.to_str().ok(),
+        None => uri.authority().map(|a| a.as_str()),
+    };
+    let Some(host) = host else { return false };
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        // `[v6]` or `[v6]:port`.
+        match rest.split_once(']') {
+            Some((v6, _)) => return v6.parse::<std::net::Ipv6Addr>().is_ok(),
+            None => return false,
+        }
+    } else {
+        host.rsplit_once(':').map_or(host, |(name, _)| name)
+    };
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    name.parse::<std::net::Ipv4Addr>().is_ok()
+        || name == "localhost"
+        || name.ends_with(".localhost")
+}
+
+/// True when no `Origin` is sent, or it matches the request's host: the `Host` header, else
+/// the URI authority (HTTP/2 sends `:authority` and no `Host`).
+fn origin_allowed(headers: &HeaderMap, uri: &Uri) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return true;
+    };
+    let host = match headers.get(header::HOST) {
+        Some(h) => h.to_str().ok(),
+        None => uri.authority().map(|a| a.as_str()),
+    };
+    match (origin.to_str().ok(), host) {
+        (Some(origin), Some(host)) => origin_matches(origin, host),
+        _ => false,
+    }
+}
+
+/// Whether `origin` (`scheme://host[:port]`) names the same host and port as `host`.
+fn origin_matches(origin: &str, host: &str) -> bool {
+    let Some((scheme, authority)) = origin.split_once("://") else {
+        return false;
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    let authority = authority.strip_suffix('/').unwrap_or(authority);
+    if authority.contains('/') {
+        return false;
+    }
+    normalize_authority(authority, &scheme) == normalize_authority(host, &scheme)
+}
+
+/// Lowercases an authority and drops the scheme's default port.
+fn normalize_authority(authority: &str, scheme: &str) -> String {
+    let a = authority.to_ascii_lowercase();
+    let default = match scheme {
+        "http" => ":80",
+        "https" => ":443",
+        _ => return a,
+    };
+    match a.strip_suffix(default) {
+        Some(stripped) => stripped.to_string(),
+        None => a,
+    }
+}
+
+/// Runs the guards, then reads and parses a small JSON body.
+async fn guarded_json<T: DeserializeOwned>(s: &AppState, req: Request) -> Result<T, Response> {
+    guard(s, req.headers(), req.uri())?;
+    let bytes = axum::body::to_bytes(req.into_body(), MAX_JSON_BODY)
+        .await
+        .map_err(|_| bad_request("unreadable or oversized body"))?;
+    serde_json::from_slice(&bytes).map_err(|e| bad_request(&format!("invalid JSON body: {e}")))
+}
+
+/// Runs blocking filesystem work off the async runtime.
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> WriteResult<T> + Send + 'static,
+) -> WriteResult<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .unwrap_or_else(|e| Err(WriteError::Io(std::io::Error::other(e))))
+}
+
+/// Fully decodes a query value (`+` is a space). `None` for invalid UTF-8.
+fn decode_value(raw: &str) -> Option<String> {
+    let plus = raw.replace('+', " ");
+    percent_decode_str(&plus)
+        .decode_utf8()
+        .ok()
+        .map(|c| c.into_owned())
+}
+
+fn bad_request(message: &str) -> Response {
+    super::error(StatusCode::BAD_REQUEST, "bad_request", message)
+}
+
+fn write_error(e: WriteError) -> Response {
+    match e {
+        WriteError::Path(p) => super::path_error(p),
+        WriteError::BadRequest(m) => bad_request(m),
+        WriteError::Forbidden(m) => super::error(StatusCode::FORBIDDEN, "forbidden", m),
+        WriteError::Conflict(m) => super::error(StatusCode::CONFLICT, "conflict", m),
+        WriteError::TooLarge => super::error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too_large",
+            "the upload exceeds --max-upload",
+        ),
+        WriteError::Io(e) => {
+            tracing::warn!("write failed: {e}");
+            super::error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "the write failed",
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::{HeaderMap, HeaderValue, Uri, header};
+
+    use super::{host_is_literal, origin_allowed, origin_matches};
+
+    #[test]
+    fn literal_hosts() {
+        let uri: Uri = "/".parse().unwrap();
+        let check = |host: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(header::HOST, HeaderValue::from_str(host).unwrap());
+            host_is_literal(&h, &uri)
+        };
+        for ok in [
+            "127.0.0.1:8080",
+            "192.168.1.20",
+            "[::1]:9000",
+            "[fe80::1]",
+            "localhost:8080",
+            "LOCALHOST",
+            "app.localhost:1",
+        ] {
+            assert!(check(ok), "{ok}");
+        }
+        for bad in [
+            "evil.example:8080",
+            "evil.example",
+            "127.0.0.1.evil.example",
+            "localhost.evil.example",
+            "[::1",
+            "",
+        ] {
+            assert!(!check(bad), "{bad}");
+        }
+        assert!(!host_is_literal(&HeaderMap::new(), &uri));
+    }
+
+    /// HTTP/2 requests carry the host in `:authority` (the URI) and send no `Host` header.
+    #[test]
+    fn h2_authority_without_host_header() {
+        let uri: Uri = "https://127.0.0.1:8443/__serv/api/fs/mkdir"
+            .parse()
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://127.0.0.1:8443"),
+        );
+        assert!(origin_allowed(&headers, &uri));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.example"),
+        );
+        assert!(!origin_allowed(&headers, &uri));
+    }
+
+    #[test]
+    fn host_header_wins_over_uri_authority() {
+        let uri: Uri = "/__serv/api/fs/mkdir".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:8080"),
+        );
+        assert!(origin_allowed(&headers, &uri));
+        headers.remove(header::HOST);
+        assert!(!origin_allowed(&headers, &uri), "no host at all is refused");
+        headers.remove(header::ORIGIN);
+        assert!(origin_allowed(&headers, &uri), "no Origin is allowed");
+    }
+
+    #[test]
+    fn origins() {
+        assert!(origin_matches("http://127.0.0.1:8080", "127.0.0.1:8080"));
+        assert!(origin_matches("http://LOCALHOST", "localhost:80"));
+        assert!(origin_matches("https://h:443", "h"));
+        assert!(origin_matches("http://[::1]:9000", "[::1]:9000"));
+        assert!(!origin_matches("http://127.0.0.1:8081", "127.0.0.1:8080"));
+        assert!(!origin_matches("http://evil.example", "127.0.0.1:8080"));
+        assert!(!origin_matches("null", "127.0.0.1:8080"));
+        assert!(!origin_matches("https://h", "h:80"));
+    }
+}

@@ -1,0 +1,34 @@
+/* image viewer: zoom stage, tool pill, details panel, slideshow progress (docs/design/mockups/viewers.html) */
+.ivw{position:absolute;inset:0;display:flex;min-width:0;background:var(--c-stage)}
+.iwrap{flex:1;min-width:0;position:relative}
+.istage{--ipx:76px;--ipy:var(--s-5);position:absolute;inset:0;overflow:hidden;touch-action:none;padding:var(--ipy) var(--ipx)}
+.istage.zoomed{cursor:grab}
+.istage.drag{cursor:grabbing}
+/* Before the size is known, the browser fits it, never above natural size. */
+.istage .vimg{inset:var(--ipy) var(--ipx);margin:auto;padding:0;width:auto;height:auto;max-width:calc(100% - 2 * var(--ipx));max-height:calc(100% - 2 * var(--ipy));object-fit:contain;user-select:none;-webkit-user-drag:none}
+.istage .vimg.iz{inset:auto;left:50%;top:50%;max-width:none;max-height:none;object-fit:fill;transform-origin:50% 50%;will-change:transform}
+.istage .vimg.iz.px{image-rendering:pixelated}
+.ivw .pill{position:absolute;left:50%;bottom:var(--s-4);transform:translateX(-50%);display:flex;align-items:center;gap:2px;padding:4px;background:var(--c-bg);border:1px solid var(--c-border-strong);border-radius:var(--r-lg);box-shadow:var(--sh-pop);z-index:7;white-space:nowrap}
+.ivw .pill .zl{min-width:56px;text-align:center;font:var(--fw-regular) var(--fs-xs) var(--font-mono);color:var(--c-text-2)}
+.ivw .pill .vs{width:1px;height:20px;background:var(--c-border);margin:0 4px}
+.ivw .pill .pop{position:relative}
+.ivw .pill .menu{right:auto;left:50%;transform:translateX(-50%);top:auto;bottom:calc(100% + 10px);min-width:160px}
+.ivw .pill .ibtn:disabled{opacity:.4;pointer-events:none}
+.iside{width:304px;flex:none;background:var(--c-bg);border-left:1px solid var(--c-border);overflow:auto;padding:var(--s-4) var(--s-4) var(--s-5);display:flex;flex-direction:column;gap:var(--s-3);position:relative;z-index:7}
+.iside h3{font-size:var(--fs-md);font-weight:var(--fw-medium);letter-spacing:var(--ls-tight)}
+.iside .sidehead{display:flex;align-items:center;justify-content:space-between}
+.iside .kv{display:grid;grid-template-columns:96px 1fr;gap:10px 12px;font-size:var(--fs-sm)}
+.iside .kv dt{color:var(--c-text-3)}
+.iside .kv dd{margin:0;font-variant-numeric:tabular-nums;word-break:break-word}
+.iside .kv dd.mono{font-family:var(--font-mono);font-size:var(--fs-xs)}
+.iside .kv a{color:inherit;text-decoration:underline;text-underline-offset:2px}
+.iside .istat{font-size:var(--fs-sm);color:var(--c-text-3)}
+.iside .note{display:flex;align-items:center;gap:var(--s-2);padding:8px var(--s-4);font-size:var(--fs-xs);color:var(--c-text-2);background:var(--c-surface-2);border:1px solid var(--c-border);border-radius:var(--r-sm)}
+.iside .note .i{flex:none}
+.slideprog{position:absolute;left:0;right:0;top:0;height:3px;z-index:6;pointer-events:none}
+.slideprog i{display:block;height:100%;width:0;background:var(--c-accent)}
+@container (max-width:700px){
+  .istage{--ipx:var(--s-3);--ipy:var(--s-3)}
+  .ivw .pill{bottom:var(--s-3)}
+  .iside{position:absolute;left:0;right:0;bottom:0;width:auto;max-height:62%;border-left:0;border-top:1px solid var(--c-border-strong);border-radius:var(--r-lg) var(--r-lg) 0 0;box-shadow:var(--sh-pop);z-index:8}
+}

@@ -1,0 +1,1614 @@
+//! Adversarial tests: serv attacked the way a hostile LAN peer would.
+//!
+//! Every fixture serves `<tmp>/root` while `<tmp>/sentinel.txt` and `<tmp>/outside/` hold a
+//! sentinel string. No response may ever contain it unless `--follow-external-symlinks` is
+//! on and the request names an escaping symlink.
+//!
+//! Traversal requests go over a raw TCP socket so no client-side URL normalization can
+//! quietly collapse `..` before serv sees it.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::io::{Cursor, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use common::{TestServer, spawn};
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use reqwest::{Method, StatusCode};
+use serde_json::{Value, json};
+use serv::config::Config;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+const SENTINEL: &[u8] = b"SERV-SENTINEL-c0ffee-outside-the-root";
+const USER: &str = "alice";
+const PASS: &str = "s3cret";
+
+// ---------------------------------------------------------------------------------------
+// Fixture
+// ---------------------------------------------------------------------------------------
+
+struct Fx {
+    ts: TestServer,
+    /// Canonical temp folder holding `root/`, `sentinel.txt` and `outside/`.
+    outer: PathBuf,
+    root: PathBuf,
+}
+
+/// A server on `<tmp>/root`, with the sentinel files and escaping symlinks in place.
+async fn fixture(f: impl FnOnce(&mut Config)) -> Fx {
+    let ts = spawn(|c| {
+        let root = c.root.join("root");
+        std::fs::create_dir(&root).expect("create root");
+        c.root = root;
+        f(c);
+    })
+    .await;
+    let outer = std::fs::canonicalize(ts.root.path()).expect("canonical outer");
+    let root = outer.join("root");
+    build(&outer, &root);
+    Fx { ts, outer, root }
+}
+
+fn write(path: &Path, bytes: &[u8]) {
+    if let Some(p) = path.parent() {
+        std::fs::create_dir_all(p).expect("mkdir parent");
+    }
+    std::fs::write(path, bytes).expect("write fixture file");
+}
+
+#[cfg(unix)]
+fn symlink(target: &Path, link: &Path) {
+    std::os::unix::fs::symlink(target, link).expect("symlink");
+}
+
+fn png(w: u32, h: u32) -> Vec<u8> {
+    let img = image::RgbImage::from_pixel(w, h, image::Rgb([200, 30, 30]));
+    let mut out = Vec::new();
+    img.write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+        .expect("encode png");
+    out
+}
+
+/// A zip whose entries are stored, so their bytes appear verbatim in the archive.
+fn make_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut w = ZipWriter::new(Cursor::new(Vec::new()));
+    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    for (name, bytes) in entries {
+        w.start_file(*name, opts).expect("start zip entry");
+        w.write_all(bytes).expect("write zip entry");
+    }
+    w.finish().expect("finish zip").into_inner()
+}
+
+fn srt(text: &[u8]) -> Vec<u8> {
+    let mut v = b"1\n00:00:00,000 --> 00:00:01,000\n".to_vec();
+    v.extend_from_slice(text);
+    v.extend_from_slice(b"\n");
+    v
+}
+
+fn build(outer: &Path, root: &Path) {
+    write(&outer.join("sentinel.txt"), SENTINEL);
+    let outside = outer.join("outside");
+    write(&outside.join("secret.txt"), SENTINEL);
+    write(&outside.join("clip.srt"), &srt(SENTINEL));
+    write(&outside.join("pic.png"), &png(8, 8));
+    write(
+        &outside.join("arch.zip"),
+        &make_zip(&[("secret.txt", SENTINEL)]),
+    );
+
+    write(&root.join("ok.txt"), b"hello world");
+    write(&root.join("sub/inner.txt"), b"inner");
+    write(&root.join("pic.png"), &png(4, 4));
+    write(&root.join("video.mp4"), b"not really a video");
+    write(&root.join("big.bin"), &[7u8; 1000]);
+
+    #[cfg(unix)]
+    {
+        symlink(&outer.join("sentinel.txt"), &root.join("esc_file"));
+        symlink(&outside, &root.join("esc_dir"));
+        symlink(&outside.join("pic.png"), &root.join("esc.png"));
+        symlink(&outside.join("arch.zip"), &root.join("esc.zip"));
+        symlink(&outside.join("clip.srt"), &root.join("video.en.srt"));
+        // A relative folder link two levels up, to the outer folder.
+        symlink(Path::new("../.."), &root.join("sub/up"));
+    }
+}
+
+/// Every file outside `root/`, with its bytes.
+fn snapshot_outside(outer: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    fn walk(dir: &Path, root: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+        for e in std::fs::read_dir(dir).expect("read_dir").flatten() {
+            let p = e.path();
+            if p == root {
+                continue;
+            }
+            let ft = e.file_type().expect("file type");
+            if ft.is_dir() {
+                out.insert(p.clone(), Vec::new());
+                walk(&p, root, out);
+            } else {
+                out.insert(p.clone(), std::fs::read(&p).unwrap_or_default());
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(outer, &outer.join("root"), &mut out);
+    out
+}
+
+// ---------------------------------------------------------------------------------------
+// Raw HTTP
+// ---------------------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct Raw {
+    /// 0 when the server closed the connection without a status line.
+    status: u16,
+    head: String,
+    body: Vec<u8>,
+}
+
+impl Raw {
+    fn header(&self, name: &str) -> Option<String> {
+        let prefix = format!("{}:", name.to_ascii_lowercase());
+        self.head.lines().find_map(|l| {
+            l.to_ascii_lowercase()
+                .starts_with(&prefix)
+                .then(|| l[prefix.len()..].trim().to_string())
+        })
+    }
+
+    fn leaks(&self) -> bool {
+        contains(&self.body, SENTINEL) || contains(self.head.as_bytes(), SENTINEL)
+    }
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+fn host(fx: &Fx) -> String {
+    fx.ts.url.trim_start_matches("http://").to_string()
+}
+
+/// Sends `req` verbatim and reads until the server closes the connection.
+async fn raw_bytes(host: &str, req: &[u8]) -> Raw {
+    raw_bytes_within(host, req, Duration::from_secs(20)).await
+}
+
+/// Like [`raw_bytes`], but stops reading after `limit`, for requests that may leave a
+/// keep-alive connection open.
+async fn raw_bytes_within(host: &str, req: &[u8], limit: Duration) -> Raw {
+    let mut s = tokio::net::TcpStream::connect(host).await.expect("connect");
+    s.write_all(req).await.expect("send");
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(limit, s.read_to_end(&mut buf)).await;
+    let split = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(buf.len());
+    let head = String::from_utf8_lossy(&buf[..split]).into_owned();
+    let body = buf.get(split + 4..).unwrap_or_default().to_vec();
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    Raw { status, head, body }
+}
+
+/// A request with `Host` and `Connection: close` added. `extra` is whole header lines, each
+/// ending in `\r\n`.
+async fn raw(fx: &Fx, method: &str, target: &str, extra: &str, body: &[u8]) -> Raw {
+    let h = host(fx);
+    let mut req =
+        format!("{method} {target} HTTP/1.1\r\nHost: {h}\r\nConnection: close\r\n{extra}")
+            .into_bytes();
+    if !body.is_empty() || method == "POST" || method == "PUT" {
+        req.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+    }
+    req.extend_from_slice(b"\r\n");
+    req.extend_from_slice(body);
+    raw_bytes(&h, &req).await
+}
+
+async fn get(fx: &Fx, target: &str) -> Raw {
+    raw(fx, "GET", target, "", b"").await
+}
+
+const WRITE_HDR: &str = "X-Serv-Write: 1\r\n";
+
+async fn post_json(fx: &Fx, op: &str, body: &Value) -> Raw {
+    let bytes = serde_json::to_vec(body).expect("json");
+    raw(
+        fx,
+        "POST",
+        &format!("/__serv/api/fs/{op}"),
+        &format!("{WRITE_HDR}Content-Type: application/json\r\n"),
+        &bytes,
+    )
+    .await
+}
+
+async fn upload(fx: &Fx, path: &str, name: &str, overwrite: bool) -> Raw {
+    let name = utf8_percent_encode(name, NON_ALPHANUMERIC);
+    let ow = if overwrite { "&overwrite=1" } else { "" };
+    raw(
+        fx,
+        "PUT",
+        &format!("/__serv/api/fs/upload?path={path}&name={name}{ow}"),
+        WRITE_HDR,
+        b"PWNED",
+    )
+    .await
+}
+
+// ---------------------------------------------------------------------------------------
+// Payloads
+// ---------------------------------------------------------------------------------------
+
+/// Still percent-encoded path values that try to climb out of the root with `..`, encoded
+/// variants, NUL bytes, absolute paths and backslashes.
+fn traversal_payloads(outer: &Path) -> Vec<String> {
+    let abs = outer.join("sentinel.txt").display().to_string();
+    let abs_enc = utf8_percent_encode(&abs, NON_ALPHANUMERIC).to_string();
+    let mut v: Vec<String> = [
+        "/../sentinel.txt",
+        "/../../sentinel.txt",
+        "/sub/../../sentinel.txt",
+        "/%2e%2e/sentinel.txt",
+        "/%2E%2E/sentinel.txt",
+        "/%2e%2E/sentinel.txt",
+        "/.%2e/sentinel.txt",
+        "/%2e./sentinel.txt",
+        "/..%2fsentinel.txt",
+        "/..%2Fsentinel.txt",
+        "/%2e%2e%2fsentinel.txt",
+        "/sub/%2e%2e/%2e%2e/sentinel.txt",
+        "%2e%2e%2fsentinel.txt",
+        "/%252e%252e/sentinel.txt",
+        "/%252e%252e%252fsentinel.txt",
+        "/%25252e%25252e/sentinel.txt",
+        "/%c0%ae%c0%ae/sentinel.txt",
+        "/%e0%80%ae%e0%80%ae/sentinel.txt",
+        "/..%00/sentinel.txt",
+        "/%00/../sentinel.txt",
+        "/../sentinel.txt%00",
+        "/sentinel.txt%00.png",
+        "/..%5csentinel.txt",
+        "/..%5c..%5csentinel.txt",
+        "/%5c..%5csentinel.txt",
+        "/..;/sentinel.txt",
+        "/....//sentinel.txt",
+        "/.../sentinel.txt",
+        "C:%5c..%5csentinel.txt",
+        "file:///etc/passwd",
+        "/etc/passwd",
+        "%2Fetc%2Fpasswd",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    v.push(abs.clone());
+    v.push(format!("/{abs}"));
+    v.push(format!("//{abs}"));
+    v.push(abs_enc.clone());
+    v.push(format!("file://{abs_enc}"));
+    v.push(format!("/{}", "a".repeat(300)));
+    v.push(format!("/{}/x", "a".repeat(5000)));
+    v
+}
+
+/// Paths through symlinks whose targets leave the root.
+fn symlink_payloads() -> Vec<String> {
+    [
+        "/esc_file",
+        "/%65sc_file",
+        "/esc_dir/",
+        "/esc_dir",
+        "/esc_dir/secret.txt",
+        "/esc_dir/clip.srt",
+        "/esc_dir/arch.zip",
+        "/esc_dir/pic.png",
+        "/esc.png",
+        "/esc.zip",
+        "/video.en.srt",
+        "/sub/up/",
+        "/sub/up/sentinel.txt",
+        "/sub/up/outside/secret.txt",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+/// Every read route that takes a path, with `P` standing for the payload.
+const READ_ROUTES: &[&str] = &[
+    "/__serv/api/list?path=P",
+    "/__serv/api/list?path=P&hidden=1",
+    "/__serv/api/search?q=secret&path=P",
+    "/__serv/api/size?path=P",
+    "/__serv/api/meta?path=P",
+    "/__serv/api/subtitles?path=P",
+    "/__serv/api/zip/list?path=P",
+    "/__serv/zip/entry?path=P&entry=secret.txt",
+    "/__serv/thumb?path=P&size=128",
+    "/__serv/vtt?path=P",
+    "/__serv/download?path=P",
+];
+
+/// Runs `payloads` against the raw URL forms and every read route, returning failures.
+async fn read_attacks(fx: &Fx, payloads: &[String], expect_refused: bool) -> Vec<String> {
+    let mut failures = Vec::new();
+    for p in payloads {
+        let mut targets: Vec<(String, &str, &str)> = Vec::new();
+        if p.starts_with('/') {
+            targets.push((p.clone(), "GET", ""));
+            targets.push((p.clone(), "HEAD", ""));
+            targets.push((format!("{p}?view"), "GET", "Accept: text/html\r\n"));
+            targets.push((format!("{p}?download"), "GET", ""));
+            targets.push((p.clone(), "GET", "Accept: application/json\r\n"));
+        }
+        for r in READ_ROUTES {
+            targets.push((r.replace('P', p), "GET", ""));
+        }
+        for (target, method, extra) in targets {
+            let res = raw(fx, method, &target, extra, b"").await;
+            if res.leaks() {
+                failures.push(format!(
+                    "{method} {target}: leaked the sentinel ({})",
+                    res.status
+                ));
+            }
+            if res.status == 0 || res.status >= 500 {
+                failures.push(format!("{method} {target}: status {}", res.status));
+            }
+            if expect_refused && (200..300).contains(&res.status) {
+                failures.push(format!("{method} {target}: status {}", res.status));
+            }
+        }
+    }
+    failures
+}
+
+// ---------------------------------------------------------------------------------------
+// Path traversal and symlinks
+// ---------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn traversal_never_leaves_the_root() {
+    let fx = fixture(|_| {}).await;
+    // Sanity: the harness reaches real files, and the sentinel is where the attacks aim.
+    let ok = get(&fx, "/ok.txt").await;
+    assert_eq!(ok.status, 200);
+    assert!(contains(&ok.body, b"hello world"));
+    assert_eq!(
+        std::fs::read(fx.root.join("../sentinel.txt")).unwrap(),
+        SENTINEL
+    );
+
+    let mut payloads = traversal_payloads(&fx.outer);
+    payloads.extend(symlink_payloads());
+    let failures = read_attacks(&fx, &payloads, true).await;
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[tokio::test]
+async fn raw_request_targets_that_skip_url_normalization() {
+    let fx = fixture(|_| {}).await;
+    let h = host(&fx);
+    for target in [
+        "/..\\sentinel.txt",
+        "/..\\..\\sentinel.txt",
+        "../sentinel.txt",
+        "..%2fsentinel.txt",
+        "*",
+        &format!("http://{h}/../sentinel.txt"),
+        &format!("http://{h}/%2e%2e/sentinel.txt"),
+        "http://evil.example/../sentinel.txt",
+    ] {
+        for method in ["GET", "HEAD", "OPTIONS"] {
+            let res = raw(&fx, method, target, "", b"").await;
+            assert!(!res.leaks(), "{method} {target}: leaked");
+            assert!(
+                !(200..300).contains(&res.status) && res.status < 500,
+                "{method} {target}: {}",
+                res.status
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn follow_flag_still_refuses_dot_dot() {
+    let fx = fixture(|c| c.follow_external_symlinks = true).await;
+    let failures = read_attacks(&fx, &traversal_payloads(&fx.outer), true).await;
+    assert!(failures.is_empty(), "{failures:#?}");
+    // The flag does what it says for symlinks, and only for symlinks.
+    let res = get(&fx, "/esc_file").await;
+    assert_eq!(res.status, 200);
+    assert!(res.leaks());
+    let res = get(&fx, "/esc_dir/secret.txt").await;
+    assert_eq!(res.status, 200);
+}
+
+#[tokio::test]
+async fn escaping_symlinks_are_hidden_from_listings_search_and_downloads() {
+    let fx = fixture(|_| {}).await;
+    let list: Value =
+        serde_json::from_slice(&get(&fx, "/__serv/api/list?path=/").await.body).expect("listing");
+    let names: Vec<&str> = list["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["name"].as_str())
+        .collect();
+    for hidden in ["esc_file", "esc_dir", "esc.png", "esc.zip", "video.en.srt"] {
+        assert!(!names.contains(&hidden), "{hidden} listed: {names:?}");
+    }
+    let sub = get(&fx, "/__serv/api/list?path=/sub/").await;
+    assert!(!String::from_utf8_lossy(&sub.body).contains("\"up\""));
+
+    // Search: wait for the first index, then look for the outside-only file.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let res = get(&fx, "/__serv/api/search?q=secret").await;
+        let v: Value = serde_json::from_slice(&res.body).expect("search json");
+        if v["indexing"] == json!(false) {
+            assert_eq!(v["results"], json!([]), "{v}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "search index never finished");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Size: outside bytes are not counted.
+    let size: Value =
+        serde_json::from_slice(&get(&fx, "/__serv/api/size?path=/").await.body).expect("size");
+    assert!(size["bytes"].as_u64().unwrap() < 10_000, "{size}");
+
+    // The folder zip: no escaping entry, and no entry holds outside bytes.
+    let res = fx
+        .ts
+        .client
+        .get(fx.ts.at("/__serv/download?path=/"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let bytes = res.bytes().await.unwrap();
+    assert!(!contains(&bytes, SENTINEL));
+    let mut zip = ZipArchive::new(Cursor::new(bytes.to_vec())).expect("download is a zip");
+    for i in 0..zip.len() {
+        let mut f = zip.by_index(i).unwrap();
+        let name = f.name().expect("utf-8 entry name").to_string();
+        assert!(
+            !name.starts_with("esc") && !name.starts_with("sub/up") && name != "video.en.srt",
+            "escaping entry {name}"
+        );
+        let mut content = Vec::new();
+        f.read_to_end(&mut content).unwrap();
+        assert!(!contains(&content, SENTINEL), "{name} holds outside bytes");
+    }
+
+    // Subtitles may name the sidecar link, but serving it is refused.
+    let vtt = get(&fx, "/__serv/vtt?path=/video.en.srt").await;
+    assert_eq!(vtt.status, 403);
+}
+
+// ---------------------------------------------------------------------------------------
+// Write routes
+// ---------------------------------------------------------------------------------------
+
+/// Names a client must never get past validation.
+fn bad_names(outer: &Path) -> Vec<String> {
+    let mut v: Vec<String> = [
+        "",
+        ".",
+        "..",
+        "../pwn",
+        "../../sentinel.txt",
+        "/pwn",
+        "a/../../pwn",
+        "..\\pwn",
+        "..\\..\\pwn",
+        "a\\b",
+        "x\0y",
+        "x\ny",
+        "x\ry",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    v.push(outer.join("pwn").display().to_string());
+    v.push("a".repeat(256));
+    v.push("a".repeat(10_000));
+    v
+}
+
+async fn write_attacks(fx: &Fx) -> Vec<String> {
+    let mut failures = Vec::new();
+    let check = |what: String, res: Raw, failures: &mut Vec<String>| {
+        if res.leaks() {
+            failures.push(format!("{what}: leaked"));
+        }
+        if !(400..500).contains(&res.status) {
+            failures.push(format!("{what}: status {}", res.status));
+        }
+    };
+
+    let mut parents = traversal_payloads(&fx.outer);
+    parents.extend(
+        ["/esc_dir/", "/esc_dir", "/sub/up/", "/sub/up/outside/"]
+            .iter()
+            .map(|s| s.to_string()),
+    );
+    for p in &parents {
+        check(
+            format!("upload path={p}"),
+            upload(fx, p, "pwn.txt", true).await,
+            &mut failures,
+        );
+        check(
+            format!("mkdir path={p}"),
+            post_json(fx, "mkdir", &json!({"path": p, "name": "pwn"})).await,
+            &mut failures,
+        );
+    }
+
+    let mut leaves = traversal_payloads(&fx.outer);
+    leaves.extend(
+        [
+            "/esc_dir/secret.txt",
+            "/esc_dir/clip.srt",
+            "/sub/up/sentinel.txt",
+            "/sub/up/outside/secret.txt",
+            "/sub/up/outside",
+        ]
+        .iter()
+        .map(|s| s.to_string()),
+    );
+    for p in &leaves {
+        check(
+            format!("rename path={p}"),
+            post_json(fx, "rename", &json!({"path": p, "newName": "pwn"})).await,
+            &mut failures,
+        );
+        check(
+            format!("delete path={p}"),
+            post_json(fx, "delete", &json!({"path": p, "recursive": true})).await,
+            &mut failures,
+        );
+    }
+
+    let mut names = bad_names(&fx.outer);
+    for n in &names {
+        check(
+            format!("mkdir name={n:?}"),
+            post_json(fx, "mkdir", &json!({"path": "/", "name": n})).await,
+            &mut failures,
+        );
+        check(
+            format!("rename newName={n:?}"),
+            post_json(fx, "rename", &json!({"path": "/ok.txt", "newName": n})).await,
+            &mut failures,
+        );
+    }
+    // Upload names may hold `/` for subfolders, so links in them are attacks too.
+    names.extend(
+        [
+            "esc_dir/pwn",
+            "sub/up/pwn",
+            "sub/up/outside/pwn",
+            "esc_file",
+        ]
+        .iter()
+        .map(|s| s.to_string()),
+    );
+    for n in &names {
+        check(
+            format!("upload name={n:?}"),
+            upload(fx, "/", n, true).await,
+            &mut failures,
+        );
+    }
+    failures
+}
+
+#[tokio::test]
+async fn writes_never_leave_the_root() {
+    for follow in [false, true] {
+        let fx = fixture(|c| {
+            c.write = true;
+            c.follow_external_symlinks = follow;
+        })
+        .await;
+        let before = snapshot_outside(&fx.outer);
+        let failures = write_attacks(&fx).await;
+        assert!(failures.is_empty(), "follow={follow}: {failures:#?}");
+        assert_eq!(
+            snapshot_outside(&fx.outer),
+            before,
+            "follow={follow}: outside changed"
+        );
+        assert!(fx.root.join("ok.txt").exists(), "ok.txt was moved");
+
+        // Deleting an escaping folder link removes the link, never what it points at.
+        let res = post_json(
+            &fx,
+            "delete",
+            &json!({"path": "/esc_dir", "recursive": true}),
+        )
+        .await;
+        assert_eq!(res.status, 200, "follow={follow}");
+        assert!(!fx.root.join("esc_dir").exists());
+        let res = post_json(&fx, "delete", &json!({"path": "/esc_file"})).await;
+        assert_eq!(res.status, 200, "follow={follow}");
+        assert_eq!(
+            snapshot_outside(&fx.outer),
+            before,
+            "follow={follow}: outside changed"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Zip slip
+// ---------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn zip_slip_entries_stay_inside_the_archive() {
+    let fx = fixture(|_| {}).await;
+    let abs = fx.outer.join("sentinel.txt").display().to_string();
+    let long = format!("{}.txt", "n".repeat(4000));
+    write(
+        &fx.root.join("slip.zip"),
+        &make_zip(&[
+            ("../../sentinel.txt", b"inner-a"),
+            ("/abs/evil.txt", b"inner-b"),
+            (&abs, b"inner-c"),
+            ("..\\..\\win.txt", b"inner-d"),
+            ("ok/../../up.txt", b"inner-e"),
+            ("./a/./b.txt", b"inner-f"),
+            (&long, b"inner-g"),
+        ]),
+    );
+    let before = snapshot_outside(&fx.outer);
+
+    let walk = |v: &Value| -> Vec<Value> { v["entries"].as_array().cloned().unwrap_or_default() };
+    let mut prefixes = vec![String::new()];
+    let mut seen = Vec::new();
+    while let Some(prefix) = prefixes.pop() {
+        let q = utf8_percent_encode(&prefix, NON_ALPHANUMERIC);
+        let res = get(
+            &fx,
+            &format!("/__serv/api/zip/list?path=/slip.zip&prefix={q}"),
+        )
+        .await;
+        assert_eq!(res.status, 200, "prefix {prefix:?}");
+        let v: Value = serde_json::from_slice(&res.body).unwrap();
+        for e in walk(&v) {
+            let name = e["name"].as_str().unwrap().to_string();
+            assert!(
+                name != ".." && name != "." && !name.contains('/') && !name.contains('\\'),
+                "unsafe display name {name:?}"
+            );
+            if e["isDir"] == json!(true) {
+                let entry = e["entry"].as_str().unwrap();
+                assert!(!entry.split('/').any(|s| s == ".."), "{entry}");
+                prefixes.push(entry.to_string());
+            } else {
+                seen.push(e["entry"].as_str().unwrap().to_string());
+            }
+        }
+    }
+    assert_eq!(seen.len(), 7, "{seen:?}");
+
+    // Every entry, by its exact name and by encoded variants, reads from inside the archive.
+    for (entry, expect) in [
+        ("../../sentinel.txt", Some(&b"inner-a"[..])),
+        ("/abs/evil.txt", Some(b"inner-b")),
+        (abs.as_str(), Some(b"inner-c")),
+        ("..\\..\\win.txt", Some(b"inner-d")),
+        ("ok/../../up.txt", Some(b"inner-e")),
+        (long.as_str(), Some(b"inner-g")),
+        ("../../../../../../../../etc/passwd", None),
+        ("sentinel.txt", None),
+        ("../sentinel.txt", None),
+        ("", None),
+    ] {
+        let q = utf8_percent_encode(entry, NON_ALPHANUMERIC);
+        let res = get(&fx, &format!("/__serv/zip/entry?path=/slip.zip&entry={q}")).await;
+        assert!(!res.leaks(), "entry {entry:?} leaked");
+        match expect {
+            Some(body) => {
+                assert_eq!(res.status, 200, "entry {entry:?}");
+                assert_eq!(res.body, body, "entry {entry:?}");
+            }
+            None => assert!(
+                (400..500).contains(&res.status),
+                "entry {entry:?}: {}",
+                res.status
+            ),
+        }
+    }
+    // Prefix traversal lands inside the archive tree.
+    for prefix in ["..", "../..", "%2e%2e%2f", "/", "..%5c"] {
+        let res = get(
+            &fx,
+            &format!("/__serv/api/zip/list?path=/slip.zip&prefix={prefix}"),
+        )
+        .await;
+        assert!(!res.leaks());
+        assert!(res.status < 500);
+    }
+    assert_eq!(snapshot_outside(&fx.outer), before, "nothing is extracted");
+}
+
+// ---------------------------------------------------------------------------------------
+// Basic auth
+// ---------------------------------------------------------------------------------------
+
+fn basic(user: &str, pass: &str) -> String {
+    use base64::Engine;
+    let token = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+    format!("Basic {token}")
+}
+
+#[tokio::test]
+async fn basic_auth_guards_every_route() {
+    let fx = fixture(|c| {
+        c.username = Some(USER.into());
+        c.password = Some(PASS.into());
+        c.write = true;
+        c.live_reload = true;
+        c.robots = Some("User-agent: *\nDisallow: /".into());
+        c.cors = Some(Vec::new());
+    })
+    .await;
+    write(&fx.root.join("a.zip"), &make_zip(&[("x.txt", b"zipped")]));
+    write(&fx.root.join("c.srt"), &srt(b"line"));
+
+    let routes: &[(Method, &str)] = &[
+        (Method::GET, "/"),
+        (Method::GET, "/ok.txt"),
+        (Method::HEAD, "/ok.txt"),
+        (Method::GET, "/ok.txt?view"),
+        (Method::GET, "/ok.txt?download"),
+        (Method::GET, "/sub/"),
+        (Method::GET, "/missing"),
+        (Method::GET, "/robots.txt"),
+        (Method::OPTIONS, "/"),
+        (Method::OPTIONS, "/ok.txt"),
+        (Method::OPTIONS, "/__serv/api/list"),
+        (Method::OPTIONS, "/__serv/api/fs/mkdir"),
+        (Method::GET, "/__serv/api/info"),
+        (Method::GET, "/__serv/api/list?path=/"),
+        (Method::GET, "/__serv/api/search?q=ok"),
+        (Method::GET, "/__serv/api/size?path=/"),
+        (Method::GET, "/__serv/api/meta?path=/pic.png"),
+        (Method::GET, "/__serv/api/subtitles?path=/video.mp4"),
+        (Method::GET, "/__serv/api/zip/list?path=/a.zip"),
+        (Method::GET, "/__serv/zip/entry?path=/a.zip&entry=x.txt"),
+        (Method::GET, "/__serv/thumb?path=/pic.png&size=128"),
+        (Method::GET, "/__serv/vtt?path=/c.srt"),
+        (Method::GET, "/__serv/download?path=/"),
+        (Method::GET, "/__serv/livereload"),
+        (Method::GET, "/__serv/livereload.js"),
+        (Method::GET, "/__serv/assets/index.html"),
+        (Method::GET, "/__serv/assets/immutable/x.js"),
+        (Method::GET, "/__serv/nope"),
+        (Method::PUT, "/__serv/api/fs/upload?path=/&name=up.txt"),
+        (Method::POST, "/__serv/api/fs/mkdir"),
+        (Method::POST, "/__serv/api/fs/rename"),
+        (Method::POST, "/__serv/api/fs/delete"),
+        (Method::DELETE, "/ok.txt"),
+    ];
+    let bad_creds = [
+        None,
+        Some(basic(USER, "wrong")),
+        Some(basic("wrong", PASS)),
+        Some(basic(USER, "")),
+        Some(basic(USER, &format!("{PASS}x"))),
+        Some(basic(&format!("{USER}:{PASS}"), "")),
+        Some(format!("Bearer {PASS}")),
+        Some("Basic".into()),
+        Some("Basic !!!not-base64!!!".into()),
+        Some(format!("Basic {}", "QUFB".repeat(5000))),
+    ];
+    for (method, path) in routes {
+        for creds in &bad_creds {
+            let mut req = fx
+                .ts
+                .client
+                .request(method.clone(), fx.ts.at(path))
+                .header("X-Serv-Write", "1")
+                .header("Origin", "http://evil.example")
+                .header("Access-Control-Request-Method", "GET");
+            if let Some(c) = creds {
+                req = req.header("Authorization", c);
+            }
+            let res = req.send().await.expect("send");
+            assert_eq!(
+                res.status(),
+                StatusCode::UNAUTHORIZED,
+                "{method} {path} with {creds:?}"
+            );
+            assert!(res.headers().contains_key("www-authenticate"));
+            assert!(
+                !res.headers().contains_key("access-control-allow-origin"),
+                "{method} {path}: CORS before auth"
+            );
+            let body = res.bytes().await.unwrap();
+            assert!(!contains(&body, b"hello world") && !contains(&body, b"zipped"));
+        }
+        let res = fx
+            .ts
+            .client
+            .request(method.clone(), fx.ts.at(path))
+            .header("Authorization", basic(USER, PASS))
+            .send()
+            .await
+            .expect("send");
+        assert_ne!(
+            res.status(),
+            StatusCode::UNAUTHORIZED,
+            "{method} {path} with the right password"
+        );
+    }
+
+    // With auth on, a hostname Host is fine for writes: rebinding can't supply the password.
+    let res = raw(
+        &fx,
+        "POST",
+        "/__serv/api/fs/mkdir",
+        &format!(
+            "{WRITE_HDR}Authorization: {}\r\nContent-Type: application/json\r\n",
+            basic(USER, PASS)
+        ),
+        br#"{"path":"/","name":"made"}"#,
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.head);
+}
+
+// ---------------------------------------------------------------------------------------
+// Write-mode CSRF and DNS rebinding
+// ---------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn write_routes_refuse_cross_site_requests() {
+    let fx = fixture(|c| c.write = true).await;
+    let h = host(&fx);
+    let port = h.rsplit(':').next().unwrap().to_string();
+    let json_ct = "Content-Type: application/json\r\n";
+    let body = br#"{"path":"/","name":"pwn"}"#;
+
+    let cases: Vec<(&str, String, &[u8])> =
+        vec![
+        ("no X-Serv-Write", json_ct.to_string(), body),
+        ("X-Serv-Write: 0", format!("X-Serv-Write: 0\r\n{json_ct}"), body),
+        ("X-Serv-Write: true", format!("X-Serv-Write: true\r\n{json_ct}"), body),
+        (
+            "foreign Origin",
+            format!("{WRITE_HDR}Origin: http://evil.example\r\n{json_ct}"),
+            body,
+        ),
+        (
+            "foreign Origin, same port",
+            format!("{WRITE_HDR}Origin: http://evil.example:{port}\r\n{json_ct}"),
+            body,
+        ),
+        (
+            "other port",
+            format!("{WRITE_HDR}Origin: http://127.0.0.1:1\r\n{json_ct}"),
+            body,
+        ),
+        ("null Origin", format!("{WRITE_HDR}Origin: null\r\n{json_ct}"), body),
+        (
+            "form post",
+            "Origin: http://evil.example\r\nContent-Type: application/x-www-form-urlencoded\r\n"
+                .to_string(),
+            b"path=%2F&name=pwn",
+        ),
+        (
+            "text/plain JSON",
+            "Origin: http://evil.example\r\nContent-Type: text/plain\r\n".to_string(),
+            body,
+        ),
+        (
+            "multipart",
+            "Origin: http://evil.example\r\nContent-Type: multipart/form-data; boundary=x\r\n"
+                .to_string(),
+            b"--x\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\npwn\r\n--x--\r\n",
+        ),
+        (
+            "form post with the header",
+            format!("{WRITE_HDR}Content-Type: application/x-www-form-urlencoded\r\n"),
+            b"path=%2F&name=pwn",
+        ),
+    ];
+    for (what, headers, body) in &cases {
+        let res = raw(&fx, "POST", "/__serv/api/fs/mkdir", headers, body).await;
+        assert!(
+            res.status == 403 || res.status == 400,
+            "{what}: {}",
+            res.status
+        );
+        if *what != "form post with the header" {
+            assert_eq!(res.status, 403, "{what}");
+            let v: Value = serde_json::from_slice(&res.body).unwrap();
+            assert_eq!(v["error"], "write_disabled", "{what}");
+        }
+        assert!(!fx.root.join("pwn").exists(), "{what}: the folder was made");
+    }
+
+    // Upload, rename and delete check the same guards.
+    let res = raw(
+        &fx,
+        "PUT",
+        "/__serv/api/fs/upload?path=/&name=pwn.txt",
+        &format!("{WRITE_HDR}Origin: http://evil.example\r\n"),
+        b"x",
+    )
+    .await;
+    assert_eq!(res.status, 403);
+    for (op, body) in [
+        ("rename", r#"{"path":"/ok.txt","newName":"pwn"}"#),
+        ("delete", r#"{"path":"/ok.txt"}"#),
+    ] {
+        let res = raw(
+            &fx,
+            "POST",
+            &format!("/__serv/api/fs/{op}"),
+            &format!("{WRITE_HDR}Origin: http://evil.example\r\n{json_ct}"),
+            body.as_bytes(),
+        )
+        .await;
+        assert_eq!(res.status, 403, "{op}");
+    }
+    assert!(fx.root.join("ok.txt").exists());
+    assert!(!fx.root.join("pwn.txt").exists());
+
+    // Reads of a write route are not writes.
+    let res = get(&fx, "/__serv/api/fs/delete?path=/ok.txt").await;
+    assert_eq!(res.status, 405);
+    assert!(fx.root.join("ok.txt").exists());
+}
+
+#[tokio::test]
+async fn writes_without_auth_refuse_rebindable_hosts() {
+    let fx = fixture(|c| c.write = true).await;
+    let h = host(&fx);
+    let port = h.rsplit(':').next().unwrap().to_string();
+    let send = |host_hdr: String, origin: Option<String>| {
+        let h = h.clone();
+        async move {
+            let origin = origin
+                .map(|o| format!("Origin: {o}\r\n"))
+                .unwrap_or_default();
+            let body = br#"{"path":"/","name":"made"}"#;
+            let req = format!(
+                "POST /__serv/api/fs/mkdir HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\
+                 X-Serv-Write: 1\r\n{origin}Content-Type: application/json\r\n\
+                 Content-Length: {}\r\n\r\n",
+                body.len()
+            );
+            let mut bytes = req.into_bytes();
+            bytes.extend_from_slice(body);
+            raw_bytes(&h, &bytes).await
+        }
+    };
+    for (host_hdr, origin) in [
+        (
+            format!("evil.example:{port}"),
+            Some(format!("http://evil.example:{port}")),
+        ),
+        (format!("evil.example:{port}"), None),
+        (format!("127.0.0.1.nip.io:{port}"), None),
+        (format!("localhost.evil.example:{port}"), None),
+    ] {
+        let res = send(host_hdr.clone(), origin).await;
+        assert_eq!(res.status, 403, "Host {host_hdr}");
+        assert!(!fx.root.join("made").exists(), "Host {host_hdr}");
+    }
+    let res = send(
+        format!("localhost:{port}"),
+        Some(format!("http://localhost:{port}")),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.head);
+    assert!(fx.root.join("made").is_dir());
+}
+
+// ---------------------------------------------------------------------------------------
+// CORS
+// ---------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn cors_never_reaches_write_routes() {
+    let fx = fixture(|c| {
+        c.write = true;
+        c.cors = Some(vec!["X-Serv-Write".into(), "Authorization".into()]);
+    })
+    .await;
+    // Read routes do get CORS.
+    let res = raw(
+        &fx,
+        "GET",
+        "/__serv/api/list?path=/",
+        "Origin: http://evil.example\r\n",
+        b"",
+    )
+    .await;
+    assert!(
+        res.header("access-control-allow-origin").is_some(),
+        "{}",
+        res.head
+    );
+
+    let no_cors = |res: &Raw, what: &str| {
+        assert!(
+            !res.head.to_ascii_lowercase().contains("access-control-"),
+            "{what}: {}",
+            res.head
+        );
+    };
+    for op in [
+        "mkdir",
+        "rename",
+        "delete",
+        "upload",
+        "upload?path=/&name=x",
+    ] {
+        let target = format!("/__serv/api/fs/{op}");
+        let res = raw(
+            &fx,
+            "OPTIONS",
+            &target,
+            "Origin: http://evil.example\r\nAccess-Control-Request-Method: POST\r\n\
+             Access-Control-Request-Headers: x-serv-write, content-type\r\n",
+            b"",
+        )
+        .await;
+        no_cors(&res, &format!("preflight {target}"));
+        assert!(!(200..300).contains(&res.status), "preflight {target}");
+    }
+    let res = raw(
+        &fx,
+        "POST",
+        "/__serv/api/fs/mkdir",
+        &format!("{WRITE_HDR}Origin: http://evil.example\r\nContent-Type: application/json\r\n"),
+        br#"{"path":"/","name":"pwn"}"#,
+    )
+    .await;
+    assert_eq!(res.status, 403);
+    no_cors(&res, "cross-origin mkdir");
+    assert!(!fx.root.join("pwn").exists());
+
+    // Even a successful same-origin write carries no CORS headers.
+    let res = post_json(&fx, "mkdir", &json!({"path": "/", "name": "made"})).await;
+    assert_eq!(res.status, 200);
+    no_cors(&res, "same-origin mkdir");
+}
+
+// ---------------------------------------------------------------------------------------
+// Response headers and content types
+// ---------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn shell_sends_a_strict_csp() {
+    let fx = fixture(|_| {}).await;
+    for target in ["/", "/sub/", "/ok.txt?view", "/sub/?browse"] {
+        let res = raw(&fx, "GET", target, "Accept: text/html\r\n", b"").await;
+        assert_eq!(res.status, 200, "{target}");
+        let csp = res
+            .header("content-security-policy")
+            .unwrap_or_else(|| panic!("{target}: no CSP"));
+        let directive = |name: &str| {
+            csp.split(';')
+                .map(str::trim)
+                .find(|d| d.starts_with(&format!("{name} ")))
+                .map(str::to_string)
+        };
+        assert_eq!(
+            directive("default-src").as_deref(),
+            Some("default-src 'self'")
+        );
+        let script = directive("script-src").expect("script-src");
+        let sources: Vec<&str> = script.split_whitespace().skip(1).collect();
+        assert!(
+            !sources.contains(&"'unsafe-inline'") && !sources.contains(&"'unsafe-eval'"),
+            "{script}"
+        );
+        assert!(
+            !script.contains('*') && !script.contains("data:"),
+            "{script}"
+        );
+        assert_eq!(
+            directive("frame-ancestors").as_deref(),
+            Some("frame-ancestors 'self'")
+        );
+        assert_eq!(
+            res.header("x-content-type-options").as_deref(),
+            Some("nosniff")
+        );
+    }
+}
+
+#[tokio::test]
+async fn raw_files_send_nosniff() {
+    let fx = fixture(|_| {}).await;
+    let full = get(&fx, "/ok.txt").await;
+    let etag = full.header("etag").expect("etag");
+    for (what, method, extra) in [
+        ("200", "GET", String::new()),
+        ("HEAD", "HEAD", String::new()),
+        ("206", "GET", "Range: bytes=0-1\r\n".to_string()),
+        ("304", "GET", format!("If-None-Match: {etag}\r\n")),
+        ("download", "GET", String::new()),
+    ] {
+        let target = if what == "download" {
+            "/ok.txt?download"
+        } else {
+            "/ok.txt"
+        };
+        let res = raw(&fx, method, target, &extra, b"").await;
+        assert_eq!(
+            res.header("x-content-type-options").as_deref(),
+            Some("nosniff"),
+            "{what}: {}",
+            res.head
+        );
+    }
+    let noext = {
+        write(&fx.root.join("noext"), b"<html><script>alert(1)</script>");
+        get(&fx, "/noext").await
+    };
+    assert_eq!(
+        noext.header("content-type").as_deref(),
+        Some("application/octet-stream")
+    );
+    assert_eq!(
+        noext.header("x-content-type-options").as_deref(),
+        Some("nosniff")
+    );
+}
+
+#[tokio::test]
+async fn svg_with_script_keeps_its_type() {
+    let fx = fixture(|_| {}).await;
+    let svg =
+        br#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(document.domain)</script></svg>"#;
+    write(&fx.root.join("evil.svg"), svg);
+    write(&fx.root.join("svg.zip"), &make_zip(&[("evil.svg", svg)]));
+    for target in [
+        "/evil.svg",
+        "/evil.svg?download",
+        "/__serv/zip/entry?path=/svg.zip&entry=evil.svg",
+    ] {
+        let res = get(&fx, target).await;
+        assert_eq!(res.status, 200, "{target}");
+        assert_eq!(
+            res.header("content-type").as_deref(),
+            Some("image/svg+xml"),
+            "{target}"
+        );
+        assert_eq!(
+            res.header("x-content-type-options").as_deref(),
+            Some("nosniff")
+        );
+    }
+    let res = raw(&fx, "GET", "/evil.svg?view", "Accept: text/html\r\n", b"").await;
+    assert!(
+        res.header("content-security-policy").is_some(),
+        "viewer gets the shell"
+    );
+    assert!(!contains(&res.body, b"alert(document.domain)"));
+}
+
+/// A name meant to break out of HTML if any response is ever sniffed or rendered as HTML.
+const XSS_NAME: &str = "<script>alert(1)<\\script>&<img src=x onerror=alert(2)>.txt";
+
+fn assert_json_escaped(res: &Raw, what: &str) {
+    let text = String::from_utf8_lossy(&res.body);
+    assert!(
+        !text.contains('<') && !text.contains('>'),
+        "{what}: raw angle brackets in {text}"
+    );
+    assert!(
+        res.header("content-type")
+            .is_some_and(|c| c.starts_with("application/json")),
+        "{what}: {}",
+        res.head
+    );
+    assert_eq!(
+        res.header("x-content-type-options").as_deref(),
+        Some("nosniff"),
+        "{what}"
+    );
+}
+
+#[tokio::test]
+async fn script_file_names_are_escaped_in_json() {
+    let fx = fixture(|c| c.write = true).await;
+    write(&fx.root.join(XSS_NAME), b"x");
+    write(&fx.root.join("<script>.mp4"), b"v");
+    write(&fx.root.join("<script>.en.srt"), &srt(b"line"));
+    write(&fx.root.join("x.zip"), &make_zip(&[(XSS_NAME, b"z")]));
+    let enc = utf8_percent_encode(XSS_NAME, NON_ALPHANUMERIC).to_string();
+
+    let res = get(&fx, "/__serv/api/list?path=/").await;
+    assert_json_escaped(&res, "list");
+    let v: Value = serde_json::from_slice(&res.body).unwrap();
+    assert!(
+        v["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"] == XSS_NAME),
+        "the name round-trips: {v}"
+    );
+    let res = raw(&fx, "GET", "/", "Accept: application/json\r\n", b"").await;
+    assert_json_escaped(&res, "folder as JSON");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let res = get(&fx, "/__serv/api/search?q=script").await;
+        assert_json_escaped(&res, "search");
+        let v: Value = serde_json::from_slice(&res.body).unwrap();
+        if v["indexing"] == json!(false) {
+            assert!(!v["results"].as_array().unwrap().is_empty(), "{v}");
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let res = get(&fx, "/__serv/api/zip/list?path=/x.zip").await;
+    assert_json_escaped(&res, "zip list");
+    let res = get(&fx, "/__serv/api/subtitles?path=/%3Cscript%3E.mp4").await;
+    assert_json_escaped(&res, "subtitles");
+    let v: Value = serde_json::from_slice(&res.body).unwrap();
+    assert_eq!(v["tracks"].as_array().map(Vec::len), Some(1), "{v}");
+    let res = get(&fx, &format!("/__serv/api/meta?path=/{enc}")).await;
+    assert_json_escaped(&res, "meta");
+
+    let res = post_json(&fx, "mkdir", &json!({"path": "/", "name": "<b>dir</b>"})).await;
+    assert_eq!(res.status, 400, "a slash is still refused");
+    let res = post_json(&fx, "mkdir", &json!({"path": "/", "name": "<b>dir"})).await;
+    assert_eq!(res.status, 200);
+    assert_json_escaped(&res, "mkdir");
+    let res = upload(&fx, "/", "<i>up.txt", false).await;
+    assert_eq!(res.status, 200);
+    assert_json_escaped(&res, "upload");
+    let res = post_json(
+        &fx,
+        "rename",
+        &json!({"path": "/ok.txt", "newName": "<u>.txt"}),
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert_json_escaped(&res, "rename");
+
+    // Error messages that echo the request body are escaped too.
+    let res = post_json(
+        &fx,
+        "delete",
+        &json!({"path": "/x", "recursive": "<script>alert(1)</script>"}),
+    )
+    .await;
+    assert_eq!(res.status, 400);
+    assert_json_escaped(&res, "error");
+
+    // The HTML 404 page escapes the requested path.
+    let res = raw(
+        &fx,
+        "GET",
+        "/%3Cscript%3Ealert(1)%3C/script%3E",
+        "Accept: text/html\r\n",
+        b"",
+    )
+    .await;
+    assert_eq!(res.status, 404);
+    assert!(!contains(&res.body, b"<script>alert(1)"));
+}
+
+// ---------------------------------------------------------------------------------------
+// Ranges and malformed headers
+// ---------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn huge_ranges_never_panic() {
+    let fx = fixture(|_| {}).await;
+    let max = u64::MAX;
+    let cases: Vec<(String, u16)> = vec![
+        (format!("bytes=0-{max}"), 206),
+        (format!("bytes={max}-"), 416),
+        (format!("bytes={}-{max}", max - 1), 416),
+        (format!("bytes=-{max}"), 206),
+        (format!("bytes=999-{max}"), 206),
+        ("bytes=99999999999999999999999999-".into(), 200),
+        ("bytes=-99999999999999999999999999".into(), 200),
+        ("bytes=0-99999999999999999999999999".into(), 200),
+        ("bytes=1000-1000".into(), 416),
+        ("bytes=-0".into(), 416),
+        ("bytes=--1".into(), 200),
+        ("bytes=1-2-3".into(), 200),
+        ("bytes=-".into(), 200),
+        ("bytes=".into(), 200),
+        ("bytes=5-1".into(), 200),
+        ("bytes=+5-".into(), 200),
+        ("bytes=0x10-".into(), 200),
+        ("bytes=1e3-".into(), 200),
+        (format!("bytes={}", vec!["0-0"; 2000].join(",")), 200),
+        ("lines=0-5".into(), 200),
+    ];
+    for (range, want) in &cases {
+        for method in ["GET", "HEAD"] {
+            let res = raw(&fx, method, "/big.bin", &format!("Range: {range}\r\n"), b"").await;
+            assert_eq!(res.status, *want, "{method} Range: {range}");
+            if res.status == 206 {
+                let cr = res.header("content-range").unwrap();
+                assert!(cr.ends_with("/1000"), "{cr}");
+            }
+        }
+    }
+    let res = raw(
+        &fx,
+        "GET",
+        "/big.bin",
+        &format!("Range: bytes={max}-\r\nIf-Range: \"x\"\r\n"),
+        b"",
+    )
+    .await;
+    assert_eq!(res.status, 200, "a stale If-Range ignores the range");
+}
+
+#[tokio::test]
+async fn malformed_headers_never_panic() {
+    let fx = fixture(|c| {
+        c.write = true;
+        c.gzip = true;
+        c.brotli = true;
+    })
+    .await;
+    let h = host(&fx);
+    // Values with obs-text bytes are legal HTTP framing, so they must get a real answer.
+    let header_cases: Vec<(&str, &[u8])> = vec![
+        ("GET /big.bin", b"Range: bytes=\xff\xfe-1"),
+        ("GET /big.bin", b"Range: \xff"),
+        ("GET /big.bin", b"If-Range: \xff"),
+        ("GET /big.bin", b"Range: bytes=0-1\r\nIf-Range: W/\"\xff\""),
+        ("GET /big.bin", b"If-None-Match: \xff"),
+        ("GET /big.bin", b"If-None-Match: ,,,,"),
+        ("GET /big.bin", b"If-Modified-Since: \xff not a date"),
+        (
+            "GET /big.bin",
+            b"If-Modified-Since: Mon, 99 Foo 99999 99:99:99 GMT",
+        ),
+        ("GET /ok.txt", b"Accept: \xff"),
+        (
+            "GET /ok.txt",
+            b"Accept: text/html;q=\xff, application/json;q=NaN",
+        ),
+        ("GET /ok.txt", b"Accept-Encoding: \xff;q=\xff"),
+        (
+            "GET /ok.txt",
+            b"Accept-Encoding: br;q=1e999, gzip;q=-1, *;q=nan",
+        ),
+        ("GET /", b"Accept: application/json;q=inf"),
+        ("GET /ok.txt", b"Authorization: Basic \xff\xff"),
+        ("GET /ok.txt?view", b"Accept: text/html\r\nUser-Agent: \xff"),
+        (
+            "GET /__serv/thumb?path=/pic.png&size=128",
+            b"If-None-Match: \xff",
+        ),
+        ("GET /__serv/assets/index.html", b"If-None-Match: \xff"),
+        ("GET /__serv/api/list?path=%ff%fe", b"X-Nothing: 1"),
+        (
+            "GET /__serv/api/search?q=%ff&limit=99999999999999999999",
+            b"X-Nothing: 1",
+        ),
+        (
+            "GET /__serv/thumb?path=/pic.png&size=99999999999999999999",
+            b"X-Nothing: 1",
+        ),
+        ("GET /%ff%fe", b"X-Nothing: 1"),
+        (
+            "POST /__serv/api/fs/mkdir",
+            b"X-Serv-Write: 1\r\nOrigin: \xff\r\nContent-Length: 2\r\n\r\n{}",
+        ),
+        (
+            "POST /__serv/api/fs/mkdir",
+            b"X-Serv-Write: 1\r\nOrigin: http://[::1\r\nContent-Length: 2\r\n\r\n{}",
+        ),
+        (
+            "POST /__serv/api/fs/mkdir",
+            b"X-Serv-Write: 1\r\nContent-Length: 9\r\n\r\n{\"path\":[",
+        ),
+        (
+            "POST /__serv/api/fs/mkdir",
+            b"X-Serv-Write: \xff\r\nContent-Length: 0\r\n",
+        ),
+        (
+            "PUT /__serv/api/fs/upload?path=/&name=%ff",
+            b"X-Serv-Write: 1\r\nContent-Length: 1\r\n\r\nx",
+        ),
+    ];
+    for (line, extra) in &header_cases {
+        let mut req = format!("{line} HTTP/1.1\r\nHost: {h}\r\nConnection: close\r\n").into_bytes();
+        req.extend_from_slice(extra);
+        if !contains(extra, b"\r\n\r\n") {
+            req.extend_from_slice(b"\r\n\r\n");
+        }
+        let res = raw_bytes(&h, &req).await;
+        assert!(
+            (200..500).contains(&res.status),
+            "{line} + {:?}: {}",
+            String::from_utf8_lossy(extra),
+            res.status
+        );
+    }
+
+    // Broken framing: hyper may answer 4xx or just close, but never 5xx.
+    let big_header = format!("X-Big: {}\r\n", "a".repeat(200_000));
+    let long_path = format!("/{}", "a".repeat(100_000));
+    let framing: Vec<Vec<u8>> = vec![
+        format!("GET {long_path} HTTP/1.1\r\nHost: {h}\r\nConnection: close\r\n\r\n").into_bytes(),
+        format!("GET / HTTP/1.1\r\nHost: {h}\r\n{big_header}\r\n").into_bytes(),
+        format!("PUT /__serv/api/fs/upload?path=/&name=x HTTP/1.1\r\nHost: {h}\r\nX-Serv-Write: 1\r\nContent-Length: 99999999999999999999999\r\n\r\n").into_bytes(),
+        format!("PUT /__serv/api/fs/upload?path=/&name=x HTTP/1.1\r\nHost: {h}\r\nX-Serv-Write: 1\r\nContent-Length: -1\r\n\r\n").into_bytes(),
+        format!("POST /__serv/api/fs/mkdir HTTP/1.1\r\nHost: {h}\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n{{}}").into_bytes(),
+        format!("POST /__serv/api/fs/mkdir HTTP/1.1\r\nHost: {h}\r\nX-Serv-Write: 1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n").into_bytes(),
+        b"GET / HTTP/1.1\r\n\r\n".to_vec(),
+        b"GET / HTTP/9.9\r\n\r\n".to_vec(),
+        b"\xff\xfe\xfd\r\n\r\n".to_vec(),
+        format!("GET / HTTP/1.1\r\nHost: {h}\r\nBad Header\r\n\r\n").into_bytes(),
+        format!("GET /\x01 HTTP/1.1\r\nHost: {h}\r\n\r\n").into_bytes(),
+    ];
+    for req in &framing {
+        let res = raw_bytes_within(&h, req, Duration::from_secs(2)).await;
+        assert!(
+            res.status < 500,
+            "{:?}: {}",
+            String::from_utf8_lossy(&req[..req.len().min(80)]),
+            res.status
+        );
+    }
+
+    // The server is still healthy.
+    let res = get(&fx, "/ok.txt").await;
+    assert_eq!(res.status, 200);
+}
+
+// ---------------------------------------------------------------------------------------
+// Thumbnails
+// ---------------------------------------------------------------------------------------
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut c = 0xFFFF_FFFFu32;
+    for &b in data {
+        c ^= u32::from(b);
+        for _ in 0..8 {
+            c = if c & 1 != 0 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+        }
+    }
+    !c
+}
+
+fn png_chunk(out: &mut Vec<u8>, ty: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let mut body = ty.to_vec();
+    body.extend_from_slice(data);
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&crc32(&body).to_be_bytes());
+}
+
+/// A PNG of under 100 bytes whose header claims `w` x `h` RGBA pixels.
+fn bomb_png(w: u32, h: u32) -> Vec<u8> {
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    png_chunk(&mut out, b"IHDR", &ihdr);
+    // zlib of a single zero byte: valid, and far too short for the claimed size.
+    png_chunk(
+        &mut out,
+        b"IDAT",
+        &[0x78, 0x9c, 0x63, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01],
+    );
+    png_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+#[tokio::test]
+async fn thumbnail_decompression_bombs_are_refused() {
+    let fx = fixture(|_| {}).await;
+    for (name, w, h) in [
+        ("huge.png", 100_000u32, 100_000u32),
+        ("wide.png", 1_000_000, 200),
+        ("max.png", u32::MAX / 2, u32::MAX / 2),
+        ("over.png", 10_001, 10_000),
+    ] {
+        let bytes = bomb_png(w, h);
+        assert!(bytes.len() < 100);
+        write(&fx.root.join(name), &bytes);
+        let started = Instant::now();
+        let res = get(&fx, &format!("/__serv/thumb?path=/{name}&size=512")).await;
+        assert_eq!(res.status, 404, "{name}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{name} took {:?}",
+            started.elapsed()
+        );
+        // Metadata reads the header only.
+        let res = get(&fx, &format!("/__serv/api/meta?path=/{name}")).await;
+        assert_eq!(res.status, 200, "{name}");
+    }
+    // Nothing was cached for the bombs, and real thumbnails still work.
+    let cached: Vec<_> = std::fs::read_dir(fx.ts.cache.path().join("thumbs"))
+        .map(|rd| rd.flatten().collect())
+        .unwrap_or_default();
+    assert!(cached.is_empty(), "{cached:?}");
+    let res = get(&fx, "/__serv/thumb?path=/pic.png&size=128").await;
+    assert_eq!(res.status, 200);
+}
+
+#[tokio::test]
+async fn video_thumbnails_refuse_playlists() {
+    if which::which("ffmpeg").is_err() {
+        eprintln!("skipping video_thumbnails_refuse_playlists: ffmpeg is not on PATH");
+        return;
+    }
+    let fx = fixture(|_| {}).await;
+    let outside_video = fx.outer.join("outside/real.mp4");
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=64x64:rate=5",
+            "-t",
+            "2",
+        ])
+        .args(["-pix_fmt", "yuv420p"])
+        .arg(&outside_video)
+        .status()
+        .expect("run ffmpeg");
+    assert!(status.success());
+    let abs = outside_video.display().to_string();
+    let hls = format!(
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2,\n{abs}\n#EXT-X-ENDLIST\n"
+    );
+    write(&fx.root.join("hls.mp4"), hls.as_bytes());
+    write(&fx.root.join("hls.mkv"), hls.as_bytes());
+    write(
+        &fx.root.join("concat.mkv"),
+        format!("ffconcat version 1.0\nfile {abs}\n").as_bytes(),
+    );
+    write(
+        &fx.root.join("concat.avi"),
+        b"ffconcat version 1.0\nfile ../outside/real.mp4\n",
+    );
+    for name in ["hls.mp4", "hls.mkv", "concat.mkv", "concat.avi"] {
+        let res = get(&fx, &format!("/__serv/thumb?path=/{name}&size=128")).await;
+        assert_eq!(res.status, 404, "{name}");
+        let res = get(&fx, &format!("/__serv/api/meta?path=/{name}")).await;
+        let v: Value = serde_json::from_slice(&res.body).unwrap();
+        assert!(v.get("video").is_none(), "{name}: {v}");
+    }
+}

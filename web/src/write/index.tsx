@@ -1,0 +1,410 @@
+// Write mode: drag-and-drop and picker uploads, new folder, rename and delete. Mounted only when
+// the server runs with --write; it plugs into the browser through its hooks.
+import { Portal, Show } from '@solidjs/web';
+import type { JSX } from '@solidjs/web';
+import { createEffect, createMemo, createSignal, onCleanup, onSettled, untrack } from 'solid-js';
+import { invalidate } from '../api/cache';
+import { currentInfo } from '../api/info';
+import type { Entry } from '../api/types';
+import { browseUrl, mode, navigate, viewUrl } from '../app/router';
+import { browserHandle, setRowSlot, type BrowserHandle } from '../browser/hooks';
+import { Icon } from '../lib/icons';
+import { useShortcut } from '../lib/keys';
+import { toast } from '../lib/toast';
+import { ConflictDialog, DeleteDialog, errorText, NewFolderDialog, RenameDialog } from './Dialogs';
+import { filesFromDrop, filesFromInput, type PickedFile } from './drop';
+import { nameError, stemLength, touchedDirs } from './names';
+import { createFolder, deleteEntry, renameEntry } from './ops';
+import { QueuePanel } from './Queue';
+import { UploadQueue, type Sender, type UploadItem } from './uploads';
+import './write.css';
+
+export { UploadQueue, xhrSend, uploadUrl, tooLargeMessage } from './uploads';
+export { filesFromDrop, filesFromInput, walkEntry } from './drop';
+export { keepBothName, nameError } from './names';
+
+type Dialog = { type: 'mkdir' } | { type: 'rename'; entry: Entry } | { type: 'delete'; entry: Entry };
+
+export function WriteLayer(props: { send?: Sender } = {}) {
+  return (
+    <Show when={currentInfo()?.writable && browserHandle()}>
+      {(h) => <WriteMode handle={h()} send={props.send} />}
+    </Show>
+  );
+}
+
+/** True when a drag carries files from outside the page. */
+const hasFiles = (e: DragEvent) => !!e.dataTransfer && [...(e.dataTransfer.types ?? [])].includes('Files');
+
+function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
+  // The handle is fixed for this mount; the parent Show remounts when it changes.
+  const h = untrack(() => props.handle);
+  const send = untrack(() => props.send);
+  const [dialog, setDialog] = createSignal<Dialog | null>(null, { ownedWrite: true });
+  const [renaming, setRenaming] = createSignal<string | null>(null, { ownedWrite: true });
+  const [menu, setMenu] = createSignal<{ entry: Entry; x: number; y: number } | null>(null, { ownedWrite: true });
+  const [drag, setDrag] = createSignal<{ count: number } | null>(null, { ownedWrite: true });
+  const [showQueue, setShowQueue] = createSignal(false, { ownedWrite: true });
+  let picker: HTMLInputElement | undefined;
+  const browsing = () => mode() === 'browse';
+
+  // ---- uploads ----
+  let refreshing = false;
+  let again = false;
+  const refreshSoon = () => {
+    if (refreshing) {
+      again = true;
+      return;
+    }
+    refreshing = true;
+    h.refresh().finally(() => {
+      refreshing = false;
+      if (again) {
+        again = false;
+        refreshSoon();
+      }
+    });
+  };
+  const queue = new UploadQueue({
+    send,
+    maxUpload: () => currentInfo()?.maxUpload,
+    onDone: (item: UploadItem) => {
+      const dirs = touchedDirs(item.dir, item.name);
+      dirs.forEach(invalidate);
+      if (dirs.includes(h.dir())) refreshSoon();
+    },
+    onError: (item: UploadItem) => toast(`Couldn't upload “${item.name}”: ${item.error}`, { kind: 'error' }),
+  });
+  onCleanup(() => queue.cancelAll());
+  const enqueue = (files: PickedFile[], dir = h.dir()) => {
+    if (!files.length) return;
+    queue.add(files, dir);
+    setShowQueue(true);
+  };
+  const conflict = createMemo(() => (queue.version(), queue.conflict));
+  const moreConflicts = () => (queue.version(), queue.items.filter((i) => i.status === 'conflict' || i.status === 'waiting').length > 1);
+
+  // ---- actions ----
+  const siblings = () => h.entries().map((e) => e.name);
+  const openMkdir = () => browsing() && setDialog({ type: 'mkdir' });
+  const startRename = (e: Entry | undefined) => {
+    if (!e || !browsing()) return;
+    setMenu(null);
+    if (h.view() === 'list') setRenaming(e.path);
+    else setDialog({ type: 'rename', entry: e });
+  };
+  const askDelete = (e: Entry | undefined) => {
+    if (!e || !browsing()) return;
+    setMenu(null);
+    setDialog({ type: 'delete', entry: e });
+  };
+  const doRename = (e: Entry, name: string) =>
+    name === e.name ? Promise.resolve(e) : renameEntry(h, e, name);
+
+  const opts = { scope: 'browser' as const };
+  useShortcut('shift+n', openMkdir, opts);
+  useShortcut('F2', () => startRename(h.selected()), opts);
+  useShortcut('Delete', () => askDelete(h.selected()), opts);
+  useShortcut('mod+Backspace', () => askDelete(h.selected()), opts);
+
+  // ---- browser row additions ----
+  onCleanup(
+    setRowSlot({
+      actions: (e) => (
+        <>
+          <button class="ibtn" aria-label="Rename" title="Rename (F2)" onClick={() => startRename(e)}>
+            <Icon name="rename" />
+          </button>
+          <button class="ibtn" aria-label="Delete" title="Delete" onClick={() => askDelete(e)}>
+            <Icon name="trash" />
+          </button>
+        </>
+      ),
+      contextMenu: (entry, x, y) => setMenu({ entry, x, y }),
+      editing: (p) => renaming() === p,
+      editor: (e) => (
+        <InlineRename
+          entry={e}
+          siblings={siblings().filter((n) => n !== e.name)}
+          onCommit={(name) => doRename(e, name)}
+          onDone={() => setRenaming(null)}
+        />
+      ),
+    }),
+  );
+  // Leaving the folder ends an inline rename.
+  createEffect(h.dir, (d, prev) => {
+    if (prev !== undefined && d !== prev) setRenaming(null);
+  });
+
+  // ---- drop target ----
+  onSettled(() => {
+    const root = h.root;
+    let depth = 0;
+    const enter = (e: DragEvent) => {
+      if (!hasFiles(e) || !browsing()) return;
+      e.preventDefault();
+      depth++;
+      setDrag({ count: e.dataTransfer?.items?.length ?? 0 });
+    };
+    const over = (e: DragEvent) => {
+      if (!hasFiles(e) || !browsing()) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+    };
+    const leave = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      depth = Math.max(0, depth - 1);
+      if (!depth) setDrag(null);
+    };
+    const drop = (e: DragEvent) => {
+      if (!hasFiles(e) || !browsing() || !e.dataTransfer) return;
+      e.preventDefault();
+      depth = 0;
+      setDrag(null);
+      const dir = h.dir();
+      filesFromDrop(e.dataTransfer).then(
+        (files) => {
+          if (files.length) enqueue(files, dir);
+          else toast('Nothing to upload in that drop.', { kind: 'error' });
+        },
+        (x) => toast(errorText(x), { kind: 'error' }),
+      );
+    };
+    root.addEventListener('dragenter', enter);
+    root.addEventListener('dragover', over);
+    root.addEventListener('dragleave', leave);
+    root.addEventListener('drop', drop);
+    return () => {
+      root.removeEventListener('dragenter', enter);
+      root.removeEventListener('dragover', over);
+      root.removeEventListener('dragleave', leave);
+      root.removeEventListener('drop', drop);
+    };
+  });
+
+  const actionsMount = () => h.root.closest('.app')?.querySelector<HTMLElement>('.hdr-top .actions') ?? null;
+  const buttons = () => (
+    <span class="wbtns" data-write>
+      <button class="btn hide-sm" onClick={openMkdir} title="New folder (Shift+N)">
+        <Icon name="folderplus" />
+        New folder
+      </button>
+      <button class="btn pri hide-sm" onClick={() => picker?.click()} title="Upload files">
+        <Icon name="upload" />
+        Upload
+      </button>
+    </span>
+  );
+
+  return (
+    <>
+      <input
+        type="file"
+        multiple
+        hidden
+        data-upload-input
+        ref={(el: HTMLInputElement) => (picker = el)}
+        onChange={(e: Event) => {
+          const el = e.currentTarget as HTMLInputElement;
+          enqueue(filesFromInput(el.files));
+          el.value = '';
+        }}
+      />
+      <Show when={browsing()}>
+        <Show when={actionsMount()} fallback={buttons()}>
+          {(m) => <Portal mount={m()}>{buttons()}</Portal>}
+        </Show>
+        <Portal mount={h.root}>
+          <button class="fab" aria-label="Upload" onClick={() => picker?.click()}>
+            <Icon name="upload" />
+          </button>
+        </Portal>
+      </Show>
+      <Show when={drag()}>
+        {(d) => (
+          <Portal mount={h.root}>
+            <div class="drop" role="status" data-drop>
+              <div class="bubble">
+                <Icon name="upload" />
+              </div>
+              <h2>Drop to upload</h2>
+              <p>
+                Files go into <span class="path">{h.dir()}</span>
+              </p>
+              <Show when={d().count > 0}>
+                <div class="chips-f">
+                  <span class="chip">
+                    {d().count} item{d().count === 1 ? '' : 's'}
+                  </span>
+                </div>
+              </Show>
+            </div>
+          </Portal>
+        )}
+      </Show>
+      <Show when={showQueue() && queue.items.length > 0 && (queue.version(), true)}>
+        <QueuePanel
+          queue={queue}
+          onClose={() => {
+            queue.clear();
+            setShowQueue(false);
+          }}
+        />
+      </Show>
+      <Show when={menu()}>{(m) => <RowMenu {...m()} onClose={() => setMenu(null)} onRename={startRename} onDelete={askDelete} />}</Show>
+      <Show when={dialog()}>
+        {(d) => {
+          const close = () => setDialog(null);
+          const v = d();
+          if (v.type === 'mkdir')
+            return <NewFolderDialog dir={h.dir()} siblings={siblings()} onCreate={(n) => createFolder(h, n)} onClose={close} />;
+          if (v.type === 'rename')
+            return (
+              <RenameDialog entry={v.entry} siblings={siblings()} onRename={(n) => doRename(v.entry, n)} onClose={close} />
+            );
+          return <DeleteDialog entry={v.entry} onDelete={() => deleteEntry(h, v.entry)} onClose={close} />;
+        }}
+      </Show>
+      <Show when={!dialog() && conflict()}>
+        {(c) => (
+          <ConflictDialog item={c()} more={moreConflicts()} onResolve={(r, all) => queue.resolve(c().id, r, all)} />
+        )}
+      </Show>
+    </>
+  );
+}
+
+/** The list view's inline name field. Enter commits, Esc cancels, and leaving the field commits. */
+function InlineRename(props: {
+  entry: Entry;
+  siblings: readonly string[];
+  onCommit: (name: string) => Promise<unknown>;
+  onDone: () => void;
+}) {
+  let input: HTMLInputElement | undefined;
+  let finished = false;
+  const [err, setErr] = createSignal<string | null>(null, { ownedWrite: true });
+  onSettled(() => {
+    input?.focus();
+    input?.setSelectionRange(0, stemLength(props.entry.name, props.entry.isDir));
+  });
+  const end = () => {
+    if (finished) return;
+    finished = true;
+    props.onDone();
+  };
+  const commit = () => {
+    if (finished || !input) return;
+    const name = input.value;
+    if (name === props.entry.name) return end();
+    const bad = nameError(name, props.siblings);
+    if (bad) {
+      setErr(bad);
+      toast(bad, { kind: 'error' });
+      input.focus();
+      return;
+    }
+    finished = true;
+    props.onCommit(name).then(
+      () => props.onDone(),
+      (x) => {
+        toast(errorText(x), { kind: 'error' });
+        props.onDone();
+      },
+    );
+  };
+  const stop = (e: Event) => e.stopPropagation();
+  return (
+    <span class="ren" onClick={stop} onDblClick={stop} onPointerDown={stop}>
+      <input
+        ref={(el: HTMLInputElement) => (input = el)}
+        class={'inp' + (err() ? ' err' : '')}
+        value={props.entry.name}
+        aria-label={`Rename ${props.entry.name}`}
+        aria-invalid={err() ? 'true' : undefined}
+        title={err() ?? undefined}
+        autocomplete="off"
+        spellcheck={false}
+        onInput={() => setErr(null)}
+        onKeyDown={(e: KeyboardEvent) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            e.stopPropagation();
+            commit();
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            e.stopPropagation();
+            end();
+          }
+        }}
+        onBlur={() => {
+          // A rejected name keeps focus; any other blur commits like Finder does.
+          if (!err()) commit();
+        }}
+      />
+    </span>
+  );
+}
+
+/** Right-click menu on a row or tile. */
+function RowMenu(props: {
+  entry: Entry;
+  x: number;
+  y: number;
+  onClose: () => void;
+  onRename: (e: Entry) => void;
+  onDelete: (e: Entry) => void;
+}) {
+  let el: HTMLDivElement | undefined;
+  const onDoc = (e: Event) => {
+    if (el && !el.contains(e.target as Node)) props.onClose();
+  };
+  const onKey = (e: KeyboardEvent) => {
+    if (e.key === 'Escape') {
+      e.stopPropagation();
+      props.onClose();
+    }
+  };
+  document.addEventListener('pointerdown', onDoc, true);
+  document.addEventListener('keydown', onKey, true);
+  window.addEventListener('blur', props.onClose);
+  onCleanup(() => {
+    document.removeEventListener('pointerdown', onDoc, true);
+    document.removeEventListener('keydown', onKey, true);
+    window.removeEventListener('blur', props.onClose);
+  });
+  onSettled(() => el?.querySelector<HTMLElement>('.mi')?.focus());
+  const left = Math.max(8, Math.min(props.x, window.innerWidth - 228));
+  const top = Math.max(8, Math.min(props.y, window.innerHeight - 140));
+  const item = (label: string, kbd: string, icon: Parameters<typeof Icon>[0]['name'], run: () => void): JSX.Element => (
+    <button
+      class="mi"
+      role="menuitem"
+      onClick={() => {
+        props.onClose();
+        run();
+      }}
+    >
+      <Icon name={icon} />
+      {label}
+      <small>{kbd}</small>
+    </button>
+  );
+  return (
+    <div
+      class="menu wmenu"
+      role="menu"
+      aria-label={`Actions for ${props.entry.name}`}
+      ref={(x: HTMLDivElement) => (el = x)}
+      style={{ left: `${left}px`, top: `${top}px` }}
+    >
+      {item('Open', '↵', props.entry.isDir ? 'folder' : 'eye', () =>
+        navigate(props.entry.isDir ? browseUrl(props.entry.path) : viewUrl(props.entry.path)),
+      )}
+      {item('Rename', 'F2', 'rename', () => props.onRename(props.entry))}
+      <div class="msep" />
+      {item('Delete', 'Del', 'trash', () => props.onDelete(props.entry))}
+    </div>
+  );
+}

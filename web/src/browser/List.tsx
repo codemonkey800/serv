@@ -1,0 +1,182 @@
+import { For, Show } from '@solidjs/web';
+import { createSignal, onCleanup } from 'solid-js';
+import { observeElementRect } from '@tanstack/virtual-core';
+import type { Entry } from '../api/types';
+import { browseUrl, viewUrl } from '../app/router';
+import { formatRelativeTime, formatSize } from '../lib/format';
+import { Icon, KindIcon } from '../lib/icons';
+import { createVirtualizer } from '../lib/virtual';
+import { rowSlot } from './hooks';
+import { browserOrder, kindLabel, sortBy, type SortKey } from './order';
+import { ab, INITIAL_RECT, NARROW, pointerHandlers, sizeText, type ViewProps } from './shared';
+import { sizes } from './sizes';
+
+/** Height of the sticky column header. */
+const HEAD = 36;
+
+function FolderSize(props: { path: string }) {
+  const release = sizes.want(props.path);
+  onCleanup(release);
+  const r = () => sizes.get(props.path);
+  return (
+    <Show when={r() !== undefined} fallback={<i class="spin" role="status" aria-label="Calculating size" />}>
+      {sizeText(r() ?? null)}
+    </Show>
+  );
+}
+
+function Head(props: { acts: boolean }) {
+  const col = (key: SortKey, label: string, cls?: string) => {
+    const on = () => browserOrder().sort.key === key;
+    const desc = () => browserOrder().sort.dir === 'desc';
+    return (
+      <button
+        class={(on() ? 'on ' : '') + (cls ?? '')}
+        aria-label={`Sort by ${label}`}
+        aria-sort={on() ? (desc() ? 'descending' : 'ascending') : undefined}
+        onClick={() => sortBy(key)}
+      >
+        {label}
+        <Show when={on()}>
+          <Icon name="chd" class={desc() ? undefined : 'up'} />
+        </Show>
+      </button>
+    );
+  };
+  return (
+    <div class="lg" role="row">
+      <span />
+      {col('name', 'Name')}
+      <span class="r hide-sm">{col('size', 'Size', 'r')}</span>
+      {col('mtime', 'Modified', 'hide-sm')}
+      {col('kind', 'Kind', 'hide-sm')}
+      <Show when={props.acts}>
+        <span class="hide-sm" />
+      </Show>
+    </div>
+  );
+}
+
+export function List(props: ViewProps) {
+  let scrollEl: HTMLDivElement | undefined;
+  const [width, setWidth] = createSignal(INITIAL_RECT.width, { ownedWrite: true });
+  const narrow = () => width() <= NARROW;
+  const rowH = () => (narrow() ? 56 : 42);
+
+  const v = createVirtualizer(() => {
+    const list = props.entries();
+    const h = rowH();
+    return {
+      count: list.length,
+      getScrollElement: () => scrollEl ?? null,
+      estimateSize: () => h,
+      getItemKey: (i: number) => list[i]?.path ?? i,
+      overscan: 10,
+      scrollMargin: HEAD,
+      scrollPaddingStart: HEAD,
+      initialRect: INITIAL_RECT,
+      observeElementRect: (inst, cb) =>
+        observeElementRect(inst, (r) => {
+          if (r.width) setWidth(r.width);
+          cb(r);
+        }),
+    };
+  });
+
+  props.bind({
+    scrollTo: (i) => v.scrollToIndex(i, { align: 'auto' }),
+    columns: () => 1,
+  });
+
+  return (
+    <div class={rowSlot()?.actions ? 'scroll w' : 'scroll'} ref={(el) => (scrollEl = el)} data-view="list">
+      <Head acts={!!rowSlot()?.actions} />
+      <div
+        class="vlist"
+        role="listbox"
+        aria-label="Files"
+        style={{ height: `${v.totalSize() - HEAD}px` }}
+      >
+        <For each={v.items()} keyed={(it) => it.key}>
+          {(item) => {
+            const i = () => item().index;
+            const e = (): Entry | undefined => props.entries()[i()];
+            return (
+              <Show when={e()}>
+                {(entry) => (
+                  <Row
+                    entry={entry()}
+                    index={i()}
+                    top={item().start - HEAD}
+                    selected={props.selectedIndex() === i()}
+                    props={props}
+                  />
+                )}
+              </Show>
+            );
+          }}
+        </For>
+      </div>
+    </div>
+  );
+}
+
+function Row(p: { entry: Entry; index: number; top: number; selected: boolean; props: ViewProps }) {
+  const h = pointerHandlers(() => p.index, p.props);
+  const slot = rowSlot;
+  const meta = () =>
+    (p.entry.isDir ? '' : formatSize(p.entry.size) + ' · ') + formatRelativeTime(p.entry.mtime);
+  return (
+    <div
+      class={
+        'row' + (p.selected ? ' sel' : '') + (p.entry.isDir ? ' fold' : '') + (p.entry.hidden ? ' dim' : '')
+      }
+      role="option"
+      aria-selected={ab(p.selected)}
+      data-index={p.index}
+      data-path={p.entry.path}
+      style={{ transform: `translateY(${p.top}px)` }}
+      onPointerDown={h.onPointerDown}
+      onClick={h.onClick}
+      onDblClick={h.onDblClick}
+      onContextMenu={(e: MouseEvent) => {
+        const menu = slot()?.contextMenu;
+        if (!menu) return;
+        e.preventDefault();
+        p.props.select(p.index);
+        menu(p.entry, e.clientX, e.clientY);
+      }}
+    >
+      <div class="c-ico">
+        <KindIcon kind={p.entry.isDir ? 'directory' : p.entry.kind} />
+      </div>
+      <div class="c-name">
+        <Show
+          when={slot()?.editing?.(p.entry.path) && slot()?.editor}
+          fallback={
+            <a class="nm" href={p.entry.isDir ? browseUrl(p.entry.path) : viewUrl(p.entry.path)} tabindex="-1">
+              {p.entry.name}
+            </a>
+          }
+        >
+          {(ed) => ed()(p.entry)}
+        </Show>
+        <span class="meta-sm">{meta()}</span>
+      </div>
+      <div class="c-size hide-sm">
+        <Show when={p.entry.isDir} fallback={formatSize(p.entry.size)}>
+          <FolderSize path={p.entry.path} />
+        </Show>
+      </div>
+      <div class="c-mod hide-sm">{formatRelativeTime(p.entry.mtime)}</div>
+      <div class="c-kind hide-sm">{kindLabel(p.entry)}</div>
+      <Show when={slot()?.actions}>
+        {(acts) => (
+          <div class="c-acts hide-sm" onDblClick={(e: MouseEvent) => e.stopPropagation()}>
+            {acts()(p.entry)}
+          </div>
+        )}
+      </Show>
+    </div>
+  );
+}

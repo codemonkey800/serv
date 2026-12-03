@@ -1,0 +1,17 @@
+/* Share popover, from docs/design/mockups/browser.html. */
+.pop{position:relative;display:inline-flex}
+.menu{position:absolute;right:0;top:calc(100% + 6px);z-index:30;min-width:220px;padding:6px;background:var(--c-surface);border:1px solid var(--c-border-strong);border-radius:var(--r-lg);box-shadow:var(--sh-pop)}
+.share{width:320px;padding:var(--s-4);display:flex;flex-direction:column;gap:var(--s-3)}
+.share h3{font-size:var(--fs-md);font-weight:var(--fw-medium);letter-spacing:var(--ls-tight)}
+.lnk{display:flex;gap:var(--s-2)}
+.lnk input{flex:1;min-width:0;height:var(--ctl-h);border:1px solid var(--c-border-strong);border-radius:var(--r-sm);padding:0 10px;background:var(--c-surface-2);font:var(--fw-regular) var(--fs-xs) var(--font-mono);color:var(--c-text-2)}
+.qr{align-self:flex-start;padding:var(--s-2);border:1px solid var(--c-border);border-radius:var(--r-md);background:var(--c-qr-bg);line-height:0}
+.qr svg{display:block}
+a.ibtn{text-decoration:none}
+.qr-url{font:var(--fw-regular) var(--fs-xs) var(--font-mono);color:var(--c-text-2);word-break:break-all}
+.share small{color:var(--c-text-3);font-size:var(--fs-xs)}
+@container (max-width:640px){
+  .pop{position:static}
+  .menu{position:absolute;left:12px;right:12px;top:100%;margin-top:4px;min-width:0}
+  .share{width:auto}
+}

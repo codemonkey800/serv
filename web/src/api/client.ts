@@ -1,0 +1,132 @@
+import { ApiError, errorFromResponse, isAbort } from './error';
+import type {
+  Entry,
+  Info,
+  Listing,
+  MetaResponse,
+  SearchResponse,
+  SizeResponse,
+  SubtitlesResponse,
+  ZipListing,
+} from './types';
+
+/** Encodes each path segment, keeping `/`. Used for raw URLs and `?path=` values. */
+export function encodePath(path: string): string {
+  const p = path.startsWith('/') ? path : '/' + path;
+  return p.split('/').map(encodeURIComponent).join('/');
+}
+
+function query(params: Record<string, string | number | boolean | undefined>): string {
+  const parts: string[] = [];
+  for (const [k, v] of Object.entries(params)) {
+    if (v === undefined || v === false || v === '') continue;
+    // Booleans are `1` for true; absent means false (docs/api.md).
+    parts.push(`${k}=${v === true ? '1' : k === 'path' ? encodePath(String(v)) : encodeURIComponent(String(v))}`);
+  }
+  return parts.length ? '?' + parts.join('&') : '';
+}
+
+// `prefix` is a zip-internal name, not a path; it must not get a leading `/`.
+function zipQuery(path: string, prefix?: string): string {
+  const parts = [`path=${encodePath(path)}`];
+  if (prefix) parts.push(`prefix=${encodeURIComponent(prefix)}`);
+  return '?' + parts.join('&');
+}
+
+async function send(url: string, init: RequestInit): Promise<Response> {
+  let res: Response;
+  try {
+    res = await fetch(url, init);
+  } catch (e) {
+    if (isAbort(e)) throw e;
+    throw new ApiError('network', e instanceof Error ? e.message : 'network error', 0);
+  }
+  if (!res.ok) throw await errorFromResponse(res);
+  return res;
+}
+
+async function getJson<T>(url: string, signal?: AbortSignal): Promise<T> {
+  const res = await send(url, { signal, headers: { Accept: 'application/json' } });
+  try {
+    return (await res.json()) as T;
+  } catch {
+    throw new ApiError('unknown', 'invalid JSON response', res.status);
+  }
+}
+
+const WRITE = { 'X-Serv-Write': '1' };
+
+async function writeJson<T>(url: string, body: unknown, signal?: AbortSignal): Promise<T> {
+  const res = await send(url, {
+    method: 'POST',
+    signal,
+    headers: { ...WRITE, 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify(body),
+  });
+  return (await res.json()) as T;
+}
+
+// ---- read routes ----
+
+export const fetchInfo = (signal?: AbortSignal) => getJson<Info>('/__serv/api/info', signal);
+
+export const fetchList = (path: string, opts: { hidden?: boolean } = {}, signal?: AbortSignal) =>
+  getJson<Listing>('/__serv/api/list' + query({ path, hidden: opts.hidden }), signal);
+
+export const search = (
+  q: string,
+  opts: { path?: string; limit?: number; hidden?: boolean } = {},
+  signal?: AbortSignal,
+) => getJson<SearchResponse>('/__serv/api/search' + query({ q, ...opts }), signal);
+
+export const folderSize = (path: string, signal?: AbortSignal) =>
+  getJson<SizeResponse>('/__serv/api/size' + query({ path }), signal);
+
+export const meta = (path: string, signal?: AbortSignal) =>
+  getJson<MetaResponse>('/__serv/api/meta' + query({ path }), signal);
+
+export const subtitles = (path: string, signal?: AbortSignal) =>
+  getJson<SubtitlesResponse>('/__serv/api/subtitles' + query({ path }), signal);
+
+export const zipList = (path: string, prefix?: string, signal?: AbortSignal) =>
+  getJson<ZipListing>('/__serv/api/zip/list' + zipQuery(path, prefix), signal);
+
+// ---- byte routes: URLs for <img>, <video>, <a href>, and a text fetch ----
+
+export const zipEntryUrl = (path: string, entry: string) =>
+  `/__serv/zip/entry?path=${encodePath(path)}&entry=${encodeURIComponent(entry)}`;
+export const thumbUrl = (path: string, size: 128 | 256 | 512) =>
+  '/__serv/thumb' + query({ path, size });
+export const vttUrl = (path: string) => '/__serv/vtt' + query({ path });
+export const downloadUrl = (path: string) => '/__serv/download' + query({ path });
+export const livereloadUrl = '/__serv/livereload';
+
+/** Fetches a text body such as a zip entry or raw file. */
+export async function fetchText(url: string, signal?: AbortSignal): Promise<string> {
+  return (await send(url, { signal })).text();
+}
+
+// ---- write routes (need --write; send X-Serv-Write: 1) ----
+
+export async function upload(
+  dir: string,
+  name: string,
+  body: Blob,
+  opts: { overwrite?: boolean } = {},
+  signal?: AbortSignal,
+): Promise<Entry> {
+  const res = await send(
+    '/__serv/api/fs/upload' + query({ path: dir, name, overwrite: opts.overwrite }),
+    { method: 'PUT', signal, headers: { ...WRITE, Accept: 'application/json' }, body },
+  );
+  return (await res.json()) as Entry;
+}
+
+export const mkdir = (path: string, name: string, signal?: AbortSignal) =>
+  writeJson<Entry>('/__serv/api/fs/mkdir', { path, name }, signal);
+
+export const rename = (path: string, newName: string, signal?: AbortSignal) =>
+  writeJson<Entry>('/__serv/api/fs/rename', { path, newName }, signal);
+
+export const remove = (path: string, recursive = false, signal?: AbortSignal) =>
+  writeJson<{ ok: true }>('/__serv/api/fs/delete', { path, recursive }, signal);

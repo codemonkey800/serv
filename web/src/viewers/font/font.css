@@ -1,0 +1,22 @@
+/* font viewer (side padding clears the frame's prev/next edge buttons): size bar, editable sample, size ramp, glyph grid (docs/design/mockups/viewers.html) */
+.fontv{position:absolute;inset:0;display:flex;flex-direction:column;min-width:0;background:var(--c-bg);color:var(--c-text)}
+.fontv .dtool{display:flex;align-items:center;gap:var(--s-2);padding:8px var(--s-4);background:var(--c-bg);border-bottom:1px solid var(--c-border);flex-wrap:wrap;position:sticky;top:0;z-index:4}
+.fontv .dtool .sp{flex:1}
+.fontv .meta{font:var(--fw-regular) var(--fs-xs) var(--font-mono);color:var(--c-text-3)}
+.fontv .dtool input[type=range]{accent-color:var(--c-accent);width:150px}
+.fontv [data-size-label]{min-width:48px}
+.fontv [data-font-meta]{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}
+.fontv .font{flex:1;overflow:auto;background:var(--c-bg);padding:var(--s-5) 76px;display:flex;flex-direction:column;gap:var(--s-5);min-height:0;scrollbar-width:thin;transition:opacity var(--dur)}
+.fontv[data-state=loading] .font{opacity:.4}
+.fontv .fsamp{outline:0;line-height:1.15;letter-spacing:-.01em;border-bottom:1px dashed var(--c-border-strong);padding-bottom:var(--s-3);overflow-wrap:anywhere;min-height:1.15em;flex:none}
+.fontv .fsamp:focus-visible{border-bottom-color:var(--c-accent)}
+.fontv .framp{flex:none;display:flex;flex-direction:column;gap:var(--s-2)}
+.fontv .frow{display:grid;grid-template-columns:32px minmax(0,1fr);align-items:baseline;gap:var(--s-3)}
+.fontv .ftxt{line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fontv .gl{display:grid;grid-template-columns:repeat(auto-fill,minmax(56px,1fr));gap:1px;background:var(--c-border);border:1px solid var(--c-border);border-radius:var(--r-md);overflow:hidden;flex:none}
+.fontv .gl span{background:var(--c-bg);aspect-ratio:1;display:grid;place-items:center;font-size:24px;transition:background var(--dur-fast)}
+.fontv .gl span:hover{background:var(--c-accent-soft)}
+@container (max-width:700px){
+  .fontv .font{padding:var(--s-4)}
+  .fontv .dtool input[type=range]{flex:1;min-width:120px}
+}

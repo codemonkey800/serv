@@ -1,0 +1,272 @@
+//! Command-line flags. Names follow NPM's `http-server`; serv's own features get new long flags.
+
+use std::ffi::OsString;
+use std::net::IpAddr;
+use std::path::PathBuf;
+
+use clap::{Arg, ArgAction, Command, CommandFactory, Parser};
+
+#[derive(Debug, Clone, Parser)]
+#[command(
+    name = "serv",
+    version,
+    about = "A fast static file server with a built-in file browser",
+    disable_version_flag = true
+)]
+pub struct Cli {
+    /// Folder to serve. Defaults to ./public if it exists, else the current folder.
+    pub path: Option<PathBuf>,
+
+    /// Port. An explicit port fails if busy. Omitted: 8080, then the next free port up to 8100.
+    /// 0 picks an ephemeral port.
+    #[arg(short = 'p', long)]
+    pub port: Option<u16>,
+
+    /// Address to bind.
+    #[arg(short = 'a', long, default_value = "0.0.0.0")]
+    pub address: IpAddr,
+
+    /// Show directory listings.
+    #[arg(short = 'd', value_name = "BOOL", default_value_t = true, action = ArgAction::Set)]
+    pub show_dir: bool,
+
+    /// Serve index.html for folders.
+    #[arg(short = 'i', value_name = "BOOL", default_value_t = true, action = ArgAction::Set)]
+    pub index: bool,
+
+    /// Serve a precompressed .gz sibling when the client accepts gzip.
+    #[arg(short = 'g', long)]
+    pub gzip: bool,
+
+    /// Serve a precompressed .br sibling when the client accepts brotli.
+    #[arg(short = 'b', long)]
+    pub brotli: bool,
+
+    /// Disable on-the-fly response compression.
+    #[arg(long)]
+    pub no_compress: bool,
+
+    /// Default extension tried for extension-less paths.
+    #[arg(short = 'e', long, default_value = "html")]
+    pub ext: String,
+
+    /// No request log and no banner.
+    #[arg(short = 's', long)]
+    pub silent: bool,
+
+    /// Enable CORS. Optionally `=` and a comma-separated list of extra allowed headers.
+    ///
+    /// Optional values need `=` so `serv --cors dist` serves `dist` instead of reading it as a value.
+    #[arg(long, value_name = "HEADERS", num_args = 0..=1, require_equals = true, default_missing_value = "")]
+    pub cors: Option<String>,
+
+    /// Open the browser after starting, optionally at a path given as `-o=/path` or `-o /path`.
+    ///
+    /// A space-separated value counts only when it starts with `/`, so `serv -o dist` serves `dist`.
+    #[arg(short = 'o', value_name = "PATH", num_args = 0..=1, require_equals = true, default_missing_value = "/")]
+    pub open: Option<String>,
+
+    /// Cache-Control max-age in seconds. -1 sends no-store. Unset sends no-cache with an ETag.
+    #[arg(short = 'c', value_name = "SECS", allow_negative_numbers = true)]
+    pub cache: Option<i64>,
+
+    /// Log dates in UTC.
+    #[arg(short = 'U', long)]
+    pub utc: bool,
+
+    /// Log the client IP address.
+    #[arg(long)]
+    pub log_ip: bool,
+
+    /// Proxy requests that resolve to nothing to this URL.
+    #[arg(short = 'P', long, value_name = "URL")]
+    pub proxy: Option<String>,
+
+    /// SPA fallback: serve this root file, given as `--spa=FILE`, for unknown extension-less HTML
+    /// requests.
+    #[arg(long, value_name = "FILE", num_args = 0..=1, require_equals = true, default_missing_value = "index.html")]
+    pub spa: Option<String>,
+
+    /// Basic auth username.
+    #[arg(long, env = "SERV_USERNAME")]
+    pub username: Option<String>,
+
+    /// Basic auth password.
+    #[arg(long, env = "SERV_PASSWORD", hide_env_values = true)]
+    pub password: Option<String>,
+
+    /// Serve HTTPS.
+    #[arg(short = 'S', long = "tls", visible_alias = "ssl")]
+    pub tls: bool,
+
+    /// TLS certificate file (PEM).
+    #[arg(short = 'C', long, default_value = "cert.pem")]
+    pub cert: PathBuf,
+
+    /// TLS private key file (PEM).
+    #[arg(short = 'K', long, default_value = "key.pem")]
+    pub key: PathBuf,
+
+    /// Serve /robots.txt, optionally with custom content given as `--robots=TXT`.
+    #[arg(
+        short = 'r',
+        long,
+        value_name = "TXT",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = crate::config::DEFAULT_ROBOTS
+    )]
+    pub robots: Option<String>,
+
+    /// Hide and refuse dotfiles.
+    #[arg(long)]
+    pub no_dotfiles: bool,
+
+    /// Extra MIME mappings in Apache .types format.
+    #[arg(long, value_name = "FILE")]
+    pub mimetypes: Option<PathBuf>,
+
+    /// Inject live reload into served HTML.
+    #[arg(long)]
+    pub live_reload: bool,
+
+    /// Enable write mode: upload, mkdir, rename, delete.
+    #[arg(long)]
+    pub write: bool,
+
+    /// Allow --write on a non-loopback address without auth.
+    #[arg(long)]
+    pub unsafe_open_write: bool,
+
+    /// Maximum upload size, like 500M or 2G. Default unlimited.
+    #[arg(long, value_name = "SIZE")]
+    pub max_upload: Option<String>,
+
+    /// Serve symlinks that point outside the root.
+    #[arg(long)]
+    pub follow_external_symlinks: bool,
+
+    /// Thumbnail cache folder. Default: the OS cache folder plus /serv.
+    #[arg(long, value_name = "DIR", env = "SERV_CACHE_DIR")]
+    pub cache_dir: Option<PathBuf>,
+
+    /// Disable thumbnails.
+    #[arg(long)]
+    pub no_thumbs: bool,
+
+    /// Don't print a QR code in the banner.
+    #[arg(long)]
+    pub no_qr: bool,
+
+    /// Print version.
+    #[arg(short = 'v', long, action = ArgAction::Version)]
+    pub version: Option<bool>,
+}
+
+impl Cli {
+    /// Parses `std::env::args_os()`, exiting on error. Shadows [`Parser::parse`] so the binary
+    /// gets [`Cli::try_parse_from`]'s `-o /path` handling.
+    pub fn parse() -> Cli {
+        Cli::try_parse_from(std::env::args_os()).unwrap_or_else(|e| e.exit())
+    }
+
+    /// [`Parser::try_parse_from`] plus http-server's `-o [path]` form: a bare `-o` followed by a
+    /// word starting with `/` takes it as the open path. `-o` needs `=` in clap so any other
+    /// following word stays the root folder.
+    pub fn try_parse_from<I, T>(args: I) -> Result<Cli, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString> + Clone,
+    {
+        let args = join_open_path(args.into_iter().map(Into::into).collect());
+        <Cli as Parser>::try_parse_from(args)
+    }
+}
+
+/// Rewrites `-o /path` (also at the end of a short cluster, like `-so /path`) into `-o=/path`.
+/// Walks argv the way clap will, skipping other options' values and stopping at `--`.
+fn join_open_path(mut args: Vec<OsString>) -> Vec<OsString> {
+    let mut cmd = Cli::command();
+    cmd.build();
+    let mut i = 1;
+    while i < args.len() {
+        let Some(tok) = args[i].to_str() else {
+            i += 1;
+            continue;
+        };
+        if tok == "--" {
+            break;
+        }
+        let next_is_value = if let Some(long) = tok.strip_prefix("--") {
+            !long.contains('=')
+                && cmd
+                    .get_arguments()
+                    .find(|a| {
+                        a.get_long_and_visible_aliases()
+                            .is_some_and(|l| l.contains(&long))
+                    })
+                    .is_some_and(takes_next)
+        } else if let Some(shorts) = tok.strip_prefix('-').filter(|s| !s.is_empty()) {
+            match short_cluster_next(&cmd, shorts) {
+                Next::Value => true,
+                Next::OpenPath
+                    if args
+                        .get(i + 1)
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with('/')) =>
+                {
+                    let mut joined = args[i].clone();
+                    joined.push("=");
+                    joined.push(args.remove(i + 1));
+                    args[i] = joined;
+                    false
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        i += if next_is_value { 2 } else { 1 };
+    }
+    args
+}
+
+enum Next {
+    /// The next word is this cluster's option value.
+    Value,
+    /// The cluster ends in a bare `-o`.
+    OpenPath,
+    Other,
+}
+
+fn short_cluster_next(cmd: &Command, shorts: &str) -> Next {
+    let mut chars = shorts.chars().peekable();
+    while let Some(c) = chars.next() {
+        let Some(arg) = cmd.get_arguments().find(|a| a.get_short() == Some(c)) else {
+            return Next::Other;
+        };
+        if takes_next(arg) {
+            // The rest of the cluster is the value, or the next word is when nothing is left.
+            return if chars.peek().is_none() {
+                Next::Value
+            } else {
+                Next::Other
+            };
+        }
+        if arg.get_id() == "open" {
+            return if chars.peek().is_none() {
+                Next::OpenPath
+            } else {
+                Next::Other
+            };
+        }
+    }
+    Next::Other
+}
+
+/// Whether a bare occurrence of the option consumes the following word as its value.
+fn takes_next(arg: &Arg) -> bool {
+    arg.get_action().takes_values()
+        && !arg.is_require_equals_set()
+        && arg.get_num_args().is_some_and(|n| n.min_values() > 0)
+}

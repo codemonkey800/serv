@@ -1,0 +1,53 @@
+//! `GET /__serv/api/info`.
+
+use axum::extract::{Request, State};
+use axum::response::Response;
+use serde::Serialize;
+
+use crate::state::AppState;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Info {
+    pub version: &'static str,
+    pub root_name: String,
+    pub writable: bool,
+    pub auth: bool,
+    pub tls: bool,
+    pub live_reload: bool,
+    pub thumbs: bool,
+    pub ffmpeg: bool,
+    pub lan_urls: Vec<String>,
+    pub max_upload: Option<u64>,
+}
+
+pub async fn handler(State(s): State<AppState>, _req: Request) -> Response {
+    let config = s.config.clone();
+    let port = s.local_addr.port();
+    // Interface enumeration is a syscall; keep it off the async runtime.
+    let lan_urls = tokio::task::spawn_blocking(move || crate::banner::lan_urls(&config, port))
+        .await
+        .unwrap_or_default();
+    let c = &s.config;
+    let info = Info {
+        version: env!("CARGO_PKG_VERSION"),
+        root_name: root_name(&s.root.canon),
+        writable: c.write,
+        auth: c.has_auth(),
+        tls: c.tls,
+        live_reload: c.live_reload,
+        thumbs: c.thumbs,
+        ffmpeg: s.ffmpeg.is_some(),
+        lan_urls,
+        max_upload: c.max_upload_bytes(),
+    };
+    super::json_ok(&info)
+}
+
+/// The root folder's last path component, or its full path when it has none (like `/`).
+fn root_name(canon: &std::path::Path) -> String {
+    canon
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| canon.display().to_string())
+}
