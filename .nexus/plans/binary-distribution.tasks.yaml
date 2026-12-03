@@ -607,7 +607,8 @@ phases:
         files:
           - packaging/winget/
           - .github/workflows/publish-winget.yml
-        status: todo
+        status: done
+        commit: 2f41f6df07195fdc57ffca9b3230a29fb7ede83b
         body: |-
           Prepare winget package `codemonkey800.serv-cli`. The user opens the first PR to
           `microsoft/winget-pkgs` by hand; CI submits later versions.

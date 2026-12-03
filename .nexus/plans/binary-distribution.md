@@ -370,3 +370,38 @@ Things later tasks should know:
 - The release tag is regex-checked as semver-like before rendering.
 - The job needs the bucket repo to have `bucket/` created. The workflow runs `mkdir -p`, so a README-only repo works.
 - `SCOOP_BUCKET_TOKEN` needs push rights to `codemonkey800/scoop-bucket`.
+
+### 2026-12-03 · T10 · done
+**Docs checked (via `gh api`, 2026-12-03):** Komac README and `src/commands/update_version.rs` at v2.17.2. winget-pkgs `doc/manifest/schema` lists 1.28.0 as the newest schema. The 1.28.0 JSON schemas came from `microsoft/winget-cli` `schemas/JSON/manifests/v1.28.0`. So ManifestVersion is 1.28.0.
+
+**render.sh**
+- Usage: `packaging/winget/render.sh <version> <outdir> [--base-url URL]`.
+- It writes `<outdir>/manifests/c/codemonkey800/serv-cli/<version>/` with `codemonkey800.serv-cli.yaml`, `.installer.yaml` and `.locale.en-US.yaml`.
+- Installers are x64 and arm64: `InstallerType: zip`, `NestedInstallerType: portable`, `RelativeFilePath: serv.exe` (flat zip, as T4 reported), `PortableCommandAlias: serv`.
+- SHA256 comes from the `.sha256` beside each zip, upper-cased.
+- Publisher and author are "Jeremy Asuncion", no email. The description is read from `Cargo.toml`.
+- `LICENSE` is assumed to sit at the repo root, so `LicenseUrl` is `https://github.com/codemonkey800/serv/blob/main/LICENSE`. I did not check that the file exists on main.
+
+**Verification run**
+- Rendered against a temp folder of fake zips and `.sha256` files with `--base-url file://…`: three files written, hashes upper-cased.
+- Also rendered from a different working directory (`cd /`): it works.
+- Without `--base-url`, the script goes to the default GitHub URL and fails with a clear "cannot fetch …/serv-cli-x86_64-pc-windows-msvc.zip.sha256" message, since v0.1.0 isn't released.
+- Schema validation: all three files are valid against the 1.28.0 `version`, `installer` and `defaultLocale` schemas. I used `jsonschema` and `pyyaml` in a venv at `target/tools/venv`, with the schemas in `target/tools/schemas`.
+- A `file://` InstallerUrl fails the schema, which requires `http(s)://`. So I validated a render made with `--base-url http://127.0.0.1:<port>`, served by a local `python -m http.server`.
+- actionlint (`rhysd/actionlint:latest`) passes on `publish-winget.yml`.
+- Not verified: the Komac install and submit steps. They need a real token and a package already in winget-pkgs.
+
+**Workflow design**
+- Top-level and job `permissions: {}`. The tag is `inputs.tag || fromJson(inputs.plan || '{}').announcement_tag`, checked against `^v<semver>$` before use.
+- With no `WINGET_TOKEN`, a gate step prints a `::notice::` and the job succeeds. The later steps are skipped.
+- I used no third-party action. It downloads the Komac 2.17.2 linux x86_64 tarball and checks a hard-coded SHA256 (b03b020e…8966). I confirmed that hash against the release's `SHA256SUMS` and a local download.
+- The submit step runs `komac update codemonkey800.serv-cli --version <v> --urls <x64.zip> <arm64.zip> --release-notes-url <…> --submit`, with the token passed as the `GITHUB_TOKEN` env var, which Komac reads.
+- Komac downloads the zips and computes the hashes itself, so the `.sha256` files aren't used in CI.
+- It does not set `--skip-pr-check` or `--replace`.
+
+**Token requirements for the release doc**
+- Komac needs a **classic** personal access token with the **`public_repo`** scope, stored as the repo secret `WINGET_TOKEN`. Komac's README says fine-grained tokens can create commits but fail to open the PR (Komac issue 310).
+- The token owner must have a fork of `microsoft/winget-pkgs` under the same name, `winget-pkgs`. Komac pushes the branch to that fork and opens the PR from it. I did not confirm whether Komac creates the fork itself, so create it by hand.
+- `komac update` needs an earlier version of `codemonkey800.serv-cli` already in winget-pkgs, so the user's first manual PR must be merged before the token is added. Until then the job just prints the notice.
+- Komac's `update` command may not carry over the portable/nested-installer settings correctly if it can't detect them in a zip. I read its code (it carries `NestedInstallerFiles` over from the previous version), but it is untested here. Check the first CI-opened PR's manifests.
+- Prereleases skip this job already, through T4's `release.yml` conditions.
