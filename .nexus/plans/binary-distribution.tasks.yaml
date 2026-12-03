@@ -658,7 +658,8 @@ phases:
           - T3
         files:
           - packaging/nix/
-        status: todo
+        status: done
+        commit: 46644922906dd5dd9b8adad7d516df3f401a49bc
         body: |-
           Prepare `packaging/nix/package.nix` for the user to submit to nixpkgs as
           `pkgs/by-name/se/serv-cli/package.nix`, and prove it builds. A later task fills in

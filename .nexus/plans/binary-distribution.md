@@ -415,3 +415,58 @@ The earlier report stands. In the crates.io Trusted Publishing settings the user
 - `packaging/crate.sh publish --dry-run` passes on the clean tree with `SERV_CRATE_ALLOW_DIRTY` unset.
 - fmt, clippy and tests pass.
 - Not verified: a live workflow run and a live `cargo binstall`, since no release exists yet.
+
+### 2026-12-03 · T11 · done
+**Build environment**
+- Image: `nixos/nix:2.36.0` (Nix 2.36.0), run with `--privileged`. The tag exists on Docker Hub; I checked it with `docker manifest inspect`.
+- nixpkgs revision: `478c8314389ef60a6286b825d8ab363ab62f73bd`. This was the `nixpkgs-unstable` branch head, dated 2026-12-01, fetched as a GitHub tarball.
+- Build time of the final run: 123 s (`BUILD_SECONDS=123`). The run included the cargo vendor fetch, the pnpm deps fetch, and the tests; the cache.nixos.org downloads were mostly cached from earlier runs.
+
+**How I built it**
+- I ran `git archive HEAD` into `/tmp/t11src`, mounted it at `/src:ro`, and copied it inside the container.
+- `src` was overridden to `pkgs.runCommand "source" {} "cp -r ${/work/serv} $out"`. It has to be a derivation because `fetchPnpmDeps` uses `src.name`; a plain path fails evaluation.
+- The same override is in `packaging/nix/README.md` as the local rebuild command.
+
+**Hashes**
+- `cargoHash = sha256-z1i0hHtXcyb4Fp2U8fUYoIHKeg0gob06b8nfn7Xg1cI=`
+- pnpm deps hash = `sha256-57aWTScbYfYKrqX6NHPXL9QcFm+2L4QpbXV7lTNyWGo=`
+- Both came from Nix hash-mismatch errors, then the final build passed with them committed.
+- I ran `git archive HEAD` before this commit, so the tree I built did not include `packaging/nix/`. The hashes depend only on `Cargo.lock` and `web/pnpm-lock.yaml`.
+
+**Results of the final build**
+- Exit code 0.
+- Every `test result:` line is ok and there are no failures: 21 test binaries, with `html_change_sends_reload` skipped through `checkFlags`.
+- The tests do run in the container build, so `doCheck` stays on.
+- The `versionCheckPhase` ran and passed.
+- `result/bin/serv --version` prints `serv 0.1.0`.
+- I started the built binary and fetched `/__serv/assets/index.html`. `grep -c` of `/__serv/assets/immutable/` returned 2, so it serves the real UI and not the placeholder.
+- The UI was built by `build.rs` itself, with `pnpmRoot = "web"` and the config hook. `SERV_WEB_PREBUILT` and `preBuild` were not needed.
+
+**Package decisions**
+- `pnpm_10` is pinned and `fetcherVersion = 5`.
+- `aws-lc` and `zstd` are `buildInputs`, with `pkg-config` and `env.ZSTD_SYS_USE_PKG_CONFIG = true`.
+  - nixpkgs' cargo setup hook sets `AWS_LC_SYS_USE_SYSTEM=1`, so without `aws-lc` the `aws-lc-sys` build panics.
+  - Without `pkg-config`, `zstd-sys` fails.
+- `cacert` plus `preCheck` exporting `SSL_CERT_FILE` is needed because the tests' reqwest client fails with "No CA certificates were loaded" otherwise.
+- `platforms = lib.platforms.unix` (no Windows).
+- `maintainers = [ ]` has a comment for the user to fill in.
+- `passthru.updateScript = nix-update-script { }`.
+
+**What I checked**
+- Current nixpkgs docs: the JavaScript section (`fetchPnpmDeps`, `pnpmConfigHook`, `pnpmRoot`, `fetcherVersion` 3 to 5; versions 1 and 2 were removed in 26.11) and the Rust section (`buildRustPackage (finalAttrs: …)`, `tag`).
+- The `svix-cli` package in nixpkgs, for the `aws-lc` pattern.
+
+**Not verified**
+- Nix sandbox enforcement. `nix config show sandbox` printed `false` in the container, and I passed `--option sandbox true` on the build command without an error. I did not confirm the sandbox was actually enforced, so a real nixpkgs CI build could differ, for example on network-dependent tests.
+- `nixfmt` formatting. It wasn't available, and I formatted by hand in nixfmt style.
+- `nix-update-script` itself, and the `README.md` submission steps, which I did not run.
+
+**Cleanup**
+- No volumes were left from my runs. `--rm` removed the containers, and no volume dated today remains.
+- The 38 volumes now on the host are all older than today (Nov 2026).
+
+**Checks**
+- `cargo fmt --check` is clean.
+- clippy with `-D warnings` is clean.
+- The cargo test run had no failing `test result:` lines.
+- The tree is clean after the commit.
