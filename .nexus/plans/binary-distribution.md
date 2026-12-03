@@ -470,3 +470,8 @@ The earlier report stands. In the crates.io Trusted Publishing settings the user
 - clippy with `-D warnings` is clean.
 - The cargo test run had no failing `test result:` lines.
 - The tree is clean after the commit.
+
+### 2026-12-03 · T12 · done
+Verified: command and flag usage in both docs against crate.sh, build-musl.sh, smoke.sh, linux/build-packages.sh, aur/scoop/winget render.sh; secret/variable names and the `tag` dispatch inputs against the publish-*.yml workflows; `dist build --artifacts=global` (dist 0.34.0, passes) and `dist generate --check` (exit 0); PowerShell installer install dir read from the generated serv-cli-installer.ps1 ($HOME/.local/bin). Checks: cargo fmt --check, clippy -D warnings and cargo test pass, no failing test result lines.
+Deviations: dnf command uses --nogpgcheck (T6 found the .rpm unsigned). The Homebrew job (dist's own) does not skip without HOMEBREW_TAP_TOKEN, so releasing.md says it fails and announce does not run. The release doc says to create the tap and bucket repos and tokens before the first tag. Only publish-aur, publish-scoop and publish-winget have workflow_dispatch; publish-crates and the Homebrew job do not, and the doc says so.
+Not verified: asset names against a real release (none exists); live winget/scoop/brew/nix/binstall installs; AUR push flow; current GitHub token-permission wording for the tap and bucket tokens; `cargo update --workspace` as the lockfile refresh command; fresh-AUR-clone push behaviour. Docs checked online: none this task (relied on repo files and T4-T11 reports).

@@ -712,7 +712,8 @@ phases:
         files:
           - README.md
           - docs/releasing.md
-        status: todo
+        status: done
+        commit: 2cc1195347a762f12b95a351530ff97eb0b09d7c
         body: |-
           Document how users install serv and how the maintainer releases it. Use the results
           of the earlier tasks for exact names; don't guess.
