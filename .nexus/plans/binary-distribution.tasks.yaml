@@ -807,7 +807,8 @@ phases:
           - packaging/
           - docs/releasing.md
           - README.md
-        status: todo
+        status: partial
+        commit: fcb66f978a52027f84d6c352113af412cf671151
         body: |-
           The user pushed `feat/binary-distribution` and opened a draft PR. Read the results
           of its `CI` and `Release` workflow runs and fix every failure. Read only: `gh pr
