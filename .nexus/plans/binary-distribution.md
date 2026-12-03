@@ -256,3 +256,34 @@ Verified on this host:
 - `cargo test --locked -- --skip html_change_sends_reload` passes both with a real UI build under `SERV_WEB_PREBUILT=1` and under `SERV_SKIP_WEB_BUILD=1`.
 
 Not verified: the macOS and Windows `test` jobs, and the workflow itself on GitHub runners. This host is Linux only, and nothing was pushed.
+
+### 2026-12-03 · T3 · done
+Allocator:
+- `Cargo.toml` has `[target.'cfg(target_env = "musl")'.dependencies] mimalloc = "0.1.52"`, which was the latest on crates.io (`cargo search`).
+- `src/main.rs` has the cfg-gated `#[global_allocator]`.
+- `Cargo.lock` gained only `mimalloc` and `libmimalloc-sys` 0.1.49, plus the `mimalloc` entry in `serv-cli`'s dependency list. `libmimalloc-sys` pulls in `cc`, which was already in the lock.
+- The host (gnu) build is unchanged.
+
+`packaging/build-musl.sh [outdir]`:
+- It builds the UI on the host, then runs the pinned `rust:1.100.1-alpine3.24` image with the worktree mounted at `/src:ro` and `SERV_WEB_PREBUILT=1`.
+- It installs `musl-dev build-base cmake perl` with apk, then copies the tree into `/work` with tar, excluding `target`, `web/node_modules` and `.git`.
+- It runs `cargo build --release --locked --target x86_64-unknown-linux-musl`, takes the binary out with `docker cp`, and removes the container on exit. The container name is unique (`serv-musl-build-<pid>-<time>`).
+- I confirmed both image tags exist with `docker manifest inspect`.
+
+`packaging/smoke.sh <bin>`:
+- It needs only bash and curl.
+- It runs `--version`, starts the server with `-a 127.0.0.1 -p 0` over an empty temp folder, and reads the port from the `Local: http://127.0.0.1:<port>` banner line.
+- It fetches `/__serv/assets/index.html`, requires `/__serv/assets/immutable/` in the body, then fetches the first referenced immutable URL and requires HTTP 200.
+- A trap kills the server and deletes the temp folder on every exit path.
+
+Verified:
+- `packaging/build-musl.sh` produced `target/musl-local/serv`. Build time was 2m06s wall (about 1m51s of cargo build in the container). Docker had to pull no image I didn't already have cached, so a cold image pull would add to that.
+- `file target/musl-local/serv` reports `ELF 64-bit LSB pie executable, x86-64, static-pie linked, not stripped`.
+- Binary size is 31,955,888 bytes (about 32 MB), unstripped. The release profile has no `strip` setting, so the dist task could add one.
+- `packaging/smoke.sh target/musl-local/serv` passed (exit 0).
+- `packaging/smoke.sh` on a host binary with a real UI also passed.
+- `packaging/smoke.sh` on a binary built with `SERV_SKIP_WEB_BUILD=1` and no `web/dist` (moved aside, restored after) exited 1 with "index.html does not reference /__serv/assets/immutable/ (placeholder UI?)".
+- No `serv-musl` containers were left behind, and the tree is clean.
+- `cargo fmt --check` is clean and clippy with `-D warnings` is clean. Every `test result:` line is ok with 0 failed.
+- Not verified: that mimalloc is active in the musl binary at runtime. I only confirmed it builds, links statically and serves.
+- I didn't check any web docs; the only tool usage was cargo, docker and curl flags, which I tested on this host.

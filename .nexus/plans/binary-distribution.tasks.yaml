@@ -147,7 +147,8 @@ phases:
           - src/main.rs
           - packaging/build-musl.sh
           - packaging/smoke.sh
-        status: todo
+        status: done
+        commit: 9f9df589bb3d1a3bd987e8db86d7369971eb7828
         body: |-
           Linux release binaries are static musl builds. musl's allocator is slow when many
           threads allocate, so use mimalloc there. This host has no musl target, so also add
