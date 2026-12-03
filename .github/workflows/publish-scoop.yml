@@ -1,0 +1,13 @@
+name: Publish Scoop
+on:
+  workflow_call:
+    inputs:
+      plan:
+        required: true
+        type: string
+permissions: {}
+jobs:
+  stub:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "not implemented yet"
