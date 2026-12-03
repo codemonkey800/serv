@@ -1,13 +1,133 @@
 name: Linux packages
+
+# Called by the dist-generated release.yml after its build jobs. Wraps the musl
+# archives dist built into .deb and .rpm packages. dist's host job downloads
+# every `artifacts-*` artifact and attaches all of its files to the release.
 on:
   workflow_call:
     inputs:
       plan:
+        description: dist plan (JSON), passed through from release.yml
         required: true
         type: string
-permissions: {}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_DEB_VERSION: 3.8.0
+  CARGO_GENERATE_RPM_VERSION: 0.21.1
+
 jobs:
-  stub:
-    runs-on: ubuntu-latest
+  linux-packages:
+    runs-on: ubuntu-22.04
     steps:
-      - run: echo "not implemented yet"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The pattern matches nothing on a pull_request run where dist built
+      # nothing; the next step decides whether that is an error.
+      - name: Download build artifacts
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: artifacts-build-local-*
+          path: dist-artifacts
+          merge-multiple: true
+
+      - name: Locate archives
+        id: find
+        shell: bash
+        env:
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/') }}
+        run: |
+          set -euo pipefail
+          missing=0
+          for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+            if [[ ! -f "dist-artifacts/serv-cli-${target}.tar.xz" ]]; then
+              missing=1
+            fi
+          done
+          if [[ "$missing" -eq 1 ]]; then
+            if [[ "$IS_TAG" == "true" ]]; then
+              echo "::error::dist did not produce both Linux musl archives (artifacts-build-local-*)"
+              ls -la dist-artifacts 2>&1 || true
+              exit 1
+            fi
+            echo "::notice::dist built no Linux archives on this run; skipping Linux packages"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+      - name: Extract serv binaries
+        if: steps.find.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+            mkdir -p "bin/${target}"
+            tar -xJf "dist-artifacts/serv-cli-${target}.tar.xz" \
+              -C "bin/${target}" --strip-components=1 --wildcards '*/serv'
+            test -x "bin/${target}/serv"
+            file "bin/${target}/serv" || true
+          done
+
+      - name: Install cargo-deb and cargo-generate-rpm
+        if: steps.find.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools="${RUNNER_TEMP}/tools"
+          cargo install --locked --root "$tools" --version "$CARGO_DEB_VERSION" cargo-deb
+          cargo install --locked --root "$tools" --version "$CARGO_GENERATE_RPM_VERSION" cargo-generate-rpm
+          echo "${tools}/bin" >> "$GITHUB_PATH"
+
+      - name: Build packages
+        if: steps.find.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+            packaging/linux/build-packages.sh "$target" "bin/${target}/serv" packages
+          done
+          ls -la packages
+
+      - name: Smoke test the amd64 .deb
+        if: steps.find.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo dpkg -i packages/serv-cli_*_amd64.deb
+          packaging/smoke.sh /usr/bin/serv
+
+      - name: Show package metadata
+        if: steps.find.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in packages/*.deb; do
+            echo "== $f"
+            dpkg-deb --info "$f"
+            dpkg-deb --contents "$f"
+          done
+          if ! command -v rpm >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends rpm
+          fi
+          for f in packages/*.rpm; do
+            echo "== $f"
+            rpm -qip "$f"
+            rpm -qlp "$f"
+          done
+
+      - name: Upload packages
+        if: steps.find.outputs.skip != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: artifacts-linux-packages
+          path: |
+            packages/*.deb
+            packages/*.rpm
+          if-no-files-found: error
