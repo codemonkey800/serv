@@ -357,7 +357,8 @@ phases:
           - Cargo.toml
           - packaging/linux/build-packages.sh
           - .github/workflows/linux-packages.yml
-        status: todo
+        status: done
+        commit: f009fdfc4adb18c1eb56818f810ec66bdcd47d64
         body: |-
           Attach four Linux packages to every release, built from the musl binaries dist
           already produced: `serv-cli_<ver>-1_amd64.deb`, `serv-cli_<ver>-1_arm64.deb`,

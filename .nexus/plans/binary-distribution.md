@@ -323,3 +323,7 @@ Things later tasks need to know:
 - `dist plan` warns "no homepage specified" because T2 removed `homepage` from `Cargo.toml`. It is harmless, but the formula may lack a `homepage` line.
 - Known risk, not fixed here: `aws-lc-sys` needs NASM on x86_64 Windows and clang on aarch64 Windows. I found no documented dist key for these. The documented route is steps in `.github/build-setup.yml`, which run on every target. A later task can add steps with an `if: runner.os == 'Windows'` condition once the first PR run shows what fails.
 - `build-setup.yml` reuses the pnpm and setup-node SHAs already pinned in `ci.yml` (v6.1.1 and v7.2.0).
+
+### 2026-12-03 · T6 · done
+Everything above is as reported in the prose. Not verified: the workflow on GitHub (download-artifact with a no-match pattern is covered by continue-on-error plus a file check), and `rpm -qip` output on the runner.
+Known gap: Fedora's rpm rejects the unsigned .rpm ("does not verify: no signature") unless `--nosignature` is given; `dnf install` of a local file needs `--nogpgcheck`. Docs for the release (T-docs) should mention it, or a later task could add rpm signing.
