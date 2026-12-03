@@ -1,0 +1,197 @@
+# Releasing serv
+
+This is for the maintainer. A release is a git tag. Pushing `v<version>` starts
+`.github/workflows/release.yml`, which builds every artifact, creates the GitHub release and
+runs the publish jobs. [dist](https://github.com/axodotdev/cargo-dist) generates that workflow
+from `dist-workspace.toml`.
+
+## Cut a release
+
+1. Bump `version` in `Cargo.toml`.
+2. Refresh the lockfile: `cargo update --workspace` (or `cargo check`), so `Cargo.lock` has the new version.
+3. Commit both files and merge to `main`.
+4. Tag and push the tag:
+
+   ```sh
+   git tag v0.2.0
+   git push origin v0.2.0
+   ```
+
+A version with a pre-release suffix, like `0.2.0-rc.1`, makes a GitHub pre-release. The publish
+jobs skip pre-releases.
+
+### What the workflow does
+
+| Job | What it does |
+| --- | --- |
+| `plan` | Runs `dist plan` and decides what to build |
+| `build-local-artifacts` | Builds the web UI, then the six archives (`serv-cli-<target>.tar.xz` for Linux musl and macOS, `.zip` for Windows) |
+| `build-global-artifacts` | Builds `serv-cli-installer.sh`, `serv-cli-installer.ps1`, `source.tar.gz`, the Homebrew formula and `sha256.sum` |
+| `custom-linux-packages` | Wraps the musl archives into `.deb` and `.rpm` packages (`.github/workflows/linux-packages.yml`) |
+| `host` | Creates the GitHub release and uploads every artifact |
+| `publish-homebrew-formula` | Pushes `serv-cli.rb` to `codemonkey800/homebrew-tap` |
+| `custom-publish-scoop` | Updates `bucket/serv-cli.json` in `codemonkey800/scoop-bucket` |
+| `custom-publish-aur` | Pushes `serv-cli-bin` and `serv-cli` to the AUR |
+| `custom-publish-winget` | Opens a `microsoft/winget-pkgs` PR with Komac |
+| `custom-publish-crates` | Publishes `serv-cli` to crates.io |
+| `announce` | Runs last, once every job above succeeded or was skipped |
+
+## Secrets and variables
+
+Set these under Settings, Secrets and variables, Actions. The Scoop, AUR, winget and crates.io jobs
+print a notice and succeed without publishing when their secret or variable is missing. The
+Homebrew job is dist's own and doesn't do that.
+
+| Name | Used by | How to create it | When missing |
+| --- | --- | --- | --- |
+| `HOMEBREW_TAP_TOKEN` | `publish-homebrew-formula` | A token with write access to `codemonkey800/homebrew-tap` (a fine-grained token with Contents: read and write on that repo). The repo must exist. | The job fails (the checkout of the tap has no credentials), and `announce` doesn't run. The GitHub release and its files already exist by then |
+| `SCOOP_BUCKET_TOKEN` | `custom-publish-scoop` | A token with write access to `codemonkey800/scoop-bucket` (fine-grained, Contents: read and write). | The job skips |
+| `AUR_SSH_PRIVATE_KEY` | `custom-publish-aur` | The private half of an SSH key whose public half is on your AUR account. See [AUR](#aur). | The job skips |
+| `WINGET_TOKEN` | `custom-publish-winget` | A **classic** personal access token with the `public_repo` scope. Komac can't open the PR with a fine-grained token. The owner needs a fork of `microsoft/winget-pkgs` named `winget-pkgs`. | The job skips |
+| `CRATES_IO_PUBLISH` (variable) | `custom-publish-crates` | Set it to `true` after enabling Trusted Publishing. There is no stored token. | The job skips |
+
+Set `HOMEBREW_TAP_TOKEN`, and create the tap repo, before the first tag.
+
+## First-time setup per channel
+
+Every render script reads the checksums of a published release, so run them after the first
+release exists. Replace `0.1.0` with the version you released.
+
+### AUR
+
+1. Create an account at <https://aur.archlinux.org>.
+2. Make a key and add the public half (`~/.ssh/aur.pub`) under My Account, SSH Public Key:
+
+   ```sh
+   ssh-keygen -t ed25519 -f ~/.ssh/aur -N '' -C aur
+   ```
+
+3. Render, generate `.SRCINFO`, test build and push each package. Cloning a name that doesn't
+   exist yet gives an empty repo, which is how you create the package:
+
+   ```sh
+   export GIT_SSH_COMMAND='ssh -i ~/.ssh/aur -o IdentitiesOnly=yes'
+   ver=0.1.0
+   for pkg in serv-cli-bin serv-cli; do
+     git clone ssh://aur@aur.archlinux.org/$pkg.git /tmp/aur-$pkg
+     packaging/aur/render.sh $pkg $ver /tmp/aur-$pkg
+     (cd /tmp/aur-$pkg \
+       && makepkg --printsrcinfo > .SRCINFO \
+       && makepkg -f \
+       && git checkout -B master \
+       && git add PKGBUILD .SRCINFO \
+       && git commit -m "Initial import of $ver" \
+       && git push origin master)
+   done
+   ```
+
+   `serv-cli` compiles from source, so its test build needs Rust, Node and pnpm.
+4. Add the private key as the repo secret:
+
+   ```sh
+   gh secret set AUR_SSH_PRIVATE_KEY < ~/.ssh/aur
+   ```
+
+### winget
+
+1. Fork `microsoft/winget-pkgs` under the account that will own `WINGET_TOKEN`.
+2. Render the manifests from the release:
+
+   ```sh
+   packaging/winget/render.sh 0.1.0 /tmp/winget
+   ```
+
+   The files land in `/tmp/winget/manifests/c/codemonkey800/serv-cli/0.1.0/`.
+3. Copy the `manifests/` folder into your fork's checkout, commit on a branch and open a PR to
+   `microsoft/winget-pkgs`. Wait for it to merge. The `winget install` command works after that.
+4. Create the classic token with the `public_repo` scope and add it:
+
+   ```sh
+   gh secret set WINGET_TOKEN
+   ```
+
+   `komac update` needs an earlier version in winget-pkgs, which is why step 3 comes first.
+   Check the manifests in the first PR the workflow opens: Komac copies the portable-installer
+   settings from the previous version and that hasn't been tested.
+
+### crates.io
+
+1. Log in with an API token from <https://crates.io/settings/tokens>: `cargo login`.
+2. Publish the first version by hand from a clean checkout of its tag. Trusted Publishing can
+   only be enabled for a crate that already exists.
+
+   ```sh
+   git checkout v0.1.0
+   packaging/crate.sh publish
+   ```
+
+3. On the crate's Settings page on crates.io, add a Trusted Publisher: owner `codemonkey800`,
+   repository `serv`, workflow filename `release.yml`. That is the caller
+   workflow, not `publish-crates.yml`, because crates.io matches the top-level workflow.
+4. Turn the job on:
+
+   ```sh
+   gh variable set CRATES_IO_PUBLISH --body true
+   ```
+
+### nixpkgs
+
+See [`packaging/nix/README.md`](../packaging/nix/README.md). It covers filling in `src.hash`,
+adding the maintainer entry and opening the PR. Later versions are updated by the nixpkgs
+update bot, or with `nix-update`.
+
+### Homebrew and Scoop
+
+Create the empty repos `codemonkey800/homebrew-tap` and `codemonkey800/scoop-bucket` and add
+their tokens. Nothing else is needed: the jobs write the formula and the manifest.
+
+## Run one publish job by hand
+
+The AUR, Scoop and winget workflows can be started on their own with a tag. Use this after
+fixing a secret or when one job failed:
+
+```sh
+gh workflow run publish-aur.yml -f tag=v0.1.0
+gh workflow run publish-scoop.yml -f tag=v0.1.0
+gh workflow run publish-winget.yml -f tag=v0.1.0
+```
+
+The workflow file runs from the branch you pick (the default branch if you don't pass `--ref`),
+and the tag must already have a GitHub release.
+
+`publish-crates.yml` and the Homebrew job have no `workflow_dispatch` trigger. Re-run them from
+the failed run's page with "Re-run failed jobs", or publish with `packaging/crate.sh publish`.
+
+## Update dist
+
+1. Edit `dist-workspace.toml`. Change `cargo-dist-version` to move to a newer dist.
+2. Regenerate the workflow and check it:
+
+   ```sh
+   dist generate
+   dist generate --check
+   ```
+
+3. Commit `dist-workspace.toml` and `.github/workflows/release.yml` together. Don't edit
+   `release.yml` by hand. Custom steps belong in `.github/build-setup.yml` and the
+   `.github/workflows/publish-*.yml` and `linux-packages.yml` files.
+
+`pr-run-mode = "upload"` means the release workflow runs on every pull request and builds
+every target, but publishes nothing. Expect slow PR checks and about six build jobs per PR.
+
+## Local checks
+
+| Command | What it checks |
+| --- | --- |
+| `packaging/crate.sh check` | Packs the crate, builds it without pnpm and checks its contents and size. Needs a clean tree, or `SERV_CRATE_ALLOW_DIRTY=1` |
+| `packaging/build-musl.sh [outdir]` | Builds the static x86_64 musl binary in Docker (default `target/musl-local/serv`) |
+| `packaging/smoke.sh <path-to-serv>` | Runs the binary, then checks that it serves the real web UI |
+| `packaging/linux/build-packages.sh <target> <serv-binary> <outdir>` | Builds the `.deb` and `.rpm`. Needs `cargo-deb` and `cargo-generate-rpm` on `PATH` |
+
+For example:
+
+```sh
+packaging/build-musl.sh
+packaging/smoke.sh target/musl-local/serv
+packaging/linux/build-packages.sh x86_64-unknown-linux-musl target/musl-local/serv target/packages
+```

@@ -21,25 +21,85 @@ serv is a drop-in replacement for NPM's [`http-server`](https://github.com/http-
 
 ## Install
 
-serv builds from source with Cargo. The build also compiles the web UI, so you need these tools:
+The package is `serv-cli` and the command it installs is `serv`. Pick one channel.
 
-- Rust 1.85 or newer
-- Node 24
-- pnpm
-
-Then install it from GitHub:
+**Homebrew** (macOS, Linux)
 
 ```sh
-cargo install --git https://github.com/codemonkey800/serv
+brew install codemonkey800/tap/serv-cli
 ```
 
-Or install it from a local clone:
+**Shell installer** (macOS, Linux). It puts `serv` in `~/.local/bin`, so make sure that folder is on your `PATH`.
+
+```sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/codemonkey800/serv/releases/latest/download/serv-cli-installer.sh | sh
+```
+
+**PowerShell installer** (Windows). It puts `serv.exe` in `.local\bin` under your home folder.
+
+```powershell
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/codemonkey800/serv/releases/latest/download/serv-cli-installer.ps1 | iex"
+```
+
+**Scoop** (Windows)
+
+```powershell
+scoop bucket add codemonkey800 https://github.com/codemonkey800/scoop-bucket
+scoop install serv-cli
+```
+
+**winget** (Windows)
+
+```powershell
+winget install codemonkey800.serv-cli
+```
+
+This works once the first submission to `microsoft/winget-pkgs` is merged.
+
+**Debian, Ubuntu.** Download the `.deb` for your CPU (`amd64` or `arm64`) from the [latest release](https://github.com/codemonkey800/serv/releases/latest), then install it:
+
+```sh
+sudo apt install ./serv-cli_<version>-1_amd64.deb
+```
+
+**Fedora, RHEL.** Install the `.rpm` (`x86_64` or `aarch64`) straight from the release. The packages aren't signed, so dnf needs `--nogpgcheck`.
+
+```sh
+sudo dnf install --nogpgcheck https://github.com/codemonkey800/serv/releases/download/v<version>/serv-cli-<version>-1.x86_64.rpm
+```
+
+**Arch Linux** (AUR). `serv-cli-bin` installs the prebuilt binary. `serv-cli` builds from source.
+
+```sh
+yay -S serv-cli-bin
+```
+
+**Nix**
+
+```sh
+nix-shell -p serv-cli
+```
+
+This works once the package is merged into nixpkgs.
+
+**Cargo.** `cargo binstall` downloads the prebuilt binary. `cargo install` builds it, and needs only Rust, because the crate ships the compiled web UI.
+
+```sh
+cargo binstall serv-cli
+cargo install serv-cli
+```
+
+**From source.** The build also compiles the web UI, so you need Rust 1.85 or newer, Node 24 and pnpm.
 
 ```sh
 git clone https://github.com/codemonkey800/serv
 cd serv
 cargo install --path .
 ```
+
+Or install straight from GitHub: `cargo install --git https://github.com/codemonkey800/serv`.
+
+The Linux packages and archives are static builds for x86_64 and aarch64.
 
 `ffmpeg` is optional. When it's on your `PATH`, serv adds video thumbnails and video metadata.
 
@@ -380,6 +440,8 @@ Set `SERV_SKIP_WEB_BUILD=1` to skip the Vite build. The binary then embeds a pla
 SERV_SKIP_WEB_BUILD=1 cargo test
 ```
 
+To embed a UI you already built, run `pnpm --dir web install --frozen-lockfile && pnpm --dir web run build` and then set `SERV_WEB_PREBUILT=1`. `build.rs` uses `web/dist` as it is and doesn't call pnpm. CI and the release builds work this way.
+
 ### Working on the web UI
 
 Run serv, then start Vite's dev server against it. Vite proxies every `/__serv/` request, except the UI's own assets, to `SERV_URL`. It defaults to `http://127.0.0.1:8080`.
@@ -396,7 +458,7 @@ The proxy rewrites `Host` but keeps the browser's `Origin`, so write routes refu
 
 ### Checks
 
-Run these before you open a pull request:
+Run these before you open a pull request. CI runs the same checks on every pull request and push to `main`, on Linux, macOS and Windows.
 
 ```sh
 cargo fmt --check
@@ -405,6 +467,8 @@ cargo test
 pnpm --dir web test
 pnpm --dir web typecheck
 ```
+
+CI also builds the crates.io package with `packaging/crate.sh check`. [`docs/releasing.md`](docs/releasing.md) covers releases.
 
 There is also a small load generator for quick performance checks:
 
