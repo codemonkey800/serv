@@ -11,8 +11,8 @@ on:
         description: "Release tag, e.g. v0.1.0"
         required: true
         type: string
-permissions:
-  contents: read
+# No repository permissions are needed: the repo is public and the bucket push uses SCOOP_BUCKET_TOKEN.
+permissions: {}
 jobs:
   publish:
     runs-on: ubuntu-latest
