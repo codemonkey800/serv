@@ -592,3 +592,24 @@ Fix: publish-scoop.yml now has `permissions: {}` (like publish-aur.yml); release
 Regression test `called_workflows_do_not_exceed_caller_permissions` in tests/release_workflow.rs failed before the fix (publish-scoop contents: read vs caller grant) and passes after. Jobs without their own permissions block are compared against release.yml top-level (contents: write).
 Ran: cargo fmt --check (ok), clippy -D warnings (ok), cargo test --skip html_change_sends_reload (310 pass, 0 fail), actionlint on publish-scoop.yml (ok).
 Not verified: a PR run of Release past startup, because that requires a push (forbidden).
+
+### 2026-12-03 · Phase 1 · review cycle 2
+R2 fixes F1. publish-scoop.yml now sets `permissions: {}` and has no job-level block, so it asks for nothing beyond what release.yml's custom-publish-scoop job grants (`id-token`, `packages`). Every other called workflow also stays within its caller's grant. The new regression test would fail if the scoop change were reverted. It has one gap: it cannot read inline or shorthand permission forms. The remediation diff touched none of the P2 notes F2–F5.
+
+Earlier findings: F1 fixed.
+
+Suspicions:
+- Checkout of the serv repo with a no-permission GITHUB_TOKEN — .github/workflows/publish-scoop.yml:34 · With `permissions: {}`, the first actions/checkout step uses a token that has no contents scope. This works on a public repo, but it fails if the repo ever becomes private. publish-aur.yml uses the same pattern. · confirm by: Check a PR or tag run where SCOOP_BUCKET_TOKEN is set and the 'Check out serv' step succeeds.
+
+Spec check:
+- unverifiable: confirm with a PR run that Release gets past startup (.github/workflows/release.yml) — This needs a push, which is forbidden here. Someone should check that the next Release run on the PR starts its jobs and does not end in startup_failure.
+
+Declined to judge:
+- `requested_permissions` in tests/release_workflow.rs only reads block-style `permissions:` mappings. Inline `permissions: { contents: read }` and shorthand `read-all`/`write-all` are not parsed, so the test would pass for a callee written that way. — None of the current workflows use those forms. This is a gap in the test's coverage, not a current defect.
+- The job-level permissions check is `body.contains("\n permissions:")`. It misses a `permissions:` that is the first line of a job body and then falls back to the top-level `contents: write`. — In the generated release.yml, permissions always comes after `needs`/`uses`, so this path never runs today.
+- Dispatch-path `fromJson(inputs.plan)` in the publish-scoop.yml TAG expression — The remediation diff did not touch these lines.
+
+Checked:
+- A called workflow asks for more than its caller job grants (F1) — .github/workflows/release.yml:363-418 and the publish-*.yml/linux-packages.yml permissions blocks: scoop, aur and winget ask for {} and their callers grant id-token+packages. crates asks for contents: read + id-token: write at job level, and its caller grants both. linux-packages asks for contents: read, and its caller has no block, so it inherits the top-level contents: write. All OK.
+- publish-scoop still needs contents access for a gh/API call — .github/workflows/publish-scoop.yml:22-72: Nothing uses GITHUB_TOKEN apart from the public checkout. render.sh reads public release URLs, and the push uses SCOOP_BUCKET_TOKEN.
+- The regression test passes even when the behaviour is broken — tests/release_workflow.rs:50-97: Reverting to `contents: read` makes the assert fail for custom-publish-scoop. Quoted dist keys are handled by trim_matches('"').
