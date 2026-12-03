@@ -1092,7 +1092,8 @@ phases:
         title: 'Fix: Unparsed defects'
         after: []
         files: []
-        status: todo
+        status: done
+        commit: ea1e42928420acc5250c51545fb3ef166e867364
         body: |-
           T13 · Read the PR runs and fix what failed reported this blocking defect (attempt 1):
 

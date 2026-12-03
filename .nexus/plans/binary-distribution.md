@@ -511,3 +511,9 @@ T13 reported 1 blocking defect at attempt 1, sent to R1; it runs again at round 
   blocking: false
   where: tests/perf.rs:27
   observed: "write test file: Os { code: 123, kind: InvalidFilename } ; fixed by skipping on Windows in ci.yml (commit d9dba90)"
+
+### 2026-12-03 · R1 · done
+Cause: dist 0.34.0 emits `uses: $/.github/workflows/X.yml` for custom jobs. I patched release.yml to `./.github/workflows/X.yml` and set `allow-dirty = ["ci"]` in dist-workspace.toml so the plan job's drift check still passes. After any future `dist generate`, re-patch the `uses:` lines (comment in the toml says so).
+Added tests/release_workflow.rs, which fails on any `uses: $…` in release.yml.
+Ran: `dist plan` (0.34.0 from target/tools) passes with allow-dirty (it complained "out of date" before). actionlint on release.yml shows only the SC2001 style warning from dist's own script at line 344, left alone. fmt, clippy -D warnings and the full test suite pass.
+Not verified: the actual GitHub release run, because nothing was pushed. Windows perf-test defect was already fixed by T13 in ci.yml; untouched.
