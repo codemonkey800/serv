@@ -6,10 +6,10 @@ description = "A fast, single-binary static file server with a built-in file bro
 license = "MIT"
 repository = "https://github.com/codemonkey800/serv"
 readme = "README.md"
-homepage = "https://github.com/codemonkey800/serv"
 authors = ["Jeremy Asuncion <2176050+codemonkey800@users.noreply.github.com>"]
 keywords = ["http", "server", "static", "file-server", "cli"]
 categories = ["command-line-utilities", "web-programming::http-server"]
+include = ["/src/**", "/build.rs", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE", "/web/dist/**"]
 
 [lib]
 name = "serv"
