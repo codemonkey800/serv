@@ -206,7 +206,8 @@ phases:
           - .github/workflows/publish-scoop.yml
           - .github/workflows/publish-winget.yml
           - .github/workflows/publish-crates.yml
-        status: todo
+        status: done
+        commit: 5cd39eb352bc4fde26ca7d6ba3c824180c55c0a6
         body: |-
           Set up dist 0.34.0 (formerly cargo-dist) so a `v<version>` tag builds and publishes a
           GitHub release. Install dist as Context says. Read the dist book's config reference

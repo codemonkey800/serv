@@ -287,3 +287,39 @@ Verified:
 - `cargo fmt --check` is clean and clippy with `-D warnings` is clean. Every `test result:` line is ok with 0 failed.
 - Not verified: that mimalloc is active in the musl binary at runtime. I only confirmed it builds, links statically and serves.
 - I didn't check any web docs; the only tool usage was cargo, docker and curl flags, which I tested on this host.
+
+### 2026-12-03 · T4 · done
+Docs checked: dist book config reference (github-custom-runners, github-build-setup), CI customizing page, archives guide, and the v0.34.0 `release.yml.j2` template via `gh api`. dist 0.34.0 is in `target/tools/dist`.
+
+Verification, each command and its outcome:
+- `dist init --yes` then `dist generate`: wrote `release.yml`. `dist generate --check`: exit 0, in sync. `allow-dirty` not set and `release.yml` not hand-edited.
+- `dist plan` lists exactly these 18 artifacts: 6 archives, 6 `.sha256` for them, `serv-cli-installer.sh`, `serv-cli-installer.ps1`, `serv-cli.rb`, `sha256.sum`, `source.tar.gz`, `source.tar.gz.sha256`. No MSI and no npm.
+- Runners per target. The matrix has no `container` on any target, and I did not check whether `windows-11-arm` has NASM or clang installed.
+  - aarch64-apple-darwin: `macos-15`.
+  - x86_64-apple-darwin: `macos-15-intel`.
+  - aarch64-unknown-linux-musl: `ubuntu-22.04-arm` (dist default, native, no container). `packages_install` is `sudo apt-get update` then `sudo apt-get install musl-tools`.
+  - x86_64-unknown-linux-musl: `ubuntu-22.04`, with the same `musl-tools` install.
+  - x86_64-pc-windows-msvc: `windows-2022`.
+  - aarch64-pc-windows-msvc: `windows-11-arm`, set through `[dist.github-custom-runners]`. Dist's default for it was an `ubuntu-22.04` runner with the `messense/cargo-xwin` container.
+- `release.yml` jobs: `plan`, `build-local-artifacts`, `build-global-artifacts`, `custom-linux-packages`, `host`, `publish-homebrew-formula`, `custom-publish-scoop`, `custom-publish-aur`, `custom-publish-winget`, `custom-publish-crates`, `announce`.
+  - `build-local-artifacts` has the "Install pnpm", "Install Node" and "Build web UI" steps right after checkout. The "Build web UI" step sets `SERV_WEB_PREBUILT=1`.
+  - `host` needs `plan`, `build-local-artifacts`, `build-global-artifacts` and `custom-linux-packages`. Artifacts are downloaded with `pattern: artifacts-*`.
+  - Each custom job passes `with: plan: ${{ needs.plan.outputs.val }}` and `secrets: inherit`.
+  - Every publish job has `if: !announcement_is_prerelease || publish_prereleases`. `publish_prereleases` defaults to false, so prereleases skip them.
+  - The four custom publish jobs get `permissions: id-token: write, packages: write`. They do not get `contents`.
+  - `build-local-artifacts` gets `attestations: write`, `contents: read`, `id-token: write`. Top-level is `contents: write`.
+- `dist build --artifacts=global` produced `source.tar.gz`, `.sha256`, both installers, `serv-cli.rb` and `sha256.sum` in `target/distrib/`.
+  - `source.tar.gz` top-level folder is `serv-cli-0.1.0/`.
+  - The shell installer installs into the first of these that applies: `$XDG_BIN_HOME`, `$XDG_DATA_HOME/../bin`, `~/.local/bin`. `SERV_CLI_INSTALL_DIR` overrides it. The receipt goes in `$XDG_CONFIG_HOME/serv-cli`. The PowerShell installer uses `%LOCALAPPDATA%\serv-cli` for its receipt.
+  - The formula runs `bin.install "serv"` on all four macOS and Linux targets. It has no binary aliases. It downloads `serv-cli-<target>.tar.xz` from `https://github.com/codemonkey800/serv/releases/download/v0.1.0/`.
+- Archive layout, from the dist docs and the `dist plan` output. I did not unpack a real archive, since no cross targets can be built here.
+  - `.tar.xz`: one top-level folder named after the archive without its extension, e.g. `serv-cli-x86_64-unknown-linux-musl/`. It holds `serv`, `LICENSE` and `README.md`. The installers extract with `--strip-components 1`.
+  - `.zip`: flat, with `serv.exe`, `LICENSE` and `README.md` at the root.
+- actionlint: the five stubs pass with no output. The generated `release.yml` reports only shellcheck info and style notes.
+
+Things later tasks need to know:
+- The generated `release.yml` uses `uses: $/.github/workflows/<name>.yml` for custom jobs. That is GitHub's self-repository syntax, which dist 0.34.0 emits on purpose (dist issue 2456). The stubs are called through it, so keep their names as they are.
+- The generated `release.yml` pins actions by tag (`actions/checkout@v6`, `upload-artifact@v7`, `swatinem/rust-cache@v2`), not by SHA. I left it that way because it must not be hand-edited. The SHA-pin rule applies to hand-written files only.
+- `dist plan` warns "no homepage specified" because T2 removed `homepage` from `Cargo.toml`. It is harmless, but the formula may lack a `homepage` line.
+- Known risk, not fixed here: `aws-lc-sys` needs NASM on x86_64 Windows and clang on aarch64 Windows. I found no documented dist key for these. The documented route is steps in `.github/build-setup.yml`, which run on every target. A later task can add steps with an `if: runner.os == 'Windows'` condition once the first PR run shows what fails.
+- `build-setup.yml` reuses the pnpm and setup-node SHAs already pinned in `ci.yml` (v6.1.1 and v7.2.0).
