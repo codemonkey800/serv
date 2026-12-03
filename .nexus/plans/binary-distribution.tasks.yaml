@@ -487,7 +487,8 @@ phases:
         files:
           - packaging/aur/
           - .github/workflows/publish-aur.yml
-        status: todo
+        status: done
+        commit: b7dee7bea0634f63484a7dfa340ea6b2ec141ea2
         body: |-
           Add two AUR packages and the CI job that bumps both on each release.
 

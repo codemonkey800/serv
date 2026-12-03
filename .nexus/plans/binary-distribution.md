@@ -327,3 +327,21 @@ Things later tasks need to know:
 ### 2026-12-03 · T6 · done
 Everything above is as reported in the prose. Not verified: the workflow on GitHub (download-artifact with a no-match pattern is covered by continue-on-error plus a file check), and `rpm -qip` output on the runner.
 Known gap: Fedora's rpm rejects the unsigned .rpm ("does not verify: no signature") unless `--nosignature` is given; `dnf install` of a local file needs `--nogpgcheck`. Docs for the release (T-docs) should mention it, or a later task could add rpm signing.
+
+### 2026-12-03 · T8 · done
+Verification, each command and its outcome:
+- Fake release in target/aur-test/release: the musl binary from packaging/build-musl.sh (in target/musl-local) packed as serv-cli-x86_64-unknown-linux-musl.tar.xz in the dist layout (serv-cli-x86_64-unknown-linux-musl/{serv,LICENSE,README.md}); source.tar.gz from git archive with the prefix serv-cli-0.1.0/; .sha256 files for each. The aarch64 asset is a copy of the x86_64 archive, used only for its checksum, so aarch64 is not built.
+- render.sh serv-cli-bin and serv-cli with --base-url file://… both wrote a complete PKGBUILD.
+- makepkg -f -d for serv-cli-bin: ok. makepkg --printsrcinfo works. The package has usr/bin/serv, usr/share/licenses/serv-cli-bin/LICENSE and usr/share/doc/serv-cli-bin/README.md.
+- makepkg -f -d for serv-cli (full source build): ok. makepkg --printsrcinfo works. The package has usr/bin/serv and usr/share/licenses/serv-cli/LICENSE. packaging/smoke.sh on the packaged binary passed.
+- The workflow's .SRCINFO command (docker, uid 65534, tmpfs build dir, digest-pinned archlinux image) printed a correct .SRCINFO for serv-cli-bin.
+- actionlint on publish-aur.yml: clean.
+- Checks: cargo fmt --check, clippy -D warnings and cargo test all pass (every test result line ok, 0 failed).
+- Not verified: the AUR clone, commit and push steps. Nothing was pushed. The empty-key notice path of the workflow was not exercised. aarch64 was not built.
+Decisions:
+- serv-cli uses options=('!lto'): the host makepkg.conf enables LTO and the link failed on aws-lc symbols without it (Arch Rust guideline).
+- AUR RPC (read-only, by=provides) found only serv-bin providing serv, so conflicts are serv-cli and serv-bin for the -bin package, and serv-cli-bin and serv-bin for the source package. The check date is a comment in render.sh.
+- Host key: the workflow pins the ED25519 fingerprint SHA256:RFzBCUItH9LZS0cKB5UE6ceAYhBD5C8GeOBip8Z11+4 from the Arch wiki AUR submission guidelines page, which matched ssh-keyscan today. SSH runs with StrictHostKeyChecking=yes.
+- Pre-release versions map - to _ in pkgver; the download URLs keep the real version.
+- Workflow permissions are {} at top level, because the caller job in release.yml grants only id-token and packages; asking for contents: read would fail as a permission escalation. Checkout of the public repo works without a token. The only action used is actions/checkout, pinned to the same v7.0.1 SHA as ci.yml.
+- Checked: the Arch wiki page for host fingerprints, the AUR RPC, and local makepkg behaviour. No other web docs.
