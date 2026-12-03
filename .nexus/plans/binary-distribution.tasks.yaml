@@ -1121,7 +1121,8 @@ phases:
         after: []
         files:
           - .github/workflows/publish-scoop.yml
-        status: todo
+        status: done
+        commit: 45c7e9673e3e883a94aaed4d7e58353e5baba3ed
         body: |-
           Finding: F1 (P0)
 

@@ -586,3 +586,9 @@ Checked:
 - binstall pkg-url/bin-dir and archive layouts agree across consumers — Cargo.toml [package.metadata.binstall], packaging/scoop/render.sh, packaging/aur/serv-cli-bin/PKGBUILD.in: The URLs match the dist asset names. The tar.xz archives have a serv-cli-<target>/serv folder and the Windows zip has serv.exe at its root, and binstall, Scoop and AUR-bin all assume exactly that.
 - Script call signatures at every call site — linux-packages.yml, publish-aur.yml, publish-scoop.yml, docs/releasing.md vs packaging/*.sh: Every call site matches its script: build-packages.sh <target> <binary> <outdir>, aur render.sh <pkg> <version> <outdir>, scoop render.sh <version> <outfile>, crate.sh check/publish, the build-musl.sh target/musl-local default, and smoke.sh's usage.
 - crates.io Trusted Publishing workflow filename for a reusable workflow — .github/workflows/publish-crates.yml header: release.yml, because crates.io reads the workflow_ref claim, which names the top-level workflow. Recalled from memory, not checked live.
+
+### 2026-12-03 · R2 · done
+Fix: publish-scoop.yml now has `permissions: {}` (like publish-aur.yml); release.yml untouched, so no dist regenerate/re-patch needed.
+Regression test `called_workflows_do_not_exceed_caller_permissions` in tests/release_workflow.rs failed before the fix (publish-scoop contents: read vs caller grant) and passes after. Jobs without their own permissions block are compared against release.yml top-level (contents: write).
+Ran: cargo fmt --check (ok), clippy -D warnings (ok), cargo test --skip html_change_sends_reload (310 pass, 0 fail), actionlint on publish-scoop.yml (ok).
+Not verified: a PR run of Release past startup, because that requires a push (forbidden).
