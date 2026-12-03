@@ -1,11 +1,23 @@
 [package]
-name = "serv"
+name = "serv-cli"
 version = "0.1.0"
 edition = "2024"
 description = "A fast, single-binary static file server with a built-in file browser and viewers"
 license = "MIT"
 repository = "https://github.com/codemonkey800/serv"
 readme = "README.md"
+homepage = "https://github.com/codemonkey800/serv"
+authors = ["Jeremy Asuncion <2176050+codemonkey800@users.noreply.github.com>"]
+keywords = ["http", "server", "static", "file-server", "cli"]
+categories = ["command-line-utilities", "web-programming::http-server"]
+
+[lib]
+name = "serv"
+path = "src/lib.rs"
+
+[[bin]]
+name = "serv"
+path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0.105"
