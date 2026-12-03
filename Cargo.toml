@@ -2,6 +2,10 @@
 name = "serv"
 version = "0.1.0"
 edition = "2024"
+description = "A fast, single-binary static file server with a built-in file browser and viewers"
+license = "MIT"
+repository = "https://github.com/codemonkey800/serv"
+readme = "README.md"
 
 [dependencies]
 anyhow = "1.0.105"
