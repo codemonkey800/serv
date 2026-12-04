@@ -973,7 +973,7 @@ phases:
           - T14
         files:
           - docs/releasing.md
-        status: todo
+        status: approved
         body: |-
           Only you can publish. A crates.io version can never be replaced, so do this only if
           the release check found nothing that needs `v0.1.1`.

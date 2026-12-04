@@ -660,3 +660,6 @@ The earlier check failure was a flaky `upload_over_max_is_413_and_leaves_nothing
 My commit only changes a PKGBUILD template, so it did not cause the failure.
 Reran: fmt and clippy clean, tests/write.rs passed 5 times in a row (23 of 23 each time), and the full test run had no failures.
 Everything else from my first report stands.
+
+### 2026-12-03 · H4 · approved
+serv-cli 0.1.0 published to crates.io; cargo install serv-cli verified into a temp root (serv 0.1.0). Trusted Publishing added by user; CRATES_IO_PUBLISH=true set on codemonkey800/serv. Token revocation left to user.
