@@ -6,11 +6,10 @@
 
 ## Before submitting
 
-The `v0.1.0` tag must exist on GitHub. `src.hash` is `lib.fakeHash` until the release task
-fills it in. To set it yourself, build once (step 4 below) and copy the `got:` hash from the
-error into `src.hash`. `cargoHash` and `pnpmDeps.hash` are already real, but they change
-when `Cargo.lock` or `web/pnpm-lock.yaml` change, so rebuild after a lockfile bump and
-replace them the same way.
+`src.hash`, `cargoHash` and `pnpmDeps.hash` are real for `v0.1.0` (verified by building from
+the tag). They change when the tag, `Cargo.lock` or `web/pnpm-lock.yaml` change. After a
+version or lockfile bump, set the stale hash to `lib.fakeHash`, build (step 4 below) and
+copy the `got:` hash from the error into place.
 
 ## Submit
 

@@ -28,8 +28,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
     owner = "codemonkey800";
     repo = "serv";
     tag = "v${finalAttrs.version}";
-    # The release task replaces this once the v0.1.0 tag exists.
-    hash = lib.fakeHash;
+    hash = "sha256-LO0PNII7lMNrn2QeM5I4l6D6VLL/Vka0q3m7tCrrhfI=";
   };
 
   cargoHash = "sha256-z1i0hHtXcyb4Fp2U8fUYoIHKeg0gob06b8nfn7Xg1cI=";
