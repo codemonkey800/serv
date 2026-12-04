@@ -98,15 +98,10 @@ export function App() {
         <div class="hdr-top">
           <a class="brand" href={browseUrl('/')}>
             <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true">
-              <rect width="24" height="24" rx="5" fill="var(--c-text)" />
-              <path
-                d="M7.5 8l4 4-4 4M13 16.5h4"
-                fill="none"
-                stroke="var(--c-bg)"
-                stroke-width="2"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              />
+              <rect width="24" height="24" rx="6" fill="#7c3aed" />
+              <path d="M5 16a7 7 0 0 1 14 0z" fill="#fff" />
+              <rect x="4" y="16.5" width="16" height="2" rx="1" fill="#fff" />
+              <circle cx="12" cy="7.6" r="1.3" fill="#fff" />
             </svg>
             <span>serv</span>
           </a>

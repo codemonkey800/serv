@@ -1,4 +1,4 @@
-# serv
+<h1><img src="web/public/favicon.svg" width="32" height="32" alt="" align="top"> serv</h1>
 
 **A fast, single-binary static file server with a file browser and viewers built in.**
 
