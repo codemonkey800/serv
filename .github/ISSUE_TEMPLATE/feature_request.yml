@@ -1,0 +1,38 @@
+name: Feature request
+description: Suggest a new feature or a change to how serv works.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For anything large, please wait until we agree on the approach here before you open a pull request.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: The problem or use case, not the solution yet.
+      placeholder: I serve a folder of RAW photos and want to preview them without converting them first.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would you like serv to do?
+      description: How you picture it working. A new flag, a new viewer, a change to the UI, and so on.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you've considered
+      description: Workarounds you use today, or how other servers handle this.
+
+  - type: checkboxes
+    id: contribute
+    attributes:
+      label: Contributing
+      options:
+        - label: I'd like to work on this myself.

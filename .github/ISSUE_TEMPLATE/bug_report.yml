@@ -1,0 +1,110 @@
+name: Bug report
+description: Something in serv doesn't work the way it should.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report this. Found a security problem? Please report it privately through [GitHub's security advisories](https://github.com/codemonkey800/serv/security/advisories/new) instead.
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What you saw, and what you expected to see instead.
+      placeholder: Opening a .mkv file shows a blank viewer. I expected the video to play or a download card.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The smallest set of steps that shows the problem.
+      placeholder: |
+        1. Run `serv ~/Videos`
+        2. Open http://localhost:8080 in Firefox
+        3. Click `clip.mkv`
+    validations:
+      required: true
+
+  - type: input
+    id: command
+    attributes:
+      label: serv command
+      description: The exact command you ran, with any flags. Leave out passwords from `--auth`.
+      placeholder: serv ~/Videos --write -p 9000
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: serv version
+      description: Output of `serv --version`.
+      placeholder: serv 0.1.0
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install
+    attributes:
+      label: How did you install serv?
+      options:
+        - Homebrew
+        - Shell installer
+        - PowerShell installer
+        - cargo binstall
+        - cargo install
+        - Scoop
+        - .deb package
+        - .rpm package
+        - AUR (serv-cli-bin)
+        - AUR (serv-cli)
+        - Built from source
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - macOS
+        - Linux
+        - Windows
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: browser
+    attributes:
+      label: Browser
+      description: Name and version, if the problem is in the web UI.
+      placeholder: Firefox 140, Safari 19
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Where does the problem show up?
+      options:
+        - File browser (list or grid)
+        - Viewer
+        - Search
+        - Write mode (upload, rename, delete)
+        - Live reload
+        - JSON API
+        - Static serving (SPA, proxy, compression, CORS, HTTPS, auth)
+        - CLI or startup
+        - Install or packaging
+        - Other
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs and screenshots
+      description: Terminal output, browser console errors, or screenshots. Text here is formatted as code automatically.
+      render: shell
