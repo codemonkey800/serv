@@ -1,0 +1,86 @@
+# Contributing to serv
+
+Contributions are welcome, from bug reports to new viewers.
+
+- **Report bugs** by [opening an issue](https://github.com/codemonkey800/serv/issues). Include your OS, browser, the serv command you ran, and the steps to reproduce.
+- **Suggest features** in an issue before you start on anything large, so we can agree on the approach first.
+- **Send pull requests** against `main`. Keep each one focused on a single change.
+
+[`docs/architecture.md`](docs/architecture.md) explains how a request flows through serv and where each part of the code lives.
+
+## Development
+
+### Prerequisites
+
+- Rust 1.85 or newer
+- Node 24
+- pnpm
+
+### Build and run
+
+`build.rs` runs `pnpm install --frozen-lockfile` and the Vite build in `web/`, then embeds `web/dist` into the binary. If pnpm isn't on your `PATH`, the build stops with an error that says so.
+
+```sh
+cargo build --release
+./target/release/serv ~/some/folder
+```
+
+### Working on the server only
+
+Set `SERV_SKIP_WEB_BUILD=1` to skip the Vite build. The binary then embeds a placeholder page instead of the UI. That's fine for working on the server and its tests, and it makes builds much faster.
+
+```sh
+SERV_SKIP_WEB_BUILD=1 cargo test
+```
+
+To embed a UI you already built, run `pnpm --dir web install --frozen-lockfile && pnpm --dir web run build` and then set `SERV_WEB_PREBUILT=1`. `build.rs` uses `web/dist` as it is and doesn't call pnpm. CI and the release builds work this way.
+
+### Working on the web UI
+
+Run serv, then start Vite's dev server against it. Vite proxies every `/__serv/` request, except the UI's own assets, to `SERV_URL`. It defaults to `http://127.0.0.1:8080`.
+
+```sh
+cargo run -- -p 8080 ~/some/folder
+pnpm --dir web dev
+
+# or point it at another serv
+SERV_URL=http://127.0.0.1:9000 pnpm --dir web dev
+```
+
+The proxy rewrites `Host` but keeps the browser's `Origin`, so write routes refuse requests from the dev server. Test write mode against serv's own port.
+
+### Checks
+
+Run these before you open a pull request. CI runs the same checks on every pull request and push to `main`, on Linux, macOS and Windows.
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets
+cargo test
+pnpm --dir web test
+pnpm --dir web typecheck
+```
+
+CI also builds the crates.io package with `packaging/crate.sh check`. [`docs/releasing.md`](docs/releasing.md) covers releases.
+
+There is also a small load generator for quick performance checks:
+
+```sh
+cargo run --release --example bench -- -c 16 -d 5 http://127.0.0.1:8080/some/file
+```
+
+## Making a change
+
+1. Fork the repo and create a branch with a descriptive name, like `fix/range-header` or `feat/epub-viewer`.
+2. Add or update tests. Server behavior is covered by integration tests in `tests/`. UI logic has Vitest tests next to the source files.
+3. Update the docs when behavior changes. That includes the [README](README.md), and [`docs/api.md`](docs/api.md) for any API change.
+4. Run all the checks listed under [Checks](#checks).
+5. Write commit messages in the [Conventional Commits](https://www.conventionalcommits.org/) style, like `feat(viewer): add EPUB support` or `fix(files): handle empty Range`.
+
+## Project conventions
+
+- **Document every flag.** New flags go in the flag table in the README.
+- **Every path goes through `safe_path`.** Any new code that turns user input into a filesystem path must use it.
+- **Write routes stay locked down.** Changes to write mode must keep the header, origin, host and auth checks described in the README's write mode section.
+- **The browser decodes media.** serv doesn't transcode. A format the browser can't play should get a clear fallback, not a server-side conversion.
+- **The UI follows the design system.** Tokens, type and icon rules live in [`docs/design/README.md`](docs/design/README.md).

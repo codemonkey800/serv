@@ -337,154 +337,21 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 
 </details>
 
-## How it works
+## Security and limits
 
-serv is a Rust server built on [axum](https://github.com/tokio-rs/axum) and [tower-http](https://github.com/tower-rs/tower-http), with a [SolidJS](https://www.solidjs.com/) web UI. At build time, `build.rs` runs Vite on `web/` and embeds the output in the binary with [rust-embed](https://github.com/pyrossh/rust-embed). At runtime, everything comes from one process with no files on disk besides the ones you serve and an optional thumbnail cache.
+serv is built for your own machine and your local network. Keep these in mind before you share it more widely:
 
-```mermaid
-flowchart LR
-  client["Browser or curl"] --> layers["Middleware<br/>log, auth, CORS, compression"]
-  layers --> router{"Path starts<br/>with /__serv/?"}
-  router -->|"yes"| api["JSON API, thumbnails,<br/>zip, live reload, writes"]
-  router -->|"no"| safe["safe_path<br/>resolve inside root"]
-  safe --> found{"What is it?"}
-  found -->|"file"| raw["Raw bytes<br/>Range, ETag, compression"]
-  found -->|"file + ?view"| shell["Embedded web UI"]
-  found -->|"folder"| index["index.html,<br/>else embedded web UI"]
-  found -->|"nothing"| fallback["--spa, then -P proxy,<br/>then 404.html, then 404"]
-  shell -.->|"fetches"| api
-  index -.->|"fetches"| api
-```
+- **It listens on every interface by default.** The default address is `0.0.0.0`, so anyone on your network can browse the folder. Use `-a 127.0.0.1` to keep it local.
+- **It isn't hardened for the public internet.** If you expose it, put it behind a reverse proxy with TLS and turn on basic auth.
+- **Auth is one shared login.** Basic auth takes a single username and password. There are no per-user accounts or per-folder permissions.
+- **Write mode can delete files for good.** There is no trash or undo. See [Write mode](#write-mode) for the safety checks.
+- **It never transcodes.** Media plays only if your browser can decode it.
 
-A request goes through these steps:
-
-1. **Middleware.** The request log, basic auth, CORS and compression wrap the router, in that order.
-2. **Routing.** Paths under `/__serv/` go to internal routes: the JSON API, thumbnails, zip entries, folder downloads, live reload and the UI's own assets. Every other path is a file request.
-3. **Path safety.** Every path from a URL, query string or request body goes through `safe_path`. It decodes the path once, rejects anything that escapes the root, and handles symlinks and dotfiles according to your flags.
-4. **Response.** A file is streamed with Range, ETag and compression support. A folder serves its `index.html` if it has one. Otherwise, and for any `?view` URL, serv returns the embedded UI shell.
-5. **Client side.** The UI reads the URL, then calls the JSON API for listings, search results, metadata and thumbnails. Navigation after that happens in the browser.
-
-The heavier features keep work off the request path:
-
-- **Search** builds a recursive index the first time you search, scores matches with `nucleo-matcher` on a blocking thread, and rebuilds in the background when the index goes stale.
-- **Thumbnails** are cached on disk, keyed by a hash of the file's path, size, modification time and the requested size. Image decodes and ffmpeg runs are limited by semaphores, so a big folder can't overload the machine.
-- **Zip browsing** reads an archive's central directory once and keeps it in a small LRU cache. Entries stream straight out of the archive, with nothing extracted to disk.
-- **Folder downloads** stream a zip as it's built, without a temp file.
-- **Live reload** uses a file watcher feeding a debounce thread, which broadcasts one event per batch of changes over Server-Sent Events.
-
-### Project layout
-
-```text
-src/
-  main.rs, lib.rs   entry point and app assembly
-  cli.rs, config.rs CLI flags and validated config
-  api/              /__serv/ route table and JSON handlers
-  files/            raw file responses: Range, ETag, MIME, precompressed siblings
-  safe_path.rs      path decoding and root containment
-  fallback.rs       SPA, proxy and 404 handling
-  layers/           middleware: log, auth, CORS, compression, robots
-  search/           fuzzy search index and folder sizes
-  thumbs/           thumbnail generation and disk cache
-  archive/          zip browsing and streamed folder downloads
-  media/            EXIF, video probing and subtitles
-  write/            upload, mkdir, rename and delete
-  livereload/       file watcher, SSE and HTML injection
-  ui.rs             embedded web UI assets
-web/src/
-  app/              routing and theme
-  browser/          folder browser: list, grid, sorting, selection
-  search/           search palette
-  viewer/           shared viewer chrome and prev/next navigation
-  viewers/          one folder per viewer: image, video, pdf, markdown...
-  write/            uploads, dialogs and the upload queue
-tests/              Rust integration tests, one file per area
-docs/               API reference, design mockups and README images
-```
-
-## Development
-
-### Prerequisites
-
-- Rust 1.85 or newer
-- Node 24
-- pnpm
-
-### Build and run
-
-`build.rs` runs `pnpm install --frozen-lockfile` and the Vite build in `web/`, then embeds `web/dist` into the binary. If pnpm isn't on your `PATH`, the build stops with an error that says so.
-
-```sh
-cargo build --release
-./target/release/serv ~/some/folder
-```
-
-### Working on the server only
-
-Set `SERV_SKIP_WEB_BUILD=1` to skip the Vite build. The binary then embeds a placeholder page instead of the UI. That's fine for working on the server and its tests, and it makes builds much faster.
-
-```sh
-SERV_SKIP_WEB_BUILD=1 cargo test
-```
-
-To embed a UI you already built, run `pnpm --dir web install --frozen-lockfile && pnpm --dir web run build` and then set `SERV_WEB_PREBUILT=1`. `build.rs` uses `web/dist` as it is and doesn't call pnpm. CI and the release builds work this way.
-
-### Working on the web UI
-
-Run serv, then start Vite's dev server against it. Vite proxies every `/__serv/` request, except the UI's own assets, to `SERV_URL`. It defaults to `http://127.0.0.1:8080`.
-
-```sh
-cargo run -- -p 8080 ~/some/folder
-pnpm --dir web dev
-
-# or point it at another serv
-SERV_URL=http://127.0.0.1:9000 pnpm --dir web dev
-```
-
-The proxy rewrites `Host` but keeps the browser's `Origin`, so write routes refuse requests from the dev server. Test write mode against serv's own port.
-
-### Checks
-
-Run these before you open a pull request. CI runs the same checks on every pull request and push to `main`, on Linux, macOS and Windows.
-
-```sh
-cargo fmt --check
-cargo clippy --all-targets
-cargo test
-pnpm --dir web test
-pnpm --dir web typecheck
-```
-
-CI also builds the crates.io package with `packaging/crate.sh check`. [`docs/releasing.md`](docs/releasing.md) covers releases.
-
-There is also a small load generator for quick performance checks:
-
-```sh
-cargo run --release --example bench -- -c 16 -d 5 http://127.0.0.1:8080/some/file
-```
+Found a security problem? Please report it privately through [GitHub's security advisories](https://github.com/codemonkey800/serv/security/advisories/new) rather than in a public issue.
 
 ## Contributing
 
-Contributions are welcome, from bug reports to new viewers.
-
-- **Report bugs** by [opening an issue](https://github.com/codemonkey800/serv/issues). Include your OS, browser, the serv command you ran, and the steps to reproduce.
-- **Suggest features** in an issue before you start on anything large, so we can agree on the approach first.
-- **Send pull requests** against `main`. Keep each one focused on a single change.
-
-When you make a change:
-
-1. Fork the repo and create a branch with a descriptive name, like `fix/range-header` or `feat/epub-viewer`.
-2. Add or update tests. Server behavior is covered by integration tests in `tests/`. UI logic has Vitest tests next to the source files.
-3. Update the docs when behavior changes. That includes this README, and [`docs/api.md`](docs/api.md) for any API change.
-4. Run all the checks listed under [Checks](#checks).
-5. Write commit messages in the [Conventional Commits](https://www.conventionalcommits.org/) style, like `feat(viewer): add EPUB support` or `fix(files): handle empty Range`.
-
-A few project conventions:
-
-- **Document every flag.** New flags go in the flag table in this README.
-- **Every path goes through `safe_path`.** Any new code that turns user input into a filesystem path must use it.
-- **Write routes stay locked down.** Changes to write mode must keep the header, origin, host and auth checks described above.
-- **The browser decodes media.** serv doesn't transcode. A format the browser can't play should get a clear fallback, not a server-side conversion.
-- **The UI follows the design system.** Tokens, type and icon rules live in [`docs/design/README.md`](docs/design/README.md).
+Contributions are welcome, from bug reports to new viewers. [`CONTRIBUTING.md`](CONTRIBUTING.md) covers building, testing and project conventions, and [`docs/architecture.md`](docs/architecture.md) explains how serv works inside.
 
 ## License
 
