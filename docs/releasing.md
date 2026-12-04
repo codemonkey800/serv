@@ -176,8 +176,13 @@ the failed run's page with "Re-run failed jobs", or publish with `packaging/crat
    `release.yml` by hand. Custom steps belong in `.github/build-setup.yml` and the
    `.github/workflows/publish-*.yml` and `linux-packages.yml` files.
 
-`pr-run-mode = "upload"` means the release workflow runs on every pull request and builds
-every target, but publishes nothing. Expect slow PR checks and about six build jobs per PR.
+`pr-run-mode = "plan"` means pull requests only run `dist plan` in the release workflow: it
+checks that the dist config parses and lists the assets, but builds nothing. `CI` tests every
+PR on three operating systems.
+
+If your branch changes `dist-workspace.toml`, `.github/build-setup.yml` or a custom job, set
+`pr-run-mode = "upload"` on that branch so the PR builds every target before you merge. Set it
+back to `"plan"` before merging.
 
 ## Local checks
 
