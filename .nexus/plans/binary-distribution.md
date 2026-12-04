@@ -666,3 +666,27 @@ serv-cli 0.1.0 published to crates.io; cargo install serv-cli verified into a te
 
 ### 2026-12-03 · H5 · approved
 Approved.
+
+### 2026-12-04 · Phase 2 · review cycle 1
+Phase 2 is a small docs and packaging diff: pr-run-mode set to plan, the !debug option in the AUR -bin template, the real nix src hash, and doc updates. No confirmed defects. The main open point is that the nix build was only checked with the sandbox off.
+
+Suspicions:
+- Nix package checked only with the sandbox off — packaging/nix/package.nix:31 · T15 built with `nix-build -A serv-cli --option sandbox false`. nixpkgs CI (ofborg/Hydra) builds in a sandbox: only loopback networking, no host paths and none of the host /etc. The check phase runs the integration tests, which open sockets, list interfaces (if-addrs) and load CA roots. It is not shown that they pass in a sandbox. Yet packaging/nix/README.md now says the hashes were "verified by building from the tag" and docs/releasing.md says the file "is ready to submit". · confirm by: Rebuild in `docker run --privileged nixos/nix:2.36.0` with `sandbox = true` (the default) at nixpkgs rev 478c8314 and confirm the build, check phase and versionCheckHook pass.
+
+Spec check:
+- extra: README install sections (T14 changes nothing in the repo) (README.md, docs/releasing.md) — The winget/Nix deferral edits are not from any Phase 2 task. They appear to come from the user's own 'defer ... to issues' commit.
+- unverifiable: T14: Release run, assets, checksums, deb/rpm/installer/brew/scoop/binstall/attestation checks (GitHub release v0.1.0, run 47251492714) — Read-only checks against live systems. The packet only has the agent's claims. A person can spot-check `gh release view v0.1.0 --json assets,isDraft,isPrerelease`.
+- unverifiable: T16: makepkg builds, winget schema validation, InstallerSha256 and NestedInstallerFiles checks (target/first-submission/) — The packet's T16 note only covers the flaky-test rerun and defers to an earlier report that isn't in the packet. Confirm that report lists each command, its result and the exact submission commands.
+- unverifiable: T17: dist generate check mode reports in sync; dist plan lists the same assets (.github/workflows/release.yml) — `dist generate --check` is weak because allow-dirty=["ci"] skips the workflow. The agent's stronger manual diff can only be confirmed by rerunning it.
+
+Declined to judge:
+- README winget/Nix sections replaced with links to issues #2/#3, and the 'Deferred' notes in docs/releasing.md — Not from any Phase 2 task. They match the user's 'defer winget and nixpkgs submissions to issues' commit and the skipped H6/H7, which were the user's decisions.
+- docs/releasing.md nixpkgs section still says packaging/nix/README.md 'covers filling in src.hash' — Slightly stale wording now that the hash is real. The README still covers re-hashing after a version bump, so no one loses anything.
+- env.ZSTD_SYS_USE_PKG_CONFIG = true (bool in env) — Lines the diff didn't touch. mkDerivation accepts bools in env, and the build succeeded.
+- T17 checks: the note says only some `test result:` lines were read — The merged-branch check results in the packet show exit 0 for all three checks.
+
+Checked:
+- linux-packages.yml on a plan-mode PR where dist built nothing — .github/workflows/release.yml:241, .github/workflows/linux-packages.yml: custom-linux-packages has no `if` and needs build-local-artifacts, which is skipped in plan mode on PRs. So the job is skipped. If it ran, the locate step sets skip=true and exits 0 off-tag. Host accepts a skipped result. OK.
+- build-local-artifacts gating depends on pr_run_mode at run time — .github/workflows/release.yml:96: The condition reads ci.github.pr_run_mode from the plan. This matches T17's claim that release.yml doesn't need regenerating.
+- AUR -bin template change breaks render.sh placeholders — packaging/aur/render.sh, packaging/aur/serv-cli-bin/PKGBUILD.in: options=('!debug') has no @PLACEHOLDER@. render.sh's unreplaced-placeholder guard is unaffected.
+- docs/releasing.md AUR commands disagree with what T16 ran — docs/releasing.md AUR step 3: The docs use `makepkg -f` (deps installed by the user) where T16 used `-f -d`. The difference is only dependency checking. Rendering and .SRCINFO generation match, and only PKGBUILD and .SRCINFO are committed. No defect.
