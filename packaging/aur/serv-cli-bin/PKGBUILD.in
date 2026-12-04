@@ -8,6 +8,7 @@ arch=('x86_64' 'aarch64')
 url='https://github.com/codemonkey800/serv'
 license=('MIT')
 optdepends=('ffmpeg: video thumbnails and metadata')
+options=('!debug')
 provides=('serv-cli')
 conflicts=('serv-cli'@CONFLICTS@)
 # The binary is statically linked against musl, so there is no `depends`.
