@@ -94,6 +94,11 @@ release exists. Replace `0.1.0` with the version you released.
 
 ### winget
 
+Deferred: nobody has asked for it yet. It's tracked in
+[#2](https://github.com/codemonkey800/serv/issues/2). The steps below are ready for whoever
+picks it up. Until the first PR is merged and `WINGET_TOKEN` is set, `custom-publish-winget`
+skips itself.
+
 1. Fork `microsoft/winget-pkgs` under the account that will own `WINGET_TOKEN`.
 2. Render the manifests from the release:
 
@@ -135,6 +140,10 @@ release exists. Replace `0.1.0` with the version you released.
    ```
 
 ### nixpkgs
+
+Deferred: nobody has asked for it yet. It's tracked in
+[#3](https://github.com/codemonkey800/serv/issues/3). `packaging/nix/package.nix` was built
+from `v0.1.0` and is ready to submit.
 
 See [`packaging/nix/README.md`](../packaging/nix/README.md). It covers filling in `src.hash`,
 adding the maintainer entry and opening the PR. Later versions are updated by the nixpkgs

@@ -48,13 +48,7 @@ scoop bucket add codemonkey800 https://github.com/codemonkey800/scoop-bucket
 scoop install serv-cli
 ```
 
-**winget** (Windows)
-
-```powershell
-winget install codemonkey800.serv-cli
-```
-
-This works once the first submission to `microsoft/winget-pkgs` is merged.
+**winget.** Not available yet. Follow [#2](https://github.com/codemonkey800/serv/issues/2) if you want it.
 
 **Debian, Ubuntu.** Download the `.deb` for your CPU (`amd64` or `arm64`) from the [latest release](https://github.com/codemonkey800/serv/releases/latest), then install it:
 
@@ -74,13 +68,7 @@ sudo dnf install --nogpgcheck https://github.com/codemonkey800/serv/releases/dow
 yay -S serv-cli-bin
 ```
 
-**Nix**
-
-```sh
-nix-shell -p serv-cli
-```
-
-This works once the package is merged into nixpkgs.
+**Nix.** Not in nixpkgs yet. Follow [#3](https://github.com/codemonkey800/serv/issues/3) if you want it.
 
 **Cargo.** `cargo binstall` downloads the prebuilt binary. `cargo install` builds it, and needs only Rust, because the crate ships the compiled web UI.
 
