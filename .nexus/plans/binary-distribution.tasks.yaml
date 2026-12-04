@@ -871,7 +871,8 @@ phases:
         after:
           - H3
         files: []
-        status: todo
+        status: done
+        commit: ab51029797678994a45e9542c9207c9641620e52
         body: |-
           The user pushed tag `v0.1.0`. Check the release end to end. Change nothing in the
           repo: report problems as `defects:`. Read only: `gh run view`, `gh release view`,
