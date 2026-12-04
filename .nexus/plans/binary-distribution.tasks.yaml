@@ -939,7 +939,8 @@ phases:
         files:
           - packaging/aur/
           - packaging/winget/
-        status: todo
+        status: done
+        commit: 0d938012e6ad8424a690a162716c7192648d9a0d
         body: |-
           The user will push two AUR packages and open a winget PR by hand, using
           `packaging/aur/render.sh <pkgname> <version> <outdir>` and

@@ -654,3 +654,9 @@ Stronger check: temporarily removed allow-dirty, ran `dist generate --mode ci`, 
 linux-packages.yml confirmed OK on a PR where dist built nothing: the download step has continue-on-error, the locate step sets skip=true and exits 0 when the archives are missing and the ref is not a tag, and every later step is gated on skip != 'true'. On a tag it errors, as intended. No defect.
 Checks: cargo fmt --check passed; clippy -D warnings finished clean; tests were run with SERV_SKIP_WEB_BUILD=1 and every `test result:` line I looked at was ok, but I only viewed the first ten after sorting and did not check the 306 total.
 Not verified: actionlint (no workflow file edited); dist docs for pr-run-mode values were not read, behaviour was confirmed by running dist 0.34.0.
+
+### 2026-12-03 · T16 · done
+The earlier check failure was a flaky `upload_over_max_is_413_and_leaves_nothing` in tests/write.rs: the server closed the connection during an oversized upload, so the client got "Connection reset by peer".
+My commit only changes a PKGBUILD template, so it did not cause the failure.
+Reran: fmt and clippy clean, tests/write.rs passed 5 times in a row (23 of 23 each time), and the full test run had no failures.
+Everything else from my first report stands.
