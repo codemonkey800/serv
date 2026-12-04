@@ -1045,7 +1045,7 @@ phases:
         files:
           - packaging/nix/README.md
           - packaging/nix/package.nix
-        status: todo
+        status: skipped
         body: |-
           Only you can open the PR. `packaging/nix/package.nix` was built from tag `v0.1.0` in
           a Nix container; `packaging/nix/README.md` has the steps.
