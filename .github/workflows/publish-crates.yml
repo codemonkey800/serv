@@ -1,0 +1,79 @@
+name: Publish crates.io
+
+# Called by release.yml (dist publish job) after the GitHub release exists.
+# Authenticates with crates.io Trusted Publishing (OIDC); no stored token.
+# In the crates.io trusted-publisher settings the workflow filename is
+# release.yml, the caller: crates.io reads the top-level `workflow_ref` claim.
+on:
+  workflow_call:
+    inputs:
+      plan:
+        description: dist plan JSON
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    # Set the repo variable CRATES_IO_PUBLISH=true after enabling Trusted Publishing.
+    if: vars.CRATES_IO_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      PLAN: ${{ inputs.plan }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check whether this version is already on crates.io
+        id: exists
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(jq -r '.releases[] | select(.app_name == "serv-cli") | .app_version' <<<"$PLAN")"
+          [[ -n "$version" ]] || { echo "::error::no serv-cli release in the dist plan"; exit 1; }
+          status="$(curl -sS -o /dev/null -w '%{http_code}' \
+            -A 'serv-release-workflow (https://github.com/codemonkey800/serv)' \
+            "https://crates.io/api/v1/crates/serv-cli/$version")"
+          case "$status" in
+            200)
+              echo "::notice::serv-cli $version is already on crates.io; nothing to publish."
+              echo "published=true" >> "$GITHUB_OUTPUT"
+              ;;
+            404)
+              echo "published=false" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "::error::unexpected HTTP $status from the crates.io API"
+              exit 1
+              ;;
+          esac
+
+      - name: Install pnpm
+        if: steps.exists.outputs.published != 'true'
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 12
+
+      - name: Install Node
+        if: steps.exists.outputs.published != 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: Get a crates.io token
+        if: steps.exists.outputs.published != 'true'
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish
+        if: steps.exists.outputs.published != 'true'
+        shell: bash
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: packaging/crate.sh publish

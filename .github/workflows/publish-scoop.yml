@@ -1,0 +1,72 @@
+name: Publish Scoop
+on:
+  workflow_call:
+    inputs:
+      plan:
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, e.g. v0.1.0"
+        required: true
+        type: string
+# No repository permissions are needed: the repo is public and the bucket push uses SCOOP_BUCKET_TOKEN.
+permissions: {}
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      SCOOP_BUCKET_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+      TAG: ${{ inputs.tag || fromJson(inputs.plan).announcement_tag }}
+    steps:
+      - name: Check for bucket token
+        id: gate
+        run: |
+          if [ -z "$SCOOP_BUCKET_TOKEN" ]; then
+            echo "::notice::SCOOP_BUCKET_TOKEN is not set; skipping the Scoop bucket update."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out serv
+        if: steps.gate.outputs.enabled == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out scoop bucket
+        if: steps.gate.outputs.enabled == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: codemonkey800/scoop-bucket
+          token: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+          path: bucket-repo
+
+      - name: Render manifest
+        if: steps.gate.outputs.enabled == 'true'
+        run: |
+          version="${TAG#v}"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+.][0-9A-Za-z.+-]+)?$ ]]; then
+            echo "::error::Unexpected release tag: $TAG"
+            exit 1
+          fi
+          mkdir -p bucket-repo/bucket
+          packaging/scoop/render.sh "$version" bucket-repo/bucket/serv-cli.json
+          cat bucket-repo/bucket/serv-cli.json
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Commit and push
+        if: steps.gate.outputs.enabled == 'true'
+        working-directory: bucket-repo
+        run: |
+          git add bucket/serv-cli.json
+          if git diff --cached --quiet; then
+            echo "Manifest unchanged; nothing to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "serv-cli: update to $VERSION"
+          git push

@@ -1,11 +1,23 @@
 [package]
-name = "serv"
+name = "serv-cli"
 version = "0.1.0"
 edition = "2024"
 description = "A fast, single-binary static file server with a built-in file browser and viewers"
 license = "MIT"
 repository = "https://github.com/codemonkey800/serv"
 readme = "README.md"
+authors = ["Jeremy Asuncion <2176050+codemonkey800@users.noreply.github.com>"]
+keywords = ["http", "server", "static", "file-server", "cli"]
+categories = ["command-line-utilities", "web-programming::http-server"]
+include = ["/src/**", "/build.rs", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE", "/web/dist/**"]
+
+[lib]
+name = "serv"
+path = "src/lib.rs"
+
+[[bin]]
+name = "serv"
+path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0.105"
@@ -53,8 +65,62 @@ which = "8.0.6"
 xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 zip = "9.9.0"
 
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = "0.1.52"
+
 [dev-dependencies]
 rcgen = "0.14.10"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream", "json"] }
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["test-util"] }
+
+# cargo-binstall: fetch the dist release archives. The suffix is spelled out
+# because binstall renders { archive-suffix } for txz as both .txz and .tar.xz.
+# The Linux archives are musl only; binstall also tries the musl target on glibc
+# hosts, so no gnu override is needed.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }.tar.xz"
+pkg-fmt = "txz"
+bin-dir = "{ name }-{ target }/{ bin }{ binary-ext }"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }.zip"
+pkg-fmt = "zip"
+bin-dir = "{ bin }{ binary-ext }"
+
+[package.metadata.binstall.overrides.aarch64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }.zip"
+pkg-fmt = "zip"
+bin-dir = "{ bin }{ binary-ext }"
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"
+strip = true
+
+# Linux packages: see packaging/linux/build-packages.sh. The binary is a static
+# musl build, so there are no shared library dependencies.
+[package.metadata.deb]
+maintainer = "Jeremy Asuncion <2176050+codemonkey800@users.noreply.github.com>"
+section = "web"
+priority = "optional"
+depends = ""
+suggests = "ffmpeg"
+revision = "1"
+assets = [
+  ["target/release/serv", "usr/bin/", "755"],
+  ["README.md", "usr/share/doc/serv-cli/", "644"],
+  ["LICENSE", "usr/share/doc/serv-cli/", "644"],
+]
+
+[package.metadata.generate-rpm]
+release = "1"
+assets = [
+  { source = "target/release/serv", dest = "/usr/bin/serv", mode = "755" },
+  { source = "LICENSE", dest = "/usr/share/licenses/serv-cli/LICENSE", mode = "644" },
+  { source = "README.md", dest = "/usr/share/doc/serv-cli/README.md", mode = "644", doc = true },
+]
+
+[package.metadata.generate-rpm.suggests]
+ffmpeg = "*"

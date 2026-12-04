@@ -486,3 +486,21 @@ async fn auto_port_walks_to_next_free() {
         .unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
 }
+
+#[test]
+fn package_is_named_serv_cli() {
+    assert_eq!(env!("CARGO_PKG_NAME"), "serv-cli");
+}
+
+#[test]
+fn binary_prints_version() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_serv"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let line = stdout.lines().next().unwrap();
+    assert!(line.starts_with("serv "), "{line}");
+    assert!(line.contains(env!("CARGO_PKG_VERSION")), "{line}");
+}
