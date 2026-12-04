@@ -1,27 +1,75 @@
-<h1><img src="web/public/favicon.svg" width="32" height="32" alt="" align="top"> serv</h1>
+<p align="center">
+  <img src="web/public/favicon.svg" width="96" height="96" alt="serv logo">
+</p>
 
-**A fast, single-binary static file server with a file browser and viewers built in.**
+<h1 align="center">serv</h1>
+
+<p align="center">
+  <b>A fast, single-binary static file server with a file browser and viewers built in.</b>
+</p>
+
+<p align="center">
+  <a href="https://github.com/codemonkey800/serv/actions/workflows/ci.yml"><img src="https://github.com/codemonkey800/serv/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/codemonkey800/serv/releases/latest"><img src="https://img.shields.io/github/v/release/codemonkey800/serv" alt="Latest release"></a>
+  <a href="https://crates.io/crates/serv-cli"><img src="https://img.shields.io/crates/v/serv-cli" alt="crates.io"></a>
+  <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-blue" alt="Platforms: macOS, Linux, Windows">
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/codemonkey800/serv" alt="MIT license"></a>
+</p>
+
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#why-serv">Why serv</a> ·
+  <a href="docs/api.md">API</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a>
+</p>
+
+```sh
+brew install codemonkey800/tap/serv-cli   # or: cargo binstall serv-cli
+serv ~/Pictures
+```
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/browser-grid-dark.jpg">
+  <img src="docs/images/browser-grid-light.jpg" alt="serv's file browser in grid view, showing a folder of images">
+</picture>
 
 serv is a Rust alternative to NPM's [`http-server`](https://github.com/http-party/http-server), which inspired it. Point it at a folder and you get a modern web UI for browsing, searching and previewing files. Every path still serves the raw file, so it works anywhere a plain static server does.
-
-![serv's file browser in grid view, showing a folder of images](docs/images/browser-grid.jpg)
 
 ## Highlights
 
 - **One binary, no runtime.** The web UI is compiled into the executable. There is nothing else to install or ship.
-- **A full static server.** Raw-file URLs, SPA mode, a proxy fallback, compression, CORS, HTTPS and basic auth.
-- **A real file browser.** List and grid views, thumbnails, sorting, filters, and a virtualized list that stays smooth past 10,000 entries.
-- **Viewers for most file types.** Images, video, audio, PDF, Markdown, code, CSV, JSON, fonts, zip archives and HTML all open in the browser.
+- **A real file browser.** List and grid views with thumbnails, sorting and filters. It stays smooth past 10,000 entries.
+- **Viewers for most file types.** Images, video, audio, PDF, Markdown, code, CSV, JSON, fonts, zip archives and HTML.
 - **Fuzzy search.** Press `/` to search the folder you're in, or everything under the root.
-- **Write mode.** Turn on uploads, new folders, rename and delete with one flag, guarded by safety checks.
-- **Live reload.** Pages reload when files change. CSS-only changes swap stylesheets in place.
-- **Share with your phone.** The startup banner prints your LAN address and a QR code.
-- **Light and dark themes.** It follows your system theme, or you can pick one.
-- **Keyboard first.** Every main action has a shortcut.
+- **Write mode.** Uploads, new folders, rename and delete with one flag, guarded by safety checks.
+- **Still a full static server.** SPA mode, proxy fallback, live reload, compression, CORS, HTTPS and basic auth.
+
+## Why serv
+
+There are plenty of good static file servers. serv is for when you want to *look at* what you're serving, not just list it.
+
+| | serv | [http-server](https://github.com/http-party/http-server) | [miniserve](https://github.com/svenstaro/miniserve) | [dufs](https://github.com/sigoden/dufs) | `python -m http.server` |
+| --- | --- | --- | --- | --- | --- |
+| Single binary, no runtime | ✅ | Needs Node.js | ✅ | ✅ | Needs Python |
+| Grid view with thumbnails | ✅ Images and video | — | — | — | — |
+| In-browser viewers | ✅ 12 kinds | — | README only | Plain-text editor | — |
+| Search | Fuzzy, recursive | — | Name filter, one folder | Recursive name match | — |
+| Upload, rename, delete | ✅ | — | Upload, new folder, delete | ✅ | — |
+| Download a folder | Zip | — | Tar or zip | Zip | — |
+| Live reload | ✅ | — | — | — | — |
+| SPA and proxy fallback | Both | Proxy | SPA | SPA | — |
+| Precompressed `.gz`/`.br` files | ✅ | ✅ | — | — | — |
+| QR code for your phone | ✅ | — | ✅ | — | — |
+| WebDAV | — | — | Read-only | ✅ | — |
+| Multiple users or per-path permissions | — | — | Multiple users | ✅ | — |
+
+Need WebDAV or per-user permissions? dufs is a better fit. Need only a quick listing with nothing to install? `python -m http.server` is already on most machines. Comparison checked against http-server 14.1.1, miniserve 0.35.0, dufs 0.47.0 and Python 3.15, in December 2026.
 
 ## Install
 
-The package is `serv-cli` and the command it installs is `serv`. Pick one channel.
+The package is `serv-cli` and the command it installs is `serv`. Prebuilt binaries cover macOS, Linux and Windows on x86_64 and arm64.
 
 **Homebrew** (macOS, Linux)
 
@@ -34,6 +82,16 @@ brew install codemonkey800/tap/serv-cli
 ```sh
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/codemonkey800/serv/releases/latest/download/serv-cli-installer.sh | sh
 ```
+
+**Cargo.** `cargo binstall` downloads the prebuilt binary. `cargo install` builds it, and needs only Rust, because the crate ships the compiled web UI.
+
+```sh
+cargo binstall serv-cli
+cargo install serv-cli
+```
+
+<details>
+<summary><b>Windows, Linux packages, AUR and building from source</b></summary>
 
 **PowerShell installer** (Windows). It puts `serv.exe` in `.local\bin` under your home folder.
 
@@ -70,13 +128,6 @@ yay -S serv-cli-bin
 
 **Nix.** Not in nixpkgs yet. Follow [#3](https://github.com/codemonkey800/serv/issues/3) if you want it.
 
-**Cargo.** `cargo binstall` downloads the prebuilt binary. `cargo install` builds it, and needs only Rust, because the crate ships the compiled web UI.
-
-```sh
-cargo binstall serv-cli
-cargo install serv-cli
-```
-
 **From source.** The build also compiles the web UI, so you need Rust 1.85 or newer, Node 24 and pnpm.
 
 ```sh
@@ -88,6 +139,8 @@ cargo install --path .
 Or install straight from GitHub: `cargo install --git https://github.com/codemonkey800/serv`.
 
 The Linux packages and archives are static builds for x86_64 and aarch64.
+
+</details>
 
 `ffmpeg` is optional. When it's on your `PATH`, serv adds video thumbnails and video metadata.
 
