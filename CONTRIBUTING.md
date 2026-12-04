@@ -37,7 +37,14 @@ To embed a UI you already built, run `pnpm --dir web install --frozen-lockfile &
 
 ### Working on the web UI
 
-Run serv, then start Vite's dev server against it. Vite proxies every `/__serv/` request, except the UI's own assets, to `SERV_URL`. It defaults to `http://127.0.0.1:8080`.
+`scripts/dev.sh` starts serv and Vite together, and stops both on Ctrl-C. It skips the embedded web build, since Vite serves the UI. Open the URL Vite prints.
+
+```sh
+scripts/dev.sh                  # serve the current folder on port 8080
+scripts/dev.sh ~/some/folder 9000
+```
+
+To run the two yourself, start serv, then start Vite's dev server against it. Vite proxies every `/__serv/` request, except the UI's own assets, to `SERV_URL`. It defaults to `http://127.0.0.1:8080`.
 
 ```sh
 cargo run -- -p 8080 ~/some/folder
