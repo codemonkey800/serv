@@ -645,3 +645,12 @@ Cleanup: no Docker volumes created, container removed; the 38 volumes on the hos
 Not run: cargo fmt, clippy and tests (only packaging/nix changed, no Rust files touched).
 Checked: nix 2.36.0 error output format (specified/got) at build time. No docs consulted beyond that.
 Nothing pushed. No source defect found, so nothing needs v0.1.1.
+
+### 2026-12-03 · T17 · done
+Set pr-run-mode = "plan" in dist-workspace.toml and replaced the upload-mode note in docs/releasing.md (PRs only run dist plan; set "upload" on a branch that changes dist-workspace.toml, .github/build-setup.yml or a custom job, then back to "plan" before merging).
+dist 0.34.0 installed in target/tools. `dist generate --check`: exit 0 (weak, because allow-dirty = ["ci"] skips the workflow). I did not hand-edit release.yml.
+Stronger check: temporarily removed allow-dirty, ran `dist generate --mode ci`, diffed against the committed release.yml, then restored both files. The diff held only the known `$/` to `./` patches on the 5 custom jobs and the rust-cache step, neither mode-related, so release.yml is unchanged by this task.
+`dist plan` lists the same assets as v0.1.0: 6 archives, installer .sh and .ps1, serv-cli.rb, sha256.sum, source.tar.gz and 7 checksums. Plan version is serv-cli 0.1.0.
+linux-packages.yml confirmed OK on a PR where dist built nothing: the download step has continue-on-error, the locate step sets skip=true and exits 0 when the archives are missing and the ref is not a tag, and every later step is gated on skip != 'true'. On a tag it errors, as intended. No defect.
+Checks: cargo fmt --check passed; clippy -D warnings finished clean; tests were run with SERV_SKIP_WEB_BUILD=1 and every `test result:` line I looked at was ok, but I only viewed the first ten after sorting and did not check the 306 total.
+Not verified: actionlint (no workflow file edited); dist docs for pr-run-mode values were not read, behaviour was confirmed by running dist 0.34.0.

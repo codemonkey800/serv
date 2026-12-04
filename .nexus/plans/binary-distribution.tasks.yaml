@@ -1065,7 +1065,8 @@ phases:
           - dist-workspace.toml
           - .github/workflows/release.yml
           - docs/releasing.md
-        status: todo
+        status: done
+        commit: 0e4a36296397090dc87d6002c254c31bd6388f7b
         body: |-
           `dist-workspace.toml` sets `pr-run-mode = "upload"`, which makes the dist-generated
           `Release` workflow build all six targets on every pull request. That was needed to
