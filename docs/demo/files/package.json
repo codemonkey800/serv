@@ -1,0 +1,11 @@
+{
+  "name": "photo-archive",
+  "private": true,
+  "scripts": {
+    "serve": "serv ~/Pictures --write",
+    "thumbs": "node scripts/thumbs.mjs"
+  },
+  "devDependencies": {
+    "sharp": "^0.33.4"
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "browser": {
+    "contextOptions": {
+      "viewport": { "width": 1120, "height": 630 },
+      "deviceScaleFactor": 2,
+      "colorScheme": "dark",
+      "reducedMotion": "reduce"
+    }
+  }
+}

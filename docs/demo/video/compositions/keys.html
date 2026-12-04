@@ -1,0 +1,62 @@
+<template>
+  <style>
+    @font-face {
+      font-family: "Geist Mono";
+      src: url("assets/fonts/GeistMono-Medium.woff2") format("woff2");
+      font-weight: 500;
+    }
+    #root {
+      position: absolute;
+      inset: 0;
+    }
+    /* The app's own shortcut hints (kbd: surface, strong border, mono), drawn at video size. */
+    .key {
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 812px;
+      height: 84px;
+      display: flex;
+      justify-content: center;
+    }
+    .cap {
+      min-width: 84px;
+      height: 84px;
+      padding: 0 24px;
+      border-radius: 14px;
+      border: 1.5px solid #313b52;
+      border-bottom-width: 5px;
+      background: #171d2e;
+      color: #e9edf3;
+      font: 500 40px/78px "Geist Mono", monospace;
+      text-align: center;
+      box-shadow: 0 18px 40px rgba(0, 0, 0, 0.55);
+    }
+  </style>
+  <div id="root" data-composition-id="keys" data-width="1920" data-height="1080">
+    <!-- Absolute times; each key cuts the scene behind it on the same frame. -->
+    <div id="k-enter1" class="clip key" data-start="1.15" data-duration="0.6" data-track-index="0"><div class="cap">↵</div></div>
+    <div id="k-slash" class="clip key" data-start="4.0" data-duration="0.62" data-track-index="0"><div class="cap">/</div></div>
+    <div id="k-s" class="clip key" data-start="4.65" data-duration="0.3" data-track-index="0"><div class="cap">s</div></div>
+    <div id="k-p" class="clip key" data-start="4.95" data-duration="0.3" data-track-index="0"><div class="cap">p</div></div>
+    <div id="k-i" class="clip key" data-start="5.25" data-duration="0.5" data-track-index="0"><div class="cap">i</div></div>
+    <div id="k-enter2" class="clip key" data-start="5.95" data-duration="0.6" data-track-index="0"><div class="cap">↵</div></div>
+    <div id="k-left1" class="clip key" data-start="7.15" data-duration="0.6" data-track-index="0"><div class="cap">←</div></div>
+    <div id="k-left2" class="clip key" data-start="7.85" data-duration="0.6" data-track-index="0"><div class="cap">←</div></div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+    // Each cap arrives in 0.05 s, presses down on the frame its action lands (start + 0.05), then leaves quickly.
+    document.querySelectorAll(".key").forEach((key) => {
+      const cap = key.querySelector(".cap");
+      const start = parseFloat(key.dataset.start);
+      const end = start + parseFloat(key.dataset.duration);
+      const typing = key.dataset.duration < 0.4; // s, p, i follow each other: no exit fade between them
+      tl.fromTo(cap, { opacity: 0, y: 10 }, { opacity: 1, y: 0, duration: 0.05, ease: "expo.out" }, start);
+      tl.to(cap, { y: 4, borderBottomWidth: "1.5px", duration: 0.05, ease: "power2.in" }, start + 0.05);
+      tl.to(cap, { y: 0, borderBottomWidth: "5px", duration: 0.12, ease: "power2.out" }, start + 0.1);
+      if (!typing) tl.to(cap, { opacity: 0, duration: 0.12, ease: "power2.in" }, end - 0.14);
+    });
+    window.__timelines["keys"] = tl;
+  </script>
+</template>

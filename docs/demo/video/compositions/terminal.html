@@ -1,0 +1,159 @@
+<template>
+  <style>
+    @font-face {
+      font-family: "Geist Mono";
+      src: url("assets/fonts/GeistMono-Regular.woff2") format("woff2");
+      font-weight: 400;
+    }
+    @font-face {
+      font-family: "Geist Mono";
+      src: url("assets/fonts/GeistMono-Medium.woff2") format("woff2");
+      font-weight: 500;
+    }
+    #root {
+      position: absolute;
+      inset: 0;
+    }
+    /* serv's dark tokens: surface #121726, border #1F2638, text #E9EDF3 / #8891A1, accent #5AB9FC */
+    #t-win {
+      position: absolute;
+      left: 440px;
+      top: 166px;
+      width: 1040px;
+      height: 748px;
+      border-radius: 14px;
+      border: 1px solid #263049;
+      background: #0d111b;
+      box-shadow: 0 40px 90px rgba(0, 0, 0, 0.55), 0 4px 14px rgba(0, 0, 0, 0.4);
+      overflow: hidden;
+      font-family: "Geist Mono", monospace;
+    }
+    #t-bar {
+      height: 44px;
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      padding: 0 18px;
+      background: #121726;
+      border-bottom: 1px solid #1f2638;
+    }
+    .t-dot {
+      width: 13px;
+      height: 13px;
+      border-radius: 50%;
+      background: #313b52;
+    }
+    #t-title {
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 0;
+      height: 44px;
+      line-height: 44px;
+      text-align: center;
+      font-size: 17px;
+      color: #8891a1;
+    }
+    #t-body {
+      padding: 30px 40px;
+      font-size: 23px;
+      line-height: 33px;
+      color: #e9edf3;
+      white-space: pre;
+    }
+    /* Untyped characters take no space, so the caret sits right after the typed text. */
+    .t-ch {
+      display: none;
+    }
+    #t-out {
+      opacity: 0;
+    }
+    .t-prompt {
+      color: #a78bfa;
+    }
+    .t-dim {
+      color: #8891a1;
+    }
+    #t-url {
+      position: relative;
+    }
+    #t-url-line {
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 2px;
+      height: 2px;
+      background: #5ab9fc;
+      transform-origin: left center;
+    }
+    #t-qr {
+      display: block;
+      width: 396px;
+      height: 396px;
+      margin: 14px 0 12px;
+    }
+    #t-caret {
+      display: inline-block;
+      width: 13px;
+      height: 27px;
+      margin-left: 1px;
+      vertical-align: -5px;
+      background: #e9edf3;
+    }
+  </style>
+  <div id="root" data-composition-id="terminal" data-width="1920" data-height="1080">
+    <div id="t-win">
+      <div id="t-bar">
+        <span class="t-dot"></span><span class="t-dot"></span><span class="t-dot"></span>
+      </div>
+      <div id="t-title">you@home: ~</div>
+      <div id="t-body"><div><span class="t-prompt">~ $ </span><span id="t-cmd"><span class="t-ch">s</span><span class="t-ch">e</span><span class="t-ch">r</span><span class="t-ch">v</span><span class="t-ch"> </span><span class="t-ch">~</span><span class="t-ch">/</span><span class="t-ch">P</span><span class="t-ch">i</span><span class="t-ch">c</span><span class="t-ch">t</span><span class="t-ch">u</span><span class="t-ch">r</span><span class="t-ch">e</span><span class="t-ch">s</span></span><span id="t-caret"></span></div><div id="t-out">serv v0.1.0
+<span class="t-dim">  Root:     </span>/home/you/Pictures
+<span class="t-dim">  Network:  </span><span id="t-url">http://192.168.1.117:8080<span id="t-url-line"></span></span>
+<img id="t-qr" src="assets/capture/qr.svg" alt="" /><span class="t-dim">Hit Ctrl-C to stop.</span></div></div>
+    </div>
+  </div>
+  <script>
+    // Real output, from docs/demo/capture.sh (assets/capture/banner.txt and qr.svg).
+    const tl = gsap.timeline({ paused: true });
+    const chars = gsap.utils.toArray("#t-cmd .t-ch");
+    const TYPE_AT = 0.35, TYPE_STEP = 0.05, ENTER = 1.25;
+    const LEAVE = 2.3, BACK = 10.85, END = 12;
+
+    gsap.set("#t-url-line", { scaleX: 0 });
+
+    // The caret blinks while idle and holds solid while typing (530 ms, a terminal's rate).
+    const blink = (from, to) => {
+      for (let t = from, on = true; t < to - 0.01; t += 0.53, on = !on) tl.set("#t-caret", { opacity: on ? 1 : 0 }, t);
+    };
+    blink(0, TYPE_AT);
+    tl.set("#t-caret", { opacity: 1 }, TYPE_AT);
+    chars.forEach((c, i) => tl.set(c, { display: "inline" }, TYPE_AT + i * TYPE_STEP));
+
+    // Enter: serv prints its whole banner at once and keeps the foreground, so the caret goes.
+    tl.set("#t-out", { opacity: 1 }, ENTER);
+    tl.set("#t-caret", { opacity: 0 }, ENTER);
+
+    // The URL lights up like a terminal link under the pointer, just before the browser opens it.
+    tl.to("#t-url", { color: "#5ab9fc", duration: 0.12, ease: "power2.out" }, 1.95);
+    tl.to("#t-url-line", { scaleX: 1, duration: 0.25, ease: "expo.out" }, 1.95);
+
+    // The browser grows out of the URL; the terminal falls back behind it.
+    tl.to("#t-win", { scale: 0.94, opacity: 0, filter: "blur(14px)", duration: 0.4, ease: "power3.in" }, LEAVE + 0.05);
+
+    // Out of sight: clear the session so the terminal returns to the empty prompt of frame 0.
+    tl.set(chars, { display: "none" }, BACK - 0.2);
+    tl.set("#t-out", { opacity: 0 }, BACK - 0.2);
+    tl.set("#t-url", { color: "#e9edf3" }, BACK - 0.2);
+    tl.set("#t-url-line", { scaleX: 0 }, BACK - 0.2);
+    tl.fromTo(
+      "#t-win",
+      { scale: 0.94, opacity: 0, filter: "blur(14px)" },
+      { scale: 1, opacity: 1, filter: "blur(0px)", duration: 0.5, ease: "expo.out", immediateRender: false },
+      BACK,
+    );
+    blink(BACK, END);
+
+    window.__timelines["terminal"] = tl;
+  </script>
+</template>

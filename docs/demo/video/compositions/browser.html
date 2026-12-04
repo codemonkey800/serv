@@ -1,0 +1,133 @@
+<template>
+  <style>
+    @font-face {
+      font-family: "Geist Mono";
+      src: url("assets/fonts/GeistMono-Regular.woff2") format("woff2");
+      font-weight: 400;
+    }
+    #root {
+      position: absolute;
+      inset: 0;
+    }
+    /* A plain browser frame around real 2x captures (1120x630 CSS px shown at 1600x900). */
+    #b-win {
+      position: absolute;
+      left: 160px;
+      top: 70px;
+      width: 1600px;
+      height: 940px;
+      border-radius: 14px;
+      border: 1px solid #263049;
+      background: #0a0d14;
+      box-shadow: 0 40px 90px rgba(0, 0, 0, 0.55), 0 4px 14px rgba(0, 0, 0, 0.4);
+      overflow: hidden;
+      transform-origin: 490px 285px;
+    }
+    #b-bar {
+      position: relative;
+      height: 40px;
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      padding: 0 18px;
+      background: #121726;
+      border-bottom: 1px solid #1f2638;
+    }
+    .b-dot {
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      background: #313b52;
+    }
+    #b-url {
+      position: absolute;
+      left: 50%;
+      top: 7px;
+      width: 520px;
+      margin-left: -260px;
+      height: 26px;
+      line-height: 26px;
+      border-radius: 7px;
+      background: #0a0d14;
+      text-align: center;
+      font: 15px "Geist Mono", monospace;
+      color: #b3bbc8;
+    }
+    #b-view {
+      position: absolute;
+      left: 0;
+      top: 40px;
+      width: 1600px;
+      height: 900px;
+      overflow: hidden;
+    }
+    #b-cam {
+      position: absolute;
+      inset: 0;
+      transform-origin: 800px 235px;
+    }
+    .shot {
+      position: absolute;
+      inset: 0;
+    }
+    .shot img {
+      display: block;
+      width: 1600px;
+      height: 900px;
+    }
+  </style>
+  <div id="root" data-composition-id="browser" data-width="1920" data-height="1080">
+    <div id="b-win">
+      <div id="b-bar">
+        <span class="b-dot"></span><span class="b-dot"></span><span class="b-dot"></span>
+        <div id="b-url">192.168.1.117:8080</div>
+      </div>
+      <div id="b-view">
+        <div id="b-cam">
+          <!-- Local times; this scene starts at 2.3 s. Each cut lands on the key press shown by the keys scene. -->
+          <div id="b-grid" class="clip shot" data-start="0" data-duration="1.75" data-track-index="0"><img src="assets/capture/grid.png" alt="" /></div>
+          <div id="b-s0" class="clip shot" data-start="1.75" data-duration="0.65" data-track-index="0"><img id="b-s0-img" src="assets/capture/search-0.png" alt="" /></div>
+          <div id="b-s1" class="clip shot" data-start="2.4" data-duration="0.3" data-track-index="0"><img src="assets/capture/search-1.png" alt="" /></div>
+          <div id="b-s2" class="clip shot" data-start="2.7" data-duration="0.3" data-track-index="0"><img src="assets/capture/search-2.png" alt="" /></div>
+          <div id="b-s3" class="clip shot" data-start="3.0" data-duration="0.7" data-track-index="0"><img src="assets/capture/search-3.png" alt="" /></div>
+          <div id="b-spiral" class="clip shot" data-start="3.7" data-duration="1.2" data-track-index="0"><img src="assets/capture/view-spiral.png" alt="" /></div>
+          <div id="b-seahorse" class="clip shot" data-start="4.9" data-duration="0.7" data-track-index="0"><img src="assets/capture/view-seahorse.png" alt="" /></div>
+          <div id="b-plasma" class="clip shot" data-start="5.6" data-duration="0.7" data-track-index="0"><img id="b-plasma-img" src="assets/capture/view-plasma.png" alt="" /></div>
+          <div id="b-md" class="clip shot" data-start="6.3" data-duration="0.7" data-track-index="0"><img id="b-md-img" src="assets/capture/doc-markdown.png" alt="" /></div>
+          <div id="b-code" class="clip shot" data-start="7.0" data-duration="0.7" data-track-index="0"><img id="b-code-img" src="assets/capture/doc-code.png" alt="" /></div>
+          <div id="b-pdf" class="clip shot" data-start="7.7" data-duration="1.5" data-track-index="0"><img id="b-pdf-img" src="assets/capture/doc-pdf.png" alt="" /></div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+
+    // In: the window grows out of the URL in the terminal (its transform-origin sits on that URL).
+    tl.fromTo("#b-win", { scale: 0.26, opacity: 0, filter: "blur(10px)" },
+      { scale: 1, filter: "blur(0px)", duration: 0.6, ease: "expo.out" }, 0);
+    tl.fromTo("#b-win", { opacity: 0 }, { opacity: 1, duration: 0.15, ease: "power1.out", immediateRender: false }, 0);
+
+    // `/`: the palette fades in as it does in the app, then the camera pushes in so the query reads.
+    tl.fromTo("#b-s0-img", { opacity: 0 }, { opacity: 1, duration: 0.12, ease: "power2.out" }, 1.75);
+    tl.fromTo("#b-cam", { scale: 1 }, { scale: 1.36, duration: 0.5, ease: "power2.inOut" }, 1.8);
+
+    // Enter: a match cut into the viewer, which lands slightly large and settles.
+    tl.set("#b-cam", { transformOrigin: "800px 450px" }, 3.7);
+    tl.fromTo("#b-cam", { scale: 1.05 }, { scale: 1, duration: 0.5, ease: "expo.out", immediateRender: false }, 3.7);
+
+    // Whips between viewers: out accelerating, cut at the fastest frame, in on a long tail.
+    const whip = (outImg, inImg, t) => {
+      tl.fromTo(outImg, { x: 0, filter: "blur(0px)" }, { x: -220, filter: "blur(10px)", duration: 0.16, ease: "power3.in", immediateRender: false }, t - 0.16);
+      tl.fromTo(inImg, { x: 220, filter: "blur(10px)" }, { x: 0, filter: "blur(0px)", duration: 0.36, ease: "expo.out" }, t);
+    };
+    whip("#b-plasma-img", "#b-md-img", 6.3);
+    whip("#b-md-img", "#b-code-img", 7.0);
+    whip("#b-code-img", "#b-pdf-img", 7.7);
+
+    // Out: the window folds back toward the terminal's URL.
+    tl.to("#b-win", { scale: 0.26, opacity: 0, filter: "blur(10px)", duration: 0.45, ease: "power3.in" }, 8.5);
+
+    window.__timelines["browser"] = tl;
+  </script>
+</template>

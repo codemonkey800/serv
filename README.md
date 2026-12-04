@@ -31,8 +31,8 @@ serv ~/Pictures
 ```
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/browser-grid-dark.jpg">
-  <img src="docs/images/browser-grid-light.jpg" alt="serv's file browser in grid view, showing a folder of images">
+  <source type="image/webp" srcset="docs/images/demo.webp">
+  <img src="docs/images/browser-grid-dark.jpg" alt="Demo: serv ~/Pictures prints a URL and QR code, then the browser shows a grid of thumbnails, fuzzy search opens spiral.jpg in the image viewer, and quick cuts show the Markdown, code and PDF viewers">
 </picture>
 
 serv is a Rust alternative to NPM's [`http-server`](https://github.com/http-party/http-server), which inspired it. Point it at a folder and you get a modern web UI for browsing, searching and previewing files. Every path still serves the raw file, so it works anywhere a plain static server does.
