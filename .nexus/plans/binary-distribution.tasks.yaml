@@ -847,7 +847,7 @@ phases:
           - T13
         files:
           - docs/releasing.md
-        status: todo
+        status: approved
         body: |-
           Only you can push and tag. `HOMEBREW_TAP_TOKEN` and `SCOOP_BUCKET_TOKEN` must be
           set (the first checkpoint). The other secrets stay unset for now; their jobs skip.

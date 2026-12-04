@@ -613,3 +613,6 @@ Checked:
 - A called workflow asks for more than its caller job grants (F1) — .github/workflows/release.yml:363-418 and the publish-*.yml/linux-packages.yml permissions blocks: scoop, aur and winget ask for {} and their callers grant id-token+packages. crates asks for contents: read + id-token: write at job level, and its caller grants both. linux-packages asks for contents: read, and its caller has no block, so it inherits the top-level contents: write. All OK.
 - publish-scoop still needs contents access for a gh/API call — .github/workflows/publish-scoop.yml:22-72: Nothing uses GITHUB_TOKEN apart from the public checkout. render.sh reads public release URLs, and the push uses SCOOP_BUCKET_TOKEN.
 - The regression test passes even when the behaviour is broken — tests/release_workflow.rs:50-97: Reverting to `contents: read` makes the assert fail for custom-publish-scoop. Quoted dist keys are handled by trim_matches('"').
+
+### 2026-12-03 · H3 · approved
+Approved.
