@@ -690,3 +690,61 @@ Checked:
 - build-local-artifacts gating depends on pr_run_mode at run time — .github/workflows/release.yml:96: The condition reads ci.github.pr_run_mode from the plan. This matches T17's claim that release.yml doesn't need regenerating.
 - AUR -bin template change breaks render.sh placeholders — packaging/aur/render.sh, packaging/aur/serv-cli-bin/PKGBUILD.in: options=('!debug') has no @PLACEHOLDER@. render.sh's unreplaced-placeholder guard is unaffected.
 - docs/releasing.md AUR commands disagree with what T16 ran — docs/releasing.md AUR step 3: The docs use `makepkg -f` (deps installed by the user) where T16 used `-f -d`. The difference is only dependency checking. Rendering and .SRCINFO generation match, and only PKGBUILD and .SRCINFO are committed. No defect.
+
+### 2026-12-03 · Final report
+
+Every planned task is integrated on `feat/binary-distribution`. H6 and H7 were skipped, so no winget-pkgs or nixpkgs PR was opened. Release v0.1.0 is published and verified. The Phase 2 review findings are still open (see below).
+
+Tasks, with the commit that landed each:
+- Rename the package to serv-cli (T1): done, `017154c`.
+- Prebuilt web UI mode and crate packaging (T2): done, `1561d51`.
+- mimalloc on musl, musl build and smoke scripts (T3): done, `9f9df58`.
+- dist config, release workflow and web build setup (T4): done, `5cd39eb`.
+- PR CI workflow (T5): done, `264d4e0`.
+- .deb and .rpm packages (T6): done, `f009fdf`.
+- crates.io publish job and binstall metadata (T7): done, `d663b42`.
+- AUR packages and bump job (T8): done, `b7dee7b`.
+- Scoop manifest and bump job (T9): done, `26576c7`.
+- winget manifests and bump job (T10): done, `2f41f6d`.
+- nixpkgs package.nix (T11): done, `4664492`.
+- README and release doc (T12): done, `2cc1195`.
+- Read PR runs and fix failures (T13): done, `fcb66f9`. Attempt 3 changed nothing, because its remote runs were stale.
+- Verify the v0.1.0 release (T14): done, no commit. Release run 47251492714 succeeded.
+- Fill in the nixpkgs source hash (T15): done, `20cf185`.
+- AUR and winget first-submission tests (T16): done, `0d93801`.
+- Switch PR runs to plan mode (T17): done, `0e4a362`.
+- Fix unparsed defects (R1): done, `ea1e429`.
+- Fix the Scoop permissions mismatch (R2): done, `45c7e96`.
+
+Human tasks: H1 through H5 approved. H6 and H7 skipped, which defers winget and nixpkgs to issues (`2deabf1`).
+
+Deviations:
+- The R1 `uses:` path patch in `release.yml` is hand-edited. Any future `dist generate` must re-apply it, and `allow-dirty = ["ci"]` is set so the drift check passes.
+- R2 fixed the Scoop defect in `publish-scoop.yml` (`permissions: {}`), not in `release.yml`, so no regeneration was needed.
+- The Windows perf test was skipped on Windows in `ci.yml` (`fcb66f9`), not fixed.
+- The first T16 check run failed on the flaky `upload_over_max_is_413_and_leaves_nothing` test. Reruns passed, and no code change was made.
+
+Defects reported and how each was resolved:
+- Release `startup_failure` from dist's `uses: $/.github/workflows/...` paths: fixed in R1 (`./.github/workflows/`), with a regression test. The T14 release run confirms it.
+- Scoop workflow asked for more permissions than its caller grants (phase 1 finding F1, P0): fixed in R2, with a regression test. The T14 release run confirms it.
+- Windows perf test with an invalid filename: skipped on Windows (`fcb66f9`).
+- Non-blocking T14 findings: crates.io 404 was resolved by the H4 publish; AUR 404 was resolved by the H5 push, which the record does not re-check.
+- Non-blocking T14 finding: `rpm -i` rejects the unsigned .rpm without `--nosignature`. Not recorded as fixed in the README.
+
+Unfixed review findings:
+- Phase 1 F2 (P2): the dist-update steps in `docs/releasing.md` omit the hand patch to `release.yml`.
+- Phase 1 F3 (P2): `docs/releasing.md` says to create empty tap and bucket repos, which the publish jobs may not check out.
+- Phase 1 F4 (P2): `packaging/build-musl.sh` resolves a relative outdir against the repo root.
+- Phase 1 F5 (P2): the homepage was removed from `Cargo.toml`, so the Homebrew formula has no homepage line.
+- Phase 1 suspicions with no recorded resolution: the aarch64 musl runner's container default; whether `allow-dirty` blocks future regeneration; the Scoop `fromJson` on `workflow_dispatch`; the AUR `source.tar.gz` top-level directory name; checkout with no token scope if the repo goes private.
+- Phase 2 review cycle 1 settled with no confirmed defects. Its open suspicion is that the Nix build ran only with `sandbox false`, so the sandboxed build and check phase are unproven.
+
+Not verified:
+- macOS and Windows binaries beyond `file` output.
+- The brew, Scoop, winget, PowerShell installer and Nix install paths.
+- Running the arm64 .deb or .rpm.
+
+Open questions:
+- Rebuild the nixpkgs package in a sandboxed `nixos/nix` container before opening the nixpkgs PR.
+- Phase 2 review findings are unresolved and the last recorded run state is running. Decide whether they need a remediation task.
+- The crates.io token revocation is left to the user (H4).
