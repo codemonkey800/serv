@@ -616,3 +616,23 @@ Checked:
 
 ### 2026-12-03 · H3 · approved
 Approved.
+
+### 2026-12-03 · T14 · done
+Release run: https://github.com/codemonkey800/serv/actions/runs/47251492714 (success; custom-publish-crates skipped; winget and AUR show success but no-op'd because secrets are unset). Release https://github.com/codemonkey800/serv/releases/tag/v0.1.0 is not a draft or prerelease and has every asset named in Context, plus dist-manifest.json, serv-cli.rb and source.tar.gz.sha256.
+Verified: all 6 archive SHA-256 match .sha256 and sha256.sum; smoke.sh OK on x86_64 musl and serv --version prints "serv 0.1.0"; file output for the other five binaries is correct; deb installs on debian:stable-slim and prints 0.1.0; rpm installs on fedora:latest with --nosignature and prints 0.1.0; curl shell installer on ubuntu:24.04 works, ~/.local/bin/serv prints 0.1.0; Homebrew formula and Scoop manifest URLs and hashes match the release; cargo-binstall (latest, in target/tools) installed serv 0.1.0 from the live release; gh attestation verify on the x86_64 musl archive exited 0.
+Not verified: macOS and Windows binaries (file output and the PR's CI tests only); the brew install, scoop install, winget, PowerShell installer and Nix paths; running the arm64 deb or rpm.
+Checks cargo fmt, clippy and test were not re-run: this task changed nothing and the tree is clean.
+I did not read separate docs for gh or cargo-binstall flags beyond what the commands accepted.
+
+Defects:
+
+- not blocking · README lists cargo install and cargo binstall serv-cli, but serv-cli is not on crates.io · README.md:85-90; Release job custom-publish-crates was skipped (CRATES_IO_PUBLISH not enabled)
+  GET https://crates.io/api/v1/crates/serv-cli: 404. Plain `cargo binstall serv-cli` and `cargo install serv-cli` fail until the first publish. The binstall command with --manifest-path . works against the live release. Fix: set CRATES_IO_PUBLISH and publish, or note it in the README. Not a released-asset problem.
+- not blocking · README lists yay -S serv-cli-bin, but the AUR job skipped and the packages do not exist · README.md:71-75; custom-publish-aur logs "AUR_SSH_PRIVATE_KEY is not set; skipping the AUR bump."
+  aur.archlinux.org/packages/serv-cli-bin: 404 and serv-cli: 404. Fix: add the secret and do a first AUR push, or caveat the README. The job shows success while doing nothing.
+- not blocking · rpm -i fails on rpm 6 because the package is unsigned; README only covers dnf · serv-cli-0.1.0-1.x86_64.rpm; README.md:65-68
+  fedora:latest (rpm 6.1.0): `rpm -i` gives 'package serv-cli-0.1.0-1.x86_64 does not verify: no signature', rc=1. `rpm -i --nosignature` succeeds. The README already says dnf needs --nogpgcheck; add that plain rpm needs --nosignature. Fixing it by signing the packages would need v0.1.1; a README note does not.
+- not blocking · winget not submitted (expected on first release) · custom-publish-winget; README.md:51-57
+  WINGET_TOKEN is not set; skipping. README already says it works once the first submission is merged.
+
+No commits: nothing to integrate.
