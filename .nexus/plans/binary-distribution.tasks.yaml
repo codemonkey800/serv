@@ -999,7 +999,7 @@ phases:
           - T16
         files:
           - docs/releasing.md
-        status: todo
+        status: approved
         body: |-
           Only you can create the AUR account and make the first pushes. The first push of a
           new name creates the package. `docs/releasing.md` has the full commands; the task
