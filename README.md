@@ -128,7 +128,7 @@ yay -S serv-cli-bin
 
 **Nix.** Not in nixpkgs yet. Follow [#3](https://github.com/codemonkey800/serv/issues/3) if you want it.
 
-**From source.** The build also compiles the web UI, so you need Rust 1.85 or newer, Node 24 and pnpm.
+**From source.** The build also compiles the web UI, so you need Rust 1.85 or newer, Node 26 and pnpm.
 
 ```sh
 git clone https://github.com/codemonkey800/serv

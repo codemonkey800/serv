@@ -13,7 +13,7 @@ Contributions are welcome, from bug reports to new viewers.
 ### Prerequisites
 
 - Rust 1.85 or newer
-- Node 24
+- Node 26
 - pnpm
 
 ### Build and run
