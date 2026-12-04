@@ -1024,7 +1024,7 @@ phases:
           - T16
         files:
           - docs/releasing.md
-        status: todo
+        status: skipped
         body: |-
           Only you can open the PR. The first version of a winget package is submitted by
           hand; `docs/releasing.md` has the full commands.
