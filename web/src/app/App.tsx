@@ -106,9 +106,9 @@ export function App() {
             <span>serv</span>
           </a>
           <Breadcrumbs />
+          <SearchTrigger />
           <div class="actions">
             <span class="sep hide-sm" />
-            <SearchTrigger />
             <ThemeToggle />
             <ShareMenu />
           </div>

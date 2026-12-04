@@ -69,7 +69,14 @@ a{color:inherit}
 .sep{width:1px;height:20px;background:var(--c-border);margin:0 var(--s-1)}
 .main{flex:1;min-height:0;position:relative;display:flex;flex-direction:column}
 .scroll{flex:1;overflow:auto;position:relative;scrollbar-width:thin}
-@container (max-width:640px){.hide-sm{display:none!important}}
+/* mobile header, from the mockup: brand, crumbs and search stay on the top row; the actions wrap to a full-width row below */
+@container (max-width:640px){
+  .hide-sm{display:none!important}
+  .hdr-top{padding:var(--s-2) var(--s-3);gap:var(--s-2);min-height:52px}
+  .brand{font-size:0;padding-right:0;margin-right:0;border-right:0}
+  .hdr-top .ibtn{width:var(--hit);height:var(--hit)}
+  .actions{order:5;flex-basis:100%;justify-content:space-between;overflow-x:auto;scrollbar-width:none}
+}
 /* viewer frame */
 .vframe{position:absolute;inset:0;z-index:40;background:var(--c-bg);display:flex;flex-direction:column}
 .vbar{display:flex;align-items:center;gap:var(--s-2);min-height:56px;padding:0 var(--s-4);border-bottom:1px solid var(--c-border)}

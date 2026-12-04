@@ -103,13 +103,14 @@ describe('App shell', () => {
 describe('header search trigger', () => {
   afterEach(() => resetSearch());
 
-  it('sits before the theme toggle and opens the search palette', () => {
+  it('sits in the top row between the breadcrumbs and the actions, and opens the search palette', () => {
     stub(false);
     const { container } = render(() => <App />);
     const btn = screen.getByRole('button', { name: 'Search this folder' });
     expect(btn.querySelector('kbd')).toHaveTextContent('/');
-    expect(btn.parentElement).toBe(container.querySelector('.hdr-top .actions'));
-    expect(btn.nextElementSibling).toBe(screen.getByLabelText(/^Theme:/));
+    expect(btn.parentElement).toBe(container.querySelector('.hdr-top'));
+    expect(btn.previousElementSibling).toBe(container.querySelector('.hdr-top .crumbs'));
+    expect(btn.nextElementSibling).toBe(container.querySelector('.hdr-top .actions'));
     expect(screen.queryByRole('dialog', { name: 'Search' })).toBeNull();
     btn.click();
     flush();
