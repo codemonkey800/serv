@@ -7,7 +7,9 @@ on:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Only pull requests cancel older runs. On main, a docs push would otherwise cancel the run of
+  # the code push before it and then skip every job, leaving that code untested.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -16,13 +18,83 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Works out which jobs the changed files need. A file that matches no filter (docs, dev
+  # scripts, issue templates, release-only packaging) runs nothing. A new directory that CI
+  # should cover has to be added to a filter here.
+  changes:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      test-os: ${{ steps.plan.outputs.test-os }}
+      lint: ${{ steps.plan.outputs.lint }}
+      web: ${{ steps.plan.outputs.web }}
+      crate: ${{ steps.plan.outputs.crate }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: filter
+        with:
+          filters: |
+            # A change to this file runs everything.
+            ci:
+              - '.github/workflows/ci.yml'
+            rust:
+              - 'src/**'
+              - 'tests/**'
+              - 'examples/**'
+              - 'build.rs'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+            web:
+              - 'web/**'
+            # tests/release_workflow.rs reads release.yml and the workflows it calls.
+            workflows:
+              - '.github/workflows/**'
+            crate:
+              - 'packaging/crate.sh'
+      - name: Plan the jobs
+        id: plan
+        shell: bash
+        env:
+          CI_CHANGED: ${{ steps.filter.outputs.ci }}
+          RUST: ${{ steps.filter.outputs.rust }}
+          WEB: ${{ steps.filter.outputs.web }}
+          WORKFLOWS: ${{ steps.filter.outputs.workflows }}
+          CRATE: ${{ steps.filter.outputs.crate }}
+        run: |
+          set -euo pipefail
+          any() { for v in "$@"; do [[ "$v" == true ]] && return 0; done; return 1; }
+          flag() { if any "${@:2}"; then echo "$1=true"; else echo "$1=false"; fi >> "$GITHUB_OUTPUT"; }
+
+          # Rust changes are tested on every OS. The web UI bundle and the workflow files are
+          # the same on every OS, so a change to only those is tested on Linux.
+          if any "$CI_CHANGED" "$RUST"; then
+            os='["ubuntu-latest","macos-latest","windows-latest"]'
+          elif any "$WEB" "$WORKFLOWS"; then
+            os='["ubuntu-latest"]'
+          else
+            os='[]'
+          fi
+          echo "test-os=$os" >> "$GITHUB_OUTPUT"
+
+          flag lint "$CI_CHANGED" "$RUST"
+          flag web "$CI_CHANGED" "$WEB"
+          flag crate "$CI_CHANGED" "$RUST" "$WEB" "$CRATE"
+          cat "$GITHUB_OUTPUT"
+
   test:
     name: test (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.test-os != '[]'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ fromJSON(needs.changes.outputs.test-os) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -58,6 +130,8 @@ jobs:
         run: cargo test --locked --no-fail-fast -- --skip html_change_sends_reload
 
   lint:
+    needs: changes
+    if: needs.changes.outputs.lint == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -72,6 +146,8 @@ jobs:
       - run: SERV_SKIP_WEB_BUILD=1 cargo clippy --locked --all-targets -- -D warnings
 
   web:
+    needs: changes
+    if: needs.changes.outputs.web == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -90,6 +166,8 @@ jobs:
       - run: pnpm --dir web test
 
   crate:
+    needs: changes
+    if: needs.changes.outputs.crate == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -110,3 +188,20 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Check the crates.io package (builds the UI, then builds the package without pnpm)
         run: packaging/crate.sh check
+
+  # One check that is green when every job passed or was skipped by the path filters. Make this
+  # the required check if main gets branch protection; a skipped job never reports on its own.
+  ci-ok:
+    needs: [changes, test, lint, web, crate]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail if any job failed or was cancelled
+        shell: bash
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "job results: $RESULTS"
+          for r in $RESULTS; do
+            if [[ "$r" != success && "$r" != skipped ]]; then exit 1; fi
+          done

@@ -58,7 +58,7 @@ The proxy rewrites `Host` but keeps the browser's `Origin`, so write routes refu
 
 ### Checks
 
-Run these before you open a pull request. CI runs the same checks on every pull request and push to `main`, on Linux, macOS and Windows.
+Run these before you open a pull request. CI runs the same checks on pull requests and pushes to `main`, on Linux, macOS and Windows. It runs only the jobs the changed files need, so a change to docs alone runs none of them.
 
 ```sh
 cargo fmt --check
