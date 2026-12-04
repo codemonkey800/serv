@@ -51,18 +51,11 @@ jobs:
         shell: bash
         run: echo "SERV_WEB_PREBUILT=1" >> "$GITHUB_ENV"
       # html_change_sends_reload (tests/livereload.rs) already fails on main, so it is skipped here.
-      # big_folder_listing_is_complete_ordered_and_filtered (tests/perf.rs) creates a file named
-      # `<b>&.txt`, which Windows rejects (os error 123). It fails only there, so it is skipped on Windows.
+      # Tests that can't run on Windows are marked `ignore` in the test files, with the reason.
+      # --no-fail-fast runs every test binary, so one failure doesn't hide the rest.
       - name: Test
         shell: bash
-        env:
-          OS_NAME: ${{ runner.os }}
-        run: |
-          skips=(--skip html_change_sends_reload)
-          if [ "$OS_NAME" = Windows ]; then
-            skips+=(--skip big_folder_listing_is_complete_ordered_and_filtered)
-          fi
-          cargo test --locked -- "${skips[@]}"
+        run: cargo test --locked --no-fail-fast -- --skip html_change_sends_reload
 
   lint:
     runs-on: ubuntu-latest

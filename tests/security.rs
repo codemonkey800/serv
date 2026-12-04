@@ -430,15 +430,20 @@ async fn follow_flag_still_refuses_dot_dot() {
     let fx = fixture(|c| c.follow_external_symlinks = true).await;
     let failures = read_attacks(&fx, &traversal_payloads(&fx.outer), true).await;
     assert!(failures.is_empty(), "{failures:#?}");
-    // The flag does what it says for symlinks, and only for symlinks.
-    let res = get(&fx, "/esc_file").await;
-    assert_eq!(res.status, 200);
-    assert!(res.leaks());
-    let res = get(&fx, "/esc_dir/secret.txt").await;
-    assert_eq!(res.status, 200);
+    // The flag does what it says for symlinks, and only for symlinks. The fixture only creates
+    // symlinks on Unix, so these two checks have nothing to follow on Windows.
+    #[cfg(unix)]
+    {
+        let res = get(&fx, "/esc_file").await;
+        assert_eq!(res.status, 200);
+        assert!(res.leaks());
+        let res = get(&fx, "/esc_dir/secret.txt").await;
+        assert_eq!(res.status, 200);
+    }
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "the fixture creates symlinks only on Unix")]
 async fn escaping_symlinks_are_hidden_from_listings_search_and_downloads() {
     let fx = fixture(|_| {}).await;
     let list: Value =
@@ -587,6 +592,7 @@ async fn write_attacks(fx: &Fx) -> Vec<String> {
         );
     }
 
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut names = bad_names(&fx.outer);
     for n in &names {
         check(
@@ -600,7 +606,9 @@ async fn write_attacks(fx: &Fx) -> Vec<String> {
             &mut failures,
         );
     }
-    // Upload names may hold `/` for subfolders, so links in them are attacks too.
+    // Upload names may hold `/` for subfolders, so links in them are attacks too. Without the
+    // Unix-only fixture symlinks these are ordinary uploads, so they are only attacks on Unix.
+    #[cfg(unix)]
     names.extend(
         [
             "esc_dir/pwn",
@@ -639,22 +647,26 @@ async fn writes_never_leave_the_root() {
         );
         assert!(fx.root.join("ok.txt").exists(), "ok.txt was moved");
 
-        // Deleting an escaping folder link removes the link, never what it points at.
-        let res = post_json(
-            &fx,
-            "delete",
-            &json!({"path": "/esc_dir", "recursive": true}),
-        )
-        .await;
-        assert_eq!(res.status, 200, "follow={follow}");
-        assert!(!fx.root.join("esc_dir").exists());
-        let res = post_json(&fx, "delete", &json!({"path": "/esc_file"})).await;
-        assert_eq!(res.status, 200, "follow={follow}");
-        assert_eq!(
-            snapshot_outside(&fx.outer),
-            before,
-            "follow={follow}: outside changed"
-        );
+        // Deleting an escaping folder link removes the link, never what it points at. The links
+        // exist only on Unix.
+        #[cfg(unix)]
+        {
+            let res = post_json(
+                &fx,
+                "delete",
+                &json!({"path": "/esc_dir", "recursive": true}),
+            )
+            .await;
+            assert_eq!(res.status, 200, "follow={follow}");
+            assert!(!fx.root.join("esc_dir").exists());
+            let res = post_json(&fx, "delete", &json!({"path": "/esc_file"})).await;
+            assert_eq!(res.status, 200, "follow={follow}");
+            assert_eq!(
+                snapshot_outside(&fx.outer),
+                before,
+                "follow={follow}: outside changed"
+            );
+        }
     }
 }
 
@@ -1236,6 +1248,10 @@ fn assert_json_escaped(res: &Raw, what: &str) {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    windows,
+    ignore = "the test file names contain characters Windows rejects (os error 123)"
+)]
 async fn script_file_names_are_escaped_in_json() {
     let fx = fixture(|c| c.write = true).await;
     write(&fx.root.join(XSS_NAME), b"x");

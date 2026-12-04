@@ -9,6 +9,10 @@ const FILES: usize = 5000;
 const DIRS: usize = 300;
 
 #[tokio::test]
+#[cfg_attr(
+    windows,
+    ignore = "the test file `<b>&.txt` is an invalid file name on Windows (os error 123)"
+)]
 async fn big_folder_listing_is_complete_ordered_and_filtered() {
     let srv = common::spawn(|_| {}).await;
     let outside = tempfile::tempdir().unwrap();
