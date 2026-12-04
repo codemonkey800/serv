@@ -910,7 +910,8 @@ phases:
           - H3
         files:
           - packaging/nix/
-        status: todo
+        status: done
+        commit: 20cf1852d2c30ecac1efa018f521974d4f00b7e6
         body: |-
           `packaging/nix/package.nix` builds serv for nixpkgs. Its `src` fetches tag `v0.1.0`
           from `github.com/codemonkey800/serv`, and its `hash` is still `lib.fakeHash` because

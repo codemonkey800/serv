@@ -636,3 +636,12 @@ Defects:
   WINGET_TOKEN is not set; skipping. README already says it works once the first submission is merged.
 
 No commits: nothing to integrate.
+
+### 2026-12-03 · T15 · done
+Hashes: src sha256-LO0PNII7lMNrn2QeM5I4l6D6VLL/Vka0q3m7tCrrhfI= (new); cargoHash sha256-z1i0hHtXcyb4Fp2U8fUYoIHKeg0gob06b8nfn7Xg1cI= (unchanged, valid); pnpmDeps sha256-57aWTScbYfYKrqX6NHPXL9QcFm+2L4QpbXV7lTNyWGo= (unchanged, valid).
+nixpkgs-unstable rev 478c8314389ef60a6286b825d8ab363ab62f73bd (tarball from channels.nixos.org git-revision). Image nixos/nix:2.36.0 (digest sha256:746280551ddc1c72177d1a597c05eacac86dfaa18d5d649bf86411278bcd5470). Build time 148 s (nix-build -A serv-cli --option sandbox false, includes the check phase).
+Verified: result/bin/serv --version prints "serv 0.1.0" (versionCheckHook passed). A served temp dir returned /__serv/assets/index.html containing /__serv/assets/immutable/. nixfmt 1.5.0 (nix-shell -p nixfmt) made no changes. README "Before submitting" section rewritten; Submit steps unchanged.
+Cleanup: no Docker volumes created, container removed; the 38 volumes on the host were already there.
+Not run: cargo fmt, clippy and tests (only packaging/nix changed, no Rust files touched).
+Checked: nix 2.36.0 error output format (specified/got) at build time. No docs consulted beyond that.
+Nothing pushed. No source defect found, so nothing needs v0.1.1.
