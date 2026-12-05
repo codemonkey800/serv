@@ -2,7 +2,7 @@
 
 Status: proposed, not built. This is the design asked for in [#4](https://github.com/codemonkey800/serv/issues/4). The access-control issues ([#11](https://github.com/codemonkey800/serv/issues/11) to [#16](https://github.com/codemonkey800/serv/issues/16)) implement it.
 
-serv has one shared login and one `--write` switch today. This design replaces both with a single model: **rules** that say **who** may do **which operations** under **which folder**. Every existing command keeps its current behavior.
+serv has one shared login and one `--write` switch today. This design replaces both with a single model: **rules** that say **who** may do **which operations** under **which folder**. Existing commands keep their current behavior, with two small exceptions listed under [Existing commands](#existing-commands).
 
 ## Contents
 
@@ -15,6 +15,7 @@ serv has one shared login and one `--write` switch today. This design replaces b
 - [Paths and symlinks](#paths-and-symlinks)
 - [What each route checks](#what-each-route-checks)
 - [Operations that span rules](#operations-that-span-rules)
+- [What the model protects against](#what-the-model-protects-against)
 - [Flags](#flags)
 - [Config file](#config-file)
 - [Startup checks](#startup-checks)
@@ -44,7 +45,7 @@ serv has one shared login and one `--write` switch today. This design replaces b
 | `rename` | Rename an entry in place, and move it between folders that share a rule. |
 | `delete` | Delete an entry. Also needed, with `upload`, to replace an existing file. |
 
-- **Operations are independent.** `upload` without `read` is a valid drop box where people can't see what others sent.
+- **Operations are independent.** `upload` without `read` is a valid drop box where people can't see what others sent. For now it works through the API only, not the browser UI. See [Config file](#config-file).
 - **Shorthands** in flags and config: `write` is the four write operations, `all` is all five.
 - **Search and archives are `read`, not separate operations.** They expose nothing `read` doesn't. If they need an off switch for cost reasons, that is a feature flag like `--no-thumbs`, not a permission.
 - **Later features reuse these five.** See the mapping under [What each route checks](#what-each-route-checks).
@@ -58,7 +59,7 @@ serv has one shared login and one `--write` switch today. This design replaces b
 | `<name>` | That one user. |
 
 - **No groups.** `users` is the only group. See [open question 5](#open-questions).
-- **Usernames** can't be empty, can't contain `:` (basic auth can't carry it), and can't be `anyone` or `users`.
+- **Usernames** can't be empty, can't contain `:` (basic auth can't carry it), and can't be `anyone` or `users`. Both names are valid today, so this is one of the two [compatibility exceptions](#existing-commands).
 
 ## Rules
 
@@ -116,14 +117,14 @@ Every stored user is compared, in constant time, so timing doesn't reveal which 
 
 ### The gate
 
-- **If no rule grants `anyone` anything**, every anonymous request gets 401, including `/__serv/` assets. This is exactly today's behavior with `--username`.
-- **Otherwise** anonymous requests go through and are checked per path. The UI shell, its assets, `/__serv/api/info` and the sign-in URL need no permission.
+- **If no rule grants `anyone` anything**, every anonymous request gets 401, including `/__serv/` assets. This is exactly today's behavior with `--username`. A setup with no users and no `anyone` grant can't start, so this 401 always has a login behind it ([startup checks](#startup-checks)).
+- **Otherwise** anonymous requests go through and are checked per path. The UI's static assets, `/__serv/api/info` and the sign-in URL need no permission. The folder page itself is checked like any other path.
 
 ### When a check fails
 
 | Caller | Response |
 | --- | --- |
-| Anonymous, and at least one user is defined | 401 `unauthorized` with `WWW-Authenticate: Basic realm="serv"`, so browsers prompt and scripts know to send credentials. |
+| Anonymous, and at least one user is defined | 401 `unauthorized` with `WWW-Authenticate: Basic realm="serv"`, so browsers prompt and scripts know to send credentials. Background requests from the UI may get it without the challenge ([open question 13](#open-questions)). |
 | Anonymous, and no users are defined | 403 `forbidden`. |
 | Signed in | 403 `forbidden`, with a message naming the operation and folder. |
 
@@ -134,7 +135,7 @@ The check uses the path, not what is on disk, so a refusal doesn't reveal whethe
 Browsers only send basic credentials after a 401. With anonymous read, a visitor never gets one, so the UI needs a sign-in link.
 
 - **`GET /__serv?login&next=<path>`** returns 401 until the request carries valid credentials, then 303 to `next`.
-- **`next`** must be a local path: one leading `/`, no `//`, no backslash. Anything else redirects to `/`.
+- **`next`** is percent-decoded first, then must be a local path: one leading `/`, no `//`, no backslash, no control characters. Anything else redirects to `/`. Browsers drop tabs and newlines from URLs, so without this `/%09/evil.example` would become `//evil.example`.
 - **The URL sits at root depth on purpose.** Browsers reuse basic credentials without being asked only for paths at or below the folder of the URL that was challenged. A challenge at `/__serv/api/login` would cover `/__serv/api/` only, and file requests would stay anonymous. A challenge at `/__serv` covers the whole origin. This must be confirmed in Chrome, Firefox and Safari before the UI is built ([open question 3](#open-questions)).
 - **No sign-out.** Basic auth has no reliable one. The UI shows who is signed in and nothing more.
 
@@ -162,17 +163,20 @@ flowchart TD
 
 A request is checked twice: once against the path as asked, and once against where it really lands. Both must pass. This is what dufs does.
 
+`path` in the config and `DIR` in flags are relative to the served root. `/people/bob` means `<root>/people/bob`.
+
 | Topic | Decision |
 | --- | --- |
-| Rule folders | Canonicalized at startup. Each must be an existing folder inside the root. A typo stops serv instead of leaving a folder under its parent's rule. |
+| Rule folders | Canonicalized at startup. Each must be an existing folder inside the root, with no symlink in any component of the path as written. A typo stops serv instead of leaving a folder under its parent's rule. A rule written through a link would only ever apply at the target, never through the path the admin wrote. |
 | Path as asked | The decoded segments, checked before the filesystem is touched. |
 | Real location | The canonical path from `safe_path::resolve`, relative to the canonical root. This also covers case-insensitive filesystems, where `/PRIVATE` and `/private` are one folder. |
-| Symlink inside the root | The link's path and its target must both allow the operation. A link from a public folder into a private one doesn't open it. |
+| Symlink inside the root | The link's path and its target must both allow the operation. A link from a public folder into a private one doesn't open it. Delete and rename are the exception: they act on the link itself, so they are checked against the folder holding the link, not its target. |
 | Symlink leaving the root | With `--follow-external-symlinks`, only the link's path is checked. The target has no path inside the root. |
 | Missing path | Checked through its deepest existing ancestor, so a 404 never reveals what exists inside a folder the caller can't read. |
 | New entry | Checked against the canonical parent folder plus the new name. Writes never follow links out of the root, as today. |
-| Names in listings and search | A name shows when the caller has `read` on the folder holding it. Opening it then needs both checks. |
-| Walkers that follow links | Folder download follows links inside the root. Each followed link is checked against its target. |
+| Files opened in place of the one asked | `index.html`, the `-e` extension, a `.br` or `.gz` sibling, sidecar subtitles, the `--spa` file and `404.html` are each checked at their own real location. If that check fails, serv acts as if the file weren't there. |
+| Names in listings and search | A name shows when the caller has `read` on the folder holding it. A symlink shows only when the caller can also read its target. Opening it then needs both checks. |
+| Read filters | Every read filter (child folders in `list`, search hits, the `size` and `download` subtrees) is evaluated at the real location. A walker tracks the canonical base of each link it follows. With `/pub/link` pointing at `/shared`, `/pub/link/private` is checked as `/shared/private`. |
 | Hard links | Can't be detected. A hard link in a public folder exposes the file. |
 | Rules on files | Not supported. Rules are per folder ([open question 7](#open-questions)). |
 
@@ -183,23 +187,26 @@ A request is checked twice: once against the path as asked, and once against whe
 | Route | Needs |
 | --- | --- |
 | `GET`, `HEAD` on a file | `read`. |
-| Folder page, `index.html`, `?view`, `?browse` | `read` on the folder. A 401 here is what makes a shared private link prompt for sign-in. |
-| `--spa` file, `404.html` | `read` on that file, else the built-in 404. |
+| Folder page, `index.html`, `?view`, `?browse` | `read` on the folder. `index.html` also needs `read` at its own real location. A 401 here is what makes a shared private link prompt for sign-in. |
+| `-e` extension, `.br` or `.gz` sibling | `read` at that file's real location, else the file asked for is served as if the other weren't there. |
+| `--spa` file, `404.html` | `read` at that file's real location, else the built-in 404. |
 | `-P` proxy fallback | `read` on the path as asked. |
-| `list` | `read` on the folder. Child folders the caller can't read are left out. |
-| `search` | `read` on the scope folder. Hits the caller can't read are dropped at query time. The index stays shared. |
+| `list` | `read` on the folder. Child folders and links whose target the caller can't read are left out, judged at their real location. `parent` is `null` when the caller can't read the parent folder. |
+| `search` | Never refused for its scope. Returns only the hits the caller can read, judged at their real location. A link hit is judged at the target the index recorded. When the caller can't read the scope folder, the answer comes from the rule table and the path as asked, without touching the disk, so it doesn't reveal whether the folder exists. The index stays shared. |
 | `size` | `read`. Subtrees the caller can't read are skipped. The 30-second cache is keyed by caller as well as path. |
-| `download` | `read`. Subtrees the caller can't read are skipped. |
-| `meta`, `thumb`, `subtitles`, `vtt`, `zip/list`, `zip/entry` | `read` on the file. The thumbnail cache stays shared, since the check runs first. |
-| `livereload` events | Each subscriber only gets changes under folders it can read. |
-| `fs/upload` | `upload` on the target folder. `mkdir` on each folder it has to create. `delete` too when `overwrite=1` replaces a file. |
+| `download` | `read`. Subtrees the caller can't read are skipped, judged at their real location. |
+| `meta`, `thumb`, `subtitles`, `vtt`, `zip/list`, `zip/entry` | `read` on the file. Sidecar subtitles also need `read` at their own real location. The thumbnail cache stays shared, since the check runs first. |
+| `livereload` events | Each subscriber only gets changes under folders it can read. The filter sees every path in a debounced batch, not just the last. |
+| `fs/upload` | `upload` on the target folder. `mkdir` on each folder it has to create. `overwrite=1` is treated as off when the caller lacks `delete`, so an existing file gives 409 instead of being replaced. |
 | `fs/mkdir` | `mkdir` on the parent folder. |
-| `fs/rename` | `rename` on the entry and on the folder holding it. |
-| `fs/delete` | `delete` on the entry and on the folder holding it. See [recursive delete](#operations-that-span-rules). |
+| `fs/rename` | `rename` on the entry and on the folder holding it. For a symlink, the entry is the link. See [folders with rules](#operations-that-span-rules). |
+| `fs/delete` | `delete` on the entry and on the folder holding it. For a symlink, the entry is the link. See [folders with rules](#operations-that-span-rules). |
 | `info`, `/__serv/assets/*`, `livereload.js`, `/__serv?login` | Nothing beyond the gate. |
 
-- **A hidden folder can still hold a visible one.** If `/a` grants nothing and `/a/b` grants `read`, `/a` is left out of listings but `/a/b/` works by URL.
-- **Caching.** When any user is defined, file responses with `-c` send `private` in `Cache-Control`, so a shared cache can't hand one user's file to another.
+- **A hidden folder can still hold a visible one.** If `/a` grants nothing and `/a/b` grants `read`, `/a` is left out of listings but `/a/b/` works by URL. The listing of `/a/b/` sends `parent: null`, so the UI shows no link up into `/a`.
+- **Caching.** With `-c`, responses to requests that carried credentials send `private` in `Cache-Control`. RFC 9111 section 3.5 already stops a shared cache from reusing them, because serv never sends `public` or `s-maxage`. `private` makes that explicit. Anonymous responses are unchanged, so shared caches can still keep public files.
+- **Background requests can prompt.** A same-origin `fetch` or image request that gets a 401 with a Basic challenge makes the browser show its login dialog. The listing and search filters above keep the UI from asking for what the caller can't read. [Open question 13](#open-questions) covers the rest.
+- **Overwrite is decided up front.** `delete` is checked before the body arrives, but the replace happens once the upload is written. Treating `overwrite=1` as off keeps the atomic no-replace path for callers without `delete`.
 
 ### Planned features
 
@@ -212,16 +219,41 @@ A request is checked twice: once against the path as asked, and once against whe
 | Read-only WebDAV ([#46](https://github.com/codemonkey800/serv/issues/46)) | `PROPFIND`, `GET`, `HEAD`: `read`, with the same listing filter. |
 | Read-write WebDAV | `PUT`: as upload. `MKCOL`: `mkdir`. `DELETE`: as delete. `MOVE`: as move. `COPY`: `read` at the source, `upload` or `mkdir` at the destination. |
 
+- **WebDAV sign-in.** Most WebDAV clients send credentials only after a challenge. At a root anyone can read they never get one, and the listing filter hides private folders from them, so a signed-in user can't reach their folders. See [open question 14](#open-questions).
+
 ## Operations that span rules
 
 | Operation | Rule |
 | --- | --- |
-| Recursive delete | The caller needs `delete` in every rule inside the folder. If one refuses, nothing is deleted and the response is 403. This is a lookup in the rule table, not a walk of the disk. |
-| Rename or move a folder that has a rule at or below it | Always refused with 403, for every user. Rules are bound to paths, so moving the folder would silently drop its protection. |
+| Delete, rename or move a folder that has a rule at or below it | Always refused with 403, for every user, and nothing is changed. Rules are bound to paths. Moving the folder would silently drop its protection. Deleting it would make the next start fail its [startup check](#startup-checks), and a later rename into that name would put other content under the old rule. This is a lookup in the rule table, not a walk of the disk. |
+| Delete a folder with no rule inside | `delete`, as for a file. The whole subtree is under one rule. |
 | Move within one rule | `rename`. |
 | Move between two rules | `read` and `delete` at the source. `upload` at the destination for a file, `mkdir` and `upload` for a folder. |
 
 A move between rules changes who can see the entry, so it is treated as what it amounts to: a copy followed by a delete.
+
+## What the model protects against
+
+Rules decide who may do what through serv. They don't make a file safe to open.
+
+| Threat | Covered | How |
+| --- | --- | --- |
+| A caller reads, lists or changes what no rule grants them | Yes | One check on every route, against the path as asked and the real location. |
+| A caller learns what exists in a folder they can't read | Mostly | Checks use the path, and a missing path is checked through its deepest ancestor. A refusal still shows that a rule covers the path, and a drop box answers 409 for a taken name. |
+| Another site makes a visitor's browser write | Yes | Write guards 2 to 4, as today. |
+| Hard links | No | See [Paths and symlinks](#paths-and-symlinks). |
+| Files outside the root with `--follow-external-symlinks` | No | Only the link's path is checked. |
+| Uploaded active content | No, until [open question 12](#open-questions) is built | See below. |
+| Password guessing | No | See [open question 10](#open-questions). |
+| Credentials on the wire | No | Basic auth sends the password with every request. Beyond the local network, put serv behind a reverse proxy with TLS. |
+
+### Uploaded active content
+
+- **Raw files share the UI's origin.** They are served with no Content-Security-Policy. Only the UI shell gets one.
+- **A folder page can serve a page on its own.** A full page load of `/dir/` serves an uploaded `index.html`.
+- **Only the viewer is sandboxed.** The HTML viewer frames a page with `sandbox`, but the raw URL isn't.
+- **Today this gains an attacker nothing.** Everyone with access has the same rights.
+- **With rules it does.** A caller who only holds `upload`, such as a drop box visitor, can plant a page that runs with the basic credentials of whoever opens it. Its API calls are same-origin, so they pass write guards 2 and 3, and guard 4 doesn't apply to a signed-in request.
 
 ## Flags
 
@@ -239,7 +271,7 @@ Flags cover one shape: every user has the same rights, visitors may get read acc
 | `--anonymous[=DIR]` | Lets visitors who aren't signed in read, everywhere or only under `DIR`. Needs at least one user. | [#16](https://github.com/codemonkey800/serv/issues/16) |
 | `--unsafe-open-write` | Unchanged in spirit. See [startup checks](#startup-checks). | |
 
-Optional values need `=`, like `--cors`, so `serv --allow-upload inbox` serves `inbox`.
+Optional values need `=`, like `--cors`, so `serv --allow-upload inbox` serves `inbox`. `DIR` is relative to the served root.
 
 ### How flags become rules
 
@@ -247,9 +279,9 @@ The flags grant to a **default group**: `anyone` when no users are defined, `use
 
 1. The `/` rule gives the default group `read`, plus `--write` and every `--allow-*` given without a folder.
 2. `--anonymous` adds `anyone = read` to the `/` rule.
-3. Each folder named by a flag gets its own rule, shallowest first. It starts as a copy of the closest rule above it, then adds what the flag grants.
+3. Each folder named by a flag gets its own rule, shallowest first. It starts as a copy of the closest flag-built rule above it, then adds what the flag grants.
 
-A flag given with a folder grants nothing at `/`.
+A flag given with a folder grants nothing at `/`. It can't be used together with config rules ([Config file](#config-file)).
 
 ### Existing commands
 
@@ -259,6 +291,11 @@ A flag given with a folder grants nothing at `/`.
 | `serv --write` | `/`: anyone = all | None. |
 | `serv --username u --password p` | `/`: users = read | None. `anyone` holds nothing, so the gate sends 401 on every route. |
 | `serv --username u --password p --write` | `/`: users = all | None. |
+
+Two things do change for existing setups:
+
+- **`Cache-Control` with a login and `-c`.** `serv --username u --password p -c 3600` sends `private, max-age=3600` instead of `max-age=3600`, because every request carries credentials. See [caching](#todays-routes).
+- **Reserved usernames.** `--username anyone` and `--username users` work today and stop serv after this change.
 
 ### New commands
 
@@ -292,20 +329,28 @@ allow = { anyone = "read", alice = "all" }
 
 # Each person's own folder. Nobody else gets in, visitors included.
 [[access]]
-path = "/home/bob"
+path = "/people/bob"
 allow = { bob = "all", alice = "all" }
 
-# A blind drop box: anyone can add files, only Alice sees them.
+# A blind drop box: anyone can add files through the API, only Alice sees them.
 [[access]]
 path = "/drop"
 allow = { anyone = "upload", alice = "all" }
 ```
 
+- **`path`** is relative to the served root, like `DIR` in flags.
 - **A grant** is one operation, a list of them, or `write` or `all`.
 - **Users** from `--auth`, `--auth-file` and the file are combined. A name defined twice is an error.
 - **Flags and rules on the same folder are an error.** If the file has a rule for `/`, then `--write`, `--allow-*` or `--anonymous` aimed at `/` stops serv with a message naming both. Silent precedence either way would hide a grant.
-- **Flags and rules on different folders combine.** The flags build their rules first, as above.
-- **A drop box still answers 409** when a name is taken, so an uploader without `read` can learn that a name exists.
+- **A flag with a folder can't be used with config rules.** `--allow-*=DIR` or `--anonymous=DIR` stops serv when the file has any `access` rule. A flag folder starts as a copy of the rule above it, so it could replace a stricter config rule for its subtree. With `/vault` locked to Alice, `--allow-upload=vault/in` would open `/vault/in` to every signed-in user. Write the rule in the file instead.
+- **Flags without a folder and config rules combine.** When the file has no rule for `/`, the flags build it, and the file's rules sit below it, each complete on its own.
+
+### The drop box
+
+- **It works through the API only, for now.** Uploads go through `fs/upload`, and later `curl -T` ([#22](https://github.com/codemonkey800/serv/issues/22)). The browser UI can't use it: the folder page and `list` need `read`, so a visitor who opens `/drop/` gets a 401 and a login prompt. See [open question 11](#open-questions).
+- **It needs `--unsafe-open-write` on the default `0.0.0.0`.** It grants `anyone` a write operation ([startup checks](#startup-checks)).
+- **It needs an IP address or `localhost` in the URL.** Write guard 4 applies to every anonymous write, so a drop box reached by hostname always fails ([write guards](#write-guards)).
+- **It still answers 409** when a name is taken, so an uploader without `read` can learn that a name exists.
 
 ## Startup checks
 
@@ -314,11 +359,15 @@ serv refuses to start when:
 | Condition | Reason |
 | --- | --- |
 | A rule's folder is missing, isn't a folder, or is outside the root | Likely a typo that would leave the real folder unprotected. |
+| A rule's path has a symlink in any component | The rule would apply at the link's target, never through the path the admin wrote. |
 | A rule names a user that isn't defined | Same. |
 | Two rules resolve to the same folder | Ambiguous. |
+| `--write`, `--allow-*` or `--anonymous` is aimed at `/` and the config file has a rule for `/` | Silent precedence would hide a grant. |
+| A flag is given with `=DIR` and the config file has any `access` rule | The flag's rule copies the one above it and could replace a stricter config rule. |
 | A username is empty, contains `:`, is reserved, or is defined twice | |
 | `--anonymous` without any user | It would do nothing. |
-| Any rule grants `anyone` a write operation on a non-loopback address, without `--unsafe-open-write` | Today's `--write` check, widened to the model. |
+| No user is defined and no rule grants `anyone` anything | Nobody could get in. |
+| Any rule grants `anyone` a write operation on a non-loopback address, without `--unsafe-open-write` | Today's `--write` check, widened to the model. Config rules count, so the drop box example needs it. |
 
 ## API changes
 
@@ -342,6 +391,8 @@ serv refuses to start when:
 ```
 
 - **`can`** is new: the caller's operations in this folder. The UI shows upload, new folder, rename and delete from it. Viewers use the parent folder's listing.
+- **`parent`** is `null` at the root, as today, and now also when the caller can't read the parent folder. The UI never links to a page that would prompt.
+- **`entries`** leaves out child folders and links whose target the caller can't read.
 - **`writable`** stays, as "any write operation in `can`".
 - **Permissions vary by folder**, which is why they live on the listing and not on `info`.
 - **The server is the authority.** A hidden button is a courtesy. A folder that has its own rule can still refuse a rename the listing suggested.
@@ -359,7 +410,7 @@ serv refuses to start when:
 The four guards in [`api.md`](api.md) stay, in the same order, with two changes.
 
 - **Guard 1** was "`--write` is on". It becomes "some rule grants a write operation", followed by the permission check for this caller and path.
-- **Guard 4**, the DNS rebinding check, applied "without `--username`". It now applies to every anonymous request. A signed-in request is safe, because browsers bind basic credentials to the hostname.
+- **Guard 4**, the DNS rebinding check, applied "without `--username`". It now applies to every anonymous request, so an anonymous write needs an IP address or `localhost` in the URL. A signed-in request is safe, because browsers bind basic credentials to the hostname.
 
 ## Where the code goes
 
@@ -367,15 +418,21 @@ The four guards in [`api.md`](api.md) stay, in the same order, with two changes.
 | --- | --- |
 | `src/access/mod.rs` (new) | `Op` as a bit set, `Caller` (anonymous or a user), `Rule`, `Access`. `Access::can(caller, rel, op)` and `Access::rules_under(rel)`. Building rules from flags and config. Unit tests for every row of the flag tables above. |
 | `src/config.rs` | Users, the new flags, and the startup checks. `has_auth()` becomes "any user is defined". |
-| `src/layers/mod.rs` | The auth layer checks every user, applies the gate, and puts the `Caller` in the request extensions. The request log can print the name. |
+| `src/layers/mod.rs` | The auth layer checks every user, applies the gate, and puts the `Caller` in the request extensions. The log layer is outermost and prints before the auth layer runs, so it can't read those. The auth layer also records the caller in a response extension, and the log line is written after the inner layers return. |
 | `src/state.rs` | `AppState` holds `Arc<Access>`, built once the root is canonical. |
-| `src/safe_path.rs` | `Resolved` gains the canonical root-relative path, `None` when the target is outside the root. |
-| `src/api/mod.rs` | One `authorize(state, caller, resolved, op)` helper that runs both path checks and builds the 401 or 403. The `/__serv?login` route. |
-| `src/api/*.rs`, `src/files/mod.rs`, `src/fallback.rs` | Each handler calls `authorize` with its row from the table above. |
-| `src/api/list.rs`, `src/search/mod.rs`, `src/archive/download.rs`, `src/livereload/mod.rs` | The read filters. |
-| `src/write/mod.rs`, `src/api/fs.rs` | Per-operation checks, the recursive delete rule, and the pinned-folder rule. |
+| `src/safe_path.rs` | `Resolved` gains the canonical root-relative path, `None` when the target is outside the root. The not-found result carries the deepest existing ancestor's canonical root-relative path. |
+| `src/api/mod.rs` | One `authorize(state, caller, target, op)` helper that runs both path checks and builds the 401 or 403. `target` is a `Resolved` or a not-found result, so a missing path is checked through its ancestor. The `/__serv?login` route. |
+| `src/api/*.rs`, `src/files/mod.rs`, `src/fallback.rs` | Each handler calls `authorize` with its row from the table above. Every file opened in place of the one asked gets its own check. `pick_sibling` canonicalizes a `.br` or `.gz` sibling itself, without `safe_path::resolve`, so it needs one too. |
+| `src/api/list.rs`, `src/archive/download.rs` | The read filters, at the real location. The download walker tracks the canonical base of each link it follows. |
+| `src/search/mod.rs` | The search and size filters. `build_index` records each link's real location, so the filter can run at query time. |
+| `src/livereload/mod.rs` | The per-subscriber filter. `classify` keeps only the last path of a debounced batch, so the change must carry the whole batch. |
+| `src/write/mod.rs`, `src/api/fs.rs` | Per-operation checks, the pinned-folder rule, and `overwrite=1` falling back to no-replace without `delete`. |
+| `src/banner.rs` | Its write and auth warnings assume one `--write` switch and one login. It prints the effective rule table at startup instead. |
 | `web/src` | `can` drives the write buttons. A "Sign in" link and the signed-in name in the header. |
-| `tests/access.rs` (new), `tests/security.rs` | One test per row of the route table, plus symlink, case and missing-path cases. The existing auth and write suites must pass unchanged, which pins compatibility. |
+| `web/src/api/types.ts` | `user` and `signIn` on `info`, `can` on the listing, and a `parent` that can be `null` below the root. |
+| `docs/api.md` | The new fields, the wider meaning of the error codes, guards 1 and 4, the listing and search filters, and `overwrite=1` without `delete`. |
+| `README.md` | The comparison table, the line sending per-user permissions to dufs, and "Auth is one shared login" under Security and limits. |
+| `tests/access.rs` (new), `tests/security.rs` | One test per row of the route table, plus symlink, case and missing-path cases. The existing auth and write suites must pass unchanged, apart from the two [compatibility exceptions](#existing-commands). |
 
 Rule lookup is a scan over a handful of rules, longest first. No trie is needed.
 
@@ -387,9 +444,9 @@ Rule lookup is a scan over a handful of rules, longest first. No trie is needed.
 | [#12](https://github.com/codemonkey800/serv/issues/12) Hashed passwords | How a password is verified. | The model doesn't care. |
 | [#13](https://github.com/codemonkey800/serv/issues/13) Auth file | One more source of users. | |
 | [#14](https://github.com/codemonkey800/serv/issues/14) Write switches | `Op`, `--allow-*`, per-operation checks, `can` in the listing. | More than one rule. |
-| [#15](https://github.com/codemonkey800/serv/issues/15) Subfolder limit | `=DIR`, rule lookup, both path checks for writes, recursive delete and pinned folders. | Read filters. Flags alone can't make `read` differ between folders until `--anonymous=DIR`. |
-| [#16](https://github.com/codemonkey800/serv/issues/16) Per-folder rules | `--anonymous`, the gate, the sign-in URL and UI, every read filter, config `access` rules. | |
-| [#33](https://github.com/codemonkey800/serv/issues/33) Config file | The `user` and `access` keys. | |
+| [#15](https://github.com/codemonkey800/serv/issues/15) Subfolder limit | `=DIR`, rule lookup, both path checks for writes, and pinned folders. | Read filters. Flags alone can't make `read` differ between folders until `--anonymous=DIR`. |
+| [#16](https://github.com/codemonkey800/serv/issues/16) Per-folder rules | `--anonymous`, the gate, the sign-in URL and UI, every read filter, the config `access` key and its startup checks. [Open question 12](#open-questions) is decided before it ships. | |
+| [#33](https://github.com/codemonkey800/serv/issues/33) Config file | Loading the file, and the `user` key. | |
 
 ## Open questions
 
@@ -407,20 +464,25 @@ Each has a recommendation. The design above assumes it.
 | 8 | Is `--anonymous` the right name? | Yes, over `--public`. | `serv public` already means "serve the `public` folder", and `./public` is the default root. |
 | 9 | Should `--write` take a folder too? | Not now. | The `--allow-*` switches cover it, and it is easy to add later. |
 | 10 | Lockout or delay after wrong passwords? | Out of scope here. | It is about guessing, not about who may do what. Worth its own issue once hashed passwords land. |
+| 11 | Should folders without `read` get a browser upload page? | Yes, as its own later issue. | A drop box works only through the API today, because the folder page and `list` need `read`. A page that only uploads needs its own route and UI. |
+| 12 | How is an uploaded page kept from running as the person who opens it? | Send `Content-Security-Policy: sandbox` on raw file responses under any folder where `upload` is granted to someone who doesn't hold `all`. Decide before #16 ships. | It puts the page on an opaque origin with no scripts, like the viewer's iframe, so it can't act with the viewer's credentials. Folders where only full-rights users upload still serve working sites. See [uploaded active content](#uploaded-active-content). |
+| 13 | Should background requests from the UI get a 401 without `WWW-Authenticate`? | Yes. The UI marks its requests with a header, and those get a 401 with no challenge, so only navigations prompt. Test it together with question 3. | A challenge on any same-origin request makes the browser show its login dialog. The listing and search filters remove the known cases, but a stale tab or a changed rule can still hit one. |
+| 14 | How do WebDAV clients sign in when anyone may read? | Requests under `/dav/` always get a challenge when users are defined. Decide with read-write WebDAV. | Most clients send credentials only after a challenge, and the listing filter hides private folders from them. The cost is that anonymous WebDAV stops once a user exists. |
 
 ## Prior art
 
-Read from each project's README in December 2026, not from running them.
+Read from each project's README in December 2026, not from running them. The dufs symlink check was also confirmed in its `src/auth.rs`.
 
 | Topic | dufs | miniserve | This design |
 | --- | --- | --- | --- |
 | Users | `-a user:pass@/path:rw,/path2`. No name means anonymous: `-a @/`. | Repeatable `-a user:pass`, plus `--auth-file`. | Users and rules are separate. `--auth` only carries credentials. |
 | Paths | Per user. With `/:rw,/dir1` the user is read-write at `/` and read-only under `/dir1`. | None for reading. | Per folder, shared by all users. The closest rule replaces. |
 | Operations | Read-only or read-write per path, capped by global `--allow-upload`, `--allow-delete`, `--allow-search`, `--allow-archive`. | Global `-u [DIR]` upload, `-U` mkdir, `-R [DIR]` delete. | Five operations in every rule. `--allow-*[=DIR]` is the flag form. |
-| Stricter subtrees | A folder move is refused when the subtree holds stricter paths. | Not applicable. | Recursive delete needs `delete` in every rule inside. Renaming or moving a folder with a rule inside is always refused. |
-| Symlinks | Checks the path and the link target (per issue #4). | Not applicable. | Both checks. |
+| Stricter subtrees | Deleting or moving a folder is refused when its subtree holds stricter paths. | Not applicable. | Deleting, renaming or moving a folder with a rule at or below it is always refused. |
+| Symlinks | Checks the path and the link target, confirmed in its `src/auth.rs`. | Not applicable. | Both checks. Delete and rename act on the link itself. |
 | Hashed passwords | sha-512 crypt (`$6$`). | `user:sha256:hex`, `user:sha512:hex`. | Left to [#12](https://github.com/codemonkey800/serv/issues/12). |
 
 - [dufs](https://github.com/sigoden/dufs)
 - [miniserve](https://github.com/svenstaro/miniserve)
 - [RFC 7617: the basic authentication scheme](https://www.rfc-editor.org/rfc/rfc7617), section 2.2 on which paths reuse credentials
+- [RFC 9111: HTTP caching](https://www.rfc-editor.org/rfc/rfc9111), section 3.5 on responses to requests with `Authorization`
