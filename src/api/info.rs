@@ -45,7 +45,7 @@ pub async fn handler(State(s): State<AppState>, _req: Request) -> Response {
 }
 
 /// The root folder's last path component, or its full path when it has none (like `/`).
-fn root_name(canon: &std::path::Path) -> String {
+pub(crate) fn root_name(canon: &std::path::Path) -> String {
     canon
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())

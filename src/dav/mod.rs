@@ -1,5 +1,5 @@
-//! Read-only WebDAV at `/dav/`, behind `--webdav`: OPTIONS, GET and HEAD, with PROPFIND
-//! wired by a later task. Every other method is a 405.
+//! Read-only WebDAV at `/dav/`, behind `--webdav`: OPTIONS, PROPFIND, GET and HEAD. Every
+//! other method is a 405.
 //!
 //! The raw, still percent-encoded URI path goes to [`safe_path::resolve`], never axum's
 //! decoded `Path` extractor, so the rules for dotfiles and symlinks are the file server's.
@@ -12,6 +12,7 @@ use percent_encoding::percent_decode_str;
 use crate::safe_path;
 use crate::state::AppState;
 
+pub mod propfind;
 pub mod xml;
 
 /// The methods a WebDAV client may use here.
@@ -49,32 +50,36 @@ pub async fn handle(State(s): State<AppState>, req: Request) -> Response {
         return method_not_allowed();
     }
 
-    let raw = req.uri().path();
-    let rest = raw.strip_prefix("/dav").unwrap_or(raw);
-    if has_probe_segment(rest) {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let rest = if rest.is_empty() { "/" } else { rest }.to_owned();
-
-    let root = s.root.clone();
-    let opts = s.config.resolve_opts();
-    let resolved =
-        tokio::task::spawn_blocking(move || safe_path::resolve(&root, &rest, &opts)).await;
-    let resolved = match resolved {
-        Ok(Ok(r)) => r,
-        Ok(Err(e)) => return crate::api::path_error(e),
-        Err(_) => return crate::api::path_error(safe_path::PathError::NotFound),
-    };
-
     if propfind {
-        return crate::api::not_implemented();
+        return propfind::handle(&s, req).await;
     }
+    let resolved = match resolve_request(&s, req.uri().path()).await {
+        Ok(r) => r,
+        Err(res) => return res,
+    };
     if resolved.is_dir() {
         return redirect_to_ui(&resolved.rel);
     }
     let head = method == Method::HEAD;
     let headers: &HeaderMap = req.headers();
     crate::files::serve_raw(&s, head, headers, resolved).await
+}
+
+/// The probe filter, then [`safe_path::resolve`] on the part of `raw` after `/dav`. The error
+/// is the response to send.
+async fn resolve_request(s: &AppState, raw: &str) -> Result<safe_path::Resolved, Response> {
+    let rest = raw.strip_prefix("/dav").unwrap_or(raw);
+    if has_probe_segment(rest) {
+        return Err(StatusCode::NOT_FOUND.into_response());
+    }
+    let rest = if rest.is_empty() { "/" } else { rest }.to_owned();
+    let root = s.root.clone();
+    let opts = s.config.resolve_opts();
+    match tokio::task::spawn_blocking(move || safe_path::resolve(&root, &rest, &opts)).await {
+        Ok(Ok(r)) => Ok(r),
+        Ok(Err(e)) => Err(crate::api::path_error(e)),
+        Err(_) => Err(crate::api::path_error(safe_path::PathError::NotFound)),
+    }
 }
 
 /// 200 with the WebDAV headers, for any path under `/dav`. The filesystem is not touched.
