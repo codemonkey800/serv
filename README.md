@@ -44,6 +44,7 @@ serv is a Rust alternative to NPM's [`http-server`](https://github.com/http-part
 - **Viewers for most file types.** Images, video, audio, PDF, Markdown, code, CSV, JSON, fonts, zip archives and HTML.
 - **Fuzzy search.** Press `/` to search the folder you're in, or everything under the root.
 - **Write mode.** Uploads, new folders, rename and delete with one flag, guarded by safety checks.
+- **Read-only WebDAV.** `--webdav` mounts the folder in Finder, Windows, rclone or davfs2.
 - **Still a full static server.** SPA mode, proxy fallback, live reload, compression, CORS, HTTPS and basic auth.
 
 ## Why serv
@@ -62,10 +63,10 @@ There are plenty of good static file servers. serv is for when you want to *look
 | SPA and proxy fallback | Both | Proxy | SPA | SPA | — |
 | Precompressed `.gz`/`.br` files | ✅ | ✅ | — | — | — |
 | QR code for your phone | ✅ | — | ✅ | — | — |
-| WebDAV | — | — | Read-only | ✅ | — |
+| WebDAV | Read-only | — | Read-only | ✅ | — |
 | Multiple users or per-path permissions | — | — | Multiple users | ✅ | — |
 
-Need WebDAV or per-user permissions? dufs is a better fit. Need only a quick listing with nothing to install? `python -m http.server` is already on most machines. Comparison checked against http-server 14.1.1, miniserve 0.35.0, dufs 0.47.0 and Python 3.15, in December 2026.
+Need read-write WebDAV or per-user permissions? dufs is a better fit. Need only a quick listing with nothing to install? `python -m http.server` is already on most machines. Comparison checked against http-server 14.1.1, miniserve 0.35.0, dufs 0.47.0 and Python 3.15, in December 2026.
 
 ## Install
 
@@ -233,6 +234,27 @@ Write mode is built to be safe by default:
 > [!WARNING]
 > Delete is permanent. There is no trash and no undo. The browser asks before every delete, and deleting a folder removes everything in it.
 
+### WebDAV
+
+`serv --webdav` mounts the folder read-only at `http://host:port/dav/`, so `/dav/a.txt` is `<root>/a.txt`. Add the flag, then mount it from your OS or rclone:
+
+| Client | Mount |
+| ------ | ----- |
+| macOS Finder | Go > Connect to Server (`Cmd-K`), then enter `http://host:port/dav/` |
+| Windows | `net use Z: http://host:port/dav/` |
+| rclone | `rclone lsf :webdav: --webdav-url http://host:port/dav/ --webdav-vendor other` |
+| davfs2 (Linux) | `mount -t davfs http://host:port/dav/ /mnt/dav -o ro` |
+
+- **Read-only.** The mount allows OPTIONS, PROPFIND, GET and HEAD. Every write, such as PUT, DELETE or MKCOL, fails with 405, with or without `--write`.
+- **Tested on macOS Finder.** It mounts, lists and reads files. Windows Explorer is expected to work but hasn't been tested.
+- **Windows and Basic auth.** Windows allows Basic auth over plain HTTP only after you set the DWORD `HKLM\SYSTEM\CurrentControlSet\Services\WebClient\Parameters\BasicAuthLevel` to `2` and restart the WebClient service.
+- **Windows file size.** Windows refuses files over about 50 MB until you raise `FileSizeLimitInBytes` under the same registry key.
+- **Finder's probes.** Finder asks for names like `.DS_Store` and `._*` that serv always answers with 404, so the request log gets noisy.
+- **Flag conflicts.** `--webdav` can't be combined with `-d false`, because PROPFIND is a folder listing.
+- **A folder named `dav`.** While the flag is on, a `dav` folder in the root is shadowed at its regular URLs. The banner warns about it.
+
+See [`docs/api.md`](docs/api.md#webdav) for the protocol details.
+
 ### Live reload
 
 `--live-reload` watches the served folder and tells open pages about changes over Server-Sent Events. serv adds a small script to every HTML page it serves. When only `.css` files change, stylesheets reload in place. Any other change reloads the page. Changes are batched for 100 ms, so a build that writes many files causes one reload.
@@ -257,6 +279,7 @@ curl 'http://127.0.0.1:8080/__serv/api/search?q=invoice'
 | `/a/`               | `index.html` if present, else the browser |
 | `/a/?browse`        | The browser, even when `index.html` exists |
 | `/a/file?download`  | The file as an attachment |
+| `/dav/`             | The folder over read-only WebDAV, with `--webdav` |
 
 When a path matches nothing, serv tries these in order: the `--spa` file, the `-P` proxy, a root `404.html`, and then its own 404 page.
 
@@ -305,6 +328,7 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `--mimetypes <FILE>`              | Extra MIME mappings in Apache `.types` format |
 | `--live-reload`                   | Reload open pages when files change |
 | `--write`                         | Write mode: upload, new folder, rename, delete |
+| `--webdav`                        | Serve the folder over read-only WebDAV at `/dav/` |
 | `--unsafe-open-write`             | Allow `--write` on a non-loopback address without auth |
 | `--max-upload <SIZE>`             | Upload size limit, like `500M` or `2G`. Default unlimited |
 | `--follow-external-symlinks`      | Serve symlinks that point outside the root |
@@ -398,6 +422,7 @@ serv is built for your own machine and your local network. Keep these in mind be
 - **It isn't hardened for the public internet.** If you expose it, put it behind a reverse proxy with TLS and turn on basic auth.
 - **Auth is one shared login.** Basic auth takes a single username and password. There are no per-user accounts or per-folder permissions.
 - **Write mode can delete files for good.** There is no trash or undo. See [Write mode](#write-mode) for the safety checks.
+- **Basic auth over plain HTTP is clear text.** The password travels unencrypted, which matters most when you mount WebDAV over a network you don't trust. Use `--tls` or a TLS reverse proxy there.
 - **It never transcodes.** Media plays only if your browser can decode it.
 
 Found a security problem? Please report it privately through [GitHub's security advisories](https://github.com/codemonkey800/serv/security/advisories/new) rather than in a public issue.
