@@ -21,12 +21,15 @@ use axum::routing::{any, get, post, put};
 use serde::Serialize;
 use serde_json::json;
 
+use crate::config::Config;
 use crate::safe_path::PathError;
 use crate::state::AppState;
 
-/// Every route. Anything not under `/__serv/` falls through to [`crate::files::handle`].
-pub fn routes() -> Router<AppState> {
-    Router::new()
+/// Every route. With `--webdav`, `/dav` is the WebDAV mount; anything else not under
+/// `/__serv/` falls through to [`crate::files::handle`]. Without the flag `/dav/...` is an
+/// ordinary file path.
+pub fn routes(config: &Config) -> Router<AppState> {
+    let mut router = Router::new()
         .route("/__serv/api/info", get(info::handler))
         .route("/__serv/api/list", get(list::handler))
         .route("/__serv/api/search", get(search::handler))
@@ -47,7 +50,14 @@ pub fn routes() -> Router<AppState> {
         .route("/__serv/assets/{*file}", get(crate::ui::asset))
         .route("/__serv", any(unknown))
         .route("/__serv/", any(unknown))
-        .route("/__serv/{*rest}", any(unknown))
+        .route("/__serv/{*rest}", any(unknown));
+    if config.webdav {
+        router = router
+            .route("/dav", any(crate::dav::handle))
+            .route("/dav/", any(crate::dav::handle))
+            .route("/dav/{*rest}", any(crate::dav::handle));
+    }
+    router
         .method_not_allowed_fallback(method_not_allowed)
         .fallback(crate::files::handle)
 }

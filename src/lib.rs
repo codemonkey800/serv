@@ -5,6 +5,7 @@ pub mod archive;
 pub mod banner;
 pub mod cli;
 pub mod config;
+pub mod dav;
 pub mod fallback;
 pub mod files;
 pub mod kind;
@@ -28,7 +29,7 @@ use crate::state::AppState;
 
 /// Builds the full app: route table, state and middleware.
 pub fn app(state: AppState) -> Router {
-    let router = api::routes().with_state(state.clone());
+    let router = api::routes(&state.config).with_state(state.clone());
     layers::apply(router, &state)
 }
 
