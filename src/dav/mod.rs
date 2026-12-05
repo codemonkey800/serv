@@ -7,20 +7,15 @@
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+use percent_encoding::percent_decode_str;
 
 use crate::safe_path;
 use crate::state::AppState;
 
+pub mod xml;
+
 /// The methods a WebDAV client may use here.
 const ALLOW: &str = "OPTIONS, GET, HEAD, PROPFIND";
-
-/// Everything but ASCII letters, digits and `-`, `_`, `.`, `~`.
-const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'-')
-    .remove(b'_')
-    .remove(b'.')
-    .remove(b'~');
 
 /// True for `/dav` and anything under `/dav/`. Case-sensitive, on the raw path.
 pub fn is_dav_path(path: &str) -> bool {
@@ -118,7 +113,7 @@ fn has_probe_segment(path: &str) -> bool {
 fn redirect_to_ui(rel: &str) -> Response {
     let mut location = String::from("/");
     for seg in rel.split('/').filter(|s| !s.is_empty()) {
-        location.extend(utf8_percent_encode(seg, SEGMENT));
+        location.push_str(&xml::encode_segment(seg));
         location.push('/');
     }
     let mut res = StatusCode::FOUND.into_response();
