@@ -298,9 +298,11 @@ fn stream(
 ) -> impl futures_util::Stream<Item = io::Result<Bytes>> {
     let (tx, rx) = mpsc::channel(QUEUE);
     tokio::task::spawn_blocking(move || walk_dir(dir, &walk, head, &tx));
-    futures_util::stream::unfold(rx, |mut rx| async move {
+    // Fused: the compression layer can poll once more after the end, and a bare
+    // `unfold` panics if polled after it returned `None`.
+    futures_util::StreamExt::fuse(futures_util::stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|item| (item, rx))
-    })
+    }))
 }
 
 fn walk_dir(dir: fs::ReadDir, walk: &Walk, mut buf: String, tx: &mpsc::Sender<io::Result<Bytes>>) {
