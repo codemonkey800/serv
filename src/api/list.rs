@@ -228,6 +228,35 @@ const PARALLEL_STAT_MIN: usize = 2048;
 /// Most threads used to stat one folder.
 const MAX_STAT_THREADS: usize = 4;
 
+/// The entry's name when it may be listed: valid UTF-8, and not a dotfile unless
+/// `hidden` is true. Names that aren't UTF-8 can't round-trip through a URL path.
+pub(crate) fn visible_name(name: std::ffi::OsString, hidden: bool) -> Option<String> {
+    let name = name.into_string().ok()?;
+    if name.starts_with('.') && !hidden {
+        return None;
+    }
+    Some(name)
+}
+
+/// Metadata of a listed entry, following symlinks, or `None` when it must be
+/// skipped: a broken link or loop, a link whose target leaves the root while
+/// `follow_external_symlinks` is false, or a failed stat.
+pub(crate) fn visible_meta(
+    root: &Root,
+    full: &Path,
+    is_symlink: bool,
+    follow_external_symlinks: bool,
+) -> Option<fs::Metadata> {
+    if is_symlink {
+        // Broken links and loops fail to canonicalize.
+        let target = fs::canonicalize(full).ok()?;
+        if !follow_external_symlinks && !target.starts_with(&root.canon) {
+            return None;
+        }
+    }
+    fs::metadata(full).ok()
+}
+
 /// Reads `fs_path` once and builds the sorted listing. Blocking.
 fn read_listing(root: &Root, fs_path: &Path, rel: &str, opts: &ListOpts) -> io::Result<Listing> {
     let overrides = opts.mimetypes.as_deref().map(mime::load_overrides);
@@ -236,13 +265,9 @@ fn read_listing(root: &Root, fs_path: &Path, rel: &str, opts: &ListOpts) -> io::
     let mut items: Vec<(String, bool)> = Vec::new();
     for item in fs::read_dir(fs_path)? {
         let Ok(item) = item else { continue };
-        // Names that aren't UTF-8 can't round-trip through a URL path; skip them.
-        let Ok(name) = item.file_name().into_string() else {
+        let Some(name) = visible_name(item.file_name(), opts.hidden) else {
             continue;
         };
-        if name.starts_with('.') && !opts.hidden {
-            continue;
-        }
         let Ok(ftype) = item.file_type() else {
             continue;
         };
@@ -255,14 +280,7 @@ fn read_listing(root: &Root, fs_path: &Path, rel: &str, opts: &ListOpts) -> io::
             .iter()
             .filter_map(|(name, is_symlink)| {
                 let full = fs_path.join(name);
-                if *is_symlink {
-                    // Broken links and loops fail to canonicalize.
-                    let target = fs::canonicalize(&full).ok()?;
-                    if !opts.follow_external_symlinks && !target.starts_with(&root.canon) {
-                        return None;
-                    }
-                }
-                let meta = fs::metadata(&full).ok()?;
+                let meta = visible_meta(root, &full, *is_symlink, opts.follow_external_symlinks)?;
                 Some(Entry::new(rel, name, &meta, *is_symlink, overrides))
             })
             .collect();
@@ -532,5 +550,59 @@ mod tests {
         assert_eq!(parent_of("/"), None);
         assert_eq!(parent_of("/a/"), Some("/".into()));
         assert_eq!(parent_of("/a/b c/"), Some("/a/".into()));
+    }
+
+    #[test]
+    fn visible_name_filters_dotfiles() {
+        let name = |s: &str| std::ffi::OsString::from(s);
+        assert_eq!(visible_name(name("a.txt"), false), Some("a.txt".into()));
+        assert_eq!(visible_name(name(".env"), false), None);
+        assert_eq!(visible_name(name(".env"), true), Some(".env".into()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn visible_name_skips_non_utf8() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = std::ffi::OsString::from_vec(vec![b'a', 0xff, b'b']);
+        assert_eq!(visible_name(bad.clone(), false), None);
+        assert_eq!(visible_name(bad, true), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn visible_meta_follows_symlinks_inside_the_root() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("root");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("a.txt"), "hello").unwrap();
+        symlink(dir.join("a.txt"), dir.join("inner")).unwrap();
+        symlink(dir.join("missing"), dir.join("broken")).unwrap();
+        let root = Root::new(&dir).unwrap();
+
+        let file = visible_meta(&root, &dir.join("a.txt"), false, false).unwrap();
+        assert_eq!(file.len(), 5);
+        let link = visible_meta(&root, &dir.join("inner"), true, false).unwrap();
+        assert!(link.is_file());
+        assert_eq!(link.len(), 5);
+        assert!(visible_meta(&root, &dir.join("broken"), true, false).is_none());
+        assert!(visible_meta(&root, &dir.join("broken"), true, true).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn visible_meta_gates_links_that_leave_the_root() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("root");
+        fs::create_dir(&dir).unwrap();
+        fs::write(tmp.path().join("outside.txt"), "secret").unwrap();
+        symlink(tmp.path().join("outside.txt"), dir.join("out")).unwrap();
+        let root = Root::new(&dir).unwrap();
+
+        assert!(visible_meta(&root, &dir.join("out"), true, false).is_none());
+        let meta = visible_meta(&root, &dir.join("out"), true, true).unwrap();
+        assert_eq!(meta.len(), 6);
     }
 }

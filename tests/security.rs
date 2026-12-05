@@ -44,6 +44,8 @@ async fn fixture(f: impl FnOnce(&mut Config)) -> Fx {
         let root = c.root.join("root");
         std::fs::create_dir(&root).expect("create root");
         c.root = root;
+        // Every suite runs with the WebDAV mount on, so it is attacked like any other route.
+        c.webdav = true;
         f(c);
     })
     .await;
@@ -354,6 +356,10 @@ async fn read_attacks(fx: &Fx, payloads: &[String], expect_refused: bool) -> Vec
             targets.push((format!("{p}?view"), "GET", "Accept: text/html\r\n"));
             targets.push((format!("{p}?download"), "GET", ""));
             targets.push((p.clone(), "GET", "Accept: application/json\r\n"));
+            // The WebDAV mount takes the same raw path under `/dav`.
+            targets.push((format!("/dav{p}"), "GET", ""));
+            targets.push((format!("/dav{p}"), "HEAD", ""));
+            targets.push((format!("/dav{p}"), "PROPFIND", "Depth: 1\r\n"));
         }
         for r in READ_ROUTES {
             targets.push((r.replace('P', p), "GET", ""));
@@ -412,15 +418,25 @@ async fn raw_request_targets_that_skip_url_normalization() {
         &format!("http://{h}/../sentinel.txt"),
         &format!("http://{h}/%2e%2e/sentinel.txt"),
         "http://evil.example/../sentinel.txt",
+        "/dav/..\\sentinel.txt",
+        "/dav/../sentinel.txt",
+        "/dav/%2e%2e/sentinel.txt",
+        "/dav/..%2fsentinel.txt",
     ] {
-        for method in ["GET", "HEAD", "OPTIONS"] {
+        for method in ["GET", "HEAD", "OPTIONS", "PROPFIND"] {
             let res = raw(&fx, method, target, "", b"").await;
             assert!(!res.leaks(), "{method} {target}: leaked");
-            assert!(
-                !(200..300).contains(&res.status) && res.status < 500,
-                "{method} {target}: {}",
-                res.status
-            );
+            assert!(res.status < 500, "{method} {target}: {}", res.status);
+            if method == "OPTIONS" && target.starts_with("/dav") {
+                // OPTIONS under /dav answers 200 for any path by design, with no body.
+                assert!(res.body.is_empty(), "{method} {target}: {:?}", res.body);
+            } else {
+                assert!(
+                    !(200..300).contains(&res.status),
+                    "{method} {target}: {}",
+                    res.status
+                );
+            }
         }
     }
 }
@@ -439,6 +455,15 @@ async fn follow_flag_still_refuses_dot_dot() {
         assert!(res.leaks());
         let res = get(&fx, "/esc_dir/secret.txt").await;
         assert_eq!(res.status, 200);
+        let res = get(&fx, "/dav/esc_file").await;
+        assert_eq!(res.status, 200);
+        assert!(res.leaks());
+        let res = raw(&fx, "PROPFIND", "/dav/", "Depth: 1\r\n", b"").await;
+        assert_eq!(res.status, 207, "{}", res.head);
+        assert!(
+            contains(&res.body, b"esc_file"),
+            "followed links are listed"
+        );
     }
 }
 
@@ -505,6 +530,29 @@ async fn escaping_symlinks_are_hidden_from_listings_search_and_downloads() {
     // Subtitles may name the sidecar link, but serving it is refused.
     let vtt = get(&fx, "/__serv/vtt?path=/video.en.srt").await;
     assert_eq!(vtt.status, 403);
+
+    // The WebDAV mount hides them too.
+    let res = raw(&fx, "PROPFIND", "/dav/", "Depth: 1\r\n", b"").await;
+    assert_eq!(res.status, 207, "{}", res.head);
+    let text = String::from_utf8_lossy(&res.body);
+    for hidden in ["esc_file", "esc_dir", "esc.png", "esc.zip", "video.en.srt"] {
+        assert!(!text.contains(hidden), "{hidden} in the dav listing");
+    }
+    assert!(!res.leaks());
+    assert!(text.contains("ok.txt"), "the listing is not just empty");
+    let res = raw(&fx, "PROPFIND", "/dav/sub/", "Depth: 1\r\n", b"").await;
+    assert_eq!(res.status, 207, "{}", res.head);
+    let text = String::from_utf8_lossy(&res.body);
+    assert!(text.contains("inner.txt"), "the listing is not just empty");
+    assert!(
+        !text.contains("/sub/up") && !text.contains(">up<"),
+        "the escaping link is listed: {text}"
+    );
+    for method in ["PROPFIND", "GET"] {
+        let res = raw(&fx, method, "/dav/esc_file", "", b"").await;
+        assert_eq!(res.status, 403, "{method}: {}", res.head);
+        assert!(!res.leaks());
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -787,6 +835,8 @@ async fn basic_auth_guards_every_route() {
     write(&fx.root.join("a.zip"), &make_zip(&[("x.txt", b"zipped")]));
     write(&fx.root.join("c.srt"), &srt(b"line"));
 
+    let propfind = Method::from_bytes(b"PROPFIND").expect("method");
+    let mkcol = Method::from_bytes(b"MKCOL").expect("method");
     let routes: &[(Method, &str)] = &[
         (Method::GET, "/"),
         (Method::GET, "/ok.txt"),
@@ -821,6 +871,17 @@ async fn basic_auth_guards_every_route() {
         (Method::POST, "/__serv/api/fs/rename"),
         (Method::POST, "/__serv/api/fs/delete"),
         (Method::DELETE, "/ok.txt"),
+        (Method::OPTIONS, "/dav/"),
+        (Method::OPTIONS, "/dav/ok.txt"),
+        (propfind.clone(), "/dav/"),
+        (propfind, "/dav/ok.txt"),
+        (Method::GET, "/dav/ok.txt"),
+        (Method::HEAD, "/dav/ok.txt"),
+        (Method::GET, "/dav/"),
+        (Method::GET, "/dav/missing"),
+        (Method::PUT, "/dav/ok.txt"),
+        (Method::DELETE, "/dav/ok.txt"),
+        (mkcol, "/dav/new"),
     ];
     let bad_creds = [
         None,
@@ -1334,6 +1395,53 @@ async fn script_file_names_are_escaped_in_json() {
     .await;
     assert_eq!(res.status, 404);
     assert!(!contains(&res.body, b"<script>alert(1)"));
+}
+
+/// A Depth 1 PROPFIND body is XML, so a hostile file name must arrive escaped.
+#[tokio::test]
+#[cfg_attr(
+    windows,
+    ignore = "the test file names contain characters Windows rejects (os error 123)"
+)]
+async fn script_file_names_are_escaped_in_propfind() {
+    let fx = fixture(|_| {}).await;
+    write(&fx.root.join(XSS_NAME), b"x");
+    let res = raw(&fx, "PROPFIND", "/dav/", "Depth: 1\r\n", b"").await;
+    assert_eq!(res.status, 207, "{}", res.head);
+    let text = String::from_utf8_lossy(&res.body);
+    assert!(
+        !text.contains("<script>") && !text.contains("<img"),
+        "raw markup in {text}"
+    );
+    assert!(
+        text.contains("&lt;script&gt;"),
+        "the name is listed escaped: {text}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------
+// WebDAV stays read-only
+// ---------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn webdav_writes_stay_closed_even_with_write_mode() {
+    let fx = fixture(|c| c.write = true).await;
+    for method in ["PUT", "DELETE", "MKCOL", "MOVE", "COPY", "PROPPATCH"] {
+        let res = raw(
+            &fx,
+            method,
+            "/dav/ok.txt",
+            &format!("{WRITE_HDR}Destination: /dav/moved.txt\r\n"),
+            b"PWNED",
+        )
+        .await;
+        assert_eq!(res.status, 405, "{method}: {}", res.head);
+    }
+    assert_eq!(
+        std::fs::read(fx.root.join("ok.txt")).unwrap(),
+        b"hello world"
+    );
+    assert!(!fx.root.join("moved.txt").exists());
 }
 
 // ---------------------------------------------------------------------------------------

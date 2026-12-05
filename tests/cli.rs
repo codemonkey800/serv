@@ -72,6 +72,7 @@ fn defaults() {
     assert_eq!(c.mimetypes, None);
     assert!(!c.live_reload);
     assert!(!c.write && !c.unsafe_open_write);
+    assert!(!c.webdav);
     assert_eq!(c.max_upload, None);
     assert_eq!(c.max_upload_bytes(), None);
     assert!(!c.follow_external_symlinks);
@@ -420,6 +421,27 @@ fn validate_max_upload() {
     c.max_upload = Some("2G".into());
     c.validate().unwrap();
     assert_eq!(c.max_upload_bytes(), Some(2 << 30));
+}
+
+#[test]
+fn webdav_flag_parses() {
+    assert!(parse(&["--webdav"]).webdav);
+}
+
+#[test]
+fn validate_webdav_needs_listings() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = valid(&root);
+    c.webdav = true;
+    c.validate().unwrap();
+
+    c.show_dir = false;
+    let e = err_of(&c);
+    assert!(e.contains("--webdav") && e.contains("-d false"), "{e}");
+    assert!(e.contains("PROPFIND"), "{e}");
+
+    c.webdav = false;
+    c.validate().unwrap();
 }
 
 #[test]

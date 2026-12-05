@@ -9,6 +9,8 @@ flowchart LR
   client["Browser or curl"] --> layers["Middleware<br/>log, auth, CORS, compression"]
   layers --> router{"Path starts<br/>with /__serv/?"}
   router -->|"yes"| api["JSON API, thumbnails,<br/>zip, live reload, writes"]
+  router -->|"/dav/ with --webdav"| dav["Read-only WebDAV<br/>OPTIONS, PROPFIND, GET"]
+  dav --> safe
   router -->|"no"| safe["safe_path<br/>resolve inside root"]
   safe --> found{"What is it?"}
   found -->|"file"| raw["Raw bytes<br/>Range, ETag, compression"]
@@ -22,7 +24,7 @@ flowchart LR
 A request goes through these steps:
 
 1. **Middleware.** The request log, basic auth, CORS and compression wrap the router, in that order.
-2. **Routing.** Paths under `/__serv/` go to internal routes: the JSON API, thumbnails, zip entries, folder downloads, live reload and the UI's own assets. Every other path is a file request.
+2. **Routing.** Paths under `/__serv/` go to internal routes: the JSON API, thumbnails, zip entries, folder downloads, live reload and the UI's own assets. With `--webdav`, paths under `/dav/` go to the WebDAV handler. Every other path is a file request.
 3. **Path safety.** Every path from a URL, query string or request body goes through `safe_path`. It decodes the path once, rejects anything that escapes the root, and handles symlinks and dotfiles according to your flags.
 4. **Response.** A file is streamed with Range, ETag and compression support. A folder serves its `index.html` if it has one. Otherwise, and for any `?view` URL, serv returns the embedded UI shell.
 5. **Client side.** The UI reads the URL, then calls the JSON API for listings, search results, metadata and thumbnails. Navigation after that happens in the browser.
@@ -48,6 +50,7 @@ src/
   layers/           middleware: log, auth, CORS, compression, robots
   search/           fuzzy search index and folder sizes
   thumbs/           thumbnail generation and disk cache
+  dav/              read-only WebDAV: OPTIONS, PROPFIND, GET
   archive/          zip browsing and streamed folder downloads
   media/            EXIF, video probing and subtitles
   write/            upload, mkdir, rename and delete

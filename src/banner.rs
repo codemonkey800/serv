@@ -81,6 +81,18 @@ pub fn render(config: &Config, root: &Path, urls: &Urls, qr: bool) -> String {
     for lan in &urls.lan {
         let _ = writeln!(out, "  Network:  {lan}");
     }
+    if config.webdav {
+        if let Some(base) = urls.lan.first().or(urls.local.as_ref()) {
+            let _ = writeln!(out, "  WebDAV:   {base}/dav/ (read-only)");
+        }
+        if root.join("dav").exists() {
+            let _ = writeln!(
+                out,
+                "  ! /dav/ is now the WebDAV mount, so the files in the root's dav folder \
+                 are not reachable at their regular URLs."
+            );
+        }
+    }
     if config.write {
         let _ = writeln!(
             out,

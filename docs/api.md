@@ -1,7 +1,7 @@
 # serv HTTP API
 
 This is the contract between the server and the web UI. Every route, query parameter and JSON
-field is listed here. All internal routes live under `/__serv/`; every other path serves files.
+field is listed here. All internal routes live under `/__serv/`; every other path serves files, except `/dav/` with `--webdav`, which is [WebDAV](#webdav).
 
 ## Conventions
 
@@ -19,7 +19,7 @@ field is listed here. All internal routes live under `/__serv/`; every other pat
   needs the credentials. Without them a request gets 401 `unauthorized` with
   `WWW-Authenticate: Basic realm="serv"`.
 - **`-d false`** turns off listings. Then `list`, `search`, `size` and `download` return 404
-  `not_found` before looking at their parameters.
+  `not_found` before looking at their parameters. `--webdav` refuses to start with it.
 
 ## Shapes
 
@@ -92,6 +92,7 @@ POST /__serv/api/fs/delete  {path, recursive}    -> {ok: true}
 GET  /__serv/livereload      text/event-stream (event: reload | css, data: root-relative path, no leading /)
 GET  /__serv/livereload.js
 GET  /__serv/assets/*file    embedded UI assets
+OPTIONS|PROPFIND|GET|HEAD /dav, /dav/, /dav/<path>   read-only WebDAV, with --webdav (see below)
 GET|HEAD /<anything else>    raw files; ?view / ?browse -> UI; ?download -> attachment
 ```
 
@@ -187,3 +188,95 @@ At startup, `--write` on a non-loopback address refuses to run without `--userna
   folder without it gives 409. A symlink loses only the link.
 - The root can't be renamed or deleted (400). With `--no-dotfiles`, new dotfile names give
   403 `forbidden`. JSON bodies are limited to 64 KiB; a bigger or malformed one gives 400.
+
+## WebDAV
+
+With `--webdav`, `/dav`, `/dav/` and `/dav/<path>` are a read-only WebDAV (class 1) mount of the root folder: `/dav/a.txt` is `<root>/a.txt`. Without the flag none of this exists, and `/dav/...` is an ordinary file path. It follows the same rules as the rest of serv for path safety, auth, `--no-dotfiles` and symlinks. Errors are the JSON [Error](#error) bodies.
+
+### Methods
+
+| method | response |
+| ------ | -------- |
+| `OPTIONS` | 200 for any path under `/dav`, without touching the filesystem. `DAV: 1`, `Allow: OPTIONS, GET, HEAD, PROPFIND`, `MS-Author-Via: DAV` and `Content-Length: 0` |
+| `PROPFIND` | 207 `Multi-Status` with an XML body; see below |
+| `GET`, `HEAD` on a file | The raw file: `Range`, `ETag`, `Last-Modified` and conditional requests work as for [raw files](#raw-files) |
+| `GET`, `HEAD` on a folder | 302 to the same folder in the web UI, such as `/dav/a/` to `/a/` |
+| anything else | 405 `bad_request` with `Allow: OPTIONS, GET, HEAD, PROPFIND`. The request body is never read, and `--write` changes nothing |
+
+A path that doesn't exist is a 404 JSON error. It never falls through to `--spa`, `-P`, `404.html` or the built-in 404 page.
+
+### PROPFIND
+
+**Depth.** `0` is the resource itself; `1` adds a folder's children. A missing header means `1`, not `infinity` as the RFC says. `infinity` (any case) is 403 with the body `<D:error xmlns:D="DAV:"><D:propfind-finite-depth/></D:error>`. Any other value is 400 `bad_request`. A file answers the same at either depth.
+
+**Body.** At most 64 KiB; a bigger one is 413 `too_large`, from `Content-Length` before any read or while reading. An empty body means `allprop`. Otherwise it is a `propfind` element in the `DAV:` namespace holding one of:
+
+- `allprop`, optionally followed by `include`, which can name more properties.
+- `propname`, which lists the property names without values.
+- `prop`, which lists the properties wanted, in request order.
+
+Malformed XML, any other structure, and any `DOCTYPE` (which also rules out entities) are 400 `bad_request`.
+
+**Properties.** All are in the `DAV:` namespace. `allprop` and `propname` list them in this order:
+
+| property | file | folder |
+| -------- | ---- | ------ |
+| `displayname` | the name as requested; the root's name for `/dav/` | same |
+| `resourcetype` | empty | `<D:collection/>` |
+| `getcontentlength` | size in bytes | not reported |
+| `getcontenttype` | the MIME type, honoring `--mimetypes` | not reported |
+| `getetag` | the same `ETag` GET sends | not reported |
+| `getlastmodified` | modification time, HTTP date | same |
+| `creationdate` | birth time, RFC 3339 UTC; where the filesystem has none, the earlier of ctime (Unix only) and mtime | same |
+| `supportedlock` | empty, so no locks | same |
+| `lockdiscovery` | empty | same |
+
+Any property the response can't give, such as an unknown name, another namespace, or `getcontentlength` on a folder, comes back in a second `propstat` with `HTTP/1.1 404 Not Found`. That includes names listed under `include`. `propname` lists only the properties that apply. A property of a different namespace is echoed as `<name xmlns="ns"/>`.
+
+**Response.** `207` with `Content-Type: application/xml; charset=utf-8`, `Cache-Control: no-cache` and `X-Content-Type-Options: nosniff`. A folder at Depth 1 is streamed, with no `Content-Length`, so memory doesn't grow with the folder size. A folder asked for without its trailing slash is answered, not redirected, with `Content-Location` set to the slash form. Conditional headers are ignored.
+
+### Hrefs and names
+
+- Every `href` is absolute-path, starting with `/dav`, and percent-encoded per UTF-8 byte: everything except letters, digits, `-`, `_`, `.` and `~` is escaped. Folders end with `/`.
+- XML text is escaped, and characters XML can't hold are replaced with U+FFFD.
+- Names that aren't UTF-8 are left out of listings.
+
+### Hidden files and symlinks
+
+- Dotfiles are served and listed by default, and hidden and refused (404) with `--no-dotfiles`.
+- Symlinks follow the file server's rules: one that leaves the root is 403 on GET and left out of listings unless `--follow-external-symlinks` is on, and a broken one is 404 and left out.
+- Names that macOS probes for are always 404 on GET, HEAD and PROPFIND, and never listed: `.DS_Store`, `._*`, `.localized`, `.Spotlight-V100`, `.Trashes`, `.fseventsd`, `.TemporaryItems` and `.metadata_never_index*`. A folder with one of these names is unreachable too. Finder asks for them constantly, so the request log shows many harmless 404s. OPTIONS and the 405 methods skip this filter.
+
+### Status codes
+
+| status | when |
+| ------ | ---- |
+| 200 | `OPTIONS`; `GET` or `HEAD` on a file |
+| 206, 304, 416 | `GET` with `Range`, a matching `If-None-Match`, or an unsatisfiable `Range` |
+| 207 | `PROPFIND` |
+| 302 | `GET` or `HEAD` on a folder |
+| 400 | a bad path, `Depth` header or PROPFIND body |
+| 401 | basic auth missing or wrong; it applies to `/dav` like everywhere else |
+| 403 | `Depth: infinity`; a symlink out of the root; a folder serv can't read |
+| 404 | nothing there, a probe name, or a dotfile with `--no-dotfiles` |
+| 405 | any other method |
+| 413 | a PROPFIND body over 64 KiB |
+
+### What doesn't apply
+
+Under `/dav`, these are ignored or off:
+
+- `?view`, `?browse` and `?download`.
+- `-e` (extensionless paths) and `-i` (`index.html` for folders), because a folder is never served as a page.
+- `--spa` and `-P`.
+- Live reload: no script is injected.
+- Precompressed `.gz` and `.br` siblings (`-g`, `-b`). A file is sent as it is on disk. On-the-fly compression still applies when the client accepts it, including to PROPFIND bodies.
+- CORS: `--cors` adds no headers under `/dav`, so its OPTIONS answer can carry the `DAV` header.
+
+### Examples
+
+```sh
+curl -i -X OPTIONS http://127.0.0.1:8080/dav/
+curl -X PROPFIND -H 'Depth: 1' http://127.0.0.1:8080/dav/
+curl -H 'Range: bytes=0-99' http://127.0.0.1:8080/dav/notes.txt
+```

@@ -59,6 +59,8 @@ pub struct Config {
     pub mimetypes: Option<PathBuf>,
     pub live_reload: bool,
     pub write: bool,
+    /// `--webdav`: serve the root read-only over WebDAV at `/dav/`.
+    pub webdav: bool,
     pub unsafe_open_write: bool,
     /// Raw `--max-upload` value. Use [`Config::max_upload_bytes`].
     pub max_upload: Option<String>,
@@ -111,6 +113,7 @@ impl Config {
             mimetypes: cli.mimetypes,
             live_reload: cli.live_reload,
             write: cli.write,
+            webdav: cli.webdav,
             unsafe_open_write: cli.unsafe_open_write,
             max_upload: cli.max_upload,
             follow_external_symlinks: cli.follow_external_symlinks,
@@ -152,6 +155,7 @@ impl Config {
             mimetypes: None,
             live_reload: false,
             write: false,
+            webdav: false,
             unsafe_open_write: false,
             max_upload: None,
             follow_external_symlinks: false,
@@ -188,6 +192,12 @@ impl Config {
         {
             bail!(
                 "--max-upload {raw:?} is not a size; use a number with an optional K, M, G or T suffix, like 500M"
+            );
+        }
+        if self.webdav && !self.show_dir {
+            bail!(
+                "--webdav needs directory listings, because PROPFIND is a folder listing; \
+                 remove -d false or drop --webdav"
             );
         }
         if self.write && !self.address.is_loopback() && !self.has_auth() && !self.unsafe_open_write

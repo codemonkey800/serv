@@ -134,6 +134,10 @@ pub struct Cli {
     #[arg(long)]
     pub write: bool,
 
+    /// Serve the folder over read-only WebDAV at /dav/.
+    #[arg(long)]
+    pub webdav: bool,
+
     /// Allow --write on a non-loopback address without auth.
     #[arg(long)]
     pub unsafe_open_write: bool,

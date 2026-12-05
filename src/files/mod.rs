@@ -93,6 +93,8 @@ struct Ctx {
     query: Option<String>,
     headers: HeaderMap,
     flags: Flags,
+    /// Serve the bytes on disk: no live-reload injection, no sibling, no UI shell.
+    raw: bool,
 }
 
 pub async fn handle(State(s): State<AppState>, req: Request) -> Response {
@@ -122,6 +124,7 @@ pub async fn handle(State(s): State<AppState>, req: Request) -> Response {
         flags: Flags::parse(query.as_deref()),
         query,
         headers: req.headers().clone(),
+        raw: false,
     };
     match resolve(&s, ctx.path.clone()).await {
         Ok(r) if r.is_dir() => serve_dir(&s, &ctx, r, req).await,
@@ -137,6 +140,22 @@ pub async fn handle(State(s): State<AppState>, req: Request) -> Response {
         }
         Err(e) => crate::api::path_error(e),
     }
+}
+
+/// Serves `file` as it is on disk: Range, ETag, conditional requests and `-c` cache
+/// headers, but no live-reload injection, no precompressed sibling and no UI shell.
+///
+/// WebDAV reports the length and ETag of the file itself, so the body must match them.
+pub async fn serve_raw(s: &AppState, head: bool, headers: &HeaderMap, file: Resolved) -> Response {
+    let ctx = Ctx {
+        head,
+        path: String::new(),
+        query: None,
+        headers: headers.clone(),
+        flags: Flags::default(),
+        raw: true,
+    };
+    serve_file(s, &ctx, file).await
 }
 
 /// `safe_path::resolve` off the async runtime.
@@ -221,9 +240,9 @@ async fn serve_file(s: &AppState, ctx: &Ctx, file: Resolved) -> Response {
     }
 
     let is_html = mime::essence(&content_type) == "text/html";
-    let inject = s.config.live_reload && is_html;
+    let inject = !ctx.raw && s.config.live_reload && is_html;
     let has_range = ctx.headers.contains_key(header::RANGE);
-    let precompress = s.config.brotli || s.config.gzip;
+    let precompress = !ctx.raw && (s.config.brotli || s.config.gzip);
 
     let variant = if precompress && !has_range && !inject {
         pick_sibling(s, &ctx.headers, &file).await
@@ -536,6 +555,7 @@ pub(crate) fn prefers_json(headers: &HeaderMap) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
 
     fn h(name: HeaderName, v: &str) -> HeaderMap {
         let mut m = HeaderMap::new();
@@ -589,5 +609,79 @@ mod tests {
             content_disposition("na\"me é.txt"),
             "attachment; filename=\"na_me _.txt\"; filename*=UTF-8''na%22me%20%C3%A9.txt"
         );
+    }
+
+    fn state(
+        root: &std::path::Path,
+        cache: &std::path::Path,
+        edit: impl FnOnce(&mut Config),
+    ) -> AppState {
+        let mut c = Config::for_root(root);
+        c.cache_dir = cache.to_path_buf();
+        edit(&mut c);
+        AppState::new(c, "127.0.0.1:0".parse().unwrap()).unwrap()
+    }
+
+    async fn raw(s: &AppState, head: bool, headers: &HeaderMap, rel: &str) -> Response {
+        let r = resolve(s, rel.to_owned()).await.unwrap();
+        serve_raw(s, head, headers, r).await
+    }
+
+    async fn body(res: Response) -> Bytes {
+        axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn raw_skips_live_reload() {
+        let (root, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let html = b"<html><body>hi</body></html>";
+        std::fs::write(root.path().join("a.html"), html).unwrap();
+        let s = state(root.path(), cache.path(), |c| c.live_reload = true);
+        let res = raw(&s, false, &HeaderMap::new(), "/a.html").await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers()[header::CONTENT_LENGTH],
+            html.len().to_string()
+        );
+        assert_eq!(res.headers()[header::ACCEPT_RANGES], "bytes");
+        assert_eq!(body(res).await.as_ref(), html);
+    }
+
+    #[tokio::test]
+    async fn raw_skips_precompressed_sibling() {
+        let (root, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(root.path().join("a.txt"), b"plain text").unwrap();
+        std::fs::write(root.path().join("a.txt.gz"), b"not really gzip").unwrap();
+        let s = state(root.path(), cache.path(), |c| c.gzip = true);
+        let hdrs = h(header::ACCEPT_ENCODING, "gzip");
+        let res = raw(&s, false, &hdrs, "/a.txt").await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(!res.headers().contains_key(header::CONTENT_ENCODING));
+        assert!(!res.headers().contains_key(header::VARY));
+        assert_eq!(body(res).await.as_ref(), b"plain text");
+    }
+
+    #[tokio::test]
+    async fn raw_head_has_length_and_no_body() {
+        let (root, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(root.path().join("a.txt"), b"hello").unwrap();
+        let s = state(root.path(), cache.path(), |_| {});
+        let res = raw(&s, true, &HeaderMap::new(), "/a.txt").await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()[header::CONTENT_LENGTH], "5");
+        assert!(body(res).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn raw_honors_range() {
+        let (root, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(root.path().join("a.txt"), b"hello").unwrap();
+        let s = state(root.path(), cache.path(), |_| {});
+        let res = raw(&s, false, &h(header::RANGE, "bytes=0-1"), "/a.txt").await;
+        assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(res.headers()[header::CONTENT_RANGE], "bytes 0-1/5");
+        assert_eq!(body(res).await.as_ref(), b"he");
     }
 }

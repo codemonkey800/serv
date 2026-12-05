@@ -1,0 +1,353 @@
+//! PROPFIND for `Depth: 0` and `Depth: 1`.
+//!
+//! The request is checked in a fixed order (depth, body, probe filter, path), then answered
+//! with a `207 Multi-Status`. A folder at Depth 1 is streamed: a blocking walker appends one
+//! `<D:response>` per child to a buffer and hands it over a bounded channel in ~32 KiB
+//! chunks, so memory follows the chunk size rather than the folder size.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
+use http_body_util::{BodyExt, LengthLimitError, Limited};
+use tokio::sync::mpsc;
+
+use super::xml::{self, PropRequest, Resource};
+use crate::files::{etag, mime};
+use crate::safe_path::{PathError, Resolved, Root};
+use crate::state::AppState;
+
+/// Largest PROPFIND body accepted. Real ones are a few hundred bytes.
+const MAX_BODY: usize = 64 * 1024;
+/// The walker hands over its buffer once it passes this size.
+const CHUNK: usize = 32 * 1024;
+/// Chunks in flight between the walker and the response body.
+const QUEUE: usize = 2;
+
+const XML_TYPE: &str = "application/xml; charset=utf-8";
+
+/// The 403 body RFC 4918 §9.1 asks for when `Depth: infinity` is refused.
+const FINITE_DEPTH: &str = "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:error xmlns:D=\"DAV:\"><D:propfind-finite-depth/></D:error>";
+
+type Overrides = Arc<HashMap<String, String>>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Depth {
+    Zero,
+    One,
+}
+
+/// Answers a PROPFIND on `/dav/...`.
+pub async fn handle(s: &AppState, req: Request) -> Response {
+    let depth = match parse_depth(req.headers()) {
+        Ok(d) => d,
+        Err(res) => return res,
+    };
+    let raw = req.uri().path().to_owned();
+    let prop = match read_body(req).await {
+        Ok(p) => p,
+        Err(res) => return res,
+    };
+    let resolved = match super::resolve_request(s, &raw).await {
+        Ok(r) => r,
+        Err(res) => return res,
+    };
+
+    let is_dir = resolved.is_dir();
+    let self_href = xml::href(&resolved.rel, is_dir);
+    let name = display_name(s, &resolved);
+
+    // Everything that touches the disk before the 207 goes in one blocking call.
+    let mimetypes = s.config.mimetypes.clone();
+    let list = is_dir && depth == Depth::One;
+    let fs_path = resolved.fs_path.clone();
+    let prepared = tokio::task::spawn_blocking(move || {
+        let overrides = mimetypes.as_deref().map(mime::load_overrides);
+        let dir = if list {
+            Some(fs::read_dir(&fs_path))
+        } else {
+            None
+        };
+        (overrides, dir)
+    })
+    .await;
+    let Ok((overrides, dir)) = prepared else {
+        return crate::api::path_error(PathError::NotFound);
+    };
+    let dir = match dir.transpose() {
+        Ok(d) => d,
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            return crate::api::path_error(PathError::Forbidden);
+        }
+        Err(_) => return crate::api::path_error(PathError::NotFound),
+    };
+
+    let me = describe(&resolved.meta, &name, overrides.as_deref());
+    let mut res = match dir {
+        Some(dir) => {
+            let walk = Walk {
+                root: s.root.clone(),
+                dotfiles: s.config.dotfiles,
+                follow_external: s.config.follow_external_symlinks,
+                overrides,
+                prop: prop.clone(),
+                parent_href: self_href.clone(),
+            };
+            let head = {
+                let mut head = String::from(xml::MULTISTATUS_OPEN);
+                write(&mut head, &self_href, &me, &prop);
+                head
+            };
+            multistatus(Body::from_stream(stream(dir, walk, head)))
+        }
+        None => {
+            let mut body = String::from(xml::MULTISTATUS_OPEN);
+            write(&mut body, &self_href, &me, &prop);
+            body.push_str(xml::MULTISTATUS_CLOSE);
+            multistatus(Body::from(body))
+        }
+    };
+    // A folder asked for without its slash is answered under the slash form; PROPFIND is
+    // never redirected, because clients resend it as-is.
+    if is_dir
+        && !raw.ends_with('/')
+        && let Ok(v) = HeaderValue::from_str(&self_href)
+    {
+        res.headers_mut().insert(header::CONTENT_LOCATION, v);
+    }
+    res
+}
+
+/// `Depth` as the RFC reads it, except that a missing header means 1 (like miniserve, dufs
+/// and SabreDAV) rather than infinity.
+fn parse_depth(headers: &HeaderMap) -> Result<Depth, Response> {
+    let Some(v) = headers.get("depth") else {
+        return Ok(Depth::One);
+    };
+    match v.to_str().map(str::trim) {
+        Ok("0") => Ok(Depth::Zero),
+        Ok("1") => Ok(Depth::One),
+        Ok(v) if v.eq_ignore_ascii_case("infinity") => {
+            let mut res = (StatusCode::FORBIDDEN, FINITE_DEPTH).into_response();
+            let h = res.headers_mut();
+            h.insert(header::CONTENT_TYPE, HeaderValue::from_static(XML_TYPE));
+            h.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            Err(res)
+        }
+        _ => Err(crate::api::error(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "invalid Depth header",
+        )),
+    }
+}
+
+/// Reads at most [`MAX_BODY`] bytes of the request and parses them.
+async fn read_body(req: Request) -> Result<PropRequest, Response> {
+    let too_large = || {
+        crate::api::error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too_large",
+            "the PROPFIND body is too large",
+        )
+    };
+    let declared = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    if declared.is_some_and(|n| n > MAX_BODY as u64) {
+        return Err(too_large());
+    }
+    let bytes = match Limited::new(req.into_body(), MAX_BODY).collect().await {
+        Ok(c) => c.to_bytes(),
+        Err(e) if e.downcast_ref::<LengthLimitError>().is_some() => return Err(too_large()),
+        Err(_) => return Err(bad_body()),
+    };
+    xml::parse_propfind(&bytes).map_err(|_| bad_body())
+}
+
+fn bad_body() -> Response {
+    crate::api::error(
+        StatusCode::BAD_REQUEST,
+        "bad_request",
+        "malformed PROPFIND body",
+    )
+}
+
+/// The root folder's name for `/`, else the last requested segment.
+fn display_name(s: &AppState, r: &Resolved) -> String {
+    match r.rel.trim_matches('/').rsplit('/').next() {
+        Some(last) if !last.is_empty() => last.to_owned(),
+        _ => crate::api::info::root_name(&s.root.canon),
+    }
+}
+
+/// What the writer needs from a file or folder, computed the way GET computes it.
+struct Facts {
+    name: String,
+    is_dir: bool,
+    len: u64,
+    mtime: SystemTime,
+    created: SystemTime,
+    content_type: String,
+    etag: String,
+}
+
+fn describe(meta: &fs::Metadata, name: &str, overrides: Option<&HashMap<String, String>>) -> Facts {
+    let is_dir = meta.is_dir();
+    let len = meta.len();
+    let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+    Facts {
+        name: name.to_owned(),
+        is_dir,
+        len,
+        mtime,
+        created: creation_time(meta, mtime),
+        content_type: if is_dir {
+            String::new()
+        } else {
+            mime::content_type(name, overrides)
+        },
+        etag: if is_dir {
+            String::new()
+        } else {
+            etag(len, mtime)
+        },
+    }
+}
+
+/// The birth time, or when the platform has none: the earlier of ctime and mtime on Unix
+/// (ctime moves on every rename or chmod, so the minimum is the closest to a creation time),
+/// the mtime elsewhere.
+fn creation_time(meta: &fs::Metadata, mtime: SystemTime) -> SystemTime {
+    meta.created()
+        .unwrap_or_else(|_| fallback_created(meta, mtime))
+}
+
+#[cfg(unix)]
+fn fallback_created(meta: &fs::Metadata, mtime: SystemTime) -> SystemTime {
+    use std::os::unix::fs::MetadataExt;
+    let ctime = match u64::try_from(meta.ctime()) {
+        Ok(secs) => UNIX_EPOCH + std::time::Duration::new(secs, meta.ctime_nsec() as u32),
+        Err(_) => UNIX_EPOCH,
+    };
+    ctime.min(mtime)
+}
+
+#[cfg(not(unix))]
+fn fallback_created(_meta: &fs::Metadata, mtime: SystemTime) -> SystemTime {
+    mtime
+}
+
+fn write(out: &mut String, href: &str, f: &Facts, prop: &PropRequest) {
+    let res = Resource {
+        href,
+        displayname: &f.name,
+        is_dir: f.is_dir,
+        len: f.len,
+        mtime: f.mtime,
+        created: f.created,
+        content_type: &f.content_type,
+        etag: &f.etag,
+    };
+    xml::write_response(out, &res, prop);
+}
+
+fn multistatus(body: Body) -> Response {
+    let mut res = Response::new(body);
+    *res.status_mut() = StatusCode::MULTI_STATUS;
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(XML_TYPE));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    res
+}
+
+/// What the walker needs, owned so it can move to the blocking thread.
+struct Walk {
+    root: Arc<Root>,
+    dotfiles: bool,
+    follow_external: bool,
+    overrides: Option<Overrides>,
+    prop: PropRequest,
+    /// The folder's href, with its trailing slash.
+    parent_href: String,
+}
+
+/// The response body: `head` (the declaration and the folder itself) followed by every
+/// listed child. The walker runs on a blocking thread and stops as soon as a send fails,
+/// which is when the client has gone away.
+fn stream(
+    dir: fs::ReadDir,
+    walk: Walk,
+    head: String,
+) -> impl futures_util::Stream<Item = io::Result<Bytes>> {
+    let (tx, rx) = mpsc::channel(QUEUE);
+    tokio::task::spawn_blocking(move || walk_dir(dir, &walk, head, &tx));
+    // Fused: the compression layer can poll once more after the end, and a bare
+    // `unfold` panics if polled after it returned `None`.
+    futures_util::StreamExt::fuse(futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    }))
+}
+
+fn walk_dir(dir: fs::ReadDir, walk: &Walk, mut buf: String, tx: &mpsc::Sender<io::Result<Bytes>>) {
+    let flush = |buf: &mut String| {
+        let chunk = Bytes::from(std::mem::take(buf));
+        tx.blocking_send(Ok(chunk)).is_ok()
+    };
+    for item in dir {
+        let item = match item {
+            Ok(i) => i,
+            Err(e) => {
+                // End the body with an error so a truncated listing is never taken for a
+                // complete one.
+                tracing::warn!("PROPFIND listing failed: {e}");
+                let _ = tx.blocking_send(Err(e));
+                return;
+            }
+        };
+        let Some(name) = crate::api::list::visible_name(item.file_name(), walk.dotfiles) else {
+            continue;
+        };
+        if super::is_probe_name(&name) {
+            continue;
+        }
+        let Ok(ftype) = item.file_type() else {
+            continue;
+        };
+        let Some(meta) = crate::api::list::visible_meta(
+            &walk.root,
+            &item.path(),
+            ftype.is_symlink(),
+            walk.follow_external,
+        ) else {
+            continue;
+        };
+        let mut href = format!("{}{}", walk.parent_href, xml::encode_segment(&name));
+        if meta.is_dir() {
+            href.push('/');
+        }
+        let facts = describe(&meta, &name, walk.overrides.as_deref());
+        write(&mut buf, &href, &facts, &walk.prop);
+        if buf.len() >= CHUNK && !flush(&mut buf) {
+            return;
+        }
+    }
+    buf.push_str(xml::MULTISTATUS_CLOSE);
+    flush(&mut buf);
+}

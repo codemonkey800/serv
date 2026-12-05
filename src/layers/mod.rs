@@ -22,7 +22,8 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use crate::config::Config;
 use crate::state::AppState;
 
-/// Prefix of the write routes, which never get CORS headers.
+/// Prefix of the write routes, which never get CORS headers. `/dav` is skipped too under
+/// `--webdav`: `CorsLayer` answers every OPTIONS itself, which would hide the `DAV` header.
 const FS_PREFIX: &str = "/__serv/api/fs/";
 
 /// Bodies smaller than this are sent uncompressed.
@@ -64,10 +65,12 @@ pub fn apply(router: Router, s: &AppState) -> Router {
 
     if let Some(extra) = &config.cors {
         let cors = Arc::new(cors_layer(extra));
+        let webdav = config.webdav;
         router = router.layer(middleware::from_fn(move |req: Request, next: Next| {
             let cors = cors.clone();
             async move {
-                if req.uri().path().starts_with(FS_PREFIX) {
+                let path = req.uri().path();
+                if path.starts_with(FS_PREFIX) || (webdav && crate::dav::is_dav_path(path)) {
                     return next.run(req).await;
                 }
                 match cors.layer(next).oneshot(req).await {

@@ -86,6 +86,43 @@ fn render_warnings() {
 }
 
 #[test]
+fn render_webdav_line_and_warning() {
+    let mut c = cfg();
+    let root = tempfile::tempdir().unwrap();
+    let urls = urls_for(&c, 8080, &LAN);
+    let out = render(&c, root.path(), &urls, false);
+    assert!(!out.contains("WebDAV"), "{out}");
+
+    c.webdav = true;
+    let out = render(&c, root.path(), &urls, false);
+    assert!(
+        out.contains("WebDAV:   http://192.168.1.5:8080/dav/ (read-only)"),
+        "{out}"
+    );
+    assert!(
+        !out.contains('!'),
+        "no warning without a dav folder:\n{out}"
+    );
+
+    // Loopback only: the local URL stands in for the missing LAN one.
+    c.address = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let urls = urls_for(&c, 8080, &LAN);
+    let out = render(&c, root.path(), &urls, false);
+    assert!(
+        out.contains("WebDAV:   http://127.0.0.1:8080/dav/"),
+        "{out}"
+    );
+
+    std::fs::create_dir(root.path().join("dav")).unwrap();
+    let out = render(&c, root.path(), &urls, false);
+    assert!(out.contains("! /dav/ is now the WebDAV mount"), "{out}");
+
+    c.webdav = false;
+    let out = render(&c, root.path(), &urls, false);
+    assert!(!out.contains("WebDAV") && !out.contains('!'), "{out}");
+}
+
+#[test]
 fn render_qr_of_first_lan_url() {
     let c = cfg();
     let urls = urls_for(&c, 8080, &LAN);
