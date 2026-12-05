@@ -136,8 +136,12 @@ fn parse_depth(headers: &HeaderMap) -> Result<Depth, Response> {
         Ok("1") => Ok(Depth::One),
         Ok(v) if v.eq_ignore_ascii_case("infinity") => {
             let mut res = (StatusCode::FORBIDDEN, FINITE_DEPTH).into_response();
-            res.headers_mut()
-                .insert(header::CONTENT_TYPE, HeaderValue::from_static(XML_TYPE));
+            let h = res.headers_mut();
+            h.insert(header::CONTENT_TYPE, HeaderValue::from_static(XML_TYPE));
+            h.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
             Err(res)
         }
         _ => Err(crate::api::error(
@@ -266,6 +270,10 @@ fn multistatus(body: Body) -> Response {
     let h = res.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(XML_TYPE));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
     res
 }
 

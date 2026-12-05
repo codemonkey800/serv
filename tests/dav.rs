@@ -1187,3 +1187,26 @@ async fn propfind_streams_large_folders() {
     seen.dedup();
     assert_eq!(seen.len(), 5001, "each child once");
 }
+
+#[tokio::test]
+async fn propfind_sends_nosniff() {
+    let srv = dav_server().await;
+    srv.mkdir("sub");
+    srv.write("sub/a.txt", b"a");
+    for (path, depth) in [
+        ("/dav/sub/", Some("0")),
+        ("/dav/sub/", Some("1")),
+        ("/dav/sub/a.txt", Some("0")),
+    ] {
+        let res = propfind_raw(&srv, path, depth, ALLPROP).await;
+        assert_eq!(res.status().as_u16(), 207, "{path} {depth:?}");
+        assert_eq!(
+            res.headers()[header::X_CONTENT_TYPE_OPTIONS],
+            "nosniff",
+            "{path} {depth:?}"
+        );
+    }
+    let res = propfind_raw(&srv, "/dav/sub/", Some("infinity"), ALLPROP).await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert_eq!(res.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+}
