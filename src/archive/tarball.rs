@@ -497,4 +497,29 @@ mod tests {
         let err = w.write_all(&[1]).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
     }
+
+    #[tokio::test]
+    async fn a_failed_walk_ends_with_one_error_and_no_data() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().canonicalize().unwrap().join("gone");
+        let stream = stream_folder(missing.clone(), opts(tmp.path(), true), "top".into(), false);
+        let items: Vec<_> = stream.collect().await;
+        assert_eq!(items.len(), 1, "exactly one item");
+        assert_eq!(
+            items[0].as_ref().unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn channel_writer_discards_once_told_to() {
+        let (tx, mut rx) = mpsc::channel::<Chunk>(CHANNEL_CHUNKS);
+        let discard = Arc::new(AtomicBool::new(false));
+        let mut w = ChannelWriter::new(tx, discard.clone());
+        discard.store(true, Ordering::Relaxed);
+        w.write_all(&vec![1u8; 2 * CHUNK]).unwrap();
+        w.flush().unwrap();
+        drop(w);
+        assert!(rx.blocking_recv().is_none(), "nothing was sent");
+    }
 }
