@@ -9,6 +9,7 @@ use anyhow::{Result, anyhow, bail};
 
 use crate::access::{User, Users, check_name};
 use crate::cli::Cli;
+use crate::prefix::PathPrefix;
 use crate::safe_path::ResolveOpts;
 
 pub const DEFAULT_ROBOTS: &str = "User-agent: *\nDisallow: /";
@@ -65,6 +66,8 @@ pub struct Config {
     pub utc: bool,
     pub log_ip: bool,
     pub proxy: Option<String>,
+    /// `--path-prefix`: the URL prefix serv is mounted under; empty means none.
+    pub path_prefix: PathPrefix,
     /// `--spa`: root-relative fallback file.
     pub spa: Option<String>,
     pub username: Option<String>,
@@ -126,6 +129,7 @@ impl Config {
             utc: cli.utc,
             log_ip: cli.log_ip,
             proxy: cli.proxy,
+            path_prefix: cli.path_prefix.unwrap_or_default(),
             spa: optional_value(cli.spa, "index.html"),
             username: cli.username,
             password: cli.password,
@@ -170,6 +174,7 @@ impl Config {
             utc: false,
             log_ip: false,
             proxy: None,
+            path_prefix: PathPrefix::default(),
             spa: None,
             username: None,
             password: None,

@@ -13,6 +13,8 @@ use clap::error::ErrorKind;
 use clap::parser::ValueSource;
 use clap::{Arg, ArgAction, ArgMatches, Command, CommandFactory, FromArgMatches, Parser};
 
+use crate::prefix::PathPrefix;
+
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "serv",
@@ -99,6 +101,11 @@ pub struct Cli {
     /// requests.
     #[arg(long, value_name = "FILE", env = "SERV_SPA", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     pub spa: Option<String>,
+
+    /// Serve everything under this URL path prefix, like `/files`, for use behind a reverse proxy
+    /// that does not strip it. Requests outside the prefix get 404.
+    #[arg(long, env = "SERV_PATH_PREFIX", value_name = "PREFIX", value_parser = PathPrefix::parse)]
+    pub path_prefix: Option<PathPrefix>,
 
     /// Basic auth username.
     #[arg(long, env = "SERV_USERNAME")]
