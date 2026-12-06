@@ -561,6 +561,7 @@ fn log_line_format() {
     let line = serv::layers::log_line(
         "Tue, 01 Dec 2026 18:00:00 GMT",
         None,
+        None,
         &Method::GET,
         "/a b.txt?x=1",
         "curl/8",
@@ -572,11 +573,23 @@ fn log_line_format() {
     let line = serv::layers::log_line(
         "d",
         Some("10.0.0.2".parse().unwrap()),
+        None,
         &Method::HEAD,
         "/",
         "",
     );
     assert_eq!(line, "[d] 10.0.0.2 \"HEAD /\" \"\"");
+    let line = serv::layers::log_line(
+        "d",
+        Some("10.0.0.2".parse().unwrap()),
+        Some("alice"),
+        &Method::GET,
+        "/a",
+        "ua",
+    );
+    assert_eq!(line, "[d] 10.0.0.2 alice \"GET /a\" \"ua\"");
+    let line = serv::layers::log_line("d", None, Some("alice"), &Method::GET, "/a", "ua");
+    assert_eq!(line, "[d] alice \"GET /a\" \"ua\"");
 }
 
 #[test]

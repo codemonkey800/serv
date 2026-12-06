@@ -2,10 +2,14 @@
 //!
 //! Outermost first: request log, basic auth, CORS, compression, then the router.
 //!
+//! The request log writes its line when serv answers, with the signed-in user's name when
+//! there is one.
+//!
 //! The auth layer is always installed. It checks the credentials against every user and puts
 //! the [`Caller`] in the request extensions (and in the response's, for the log). With no
 //! users defined it ignores `Authorization` and every caller is anonymous.
 
+use std::io::Write;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -115,25 +119,33 @@ pub fn apply(router: Router, s: &AppState) -> Router {
                     .extensions()
                     .get::<ConnectInfo<SocketAddr>>()
                     .map(|ConnectInfo(addr)| addr.ip());
-                let ua = req
-                    .headers()
-                    .get(header::USER_AGENT)
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("");
-                let path = req
-                    .uri()
-                    .path_and_query()
-                    .map(|p| p.as_str())
-                    .unwrap_or("/");
-                let line = log_line(
-                    &log.date(),
-                    log.log_ip.then_some(ip).flatten(),
-                    req.method(),
-                    path,
-                    ua,
-                );
-                println!("{line}");
-                next.run(req).await
+                // The line is written when this guard drops, after serv answers, or when the
+                // request is dropped before that (client gone, handler panic).
+                let mut entry = LogEntry {
+                    date: log.date(),
+                    ip: log.log_ip.then_some(ip).flatten(),
+                    user: None,
+                    method: req.method().clone(),
+                    path: req
+                        .uri()
+                        .path_and_query()
+                        .map(|p| p.as_str())
+                        .unwrap_or("/")
+                        .to_owned(),
+                    user_agent: req
+                        .headers()
+                        .get(header::USER_AGENT)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_owned(),
+                };
+                let res = next.run(req).await;
+                entry.user = res
+                    .extensions()
+                    .get::<Caller>()
+                    .and_then(Caller::name)
+                    .map(str::to_owned);
+                res
             }
         }));
     }
@@ -252,19 +264,51 @@ impl LogOpts {
     }
 }
 
+/// A request's log line, written to stdout when it drops.
+struct LogEntry {
+    date: String,
+    ip: Option<std::net::IpAddr>,
+    user: Option<String>,
+    method: Method,
+    path: String,
+    user_agent: String,
+}
+
+impl Drop for LogEntry {
+    fn drop(&mut self) {
+        let line = log_line(
+            &self.date,
+            self.ip,
+            self.user.as_deref(),
+            &self.method,
+            &self.path,
+            &self.user_agent,
+        );
+        // `println!` panics on a closed stdout, and a panic while unwinding aborts.
+        let _ = writeln!(std::io::stdout().lock(), "{line}");
+    }
+}
+
 /// One http-server-style request line: `[date] "GET /path" "ua"`, with the client IP after
-/// the date when given.
+/// the date when given, then the signed-in user's name.
 pub fn log_line(
     date: &str,
     ip: Option<std::net::IpAddr>,
+    user: Option<&str>,
     method: &Method,
     path: &str,
     user_agent: &str,
 ) -> String {
-    match ip {
-        Some(ip) => format!("[{date}] {ip} \"{method} {path}\" \"{user_agent}\""),
-        None => format!("[{date}] \"{method} {path}\" \"{user_agent}\""),
+    let mut line = format!("[{date}] ");
+    if let Some(ip) = ip {
+        line.push_str(&format!("{ip} "));
     }
+    if let Some(user) = user {
+        line.push_str(user);
+        line.push(' ');
+    }
+    line.push_str(&format!("\"{method} {path}\" \"{user_agent}\""));
+    line
 }
 
 /// `-U` dates, like JavaScript's `toUTCString()`: `Tue, 01 Dec 2026 18:00:00 GMT`.
