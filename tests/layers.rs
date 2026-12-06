@@ -682,3 +682,117 @@ async fn request_log_does_not_disturb_responses() {
         assert_eq!(res.text().await.unwrap(), "logged");
     }
 }
+
+/// Kills the child when dropped, so a failed assertion can't leave a server running.
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Reads lines from the server's stdout until one satisfies `pred`, or fails after a deadline
+/// so a missing line can't hang the test.
+fn wait_for_line(
+    rx: &std::sync::mpsc::Receiver<String>,
+    seen: &mut Vec<String>,
+    what: &str,
+    pred: impl Fn(&str) -> bool,
+) -> String {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(line) => {
+                seen.push(line.clone());
+                if pred(&line) {
+                    return line;
+                }
+            }
+            Err(e) => panic!("no line for {what} ({e}); stdout so far: {seen:#?}"),
+        }
+    }
+}
+
+/// `--auth` from the command line to the name in the request log. The log goes to stdout, which
+/// an in-process test can't read, so this runs the real binary.
+#[tokio::test]
+async fn auth_flags_name_the_user_in_the_request_log() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let root = tempfile::tempdir().unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_serv"))
+        .env_remove("SERV_USERNAME")
+        .env_remove("SERV_PASSWORD")
+        .args(["-a", "127.0.0.1", "-p", "0", "--no-qr"])
+        .args(["--auth", "alice:pw1", "--auth", "bob:pw2"])
+        .arg(root.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut child = KillOnDrop(child);
+
+    let stdout = child.0.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut seen = Vec::new();
+    let banner = wait_for_line(&rx, &mut seen, "the banner's Local line", |l| {
+        l.trim_start().starts_with("Local:")
+    });
+    let base = banner
+        .trim_start()
+        .trim_start_matches("Local:")
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+    assert!(base.starts_with("http://127.0.0.1:"), "{banner}");
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .unwrap();
+
+    let res = client
+        .get(format!("{base}/"))
+        .basic_auth("alice", Some("pw1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    wait_for_line(&rx, &mut seen, "alice's request", |l| {
+        l.contains(" alice \"GET /")
+    });
+
+    let res = client
+        .get(format!("{base}/"))
+        .basic_auth("bob", Some("pw2"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    wait_for_line(&rx, &mut seen, "bob's request", |l| {
+        l.contains(" bob \"GET /")
+    });
+
+    let res = client.get(format!("{base}/")).send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    let line = wait_for_line(&rx, &mut seen, "the refused request", |l| {
+        l.contains("] \"GET /")
+    });
+    assert!(!line.contains("alice") && !line.contains("bob"), "{line}");
+}
