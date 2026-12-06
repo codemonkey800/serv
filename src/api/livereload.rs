@@ -12,11 +12,13 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::state::AppState;
 
-/// The client script: EventSource reconnects on its own.
+/// The client script: EventSource reconnects on its own. The event stream URL is resolved
+/// against the script's own URL, so it follows the path prefix without the script knowing it.
 pub const SCRIPT: &str = r#"(() => {
   if (window.__servLiveReload) return;
   window.__servLiveReload = true;
-  const es = new EventSource('/__serv/livereload');
+  const script = document.currentScript;
+  const es = new EventSource(new URL('livereload', script.src));
   es.addEventListener('css', () => {
     const stamp = String(Date.now());
     for (const link of document.querySelectorAll('link[rel~="stylesheet" i]')) {
