@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   downloadUrl,
   fetchList,
+  fileHash,
   mkdir,
   remove,
   rename,
@@ -131,6 +132,42 @@ describe('requests', () => {
     expect(thumbUrl('/p.jpg', 256)).toBe('/__serv/thumb?path=/p.jpg&size=256');
     expect(vttUrl('/s.srt')).toBe('/__serv/vtt?path=/s.srt');
     expect(downloadUrl('/d/')).toBe('/__serv/download?path=/d/');
+  });
+
+  describe('fileHash', () => {
+    const digest = 'ab'.repeat(32);
+
+    it('fetches the segment-encoded path with ?hash and passes the signal', async () => {
+      const f = stubFetch(new Response(digest));
+      const ac = new AbortController();
+      expect(await fileHash('/a b/c#d.iso', ac.signal)).toBe(digest);
+      expect(lastUrl(f)).toBe('/a%20b/c%23d.iso?hash');
+      expect(lastInit(f).signal).toBe(ac.signal);
+    });
+
+    it('accepts a trailing newline', async () => {
+      stubFetch(new Response(digest + '\n'));
+      expect(await fileHash('/x')).toBe(digest);
+    });
+
+    it('rejects a non-digest body as unknown', async () => {
+      stubFetch(new Response('<!doctype html><html></html>', { status: 200 }));
+      const err = await fileHash('/x').catch((e) => e);
+      expect(err).toBeInstanceOf(ApiError);
+      expect(err.code).toBe('unknown');
+    });
+
+    it('rejects an uppercase or wrong-length digest', async () => {
+      stubFetch(new Response(digest.toUpperCase()));
+      expect((await fileHash('/x').catch((e) => e)).code).toBe('unknown');
+      stubFetch(new Response(digest.slice(1)));
+      expect((await fileHash('/x').catch((e) => e)).code).toBe('unknown');
+    });
+
+    it('maps a 404 JSON error to not_found', async () => {
+      stubFetch(json({ error: 'not_found', message: 'gone' }, 404));
+      expect((await fileHash('/x').catch((e) => e)).code).toBe('not_found');
+    });
   });
 
   it('write routes send X-Serv-Write and JSON bodies', async () => {
