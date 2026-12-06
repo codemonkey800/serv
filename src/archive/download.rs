@@ -1,6 +1,9 @@
-//! Streams a folder as a zip built on the fly.
+//! The folder walker shared by every folder download, and the zip writer.
 //!
-//! A blocking walker feeds a bounded channel; an async task writes each file into an
+//! [`walk`] lists the folders and regular files of a download, and [`Format`] names the archive
+//! formats. The tar writers live in [`super::tarball`].
+//!
+//! For a zip, a blocking walker feeds a bounded channel; an async task writes each file into an
 //! async_zip writer over a duplex pipe, and the pipe's read half is the response body. Every
 //! stage is bounded, so a slow client slows the walk, and a dropped client breaks the pipe,
 //! which ends the writer task, which closes the channel, which stops the walker.
@@ -36,14 +39,71 @@ pub struct WalkOpts {
     pub follow_external_symlinks: bool,
 }
 
-struct Item {
-    /// Path inside the zip, `/`-separated, without a trailing `/`.
-    rel: String,
-    path: PathBuf,
-    is_dir: bool,
-    mtime: Option<SystemTime>,
+/// The archive format of a folder download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    Zip,
+    Tar,
+    TarGz,
+}
+
+impl Format {
+    /// `zip`, `tar` or `tar.gz`, exact.
+    pub fn parse(s: &str) -> Option<Format> {
+        match s {
+            "zip" => Some(Format::Zip),
+            "tar" => Some(Format::Tar),
+            "tar.gz" => Some(Format::TarGz),
+            _ => None,
+        }
+    }
+
+    /// `zip`, `tar` or `tar.gz`: the download's file extension.
+    pub fn extension(self) -> &'static str {
+        match self {
+            Format::Zip => "zip",
+            Format::Tar => "tar",
+            Format::TarGz => "tar.gz",
+        }
+    }
+
+    /// `application/zip`, `application/x-tar` or `application/gzip`.
+    pub fn content_type(self) -> &'static str {
+        match self {
+            Format::Zip => "application/zip",
+            Format::Tar => "application/x-tar",
+            Format::TarGz => "application/gzip",
+        }
+    }
+}
+
+/// A folder or regular file found by [`walk`].
+pub(super) struct Item {
+    /// Path inside the archive, `/`-separated, without a trailing `/`.
+    pub(super) rel: String,
+    pub(super) path: PathBuf,
+    pub(super) is_dir: bool,
+    pub(super) mtime: Option<SystemTime>,
     #[cfg_attr(not(unix), allow(dead_code))]
-    mode: u32,
+    pub(super) mode: u32,
+}
+
+impl Item {
+    /// The Unix permission bits to store: the file's `mode & 0o7777` on Unix, and 755 for a
+    /// folder or 644 for a file when that is 0 or off Unix.
+    pub(super) fn unix_mode(&self) -> u32 {
+        #[cfg(unix)]
+        let mode = self.mode & 0o7777;
+        #[cfg(not(unix))]
+        let mode = 0;
+        if mode != 0 {
+            mode
+        } else if self.is_dir {
+            0o755
+        } else {
+            0o644
+        }
+    }
 }
 
 /// Starts zipping the folder `dir` (canonical) and returns the zip bytes as a stream. A
@@ -51,7 +111,9 @@ struct Item {
 /// download rather than a silently truncated one.
 pub fn stream_folder(dir: PathBuf, opts: WalkOpts) -> impl Stream<Item = io::Result<Bytes>> {
     let (items_tx, items_rx) = mpsc::channel(WALK_QUEUE);
-    tokio::task::spawn_blocking(move || walk(&dir, &opts, &items_tx));
+    tokio::task::spawn_blocking(move || {
+        walk(&dir, &opts, |item| items_tx.blocking_send(item).is_ok());
+    });
 
     let (pipe_w, pipe_r) = tokio::io::duplex(PIPE_BYTES);
     let (err_tx, err_rx) = oneshot::channel::<io::Error>();
@@ -86,7 +148,7 @@ async fn write_zip<W: AsyncWrite + Unpin>(
     let mut buf = vec![0u8; READ_CHUNK];
     while let Some(item) = items.recv().await {
         if item.is_dir {
-            let entry = builder(format!("{}/", item.rel), Compression::Stored, &item, 0o755);
+            let entry = builder(format!("{}/", item.rel), Compression::Stored, &item);
             zip.write_entry_whole(entry, &[]).await.map_err(zip_err)?;
             continue;
         }
@@ -102,7 +164,7 @@ async fn write_zip<W: AsyncWrite + Unpin>(
         } else {
             Compression::Deflate
         };
-        let entry = builder(item.rel.clone(), method, &item, 0o644);
+        let entry = builder(item.rel.clone(), method, &item);
         let mut writer = zip
             .write_entry_stream(entry)
             .await
@@ -121,12 +183,8 @@ async fn write_zip<W: AsyncWrite + Unpin>(
     out.shutdown().await
 }
 
-fn builder(name: String, method: Compression, item: &Item, default_mode: u32) -> ZipEntryBuilder {
-    #[cfg(unix)]
-    let mode = item.mode & 0o7777;
-    #[cfg(not(unix))]
-    let mode = default_mode;
-    let mode = if mode == 0 { default_mode } else { mode };
+fn builder(name: String, method: Compression, item: &Item) -> ZipEntryBuilder {
+    let mode = item.unix_mode();
     let kind_bits = if item.is_dir { 0o040000 } else { 0o100000 };
     let mut b =
         ZipEntryBuilder::new(name.into(), method).unix_permissions((kind_bits | mode) as u16);
@@ -179,9 +237,9 @@ pub fn stored(name: &str) -> bool {
     }
 }
 
-/// Walks `dir` in name order and sends every folder and regular file. Runs on a blocking
-/// thread and returns as soon as the receiver is gone.
-fn walk(dir: &Path, opts: &WalkOpts, tx: &mpsc::Sender<Item>) {
+/// Calls `sink` for every folder and regular file under `dir`, in name order. Stops when
+/// `sink` returns false. Blocking: run it on a blocking thread.
+pub(super) fn walk(dir: &Path, opts: &WalkOpts, mut sink: impl FnMut(Item) -> bool) {
     let it = walkdir::WalkDir::new(dir)
         .follow_links(true)
         .min_depth(1)
@@ -220,7 +278,7 @@ fn walk(dir: &Path, opts: &WalkOpts, tx: &mpsc::Sender<Item>) {
             mtime: meta.modified().ok(),
             mode,
         };
-        if tx.blocking_send(item).is_err() {
+        if !sink(item) {
             return;
         }
     }
