@@ -61,7 +61,7 @@ pub async fn handle(s: &AppState, req: Request) -> Response {
     };
 
     let is_dir = resolved.is_dir();
-    let self_href = xml::href(&resolved.rel, is_dir);
+    let self_href = s.config.path_prefix.join(&xml::href(&resolved.rel, is_dir));
     let name = display_name(s, &resolved);
 
     // Everything that touches the disk before the 207 goes in one blocking call.

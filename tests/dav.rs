@@ -1210,3 +1210,91 @@ async fn propfind_sends_nosniff() {
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
     assert_eq!(res.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
 }
+
+// ---- path prefix ----
+
+async fn prefixed_dav_server() -> TestServer {
+    let prefix = serv::prefix::PathPrefix::parse("/files").unwrap();
+    spawn(move |c| {
+        c.webdav = true;
+        c.path_prefix = prefix;
+    })
+    .await
+}
+
+#[tokio::test]
+async fn prefix_propfind_hrefs_carry_the_prefix() {
+    let srv = prefixed_dav_server().await;
+    srv.write("a/b.txt", b"x");
+    srv.write("my dir/c.txt", b"y");
+
+    let entries = propfind(&srv, "/files/dav/", Some("1"), "").await;
+    assert_eq!(
+        sorted(hrefs(&entries)),
+        ["/files/dav/", "/files/dav/a/", "/files/dav/my%20dir/"]
+    );
+
+    let entries = propfind(&srv, "/files/dav/a/", Some("1"), "").await;
+    assert_eq!(
+        sorted(hrefs(&entries)),
+        ["/files/dav/a/", "/files/dav/a/b.txt"]
+    );
+}
+
+#[tokio::test]
+async fn prefix_propfind_folder_without_slash_has_content_location() {
+    let srv = prefixed_dav_server().await;
+    srv.write("a/b.txt", b"x");
+    for (path, href, location) in [
+        ("/files/dav", "/files/dav/", Some("/files/dav/")),
+        ("/files/dav/a", "/files/dav/a/", Some("/files/dav/a/")),
+        ("/files/dav/a/", "/files/dav/a/", None),
+    ] {
+        let res = propfind_raw(&srv, path, Some("0"), "").await;
+        assert_eq!(res.status().as_u16(), 207, "{path}");
+        assert_eq!(
+            res.headers()
+                .get(header::CONTENT_LOCATION)
+                .map(|v| v.to_str().unwrap()),
+            location,
+            "{path}"
+        );
+        let entries = parse_multistatus(&res.text().await.unwrap());
+        assert_eq!(hrefs(&entries), [href], "{path}");
+    }
+}
+
+#[tokio::test]
+async fn prefix_get_on_a_folder_redirects_into_the_prefix() {
+    let srv = prefixed_dav_server().await;
+    srv.mkdir("a");
+    srv.mkdir("my dir");
+    for (path, loc) in [
+        ("/files/dav/a/", "/files/a/"),
+        ("/files/dav/a", "/files/a/"),
+        ("/files/dav/", "/files/"),
+        ("/files/dav", "/files/"),
+        ("/files/dav/my%20dir/", "/files/my%20dir/"),
+    ] {
+        let res = send(&srv, "GET", path).await;
+        assert_eq!(res.status(), StatusCode::FOUND, "{path}");
+        assert_eq!(res.headers()[header::LOCATION], loc, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn prefix_options_and_outside_paths() {
+    let srv = prefixed_dav_server().await;
+    srv.write("a.txt", b"x");
+    let res = send(&srv, "OPTIONS", "/files/dav/").await;
+    assert_dav_options(&res, "OPTIONS /files/dav/");
+
+    for (m, path) in [
+        ("OPTIONS", "/dav/"),
+        ("PROPFIND", "/dav/"),
+        ("GET", "/dav/a.txt"),
+    ] {
+        let res = send(&srv, m, path).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "{m} {path}");
+    }
+}
