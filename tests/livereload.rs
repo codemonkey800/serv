@@ -118,7 +118,8 @@ async fn script_is_served_no_cache() {
             .contains("javascript")
     );
     let js = res.text().await.unwrap();
-    assert!(js.contains("new EventSource(new URL('livereload', script.src))"));
+    assert!(js.contains("new URL('livereload', src)"));
+    assert!(js.contains("document.currentScript?.src"));
     assert!(js.contains("location.reload()"));
     assert!(js.contains("stylesheet"));
 }
@@ -164,7 +165,8 @@ async fn prefixed_script_and_stream_are_served() {
     let res = s.get("/files/__serv/livereload.js").await;
     assert_eq!(res.status(), StatusCode::OK);
     let js = res.text().await.unwrap();
-    assert!(!js.contains("'/__serv/livereload'"), "{js}");
+    // The root URL is only the fallback when there is no script URL to resolve against.
+    assert!(js.contains("new URL('livereload', src)"), "{js}");
     assert!(js.contains("document.currentScript"));
     let res = s.get("/files/__serv/livereload").await;
     assert_eq!(res.status(), StatusCode::OK);

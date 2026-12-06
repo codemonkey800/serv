@@ -17,8 +17,8 @@ use crate::state::AppState;
 pub const SCRIPT: &str = r#"(() => {
   if (window.__servLiveReload) return;
   window.__servLiveReload = true;
-  const script = document.currentScript;
-  const es = new EventSource(new URL('livereload', script.src));
+  const src = document.currentScript?.src;
+  const es = new EventSource(src ? new URL('livereload', src) : '/__serv/livereload');
   es.addEventListener('css', () => {
     const stamp = String(Date.now());
     for (const link of document.querySelectorAll('link[rel~="stylesheet" i]')) {
