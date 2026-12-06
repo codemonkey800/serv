@@ -17,6 +17,9 @@
 .sw[aria-checked=true] i::after{transform:translateX(14px);background:var(--c-accent-ink)}
 .vacts{display:flex;align-items:center;gap:2px}
 .vacts a.ibtn{text-decoration:none}
+.cksum{width:340px;padding:var(--s-4);display:flex;flex-direction:column;gap:var(--s-3)}
+.cksum h3{font-size:var(--fs-md);font-weight:var(--fw-medium);letter-spacing:var(--ls-tight)}
+.cksum p{color:var(--c-text-3);font-size:var(--fs-xs)}
 /* pan-y leaves horizontal touch moves to the swipe handler */
 .vstage{flex:1;min-height:0;position:relative;display:flex;overflow:hidden;touch-action:pan-y}
 .vmain{flex:1;min-width:0;position:relative;overflow:auto;display:flex;flex-direction:column;scrollbar-width:thin}
@@ -50,6 +53,8 @@
   .vacts,.vpos{order:5}
   .vacts{flex:1;justify-content:space-between}
   .vpos span{min-width:64px}
+  .vacts .pop{position:static}
+  .vtop .menu.cksum{left:12px;right:12px;top:100%;margin-top:4px;width:auto;min-width:0}
   .vtop .ibtn{width:var(--hit);height:var(--hit)}
   .vpos .ibtn{width:var(--ctl-h);height:var(--ctl-h)}
   .edge{display:none}

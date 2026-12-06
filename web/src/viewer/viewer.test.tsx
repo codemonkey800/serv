@@ -1,4 +1,4 @@
-import { render, screen } from '@solidjs/testing-library';
+import { fireEvent, render, screen } from '@solidjs/testing-library';
 import { Show } from '@solidjs/web';
 import { flush } from 'solid-js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -9,6 +9,7 @@ import { Browser } from '../browser';
 import { setFilter, setSort } from '../browser/order';
 import { entry, fakeLayout, go, listing, press, resetAll, settle, stubServer } from '../browser/testutil';
 import { dismissToast, toastItems } from '../lib/toast';
+import { resetChecksums } from './checksum';
 import { clearPreloads } from './preload';
 import { folderSiblings, sameTypeFilter, stepIndex } from './siblings';
 
@@ -70,6 +71,7 @@ let stopRouter: () => void;
 beforeEach(() => {
   resetAll();
   resetViewer();
+  resetChecksums();
   clearPreloads();
   preloaded.length = 0;
   vi.stubGlobal('Image', FakeImage);
@@ -303,6 +305,25 @@ describe('viewer frame', () => {
     );
   });
 
+  it('has a checksum button for a file; Esc closes its popover first, then the viewer', async () => {
+    const { fetch } = await open('/d/a.png?view');
+    const btn = screen.getByLabelText('Checksum');
+    expect(btn).toHaveAttribute('data-action', 'checksum');
+    fetch.mockImplementation(async (input: RequestInfo | URL) =>
+      String(input).endsWith('?hash') ? new Response('ab'.repeat(32)) : new Response('x'),
+    );
+    btn.click();
+    await settle();
+    expect(screen.getByLabelText('SHA-256')).toHaveValue('ab'.repeat(32));
+    fireEvent.keyDown(document.body, { key: 'Escape' });
+    flush();
+    expect(screen.queryByRole('dialog', { name: 'SHA-256 checksum' })).toBeNull();
+    expect(mode()).toBe('view');
+    fireEvent.keyDown(document.body, { key: 'Escape' });
+    flush();
+    expect(where()).toBe('/d/');
+  });
+
   it('Close and Esc browse to the parent with the file named in the hash', async () => {
     await open('/d/my%20pic%20%231.png?view');
     screen.getByLabelText('Close viewer (Esc)').click();
@@ -356,6 +377,11 @@ describe('zip entry mode', () => {
     expect(shownName(container)).toBe('y.png');
     expect(zipCalls).toHaveLength(1); // cached
     expect(preloaded).toContain('/__serv/zip/entry?path=/arch/a.zip&entry=pics%2Fy.png');
+  });
+
+  it('has no checksum button for a zip entry', async () => {
+    await open(viewUrl('/arch/a.zip', 'pics/x.png'));
+    expect(screen.queryByLabelText('Checksum')).toBeNull();
   });
 
   it('shows the archive viewer, not a zip entry, for a folder inside the archive', async () => {
