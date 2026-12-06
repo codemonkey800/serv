@@ -150,7 +150,8 @@ method returns 405 with code `bad_request`.
   - The response is `Content-Disposition: attachment`, with `filename*` added for non-ASCII
     names. There is no `Content-Length`. `Cache-Control` is `no-store`. The body is never
     compressed in transit, so there is no `Content-Encoding`.
-  - A tar keeps permission bits and modification times. Owner ids are 0 and owner names are
+  - A tar keeps the read, write and execute bits and modification times, and drops setuid,
+    setgid and sticky. Owner ids are 0 and owner names are
     empty. Symlinks are followed and stored as regular files and folders, never as links.
     The tar skips the same things as the zip: dotfiles (with `--no-dotfiles`) and links
     leaving the root (without `--follow-external-symlinks`).

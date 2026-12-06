@@ -168,7 +168,8 @@ fn header_for(item: &Item, kind: EntryType) -> Header {
         .map_or(0, |d| d.as_secs());
     let mut header = Header::new_gnu();
     header.set_entry_type(kind);
-    header.set_mode(item.unix_mode());
+    // Drop setuid, setgid and sticky: the owner is forced to 0, so they would extract as root-owned.
+    header.set_mode(item.unix_mode() & 0o777);
     header.set_mtime(mtime);
     header.set_uid(0);
     header.set_gid(0);
@@ -385,12 +386,16 @@ mod tests {
         fs::write(p.join("f"), "x").unwrap();
         fs::write(p.join("run.sh"), "#!/bin/sh").unwrap();
         fs::create_dir(p.join("d")).unwrap();
+        fs::write(p.join("suid"), "x").unwrap();
+        fs::create_dir(p.join("sgid")).unwrap();
         let mode = |path: &str, m: u32| {
             fs::set_permissions(p.join(path), fs::Permissions::from_mode(m)).unwrap();
         };
         mode("f", 0o640);
         mode("run.sh", 0o755);
         mode("d", 0o750);
+        mode("suid", 0o4755);
+        mode("sgid", 0o2755);
         let when = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         fs::File::options()
             .write(true)
@@ -417,6 +422,8 @@ mod tests {
         assert_eq!(seen["top/f"], (0o640, 1_700_000_000, 0, 0));
         assert_eq!(seen["top/run.sh"].0, 0o755);
         assert_eq!(seen["top/d/"].0, 0o750);
+        assert_eq!(seen["top/suid"].0, 0o755, "setuid is dropped");
+        assert_eq!(seen["top/sgid/"].0, 0o755, "setgid is dropped");
         assert_eq!(seen["top/d/"].2, 0);
         assert_eq!(seen["top/"].3, 0);
     }
