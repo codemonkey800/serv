@@ -2,6 +2,8 @@ import { fireEvent, render, screen } from '@solidjs/testing-library';
 import { flush } from 'solid-js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Browser } from '.';
+import { Grid } from './Grid';
+import { List } from './List';
 import type { Entry, SizeResponse } from '../api/types';
 import { mode, path } from '../app/router';
 import { browserOrder, setView } from './order';
@@ -511,5 +513,42 @@ describe('inside the app shell', () => {
     await settle();
     expect(container.querySelector('.bctl')).toBeNull();
     expect(container.querySelector('.hdr-sub')).toBeNull();
+  });
+});
+
+describe('after slot', () => {
+  const view = (C: typeof List | typeof Grid) =>
+    render(() => (
+      <C
+        entries={() => basic().entries}
+        selectedIndex={() => 0}
+        select={() => {}}
+        open={() => {}}
+        bind={() => {}}
+        after={() => <p data-testid="after">marker</p>}
+      />
+    ));
+
+  for (const [name, C] of [
+    ['list', List],
+    ['grid', Grid],
+  ] as const) {
+    it(`puts the ${name}'s slot inside .scroll, after the listbox and outside it`, () => {
+      const { container } = view(C);
+      const scroll = container.querySelector('.scroll')!;
+      const marker = screen.getByTestId('after');
+      const box = container.querySelector('[role=listbox]')!;
+      expect(scroll).toContainElement(marker);
+      expect(box).not.toContainElement(marker);
+      expect(box.compareDocumentPosition(marker) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    });
+  }
+
+  it('wraps the list header and rows in one parent that is not .scroll', () => {
+    const { container } = view(List);
+    const lg = container.querySelector('.lg')!;
+    const vlist = container.querySelector('.vlist')!;
+    expect(lg.parentElement).toBe(vlist.parentElement);
+    expect(lg.parentElement).not.toBe(container.querySelector('.scroll'));
   });
 });

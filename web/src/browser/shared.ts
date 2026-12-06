@@ -1,3 +1,4 @@
+import type { JSX } from '@solidjs/web';
 import type { Accessor } from 'solid-js';
 import type { Entry, Info } from '../api/types';
 import { thumbUrl } from '../api/client';
@@ -13,6 +14,8 @@ export interface ViewProps {
   open: (i: number) => void;
   /** Called once with the view's handle, so keyboard moves can scroll and know the columns. */
   bind: (h: ViewHandle) => void;
+  /** Rendered inside the scroll element after the rows or tiles, as a sibling of the listbox. */
+  after?: () => JSX.Element;
 }
 
 export interface ViewHandle {

@@ -90,33 +90,36 @@ export function List(props: ViewProps) {
 
   return (
     <div class={rowSlot()?.actions ? 'scroll w' : 'scroll'} ref={(el) => (scrollEl = el)} data-view="list">
-      <Head acts={!!rowSlot()?.actions} />
-      <div
-        class="vlist"
-        role="listbox"
-        aria-label="Files"
-        style={{ height: `${v.totalSize() - HEAD}px` }}
-      >
-        <For each={v.items()} keyed={(it) => it.key}>
-          {(item) => {
-            const i = () => item().index;
-            const e = (): Entry | undefined => props.entries()[i()];
-            return (
-              <Show when={e()}>
-                {(entry) => (
-                  <Row
-                    entry={entry()}
-                    index={i()}
-                    top={item().start - HEAD}
-                    selected={props.selectedIndex() === i()}
-                    props={props}
-                  />
-                )}
-              </Show>
-            );
-          }}
-        </For>
+      <div>
+        <Head acts={!!rowSlot()?.actions} />
+        <div
+          class="vlist"
+          role="listbox"
+          aria-label="Files"
+          style={{ height: `${v.totalSize() - HEAD}px` }}
+        >
+          <For each={v.items()} keyed={(it) => it.key}>
+            {(item) => {
+              const i = () => item().index;
+              const e = (): Entry | undefined => props.entries()[i()];
+              return (
+                <Show when={e()}>
+                  {(entry) => (
+                    <Row
+                      entry={entry()}
+                      index={i()}
+                      top={item().start - HEAD}
+                      selected={props.selectedIndex() === i()}
+                      props={props}
+                    />
+                  )}
+                </Show>
+              );
+            }}
+          </For>
+        </div>
       </div>
+      {props.after?.()}
     </div>
   );
 }
