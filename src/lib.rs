@@ -1,5 +1,6 @@
 //! serv: a fast static file server with a built-in file browser.
 
+pub mod access;
 pub mod api;
 pub mod archive;
 pub mod banner;
