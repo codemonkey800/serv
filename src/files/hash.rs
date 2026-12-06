@@ -4,9 +4,6 @@
 //! gets an old digest. At most [`MAX_HASHES`] files are read at once, and a request whose
 //! client goes away stops reading between chunks.
 
-// T2 wires this into the raw file handler and removes this allow.
-#![allow(dead_code)]
-
 use std::fmt::Write as _;
 use std::io::{self, Read};
 use std::num::NonZeroUsize;
