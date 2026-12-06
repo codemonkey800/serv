@@ -155,7 +155,7 @@ function FolderDownload() {
                 role="menuitem"
                 href={downloadHref(path(), false, f.format)}
                 download=""
-                onClick={() => close()}
+                onClick={() => close(true)}
               >
                 {f.label}
                 <small>{f.ext}</small>

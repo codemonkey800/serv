@@ -252,6 +252,7 @@ describe('ShareMenu', () => {
       fireEvent.click(tar);
       flush();
       expect(screen.queryByRole('menu')).toBeNull();
+      expect(screen.getByLabelText('Download folder')).toHaveFocus();
     });
 
     it('keeps a direct link in a file view', () => {
