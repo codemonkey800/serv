@@ -1,10 +1,15 @@
 //! Command-line flags. Names follow NPM's `http-server`; serv's own features get new long flags.
+//!
+//! Every flag also reads a `SERV_*` environment variable: `SERV_` plus the arg id upper-cased
+//! (`--follow-external-symlinks` is `SERV_FOLLOW_EXTERNAL_SYMLINKS`). Give each new flag an
+//! explicit `env = "SERV_…"`; a test fails when one is missing or misnamed.
 
 use std::ffi::OsString;
 use std::net::IpAddr;
 use std::path::PathBuf;
 
-use clap::{Arg, ArgAction, Command, CommandFactory, Parser};
+use clap::builder::{BoolishValueParser, Resettable};
+use clap::{Arg, ArgAction, Command, CommandFactory, FromArgMatches, Parser};
 
 #[derive(Debug, Clone, Parser)]
 #[command(
@@ -15,76 +20,82 @@ use clap::{Arg, ArgAction, Command, CommandFactory, Parser};
 )]
 pub struct Cli {
     /// Folder to serve. Defaults to ./public if it exists, else the current folder.
+    #[arg(env = "SERV_PATH")]
     pub path: Option<PathBuf>,
 
     /// Port. An explicit port fails if busy. Omitted: 8080, then the next free port up to 8100.
     /// 0 picks an ephemeral port.
-    #[arg(short = 'p', long)]
+    #[arg(short = 'p', long, env = "SERV_PORT")]
     pub port: Option<u16>,
 
     /// Address to bind.
-    #[arg(short = 'a', long, default_value = "0.0.0.0")]
+    #[arg(short = 'a', long, env = "SERV_ADDRESS", default_value = "0.0.0.0")]
     pub address: IpAddr,
 
     /// Show directory listings.
-    #[arg(short = 'd', value_name = "BOOL", default_value_t = true, action = ArgAction::Set)]
+    #[arg(short = 'd', value_name = "BOOL", env = "SERV_SHOW_DIR", default_value_t = true, action = ArgAction::Set, value_parser = BoolishValueParser::new())]
     pub show_dir: bool,
 
     /// Serve index.html for folders.
-    #[arg(short = 'i', value_name = "BOOL", default_value_t = true, action = ArgAction::Set)]
+    #[arg(short = 'i', value_name = "BOOL", env = "SERV_INDEX", default_value_t = true, action = ArgAction::Set, value_parser = BoolishValueParser::new())]
     pub index: bool,
 
     /// Serve a precompressed .gz sibling when the client accepts gzip.
-    #[arg(short = 'g', long)]
+    #[arg(short = 'g', long, env = "SERV_GZIP")]
     pub gzip: bool,
 
     /// Serve a precompressed .br sibling when the client accepts brotli.
-    #[arg(short = 'b', long)]
+    #[arg(short = 'b', long, env = "SERV_BROTLI")]
     pub brotli: bool,
 
     /// Disable on-the-fly response compression.
-    #[arg(long)]
+    #[arg(long, env = "SERV_NO_COMPRESS")]
     pub no_compress: bool,
 
     /// Default extension tried for extension-less paths.
-    #[arg(short = 'e', long, default_value = "html")]
+    #[arg(short = 'e', long, env = "SERV_EXT", default_value = "html")]
     pub ext: String,
 
     /// No request log and no banner.
-    #[arg(short = 's', long)]
+    #[arg(short = 's', long, env = "SERV_SILENT")]
     pub silent: bool,
 
     /// Enable CORS. Optionally `=` and a comma-separated list of extra allowed headers.
     ///
     /// Optional values need `=` so `serv --cors dist` serves `dist` instead of reading it as a value.
-    #[arg(long, value_name = "HEADERS", num_args = 0..=1, require_equals = true, default_missing_value = "")]
+    #[arg(long, value_name = "HEADERS", env = "SERV_CORS", num_args = 0..=1, require_equals = true, default_missing_value = "")]
     pub cors: Option<String>,
 
     /// Open the browser after starting, optionally at a path given as `-o=/path` or `-o /path`.
     ///
     /// A space-separated value counts only when it starts with `/`, so `serv -o dist` serves `dist`.
-    #[arg(short = 'o', value_name = "PATH", num_args = 0..=1, require_equals = true, default_missing_value = "/")]
+    #[arg(short = 'o', value_name = "PATH", env = "SERV_OPEN", num_args = 0..=1, require_equals = true, default_missing_value = "/")]
     pub open: Option<String>,
 
     /// Cache-Control max-age in seconds. -1 sends no-store. Unset sends no-cache with an ETag.
-    #[arg(short = 'c', value_name = "SECS", allow_negative_numbers = true)]
+    #[arg(
+        short = 'c',
+        value_name = "SECS",
+        env = "SERV_CACHE",
+        allow_negative_numbers = true
+    )]
     pub cache: Option<i64>,
 
     /// Log dates in UTC.
-    #[arg(short = 'U', long)]
+    #[arg(short = 'U', long, env = "SERV_UTC")]
     pub utc: bool,
 
     /// Log the client IP address.
-    #[arg(long)]
+    #[arg(long, env = "SERV_LOG_IP")]
     pub log_ip: bool,
 
     /// Proxy requests that resolve to nothing to this URL.
-    #[arg(short = 'P', long, value_name = "URL")]
+    #[arg(short = 'P', long, value_name = "URL", env = "SERV_PROXY")]
     pub proxy: Option<String>,
 
     /// SPA fallback: serve this root file, given as `--spa=FILE`, for unknown extension-less HTML
     /// requests.
-    #[arg(long, value_name = "FILE", num_args = 0..=1, require_equals = true, default_missing_value = "index.html")]
+    #[arg(long, value_name = "FILE", env = "SERV_SPA", num_args = 0..=1, require_equals = true, default_missing_value = "index.html")]
     pub spa: Option<String>,
 
     /// Basic auth username.
@@ -96,15 +107,15 @@ pub struct Cli {
     pub password: Option<String>,
 
     /// Serve HTTPS.
-    #[arg(short = 'S', long = "tls", visible_alias = "ssl")]
+    #[arg(short = 'S', long = "tls", visible_alias = "ssl", env = "SERV_TLS")]
     pub tls: bool,
 
     /// TLS certificate file (PEM).
-    #[arg(short = 'C', long, default_value = "cert.pem")]
+    #[arg(short = 'C', long, env = "SERV_CERT", default_value = "cert.pem")]
     pub cert: PathBuf,
 
     /// TLS private key file (PEM).
-    #[arg(short = 'K', long, default_value = "key.pem")]
+    #[arg(short = 'K', long, env = "SERV_KEY", default_value = "key.pem")]
     pub key: PathBuf,
 
     /// Serve /robots.txt, optionally with custom content given as `--robots=TXT`.
@@ -112,6 +123,7 @@ pub struct Cli {
         short = 'r',
         long,
         value_name = "TXT",
+        env = "SERV_ROBOTS",
         num_args = 0..=1,
         require_equals = true,
         default_missing_value = crate::config::DEFAULT_ROBOTS
@@ -119,35 +131,35 @@ pub struct Cli {
     pub robots: Option<String>,
 
     /// Hide and refuse dotfiles.
-    #[arg(long)]
+    #[arg(long, env = "SERV_NO_DOTFILES")]
     pub no_dotfiles: bool,
 
     /// Extra MIME mappings in Apache .types format.
-    #[arg(long, value_name = "FILE")]
+    #[arg(long, value_name = "FILE", env = "SERV_MIMETYPES")]
     pub mimetypes: Option<PathBuf>,
 
     /// Inject live reload into served HTML.
-    #[arg(long)]
+    #[arg(long, env = "SERV_LIVE_RELOAD")]
     pub live_reload: bool,
 
     /// Enable write mode: upload, mkdir, rename, delete.
-    #[arg(long)]
+    #[arg(long, env = "SERV_WRITE")]
     pub write: bool,
 
     /// Serve the folder over read-only WebDAV at /dav/.
-    #[arg(long)]
+    #[arg(long, env = "SERV_WEBDAV")]
     pub webdav: bool,
 
     /// Allow --write on a non-loopback address without auth.
-    #[arg(long)]
+    #[arg(long, env = "SERV_UNSAFE_OPEN_WRITE")]
     pub unsafe_open_write: bool,
 
     /// Maximum upload size, like 500M or 2G. Default unlimited.
-    #[arg(long, value_name = "SIZE")]
+    #[arg(long, value_name = "SIZE", env = "SERV_MAX_UPLOAD")]
     pub max_upload: Option<String>,
 
     /// Serve symlinks that point outside the root.
-    #[arg(long)]
+    #[arg(long, env = "SERV_FOLLOW_EXTERNAL_SYMLINKS")]
     pub follow_external_symlinks: bool,
 
     /// Thumbnail cache folder. Default: the OS cache folder plus /serv.
@@ -155,11 +167,11 @@ pub struct Cli {
     pub cache_dir: Option<PathBuf>,
 
     /// Disable thumbnails.
-    #[arg(long)]
+    #[arg(long, env = "SERV_NO_THUMBS")]
     pub no_thumbs: bool,
 
     /// Don't print a QR code in the banner.
-    #[arg(long)]
+    #[arg(long, env = "SERV_NO_QR")]
     pub no_qr: bool,
 
     /// Print version.
@@ -168,6 +180,11 @@ pub struct Cli {
 }
 
 impl Cli {
+    /// The clap command with the env var rules applied. Shadows [`CommandFactory::command`].
+    pub fn command() -> Command {
+        <Cli as CommandFactory>::command().mut_args(env_rules)
+    }
+
     /// Parses `std::env::args_os()`, exiting on error. Shadows [`Parser::parse`] so the binary
     /// gets [`Cli::try_parse_from`]'s `-o /path` handling.
     pub fn parse() -> Cli {
@@ -183,7 +200,29 @@ impl Cli {
         T: Into<OsString> + Clone,
     {
         let args = join_open_path(args.into_iter().map(Into::into).collect());
-        <Cli as Parser>::try_parse_from(args)
+        let mut matches = Cli::command().try_get_matches_from(args)?;
+        <Cli as FromArgMatches>::from_arg_matches_mut(&mut matches)
+            .map_err(|e| e.format(&mut Cli::command()))
+    }
+}
+
+/// Rules for every arg's env var: an empty variable counts as unset, switches read booleans like
+/// `1` and `yes`, and `--help` shows the variable names without their current values.
+fn env_rules(arg: Arg) -> Arg {
+    let empty = arg
+        .get_env()
+        .and_then(std::env::var_os)
+        .is_some_and(|v| v.is_empty());
+    let arg = arg.hide_env_values(true);
+    let arg = if matches!(arg.get_action(), ArgAction::SetTrue) {
+        arg.value_parser(BoolishValueParser::new())
+    } else {
+        arg
+    };
+    if empty {
+        arg.env(Resettable::Reset)
+    } else {
+        arg
     }
 }
 

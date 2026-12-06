@@ -8,7 +8,14 @@ use serv::config::{Config, DEFAULT_ROBOTS, default_root_in, parse_size};
 /// Clap reads SERV_* env vars, so every parse holds this lock and env changes happen under it.
 static ENV: Mutex<()> = Mutex::new(());
 
-const ENV_VARS: [&str; 3] = ["SERV_USERNAME", "SERV_PASSWORD", "SERV_CACHE_DIR"];
+/// Every variable the command declares, so a new flag's variable is cleared without a list here.
+fn env_vars() -> Vec<String> {
+    Cli::command()
+        .get_arguments()
+        .filter_map(|a| a.get_env())
+        .map(|v| v.to_string_lossy().into_owned())
+        .collect()
+}
 
 fn lock() -> MutexGuard<'static, ()> {
     ENV.lock().unwrap_or_else(|e| e.into_inner())
@@ -16,9 +23,10 @@ fn lock() -> MutexGuard<'static, ()> {
 
 fn try_parse_env(args: &[&str], env: &[(&str, &str)]) -> Result<Config, clap::Error> {
     let _g = lock();
+    let vars = env_vars();
     // SAFETY: every env access in this test binary happens while holding `ENV`.
     unsafe {
-        for k in ENV_VARS {
+        for k in &vars {
             std::env::remove_var(k);
         }
         for (k, v) in env {
@@ -516,6 +524,8 @@ fn package_is_named_serv_cli() {
 
 #[test]
 fn binary_prints_version() {
+    // The child inherits the environment, so hold the lock while no other test sets variables.
+    let _g = lock();
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_serv"))
         .arg("--version")
         .output()
@@ -525,4 +535,185 @@ fn binary_prints_version() {
     let line = stdout.lines().next().unwrap();
     assert!(line.starts_with("serv "), "{line}");
     assert!(line.contains(env!("CARGO_PKG_VERSION")), "{line}");
+}
+
+const ALL_ON: [&str; 6] = ["true", "1", "yes", "on", "TRUE", "Yes"];
+const ALL_OFF: [&str; 5] = ["false", "0", "no", "off", "FALSE"];
+
+fn parse_env(env: &[(&str, &str)]) -> Config {
+    try_parse_env(&[], env).unwrap_or_else(|e| panic!("{env:?}: {e}"))
+}
+
+#[test]
+fn every_arg_has_its_env_var() {
+    for arg in Cli::command().get_arguments() {
+        let id = arg.get_id().as_str();
+        if id == "version" || id == "help" {
+            continue;
+        }
+        let want = format!("SERV_{}", id.to_uppercase());
+        let got = arg.get_env().map(|v| v.to_string_lossy().into_owned());
+        assert_eq!(got.as_deref(), Some(want.as_str()), "arg `{id}`");
+    }
+}
+
+#[test]
+fn env_vars_set_every_kind_of_value() {
+    let c = parse_env(&[
+        ("SERV_PATH", "/srv/www"),
+        ("SERV_PORT", "3000"),
+        ("SERV_ADDRESS", "127.0.0.1"),
+        ("SERV_EXT", "htm"),
+        ("SERV_CACHE", "-1"),
+        ("SERV_PROXY", "http://upstream.test"),
+        ("SERV_CERT", "my-cert.pem"),
+        ("SERV_KEY", "my-key.pem"),
+        ("SERV_MIMETYPES", "my.types"),
+        ("SERV_MAX_UPLOAD", "2G"),
+        ("SERV_SHOW_DIR", "false"),
+        ("SERV_INDEX", "false"),
+    ]);
+    assert_eq!(c.root, PathBuf::from("/srv/www"));
+    assert_eq!(c.port, Some(3000));
+    assert_eq!(c.address, IpAddr::V4(Ipv4Addr::LOCALHOST));
+    assert_eq!(c.ext, "htm");
+    assert_eq!(c.cache, Some(-1));
+    assert_eq!(c.proxy.as_deref(), Some("http://upstream.test"));
+    assert_eq!(c.cert, PathBuf::from("my-cert.pem"));
+    assert_eq!(c.key, PathBuf::from("my-key.pem"));
+    assert_eq!(c.mimetypes, Some(PathBuf::from("my.types")));
+    assert_eq!(c.max_upload.as_deref(), Some("2G"));
+    assert!(!c.show_dir && !c.index);
+}
+
+#[test]
+fn env_vars_turn_every_switch_on() {
+    let c = parse_env(&[
+        ("SERV_GZIP", "true"),
+        ("SERV_BROTLI", "true"),
+        ("SERV_NO_COMPRESS", "true"),
+        ("SERV_SILENT", "true"),
+        ("SERV_UTC", "true"),
+        ("SERV_LOG_IP", "true"),
+        ("SERV_TLS", "true"),
+        ("SERV_NO_DOTFILES", "true"),
+        ("SERV_LIVE_RELOAD", "true"),
+        ("SERV_WRITE", "true"),
+        ("SERV_WEBDAV", "true"),
+        ("SERV_UNSAFE_OPEN_WRITE", "true"),
+        ("SERV_FOLLOW_EXTERNAL_SYMLINKS", "true"),
+        ("SERV_NO_THUMBS", "true"),
+        ("SERV_NO_QR", "true"),
+    ]);
+    assert!(c.gzip && c.brotli && !c.compress && c.silent && c.utc && c.log_ip && c.tls);
+    assert!(!c.dotfiles && c.live_reload && c.write && c.webdav && c.unsafe_open_write);
+    assert!(c.follow_external_symlinks && !c.thumbs && !c.qr);
+}
+
+#[test]
+fn env_vars_set_optional_value_flags() {
+    let c = parse_env(&[
+        ("SERV_CORS", "X-Foo"),
+        ("SERV_OPEN", "/docs"),
+        ("SERV_SPA", "app.html"),
+        ("SERV_ROBOTS", "User-agent: *"),
+    ]);
+    assert_eq!(c.cors, Some(vec!["X-Foo".to_string()]));
+    assert_eq!(c.open.as_deref(), Some("/docs"));
+    assert_eq!(c.spa.as_deref(), Some("app.html"));
+    assert_eq!(c.robots.as_deref(), Some("User-agent: *"));
+}
+
+#[test]
+fn booleans_accept_the_usual_words() {
+    for word in ALL_ON {
+        assert!(
+            parse_env(&[("SERV_WRITE", word)]).write,
+            "SERV_WRITE={word}"
+        );
+        assert!(
+            parse_env(&[("SERV_SHOW_DIR", word)]).show_dir,
+            "SERV_SHOW_DIR={word}"
+        );
+    }
+    for word in ALL_OFF {
+        assert!(
+            !parse_env(&[("SERV_WRITE", word)]).write,
+            "SERV_WRITE={word}"
+        );
+        assert!(
+            !parse_env(&[("SERV_SHOW_DIR", word)]).show_dir,
+            "SERV_SHOW_DIR={word}"
+        );
+    }
+    try_parse_env(&[], &[("SERV_WRITE", "maybe")]).unwrap_err();
+    try_parse_env(&[], &[("SERV_SHOW_DIR", "maybe")]).unwrap_err();
+}
+
+#[test]
+fn negative_switch_variable_turns_the_feature_off() {
+    assert!(!parse_env(&[("SERV_NO_THUMBS", "true")]).thumbs);
+    assert!(parse_env(&[("SERV_NO_THUMBS", "false")]).thumbs);
+}
+
+#[test]
+fn flags_win_over_env_vars() {
+    let c = try_parse_env(&["-p", "2"], &[("SERV_PORT", "1")]).unwrap();
+    assert_eq!(c.port, Some(2));
+    let c = try_parse_env(&["--write"], &[("SERV_WRITE", "false")]).unwrap();
+    assert!(c.write);
+    let c = try_parse_env(&["-d", "true"], &[("SERV_SHOW_DIR", "false")]).unwrap();
+    assert!(c.show_dir);
+    let c = try_parse_env(&["dist"], &[("SERV_PATH", "/srv")]).unwrap();
+    assert_eq!(c.root, PathBuf::from("dist"));
+}
+
+#[test]
+fn empty_env_vars_count_as_unset() {
+    let empty = [
+        ("SERV_PORT", ""),
+        ("SERV_GZIP", ""),
+        ("SERV_CORS", ""),
+        ("SERV_SPA", ""),
+        ("SERV_SHOW_DIR", ""),
+        ("SERV_PATH", ""),
+        ("SERV_USERNAME", ""),
+    ];
+    let got = parse_env(&empty);
+    let want = parse(&[]);
+    assert_eq!(got.port, want.port);
+    assert_eq!(got.gzip, want.gzip);
+    assert_eq!(got.cors, want.cors);
+    assert_eq!(got.spa, want.spa);
+    assert_eq!(got.show_dir, want.show_dir);
+    assert_eq!(got.root, want.root);
+    assert_eq!(got.username, want.username);
+}
+
+#[test]
+fn invalid_env_values_fail() {
+    try_parse_env(&[], &[("SERV_PORT", "abc")]).unwrap_err();
+}
+
+#[test]
+fn help_lists_variable_names_but_not_values() {
+    let _g = lock();
+    let names = env_vars();
+    assert!(names.len() > 3);
+    // SAFETY: every env access in this test binary happens while holding `ENV`.
+    unsafe {
+        std::env::set_var("SERV_PASSWORD", "hunter2");
+        std::env::set_var("SERV_PROXY", "http://secret.test");
+    }
+    let err = Cli::try_parse_from(["serv", "--help"]);
+    unsafe {
+        std::env::remove_var("SERV_PASSWORD");
+        std::env::remove_var("SERV_PROXY");
+    }
+    let text = err.unwrap_err().render().to_string();
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    for name in names {
+        assert!(text.contains(&format!("[env: {name}]")), "{name} missing");
+    }
+    assert!(!text.contains("hunter2") && !text.contains("secret.test"));
 }
