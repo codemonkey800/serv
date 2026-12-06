@@ -108,6 +108,12 @@ pub struct Cli {
     #[arg(long, env = "SERV_PASSWORD", hide_env_values = true)]
     pub password: Option<String>,
 
+    /// Add a basic auth user as `USER:PASS`. Repeat it for more users.
+    ///
+    /// `--username` and `--password` are shorthand for one more.
+    #[arg(long, value_name = "USER:PASS")]
+    pub auth: Vec<String>,
+
     /// Serve HTTPS.
     #[arg(short = 'S', long = "tls", visible_alias = "ssl", env = "SERV_TLS")]
     pub tls: bool,

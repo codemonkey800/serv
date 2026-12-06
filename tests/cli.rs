@@ -79,6 +79,7 @@ fn defaults() {
     assert_eq!(c.spa, None);
     assert_eq!(c.username, None);
     assert_eq!(c.password, None);
+    assert!(c.auth.is_empty());
     assert!(!c.tls);
     assert_eq!(c.cert, PathBuf::from("cert.pem"));
     assert_eq!(c.key, PathBuf::from("key.pem"));
@@ -275,6 +276,73 @@ fn auth_flags_and_env() {
     // A flag beats the env var.
     let c = try_parse_env(&["--username", "flag"], &[("SERV_USERNAME", "env")]).unwrap();
     assert_eq!(c.username.as_deref(), Some("flag"));
+}
+
+#[test]
+fn auth_flag_is_repeatable() {
+    let c = parse(&["--auth", "a:1", "--auth", "b:2"]);
+    assert_eq!(c.auth, ["a:1", "b:2"]);
+    assert!(c.has_auth());
+
+    let c = parse(&["--auth=a:1"]);
+    assert_eq!(c.auth, ["a:1"]);
+
+    // The shorthand pair comes first, then each `--auth` in order.
+    let c = parse(&[
+        "--auth",
+        "a:1",
+        "--username",
+        "u",
+        "--password",
+        "p",
+        "--auth",
+        "b:2",
+    ]);
+    let users = c.users().unwrap();
+    assert_eq!(users.names().collect::<Vec<_>>(), ["u", "a", "b"]);
+}
+
+#[test]
+fn auth_flag_keeps_the_open_path_form() {
+    let c = parse(&["--auth", "a:1", "-o", "/docs/"]);
+    assert_eq!(c.auth, ["a:1"]);
+    assert_eq!(c.open.as_deref(), Some("/docs/"));
+    assert_eq!(c.root, default_root_in(std::path::Path::new(".")));
+
+    let err = parse_err(&["--auth"]);
+    assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue);
+}
+
+/// The binary with the login env vars removed, so a developer's own settings can't leak in.
+fn serv_bin() -> std::process::Command {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_serv"));
+    cmd.env_remove("SERV_USERNAME").env_remove("SERV_PASSWORD");
+    cmd
+}
+
+/// `anyone` and `users` used to be ordinary usernames. They are reserved now, so serv refuses to
+/// start rather than silently giving them a meaning they never had.
+#[test]
+fn binary_refuses_reserved_user_names() {
+    let root = tempfile::tempdir().unwrap();
+    let cases: [(&[&str], &str); 2] = [
+        (&["--auth", "anyone:pw"], "anyone"),
+        (&["--username", "users", "--password", "p"], "users"),
+    ];
+    for (args, name) in cases {
+        let out = serv_bin().args(args).arg(root.path()).output().unwrap();
+        assert!(!out.status.success(), "{args:?} should not start");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(name), "{args:?}: {stderr}");
+    }
+}
+
+#[test]
+fn help_lists_the_auth_flag() {
+    let out = serv_bin().arg("--help").output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("--auth <USER:PASS>"), "{stdout}");
 }
 
 #[test]

@@ -127,7 +127,7 @@ impl Config {
             spa: optional_value(cli.spa, "index.html"),
             username: cli.username,
             password: cli.password,
-            auth: Vec::new(),
+            auth: cli.auth,
             tls: cli.tls,
             cert: cli.cert,
             key: cli.key,
