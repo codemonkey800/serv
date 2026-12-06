@@ -4,8 +4,16 @@
 //! through [`PathPrefix::join`] or [`PathPrefix::url`].
 
 use std::fmt;
+use std::sync::Arc;
 
+use axum::Router;
+use axum::extract::Request;
+use axum::http::StatusCode;
+use axum::http::header::{self, HeaderValue};
+use axum::http::uri::{PathAndQuery, Uri};
+use axum::response::{IntoResponse, Response};
 use thiserror::Error;
+use tower::ServiceExt;
 
 /// A normalized path prefix: `""` (none) or `/seg[/seg...]`, never with a trailing slash.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -103,6 +111,71 @@ impl fmt::Display for PathPrefix {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
+}
+
+/// Mounts `inner` under `prefix`: the one place the prefix is stripped.
+///
+/// A request inside the prefix reaches `inner` with the prefix removed from its path (the
+/// scheme, authority, query and extensions are kept). The bare prefix is a 301 to
+/// `{prefix}/`; anything else is a 404 that is never asked about auth, `--spa`, `-P` or
+/// `404.html`. With no prefix `inner` is returned untouched.
+///
+/// This is a fallback service rather than a layer or `Router::nest`: layers run after routing,
+/// so a rewrite there is too late, and `nest` can't redirect the bare prefix.
+pub fn mount(inner: Router, prefix: &PathPrefix) -> Router {
+    if prefix.is_empty() {
+        return inner;
+    }
+    let prefix = Arc::new(prefix.clone());
+    Router::new().fallback(move |req: Request| {
+        let inner = inner.clone();
+        let prefix = prefix.clone();
+        async move { handle(inner, &prefix, req).await }
+    })
+}
+
+async fn handle(inner: Router, prefix: &PathPrefix, req: Request) -> Response {
+    let (mut parts, body) = req.into_parts();
+    let query = parts.uri.query().map(str::to_owned);
+    let rest = match prefix.strip(parts.uri.path()) {
+        Stripped::Inside(rest) => rest.to_owned(),
+        Stripped::Bare => return redirect_to_root(prefix, query.as_deref()),
+        Stripped::Outside => return crate::fallback::outside_prefix(&parts.headers),
+    };
+    let pq = match &query {
+        Some(q) => format!("{rest}?{q}"),
+        None => rest,
+    };
+    let Ok(pq) = pq.parse::<PathAndQuery>() else {
+        return bad_path();
+    };
+    let mut uri_parts = parts.uri.clone().into_parts();
+    uri_parts.path_and_query = Some(pq);
+    let Ok(uri) = Uri::from_parts(uri_parts) else {
+        return bad_path();
+    };
+    parts.uri = uri;
+    match inner.oneshot(Request::from_parts(parts, body)).await {
+        Ok(res) => res,
+        Err(never) => match never {},
+    }
+}
+
+/// 301 from the bare prefix to `{prefix}/`, keeping the query.
+fn redirect_to_root(prefix: &PathPrefix, query: Option<&str>) -> Response {
+    let mut loc = prefix.join("/");
+    if let Some(q) = query {
+        loc.push('?');
+        loc.push_str(q);
+    }
+    match HeaderValue::from_str(&loc) {
+        Ok(v) => (StatusCode::MOVED_PERMANENTLY, [(header::LOCATION, v)]).into_response(),
+        Err(_) => bad_path(),
+    }
+}
+
+fn bad_path() -> Response {
+    crate::api::error(StatusCode::BAD_REQUEST, "bad_request", "invalid path")
 }
 
 #[cfg(test)]
