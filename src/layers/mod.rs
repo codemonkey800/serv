@@ -3,15 +3,18 @@
 //! Outermost first: request log, basic auth, CORS, compression, then the router.
 //!
 //! The request log writes its line when serv answers, with the signed-in user's name when
-//! there is one.
+//! there is one. The log layer is outside the auth layer, so it puts a [`CallerSlot`] in the
+//! request extensions and the auth layer fills it on a good login. The line is written from
+//! a drop guard that reads the slot, so a request dropped before serv answers (stalled proxy,
+//! slow handler, panic) still names its user.
 //!
 //! The auth layer is always installed. It checks the credentials against every user and puts
-//! the [`Caller`] in the request extensions (and in the response's, for the log). With no
-//! users defined it ignores `Authorization` and every caller is anonymous.
+//! the [`Caller`] in the request extensions (and in the response's). With no users defined it
+//! ignores `Authorization` and every caller is anonymous.
 
 use std::io::Write;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use axum::Router;
 use axum::extract::{ConnectInfo, Request};
@@ -29,6 +32,25 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use crate::access::{Caller, Users};
 use crate::config::Config;
 use crate::state::AppState;
+
+/// Where the auth layer reports the signed-in [`Caller`] to the log layer outside it.
+///
+/// The log layer puts one in the request extensions; the auth layer fills it when a login
+/// succeeds. Cloning shares the slot.
+#[derive(Clone, Default)]
+pub struct CallerSlot(Arc<OnceLock<Caller>>);
+
+impl CallerSlot {
+    /// Records the caller. The first one wins; a request signs in once.
+    pub fn fill(&self, caller: Caller) {
+        let _ = self.0.set(caller);
+    }
+
+    /// The signed-in user's name, once the slot is filled with a user.
+    pub fn name(&self) -> Option<&str> {
+        self.0.get().and_then(Caller::name)
+    }
+}
 
 /// Prefix of the write routes, which never get CORS headers. `/dav` is skipped too under
 /// `--webdav`: `CorsLayer` answers every OPTIONS itself, which would hide the `DAV` header.
@@ -103,6 +125,9 @@ pub fn apply(router: Router, s: &AppState) -> Router {
                     None => return unauthorized(),
                 }
             };
+            if let Some(slot) = req.extensions().get::<CallerSlot>() {
+                slot.fill(caller.clone());
+            }
             req.extensions_mut().insert(caller.clone());
             let mut res = next.run(req).await;
             res.extensions_mut().insert(caller);
@@ -112,7 +137,7 @@ pub fn apply(router: Router, s: &AppState) -> Router {
 
     if !config.silent {
         let log = Arc::new(LogOpts::from_config(config));
-        router = router.layer(middleware::from_fn(move |req: Request, next: Next| {
+        router = router.layer(middleware::from_fn(move |mut req: Request, next: Next| {
             let log = log.clone();
             async move {
                 let ip = req
@@ -121,10 +146,12 @@ pub fn apply(router: Router, s: &AppState) -> Router {
                     .map(|ConnectInfo(addr)| addr.ip());
                 // The line is written when this guard drops, after serv answers, or when the
                 // request is dropped before that (client gone, handler panic).
-                let mut entry = LogEntry {
+                let caller = CallerSlot::default();
+                req.extensions_mut().insert(caller.clone());
+                let entry = LogEntry {
                     date: log.date(),
                     ip: log.log_ip.then_some(ip).flatten(),
-                    user: None,
+                    caller,
                     method: req.method().clone(),
                     path: req
                         .uri()
@@ -140,11 +167,7 @@ pub fn apply(router: Router, s: &AppState) -> Router {
                         .to_owned(),
                 };
                 let res = next.run(req).await;
-                entry.user = res
-                    .extensions()
-                    .get::<Caller>()
-                    .and_then(Caller::name)
-                    .map(str::to_owned);
+                drop(entry);
                 res
             }
         }));
@@ -268,24 +291,30 @@ impl LogOpts {
 struct LogEntry {
     date: String,
     ip: Option<std::net::IpAddr>,
-    user: Option<String>,
+    caller: CallerSlot,
     method: Method,
     path: String,
     user_agent: String,
 }
 
-impl Drop for LogEntry {
-    fn drop(&mut self) {
-        let line = log_line(
+impl LogEntry {
+    /// The line as it stands now: the name is whatever the auth layer has filled in so far.
+    fn line(&self) -> String {
+        log_line(
             &self.date,
             self.ip,
-            self.user.as_deref(),
+            self.caller.name(),
             &self.method,
             &self.path,
             &self.user_agent,
-        );
+        )
+    }
+}
+
+impl Drop for LogEntry {
+    fn drop(&mut self) {
         // `println!` panics on a closed stdout, and a panic while unwinding aborts.
-        let _ = writeln!(std::io::stdout().lock(), "{line}");
+        let _ = writeln!(std::io::stdout().lock(), "{}", self.line());
     }
 }
 
@@ -323,4 +352,38 @@ where
     Tz::Offset: std::fmt::Display,
 {
     t.format("%a %b %d %Y %H:%M:%S GMT%z").to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(caller: CallerSlot) -> LogEntry {
+        LogEntry {
+            date: "D".into(),
+            ip: None,
+            caller,
+            method: Method::GET,
+            path: "/a".into(),
+            user_agent: "ua".into(),
+        }
+    }
+
+    /// The guard reads the slot when it writes, so a name filled in after the entry was made
+    /// (the auth layer runs inside the log layer) still reaches the line.
+    #[test]
+    fn log_entry_reads_the_name_from_the_slot() {
+        let slot = CallerSlot::default();
+        let e = entry(slot.clone());
+        assert_eq!(e.line(), "[D] \"GET /a\" \"ua\"");
+        slot.fill(Caller::User("alice".into()));
+        assert_eq!(e.line(), "[D] alice \"GET /a\" \"ua\"");
+    }
+
+    #[test]
+    fn anonymous_caller_adds_no_name() {
+        let slot = CallerSlot::default();
+        slot.fill(Caller::Anonymous);
+        assert_eq!(entry(slot).line(), "[D] \"GET /a\" \"ua\"");
+    }
 }

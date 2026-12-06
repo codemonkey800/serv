@@ -796,3 +796,80 @@ async fn auth_flags_name_the_user_in_the_request_log() {
     });
     assert!(!line.contains("alice") && !line.contains("bob"), "{line}");
 }
+
+/// A signed-in request that is dropped before serv answers is still logged with its name, so
+/// it doesn't look like a refused login. Here the `-P` upstream accepts the connection and
+/// never answers, and the client gives up.
+#[tokio::test]
+async fn dropped_signed_in_request_is_logged_with_its_name() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    // Holds every connection open without replying.
+    let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!("http://{}", stalled.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((conn, _)) = stalled.accept().await {
+            held.push(conn);
+        }
+    });
+
+    let root = tempfile::tempdir().unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_serv"))
+        .env_remove("SERV_USERNAME")
+        .env_remove("SERV_PASSWORD")
+        .args(["-a", "127.0.0.1", "-p", "0", "--no-qr"])
+        .args(["--auth", "alice:pw1", "-P", &upstream])
+        .arg(root.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut child = KillOnDrop(child);
+
+    let stdout = child.0.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut seen = Vec::new();
+    let banner = wait_for_line(&rx, &mut seen, "the banner's Local line", |l| {
+        l.trim_start().starts_with("Local:")
+    });
+    let base = banner
+        .trim_start()
+        .trim_start_matches("Local:")
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+    assert!(base.starts_with("http://127.0.0.1:"), "{banner}");
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(500))
+        .build()
+        .unwrap();
+    let err = client
+        .get(format!("{base}/no-such-file"))
+        .basic_auth("alice", Some("pw1"))
+        .send()
+        .await
+        .unwrap_err();
+    assert!(err.is_timeout(), "{err}");
+    // Close the connection now: the wait below blocks this thread, and the runtime has to run
+    // the connection task for the socket to close.
+    drop(client);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    wait_for_line(&rx, &mut seen, "the dropped request", |l| {
+        l.contains(" alice \"GET /no-such-file\"")
+    });
+}
