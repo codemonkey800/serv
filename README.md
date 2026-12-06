@@ -172,7 +172,7 @@ Folders open in a browser with list and grid views. Grid view shows thumbnails f
 
 ### Viewers
 
-Add `?view` to any file URL, or click a file in the browser, to open it in a viewer. The left and right arrow keys move to the previous and next file in the folder. Every viewer has a checksum button that shows the file's SHA-256 and copies it.
+Add `?view` to any file URL, or click a file in the browser, to open it in a viewer. The left and right arrow keys move to the previous and next file in the folder. Every file viewer, except for entries inside an archive, has a checksum button that shows the file's SHA-256 and copies it.
 
 | | |
 | --- | --- |
