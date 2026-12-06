@@ -413,6 +413,19 @@ async fn proxy_without_a_prefix_sends_no_forwarded_prefix() {
     let srv = spawn(|c| c.proxy = Some(url)).await;
     let body: Value = srv.get("/api/x").await.json().await.unwrap();
     assert!(body["headers"].get("x-forwarded-prefix").is_none());
+
+    // A client-sent value is dropped, not passed through.
+    let body: Value = srv
+        .client
+        .get(srv.at("/api/x"))
+        .header("x-forwarded-prefix", "/evil")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(body["headers"].get("x-forwarded-prefix").is_none());
 }
 
 #[tokio::test]

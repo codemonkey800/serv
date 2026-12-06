@@ -55,7 +55,8 @@ pub async fn not_found(s: &AppState, req: Request) -> Response {
         return crate::api::error(StatusCode::NOT_FOUND, "not_found", "not found");
     }
     let prefix = &s.config.path_prefix;
-    default_page(Some(&prefix.join(&path)), Some(&prefix.join("/")))
+    // `path` comes from the request and may not start with `/` (`GET *`), so don't `join`.
+    default_page(Some(&format!("{prefix}{path}")), Some(&prefix.join("/")))
 }
 
 /// The 404 for a request outside the `--path-prefix`: JSON when the client prefers it, else
@@ -269,7 +270,9 @@ async fn proxy(s: &AppState, upstream: &str, req: Request) -> Response {
         HeaderName::from_static("x-forwarded-proto"),
         HeaderValue::from_static(s.config.scheme()),
     );
-    // The path above is already inside the prefix; tell the upstream where serv is mounted.
+    // A client-sent value is never trusted; the upstream only hears serv's own prefix. The
+    // path above is already inside the prefix, so tell the upstream where serv is mounted.
+    headers.remove("x-forwarded-prefix");
     if !s.config.path_prefix.is_empty()
         && let Ok(v) = HeaderValue::from_str(s.config.path_prefix.as_str())
     {
