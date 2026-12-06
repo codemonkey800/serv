@@ -3,6 +3,7 @@ use std::path::Path;
 
 use serv::banner::{Urls, qr_code, render, urls_for};
 use serv::config::Config;
+use serv::prefix::PathPrefix;
 
 fn cfg() -> Config {
     let mut c = Config::for_root(".");
@@ -147,4 +148,90 @@ fn qr_uses_half_blocks() {
     let lines = qr.lines().count();
     let cols = qr.lines().next().unwrap().chars().count();
     assert!(lines < cols, "{lines} lines, {cols} cols");
+}
+
+fn prefixed() -> Config {
+    let mut c = cfg();
+    c.path_prefix = PathPrefix::parse("/files").unwrap();
+    c
+}
+
+#[test]
+fn urls_for_stays_origins_under_a_prefix() {
+    let u = urls_for(&prefixed(), 8080, &LAN);
+    assert_eq!(u.local.as_deref(), Some("http://127.0.0.1:8080"));
+    assert_eq!(
+        u.lan,
+        vec!["http://192.168.1.5:8080", "http://10.0.0.2:8080"]
+    );
+}
+
+#[test]
+fn render_under_a_prefix_shows_local_and_network_with_it() {
+    let c = prefixed();
+    let urls = urls_for(&c, 8080, &LAN);
+    let out = render(&c, Path::new("/srv/site"), &urls, false);
+    assert!(
+        out.contains("Local:    http://127.0.0.1:8080/files/\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("Network:  http://192.168.1.5:8080/files/\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("Network:  http://10.0.0.2:8080/files/\n"),
+        "{out}"
+    );
+}
+
+#[test]
+fn render_without_a_prefix_is_unchanged() {
+    let c = cfg();
+    let urls = urls_for(&c, 8080, &LAN);
+    let out = render(&c, Path::new("/srv/site"), &urls, false);
+    assert!(out.contains("Local:    http://127.0.0.1:8080\n"), "{out}");
+    assert!(out.contains("Network:  http://192.168.1.5:8080\n"), "{out}");
+    assert!(!out.contains("/files"), "{out}");
+}
+
+#[test]
+fn render_under_a_prefix_puts_webdav_under_it() {
+    let mut c = prefixed();
+    c.webdav = true;
+    let root = tempfile::tempdir().unwrap();
+    let urls = urls_for(&c, 8080, &LAN);
+    let out = render(&c, root.path(), &urls, false);
+    assert!(
+        out.contains("WebDAV:   http://192.168.1.5:8080/files/dav/ (read-only)"),
+        "{out}"
+    );
+    assert!(!out.contains('!'), "{out}");
+
+    // Loopback only: the local URL stands in.
+    c.address = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let urls = urls_for(&c, 8080, &LAN);
+    let out = render(&c, root.path(), &urls, false);
+    assert!(
+        out.contains("WebDAV:   http://127.0.0.1:8080/files/dav/ (read-only)"),
+        "{out}"
+    );
+
+    std::fs::create_dir(root.path().join("dav")).unwrap();
+    let out = render(&c, root.path(), &urls, false);
+    assert!(
+        out.contains("! /files/dav/ is now the WebDAV mount"),
+        "{out}"
+    );
+}
+
+#[test]
+fn render_under_a_prefix_encodes_the_prefixed_url_in_the_qr() {
+    let c = prefixed();
+    let urls = urls_for(&c, 8080, &LAN);
+    let out = render(&c, Path::new("/r"), &urls, true);
+    let prefixed_qr = qr_code("http://192.168.1.5:8080/files/").unwrap();
+    let origin_qr = qr_code("http://192.168.1.5:8080").unwrap();
+    assert!(out.contains(&prefixed_qr), "{out}");
+    assert!(!out.contains(&origin_qr), "{out}");
 }

@@ -9,6 +9,7 @@ use qrcode::QrCode;
 use qrcode::render::unicode::Dense1x2;
 
 use crate::config::Config;
+use crate::prefix::PathPrefix;
 
 /// URLs the server answers on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,12 +58,26 @@ pub fn urls_for(config: &Config, port: u16, ips: &[Ipv4Addr]) -> Urls {
     }
 }
 
-/// The LAN URLs for this machine, as printed in the banner and returned by the info API.
-pub fn lan_urls(config: &Config, port: u16) -> Vec<String> {
-    urls_for(config, port, &interface_ipv4s()).lan
+/// The URL of the site root for an `origin`: the origin itself, or origin, prefix and `/`.
+pub fn root_url(prefix: &PathPrefix, origin: &str) -> String {
+    if prefix.is_empty() {
+        origin.to_string()
+    } else {
+        prefix.url(origin, "/")
+    }
 }
 
-/// The URL to open with `-o`, or to show first.
+/// The LAN URLs for this machine, as printed in the banner and returned by the info API.
+/// With a path prefix each one ends in `{prefix}/`.
+pub fn lan_urls(config: &Config, port: u16) -> Vec<String> {
+    urls_for(config, port, &interface_ipv4s())
+        .lan
+        .iter()
+        .map(|origin| root_url(&config.path_prefix, origin))
+        .collect()
+}
+
+/// The origin to open with `-o`, or to show first. Add the prefix with [`PathPrefix::url`].
 pub fn primary_url(config: &Config, port: u16) -> String {
     let urls = urls_for(config, port, &[]);
     urls.local
@@ -70,26 +85,29 @@ pub fn primary_url(config: &Config, port: u16) -> String {
         .unwrap_or_default()
 }
 
-/// Renders the banner. `qr` draws a QR code of the first LAN URL when there is one.
+/// Renders the banner. `urls` holds origins; `config.path_prefix` is added to each one. `qr`
+/// draws a QR code of the first LAN URL when there is one.
 pub fn render(config: &Config, root: &Path, urls: &Urls, qr: bool) -> String {
+    let prefix = &config.path_prefix;
     let mut out = String::new();
     let _ = writeln!(out, "serv v{}", env!("CARGO_PKG_VERSION"));
     let _ = writeln!(out, "  Root:     {}", root.display());
     if let Some(local) = &urls.local {
-        let _ = writeln!(out, "  Local:    {local}");
+        let _ = writeln!(out, "  Local:    {}", root_url(prefix, local));
     }
     for lan in &urls.lan {
-        let _ = writeln!(out, "  Network:  {lan}");
+        let _ = writeln!(out, "  Network:  {}", root_url(prefix, lan));
     }
     if config.webdav {
         if let Some(base) = urls.lan.first().or(urls.local.as_ref()) {
-            let _ = writeln!(out, "  WebDAV:   {base}/dav/ (read-only)");
+            let _ = writeln!(out, "  WebDAV:   {} (read-only)", prefix.url(base, "/dav/"));
         }
         if root.join("dav").exists() {
             let _ = writeln!(
                 out,
-                "  ! /dav/ is now the WebDAV mount, so the files in the root's dav folder \
-                 are not reachable at their regular URLs."
+                "  ! {} is now the WebDAV mount, so the files in the root's dav folder \
+                 are not reachable at their regular URLs.",
+                prefix.join("/dav/")
             );
         }
     }
@@ -113,7 +131,7 @@ pub fn render(config: &Config, root: &Path, urls: &Urls, qr: bool) -> String {
     }
     if qr
         && let Some(first) = urls.lan.first()
-        && let Some(code) = qr_code(first)
+        && let Some(code) = qr_code(&root_url(prefix, first))
     {
         out.push('\n');
         out.push_str(&code);
@@ -143,4 +161,28 @@ pub fn print(config: &Config, root: &Path, port: u16) {
     let urls = urls_for(config, port, &interface_ipv4s());
     let qr = config.qr && std::io::stdout().is_terminal();
     print!("{}", render(config, root, &urls, qr));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_url_adds_the_prefix_and_a_slash() {
+        let none = PathPrefix::default();
+        assert_eq!(
+            root_url(&none, "http://10.0.0.2:8080"),
+            "http://10.0.0.2:8080"
+        );
+        let files = PathPrefix::parse("/files").unwrap();
+        assert_eq!(
+            root_url(&files, "http://10.0.0.2:8080"),
+            "http://10.0.0.2:8080/files/"
+        );
+        let deep = PathPrefix::parse("/a/b").unwrap();
+        assert_eq!(
+            root_url(&deep, "https://[::1]:443"),
+            "https://[::1]:443/a/b/"
+        );
+    }
 }
