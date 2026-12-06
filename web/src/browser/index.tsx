@@ -89,6 +89,7 @@ export function Browser() {
   const shown = createMemo(() => sortEntries(filterEntries(entries(), browserOrder().filter), browserOrder().sort));
   // The README comes from the listing's own entries, so every listing rule applies to it.
   const readme = createMemo(() => findReadme(entries()));
+  const dirPaths = createMemo(() => new Set(entries().filter((e) => e.isDir).map((e) => e.path.replace(/\/+$/, ''))));
   const indexOf = createMemo(() => new Map(shown().map((e, i) => [e.path, i] as const)));
   const selectedIndex = createMemo(() => {
     const s = selection();
@@ -140,11 +141,20 @@ export function Browser() {
       queueMicrotask(() => handle?.scrollTo(i));
     },
   );
+  // A README link opened a file: that file becomes the selection, but the listing stays where it
+  // is, so closing the viewer lands back on the README. Cleared once browsing resumes.
+  let fromReadme = false;
+  createEffect(
+    () => (mode() === 'browse' ? dir() : null),
+    (d) => {
+      if (d != null) fromReadme = false;
+    },
+  );
   // Keep the selection on screen when it moves, the order changes, or the view switches.
   createEffect(
     () => [selectedIndex(), view(), load().status] as const,
     ([i]) => {
-      if (i < 0) return;
+      if (i < 0 || fromReadme) return;
       queueMicrotask(() => handle?.scrollTo(i));
     },
   );
@@ -231,7 +241,14 @@ export function Browser() {
     bind: (h: ViewHandle) => (handle = h),
     after: () => (
       <Show when={currentInfo()?.readme === true && readme()}>
-        {(r) => <ReadmePanel readme={r()} active={mode() === 'browse'} />}
+        {(r) => (
+          <ReadmePanel
+            readme={r()}
+            active={mode() === 'browse'}
+            dirs={dirPaths()}
+            onOpenFile={() => (fromReadme = true)}
+          />
+        )}
       </Show>
     ),
   };

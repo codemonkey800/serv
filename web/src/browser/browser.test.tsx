@@ -669,6 +669,50 @@ describe('readme', () => {
     expect(readmeCalls(fn)).toHaveLength(1);
   });
 
+  describe('a README link to a sibling file', () => {
+    const big = () =>
+      listing(D, [...many(5000), entry(D, 'README.md', 'markdown', { size: 20, mtime: 5 }), entry(D, 'zdir', 'directory')]);
+    const bigFiles = { [RM]: '[far](f4999.png) [dir](zdir) [up](f0.png)' };
+
+    async function setup() {
+      // jsdom has no scroll height; the virtualizer clamps scrolls to it.
+      vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(5000 * 42 + 36);
+      const r = await mount(D, { lists: { [D]: big() }, files: bigFiles });
+      const scroller = r.container.querySelector('.scroll') as HTMLElement;
+      const spy = vi.fn((o: ScrollToOptions) => {
+        scroller.scrollTop = o.top ?? 0;
+        scroller.dispatchEvent(new Event('scroll'));
+      });
+      scroller.scrollTo = spy as unknown as typeof scroller.scrollTo;
+      return { ...r, spy };
+    }
+
+    it('selects the file without scrolling the listing, now or when the viewer closes', async () => {
+      const { spy } = await setup();
+      fireEvent.click(screen.getByText('far'));
+      await settle();
+      expect(mode()).toBe('view');
+      expect(selection()).toBe('/d/f4999.png');
+      go(D);
+      await settle();
+      expect(mode()).toBe('browse');
+      expect(selection()).toBe('/d/f4999.png');
+      expect(spy).not.toHaveBeenCalled();
+    });
+
+    it('scrolls to the selection again for keyboard moves afterwards', async () => {
+      const { spy } = await setup();
+      fireEvent.click(screen.getByText('far'));
+      await settle();
+      go(D);
+      await settle();
+      press('g');
+      await settle();
+      expect(selection()).toBe('/d/zdir/');
+      expect(spy).toHaveBeenCalled();
+    });
+  });
+
   it('Enter on a focused README link does not open the selected row', async () => {
     const { container } = await mount(D, { lists: { [D]: withReadme() }, files });
     const a = panel(container)!.querySelector<HTMLAnchorElement>('article a[href]')!;

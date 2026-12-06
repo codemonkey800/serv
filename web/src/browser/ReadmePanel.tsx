@@ -1,7 +1,7 @@
 import { Show } from '@solidjs/web';
-import { createEffect, createSignal } from 'solid-js';
+import { createEffect, createMemo, createSignal } from 'solid-js';
 import { isAbort } from '../api/error';
-import { navigate, rawUrl, viewUrl } from '../app/router';
+import { browseUrl, navigate, parseLocation, rawUrl, viewUrl } from '../app/router';
 import { resolvedTheme } from '../app/theme';
 import { formatSize } from '../lib/format';
 import { Icon, KindIcon } from '../lib/icons';
@@ -23,14 +23,22 @@ const keyOf = (r: Readme) => `${r.entry.path}|${r.entry.size}|${r.entry.mtime}`;
  * sanitizer; plain READMEs are set as text. Loads only while open and `active`, and never renders
  * anything it didn't get from the listing's own entry.
  */
-export default function ReadmePanel(props: { readme: Readme; active: boolean }) {
+export default function ReadmePanel(props: {
+  readme: Readme;
+  active: boolean;
+  /** Paths of the listing's folders, without trailing slashes. A slash-less link to one opens it. */
+  dirs?: ReadonlySet<string>;
+  /** Called just before a link opens a file in the viewer. */
+  onOpenFile?: () => void;
+}) {
   const [loaded, setLoaded] = createSignal<Loaded | null>(null, { ownedWrite: true });
   const [problem, setProblem] = createSignal<Problem | null>(null, { ownedWrite: true });
   let article: HTMLElement | undefined;
   let plain: HTMLElement | undefined;
   let art: Article | undefined;
-  // The load key whose Markdown is in the article, so a theme change doesn't render it again.
-  let renderedKey: string | null = null;
+  // The load key whose Markdown is in the current article, so a theme change doesn't render it
+  // again. A signal: the body stays on its loading note until the first render lands.
+  const [renderedKey, setRenderedKey] = createSignal<string | null>(null, { ownedWrite: true });
 
   const entry = () => props.readme.entry;
   const current = () => {
@@ -52,7 +60,8 @@ export default function ReadmePanel(props: { readme: Readme; active: boolean }) 
         (text) => {
           if (ctrl.signal.aborted) return;
           setProblem(null);
-          setLoaded({ key, text });
+          // The same file again (a refresh, or the cache after the viewer closed) changes nothing.
+          if (loaded()?.key !== key) setLoaded({ key, text });
         },
         (e) => {
           if (isAbort(e) || ctrl.signal.aborted) return;
@@ -65,23 +74,36 @@ export default function ReadmePanel(props: { readme: Readme; active: boolean }) 
   );
 
   // Markdown: render once per load, then highlight and draw diagrams, again when the theme changes.
+  // Keyed on a string memo, which only changes with the file or theme: a new readme object for the
+  // same file doesn't run it again (an effect re-runs on every recompute, equal value or not).
+  const articleKey = createMemo(() => {
+    const l = current();
+    return l && props.readme.format === 'markdown' ? `${resolvedTheme()}\n${l.key}` : '';
+  });
   createEffect(
-    () => ({ l: current(), theme: resolvedTheme(), md: props.readme.format === 'markdown' }),
-    ({ l, theme, md }) => {
-      if (!l || !md) return;
+    articleKey,
+    (k) => {
+      const l = current();
+      const el = article;
+      if (!k || !l || !el) return;
+      const theme = k.slice(0, k.indexOf('\n')) as 'light' | 'dark';
       let stale = false;
-      import('../viewers/markdown/article').then(
-        (a) => {
-          if (stale || !article) return;
+      import('../viewers/markdown/article')
+        .then((a) => {
+          if (stale || !el.isConnected) return;
           art = a;
-          if (renderedKey !== l.key) {
-            renderedKey = l.key;
-            article.replaceChildren(a.renderMarkdown(l.text, a.docBase(entry().path, rawUrl(entry().path))));
+          if (renderedKey() !== l.key) {
+            el.replaceChildren(a.renderMarkdown(l.text, a.docBase(entry().path, rawUrl(entry().path))));
+            setRenderedKey(l.key);
           }
-          a.enhance(article, theme, () => stale);
-        },
-        () => {},
-      );
+          a.enhance(el, theme, () => stale);
+        })
+        .catch(() => {
+          // The chunk didn't load, or rendering threw: say so, and offer the viewer.
+          if (stale) return;
+          setLoaded(null);
+          setProblem({ key: l.key, kind: 'failed' });
+        });
       return () => {
         stale = true;
       };
@@ -102,8 +124,27 @@ export default function ReadmePanel(props: { readme: Readme; active: boolean }) 
     if (!link) return;
     e.preventDefault();
     // In browse mode the URL hash means "select this entry", so a heading link only scrolls.
-    if (link.kind === 'hash') art.hashTarget(article, link.href)?.scrollIntoView?.({ block: 'start' });
-    else navigate(link.href);
+    if (link.kind === 'hash') {
+      art.hashTarget(article, link.href)?.scrollIntoView?.({ block: 'start' });
+      return;
+    }
+    // The renderer can't tell `docs` from a file, so a link to one of this listing's folders
+    // that lacks the slash is sent to the browser, not the viewer.
+    const u = new URL(link.href, location.href);
+    const r = parseLocation(u.pathname, u.search, u.hash);
+    let href = link.href;
+    if (r.mode === 'view' && r.entry == null && props.dirs?.has(r.path.replace(/\/+$/, ''))) {
+      href = browseUrl(r.path) + u.hash;
+    } else if (r.mode === 'view') {
+      props.onOpenFile?.();
+    }
+    navigate(href);
+  };
+
+  // Something to read: rendered Markdown, or loaded text.
+  const ready = () => {
+    const l = current();
+    return !!l && (props.readme.format === 'markdown' ? renderedKey() === l.key : true);
   };
 
   const noteText = (p: Problem) =>
@@ -135,16 +176,26 @@ export default function ReadmePanel(props: { readme: Readme; active: boolean }) 
             </p>
           )}
         </Show>
-        <Show when={!issue() && !current() && readmeOpen() && props.active}>
+        <Show when={!issue() && !ready() && readmeOpen() && props.active}>
           <p class="readme-note" role="status">
             Loading…
           </p>
         </Show>
         <Show
           when={props.readme.format === 'markdown'}
-          fallback={<pre class="readme-txt" ref={(el) => (plain = el)} hidden={!current()} />}
+          fallback={<pre class="readme-txt" ref={(el) => (plain = el)} hidden={!ready()} />}
         >
-          <article class="md" ref={(el) => (article = el)} hidden={!current()} onClick={onClick} aria-label={entry().name} />
+          <article
+            class="md"
+            ref={(el) => {
+              // A new article is empty, whatever the last one held.
+              article = el;
+              setRenderedKey(null);
+            }}
+            hidden={!ready()}
+            onClick={onClick}
+            aria-label={entry().name}
+          />
         </Show>
       </div>
     </section>
