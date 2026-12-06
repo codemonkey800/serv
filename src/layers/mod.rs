@@ -147,20 +147,27 @@ fn cors_layer(extra: &[String]) -> CorsLayer {
         .allow_headers(headers)
 }
 
+/// A response extension that keeps the compression layer off a response.
+#[derive(Debug, Clone, Copy)]
+pub struct NoCompress;
+
 /// Compress only bodies of at least 1 KB that aren't partial, already encoded, or media
 /// that is already compressed.
 pub fn compress_predicate() -> impl Predicate {
     SizeAbove::new(MIN_COMPRESS_SIZE)
         .and(NotForContentType::IMAGES)
-        .and(|status: StatusCode, _v, headers: &HeaderMap, _e: &_| {
-            status != StatusCode::PARTIAL_CONTENT
-                && !headers.contains_key(header::CONTENT_ENCODING)
-                && !headers.contains_key(header::CONTENT_RANGE)
-                && headers
-                    .get(header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                    .is_none_or(compressible_type)
-        })
+        .and(
+            |status: StatusCode, _v, headers: &HeaderMap, e: &axum::http::Extensions| {
+                status != StatusCode::PARTIAL_CONTENT
+                    && e.get::<NoCompress>().is_none()
+                    && !headers.contains_key(header::CONTENT_ENCODING)
+                    && !headers.contains_key(header::CONTENT_RANGE)
+                    && headers
+                        .get(header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .is_none_or(compressible_type)
+            },
+        )
 }
 
 /// False for content types that are already compressed or streamed.

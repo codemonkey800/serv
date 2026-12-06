@@ -1,4 +1,4 @@
-//! `GET /__serv/download`: streamed zip of a folder.
+//! `GET /__serv/download`: streamed zip, tar or tar.gz of a folder.
 
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -6,15 +6,33 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 
-use crate::archive::download::{WalkOpts, stream_folder};
+use crate::archive::download::{self, Format, WalkOpts};
+use crate::archive::tarball;
+use crate::layers::NoCompress;
 use crate::state::AppState;
 
 pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
-    // A folder zip reveals more than a listing, so `-d false` hides it too.
+    // A folder archive reveals more than a listing, so `-d false` hides it too.
     if !s.config.show_dir {
         return super::search::listings_disabled();
     }
     let query = req.uri().query().unwrap_or("");
+    let format = match super::zip::raw_param(query, "format") {
+        None => Format::Zip,
+        Some(raw) => match super::search::decode_value(raw)
+            .as_deref()
+            .and_then(Format::parse)
+        {
+            Some(f) => f,
+            None => {
+                return super::error(
+                    StatusCode::BAD_REQUEST,
+                    "bad_request",
+                    "format must be zip, tar or tar.gz",
+                );
+            }
+        },
+    };
     let resolved = match super::zip::resolve_param(&s, query).await {
         Ok(r) => r,
         Err(r) => return r,
@@ -35,14 +53,23 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
         dotfiles: s.config.dotfiles,
         follow_external_symlinks: s.config.follow_external_symlinks,
     };
-    let body = Body::from_stream(stream_folder(resolved.fs_path, opts));
+    let body = match format {
+        Format::Zip => Body::from_stream(download::stream_folder(resolved.fs_path, opts)),
+        Format::Tar | Format::TarGz => Body::from_stream(tarball::stream_folder(
+            resolved.fs_path,
+            opts,
+            name.clone(),
+            format == Format::TarGz,
+        )),
+    };
     let mut res = body.into_response();
+    res.extensions_mut().insert(NoCompress);
     let h = res.headers_mut();
     h.insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_static("application/zip"),
+        HeaderValue::from_static(format.content_type()),
     );
-    if let Ok(v) = HeaderValue::from_str(&disposition(&format!("{name}.zip"))) {
+    if let Ok(v) = HeaderValue::from_str(&disposition(&format!("{name}.{}", format.extension()))) {
         h.insert(header::CONTENT_DISPOSITION, v);
     }
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
