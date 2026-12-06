@@ -229,7 +229,8 @@ impl Config {
         {
             bail!(
                 "--write on {} would let anyone on the network change files. \
-                 Set --username and --password, or pass --unsafe-open-write \
+                 Add a login with --auth USER:PASS (or --username and --password), \
+                 or pass --unsafe-open-write \
                  (or bind to loopback with -a 127.0.0.1)",
                 self.address
             );
@@ -259,8 +260,10 @@ impl Config {
         Users::new(users).map_err(|e| anyhow!("{e}"))
     }
 
+    /// True when any user is defined. Cheap and infallible: the write guard calls it on every
+    /// write, and `validate` has already checked the names.
     pub fn has_auth(&self) -> bool {
-        self.username.is_some() && self.password.is_some()
+        (self.username.is_some() && self.password.is_some()) || !self.auth.is_empty()
     }
 
     /// `--max-upload` in bytes; `None` when unlimited (or invalid, which `validate` rejects).

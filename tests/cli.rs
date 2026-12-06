@@ -526,6 +526,31 @@ fn validate_webdav_needs_listings() {
 }
 
 #[test]
+fn has_auth_counts_auth_values() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = valid(&root);
+    assert!(!c.has_auth());
+    c.auth = vec!["a:1".into()];
+    assert!(c.has_auth());
+    c.auth.clear();
+    c.username = Some("u".into());
+    c.password = Some("p".into());
+    assert!(c.has_auth());
+}
+
+#[test]
+fn validate_open_write_with_auth_values() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = valid(&root);
+    c.write = true;
+    c.address = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    let e = err_of(&c);
+    assert!(e.contains("--auth"), "{e}");
+    c.auth = vec!["a:1".into()];
+    c.validate().unwrap();
+}
+
+#[test]
 fn validate_open_write() {
     let root = tempfile::tempdir().unwrap();
     let mut c = valid(&root);
@@ -535,7 +560,10 @@ fn validate_open_write() {
     c.address = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
     let e = err_of(&c);
     assert!(e.contains("--username") && e.contains("--password"), "{e}");
-    assert!(e.contains("--unsafe-open-write"), "{e}");
+    assert!(
+        e.contains("--auth") && e.contains("--unsafe-open-write"),
+        "{e}"
+    );
 
     c.unsafe_open_write = true;
     c.validate().unwrap();

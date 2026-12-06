@@ -1,6 +1,10 @@
 //! Middleware stack: compression, CORS, basic auth, request log, robots.
 //!
 //! Outermost first: request log, basic auth, CORS, compression, then the router.
+//!
+//! The auth layer is always installed. It checks the credentials against every user and puts
+//! the [`Caller`] in the request extensions (and in the response's, for the log). With no
+//! users defined it ignores `Authorization` and every caller is anonymous.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -13,12 +17,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use base64::Engine;
 use chrono::{DateTime, Local, TimeZone, Utc};
-use subtle::ConstantTimeEq;
 use tower::{Layer, ServiceExt};
 use tower_http::compression::CompressionLayer;
 use tower_http::compression::predicate::{NotForContentType, Predicate, SizeAbove};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
+use crate::access::{Caller, Users};
 use crate::config::Config;
 use crate::state::AppState;
 
@@ -81,22 +85,26 @@ pub fn apply(router: Router, s: &AppState) -> Router {
         }));
     }
 
-    if let (Some(user), Some(pass)) = (&config.username, &config.password) {
-        let expected = Arc::new(Credentials {
-            user: user.as_bytes().to_vec(),
-            pass: pass.as_bytes().to_vec(),
-        });
-        router = router.layer(middleware::from_fn(move |req: Request, next: Next| {
-            let expected = expected.clone();
-            async move {
-                if expected.check(req.headers()) {
-                    next.run(req).await
-                } else {
-                    unauthorized()
+    // Always installed, so every request carries a `Caller`. With no users it never reads
+    // `Authorization`: `-P` proxy setups send their own bearer tokens upstream.
+    let users = s.users.clone();
+    router = router.layer(middleware::from_fn(move |mut req: Request, next: Next| {
+        let users = users.clone();
+        async move {
+            let caller = if users.is_empty() {
+                Caller::Anonymous
+            } else {
+                match sign_in(&users, req.headers()) {
+                    Some(caller) => caller,
+                    None => return unauthorized(),
                 }
-            }
-        }));
-    }
+            };
+            req.extensions_mut().insert(caller.clone());
+            let mut res = next.run(req).await;
+            res.extensions_mut().insert(caller);
+            res
+        }
+    }));
 
     if !config.silent {
         let log = Arc::new(LogOpts::from_config(config));
@@ -189,36 +197,23 @@ pub fn compressible_type(content_type: &str) -> bool {
         || ct == "text/event-stream")
 }
 
-struct Credentials {
-    user: Vec<u8>,
-    pass: Vec<u8>,
-}
-
-impl Credentials {
-    fn check(&self, headers: &HeaderMap) -> bool {
-        let Some(raw) = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-        else {
-            return false;
-        };
-        let Some((scheme, b64)) = raw.trim().split_once(' ') else {
-            return false;
-        };
-        if !scheme.eq_ignore_ascii_case("basic") {
-            return false;
-        }
-        let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) else {
-            return false;
-        };
-        let Some(colon) = decoded.iter().position(|&b| b == b':') else {
-            return false;
-        };
-        let (user, pass) = (&decoded[..colon], &decoded[colon + 1..]);
-        // Check both halves so timing doesn't reveal which one was wrong.
-        let ok = user.ct_eq(&self.user) & pass.ct_eq(&self.pass);
-        ok.into()
+/// Reads a basic `Authorization` header and checks it against every user.
+///
+/// The scheme is case-insensitive, the payload is standard base64, and the name and password
+/// split at the first `:`. Anything else, or no header, is `None`.
+fn sign_in(users: &Users, headers: &HeaderMap) -> Option<Caller> {
+    let raw = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())?;
+    let (scheme, b64) = raw.trim().split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
     }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .ok()?;
+    let colon = decoded.iter().position(|&b| b == b':')?;
+    users.verify(&decoded[..colon], &decoded[colon + 1..])
 }
 
 fn unauthorized() -> Response {

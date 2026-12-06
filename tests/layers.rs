@@ -2,13 +2,15 @@ mod common;
 
 use std::net::SocketAddr;
 
-use axum::Router;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::get;
+use axum::{Extension, Router};
 use base64::Engine;
+use serv::access::Caller;
 use serv::config::Config;
 use serv::state::AppState;
+use tower::ServiceExt;
 
 const BIG: usize = 8 * 1024;
 
@@ -349,6 +351,126 @@ async fn auth_password_may_contain_colons() {
         .await
         .unwrap();
     assert_eq!(ok.status(), StatusCode::OK);
+}
+
+/// Three users: the `--username` pair, then two `--auth` values (one with a colon in the
+/// password).
+fn three_users(c: &mut Config) {
+    c.username = Some("carol".into());
+    c.password = Some("pw3".into());
+    c.auth = vec!["alice:pw1".into(), "bob:pw:2".into()];
+    c.robots = Some("x".into());
+}
+
+#[tokio::test]
+async fn every_user_can_sign_in() {
+    let s = common::spawn(three_users).await;
+    let get = |auth: Option<String>| {
+        let s = &s;
+        async move {
+            let mut req = s.client.get(s.at("/robots.txt"));
+            if let Some(a) = auth {
+                req = req.header("authorization", a);
+            }
+            req.send().await.unwrap()
+        }
+    };
+
+    for (user, pass) in [("alice", "pw1"), ("bob", "pw:2"), ("carol", "pw3")] {
+        let res = get(Some(basic(user, pass))).await;
+        assert_eq!(res.status(), StatusCode::OK, "{user}");
+    }
+    for auth in [
+        None,
+        Some(basic("alice", "pw:2")),
+        Some(basic("bob", "pw1")),
+        Some(basic("mallory", "pw1")),
+        Some(basic("alice", "")),
+    ] {
+        let res = get(auth.clone()).await;
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{auth:?}");
+        assert_eq!(res.headers()["www-authenticate"], "Basic realm=\"serv\"");
+    }
+}
+
+#[tokio::test]
+async fn no_users_ignores_authorization() {
+    let s = common::spawn(|c| c.robots = Some("x".into())).await;
+    for auth in ["Bearer x".to_string(), basic("alice", "wrong")] {
+        let res = s
+            .client
+            .get(s.at("/robots.txt"))
+            .header("authorization", &auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{auth}");
+    }
+}
+
+/// Sends `req` through `layers::apply` in process, around a route that echoes the request's
+/// `Caller` name.
+async fn caller_through_layers(
+    f: impl FnOnce(&mut Config),
+    authorization: Option<String>,
+) -> axum::response::Response {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = Config::for_root(root.path());
+    config.cache_dir = root.path().join(".cache");
+    f(&mut config);
+    let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let state = AppState::new(config, addr).unwrap();
+    let router = Router::new().route(
+        "/who",
+        get(|Extension(caller): Extension<Caller>| async move {
+            caller.name().unwrap_or("(anonymous)").to_string()
+        }),
+    );
+    let router = serv::layers::apply(router, &state);
+    let mut req = axum::http::Request::builder().uri("/who");
+    if let Some(a) = authorization {
+        req = req.header(header::AUTHORIZATION, a);
+    }
+    router
+        .oneshot(req.body(axum::body::Body::empty()).unwrap())
+        .await
+        .unwrap()
+}
+
+async fn body_text(res: axum::response::Response) -> String {
+    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+#[tokio::test]
+async fn caller_reaches_the_handler_and_the_response() {
+    let res = caller_through_layers(three_users, Some(basic("bob", "pw:2"))).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.extensions().get::<Caller>(),
+        Some(&Caller::User("bob".into()))
+    );
+    assert_eq!(body_text(res).await, "bob");
+
+    let res = caller_through_layers(|_| {}, None).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.extensions().get::<Caller>(), Some(&Caller::Anonymous));
+    assert_eq!(body_text(res).await, "(anonymous)");
+
+    // With no users, the header is not read, even a basic one.
+    let res = caller_through_layers(|_| {}, Some(basic("alice", "pw1"))).await;
+    assert_eq!(res.extensions().get::<Caller>(), Some(&Caller::Anonymous));
+}
+
+#[tokio::test]
+async fn failed_sign_in_carries_no_caller() {
+    for auth in [None, Some(basic("bob", "wrong"))] {
+        let res = caller_through_layers(three_users, auth).await;
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert!(res.extensions().get::<Caller>().is_none());
+    }
 }
 
 #[tokio::test]
