@@ -164,6 +164,28 @@ describe('requests', () => {
       expect((await fileHash('/x').catch((e) => e)).code).toBe('unknown');
     });
 
+    it('rejects an oversized or non-text response without reading the body', async () => {
+      const cancel = vi.fn(async () => {});
+      const body = { cancel } as unknown as ReadableStream;
+      const text = vi.fn(async () => digest);
+      const res = (headers: Record<string, string>) =>
+        ({ ok: true, status: 200, headers: new Headers(headers), body, text }) as unknown as Response;
+      stubFetch(() => res({ 'Content-Length': '1000000000', 'Content-Type': 'text/plain' }));
+      expect((await fileHash('/x').catch((e) => e)).code).toBe('unknown');
+      expect(cancel).toHaveBeenCalledTimes(1);
+      stubFetch(() => res({ 'Content-Type': 'text/html' }));
+      expect((await fileHash('/x').catch((e) => e)).code).toBe('unknown');
+      expect(cancel).toHaveBeenCalledTimes(2);
+      expect(text).not.toHaveBeenCalled();
+    });
+
+    it('accepts a text/plain digest with a small Content-Length', async () => {
+      stubFetch(
+        new Response(digest, { headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Length': '64' } }),
+      );
+      expect(await fileHash('/x')).toBe(digest);
+    });
+
     it('maps a 404 JSON error to not_found', async () => {
       stubFetch(json({ error: 'not_found', message: 'gone' }, 404));
       expect((await fileHash('/x').catch((e) => e)).code).toBe('not_found');

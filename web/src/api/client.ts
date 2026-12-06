@@ -111,7 +111,17 @@ export async function fetchText(url: string, signal?: AbortSignal): Promise<stri
  * Anything else, such as an HTML page from a dev server or proxy, is rejected.
  */
 export async function fileHash(path: string, signal?: AbortSignal): Promise<string> {
-  const digest = (await fetchText(encodePath(path) + '?hash', signal)).trim();
+  const res = await send(encodePath(path) + '?hash', { signal });
+  const reject = () => {
+    void res.body?.cancel().catch(() => {});
+    return new ApiError('unknown', 'invalid hash response', 200);
+  };
+  // A proxy that ignores the query string would answer with the whole file; don't buffer it.
+  const length = res.headers.get('Content-Length');
+  if (length !== null && Number(length) > 65) throw reject();
+  const type = res.headers.get('Content-Type');
+  if (type !== null && !/^text\/plain\b/i.test(type)) throw reject();
+  const digest = (await res.text()).trim();
   if (!/^[0-9a-f]{64}$/.test(digest)) throw new ApiError('unknown', 'invalid hash response', 200);
   return digest;
 }
