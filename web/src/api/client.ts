@@ -1,5 +1,6 @@
 import { ApiError, errorFromResponse, isAbort } from './error';
 import type {
+  ArchiveFormat,
   Entry,
   Info,
   Listing,
@@ -98,7 +99,9 @@ export const zipEntryUrl = (path: string, entry: string) =>
 export const thumbUrl = (path: string, size: 128 | 256 | 512) =>
   '/__serv/thumb' + query({ path, size });
 export const vttUrl = (path: string) => '/__serv/vtt' + query({ path });
-export const downloadUrl = (path: string) => '/__serv/download' + query({ path });
+/** A folder as an archive. `zip` is the default, so its URL carries no `format`. */
+export const downloadUrl = (path: string, format: ArchiveFormat = 'zip') =>
+  '/__serv/download' + query({ path, format: format === 'zip' ? undefined : format });
 export const livereloadUrl = '/__serv/livereload';
 
 /** Fetches a text body such as a zip entry or raw file. */

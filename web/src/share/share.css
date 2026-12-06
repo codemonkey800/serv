@@ -7,7 +7,7 @@
 .lnk input{flex:1;min-width:0;height:var(--ctl-h);border:1px solid var(--c-border-strong);border-radius:var(--r-sm);padding:0 10px;background:var(--c-surface-2);font:var(--fw-regular) var(--fs-xs) var(--font-mono);color:var(--c-text-2)}
 .qr{align-self:flex-start;padding:var(--s-2);border:1px solid var(--c-border);border-radius:var(--r-md);background:var(--c-qr-bg);line-height:0}
 .qr svg{display:block}
-a.ibtn{text-decoration:none}
+a.ibtn,a.mi{text-decoration:none}
 .qr-url{font:var(--fw-regular) var(--fs-xs) var(--font-mono);color:var(--c-text-2);word-break:break-all}
 .share small{color:var(--c-text-3);font-size:var(--fs-xs)}
 @container (max-width:640px){
