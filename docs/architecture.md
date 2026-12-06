@@ -42,7 +42,7 @@ The heavier features keep work off the request path:
 ```text
 src/
   main.rs, lib.rs   entry point and app assembly
-  cli.rs, config.rs CLI flags and validated config
+  cli.rs, config.rs CLI flags, their env vars and validated config
   api/              /__serv/ route table and JSON handlers
   files/            raw file responses: Range, ETag, MIME, precompressed siblings
   safe_path.rs      path decoding and root containment
