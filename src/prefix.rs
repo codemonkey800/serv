@@ -3,15 +3,19 @@
 //! [`PathPrefix`] owns parsing, stripping and URL building. Every URL the server writes goes
 //! through [`PathPrefix::join`] or [`PathPrefix::url`].
 
+use std::convert::Infallible;
 use std::fmt;
 use std::sync::Arc;
 
 use axum::Router;
+use axum::body::Body;
 use axum::extract::Request;
-use axum::http::StatusCode;
 use axum::http::header::{self, HeaderValue};
 use axum::http::uri::{PathAndQuery, Uri};
+use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
+use futures_util::stream;
 use thiserror::Error;
 use tower::ServiceExt;
 
@@ -155,10 +159,19 @@ async fn handle(inner: Router, prefix: &PathPrefix, req: Request) -> Response {
         return bad_path();
     };
     parts.uri = uri;
-    match inner.oneshot(Request::from_parts(parts, body)).await {
+    let head = parts.method == Method::HEAD;
+    let res = match inner.oneshot(Request::from_parts(parts, body)).await {
         Ok(res) => res,
         Err(never) => match never {},
+    };
+    if head && !res.headers().contains_key(header::CONTENT_LENGTH) {
+        // The inner router already emptied this HEAD body. Without a size hint the outer
+        // router would read it as an exact zero and add `Content-Length: 0`.
+        let (parts, _) = res.into_parts();
+        let empty = stream::empty::<Result<Bytes, Infallible>>();
+        return Response::from_parts(parts, Body::from_stream(empty));
     }
+    res
 }
 
 /// 301 from the bare prefix to `{prefix}/`, keeping the query.
