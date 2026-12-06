@@ -45,6 +45,7 @@ export interface Info {
   tls: boolean;
   liveReload: boolean;
   thumbs: boolean;
+  readme: boolean;
   ffmpeg: boolean;
   lanUrls: string[];
   maxUpload: number | null;

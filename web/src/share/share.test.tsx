@@ -14,6 +14,7 @@ const baseInfo = {
   tls: false,
   liveReload: false,
   thumbs: true,
+  readme: true,
   ffmpeg: false,
   maxUpload: null,
 };

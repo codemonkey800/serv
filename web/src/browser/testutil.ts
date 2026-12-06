@@ -17,6 +17,7 @@ export const INFO: Info = {
   tls: false,
   liveReload: false,
   thumbs: true,
+  readme: true,
   ffmpeg: true,
   lanUrls: [],
   maxUpload: null,
