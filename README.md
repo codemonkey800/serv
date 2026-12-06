@@ -168,6 +168,8 @@ When you don't give a port, serv tries 8080 and then each port up to 8100. If yo
 
 Folders open in a browser with list and grid views. Grid view shows thumbnails for images, and for videos when ffmpeg is available. You can sort by name, size, date or kind, filter by kind, show hidden files, and download any folder as a zip, a tar or a gzipped tar. Rows are virtualized, so folders with tens of thousands of entries scroll smoothly.
 
+A folder's README (`README.md`, `README.markdown`, `README.mdx`, `README.txt` or `README`) shows below the listing. Markdown is rendered and sanitized like the Markdown viewer, relative links and images resolve against the folder, and the panel collapses (serv remembers the choice). Use `--no-readme` to turn it off.
+
 ![serv's file browser in list view with the dark theme](docs/images/browser-list-dark.png)
 
 ### Viewers
@@ -363,6 +365,7 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `--follow-external-symlinks`      | Serve symlinks that point outside the root | `SERV_FOLLOW_EXTERNAL_SYMLINKS` |
 | `--cache-dir <DIR>`               | Thumbnail cache. Default the OS cache folder plus `/serv` | `SERV_CACHE_DIR` |
 | `--no-thumbs`                     | Turn off thumbnails | `SERV_NO_THUMBS` |
+| `--no-readme`                     | Don't show a folder's README below its listing | `SERV_NO_README` |
 | `--no-qr`                         | Don't print a QR code in the banner | `SERV_NO_QR` |
 | `-v`, `--version`                 | Print the version |  |
 | `-h`, `--help`                    | Print help |  |

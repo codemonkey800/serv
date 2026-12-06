@@ -2,6 +2,7 @@
 
 - [mockups/browser.html](mockups/browser.html): folder browser as stacked sections (list, grid, share, sort and theme menus, search palette, empty, 404, 403, upload overlay and queue, new folder, rename, delete), each in light and dark, desktop and 390 px mobile.
 - [mockups/viewers.html](mockups/viewers.html): shared viewer chrome on image, video, audio, PDF, Markdown, code, CSV, JSON, archive, font and unsupported-format viewers, plus slideshow, speed menu, raw Markdown, filtered CSV and collapsed JSON states, each in light and dark, with mobile frames.
+- The README panel below the listing has no mockup. It is composed from the Markdown viewer's prose (`viewers.html`) and the list's header row (`browser.html`).
 
 Both files are static and script-free (no `<script>`, no `on*=` handlers), so they render in the review tool's sandboxed iframe. Light and dark sit side by side in `[data-theme]` containers.
 
