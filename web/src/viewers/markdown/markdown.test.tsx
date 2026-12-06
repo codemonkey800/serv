@@ -189,6 +189,38 @@ describe('links and images', () => {
     expect(by('j').getAttribute('href')).toBe('mailto:x@y.z');
   });
 
+  it('leaves query links to the browser and keeps ?view links as routes', () => {
+    const d = html('[a](f.zip?download) [b](f.png?raw) [c](g.md?view) [d](g.md)');
+    const by = (t: string) => [...d.querySelectorAll('a')].find((a) => a.textContent === t)!;
+    expect(by('a').getAttribute('href')).toBe('/docs/guide/f.zip?download');
+    expect(by('a').hasAttribute('data-external')).toBe(true);
+    expect(by('a').hasAttribute('data-internal')).toBe(false);
+    expect(by('a').hasAttribute('target')).toBe(false);
+    expect(by('b').hasAttribute('data-external')).toBe(true);
+    for (const t of ['c', 'd']) {
+      expect(by(t).hasAttribute('data-internal')).toBe(true);
+      expect(by(t).hasAttribute('data-external')).toBe(false);
+    }
+  });
+
+  it('drops image and media sources that point at /__serv/ routes', () => {
+    const d = html(
+      [
+        '![a](/__serv/download?path=/big)',
+        '![b](/__serv/api/size?path=/)',
+        '![c](../../__serv/x.png)',
+        '![d](/%5F_serv/download)',
+        '<video src="/__serv/download?path=/v" poster="/__serv/thumb?path=/v"></video>',
+        '![ok](img/a.png)',
+      ].join('\n\n'),
+    );
+    const imgs = [...d.querySelectorAll('img')];
+    expect(imgs.map((i) => i.getAttribute('src'))).toEqual([null, null, null, null, '/docs/guide/img/a.png']);
+    const v = d.querySelector('video')!;
+    expect(v.hasAttribute('src')).toBe(false);
+    expect(v.hasAttribute('poster')).toBe(false);
+  });
+
   it('resolves images and links inside an archive against the archive', () => {
     const b = docBase('docs/readme.md', '/__serv/zip/entry?path=/a%20b.zip&entry=docs%2Freadme.md');
     expect(b).toEqual({ dir: '/docs/', archive: '/a b.zip' });
@@ -400,6 +432,10 @@ describe('article helpers', () => {
 
     it('classifies a relative link as internal', () => {
       expect(link('[next](next.md)', 'next').result).toEqual({ kind: 'internal', href: '/docs/guide/next.md?view' });
+    });
+
+    it('ignores a query link, which the browser follows', () => {
+      expect(link('[dl](f.zip?download)', 'dl').result).toBeNull();
     });
 
     it('ignores an external link', () => {

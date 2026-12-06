@@ -162,6 +162,11 @@ export function rewrite(frag: DocumentFragment, base: DocBase): void {
     for (const attr of ['src', 'poster']) {
       const v = el.getAttribute(attr);
       if (v == null) continue;
+      // Not a document's to fetch: `/__serv/` routes (downloads, size walks) cost real work.
+      if (base.archive == null && resolveRef(v, base)?.path.startsWith('/__serv/')) {
+        el.removeAttribute(attr);
+        continue;
+      }
       const u = rawRef(v, base);
       if (u) el.setAttribute(attr, u);
     }
@@ -182,8 +187,12 @@ export function rewrite(frag: DocumentFragment, base: DocBase): void {
     const u = linkRef(href, base);
     if (u) {
       a.setAttribute('href', u);
-      a.setAttribute('data-internal', '');
       a.removeAttribute('target');
+      // A link with its own query (`?download`, `?raw`) is a real request: the router and the
+      // click handlers leave it to the browser instead of pushing it as a route. `?view` is a route.
+      const q = base.archive == null ? (resolveRef(href, base)?.search ?? '') : '';
+      if (q && !new URLSearchParams(q).has('view')) a.setAttribute('data-external', '');
+      else a.setAttribute('data-internal', '');
     }
   }
 }
