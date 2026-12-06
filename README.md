@@ -423,7 +423,7 @@ SERV_PASSWORD=secret
 serv -a 127.0.0.1 --path-prefix /files ~/share
 ```
 
-serv serves everything under `/files/` and answers 404 to any other path. That covers files, the web UI and its assets, the JSON API, `--webdav`, live reload, thumbnails, search, archives, redirects and the banner URLs. `files`, `/files` and `/files/` all mean the same prefix, and nested prefixes like `/a/b` work. Each segment may use only letters, digits, `-`, `.`, `_` and `~`. A bare `/files` redirects to `/files/`.
+serv serves everything under `/files/` and answers 404 to any other path. That covers files, the web UI and its assets, the JSON API, `--webdav`, live reload, thumbnails, search, archives, redirects and the banner URLs. `files`, `/files` and `/files/` all mean the same prefix, and nested prefixes like `/a/b` work. Each segment may use only letters, digits, `-`, `.`, `_` and `~`. Matching is byte-exact and case-sensitive, so a request that percent-encodes part of the prefix (`/%7Efiles/`) is a 404. A bare `/files` redirects to `/files/`.
 
 **Don't strip the prefix at the proxy.** serv expects to receive `/files/a.txt` and removes `/files` itself. That is also why serv works the same with or without the proxy in front.
 
@@ -457,7 +457,7 @@ Things to know:
 - **Write mode needs the `Host` header and auth.** serv checks the `Host` header of every write. Pass the original one on (`$http_host` in nginx; Caddy already does). Behind a proxy the host is a domain name, not an IP or `localhost`, so write mode also needs `--username` and `--password`.
 - **Your own pages need relative links.** serv doesn't rewrite HTML it serves. A page with `<link href="/style.css">` asks for `/style.css` outside the prefix. Use `style.css` or `../style.css`.
 - **`robots.txt` is at `/files/robots.txt`.** Crawlers only read the host's root, so set the site's `robots.txt` at the proxy. `-r` isn't useful here.
-- **`-P` proxy fallback.** The upstream sees the path inside the prefix (`/api/x`, not `/files/api/x`) plus an `X-Forwarded-Prefix: /files` header.
+- **`-P` proxy fallback.** The upstream sees the path inside the prefix (`/api/x`, not `/files/api/x`) plus an `X-Forwarded-Prefix: /files` header, and any `X-Forwarded-Prefix` the client sent is dropped. serv doesn't rewrite the upstream's responses, so a redirect like `Location: /login` points outside the prefix. The upstream has to honour `X-Forwarded-Prefix` or redirect with relative URLs.
 - **Paths in the JSON API don't change.** They stay root-relative. Only URLs that serv writes, like redirects, WebDAV hrefs and the live reload script, carry the prefix. See [`docs/api.md`](docs/api.md).
 
 ### Keyboard shortcuts

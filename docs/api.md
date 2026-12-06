@@ -14,8 +14,8 @@ field is listed here. All internal routes live under `/__serv/`; every other pat
   strips the prefix before routing, so every other rule here applies to the rest of the path.
   Paths in JSON, `path=` values and request bodies stay root-relative, with no prefix.
   URLs that serv writes carry it, because clients use them as they are: `Location` and
-  `Content-Location` headers, WebDAV `href`s, `subtitles[].src`, the live reload `<script>`
-  tag, and the shell's asset URLs. A request for the bare `/files` gets a 301 to `/files/`,
+  `Content-Location` headers, WebDAV `href`s, `subtitles[].src`, `info.lanUrls` (each ends in
+  `{prefix}/`), the live reload `<script>` tag, and the shell's asset URLs. A request for the bare `/files` gets a 301 to `/files/`,
   with the query kept. Anything else outside the prefix gets a 404, with no `WWW-Authenticate`
   and without `--spa`, `-P` or `404.html` being tried. The body is a JSON `not_found` error
   when the client prefers JSON, else a built-in page with no link home. Neither names the
