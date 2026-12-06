@@ -243,21 +243,34 @@ impl Config {
     ///
     /// Errors say where the user came from and never show a password.
     pub fn users(&self) -> Result<Users> {
-        let mut users = Vec::new();
+        // Each user with where it came from, so a duplicate can name both.
+        let mut users: Vec<(String, User)> = Vec::new();
         if let (Some(name), Some(password)) = (&self.username, &self.password) {
-            check_name(name).map_err(|e| anyhow!("--username: {e}"))?;
-            users.push(User {
-                name: name.clone(),
-                password: password.clone(),
-            });
+            let source = "--username (or SERV_USERNAME)".to_string();
+            check_name(name).map_err(|e| anyhow!("{source}: {e}"))?;
+            users.push((
+                source,
+                User {
+                    name: name.clone(),
+                    password: password.clone(),
+                },
+            ));
         }
         for (i, spec) in self.auth.iter().enumerate() {
-            let at = i + 1;
-            let user = User::parse(spec).map_err(|e| anyhow!("--auth value {at}: {e}"))?;
-            check_name(&user.name).map_err(|e| anyhow!("--auth value {at}: {e}"))?;
-            users.push(user);
+            let source = format!("--auth value {}", i + 1);
+            let user = User::parse(spec).map_err(|e| anyhow!("{source}: {e}"))?;
+            check_name(&user.name).map_err(|e| anyhow!("{source}: {e}"))?;
+            users.push((source, user));
         }
-        Users::new(users).map_err(|e| anyhow!("{e}"))
+        for (i, (source, user)) in users.iter().enumerate() {
+            if let Some((first, _)) = users[..i].iter().find(|(_, u)| u.name == user.name) {
+                bail!(
+                    "the username {:?} is defined more than once ({first} and {source})",
+                    user.name
+                );
+            }
+        }
+        Users::new(users.into_iter().map(|(_, u)| u).collect()).map_err(|e| anyhow!("{e}"))
     }
 
     /// True when any user is defined. Cheap and infallible: the write guard calls it on every

@@ -43,23 +43,31 @@ pub enum UserError {
     MissingColon,
     #[error("a username cannot be empty")]
     EmptyName,
-    #[error("the username {0:?} contains ':', which separates the name from the password")]
-    ColonInName(String),
+    /// The name is not echoed: with `--username alice:s3cret` it would print a password.
+    #[error("a username cannot contain ':', which separates the name from the password")]
+    ColonInName,
+    /// The name is not echoed: control characters would forge lines in the log or the terminal.
+    #[error("a username cannot contain control characters, such as a newline")]
+    ControlInName,
     #[error("{0:?} is a reserved name and cannot be a username")]
     Reserved(String),
     #[error("the username {0:?} is defined more than once")]
     Duplicate(String),
 }
 
-/// Checks that `name` can be a username: not empty, no `:`, not reserved.
+/// Checks that `name` can be a username: not empty, no `:`, no control characters, not
+/// reserved. The name goes into the request log, so a newline would forge a line there.
 ///
-/// Reserved names match exactly, so `Anyone` is allowed.
+/// Spaces are allowed. Reserved names match exactly, so `Anyone` is allowed.
 pub fn check_name(name: &str) -> Result<(), UserError> {
     if name.is_empty() {
         return Err(UserError::EmptyName);
     }
     if name.contains(':') {
-        return Err(UserError::ColonInName(name.to_string()));
+        return Err(UserError::ColonInName);
+    }
+    if name.chars().any(char::is_control) {
+        return Err(UserError::ControlInName);
     }
     if RESERVED_NAMES.contains(&name) {
         return Err(UserError::Reserved(name.to_string()));

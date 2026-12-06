@@ -50,11 +50,23 @@ fn missing_colon_message_does_not_echo_the_value() {
 #[test]
 fn check_name_rules() {
     assert_eq!(check_name(""), Err(UserError::EmptyName));
-    assert!(matches!(check_name("a:b"), Err(UserError::ColonInName(n)) if n == "a:b"));
+    assert_eq!(check_name("a:b"), Err(UserError::ColonInName));
+    for bad in ["a\nb", "a\rb", "a\tb", "a\0b", "a\x1b[31mb", "\u{85}"] {
+        assert_eq!(check_name(bad), Err(UserError::ControlInName), "{bad:?}");
+    }
     assert!(matches!(check_name("anyone"), Err(UserError::Reserved(n)) if n == "anyone"));
     assert!(matches!(check_name("users"), Err(UserError::Reserved(n)) if n == "users"));
     for ok in ["Anyone", "user", "a b"] {
         assert!(check_name(ok).is_ok(), "{ok}");
+    }
+}
+
+#[test]
+fn name_errors_do_not_echo_the_name() {
+    // `--username alice:s3cret` is a password in the wrong flag; a newline name is a forged line.
+    for bad in ["alice:s3cret", "alice\nforged"] {
+        let msg = check_name(bad).unwrap_err().to_string();
+        assert!(!msg.contains("alice") && !msg.contains("s3cret"), "{msg}");
     }
 }
 

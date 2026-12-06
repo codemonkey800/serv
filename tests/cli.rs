@@ -539,12 +539,20 @@ fn validate_auth_rejects_bad_users() {
 
     let e = fail(&|c| c.auth = vec!["a:1".into(), "a:1".into()]);
     assert!(e.contains("\"a\"") && e.contains("more than once"), "{e}");
+    assert!(
+        e.contains("--auth value 1") && e.contains("--auth value 2"),
+        "{e}"
+    );
     let e = fail(&|c| {
         c.username = Some("a".into());
         c.password = Some("p".into());
         c.auth = vec!["a:2".into()];
     });
     assert!(e.contains("\"a\"") && e.contains("more than once"), "{e}");
+    assert!(
+        e.contains("--username") && e.contains("--auth value 1"),
+        "{e}"
+    );
     let e = fail(&|c| c.auth = vec![":pw".into()]);
     assert!(e.contains("--auth value 1") && e.contains("empty"), "{e}");
     let e = fail(&|c| c.auth = vec!["ok:1".into(), "alice".into()]);
@@ -573,6 +581,30 @@ fn validate_auth_rejects_bad_users() {
     });
     assert!(e.contains("--username") && e.contains("':'"), "{e}");
     assert!(!e.contains("\"p\""), "{e}");
+    // The value may come from the environment, so the error names both ways to set it.
+    assert!(e.contains("SERV_USERNAME"), "{e}");
+}
+
+/// `--username alice:s3cret` is a password typed in the wrong flag, so the error must not
+/// print it, from `Config::users` (via `validate`) or from the name check itself.
+#[test]
+fn bad_username_errors_do_not_echo_the_value() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = valid(&root);
+    c.username = Some("alice:s3cret".into());
+    c.password = Some("x".into());
+    for e in [err_of(&c), c.users().unwrap_err().to_string()] {
+        assert!(e.contains("--username") && e.contains("':'"), "{e}");
+        assert!(!e.contains("s3cret") && !e.contains("alice"), "{e}");
+    }
+    c.username = None;
+    c.password = None;
+    c.auth = vec!["alice:s3cret:more".into()];
+    c.validate().unwrap();
+    c.auth = vec!["bo\nb:pw".into()];
+    let e = err_of(&c);
+    assert!(e.contains("--auth value 1") && e.contains("control"), "{e}");
+    assert!(!e.contains("bo"), "{e}");
 }
 
 #[test]
