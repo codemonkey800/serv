@@ -85,6 +85,23 @@
 .code.bad{background:var(--c-danger-soft);color:var(--c-danger);border-color:transparent}
 .path{font:var(--fw-regular) var(--fs-xs) var(--font-mono);background:var(--c-sunken);padding:2px 6px;border-radius:var(--r-xs);color:var(--c-text);border:1px solid var(--c-border);word-break:break-all}
 
+/* README panel: a sheet below the listing. Its body clips fixed and absolute descendants. */
+.readme{flex:none;margin:var(--s-5) var(--s-4);border:1px solid var(--c-border);border-radius:var(--r-lg);background:var(--c-bg)}
+.readme-hd{display:flex;align-items:center;gap:var(--s-2);height:44px;padding:0 var(--s-3) 0 var(--s-2);border-bottom:1px solid var(--c-border)}
+.readme-hd .ibtn .i{transition:transform var(--dur) var(--ease)}
+.readme-hd .ibtn[aria-expanded=false] .i{transform:rotate(-90deg)}
+.readme-nm{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:var(--fw-medium);color:var(--c-text);text-decoration:none}
+.readme-nm:hover{text-decoration:underline}
+.readme-sz{margin-left:var(--s-1);font:var(--fw-regular) var(--fs-xs) var(--font-mono);color:var(--c-text-3);white-space:nowrap}
+.readme-bd{contain:paint;padding:var(--s-5) var(--s-6)}
+.readme-bd[hidden]{display:none}
+.readme-note{margin:0;font-size:var(--fs-sm);color:var(--c-text-2)}
+.readme-note a{color:var(--c-accent);text-decoration:underline}
+.readme .md{width:min(780px,100%);margin:0;padding:0;border:0;border-radius:0;background:none}
+.readme .md :is(h1,h2,h3,h4,h5,h6){scroll-margin-top:var(--s-4)}
+.readme-txt{max-width:780px;margin:0;font:var(--fw-regular) var(--fs-sm)/1.6 var(--font-mono);white-space:pre-wrap;overflow-wrap:anywhere;color:var(--c-text);tab-size:4}
+.readme-txt[hidden]{display:none}
+
 @container (max-width:640px){
   .hdr-sub{flex-direction:column;align-items:stretch;gap:0;height:auto;padding:0 var(--s-3)}
   .chips{flex:none;height:44px}
@@ -98,4 +115,6 @@
   .c-size{padding-right:0}
   .foot{display:none}
   .browser .state{padding:var(--s-8) var(--s-5) var(--s-5)}
+  .readme{margin:var(--s-4) 0;border-width:1px 0;border-radius:0}
+  .readme-bd{padding:var(--s-4)}
 }
