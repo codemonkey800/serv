@@ -10,7 +10,9 @@
 //!
 //! The auth layer is always installed. It checks the credentials against every user and puts
 //! the [`Caller`] in the request extensions (and in the response's). With no users defined it
-//! ignores `Authorization` and every caller is anonymous.
+//! ignores `Authorization` and every caller is anonymous. With users defined, a good login's
+//! `Authorization` header is removed before the request goes inward, so serv's credentials
+//! never reach a `-P` proxy upstream.
 
 use std::io::Write;
 use std::net::SocketAddr;
@@ -121,7 +123,11 @@ pub fn apply(router: Router, s: &AppState) -> Router {
                 Caller::Anonymous
             } else {
                 match sign_in(&users, req.headers()) {
-                    Some(caller) => caller,
+                    Some(caller) => {
+                        // serv's own credentials are not for the `-P` upstream.
+                        req.headers_mut().remove(header::AUTHORIZATION);
+                        caller
+                    }
                     None => return unauthorized(),
                 }
             };
