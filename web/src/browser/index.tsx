@@ -2,7 +2,7 @@ import { Match, Portal, Show, Switch } from '@solidjs/web';
 import { createEffect, createMemo, createSignal, onSettled } from 'solid-js';
 import { list, listings } from '../api/cache';
 import { ApiError, isAbort, isApiError } from '../api/error';
-import { info } from '../api/info';
+import { currentInfo, info } from '../api/info';
 import type { Entry, Listing } from '../api/types';
 import { browseUrl, dir, hash, mode, navigate, path, viewUrl } from '../app/router';
 import { formatSize } from '../lib/format';
@@ -12,6 +12,8 @@ import { Grid } from './Grid';
 import { List } from './List';
 import { browserOrder, filterEntries, groupOf, setFilter, setShowHidden, showHidden, sortEntries, view } from './order';
 import { registerBrowser } from './hooks';
+import { findReadme } from './readme';
+import ReadmePanel from './ReadmePanel';
 import { childToward, recall, remember, select, selection } from './selection';
 import type { ViewHandle } from './shared';
 import { Empty, Failed, Forbidden, Loading, NotFound } from './States';
@@ -85,6 +87,8 @@ export function Browser() {
     return l.status === 'ok' ? entriesOf(l.listing) : [];
   });
   const shown = createMemo(() => sortEntries(filterEntries(entries(), browserOrder().filter), browserOrder().sort));
+  // The README comes from the listing's own entries, so every listing rule applies to it.
+  const readme = createMemo(() => findReadme(entries()));
   const indexOf = createMemo(() => new Map(shown().map((e, i) => [e.path, i] as const)));
   const selectedIndex = createMemo(() => {
     const s = selection();
@@ -225,6 +229,11 @@ export function Browser() {
     select: selectAt,
     open,
     bind: (h: ViewHandle) => (handle = h),
+    after: () => (
+      <Show when={currentInfo()?.readme === true && readme()}>
+        {(r) => <ReadmePanel readme={r()} active={mode() === 'browse'} />}
+      </Show>
+    ),
   };
 
   const errorOf = () => {

@@ -1,7 +1,7 @@
 import { fireEvent, render, screen } from '@solidjs/testing-library';
 import { flush } from 'solid-js';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { Browser } from '.';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Browser, browserHandle } from '.';
 import { Grid } from './Grid';
 import { List } from './List';
 import type { Entry, SizeResponse } from '../api/types';
@@ -550,5 +550,128 @@ describe('after slot', () => {
     const vlist = container.querySelector('.vlist')!;
     expect(lg.parentElement).toBe(vlist.parentElement);
     expect(lg.parentElement).not.toBe(container.querySelector('.scroll'));
+  });
+});
+
+describe('readme', () => {
+  const RM = '/d/README.md';
+  const withReadme = () => listing(D, [...basic().entries, entry(D, 'README.md', 'markdown', { size: 20, mtime: 5 })]);
+  const files = { [RM]: '# Hello\n\nSome [link](other.md).\n' };
+  const panel = (c: HTMLElement) => c.querySelector<HTMLElement>('[data-readme]');
+  const readmeCalls = (fn: ReturnType<typeof stubServer>) =>
+    fn.mock.calls.map((c) => String(c[0])).filter((u) => u.endsWith('README.md'));
+
+  // The first import pulls in markdown-it, DOMPurify and Shiki; keep that out of the timing.
+  beforeAll(async () => {
+    await import('../viewers/markdown/article');
+  });
+
+  for (const v of ['list', 'grid'] as const) {
+    it(`shows the panel below the rows in ${v} view`, async () => {
+      setView(v);
+      const { container } = await mount(D, { lists: { [D]: withReadme() }, files });
+      const p = panel(container)!;
+      expect(p).not.toBeNull();
+      const scroll = container.querySelector('.scroll')!;
+      const box = container.querySelector('[role=listbox]')!;
+      expect(scroll).toContainElement(p);
+      expect(box).not.toContainElement(p);
+      expect(box.compareDocumentPosition(p) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      await settle();
+      expect(p.querySelector('h1')?.textContent).toBe('Hello');
+    });
+  }
+
+  it('shows no panel and makes no extra request without a README', async () => {
+    const { container, fn } = await mount(D, { lists: { [D]: basic() }, files });
+    expect(panel(container)).toBeNull();
+    expect(readmeCalls(fn)).toHaveLength(0);
+  });
+
+  it('shows no panel with info.readme false, and none before info resolves', async () => {
+    const off = await mount(D, { lists: { [D]: withReadme() }, files, info: { ...INFO, readme: false } });
+    expect(panel(off.container)).toBeNull();
+    expect(readmeCalls(off.fn)).toHaveLength(0);
+    off.unmount();
+    vi.unstubAllGlobals();
+    resetAll();
+
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const real = stubServer({ lists: { [D]: withReadme() }, files });
+    const fn = vi.fn(async (u: RequestInfo | URL, init?: RequestInit) => {
+      if (String(u).startsWith('/__serv/api/info')) await gate;
+      return real(u, init);
+    });
+    vi.stubGlobal('fetch', fn);
+    go(D);
+    const { container } = render(() => <Browser />);
+    await settle();
+    expect(rowPaths(container)).toContain(RM);
+    expect(panel(container)).toBeNull();
+    expect(readmeCalls(fn)).toHaveLength(0);
+    release();
+    await settle();
+    expect(panel(container)).not.toBeNull();
+  });
+
+  it('follows the listing for hidden files', async () => {
+    const { container } = await mount(D, { lists: { [D]: basic() }, hiddenLists: { [D]: withReadme() }, files });
+    expect(panel(container)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Show hidden files' }));
+    await settle();
+    expect(panel(container)).not.toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Hide hidden files' }));
+    await settle();
+    expect(panel(container)).toBeNull();
+  });
+
+  it('keeps the panel when a type filter hides the README row', async () => {
+    const l = listing(D, [...withReadme().entries, entry(D, 'pic.jpg', 'image', { mime: 'image/jpeg' })]);
+    const { container } = await mount(D, { lists: { [D]: l }, files });
+    fireEvent.click(screen.getByRole('button', { name: /^Images/ }));
+    flush();
+    expect(rowPaths(container)).not.toContain(RM);
+    expect(panel(container)).not.toBeNull();
+  });
+
+  it('shows no panel for the empty and 404 states', async () => {
+    const empty = await mount(D, { lists: { [D]: listing(D, []) }, files });
+    expect(panel(empty.container)).toBeNull();
+    empty.unmount();
+    resetAll();
+    const missing = await mount(D, { lists: { [D]: 404 }, files });
+    expect(panel(missing.container)).toBeNull();
+  });
+
+  it('does not fetch the README while the viewer is open over the browser, only on the way back', async () => {
+    const { container, fn } = await mount('/d/pic.png?view', { lists: { [D]: withReadme() }, files });
+    expect(mode()).toBe('view');
+    expect(readmeCalls(fn)).toHaveLength(0);
+    go(D);
+    await settle();
+    expect(readmeCalls(fn)).toHaveLength(1);
+    expect(panel(container)!.querySelector('h1')?.textContent).toBe('Hello');
+  });
+
+  it('makes no second README request when refresh() finds it unchanged', async () => {
+    const { fn } = await mount(D, { lists: { [D]: withReadme() }, files });
+    expect(readmeCalls(fn)).toHaveLength(1);
+    await browserHandle()!.refresh();
+    await settle();
+    expect(readmeCalls(fn)).toHaveLength(1);
+  });
+
+  it('Enter on a focused README link does not open the selected row', async () => {
+    const { container } = await mount(D, { lists: { [D]: withReadme() }, files });
+    const a = panel(container)!.querySelector<HTMLAnchorElement>('article a[href]')!;
+    expect(a).not.toBeNull();
+    const before = location.pathname + location.search;
+    a.focus();
+    const ev = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+    a.dispatchEvent(ev);
+    flush();
+    expect(ev.defaultPrevented).toBe(false);
+    expect(location.pathname + location.search).toBe(before);
   });
 });
