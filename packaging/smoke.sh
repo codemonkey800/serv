@@ -43,11 +43,13 @@ echo "smoke: server on $base"
 
 curl -sS --max-time 10 -o "$tmp/index.html" "$base/__serv/assets/index.html" \
   || fail "could not fetch index.html"
-grep -q '/__serv/assets/immutable/' "$tmp/index.html" \
-  || fail "index.html does not reference /__serv/assets/immutable/ (placeholder UI?)"
+# The raw shell uses relative asset URLs (Vite base './'), resolved against /__serv/assets/.
+grep -q 'immutable/' "$tmp/index.html" \
+  || fail "index.html does not reference immutable/ assets (placeholder UI?)"
 
-asset="$(grep -o '/__serv/assets/immutable/[^"'"'"' )<>]*' "$tmp/index.html" | head -n1)"
-[[ -n "$asset" ]] || fail "no immutable asset URL found"
+rel="$(grep -o 'immutable/[^"'"'"' )<>]*' "$tmp/index.html" | head -n1)"
+[[ -n "$rel" ]] || fail "no immutable asset URL found"
+asset="/__serv/assets/$rel"
 code="$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' "$base$asset")" \
   || fail "could not fetch $asset"
 [[ "$code" == 200 ]] || fail "GET $asset returned HTTP $code"
