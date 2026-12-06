@@ -1,3 +1,4 @@
+import { withPrefix } from '../app/prefix';
 import { ApiError, errorFromResponse, isAbort } from './error';
 import type {
   ArchiveFormat,
@@ -15,6 +16,11 @@ import type {
 export function encodePath(path: string): string {
   const p = path.startsWith('/') ? path : '/' + path;
   return p.split('/').map(encodeURIComponent).join('/');
+}
+
+/** An internal route under the path prefix: `servUrl('/api/info')` is `/__serv/api/info`. */
+export function servUrl(route: string): string {
+  return withPrefix('/__serv' + route);
 }
 
 function query(params: Record<string, string | number | boolean | undefined>): string {
@@ -69,40 +75,40 @@ async function writeJson<T>(url: string, body: unknown, signal?: AbortSignal): P
 
 // ---- read routes ----
 
-export const fetchInfo = (signal?: AbortSignal) => getJson<Info>('/__serv/api/info', signal);
+export const fetchInfo = (signal?: AbortSignal) => getJson<Info>(servUrl('/api/info'), signal);
 
 export const fetchList = (path: string, opts: { hidden?: boolean } = {}, signal?: AbortSignal) =>
-  getJson<Listing>('/__serv/api/list' + query({ path, hidden: opts.hidden }), signal);
+  getJson<Listing>(servUrl('/api/list') + query({ path, hidden: opts.hidden }), signal);
 
 export const search = (
   q: string,
   opts: { path?: string; limit?: number; hidden?: boolean } = {},
   signal?: AbortSignal,
-) => getJson<SearchResponse>('/__serv/api/search' + query({ q, ...opts }), signal);
+) => getJson<SearchResponse>(servUrl('/api/search') + query({ q, ...opts }), signal);
 
 export const folderSize = (path: string, signal?: AbortSignal) =>
-  getJson<SizeResponse>('/__serv/api/size' + query({ path }), signal);
+  getJson<SizeResponse>(servUrl('/api/size') + query({ path }), signal);
 
 export const meta = (path: string, signal?: AbortSignal) =>
-  getJson<MetaResponse>('/__serv/api/meta' + query({ path }), signal);
+  getJson<MetaResponse>(servUrl('/api/meta') + query({ path }), signal);
 
 export const subtitles = (path: string, signal?: AbortSignal) =>
-  getJson<SubtitlesResponse>('/__serv/api/subtitles' + query({ path }), signal);
+  getJson<SubtitlesResponse>(servUrl('/api/subtitles') + query({ path }), signal);
 
 export const zipList = (path: string, prefix?: string, signal?: AbortSignal) =>
-  getJson<ZipListing>('/__serv/api/zip/list' + zipQuery(path, prefix), signal);
+  getJson<ZipListing>(servUrl('/api/zip/list') + zipQuery(path, prefix), signal);
 
 // ---- byte routes: URLs for <img>, <video>, <a href>, and a text fetch ----
 
 export const zipEntryUrl = (path: string, entry: string) =>
-  `/__serv/zip/entry?path=${encodePath(path)}&entry=${encodeURIComponent(entry)}`;
+  servUrl(`/zip/entry?path=${encodePath(path)}&entry=${encodeURIComponent(entry)}`);
 export const thumbUrl = (path: string, size: 128 | 256 | 512) =>
-  '/__serv/thumb' + query({ path, size });
-export const vttUrl = (path: string) => '/__serv/vtt' + query({ path });
+  servUrl('/thumb') + query({ path, size });
+export const vttUrl = (path: string) => servUrl('/vtt') + query({ path });
 /** A folder as an archive. `zip` is the default, so its URL carries no `format`. */
 export const downloadUrl = (path: string, format: ArchiveFormat = 'zip') =>
-  '/__serv/download' + query({ path, format: format === 'zip' ? undefined : format });
-export const livereloadUrl = '/__serv/livereload';
+  servUrl('/download') + query({ path, format: format === 'zip' ? undefined : format });
+export const livereloadUrl = () => servUrl('/livereload');
 
 /** Fetches a text body such as a zip entry or raw file. */
 export async function fetchText(url: string, signal?: AbortSignal): Promise<string> {
@@ -139,17 +145,17 @@ export async function upload(
   signal?: AbortSignal,
 ): Promise<Entry> {
   const res = await send(
-    '/__serv/api/fs/upload' + query({ path: dir, name, overwrite: opts.overwrite }),
+    servUrl('/api/fs/upload') + query({ path: dir, name, overwrite: opts.overwrite }),
     { method: 'PUT', signal, headers: { ...WRITE, Accept: 'application/json' }, body },
   );
   return (await res.json()) as Entry;
 }
 
 export const mkdir = (path: string, name: string, signal?: AbortSignal) =>
-  writeJson<Entry>('/__serv/api/fs/mkdir', { path, name }, signal);
+  writeJson<Entry>(servUrl('/api/fs/mkdir'), { path, name }, signal);
 
 export const rename = (path: string, newName: string, signal?: AbortSignal) =>
-  writeJson<Entry>('/__serv/api/fs/rename', { path, newName }, signal);
+  writeJson<Entry>(servUrl('/api/fs/rename'), { path, newName }, signal);
 
 export const remove = (path: string, recursive = false, signal?: AbortSignal) =>
-  writeJson<{ ok: true }>('/__serv/api/fs/delete', { path, recursive }, signal);
+  writeJson<{ ok: true }>(servUrl('/api/fs/delete'), { path, recursive }, signal);

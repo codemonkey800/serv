@@ -1,7 +1,7 @@
 // The upload queue: XMLHttpRequest PUTs (fetch can't report upload progress), a few at a time,
 // with cancel, retry and the 409 Overwrite / Skip / Keep both choice.
 import { createSignal } from 'solid-js';
-import { encodePath } from '../api/client';
+import { encodePath, servUrl } from '../api/client';
 import type { Entry } from '../api/types';
 import { formatSize } from '../lib/format';
 import type { PickedFile } from './drop';
@@ -48,7 +48,8 @@ export type Sender = (req: SendRequest, onProgress: (loaded: number) => void) =>
 /** The upload URL from docs/api.md: the folder is a path, the name a fully encoded value. */
 export function uploadUrl(dir: string, name: string, overwrite: boolean): string {
   return (
-    `/__serv/api/fs/upload?path=${encodePath(dir)}&name=${encodeURIComponent(name)}` + (overwrite ? '&overwrite=1' : '')
+    servUrl(`/api/fs/upload?path=${encodePath(dir)}&name=${encodeURIComponent(name)}`) +
+    (overwrite ? '&overwrite=1' : '')
   );
 }
 
