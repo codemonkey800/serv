@@ -6,7 +6,10 @@ serv is a Rust server built on [axum](https://github.com/tokio-rs/axum) and [tow
 
 ```mermaid
 flowchart LR
-  client["Browser or curl"] --> layers["Middleware<br/>log, auth, CORS, compression"]
+  client["Browser or curl"] --> log["Request log"]
+  log --> prefix{"Inside the<br/>path prefix?"}
+  prefix -->|"no"| outside["404, or 301 for<br/>the bare prefix"]
+  prefix -->|"yes, prefix stripped"| layers["Middleware<br/>auth, CORS, compression"]
   layers --> router{"Path starts<br/>with /__serv/?"}
   router -->|"yes"| api["JSON API, thumbnails,<br/>zip, live reload, writes"]
   router -->|"/dav/ with --webdav"| dav["Read-only WebDAV<br/>OPTIONS, PROPFIND, GET"]
@@ -23,11 +26,16 @@ flowchart LR
 
 A request goes through these steps:
 
-1. **Middleware.** The request log, basic auth, CORS and compression wrap the router, in that order.
-2. **Routing.** Paths under `/__serv/` go to internal routes: the JSON API, thumbnails, zip entries, folder downloads, live reload and the UI's own assets. With `--webdav`, paths under `/dav/` go to the WebDAV handler. Every other path is a file request.
-3. **Path safety.** Every path from a URL, query string or request body goes through `safe_path`. It decodes the path once, rejects anything that escapes the root, and handles symlinks and dotfiles according to your flags.
-4. **Response.** A file is streamed with Range, ETag and compression support, except that `?hash` answers with the file's SHA-256 instead of its bytes. A folder serves its `index.html` if it has one. Otherwise, and for any `?view` URL, serv returns the embedded UI shell.
-5. **Client side.** The UI reads the URL, then calls the JSON API for listings, search results, metadata and thumbnails. Navigation after that happens in the browser.
+1. **Middleware.** The request log, the path prefix, basic auth, CORS and compression wrap the router, in that order. The log prints the path as received. The prefix step comes before auth, so a request outside the prefix gets its 404 without being asked for credentials.
+2. **Path prefix.** With `--path-prefix`, `prefix::mount` is the only place that strips it. It rewrites the request's path and query, so everything after it, including auth, CORS and the handlers, sees paths without the prefix. A request outside the prefix gets a 404 (a 301 for the bare prefix). Without the flag, the router is used as is.
+3. **Routing.** Paths under `/__serv/` go to internal routes: the JSON API, thumbnails, zip entries, folder downloads, live reload and the UI's own assets. With `--webdav`, paths under `/dav/` go to the WebDAV handler. Every other path is a file request.
+4. **Path safety.** Every path from a URL, query string or request body goes through `safe_path`. It decodes the path once, rejects anything that escapes the root, and handles symlinks and dotfiles according to your flags.
+5. **Response.** A file is streamed with Range, ETag and compression support, except that `?hash` answers with the file's SHA-256 instead of its bytes. A folder serves its `index.html` if it has one. Otherwise, and for any `?view` URL, serv returns the embedded UI shell.
+6. **Client side.** The UI reads the URL, then calls the JSON API for listings, search results, metadata and thumbnails. Navigation after that happens in the browser.
+
+The prefix rule: paths stay root-relative, and a URL the server writes goes through `PathPrefix::join` or `PathPrefix::url`. That covers headers, HTML, XML, URL fields in JSON and the banner.
+
+**How the UI learns the prefix.** One binary serves any prefix, so nothing is fixed at build time. The bundle is built with a relative Vite base. When `ui.rs` sends the shell, it turns the `./` asset references into `{prefix}/__serv/assets/…` and adds `<meta name="serv-path-prefix" content="/files">` to `<head>`. (An inline script would be refused by the shell's CSP.) `web/src/app/prefix.ts` reads the tag once, and a missing or malformed one means no prefix. The router strips the prefix from `location.pathname` once, and every URL helper adds it back.
 
 The heavier features keep work off the request path:
 
@@ -47,6 +55,7 @@ src/
   api/              /__serv/ route table and JSON handlers
   files/            raw file responses: Range, ETag, MIME, precompressed siblings
   access/           users and the caller of a request
+  prefix.rs         path prefix: parsing, stripping, URL building, mounting
   safe_path.rs      path decoding and root containment
   fallback.rs       SPA, proxy and 404 handling
   layers/           middleware: log, auth, CORS, compression, robots
@@ -59,7 +68,7 @@ src/
   livereload/       file watcher, SSE and HTML injection
   ui.rs             embedded web UI assets
 web/src/
-  app/              routing and theme
+  app/              routing, theme and the path prefix
   browser/          folder browser: list, grid, sorting, selection
   search/           search palette
   viewer/           shared viewer chrome and prev/next navigation
