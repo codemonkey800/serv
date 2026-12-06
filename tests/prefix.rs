@@ -247,3 +247,272 @@ async fn no_prefix_behaves_as_before() {
     assert_eq!(s.get("/a.txt").await.status(), StatusCode::OK);
     assert_eq!(s.get("/files/a.txt").await.status(), StatusCode::NOT_FOUND);
 }
+
+// ---------------------------------------------------------------------------------------
+// Every route family under one prefix
+// ---------------------------------------------------------------------------------------
+
+const P: &str = "/files";
+
+fn png() -> Vec<u8> {
+    let img = image::RgbImage::from_pixel(4, 4, image::Rgb([200, 30, 30]));
+    let mut out = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .expect("encode png");
+    out
+}
+
+fn zip() -> Vec<u8> {
+    use std::io::Write;
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default();
+    w.start_file("x.txt", opts).unwrap();
+    w.write_all(b"in the zip").unwrap();
+    w.finish().unwrap().into_inner()
+}
+
+/// One server with every optional route family on and basic auth off.
+async fn everything() -> TestServer {
+    let s = spawn_with(P, |c| {
+        c.webdav = true;
+        c.live_reload = true;
+        c.write = true;
+    })
+    .await;
+    s.write("a.txt", b"hello");
+    s.write("sub/b.txt", b"bee");
+    s.write("pic.png", &png());
+    s.write("arch.zip", &zip());
+    s.write("video.mp4", b"not really a video");
+    s.write("video.en.srt", b"1\n00:00:00,000 --> 00:00:01,000\nhi\n");
+    s.write("page.html", b"<html><body><h1>x</h1></body></html>");
+    s
+}
+
+struct Case {
+    method: &'static str,
+    path: &'static str,
+    headers: &'static [(&'static str, &'static str)],
+    body: Option<&'static str>,
+    status: u16,
+}
+
+const fn case(method: &'static str, path: &'static str, status: u16) -> Case {
+    Case {
+        method,
+        path,
+        headers: &[],
+        body: None,
+        status,
+    }
+}
+
+const WRITE: &[(&str, &str)] = &[("x-serv-write", "1"), ("content-type", "application/json")];
+
+/// Sends `c` with `prefix` in front of its path. The response is dropped after its headers,
+/// so streams such as the live-reload events do not hang the test.
+async fn send(s: &TestServer, prefix: &str, c: &Case) -> reqwest::Response {
+    let method = reqwest::Method::from_bytes(c.method.as_bytes()).unwrap();
+    let mut req = s
+        .client
+        .request(method, s.at(&format!("{prefix}{}", c.path)));
+    for (k, v) in c.headers {
+        req = req.header(*k, *v);
+    }
+    if let Some(body) = c.body {
+        req = req.body(body);
+    }
+    req.send().await.unwrap()
+}
+
+/// Modelled on the route list in `tests/security.rs`. The write routes run in order, each
+/// on what the one before it made.
+fn routes() -> Vec<Case> {
+    vec![
+        // Raw files, `?view`, `?download` and folders.
+        case("GET", "/a.txt", 200),
+        case("HEAD", "/a.txt", 200),
+        case("GET", "/a.txt?view", 200),
+        case("GET", "/a.txt?download", 200),
+        case("GET", "/page.html", 200),
+        case("GET", "/", 200),
+        case("GET", "/sub/", 200),
+        case("GET", "/sub", 301),
+        case("GET", "/nope.txt", 404),
+        // The read API.
+        case("GET", "/__serv/api/info", 200),
+        case("GET", "/__serv/api/list?path=/", 200),
+        case("GET", "/__serv/api/search?q=hello", 200),
+        case("GET", "/__serv/api/size?path=/", 200),
+        case("GET", "/__serv/api/meta?path=/pic.png", 200),
+        case("GET", "/__serv/api/subtitles?path=/video.mp4", 200),
+        case("GET", "/__serv/api/zip/list?path=/arch.zip", 200),
+        case("GET", "/__serv/zip/entry?path=/arch.zip&entry=x.txt", 200),
+        case("GET", "/__serv/thumb?path=/pic.png&size=128", 200),
+        case("GET", "/__serv/vtt?path=/video.en.srt", 200),
+        case("GET", "/__serv/download?path=/sub/", 200),
+        case("GET", "/__serv/nope", 404),
+        // Live reload and the UI assets.
+        case("GET", "/__serv/livereload", 200),
+        case("GET", "/__serv/livereload.js", 200),
+        case("GET", "/__serv/assets/index.html", 200),
+        // Write mode.
+        Case {
+            method: "POST",
+            path: "/__serv/api/fs/mkdir",
+            headers: WRITE,
+            body: Some(r#"{"path":"/","name":"made"}"#),
+            status: 200,
+        },
+        Case {
+            method: "PUT",
+            path: "/__serv/api/fs/upload?path=/made/&name=up.txt",
+            headers: &[("x-serv-write", "1")],
+            body: Some("uploaded"),
+            status: 200,
+        },
+        Case {
+            method: "POST",
+            path: "/__serv/api/fs/rename",
+            headers: WRITE,
+            body: Some(r#"{"path":"/made/up.txt","newName":"moved.txt"}"#),
+            status: 200,
+        },
+        Case {
+            method: "POST",
+            path: "/__serv/api/fs/delete",
+            headers: WRITE,
+            body: Some(r#"{"path":"/made/moved.txt"}"#),
+            status: 200,
+        },
+        // WebDAV.
+        case("OPTIONS", "/dav/", 200),
+        Case {
+            method: "PROPFIND",
+            path: "/dav/",
+            headers: &[("depth", "1")],
+            body: None,
+            status: 207,
+        },
+        case("GET", "/dav/a.txt", 200),
+        case("GET", "/dav/sub/", 302),
+    ]
+}
+
+#[tokio::test]
+async fn every_route_family_answers_under_the_prefix_and_404s_without_it() {
+    let s = everything().await;
+
+    // Without the prefix first: nothing may answer, and the write routes must change nothing.
+    for c in routes() {
+        let res = send(&s, "", &c).await;
+        assert_eq!(
+            res.status(),
+            StatusCode::NOT_FOUND,
+            "{} {} without the prefix",
+            c.method,
+            c.path
+        );
+    }
+    assert!(
+        !s.path("made").exists(),
+        "a write route ran without the prefix"
+    );
+
+    for c in routes() {
+        let res = send(&s, P, &c).await;
+        assert_eq!(
+            res.status().as_u16(),
+            c.status,
+            "{} {P}{}",
+            c.method,
+            c.path
+        );
+    }
+    assert!(s.path("made").is_dir());
+    assert!(!s.path("made/moved.txt").exists());
+}
+
+#[tokio::test]
+async fn a_redirect_an_api_call_and_the_shell_all_name_the_prefix() {
+    let s = everything().await;
+
+    // 1. A redirect's `Location`, from the file server and from WebDAV.
+    for (path, status, location) in [
+        ("/files/sub?x=1", 301, "/files/sub/?x=1"),
+        ("/files", 301, "/files/"),
+        ("/files/dav/sub/", 302, "/files/sub/"),
+        ("/files/dav/", 302, "/files/"),
+    ] {
+        let res = s.get(path).await;
+        assert_eq!(res.status().as_u16(), status, "{path}");
+        assert_eq!(res.headers()["location"], location, "{path}");
+    }
+
+    // 2. An API call: entry paths stay root-relative, URLs the browser follows carry the
+    //    prefix.
+    let res = s.get("/files/__serv/api/list?path=/").await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: Value = res.json().await.unwrap();
+    let paths: Vec<&str> = body["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["path"].as_str().unwrap())
+        .collect();
+    assert!(
+        paths.contains(&"/a.txt") && paths.contains(&"/sub/"),
+        "{paths:?}"
+    );
+
+    let res = s.get("/files/__serv/api/subtitles?path=/video.mp4").await;
+    let body: Value = res.json().await.unwrap();
+    let tracks = body["tracks"].as_array().expect("tracks");
+    assert_eq!(tracks.len(), 1, "{body}");
+    assert_eq!(tracks[0]["path"], "/video.en.srt");
+    assert_eq!(tracks[0]["src"], "/files/__serv/vtt?path=/video.en.srt");
+
+    // 3. The shell's asset URLs, and the meta tag the UI reads the prefix from.
+    let res = s.get("/files/sub/?browse").await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let html = res.text().await.unwrap();
+    assert!(
+        html.contains("<meta name=\"serv-path-prefix\" content=\"/files\""),
+        "{html}"
+    );
+    let urls: Vec<String> = ["src=\"", "href=\""]
+        .iter()
+        .flat_map(|attr| html.split(attr).skip(1))
+        .map(|part| part.split('"').next().unwrap_or("").to_string())
+        .collect();
+    for url in &urls {
+        assert!(url.starts_with("/files/__serv/assets/"), "{url} in {html}");
+        assert_eq!(s.get(url).await.status(), StatusCode::OK, "GET {url}");
+        assert_eq!(
+            s.get(url.strip_prefix("/files").unwrap()).await.status(),
+            404
+        );
+    }
+
+    // The injected live-reload tag and the WebDAV hrefs carry it too.
+    let html = s.get("/files/page.html").await.text().await.unwrap();
+    assert!(
+        html.contains(r#"<script src="/files/__serv/livereload.js"></script>"#),
+        "{html}"
+    );
+    let res = s
+        .client
+        .request(
+            reqwest::Method::from_bytes(b"PROPFIND").unwrap(),
+            s.at("/files/dav/"),
+        )
+        .header("depth", "1")
+        .send()
+        .await
+        .unwrap();
+    let xml = res.text().await.unwrap();
+    for href in ["/files/dav/", "/files/dav/a.txt", "/files/dav/sub/"] {
+        assert!(xml.contains(&format!(">{href}</")), "{href} in {xml}");
+    }
+    assert!(!xml.contains(">/dav/"), "{xml}");
+}
