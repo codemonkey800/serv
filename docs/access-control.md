@@ -1,6 +1,6 @@
 # Design: access control
 
-Status: proposed, not built. This is the design asked for in [#4](https://github.com/codemonkey800/serv/issues/4). The access-control issues ([#11](https://github.com/codemonkey800/serv/issues/11) to [#16](https://github.com/codemonkey800/serv/issues/16)) implement it.
+Status: partly built. [#11](https://github.com/codemonkey800/serv/issues/11) is done: `--auth`, `Caller`, the all-users check and the name in the request log. The rest is still proposed. This is the design asked for in [#4](https://github.com/codemonkey800/serv/issues/4). The access-control issues ([#11](https://github.com/codemonkey800/serv/issues/11) to [#16](https://github.com/codemonkey800/serv/issues/16)) implement it.
 
 serv has one shared login and one `--write` switch today. This design replaces both with a single model: **rules** that say **who** may do **which operations** under **which folder**. Existing commands keep their current behavior, with two small exceptions listed under [Existing commands](#existing-commands).
 
@@ -295,7 +295,11 @@ A flag given with a folder grants nothing at `/`. It can't be used together with
 Two things do change for existing setups:
 
 - **`Cache-Control` with a login and `-c`.** `serv --username u --password p -c 3600` sends `private, max-age=3600` instead of `max-age=3600`, because every request carries credentials. See [caching](#todays-routes).
-- **Reserved usernames.** `--username anyone` and `--username users` work today and stop serv after this change.
+- **Reserved usernames.** `--username anyone` and `--username users` work today and stop serv after this change. So do an empty name and a name with `:`: `--username ""` started with an empty name, and `--username a:b` started but nobody could sign in.
+
+One more change is visible but isn't an access change:
+
+- **Request log.** A signed-in request's log line gains the user's name after the IP: `[date] 10.0.0.2 alice "GET /a" "ua"`. Lines appear when serv answers, not when the request arrives. A request that isn't signed in is unchanged.
 
 ### New commands
 

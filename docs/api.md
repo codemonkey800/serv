@@ -15,9 +15,11 @@ field is listed here. All internal routes live under `/__serv/`; every other pat
 - **JSON** responses use `Content-Type: application/json` and `X-Content-Type-Options:
   nosniff`. Inside strings, `<`, `>` and `&` are written as `\u003c`, `\u003e` and
   `\u0026`, so a file name can never be read as HTML. Any JSON parser reads them back.
-- **Basic auth**: with `--username` and `--password`, every route, including `/__serv/`,
-  needs the credentials. Without them a request gets 401 `unauthorized` with
-  `WWW-Authenticate: Basic realm="serv"`.
+- **Basic auth**: with any user defined (`--auth`, or `--username` and `--password`), every
+  route, including `/__serv/`, needs the credentials of one of them. Every user has the
+  same access. Without credentials, or with wrong ones, a request gets 401 `unauthorized`
+  with `WWW-Authenticate: Basic realm="serv"`. With no user defined, `Authorization` is
+  ignored.
 - **`-d false`** turns off listings. Then `list`, `search`, `size` and `download` return 404
   `not_found` before looking at their parameters. `--webdav` refuses to start with it.
 
@@ -101,7 +103,7 @@ method returns 405 with code `bad_request`.
 
 ### Notes per route
 
-- **info**: `rootName` is the root folder's name, or its full path when it has none. `auth` is true when basic auth is on.
+- **info**: `rootName` is the root folder's name, or its full path when it has none. `auth` is true when at least one user is defined.
   `thumbs` is false with `--no-thumbs`. `ffmpeg` is true when ffmpeg was found on PATH.
   `lanUrls` is the list the banner prints. `maxUpload` is in bytes, or `null` when unlimited.
 - **list**: `path` defaults to `/` and must be a folder; a file gives 400 `bad_request`.
@@ -201,15 +203,15 @@ The `/__serv/api/fs/*` routes check these guards in order. Each failure is 403
 2. The header `X-Serv-Write: 1` must be present.
 3. An `Origin` header, when sent, must match the request's host: scheme defaults aside,
    the same host and port as `Host` (or the URI authority on HTTP/2). No `Origin` passes.
-4. Without `--username`, the host must be an IPv4 or bracketed IPv6 literal, `localhost`,
+4. Without a login, the host must be an IPv4 or bracketed IPv6 literal, `localhost`,
    or a `*.localhost` name, compared case-insensitively with the port and a trailing dot
    dropped. It comes from `Host`, else the URI authority; none at all fails. This blocks DNS
    rebinding, where an attacker's hostname resolves to serv and so looks same-origin.
 
 They never get CORS headers, even with `--cors`.
 
-At startup, `--write` on a non-loopback address refuses to run without `--username` and
-`--password`, unless `--unsafe-open-write` is given.
+At startup, `--write` on a non-loopback address refuses to run without a login (`--auth`, or
+`--username` and `--password`), unless `--unsafe-open-write` is given.
 
 - **upload**: `path` defaults to `/` and must be a folder. `name` is required and may hold
   `/`, which creates the missing folders. The body streams to a temp file that is moved into

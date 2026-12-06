@@ -46,6 +46,7 @@ src/
   cli.rs, config.rs CLI flags, their env vars and validated config
   api/              /__serv/ route table and JSON handlers
   files/            raw file responses: Range, ETag, MIME, precompressed siblings
+  access/           users and the caller of a request
   safe_path.rs      path decoding and root containment
   fallback.rs       SPA, proxy and 404 handling
   layers/           middleware: log, auth, CORS, compression, robots
