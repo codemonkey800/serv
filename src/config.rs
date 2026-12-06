@@ -5,8 +5,9 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 
+use crate::access::{User, Users, check_name};
 use crate::cli::Cli;
 use crate::safe_path::ResolveOpts;
 
@@ -68,6 +69,8 @@ pub struct Config {
     pub spa: Option<String>,
     pub username: Option<String>,
     pub password: Option<String>,
+    /// Raw `--auth USER:PASS` values, in order. Use [`Config::users`].
+    pub auth: Vec<String>,
     pub tls: bool,
     pub cert: PathBuf,
     pub key: PathBuf,
@@ -124,6 +127,7 @@ impl Config {
             spa: optional_value(cli.spa, "index.html"),
             username: cli.username,
             password: cli.password,
+            auth: Vec::new(),
             tls: cli.tls,
             cert: cli.cert,
             key: cli.key,
@@ -166,6 +170,7 @@ impl Config {
             spa: None,
             username: None,
             password: None,
+            auth: Vec::new(),
             tls: false,
             cert: PathBuf::from("cert.pem"),
             key: PathBuf::from("key.pem"),
@@ -196,6 +201,7 @@ impl Config {
             (None, Some(_)) => bail!("--password is set but --username is missing"),
             _ => {}
         }
+        self.users()?;
         if self.tls {
             for (flag, path) in [("--cert", &self.cert), ("--key", &self.key)] {
                 if !path.is_file() {
@@ -229,6 +235,28 @@ impl Config {
             );
         }
         Ok(())
+    }
+
+    /// Every user: the `--username`/`--password` pair first (when both are set), then each
+    /// `--auth` value in order. Names are checked, and a name may be defined once.
+    ///
+    /// Errors say where the user came from and never show a password.
+    pub fn users(&self) -> Result<Users> {
+        let mut users = Vec::new();
+        if let (Some(name), Some(password)) = (&self.username, &self.password) {
+            check_name(name).map_err(|e| anyhow!("--username: {e}"))?;
+            users.push(User {
+                name: name.clone(),
+                password: password.clone(),
+            });
+        }
+        for (i, spec) in self.auth.iter().enumerate() {
+            let at = i + 1;
+            let user = User::parse(spec).map_err(|e| anyhow!("--auth value {at}: {e}"))?;
+            check_name(&user.name).map_err(|e| anyhow!("--auth value {at}: {e}"))?;
+            users.push(user);
+        }
+        Users::new(users).map_err(|e| anyhow!("{e}"))
     }
 
     pub fn has_auth(&self) -> bool {

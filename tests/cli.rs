@@ -407,6 +407,72 @@ fn validate_half_auth() {
 }
 
 #[test]
+fn validate_auth_users() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = valid(&root);
+    c.username = Some("u".into());
+    c.password = Some("p".into());
+    c.auth = vec!["a:1".into(), "b:2:3".into()];
+    c.validate().unwrap();
+    let users = c.users().unwrap();
+    assert_eq!(users.len(), 3);
+    assert_eq!(users.names().collect::<Vec<_>>(), ["u", "a", "b"]);
+
+    // Same names, different case, are different users; an empty password is allowed.
+    c.username = None;
+    c.password = None;
+    c.auth = vec!["Anyone:pw".into(), "a:".into()];
+    c.validate().unwrap();
+}
+
+#[test]
+fn validate_auth_rejects_bad_users() {
+    let root = tempfile::tempdir().unwrap();
+    let fail = |setup: &dyn Fn(&mut Config)| {
+        let mut c = valid(&root);
+        setup(&mut c);
+        err_of(&c)
+    };
+
+    let e = fail(&|c| c.auth = vec!["a:1".into(), "a:1".into()]);
+    assert!(e.contains("\"a\"") && e.contains("more than once"), "{e}");
+    let e = fail(&|c| {
+        c.username = Some("a".into());
+        c.password = Some("p".into());
+        c.auth = vec!["a:2".into()];
+    });
+    assert!(e.contains("\"a\"") && e.contains("more than once"), "{e}");
+    let e = fail(&|c| c.auth = vec![":pw".into()]);
+    assert!(e.contains("--auth value 1") && e.contains("empty"), "{e}");
+    let e = fail(&|c| c.auth = vec!["ok:1".into(), "alice".into()]);
+    assert!(
+        e.contains("--auth value 2") && e.contains("USER:PASS"),
+        "{e}"
+    );
+    assert!(!e.contains("alice"), "{e}");
+    for name in ["anyone", "users"] {
+        let e = fail(&|c| c.auth = vec![format!("{name}:pw")]);
+        assert!(e.contains(name) && e.contains("reserved"), "{e}");
+        let e = fail(&|c| {
+            c.username = Some(name.into());
+            c.password = Some("p".into());
+        });
+        assert!(e.contains("--username") && e.contains("reserved"), "{e}");
+    }
+    let e = fail(&|c| {
+        c.username = Some(String::new());
+        c.password = Some("p".into());
+    });
+    assert!(e.contains("--username") && e.contains("empty"), "{e}");
+    let e = fail(&|c| {
+        c.username = Some("a:b".into());
+        c.password = Some("p".into());
+    });
+    assert!(e.contains("--username") && e.contains("':'"), "{e}");
+    assert!(!e.contains("\"p\""), "{e}");
+}
+
+#[test]
 fn validate_tls_files() {
     let root = tempfile::tempdir().unwrap();
     let mut c = valid(&root);
