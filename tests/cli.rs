@@ -322,17 +322,52 @@ fn serv_bin() -> std::process::Command {
 
 /// `anyone` and `users` used to be ordinary usernames. They are reserved now, so serv refuses to
 /// start rather than silently giving them a meaning they never had.
+///
+/// If the check regressed, serv would start and serve forever, so each run has a deadline.
 #[test]
 fn binary_refuses_reserved_user_names() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    /// Kills the child when the test ends, however it ends.
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     let root = tempfile::tempdir().unwrap();
     let cases: [(&[&str], &str); 2] = [
         (&["--auth", "anyone:pw"], "anyone"),
         (&["--username", "users", "--password", "p"], "users"),
     ];
     for (args, name) in cases {
-        let out = serv_bin().args(args).arg(root.path()).output().unwrap();
-        assert!(!out.status.success(), "{args:?} should not start");
-        let stderr = String::from_utf8_lossy(&out.stderr);
+        let child = serv_bin()
+            .args(["-a", "127.0.0.1", "-p", "0", "--no-qr"])
+            .args(args)
+            .arg(root.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut child = KillOnDrop(child);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{args:?}: serv kept running instead of refusing to start"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(!status.success(), "{args:?} should not start");
+        let mut stderr = String::new();
+        std::io::Read::read_to_string(child.0.stderr.as_mut().unwrap(), &mut stderr).unwrap();
         assert!(stderr.contains(name), "{args:?}: {stderr}");
     }
 }
