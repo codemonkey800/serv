@@ -179,6 +179,10 @@ pub struct Cli {
     #[arg(long, env = "SERV_NO_THUMBS")]
     pub no_thumbs: bool,
 
+    /// Don't show a folder's README below its listing.
+    #[arg(long)]
+    pub no_readme: bool,
+
     /// Don't print a QR code in the banner.
     #[arg(long, env = "SERV_NO_QR")]
     pub no_qr: bool,

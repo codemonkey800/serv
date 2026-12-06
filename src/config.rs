@@ -89,6 +89,8 @@ pub struct Config {
     pub follow_external_symlinks: bool,
     pub cache_dir: PathBuf,
     pub thumbs: bool,
+    /// False with `--no-readme`. Only tells the UI whether to show a folder's README.
+    pub readme: bool,
     pub qr: bool,
     /// Age after which a search query triggers an index rebuild. Tests shorten it.
     pub search_stale_after: Duration,
@@ -142,6 +144,7 @@ impl Config {
             follow_external_symlinks: cli.follow_external_symlinks,
             cache_dir: cli.cache_dir.unwrap_or_else(default_cache_dir),
             thumbs: !cli.no_thumbs,
+            readme: !cli.no_readme,
             qr: !cli.no_qr,
             search_stale_after: Duration::from_secs(10),
             size_deadline: Duration::from_secs(2),
@@ -185,6 +188,7 @@ impl Config {
             follow_external_symlinks: false,
             cache_dir: std::env::temp_dir().join("serv-test-cache"),
             thumbs: true,
+            readme: true,
             qr: false,
             search_stale_after: Duration::from_secs(10),
             size_deadline: Duration::from_secs(2),

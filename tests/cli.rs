@@ -93,7 +93,7 @@ fn defaults() {
     assert_eq!(c.max_upload_bytes(), None);
     assert!(!c.follow_external_symlinks);
     assert!(c.cache_dir.ends_with("serv") || c.cache_dir.ends_with("serv-cache"));
-    assert!(c.thumbs && c.qr);
+    assert!(c.thumbs && c.qr && c.readme);
 }
 
 #[test]
@@ -149,11 +149,12 @@ fn switches() {
         "--unsafe-open-write",
         "--follow-external-symlinks",
         "--no-thumbs",
+        "--no-readme",
         "--no-qr",
     ]);
     assert!(c.gzip && c.brotli && !c.compress && c.silent && c.utc && c.log_ip);
     assert!(!c.dotfiles && c.live_reload && c.write && c.unsafe_open_write);
-    assert!(c.follow_external_symlinks && !c.thumbs && !c.qr);
+    assert!(c.follow_external_symlinks && !c.thumbs && !c.qr && !c.readme);
     let c = parse(&["--gzip", "--brotli", "--silent", "--utc"]);
     assert!(c.gzip && c.brotli && c.silent && c.utc);
 }

@@ -221,6 +221,43 @@ async fn escaping_symlink_is_omitted_unless_followed() {
     assert_eq!(entry(&body, "out.txt")["isSymlink"], true);
 }
 
+#[tokio::test]
+async fn readme_candidates_are_listed_like_any_file() {
+    let srv = common::spawn(|_| {}).await;
+    for name in ["README.md", "readme.markdown", "README.txt", "README"] {
+        srv.write(&format!("docs/{name}"), b"# hi");
+    }
+    let (status, body) = list(&srv, "?path=/docs/").await;
+    assert_eq!(status, 200);
+    for (name, kind) in [
+        ("README.md", "markdown"),
+        ("readme.markdown", "markdown"),
+        ("README.txt", "text"),
+        ("README", "text"),
+    ] {
+        assert_eq!(entry(&body, name)["kind"], kind, "{name}");
+    }
+    assert_eq!(names(&body).len(), 4);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn escaping_readme_symlink_is_omitted_unless_followed() {
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("README.md"), b"# secret").unwrap();
+    let srv = common::spawn(|_| {}).await;
+    srv.write("ok.txt", b"x");
+    std::os::unix::fs::symlink(outside.path().join("README.md"), srv.path("README.md")).unwrap();
+    let (_, body) = list(&srv, "").await;
+    assert_eq!(names(&body), ["ok.txt"]);
+
+    let srv = common::spawn(|c| c.follow_external_symlinks = true).await;
+    std::os::unix::fs::symlink(outside.path().join("README.md"), srv.path("README.md")).unwrap();
+    let (_, body) = list(&srv, "").await;
+    assert_eq!(names(&body), ["README.md"]);
+    assert_eq!(entry(&body, "README.md")["isSymlink"], true);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn broken_symlink_is_omitted() {
@@ -358,6 +395,7 @@ async fn info_defaults() {
     assert_eq!(body["tls"], false);
     assert_eq!(body["liveReload"], false);
     assert_eq!(body["thumbs"], true);
+    assert_eq!(body["readme"], true);
     assert_eq!(body["ffmpeg"], which::which("ffmpeg").is_ok());
     // Loopback binds have no LAN URLs, just like the banner.
     assert_eq!(body["lanUrls"], serde_json::json!([]));
@@ -370,6 +408,7 @@ async fn info_reflects_flags() {
         c.write = true;
         c.live_reload = true;
         c.thumbs = false;
+        c.readme = false;
         c.max_upload = Some("2M".into());
         c.username = Some("u".into());
         c.password = Some("p".into());
@@ -388,6 +427,7 @@ async fn info_reflects_flags() {
     assert_eq!(body["auth"], true);
     assert_eq!(body["liveReload"], true);
     assert_eq!(body["thumbs"], false);
+    assert_eq!(body["readme"], false);
     assert_eq!(body["maxUpload"], 2 * 1024 * 1024);
 }
 
