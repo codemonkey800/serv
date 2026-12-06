@@ -63,13 +63,13 @@ pub struct Cli {
     /// Enable CORS. Optionally `=` and a comma-separated list of extra allowed headers.
     ///
     /// Optional values need `=` so `serv --cors dist` serves `dist` instead of reading it as a value.
-    #[arg(long, value_name = "HEADERS", env = "SERV_CORS", num_args = 0..=1, require_equals = true, default_missing_value = "")]
+    #[arg(long, value_name = "HEADERS", env = "SERV_CORS", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     pub cors: Option<String>,
 
     /// Open the browser after starting, optionally at a path given as `-o=/path` or `-o /path`.
     ///
     /// A space-separated value counts only when it starts with `/`, so `serv -o dist` serves `dist`.
-    #[arg(short = 'o', value_name = "PATH", env = "SERV_OPEN", num_args = 0..=1, require_equals = true, default_missing_value = "/")]
+    #[arg(short = 'o', value_name = "PATH", env = "SERV_OPEN", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     pub open: Option<String>,
 
     /// Cache-Control max-age in seconds. -1 sends no-store. Unset sends no-cache with an ETag.
@@ -95,7 +95,7 @@ pub struct Cli {
 
     /// SPA fallback: serve this root file, given as `--spa=FILE`, for unknown extension-less HTML
     /// requests.
-    #[arg(long, value_name = "FILE", env = "SERV_SPA", num_args = 0..=1, require_equals = true, default_missing_value = "index.html")]
+    #[arg(long, value_name = "FILE", env = "SERV_SPA", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     pub spa: Option<String>,
 
     /// Basic auth username.
@@ -126,7 +126,7 @@ pub struct Cli {
         env = "SERV_ROBOTS",
         num_args = 0..=1,
         require_equals = true,
-        default_missing_value = crate::config::DEFAULT_ROBOTS
+        default_missing_value = "true"
     )]
     pub robots: Option<String>,
 

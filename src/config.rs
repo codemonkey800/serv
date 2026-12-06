@@ -12,6 +12,25 @@ use crate::safe_path::ResolveOpts;
 
 pub const DEFAULT_ROBOTS: &str = "User-agent: *\nDisallow: /";
 
+/// A flag with an optional value also reads a boolean: `true` is the bare flag and `false`
+/// is off. Anything else is the value. So `SERV_SPA=true` works like `--spa`.
+fn optional_value(value: Option<String>, bare: &str) -> Option<String> {
+    match value.as_deref().and_then(boolish) {
+        Some(true) => Some(bare.to_string()),
+        Some(false) => None,
+        None => value,
+    }
+}
+
+/// The words clap's `BoolishValueParser` accepts, in any case.
+fn boolish(value: &str) -> Option<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "y" | "yes" | "t" | "true" | "on" | "1" => Some(true),
+        "n" | "no" | "f" | "false" | "off" | "0" => Some(false),
+        _ => None,
+    }
+}
+
 /// First port tried when `-p` is omitted, and the last one before giving up.
 pub const AUTO_PORT_START: u16 = 8080;
 pub const AUTO_PORT_END: u16 = 8100;
@@ -77,7 +96,7 @@ pub struct Config {
 impl Config {
     pub fn from_args(cli: Cli) -> Config {
         let root = cli.path.unwrap_or_else(|| default_root_in(Path::new(".")));
-        let cors = cli.cors.map(|s| {
+        let cors = optional_value(cli.cors, "").map(|s| {
             s.split(',')
                 .map(str::trim)
                 .filter(|h| !h.is_empty())
@@ -97,18 +116,18 @@ impl Config {
             ext,
             silent: cli.silent,
             cors,
-            open: cli.open,
+            open: optional_value(cli.open, "/"),
             cache: cli.cache,
             utc: cli.utc,
             log_ip: cli.log_ip,
             proxy: cli.proxy,
-            spa: cli.spa,
+            spa: optional_value(cli.spa, "index.html"),
             username: cli.username,
             password: cli.password,
             tls: cli.tls,
             cert: cli.cert,
             key: cli.key,
-            robots: cli.robots,
+            robots: optional_value(cli.robots, DEFAULT_ROBOTS),
             dotfiles: !cli.no_dotfiles,
             mimetypes: cli.mimetypes,
             live_reload: cli.live_reload,

@@ -717,3 +717,104 @@ fn help_lists_variable_names_but_not_values() {
     }
     assert!(!text.contains("hunter2") && !text.contains("secret.test"));
 }
+
+const BOOL_WORDS_ON: [&str; 9] = ["true", "TRUE", "1", "yes", "on", "y", "t", "On", "YES"];
+const BOOL_WORDS_OFF: [&str; 9] = ["false", "FALSE", "0", "no", "off", "n", "f", "Off", "NO"];
+
+#[test]
+fn bare_optional_flag_equals_its_variable_set_to_true() {
+    let mut cmd = Cli::command();
+    cmd.build();
+    let optional: Vec<_> = cmd
+        .get_arguments()
+        .filter(|a| a.get_action().takes_values())
+        .filter(|a| a.get_num_args().is_some_and(|n| n.min_values() == 0))
+        .filter_map(|a| {
+            let flag = match (a.get_long(), a.get_short()) {
+                (Some(long), _) => format!("--{long}"),
+                (None, Some(short)) => format!("-{short}"),
+                _ => return None,
+            };
+            Some((flag, a.get_env()?.to_string_lossy().into_owned()))
+        })
+        .collect();
+    assert!(optional.len() >= 4, "{optional:?}");
+    for (flag, var) in optional {
+        let bare = try_parse_env(&[&flag], &[]).unwrap();
+        let from_env = try_parse_env(&[], &[(&var, "true")]).unwrap();
+        assert_eq!(
+            format!("{bare:?}"),
+            format!("{from_env:?}"),
+            "{flag} / {var}"
+        );
+    }
+}
+
+#[test]
+fn optional_value_variables() {
+    assert_eq!(parse_env(&[("SERV_CORS", "true")]).cors, Some(vec![]));
+    let c = parse_env(&[("SERV_CORS", "X-Foo, X-Bar")]);
+    assert_eq!(c.cors, Some(vec!["X-Foo".to_string(), "X-Bar".to_string()]));
+    assert_eq!(
+        parse_env(&[("SERV_SPA", "app.html")]).spa.as_deref(),
+        Some("app.html")
+    );
+    assert_eq!(
+        parse_env(&[("SERV_SPA", "true")]).spa.as_deref(),
+        Some("index.html")
+    );
+    assert_eq!(
+        parse_env(&[("SERV_OPEN", "/docs/")]).open.as_deref(),
+        Some("/docs/")
+    );
+    assert_eq!(
+        parse_env(&[("SERV_OPEN", "true")]).open.as_deref(),
+        Some("/")
+    );
+    assert_eq!(
+        parse_env(&[("SERV_ROBOTS", "true")]).robots.as_deref(),
+        Some(DEFAULT_ROBOTS)
+    );
+    assert_eq!(
+        parse_env(&[("SERV_ROBOTS", "User-agent: bot\nDisallow: /x")])
+            .robots
+            .as_deref(),
+        Some("User-agent: bot\nDisallow: /x")
+    );
+}
+
+#[test]
+fn false_turns_optional_value_flags_off() {
+    let c = parse_env(&[
+        ("SERV_CORS", "false"),
+        ("SERV_OPEN", "false"),
+        ("SERV_SPA", "false"),
+        ("SERV_ROBOTS", "false"),
+    ]);
+    assert_eq!(c.cors, None);
+    assert_eq!(c.open, None);
+    assert_eq!(c.spa, None);
+    assert_eq!(c.robots, None);
+    assert_eq!(parse(&["--spa=false"]).spa, None);
+    assert_eq!(parse(&["--spa=true"]).spa.as_deref(), Some("index.html"));
+}
+
+#[test]
+fn optional_values_read_the_same_words_as_switches() {
+    for word in BOOL_WORDS_ON {
+        assert!(parse_env(&[("SERV_GZIP", word)]).gzip, "SERV_GZIP={word}");
+        assert_eq!(
+            parse_env(&[("SERV_SPA", word)]).spa.as_deref(),
+            Some("index.html"),
+            "SERV_SPA={word}"
+        );
+    }
+    for word in BOOL_WORDS_OFF {
+        assert!(!parse_env(&[("SERV_GZIP", word)]).gzip, "SERV_GZIP={word}");
+        assert_eq!(
+            parse_env(&[("SERV_SPA", word)]).spa,
+            None,
+            "SERV_SPA={word}"
+        );
+    }
+}
