@@ -8,9 +8,16 @@ use serv::config::{Config, DEFAULT_ROBOTS, default_root_in, parse_size};
 /// Clap reads SERV_* env vars, so every parse holds this lock and env changes happen under it.
 static ENV: Mutex<()> = Mutex::new(());
 
+/// The derived command, without `Cli::command`'s env rules, which read the environment and drop the
+/// names of variables that are empty right now. Tests that only inspect args use this one so they
+/// don't depend on, or race with, the environment.
+fn raw_command() -> clap::Command {
+    <Cli as clap::CommandFactory>::command()
+}
+
 /// Every variable the command declares, so a new flag's variable is cleared without a list here.
 fn env_vars() -> Vec<String> {
-    Cli::command()
+    raw_command()
         .get_arguments()
         .filter_map(|a| a.get_env())
         .map(|v| v.to_string_lossy().into_owned())
@@ -546,7 +553,7 @@ fn parse_env(env: &[(&str, &str)]) -> Config {
 
 #[test]
 fn every_arg_has_its_env_var() {
-    for arg in Cli::command().get_arguments() {
+    for arg in raw_command().get_arguments() {
         let id = arg.get_id().as_str();
         if id == "version" || id == "help" {
             continue;
@@ -677,7 +684,6 @@ fn empty_env_vars_count_as_unset() {
         ("SERV_SPA", ""),
         ("SERV_SHOW_DIR", ""),
         ("SERV_PATH", ""),
-        ("SERV_USERNAME", ""),
     ];
     let got = parse_env(&empty);
     let want = parse(&[]);
@@ -687,7 +693,25 @@ fn empty_env_vars_count_as_unset() {
     assert_eq!(got.spa, want.spa);
     assert_eq!(got.show_dir, want.show_dir);
     assert_eq!(got.root, want.root);
-    assert_eq!(got.username, want.username);
+}
+
+#[test]
+fn empty_credential_variables_fail() {
+    for var in ["SERV_USERNAME", "SERV_PASSWORD"] {
+        let err = try_parse_env(&[], &[(var, "")]).unwrap_err().to_string();
+        assert!(
+            err.contains(&format!(
+                "{var} is set but empty; unset it or give it a value"
+            )),
+            "{err}"
+        );
+    }
+    // The flag on the command line wins over an empty variable.
+    try_parse_env(
+        &["--username", "me", "--password", "pw"],
+        &[("SERV_USERNAME", ""), ("SERV_PASSWORD", "")],
+    )
+    .unwrap();
 }
 
 #[test]
@@ -723,7 +747,7 @@ const BOOL_WORDS_OFF: [&str; 9] = ["false", "FALSE", "0", "no", "off", "n", "f",
 
 #[test]
 fn bare_optional_flag_equals_its_variable_set_to_true() {
-    let mut cmd = Cli::command();
+    let mut cmd = raw_command();
     cmd.build();
     let optional: Vec<_> = cmd
         .get_arguments()

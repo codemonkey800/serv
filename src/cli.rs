@@ -9,7 +9,9 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 
 use clap::builder::{BoolishValueParser, Resettable};
-use clap::{Arg, ArgAction, Command, CommandFactory, FromArgMatches, Parser};
+use clap::error::ErrorKind;
+use clap::parser::ValueSource;
+use clap::{Arg, ArgAction, ArgMatches, Command, CommandFactory, FromArgMatches, Parser};
 
 #[derive(Debug, Clone, Parser)]
 #[command(
@@ -181,14 +183,29 @@ pub struct Cli {
 
 impl Cli {
     /// The clap command with the env var rules applied. Shadows [`CommandFactory::command`].
+    /// Every parse entry point ([`Cli::parse`], [`Cli::try_parse`], [`Cli::parse_from`] and
+    /// [`Cli::try_parse_from`]) goes through it, so the env var rules always apply.
     pub fn command() -> Command {
         <Cli as CommandFactory>::command().mut_args(env_rules)
     }
 
-    /// Parses `std::env::args_os()`, exiting on error. Shadows [`Parser::parse`] so the binary
-    /// gets [`Cli::try_parse_from`]'s `-o /path` handling.
+    /// Parses `std::env::args_os()`, exiting on error. Shadows [`Parser::parse`].
     pub fn parse() -> Cli {
-        Cli::try_parse_from(std::env::args_os()).unwrap_or_else(|e| e.exit())
+        Cli::try_parse().unwrap_or_else(|e| e.exit())
+    }
+
+    /// Parses `std::env::args_os()`. Shadows [`Parser::try_parse`].
+    pub fn try_parse() -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::env::args_os())
+    }
+
+    /// Parses `args`, exiting on error. Shadows [`Parser::parse_from`].
+    pub fn parse_from<I, T>(args: I) -> Cli
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString> + Clone,
+    {
+        Cli::try_parse_from(args).unwrap_or_else(|e| e.exit())
     }
 
     /// [`Parser::try_parse_from`] plus http-server's `-o [path]` form: a bare `-o` followed by a
@@ -201,9 +218,25 @@ impl Cli {
     {
         let args = join_open_path(args.into_iter().map(Into::into).collect());
         let mut matches = Cli::command().try_get_matches_from(args)?;
+        reject_empty_credentials(&matches)?;
         <Cli as FromArgMatches>::from_arg_matches_mut(&mut matches)
             .map_err(|e| e.format(&mut Cli::command()))
     }
+}
+
+/// An empty `SERV_USERNAME` or `SERV_PASSWORD` counts as unset like every other variable, which
+/// would silently start the server without auth. Fail instead, unless the flag was given.
+fn reject_empty_credentials(matches: &ArgMatches) -> Result<(), clap::Error> {
+    for (id, var) in [("username", "SERV_USERNAME"), ("password", "SERV_PASSWORD")] {
+        let given = matches.value_source(id) == Some(ValueSource::CommandLine);
+        if !given && std::env::var_os(var).is_some_and(|v| v.is_empty()) {
+            return Err(Cli::command().error(
+                ErrorKind::InvalidValue,
+                format!("{var} is set but empty; unset it or give it a value"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Rules for every arg's env var: an empty variable counts as unset, switches read booleans like
