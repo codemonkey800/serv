@@ -341,13 +341,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_request_caches_nothing() {
+    async fn cancelled_request_frees_its_permit_and_caches_nothing() {
         let f = fixture();
-        f.write("a", b"abc");
+        // A sparse 4 GiB file takes seconds to read, so the timeout always fires mid-read.
+        let big = File::create(f.dir.path().join("big")).unwrap();
+        big.set_len(4 << 30).unwrap();
+        drop(big);
         let hashes = Hashes::new();
-        let resolved = f.resolve("/a");
-        // Dropped before its first poll, so nothing is read and nothing is cached.
-        drop(hashes.sha256(&resolved));
+        let resolved = f.resolve("/big");
+        let res = tokio::time::timeout(Duration::from_millis(100), hashes.sha256(&resolved)).await;
+        assert!(res.is_err(), "the read should still be running");
+        // The reader notices the flag between chunks and then gives its permit back.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while hashes.permits.available_permits() != MAX_HASHES {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the blocking read should stop and release its permit");
         assert_eq!(lock(&hashes.cache).len(), 0);
     }
 
