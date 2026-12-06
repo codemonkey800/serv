@@ -4,9 +4,11 @@ import solid from '@solidjs/vite-plugin';
 
 const target = process.env.SERV_URL ?? 'http://127.0.0.1:8080';
 
-export default defineConfig({
-  // The server mounts the embedded build at /__serv/assets/.
-  base: '/__serv/assets/',
+export default defineConfig(({ command }) => ({
+  // The dev server is mounted at /__serv/assets/. The build uses a relative base, so one
+  // bundle works under any --path-prefix: chunks and assets resolve from import.meta.url,
+  // and the server rewrites the shell's `./` references when it sends it (src/ui.rs).
+  base: command === 'build' ? './' : '/__serv/assets/',
   plugins: [solid()],
   build: {
     outDir: 'dist',
@@ -35,4 +37,4 @@ export default defineConfig({
     environment: 'jsdom',
     setupFiles: ['./src/test-setup.ts'],
   },
-});
+}));

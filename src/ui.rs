@@ -14,6 +14,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use rust_embed::RustEmbed;
 
+use crate::prefix::PathPrefix;
 use crate::state::AppState;
 
 #[derive(RustEmbed)]
@@ -36,8 +37,8 @@ pub const CSP: &str = "default-src 'self'; \
 const IMMUTABLE: &str = "public, max-age=31536000, immutable";
 const NO_CACHE: &str = "no-cache";
 
-/// The SPA `index.html`.
-pub fn shell(_s: &AppState) -> Response {
+/// The SPA `index.html`, rewritten for the configured path prefix.
+pub fn shell(s: &AppState) -> Response {
     let Some(file) = Dist::get("index.html") else {
         return crate::api::error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -45,6 +46,7 @@ pub fn shell(_s: &AppState) -> Response {
             "the UI shell is missing from this build",
         );
     };
+    let html = render_shell(&String::from_utf8_lossy(&file.data), &s.config.path_prefix);
     (
         [
             (
@@ -55,9 +57,55 @@ pub fn shell(_s: &AppState) -> Response {
             (CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP)),
             (X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
         ],
-        Body::from(file.data.into_owned()),
+        Body::from(html),
     )
         .into_response()
+}
+
+/// The `name` of the meta tag that tells the UI where serv is mounted.
+const PREFIX_META: &str = "serv-path-prefix";
+
+/// Turns the built `index.html` into the page for `prefix`.
+///
+/// The build uses a relative Vite base, so the shell references `./immutable/...`,
+/// `./favicon.svg` and the like. The shell is served at any path, so those can't stay relative:
+/// every `src="./…"` and `href="./…"` value becomes `{prefix}/__serv/assets/…`. The page also
+/// gets `<meta name="serv-path-prefix" content="{prefix}">` before its first script (empty
+/// content with no prefix), which is how the UI learns the prefix at runtime. The prefix only
+/// holds unreserved characters, so it is safe to write into an attribute.
+pub fn render_shell(html: &str, prefix: &PathPrefix) -> String {
+    let base = prefix.join("/__serv/assets/");
+    let mut out = String::with_capacity(html.len() + 128);
+    let mut rest = html;
+    while let Some(i) = next_relative_url(rest) {
+        let (before, after) = rest.split_at(i);
+        out.push_str(before);
+        out.push_str(&base);
+        rest = &after[2..];
+    }
+    out.push_str(rest);
+
+    let meta = format!("<meta name=\"{PREFIX_META}\" content=\"{prefix}\" />");
+    let head_end = out.find("</head>").unwrap_or(out.len());
+    let at = out[..head_end].find("<script").unwrap_or(head_end);
+    out.insert_str(at, &format!("{meta}\n    "));
+    out
+}
+
+/// The byte offset of the next `./` that starts an `src="…"` or `href="…"` value.
+fn next_relative_url(s: &str) -> Option<usize> {
+    let mut from = 0;
+    while let Some(found) = s[from..].find("=\"./") {
+        let eq = from + found;
+        let name = s[..eq].trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '-');
+        let attr = &s[name.len()..eq];
+        let boundary = name.ends_with(|c: char| c.is_ascii_whitespace());
+        if boundary && (attr == "src" || attr == "href") {
+            return Some(eq + 2);
+        }
+        from = eq + 1;
+    }
+    None
 }
 
 /// `GET /__serv/assets/*file`.
@@ -125,4 +173,96 @@ fn matches_etag(headers: &HeaderMap, etag: &str) -> bool {
         .flat_map(|v| v.split(','))
         .map(|t| t.trim().trim_start_matches("W/"))
         .any(|t| t == "*" || t == etag)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BUILT: &str = r#"<!doctype html>
+<html lang="en">
+  <head>
+    <title>serv</title>
+    <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
+    <script src="./theme-boot.js"></script>
+    <script type="module" crossorigin src="./immutable/index-abc.js"></script>
+    <link rel="stylesheet" crossorigin href="./immutable/index-abc.css">
+  </head>
+  <body></body>
+</html>
+"#;
+
+    fn prefix(s: &str) -> PathPrefix {
+        PathPrefix::parse(s).unwrap()
+    }
+
+    #[test]
+    fn prefixes_every_relative_url() {
+        let out = render_shell(BUILT, &prefix("/files"));
+        for url in [
+            "href=\"/files/__serv/assets/favicon.svg\"",
+            "src=\"/files/__serv/assets/theme-boot.js\"",
+            "src=\"/files/__serv/assets/immutable/index-abc.js\"",
+            "href=\"/files/__serv/assets/immutable/index-abc.css\"",
+        ] {
+            assert!(out.contains(url), "{url} missing from {out}");
+        }
+        assert!(!out.contains("=\"./"), "{out}");
+    }
+
+    #[test]
+    fn no_prefix_keeps_the_asset_root() {
+        let out = render_shell(BUILT, &PathPrefix::default());
+        assert!(
+            out.contains("src=\"/__serv/assets/theme-boot.js\""),
+            "{out}"
+        );
+        assert!(out.contains("href=\"/__serv/assets/favicon.svg\""), "{out}");
+        assert!(!out.contains("=\"./"), "{out}");
+    }
+
+    #[test]
+    fn meta_comes_before_the_first_script() {
+        let out = render_shell(BUILT, &prefix("/a/b"));
+        let meta = out
+            .find("<meta name=\"serv-path-prefix\" content=\"/a/b\" />")
+            .unwrap();
+        assert!(meta < out.find("<script").unwrap(), "{out}");
+        assert!(meta > out.find("<head>").unwrap(), "{out}");
+        assert_eq!(out.matches("serv-path-prefix").count(), 1);
+    }
+
+    #[test]
+    fn meta_is_always_present_and_empty_without_a_prefix() {
+        let out = render_shell(BUILT, &PathPrefix::default());
+        assert!(
+            out.contains("<meta name=\"serv-path-prefix\" content=\"\" />"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn placeholder_page_gets_only_the_meta() {
+        let page = "<!doctype html><html><head><title>serv</title></head><body></body></html>";
+        let out = render_shell(page, &prefix("/files"));
+        let meta = "<meta name=\"serv-path-prefix\" content=\"/files\" />";
+        let at = out.find(meta).expect(&out);
+        assert!(at < out.find("</head>").unwrap(), "{out}");
+        assert_eq!(
+            out.replacen(meta, "", 1)
+                .split_whitespace()
+                .collect::<String>(),
+            page.split_whitespace().collect::<String>()
+        );
+    }
+
+    #[test]
+    fn leaves_other_attributes_and_absolute_urls_alone() {
+        let page = r#"<head><a data-src="./x" href="/abs" href="https://e.com/./y" src="a./b"></a></head>"#;
+        let out = render_shell(page, &prefix("/files"));
+        assert!(out.contains(r#"data-src="./x""#), "{out}");
+        assert!(out.contains(r#"href="/abs""#), "{out}");
+        assert!(out.contains(r#"href="https://e.com/./y""#), "{out}");
+        assert!(out.contains(r#"src="a./b""#), "{out}");
+    }
 }
