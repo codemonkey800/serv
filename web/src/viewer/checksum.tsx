@@ -8,34 +8,14 @@ import { toast } from '../lib/toast';
 import { copyText } from '../share';
 import { IconHash } from './icons';
 
-// Finished digests, so closing and reopening the popover (or stepping back to a file) doesn't
-// restart a long hash. Keyed by what the server keys on, so a changed file is hashed again.
-const digests = new Map<string, string>();
-const CAP = 32;
-
-const keyOf = (e: Entry) => `${e.path}\n${e.size}\n${e.mtime}`;
-
-/** Test hook: forgets every cached digest. */
-export function resetChecksums() {
-  digests.clear();
-}
-
-function remember(key: string, digest: string) {
-  digests.delete(key);
-  digests.set(key, digest);
-  while (digests.size > CAP) {
-    const oldest = digests.keys().next().value;
-    if (oldest === undefined) break;
-    digests.delete(oldest);
-  }
-}
-
 /** A top-bar button that opens a popover with the file's SHA-256 and a Copy button. */
 export function Checksum(props: { entry: Entry }) {
   const [open, setOpen] = createSignal(false, { ownedWrite: true });
   const [busy, setBusy] = createSignal(false, { ownedWrite: true });
   const [failed, setFailed] = createSignal(false, { ownedWrite: true });
-  const [result, setResult] = createSignal<{ key: string; digest: string } | null>(null, {
+  // The finished digest for the file being viewed. It lives only as long as this component, so a
+  // reopened viewer asks the server again (which re-stats the file) instead of trusting an old answer.
+  const [result, setResult] = createSignal<{ path: string; digest: string } | null>(null, {
     ownedWrite: true,
   });
   let root: HTMLDivElement | undefined;
@@ -44,27 +24,20 @@ export function Checksum(props: { entry: Entry }) {
 
   const digest = () => {
     const r = result();
-    return r && r.key === keyOf(props.entry) ? r.digest : null;
+    return r && r.path === props.entry.path ? r.digest : null;
   };
 
   const start = () => {
-    const key = keyOf(props.entry);
-    const hit = digests.get(key);
-    if (hit) {
-      setResult({ key, digest: hit });
-      setFailed(false);
-      return;
-    }
+    const path = props.entry.path;
     ctrl?.abort();
     const mine = new AbortController();
     ctrl = mine;
     setFailed(false);
     setBusy(true);
-    fileHash(props.entry.path, mine.signal).then(
+    fileHash(path, mine.signal).then(
       (d) => {
         if (mine.signal.aborted) return;
-        remember(key, d);
-        setResult({ key, digest: d });
+        setResult({ path, digest: d });
         setBusy(false);
       },
       (e) => {
@@ -75,20 +48,28 @@ export function Checksum(props: { entry: Entry }) {
     );
   };
 
-  // The request belongs to the viewed file: a different file, or the viewer closing, ends it.
+  // The request belongs to the viewed file: a different file, or the viewer closing, ends it. A new
+  // entry object for the same path (the folder listing landing after a deep link) changes nothing.
+  let lastPath: string | undefined;
   createEffect(
     () => props.entry.path,
-    () => {
+    (path) => {
+      if (path === lastPath) return;
+      const first = lastPath === undefined;
+      lastPath = path;
+      if (first) return;
+      ctrl?.abort();
+      ctrl = undefined;
       setOpen(false);
       setBusy(false);
       setFailed(false);
       setResult(null);
-      return () => {
-        ctrl?.abort();
-        ctrl = undefined;
-      };
     },
   );
+  onCleanup(() => {
+    ctrl?.abort();
+    ctrl = undefined;
+  });
 
   const close = (refocus = false) => {
     setOpen(false);
@@ -117,10 +98,16 @@ export function Checksum(props: { entry: Entry }) {
       close(true);
     }
   };
+  // Presses inside an iframe (the HTML viewer) never reach this document, but they blur the window.
+  const onBlur = () => {
+    if (open()) close();
+  };
   document.addEventListener('pointerdown', onDocPointer);
+  window.addEventListener('blur', onBlur);
   document.addEventListener('keydown', onDocKey, true);
   onCleanup(() => {
     document.removeEventListener('pointerdown', onDocPointer);
+    window.removeEventListener('blur', onBlur);
     document.removeEventListener('keydown', onDocKey, true);
   });
 

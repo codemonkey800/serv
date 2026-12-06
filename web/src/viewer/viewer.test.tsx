@@ -9,7 +9,6 @@ import { Browser } from '../browser';
 import { setFilter, setSort } from '../browser/order';
 import { entry, fakeLayout, go, listing, press, resetAll, settle, stubServer } from '../browser/testutil';
 import { dismissToast, toastItems } from '../lib/toast';
-import { resetChecksums } from './checksum';
 import { clearPreloads } from './preload';
 import { folderSiblings, sameTypeFilter, stepIndex } from './siblings';
 
@@ -71,7 +70,6 @@ let stopRouter: () => void;
 beforeEach(() => {
   resetAll();
   resetViewer();
-  resetChecksums();
   clearPreloads();
   preloaded.length = 0;
   vi.stubGlobal('Image', FakeImage);

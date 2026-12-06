@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Entry } from '../api/types';
 import { entry } from '../browser/testutil';
 import { dismissToast, toastItems } from '../lib/toast';
-import { Checksum, resetChecksums } from './checksum';
+import { Checksum } from './checksum';
 
 const DIGEST = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
 const OTHER = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
@@ -27,7 +27,6 @@ function stub(handler: (url: string, init?: RequestInit) => Response | Promise<R
 const ok = (d = DIGEST) => new Response(d, { status: 200 });
 
 beforeEach(() => {
-  resetChecksums();
   for (const t of toastItems()) dismissToast(t.id);
 });
 afterEach(() => {
@@ -151,6 +150,55 @@ describe('Checksum', () => {
     await settle();
     expect(screen.getByLabelText('SHA-256')).toHaveValue(OTHER);
     expect(fn).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the popover and request when the entry is replaced by one for the same path', async () => {
+    let signal: AbortSignal | null | undefined;
+    let release: (r: Response) => void = () => {};
+    const fn = stub((_u, init) => {
+      signal = init?.signal;
+      return new Promise<Response>((r) => (release = r));
+    });
+    const [e, setE] = createSignal(file('a.bin', { size: 0, mtime: 0 }));
+    render(() => <Checksum entry={e()} />);
+    fireEvent.click(screen.getByLabelText('Checksum'));
+    flush();
+    // The folder listing lands: the same file, now with its real size and mtime.
+    setE(file('a.bin', { size: 999, mtime: 77 }));
+    flush();
+    expect(signal?.aborted).toBe(false);
+    expect(screen.getByRole('dialog')).toHaveTextContent('Computing…');
+    release(ok());
+    await settle();
+    expect(screen.getByLabelText('SHA-256')).toHaveValue(DIGEST);
+    expect(fn).toHaveBeenCalledTimes(1);
+  });
+
+  it('asks the server again after a remount instead of reusing an old digest', async () => {
+    let answer = DIGEST;
+    const fn = stub(() => ok(answer));
+    const first = render(() => <Checksum entry={file()} />);
+    fireEvent.click(screen.getByLabelText('Checksum'));
+    await settle();
+    expect(screen.getByLabelText('SHA-256')).toHaveValue(DIGEST);
+    first.unmount();
+    answer = OTHER;
+    render(() => <Checksum entry={file()} />);
+    fireEvent.click(screen.getByLabelText('Checksum'));
+    await settle();
+    expect(screen.getByLabelText('SHA-256')).toHaveValue(OTHER);
+    expect(fn).toHaveBeenCalledTimes(2);
+  });
+
+  it('closes when the window loses focus, such as a press inside an iframe', async () => {
+    stub(() => ok());
+    render(() => <Checksum entry={file()} />);
+    fireEvent.click(screen.getByLabelText('Checksum'));
+    await settle();
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    fireEvent.blur(window);
+    flush();
+    expect(screen.queryByRole('dialog')).toBeNull();
   });
 
   it('closes on Escape without letting the key reach the viewer, and on an outside press', async () => {
