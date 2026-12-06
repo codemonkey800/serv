@@ -1,5 +1,6 @@
 //! Raw file responder: the fallback for every GET/HEAD outside `/__serv/`.
 
+pub mod hash;
 pub mod mime;
 pub mod range;
 
