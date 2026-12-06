@@ -2,6 +2,7 @@ import { fireEvent, render, screen } from '@solidjs/testing-library';
 import { flush } from 'solid-js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Entry } from '../../api/types';
+import { setPrefixForTest } from '../../app/prefix';
 import { theme } from '../../app/theme';
 import { clearPreloads } from '../../viewer/preload';
 import type { ViewerProps } from '../types';
@@ -242,6 +243,26 @@ describe('links and images', () => {
     fireEvent.click(screen.getByText('next'));
     expect(location.pathname + location.search).toBe('/docs/next.md?view');
     expect(push).toHaveBeenCalled();
+  });
+});
+
+describe('links and images under a path prefix', () => {
+  beforeEach(() => setPrefixForTest('/files'));
+  afterEach(() => setPrefixForTest(null));
+
+  it('resolves refs to the right root-relative target, then prefixes them', () => {
+    expect(rawRef('./i.png', base)).toBe('/files/docs/guide/i.png');
+    expect(rawRef('../shared/b c.png', base)).toBe('/files/docs/shared/b%20c.png');
+    expect(linkRef('../x.md', base)).toBe('/files/docs/x.md?view');
+    expect(linkRef('sub/', base)).toBe('/files/docs/guide/sub/');
+    expect(linkRef('file.txt?download', base)).toBe('/files/docs/guide/file.txt?download');
+  });
+
+  it('finds the archive of a prefixed zip-entry src', () => {
+    const b = docBase('docs/readme.md', '/files/__serv/zip/entry?path=/a%20b.zip&entry=docs%2Freadme.md');
+    expect(b).toEqual({ dir: '/docs/', archive: '/a b.zip' });
+    expect(rawRef('img/x.png', b)).toBe('/files/__serv/zip/entry?path=/a%20b.zip&entry=docs%2Fimg%2Fx.png');
+    expect(linkRef('../other.md', b)).toBe('/files/a%20b.zip?view&entry=other.md');
   });
 });
 
