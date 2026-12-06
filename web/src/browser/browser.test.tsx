@@ -146,6 +146,13 @@ describe('list view', () => {
     expect(row.querySelector('.c-kind')).toHaveTextContent('PNG image');
   });
 
+  it('sizes the listbox to hold every row, so whatever follows it starts below the last row', async () => {
+    // The sticky header is its own 36px above the listbox; the rows start at the listbox's top.
+    const { container } = await mount(D, { lists: { [D]: listing(D, many(9)) } });
+    const box = container.querySelector('.vlist') as HTMLElement;
+    expect(box.style.height).toBe(`${9 * 42}px`);
+  });
+
   it('sorts from the column headers and persists serv:sort', async () => {
     const { container } = await mount(D, { lists: { [D]: basic() } });
     expect(rowPaths(container)).toEqual(['/d/sub/', '/d/file2.txt', '/d/file10.txt', '/d/pic.png']);

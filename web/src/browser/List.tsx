@@ -96,7 +96,7 @@ export function List(props: ViewProps) {
           class="vlist"
           role="listbox"
           aria-label="Files"
-          style={{ height: `${v.totalSize() - HEAD}px` }}
+          style={{ height: `${v.totalSize()}px` }}
         >
           <For each={v.items()} keyed={(it) => it.key}>
             {(item) => {
