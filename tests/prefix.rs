@@ -516,3 +516,49 @@ async fn a_redirect_an_api_call_and_the_shell_all_name_the_prefix() {
     }
     assert!(!xml.contains(">/dav/"), "{xml}");
 }
+
+#[tokio::test]
+async fn head_on_a_streamed_route_has_no_content_length_with_or_without_a_prefix() {
+    let head = |s: &TestServer, path: String| {
+        let req = s.client.head(s.at(&path));
+        async move { req.send().await.unwrap() }
+    };
+    let plain = common::spawn(|_| {}).await;
+    plain.mkdir("sub");
+    plain.write("sub/a.txt", b"hello");
+    let res = head(&plain, "/__serv/download?path=/sub/".into()).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let baseline = res.headers().get("content-length").cloned();
+    assert!(baseline.is_none(), "no-prefix baseline: {baseline:?}");
+
+    let s = spawn_with("/files", |_| {}).await;
+    s.mkdir("sub");
+    s.write("sub/a.txt", b"hello");
+    let res = head(&s, "/files/__serv/download?path=/sub/".into()).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(
+        res.headers().get("content-length").is_none(),
+        "{:?}",
+        res.headers()
+    );
+
+    // A sized body still reports its length.
+    let res = head(&s, "/files/sub/a.txt".into()).await;
+    assert_eq!(res.headers()["content-length"], "5");
+}
+
+#[tokio::test]
+async fn a_request_target_without_a_leading_slash_is_a_404_not_a_panic() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // Without a prefix `*` reaches the 404 page; with one it is outside the prefix.
+    let s = common::spawn(|_| {}).await;
+    let addr = s.url.trim_start_matches("http://").to_owned();
+    let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+    conn.write_all(b"GET * HTTP/1.1\r\nHost: x\r\nAccept: text/html\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut out = String::new();
+    conn.read_to_string(&mut out).await.unwrap();
+    assert!(out.starts_with("HTTP/1.1 "), "{out}");
+    assert!(out.starts_with("HTTP/1.1 404"), "{out}");
+}
