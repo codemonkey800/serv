@@ -2,7 +2,7 @@
 
 Status: partly built. [#11](https://github.com/codemonkey800/serv/issues/11) is done: `--auth`, `Caller`, the all-users check and the name in the request log. The rest is still proposed. This is the design asked for in [#4](https://github.com/codemonkey800/serv/issues/4). The access-control issues ([#11](https://github.com/codemonkey800/serv/issues/11) to [#16](https://github.com/codemonkey800/serv/issues/16)) implement it.
 
-serv has one shared login and one `--write` switch today. This design replaces both with a single model: **rules** that say **who** may do **which operations** under **which folder**. Existing commands keep their current behavior, with two small exceptions listed under [Existing commands](#existing-commands).
+serv has several logins, all with the same rights, and one `--write` switch today. This design replaces both with a single model: **rules** that say **who** may do **which operations** under **which folder**. Existing commands keep their current behavior, with two small exceptions listed under [Existing commands](#existing-commands).
 
 ## Contents
 
@@ -59,7 +59,7 @@ serv has one shared login and one `--write` switch today. This design replaces b
 | `<name>` | That one user. |
 
 - **No groups.** `users` is the only group. See [open question 5](#open-questions).
-- **Usernames** can't be empty, can't contain `:` (basic auth can't carry it), and can't be `anyone` or `users`. Both names are valid today, so this is one of the two [compatibility exceptions](#existing-commands).
+- **Usernames** can't be empty, can't contain `:` (basic auth can't carry it), can't contain control characters (a newline would forge a line in the request log), and can't be `anyone` or `users`. Spaces are allowed. The reserved names used to be valid, so this is one of the two [compatibility exceptions](#existing-commands).
 
 ## Rules
 
@@ -113,7 +113,7 @@ serv keeps HTTP basic auth. curl, rclone and WebDAV clients all speak it, and it
 | Valid credentials | That user. |
 | Invalid credentials | Refused with 401, on every route. A typo never falls back to anonymous access. |
 
-Every stored user is compared, in constant time, so timing doesn't reveal which names exist.
+Every stored user is compared, in constant time, so timing doesn't reveal which names exist. One leak remains: `ct_eq` on slices of different lengths returns early, so the timing shows whether a guessed name or password has the length of a stored one. Hashed passwords have a fixed length, so [#12](https://github.com/codemonkey800/serv/issues/12) closes this for passwords; names stay as they are.
 
 ### The gate
 
@@ -295,7 +295,7 @@ A flag given with a folder grants nothing at `/`. It can't be used together with
 Two things do change for existing setups:
 
 - **`Cache-Control` with a login and `-c`.** `serv --username u --password p -c 3600` sends `private, max-age=3600` instead of `max-age=3600`, because every request carries credentials. See [caching](#todays-routes).
-- **Reserved usernames.** `--username anyone` and `--username users` work today and stop serv after this change. So do an empty name and a name with `:`: `--username ""` started with an empty name, and `--username a:b` started but nobody could sign in.
+- **Reserved usernames.** `--username anyone` and `--username users` used to work. They now stop serv. So do an empty name, a name with a control character, and a name with `:`: `--username ""` started with an empty name, and `--username a:b` started but nobody could sign in.
 
 One more change is visible but isn't an access change:
 

@@ -138,8 +138,9 @@ impl Users {
     /// Returns the user whose name and password both match.
     ///
     /// Every user is compared in constant time, with no early return, and the result is read
-    /// once after the loop. A length mismatch still shows in the timing, as `ct_eq` on slices
-    /// does. An empty list returns `None`.
+    /// once after the loop. `ct_eq` on slices of different lengths returns early, so the timing
+    /// still shows whether a name or password has the right length (#12 removes this for
+    /// passwords). An empty list returns `None`.
     pub fn verify(&self, name: &[u8], password: &[u8]) -> Option<Caller> {
         let mut found = Choice::from(0);
         let mut index = 0u64;

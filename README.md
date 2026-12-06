@@ -245,9 +245,10 @@ serv --auth alice:pw1 --auth bob:pw2 ~/share
 - **`--auth USER:PASS`** adds a user. Repeat it for more. The name ends at the first `:`, so a password may hold more colons.
 - **`--username` and `--password`** are the shorthand for one user. They combine with `--auth`, and the shorthand user comes first.
 - **Same rights for everyone.** Every user can do what any other can. There are no per-user or per-folder permissions yet.
-- **Username rules.** A name can't be empty, can't contain `:`, can't be `anyone` or `users`, and can only be defined once. Names are case-sensitive, so `Anyone` is allowed. serv checks them at startup and exits with an error that names the user, never the password.
+- **Username rules.** A name can't be empty, can't contain `:` or control characters (a newline, say), can't be `anyone` or `users`, and can only be defined once. Names are case-sensitive, so `Anyone` is allowed. serv checks them at startup and exits with an error that names the user, never the password.
 - **Reserved names.** `--username anyone` and `--username users` used to work. They now stop serv, because later releases use those names for groups of callers.
 - **Without a login.** When no user is defined, serv ignores the `Authorization` header.
+- **The login isn't forwarded.** With a login defined, serv removes the `Authorization` header from a signed-in request before `-P` sends it upstream, so your users' passwords never reach the proxied app. With no login defined, the header goes through untouched, so an upstream's own bearer tokens still work.
 - **The request log shows who signed in.** The name comes after the IP, when `--log-ip` is on. A request that isn't signed in, including a failed login, gets no name. Lines are written when serv answers, not when the request arrives.
 
 ```text
@@ -304,7 +305,7 @@ curl 'http://127.0.0.1:8080/__serv/download?path=/photos/&format=tar.gz' | tar x
 | `/a/file?hash`      | The file's SHA-256, as hex |
 | `/dav/`             | The folder over read-only WebDAV, with `--webdav` |
 
-When a path matches nothing, serv tries these in order: the `--spa` file, the `-P` proxy, a root `404.html`, and then its own 404 page.
+When a path matches nothing, serv tries these in order: the `--spa` file, the `-P` proxy, a root `404.html`, and then its own 404 page. serv's own login isn't forwarded to the proxy; see [Logins](#logins).
 
 ### More examples
 
