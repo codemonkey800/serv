@@ -54,7 +54,8 @@ pub async fn not_found(s: &AppState, req: Request) -> Response {
     if prefers_json(req.headers()) {
         return crate::api::error(StatusCode::NOT_FOUND, "not_found", "not found");
     }
-    default_page(Some(&path), Some("/"))
+    let prefix = &s.config.path_prefix;
+    default_page(Some(&prefix.join(&path)), Some(&prefix.join("/")))
 }
 
 /// The 404 for a request outside the `--path-prefix`: JSON when the client prefers it, else
@@ -268,6 +269,12 @@ async fn proxy(s: &AppState, upstream: &str, req: Request) -> Response {
         HeaderName::from_static("x-forwarded-proto"),
         HeaderValue::from_static(s.config.scheme()),
     );
+    // The path above is already inside the prefix; tell the upstream where serv is mounted.
+    if !s.config.path_prefix.is_empty()
+        && let Ok(v) = HeaderValue::from_str(s.config.path_prefix.as_str())
+    {
+        headers.insert(HeaderName::from_static("x-forwarded-prefix"), v);
+    }
 
     let mut out = axum::http::Request::new(body);
     *out.method_mut() = parts.method;

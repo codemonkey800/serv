@@ -552,6 +552,18 @@ async fn folder_without_slash_redirects_keeping_query() {
 }
 
 #[tokio::test]
+async fn folder_redirect_carries_the_path_prefix() {
+    let srv =
+        common::spawn(|c| c.path_prefix = serv::prefix::PathPrefix::parse("/files").unwrap()).await;
+    srv.mkdir("dir");
+    let res = srv.get("/files/dir?x=1").await;
+    assert_eq!(res.status(), 301);
+    assert_eq!(hv(res.headers(), "location"), "/files/dir/?x=1");
+    let res = srv.get("/files/dir").await;
+    assert_eq!(hv(res.headers(), "location"), "/files/dir/");
+}
+
+#[tokio::test]
 async fn redirect_never_leaves_the_origin() {
     let srv = common::spawn(|_| {}).await;
     srv.mkdir("evil.com");

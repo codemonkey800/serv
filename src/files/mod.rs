@@ -19,6 +19,7 @@ use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_enco
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
+use crate::prefix::PathPrefix;
 use crate::safe_path::{self, PathError, Resolved};
 use crate::state::AppState;
 
@@ -189,7 +190,7 @@ async fn serve_dir(s: &AppState, ctx: &Ctx, dir: Resolved, req: Request) -> Resp
         return crate::api::error(StatusCode::BAD_REQUEST, "bad_request", "hash needs a file");
     }
     if !ctx.path.ends_with('/') {
-        return redirect_to_slash(&dir.rel, ctx.query.as_deref());
+        return redirect_to_slash(&s.config.path_prefix, &dir.rel, ctx.query.as_deref());
     }
     if s.config.index && !ctx.flags.browse {
         let index = format!("{}index.html", ctx.path);
@@ -208,9 +209,9 @@ async fn serve_dir(s: &AppState, ctx: &Ctx, dir: Resolved, req: Request) -> Resp
     crate::ui::shell(s)
 }
 
-/// 301 to the folder's slash form. Built from the resolved segments, so the target always
-/// stays on this origin.
-fn redirect_to_slash(rel: &str, query: Option<&str>) -> Response {
+/// 301 to the folder's slash form, under the path prefix. Built from the resolved segments, so
+/// the target always stays on this origin.
+fn redirect_to_slash(prefix: &PathPrefix, rel: &str, query: Option<&str>) -> Response {
     let mut loc = String::from("/");
     for seg in rel.split('/').filter(|s| !s.is_empty()) {
         loc.push_str(&utf8_percent_encode(seg, SEGMENT).to_string());
@@ -220,6 +221,7 @@ fn redirect_to_slash(rel: &str, query: Option<&str>) -> Response {
         loc.push('?');
         loc.push_str(q);
     }
+    let loc = prefix.join(&loc);
     let mut res = Response::new(Body::empty());
     *res.status_mut() = StatusCode::MOVED_PERMANENTLY;
     match HeaderValue::from_str(&loc) {
