@@ -352,24 +352,31 @@ Every flag except `-v` and `-h` also reads a variable. The name is `SERV_` plus 
 | Optional value | A boolean, or the value. `true` is the bare flag | `SERV_SPA=true`, `SERV_SPA=app.html` |
 
 - **Booleans.** `true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off`, `y`, `n`, `t` and `f`, in any case. Anything else stops serv with an error.
-- **Empty is unset.** `SERV_PORT=` is the same as no variable at all.
-- **Precedence.** A flag beats its variable, and a variable beats the default.
+- **Empty is unset.** `SERV_PORT=` is the same as no variable at all. The one exception is `SERV_USERNAME` and `SERV_PASSWORD`: when either is set but empty (and its flag isn't given), serv stops with an error instead of starting without auth. Unset it or give it a value.
+- **Precedence.** A flag beats its variable, and a variable beats the default. The exception is a switch: one turned on by its variable can't be turned off from the command line, because `--write=false` is rejected. Unset the variable instead. Optional-value flags, `-d` and `-i` can be turned off with `=false`.
+- **Kubernetes and Docker links.** `SERV_PORT` collides with the variables Kubernetes and Docker links inject for a service. A Service named `serv` sets `SERV_PORT=tcp://10.0.0.1:80`, which isn't a port. Name the Service something other than `serv`, or set `enableServiceLinks: false` on the pod.
 - **Optional values and `=`.** The boolean rule holds on the command line too, so `--spa=true` is the same as a bare `--spa`.
 - **Help.** `serv --help` lists the variable of every flag as `[env: SERV_…]`. It never prints their values.
 
 ```sh
-SERV_PORT=3000 SERV_WRITE=1 SERV_PATH=~/share serv        # a one-liner
+SERV_PORT=3000 SERV_WRITE=1 SERV_USERNAME=me SERV_PASSWORD=secret SERV_PATH=~/share serv        # a one-liner
 ```
 
 ```ini
-# systemd unit
+# systemd unit. Keep the credentials in a file only root can read (chmod 600), not in the unit:
+# `systemctl show` prints Environment= and unit files are world-readable.
 [Service]
 Environment=SERV_PORT=3000
 Environment=SERV_WRITE=1
-Environment=SERV_USERNAME=me
-Environment=SERV_PASSWORD=secret
 Environment=SERV_PATH=/srv/share
+EnvironmentFile=/etc/serv.env
 ExecStart=/usr/local/bin/serv
+```
+
+```sh
+# /etc/serv.env, mode 600
+SERV_USERNAME=me
+SERV_PASSWORD=secret
 ```
 
 </details>
