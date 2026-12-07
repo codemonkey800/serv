@@ -65,11 +65,14 @@ async fn upstream() -> Upstream {
 }
 
 /// A port nothing listens on.
-async fn dead_url() -> String {
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = l.local_addr().unwrap();
-    drop(l);
-    format!("http://{addr}")
+/// A URL nothing answers on. The socket is bound but never listens, so
+/// connects are refused, and holding it keeps the OS from handing the
+/// port to a parallel test's upstream (dropping it raced on Windows).
+fn dead_url() -> (String, tokio::net::TcpSocket) {
+    let sock = tokio::net::TcpSocket::new_v4().unwrap();
+    sock.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = sock.local_addr().unwrap();
+    (format!("http://{addr}"), sock)
 }
 
 #[tokio::test]
@@ -226,7 +229,7 @@ async fn proxy_forwards_post_body() {
 
 #[tokio::test]
 async fn proxy_unreachable_gives_502_json() {
-    let dead = dead_url().await;
+    let (dead, _held) = dead_url();
     let srv = spawn(|c| c.proxy = Some(dead)).await;
     let res = srv.get("/anything").await;
     assert_eq!(res.status(), 502);
