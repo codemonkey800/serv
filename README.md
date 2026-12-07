@@ -292,6 +292,8 @@ serv --write --username me --password secret ~/share  # write mode on the LAN, w
 serv -S -C cert.pem -K key.pem .                      # HTTPS
 ```
 
+Set `SERV_PASSWORD` instead of `--password` to keep the password out of the process list.
+
 ### Flags
 
 <details>
@@ -299,44 +301,83 @@ serv -S -C cert.pem -K key.pem .                      # HTTPS
 
 A flag with an optional value takes it only after `=`, as in `--spa=app.html`. That way `serv --spa dist` serves `dist`.
 
-| Flag | What it does |
-| --------------------------------- | ------------ |
-| `[path]`                          | Folder to serve. Default `./public` if it exists, else `.` |
-| `-p`, `--port <PORT>`             | Port. `0` picks a free one |
-| `-a`, `--address <IP>`            | Address to bind. Default `0.0.0.0` |
-| `-d <BOOL>`                       | Show folder listings. Default `true` |
-| `-i <BOOL>`                       | Serve `index.html` for folders. Default `true` |
-| `-g`, `--gzip`                    | Serve a `.gz` sibling when the client accepts gzip |
-| `-b`, `--brotli`                  | Serve a `.br` sibling when the client accepts brotli |
-| `--no-compress`                   | Turn off on-the-fly brotli and gzip compression |
-| `-e`, `--ext <EXT>`               | Extension tried for extension-less paths. Default `html` |
-| `-s`, `--silent`                  | No request log and no banner |
-| `--cors[=HEADERS]`                | Enable CORS, optionally with extra allowed headers |
-| `-o[=PATH]`                       | Open the browser after starting |
-| `-c <SECS>`                       | Cache-Control max-age. `-1` sends `no-store`. Unset sends `no-cache` with an ETag |
-| `-U`, `--utc`                     | Log dates in UTC |
-| `--log-ip`                        | Log the client IP address |
-| `-P`, `--proxy <URL>`             | Proxy requests that resolve to nothing |
-| `--spa[=FILE]`                    | Serve this root file, default `index.html`, for unknown extension-less HTML requests |
-| `--username <USER>`               | Basic auth user. Also `SERV_USERNAME` |
-| `--password <PASS>`               | Basic auth password. Also `SERV_PASSWORD` |
-| `-S`, `--tls`, `--ssl`            | Serve HTTPS |
-| `-C`, `--cert <FILE>`             | TLS certificate. Default `cert.pem` |
-| `-K`, `--key <FILE>`              | TLS private key. Default `key.pem` |
-| `-r`, `--robots[=TXT]`            | Serve `/robots.txt`, optionally with custom content |
-| `--no-dotfiles`                   | Hide and refuse dotfiles |
-| `--mimetypes <FILE>`              | Extra MIME mappings in Apache `.types` format |
-| `--live-reload`                   | Reload open pages when files change |
-| `--write`                         | Write mode: upload, new folder, rename, delete |
-| `--webdav`                        | Serve the folder over read-only WebDAV at `/dav/` |
-| `--unsafe-open-write`             | Allow `--write` on a non-loopback address without auth |
-| `--max-upload <SIZE>`             | Upload size limit, like `500M` or `2G`. Default unlimited |
-| `--follow-external-symlinks`      | Serve symlinks that point outside the root |
-| `--cache-dir <DIR>`               | Thumbnail cache. Default the OS cache folder plus `/serv`. Also `SERV_CACHE_DIR` |
-| `--no-thumbs`                     | Turn off thumbnails |
-| `--no-qr`                         | Don't print a QR code in the banner |
-| `-v`, `--version`                 | Print the version |
-| `-h`, `--help`                    | Print help |
+| Flag | What it does | Variable |
+| --------------------------------- | ------------ | -------- |
+| `[path]`                          | Folder to serve. Default `./public` if it exists, else `.` | `SERV_PATH` |
+| `-p`, `--port <PORT>`             | Port. `0` picks a free one | `SERV_PORT` |
+| `-a`, `--address <IP>`            | Address to bind. Default `0.0.0.0` | `SERV_ADDRESS` |
+| `-d <BOOL>`                       | Show folder listings. Default `true` | `SERV_SHOW_DIR` |
+| `-i <BOOL>`                       | Serve `index.html` for folders. Default `true` | `SERV_INDEX` |
+| `-g`, `--gzip`                    | Serve a `.gz` sibling when the client accepts gzip | `SERV_GZIP` |
+| `-b`, `--brotli`                  | Serve a `.br` sibling when the client accepts brotli | `SERV_BROTLI` |
+| `--no-compress`                   | Turn off on-the-fly brotli and gzip compression | `SERV_NO_COMPRESS` |
+| `-e`, `--ext <EXT>`               | Extension tried for extension-less paths. Default `html` | `SERV_EXT` |
+| `-s`, `--silent`                  | No request log and no banner | `SERV_SILENT` |
+| `--cors[=HEADERS]`                | Enable CORS, optionally with extra allowed headers | `SERV_CORS` |
+| `-o[=PATH]`                       | Open the browser after starting | `SERV_OPEN` |
+| `-c <SECS>`                       | Cache-Control max-age. `-1` sends `no-store`. Unset sends `no-cache` with an ETag | `SERV_CACHE` |
+| `-U`, `--utc`                     | Log dates in UTC | `SERV_UTC` |
+| `--log-ip`                        | Log the client IP address | `SERV_LOG_IP` |
+| `-P`, `--proxy <URL>`             | Proxy requests that resolve to nothing | `SERV_PROXY` |
+| `--spa[=FILE]`                    | Serve this root file, default `index.html`, for unknown extension-less HTML requests | `SERV_SPA` |
+| `--username <USER>`               | Basic auth user | `SERV_USERNAME` |
+| `--password <PASS>`               | Basic auth password | `SERV_PASSWORD` |
+| `-S`, `--tls`, `--ssl`            | Serve HTTPS | `SERV_TLS` |
+| `-C`, `--cert <FILE>`             | TLS certificate. Default `cert.pem` | `SERV_CERT` |
+| `-K`, `--key <FILE>`              | TLS private key. Default `key.pem` | `SERV_KEY` |
+| `-r`, `--robots[=TXT]`            | Serve `/robots.txt`, optionally with custom content | `SERV_ROBOTS` |
+| `--no-dotfiles`                   | Hide and refuse dotfiles | `SERV_NO_DOTFILES` |
+| `--mimetypes <FILE>`              | Extra MIME mappings in Apache `.types` format | `SERV_MIMETYPES` |
+| `--live-reload`                   | Reload open pages when files change | `SERV_LIVE_RELOAD` |
+| `--write`                         | Write mode: upload, new folder, rename, delete | `SERV_WRITE` |
+| `--webdav`                        | Serve the folder over read-only WebDAV at `/dav/` | `SERV_WEBDAV` |
+| `--unsafe-open-write`             | Allow `--write` on a non-loopback address without auth | `SERV_UNSAFE_OPEN_WRITE` |
+| `--max-upload <SIZE>`             | Upload size limit, like `500M` or `2G`. Default unlimited | `SERV_MAX_UPLOAD` |
+| `--follow-external-symlinks`      | Serve symlinks that point outside the root | `SERV_FOLLOW_EXTERNAL_SYMLINKS` |
+| `--cache-dir <DIR>`               | Thumbnail cache. Default the OS cache folder plus `/serv` | `SERV_CACHE_DIR` |
+| `--no-thumbs`                     | Turn off thumbnails | `SERV_NO_THUMBS` |
+| `--no-qr`                         | Don't print a QR code in the banner | `SERV_NO_QR` |
+| `-v`, `--version`                 | Print the version |  |
+| `-h`, `--help`                    | Print help |  |
+
+#### Environment variables
+
+Every flag except `-v` and `-h` also reads a variable. The name is `SERV_` plus the flag name in capitals, with `-` as `_`. `--follow-external-symlinks` is `SERV_FOLLOW_EXTERNAL_SYMLINKS`. A short-only flag uses its field name, as the table shows.
+
+| Kind | Variable value | Example |
+| ---- | -------------- | ------- |
+| Value flag | The value, as written after the flag | `SERV_PORT=3000` |
+| Switch | A boolean. `true` turns it on, `false` is the same as unset | `SERV_WRITE=1` |
+| `-d` and `-i` | A boolean | `SERV_SHOW_DIR=false` |
+| Optional value | A boolean, or the value. `true` is the bare flag | `SERV_SPA=true`, `SERV_SPA=app.html` |
+
+- **Booleans.** `true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off`, `y`, `n`, `t` and `f`, in any case. Anything else stops serv with an error.
+- **Empty is unset.** `SERV_PORT=` is the same as no variable at all. The one exception is `SERV_USERNAME` and `SERV_PASSWORD`: when either is set but empty (and its flag isn't given), serv stops with an error instead of starting without auth. Unset it or give it a value.
+- **Precedence.** A flag beats its variable, and a variable beats the default. The exception is a switch: one turned on by its variable can't be turned off from the command line, because `--write=false` is rejected. Unset the variable instead. Optional-value flags, `-d` and `-i` can be turned off with `=false`.
+- **Kubernetes and Docker links.** `SERV_PORT` collides with the variables Kubernetes and Docker links inject for a service. A Service named `serv` sets `SERV_PORT=tcp://10.0.0.1:80`, which isn't a port. Name the Service something other than `serv`, or set `enableServiceLinks: false` on the pod.
+- **Optional values and `=`.** The boolean rule holds on the command line too, so `--spa=true` is the same as a bare `--spa`.
+- **Help.** `serv --help` lists the variable of every flag as `[env: SERV_…]`. It never prints their values.
+
+```sh
+SERV_PORT=3000 SERV_WRITE=1 SERV_USERNAME=me SERV_PASSWORD=secret SERV_PATH=~/share serv        # a one-liner
+```
+
+```ini
+# systemd unit. Keep the credentials in a file only root can read (chmod 600), not in the unit:
+# `systemctl show` prints Environment= and unit files are world-readable.
+[Service]
+Environment=SERV_PORT=3000
+Environment=SERV_WRITE=1
+Environment=SERV_PATH=/srv/share
+EnvironmentFile=/etc/serv.env
+ExecStart=/usr/local/bin/serv
+```
+
+```sh
+# /etc/serv.env, mode 600
+SERV_USERNAME=me
+SERV_PASSWORD=secret
+```
 
 </details>
 

@@ -86,7 +86,7 @@ cargo run --release --example bench -- -c 16 -d 5 http://127.0.0.1:8080/some/fil
 
 ## Project conventions
 
-- **Document every flag.** New flags go in the flag table in the README.
+- **Document every flag.** New flags go in the flag table in the README, with their variable. Each flag takes `env = "SERV_<FLAG_NAME>"`, which is `SERV_` plus the field name in capitals, and a test fails if it is missing or misnamed. A repeatable flag also takes `value_delimiter = ','`. A flag may not use `SERV_SKIP_WEB_BUILD`, `SERV_WEB_PREBUILT`, `SERV_CRATE_ALLOW_DIRTY` or `SERV_URL`: build and dev tooling already owns them.
 - **Every path goes through `safe_path`.** Any new code that turns user input into a filesystem path must use it.
 - **Write routes stay locked down.** Changes to write mode must keep the header, origin, host and auth checks described in the README's write mode section.
 - **The browser decodes media.** serv doesn't transcode. A format the browser can't play should get a clear fallback, not a server-side conversion.
