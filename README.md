@@ -143,6 +143,8 @@ Or install straight from GitHub: `cargo install --git https://github.com/codemon
 
 The Linux packages and archives are static builds for x86_64 and aarch64.
 
+The `.deb`, `.rpm` and AUR packages also install a `serv@.service` systemd unit. See [`docs/systemd.md`](docs/systemd.md).
+
 </details>
 
 `ffmpeg` is optional. When it's on your `PATH`, serv adds video thumbnails and video metadata.
