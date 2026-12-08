@@ -1,6 +1,7 @@
 import { render, screen } from '@solidjs/testing-library';
 import { flush } from 'solid-js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { listings } from '../api/cache';
 import { resetInfo } from '../api/info';
 import { resetSearch } from '../search';
 import { App, crumbs } from './App';
@@ -23,7 +24,7 @@ const info = {
 function stub(writable: boolean) {
   vi.stubGlobal(
     'fetch',
-    vi.fn(async () => new Response(JSON.stringify({ ...info, writable }), { status: 200 })),
+    vi.fn(async () => new Response(JSON.stringify({ ...info, writable, can: writable ? ['read', 'upload', 'mkdir', 'rename', 'delete'] : ['read'] }), { status: 200 })),
   );
 }
 
@@ -95,6 +96,7 @@ describe('App shell', () => {
     a.unmount();
 
     resetInfo();
+    listings.clear(); // the first render cached its listing, and `can` comes from it
     stub(true);
     const b = render(() => <App />);
     await vi.waitFor(() => expect(b.container.querySelector('[data-write]')).not.toBeNull());

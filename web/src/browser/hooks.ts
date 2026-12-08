@@ -1,7 +1,7 @@
 // Extension points the write layer plugs into, so the browser itself knows nothing about writes.
 import type { JSX } from '@solidjs/web';
 import { createSignal, type Accessor } from 'solid-js';
-import type { Entry } from '../api/types';
+import type { Entry, Op } from '../api/types';
 import type { View } from './order';
 
 /** What the mounted browser exposes: its folder, entries, selection, root element and a refresh. */
@@ -10,6 +10,8 @@ export interface BrowserHandle {
   dir: Accessor<string>;
   /** Every entry in the loaded listing, unfiltered. Empty until it loads. */
   entries: Accessor<Entry[]>;
+  /** The caller's operations in the loaded folder. Empty until it loads, and on error. */
+  can: Accessor<readonly Op[]>;
   /** Entries in display order, after the type filter. */
   shown: Accessor<Entry[]>;
   /** The selected entry, when it is in `shown`. */

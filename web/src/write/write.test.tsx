@@ -2,7 +2,7 @@ import { fireEvent, render, screen } from '@solidjs/testing-library';
 import { flush } from 'solid-js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { listings } from '../api/cache';
-import type { Entry, Listing } from '../api/types';
+import type { Entry, Listing, Op } from '../api/types';
 import { Browser } from '../browser';
 import { setView } from '../browser/order';
 import { selection } from '../browser/selection';
@@ -34,10 +34,12 @@ interface WriteCall {
  * A fake server with a mutable folder. Write routes apply to it; everything else goes to the
  * browser's stub. `fail` makes the next write answer with that status and message.
  */
-function server(initial: Entry[], opts: { writable?: boolean; maxUpload?: number | null } = {}) {
+const ALL_OPS: Op[] = ['read', 'upload', 'mkdir', 'rename', 'delete'];
+
+function server(initial: Entry[], opts: { writable?: boolean; maxUpload?: number | null; can?: Op[] } = {}) {
   const state = { entries: [...initial], fail: null as null | { status: number; error: string; message: string } };
   const lists: Record<string, Listing> = {};
-  const sync = () => (lists[D] = listing(D, state.entries));
+  const sync = () => (lists[D] = listing(D, state.entries, opts.can ?? ALL_OPS));
   sync();
   const base = stubServer({
     info: { ...INFO, writable: opts.writable ?? true, maxUpload: opts.maxUpload ?? null },
@@ -201,7 +203,7 @@ describe('new folder', () => {
 
   it('percent-encodes the folder path in the body', async () => {
     const s = server([]);
-    const lists = { '/a b/': listing('/a b/', []) };
+    const lists = { '/a b/': listing('/a b/', [], ALL_OPS) };
     const base = stubServer({ info: { ...INFO, writable: true }, lists });
     const fn = vi.fn(async (u: RequestInfo | URL, init?: RequestInit) =>
       String(u).startsWith('/__serv/api/fs/')
@@ -534,9 +536,9 @@ describe('uploads', () => {
     expect(panel).toHaveTextContent('Uploaded 1 of 4');
   });
 
-  async function conflict() {
+  async function conflict(can?: Op[]) {
     const { send, calls } = sender();
-    const r = await mount(files(), {}, send);
+    const r = await mount(files(), { can }, send);
     const input = r.container.querySelector('[data-upload-input]') as HTMLInputElement;
     Object.defineProperty(input, 'files', { value: [new File(['x'], 'a.txt')], configurable: true });
     fireEvent.change(input);
@@ -570,6 +572,16 @@ describe('uploads', () => {
     expect(screen.getByRole('region', { name: 'Uploads' })).toHaveTextContent('Skipped');
   });
 
+  it('a 409 without delete offers only Skip and Keep both', async () => {
+    await conflict(['read', 'upload']);
+    const dlg = screen.getByRole('alertdialog');
+    expect(dlg).toHaveTextContent('“a.txt” already exists');
+    expect(screen.getByRole('button', { name: 'Skip' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Keep both' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Overwrite' })).toBeNull();
+    expect(dlg).not.toHaveTextContent('Replace');
+  });
+
   it('a 413 shows the max upload size', async () => {
     const { send, calls } = sender();
     const { container } = await mount(files(), { maxUpload: 1024 * 1024 }, send);
@@ -581,5 +593,128 @@ describe('uploads', () => {
     await settle();
     expect(screen.getByRole('region', { name: 'Uploads' })).toHaveTextContent('The upload limit is 1.0 MB');
     expect(toasts().some((t) => t?.includes('The upload limit is 1.0 MB'))).toBe(true);
+  });
+});
+
+describe('per-operation gating', () => {
+  const dragOver = (root: Element) => {
+    const ev = new Event('dragenter', { bubbles: true, cancelable: true }) as DragEvent;
+    Object.defineProperty(ev, 'dataTransfer', { value: { types: ['Files'], items: [], files: [], dropEffect: 'none' } });
+    root.dispatchEvent(ev);
+    flush();
+  };
+  const dropOf = (name: string) => {
+    const ev = new Event('drop', { bubbles: true, cancelable: true }) as DragEvent;
+    const entry = {
+      isFile: true,
+      isDirectory: false,
+      name,
+      file: (ok: (f: File) => void) => ok(new File([name], name)),
+    };
+    Object.defineProperty(ev, 'dataTransfer', {
+      value: { types: ['Files'], items: [{ kind: 'file', webkitGetAsEntry: () => entry }], files: [], dropEffect: 'none' },
+    });
+    return ev;
+  };
+  const button = (name: RegExp | string) => screen.queryAllByRole('button', { name })[0] ?? null;
+
+  it('upload only: Upload is there and nothing else is', async () => {
+    const { send, calls } = sender();
+    const { container } = await mount(files(), { can: ['read', 'upload'] }, send);
+    expect(button('Upload')).not.toBeNull();
+    expect(button(/New folder/)).toBeNull();
+    expect(container.querySelector('.c-acts')).toBeNull();
+    expect(container.querySelector('.scroll.w')).toBeNull();
+    expect(container.querySelector('[data-upload-input]')).not.toBeNull();
+
+    press('N', { shiftKey: true });
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    const row = container.querySelector('[data-path="/d/a.txt"]')!;
+    fireEvent.click(row);
+    press('F2');
+    expect(screen.queryByLabelText('Rename a.txt')).toBeNull();
+    press('Delete');
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    fireEvent.contextMenu(row, { clientX: 5, clientY: 5 });
+    flush();
+    expect(screen.queryByRole('menu')).toBeNull();
+
+    const root = container.querySelector('[data-browser]')!;
+    dragOver(root);
+    expect(container.querySelector('[data-drop]')).not.toBeNull();
+    root.dispatchEvent(dropOf('x.md'));
+    await settle();
+    expect(calls.map((c) => c.req.name)).toEqual(['x.md']);
+  });
+
+  it('mkdir only: New folder works, and uploads are not offered', async () => {
+    const { send, calls } = sender();
+    const { container, writes } = await mount(files(), { can: ['read', 'mkdir'] }, send);
+    expect(button('Upload')).toBeNull();
+    expect(container.querySelector('[data-upload-input]')).toBeNull();
+    expect(button(/New folder/)).not.toBeNull();
+
+    const root = container.querySelector('[data-browser]')!;
+    dragOver(root);
+    expect(container.querySelector('[data-drop]')).toBeNull();
+    root.dispatchEvent(dropOf('x.md'));
+    await settle();
+    expect(calls).toHaveLength(0);
+
+    press('N', { shiftKey: true });
+    fireEvent.input(screen.getByLabelText('Folder name'), { target: { value: 'fresh' } });
+    flush();
+    fireEvent.submit(screen.getByRole('dialog'));
+    await settle();
+    expect(writes[0]).toMatchObject({ url: '/__serv/api/fs/mkdir', body: { name: 'fresh' } });
+  });
+
+  it('rename only: no Delete anywhere', async () => {
+    const { container } = await mount(files(), { can: ['read', 'rename'] });
+    expect(button('Upload')).toBeNull();
+    expect(button(/New folder/)).toBeNull();
+    const row = container.querySelector('[data-path="/d/b.txt"]')!;
+    expect(row.querySelector('[aria-label=Rename]')).not.toBeNull();
+    expect(row.querySelector('[aria-label=Delete]')).toBeNull();
+
+    fireEvent.contextMenu(row, { clientX: 5, clientY: 5 });
+    flush();
+    expect(screen.getByRole('menuitem', { name: /Rename/ })).toBeInTheDocument();
+    expect(screen.queryByRole('menuitem', { name: /Delete/ })).toBeNull();
+    press('Escape');
+    press('Delete');
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    press('F2');
+    expect(screen.getByLabelText(/^Rename /)).toBeInTheDocument();
+  });
+
+  it('delete only: no Rename anywhere', async () => {
+    const { container } = await mount(files(), { can: ['read', 'delete'] });
+    expect(button('Upload')).toBeNull();
+    expect(button(/New folder/)).toBeNull();
+    const row = container.querySelector('[data-path="/d/b.txt"]')!;
+    expect(row.querySelector('[aria-label=Delete]')).not.toBeNull();
+    expect(row.querySelector('[aria-label=Rename]')).toBeNull();
+
+    fireEvent.contextMenu(row, { clientX: 5, clientY: 5 });
+    flush();
+    expect(screen.getByRole('menuitem', { name: /Delete/ })).toBeInTheDocument();
+    expect(screen.queryByRole('menuitem', { name: /Rename/ })).toBeNull();
+    press('Escape');
+    press('F2');
+    expect(screen.queryByLabelText(/^Rename /)).toBeNull();
+    press('Delete');
+    expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+  });
+
+  it('read only inside a writable server shows no write controls', async () => {
+    const { container } = await mount(files(), { can: ['read'] });
+    expect(container.querySelector('.c-acts')).toBeNull();
+    expect(container.querySelector('.scroll.w')).toBeNull();
+    expect(button('Upload')).toBeNull();
+    expect(button(/New folder/)).toBeNull();
   });
 });

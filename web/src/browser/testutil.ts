@@ -3,7 +3,7 @@ import { flush } from 'solid-js';
 import { vi } from 'vitest';
 import { listings } from '../api/cache';
 import { resetInfo } from '../api/info';
-import type { Entry, EntryKind, Info, Listing, SizeResponse } from '../api/types';
+import type { Entry, EntryKind, Info, Listing, Op, SizeResponse } from '../api/types';
 import { syncRoute } from '../app/router';
 import { resetOrder } from './order';
 import { resetReadme } from './readme';
@@ -14,6 +14,7 @@ export const INFO: Info = {
   version: '1',
   rootName: 'r',
   writable: false,
+  can: ['read'],
   auth: false,
   tls: false,
   liveReload: false,
@@ -40,12 +41,13 @@ export function entry(dir: string, name: string, kind: EntryKind = 'text', over:
   };
 }
 
-export function listing(path: string, entries: Entry[]): Listing {
+export function listing(path: string, entries: Entry[], can: Op[] = ['read']): Listing {
   const t = path.slice(0, -1);
   return {
     path,
     parent: path === '/' ? null : t.slice(0, t.lastIndexOf('/') + 1) || '/',
-    writable: false,
+    can,
+    writable: can.some((o) => o !== 'read'),
     entries,
   };
 }

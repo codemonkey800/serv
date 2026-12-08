@@ -3,7 +3,7 @@ import { createEffect, createMemo, createSignal, onSettled } from 'solid-js';
 import { list, listings } from '../api/cache';
 import { ApiError, isAbort, isApiError } from '../api/error';
 import { currentInfo, info } from '../api/info';
-import type { Entry, Listing } from '../api/types';
+import type { Entry, Listing, Op } from '../api/types';
 import { browseUrl, dir, hash, mode, navigate, path, viewUrl } from '../app/router';
 import { formatSize } from '../lib/format';
 import { useShortcut } from '../lib/keys';
@@ -33,6 +33,8 @@ const parentOf = (d: string): string | null => {
   const t = d.slice(0, -1);
   return t.slice(0, t.lastIndexOf('/') + 1) || '/';
 };
+
+const NO_OPS: readonly Op[] = [];
 
 const entriesOf = (l: Listing): Entry[] => (Array.isArray(l?.entries) ? l.entries : []);
 
@@ -85,6 +87,10 @@ export function Browser() {
   const entries = createMemo(() => {
     const l = load();
     return l.status === 'ok' ? entriesOf(l.listing) : [];
+  });
+  const can = createMemo((): readonly Op[] => {
+    const l = load();
+    return l.status === 'ok' && Array.isArray(l.listing?.can) ? l.listing.can : NO_OPS;
   });
   const shown = createMemo(() => sortEntries(filterEntries(entries(), browserOrder().filter), browserOrder().sort));
   // The README comes from the listing's own entries, so every listing rule applies to it.
@@ -224,6 +230,7 @@ export function Browser() {
     return registerBrowser({
       dir,
       entries,
+      can,
       shown,
       selected: () => shown()[selectedIndex()],
       select: (p) => select(dir(), p),

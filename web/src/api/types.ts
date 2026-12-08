@@ -30,9 +30,14 @@ export interface Entry {
   hidden: boolean;
 }
 
+/** One operation a caller can hold in a folder. The server lists them in this order. */
+export type Op = 'read' | 'upload' | 'mkdir' | 'rename' | 'delete';
+
 export interface Listing {
   path: string;
   parent: string | null;
+  /** The caller's operations in this folder. */
+  can: Op[];
   writable: boolean;
   entries: Entry[];
 }
@@ -41,6 +46,8 @@ export interface Info {
   version: string;
   rootName: string;
   writable: boolean;
+  /** The caller's operations at the served root. The UI gates on each Listing's own `can`. */
+  can: Op[];
   auth: boolean;
   tls: boolean;
   liveReload: boolean;
