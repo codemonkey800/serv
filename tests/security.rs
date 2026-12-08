@@ -1811,3 +1811,90 @@ async fn video_thumbnails_refuse_playlists() {
         assert!(v.get("video").is_none(), "{name}: {v}");
     }
 }
+
+// ---------------------------------------------------------------------------------------
+// Single write switches
+// ---------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_single_switch_keeps_every_write_guard() {
+    for op in ["upload", "mkdir", "rename", "delete"] {
+        let fx = fixture(|c| match op {
+            "upload" => c.allow_upload = true,
+            "mkdir" => c.allow_mkdir = true,
+            "rename" => c.allow_rename = true,
+            _ => c.allow_delete = true,
+        })
+        .await;
+        let before = snapshot_outside(&fx.outer);
+        let tree_before = snapshot_outside(&fx.root);
+
+        // A rebindable Host is refused on the allowed route.
+        let h = host(&fx);
+        let port = h.rsplit(':').next().unwrap().to_string();
+        let target = if op == "upload" {
+            "/__serv/api/fs/upload?path=/&name=made.txt".to_string()
+        } else {
+            format!("/__serv/api/fs/{op}")
+        };
+        let body: &[u8] = match op {
+            "upload" => b"PWNED",
+            "mkdir" => br#"{"path":"/","name":"made"}"#,
+            "rename" => br#"{"path":"/ok.txt","newName":"made"}"#,
+            _ => br#"{"path":"/ok.txt"}"#,
+        };
+        let method = if op == "upload" { "PUT" } else { "POST" };
+        let req = format!(
+            "{method} {target} HTTP/1.1\r\nHost: evil.example:{port}\r\nConnection: close\r\n\
+             X-Serv-Write: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let mut bytes = req.into_bytes();
+        bytes.extend_from_slice(body);
+        let res = raw_bytes(&h, &bytes).await;
+        assert_eq!(res.status, 403, "{op}: {}", res.head);
+        assert!(contains(&res.body, b"write_disabled"), "{op}");
+        assert_eq!(
+            snapshot_outside(&fx.root),
+            tree_before,
+            "{op}: root changed"
+        );
+
+        // Traversal payloads are refused on the allowed route.
+        let mut failures = Vec::new();
+        let mut paths = traversal_payloads(&fx.outer);
+        // Renaming or deleting a link itself is fine, so those routes get paths *through* links.
+        let through: &[&str] = if matches!(op, "upload" | "mkdir") {
+            &["/esc_dir/", "/sub/up/"]
+        } else {
+            &[
+                "/esc_dir/secret.txt",
+                "/sub/up/sentinel.txt",
+                "/sub/up/outside",
+            ]
+        };
+        paths.extend(through.iter().map(|s| s.to_string()));
+        for p in &paths {
+            let res = match op {
+                "upload" => upload(&fx, p, "pwn.txt", true).await,
+                "mkdir" => post_json(&fx, "mkdir", &json!({"path": p, "name": "pwn"})).await,
+                "rename" => post_json(&fx, "rename", &json!({"path": p, "newName": "pwn"})).await,
+                _ => post_json(&fx, "delete", &json!({"path": p, "recursive": true})).await,
+            };
+            if !(400..500).contains(&res.status) {
+                failures.push(format!("{op} path={p}: status {}", res.status));
+            }
+        }
+        if op == "upload" {
+            for n in ["../pwn", "/abs", "esc_dir/pwn", "esc_file"] {
+                let res = upload(&fx, "/", n, true).await;
+                if !(400..500).contains(&res.status) {
+                    failures.push(format!("upload name={n}: status {}", res.status));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{op}: {failures:#?}");
+        assert_eq!(snapshot_outside(&fx.outer), before, "{op}: outside changed");
+        assert!(fx.root.join("ok.txt").exists(), "{op}: ok.txt moved");
+    }
+}

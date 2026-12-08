@@ -1,5 +1,8 @@
 //! Write mode: upload, mkdir, rename, delete.
 //!
+//! Which of them a caller may do is decided in [`crate::api::fs`]; [`prepare_upload`] also
+//! takes the caller's operations, because an upload may need `mkdir` and `delete` too.
+//!
 //! The filesystem side of the `/__serv/api/fs/*` routes. Everything here is blocking; the
 //! handlers in [`crate::api::fs`] call it from `spawn_blocking`. Every path is resolved with
 //! the follow flag off, so writes never leave the root through a symlink.
@@ -10,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use percent_encoding::percent_decode_str;
 
+use crate::access::{Op, Ops};
 use crate::api::list::Entry;
 use crate::files::mime;
 use crate::safe_path::{self, PathError, ResolveOpts, Resolved, Root};
@@ -224,13 +228,17 @@ pub struct UploadTarget {
     pub overwrite: bool,
 }
 
-/// Checks an upload and creates its missing intermediate folders.
+/// Checks an upload against what the caller `can` do. Missing intermediate folders are created
+/// with `mkdir`, and refused (creating nothing) without it. `overwrite` is ignored without
+/// `delete`, so an existing file is a conflict and keeps its content.
 pub fn prepare_upload(
     ctx: &Ctx,
     path: &str,
     rel_name: &str,
     overwrite: bool,
+    can: Ops,
 ) -> WriteResult<UploadTarget> {
+    let overwrite = overwrite && can.contains(Op::Delete);
     ctx.check_new_name(rel_name)?;
     let dir = ctx.folder(path)?;
     let target = safe_path::resolve_new(&ctx.root, path, rel_name)?;
@@ -243,7 +251,13 @@ pub fn prepare_upload(
     let Some(target_dir) = target.parent() else {
         return Err(WriteError::BadRequest("invalid name"));
     };
-    fs::create_dir_all(target_dir)?;
+    if can.contains(Op::Mkdir) {
+        fs::create_dir_all(target_dir)?;
+    } else if !target_dir.is_dir() {
+        return Err(WriteError::Forbidden(
+            "this upload needs a new folder, and mkdir is not allowed",
+        ));
+    }
     // Re-check after creating folders, in case a link was swapped in meanwhile.
     let target_dir = fs::canonicalize(target_dir)?;
     if !target_dir.starts_with(&ctx.root.canon) {
