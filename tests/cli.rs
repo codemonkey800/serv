@@ -867,11 +867,12 @@ fn env_vars_turn_every_switch_on() {
         ("SERV_UNSAFE_OPEN_WRITE", "true"),
         ("SERV_FOLLOW_EXTERNAL_SYMLINKS", "true"),
         ("SERV_NO_THUMBS", "true"),
+        ("SERV_NO_README", "true"),
         ("SERV_NO_QR", "true"),
     ]);
     assert!(c.gzip && c.brotli && !c.compress && c.silent && c.utc && c.log_ip && c.tls);
     assert!(!c.dotfiles && c.live_reload && c.write && c.webdav && c.unsafe_open_write);
-    assert!(c.follow_external_symlinks && !c.thumbs && !c.qr);
+    assert!(c.follow_external_symlinks && !c.thumbs && !c.readme && !c.qr);
 }
 
 #[test]
@@ -918,6 +919,8 @@ fn booleans_accept_the_usual_words() {
 fn negative_switch_variable_turns_the_feature_off() {
     assert!(!parse_env(&[("SERV_NO_THUMBS", "true")]).thumbs);
     assert!(parse_env(&[("SERV_NO_THUMBS", "false")]).thumbs);
+    assert!(!parse_env(&[("SERV_NO_README", "true")]).readme);
+    assert!(parse_env(&[("SERV_NO_README", "false")]).readme);
 }
 
 #[test]
