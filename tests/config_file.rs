@@ -32,6 +32,10 @@ fn env_vars() -> Vec<String> {
 }
 
 fn try_parse_env(args: &[&str], env: &[(&str, &str)]) -> Result<Config, clap::Error> {
+    try_parse_cli(args, env).map(Config::from_args)
+}
+
+fn try_parse_cli(args: &[&str], env: &[(&str, &str)]) -> Result<Cli, clap::Error> {
     let _g = lock();
     let vars = env_vars();
     // SAFETY: every env access in this test binary happens while holding `ENV`.
@@ -49,7 +53,7 @@ fn try_parse_env(args: &[&str], env: &[(&str, &str)]) -> Result<Config, clap::Er
             std::env::remove_var(k);
         }
     }
-    res.map(Config::from_args)
+    res
 }
 
 /// A temp folder holding `serv.toml` with `text`.
@@ -216,8 +220,13 @@ fn empty_file_changes_nothing() {
 
 #[test]
 fn file_beats_the_defaults() {
+    // Absolute on every OS: `/abs/c.pem` has no drive on Windows, so it is not absolute there.
+    let cert = std::env::temp_dir().join("c.pem");
     let c = load_ok(
-        "port = 9000\nshow-dir = false\nwrite = true\next = \"htm\"\ncert = '/abs/c.pem'\n",
+        &format!(
+            "port = 9000\nshow-dir = false\nwrite = true\next = \"htm\"\ncert = '{}'\n",
+            cert.display()
+        ),
         &[],
         &[],
     );
@@ -225,7 +234,7 @@ fn file_beats_the_defaults() {
     assert!(!c.show_dir);
     assert!(c.write);
     assert_eq!(c.ext, "htm");
-    assert_eq!(c.cert, PathBuf::from("/abs/c.pem"));
+    assert_eq!(c.cert, cert);
 }
 
 #[test]
@@ -632,4 +641,129 @@ fn a_symlinked_root_or_dotdot_path_does_not_hide_the_file() {
     std::fs::create_dir(&sub).unwrap();
     let dotdot = sub.join("..").join("serv.toml");
     assert!(validate_config_in(dir.path(), &dotdot).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_config_file_is_refused_when_symlinks_are_followed() {
+    let root = tempfile::tempdir().unwrap();
+    let (_outside, real) = config(ALICE);
+    let link = root.path().join("serv.toml");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+
+    // With the default, `/serv.toml` is a 404 because the link leaves the folder.
+    validate_config_in(root.path(), &link).unwrap();
+
+    let c = try_parse_env(
+        &[
+            "--config",
+            s(&link),
+            "--follow-external-symlinks",
+            s(root.path()),
+        ],
+        &[],
+    )
+    .unwrap();
+    let msg = c
+        .validate()
+        .expect_err("the link would be served")
+        .to_string();
+    assert!(msg.contains("inside the served folder"), "{msg}");
+    assert!(!msg.contains("a-pw"), "{msg}");
+
+    // The real file outside the folder is still fine.
+    let c = try_parse_env(
+        &[
+            "--config",
+            s(&real),
+            "--follow-external-symlinks",
+            s(root.path()),
+        ],
+        &[],
+    )
+    .unwrap();
+    c.validate().unwrap();
+}
+
+#[test]
+fn a_file_user_error_names_the_key_and_the_file() {
+    let (_d, res) = with_config("auth = [\"nocolon\"]\n", &[], &[]);
+    let msg = res.unwrap().users().expect_err("bad auth").to_string();
+    assert!(msg.contains("`auth` value 1 in serv.toml"), "{msg}");
+    assert!(!msg.contains("--auth"), "{msg}");
+
+    let (_d, res) = with_config("username = \"alice\"\n", &[], &[]);
+    let msg = res
+        .unwrap()
+        .validate()
+        .expect_err("no password")
+        .to_string();
+    assert!(msg.contains("`username` in serv.toml"), "{msg}");
+    assert!(msg.contains("--password"), "{msg}");
+
+    let (_d, res) = with_config("password = \"pw\"\n", &["--username", "bob"], &[]);
+    let c = res.unwrap();
+    assert!(c.users().is_ok());
+
+    let (_d, res) = with_config("password = \"pw\"\n", &[], &[]);
+    let msg = res
+        .unwrap()
+        .validate()
+        .expect_err("no username")
+        .to_string();
+    assert!(msg.contains("`password` in serv.toml"), "{msg}");
+    assert!(msg.contains("--username"), "{msg}");
+
+    // The same values given as flags still name the flags.
+    let c = try_parse_env(&["--auth", "nocolon"], &[]).unwrap();
+    let msg = c.users().expect_err("bad auth").to_string();
+    assert!(msg.contains("--auth value 1"), "{msg}");
+}
+
+#[test]
+fn max_upload_takes_an_integer_in_the_file() {
+    let c = load_ok("max-upload = 1048576\n", &[], &[]);
+    assert_eq!(c.max_upload_bytes(), Some(1_048_576));
+    let c = load_ok("max-upload = \"2M\"\n", &[], &[]);
+    assert_eq!(c.max_upload_bytes(), Some(2 << 20));
+}
+
+#[test]
+fn a_user_value_of_the_wrong_shape_never_prints_the_password() {
+    for text in ["user = [\"alice:s3cret\"]\n", "user = \"alice:s3cret\"\n"] {
+        let (_d, res) = with_config(text, &[], &[]);
+        let msg = res.expect_err("bad shape").to_string();
+        assert!(msg.contains("`[[user]]` tables"), "{msg}");
+        assert!(!msg.contains("s3cret"), "{msg}");
+    }
+}
+
+#[test]
+fn an_empty_path_key_is_an_error() {
+    let (_d, res) = with_config("port = 1\ncache-dir = \"\"\n", &[], &[]);
+    let msg = res.expect_err("empty path").to_string();
+    assert!(msg.contains("serv.toml:2:"), "{msg}");
+    assert!(msg.contains("can't be empty"), "{msg}");
+}
+
+#[test]
+fn file_keys_apply_unless_a_flag_or_variable_gave_the_value() {
+    let (_d, file) =
+        config("port = 9000\nwrite = true\nshow-dir = false\ncors = true\nauth = [\"a:b\"]\n");
+    let cli = try_parse_cli(&["--config", s(&file), "--port", "1111"], &[]).unwrap();
+    assert_eq!(cli.port, Some(1111), "an explicit flag is not overridden");
+    assert!(cli.write);
+    assert!(!cli.show_dir);
+    assert_eq!(cli.cors.as_deref(), Some("true"));
+    assert_eq!(cli.auth, ["a:b"]);
+    assert!(!cli.file_keys.contains(&"port"));
+    assert!(cli.file_keys.contains(&"write"));
+}
+
+#[test]
+fn file_users_are_added_even_when_auth_is_given() {
+    let (_d, file) = config(ALICE);
+    let cli = try_parse_cli(&["--config", s(&file), "--auth", "bob:pw"], &[]).unwrap();
+    assert_eq!(cli.file_users.len(), 1);
+    assert_eq!(cli.file_users[0].name, "alice");
 }
