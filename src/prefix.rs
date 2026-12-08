@@ -16,11 +16,16 @@ use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures_util::stream;
+use serde::Deserialize;
 use thiserror::Error;
 use tower::ServiceExt;
 
 /// A normalized path prefix: `""` (none) or `/seg[/seg...]`, never with a trailing slash.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+///
+/// Deserializes from a string through [`PathPrefix::parse`], so the config file normalizes and
+/// validates it like the flag.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
 pub struct PathPrefix(String);
 
 /// Why a prefix was rejected by [`PathPrefix::parse`].
@@ -108,6 +113,14 @@ impl PathPrefix {
     /// `origin` followed by `join(path)`.
     pub fn url(&self, origin: &str, path: &str) -> String {
         format!("{origin}{}", self.join(path))
+    }
+}
+
+impl TryFrom<String> for PathPrefix {
+    type Error = PrefixError;
+
+    fn try_from(s: String) -> Result<PathPrefix, PrefixError> {
+        PathPrefix::parse(&s)
     }
 }
 

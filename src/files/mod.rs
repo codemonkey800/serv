@@ -2,6 +2,7 @@
 
 pub mod hash;
 pub mod mime;
+pub mod plain;
 pub mod range;
 
 use std::fs::Metadata;
@@ -70,6 +71,9 @@ struct Flags {
     hidden: bool,
     /// Only the bare key: `?hash=1` is an ordinary query string, such as a cache-buster.
     hash: bool,
+    /// `?raw` (HTML) or `?simple` (text), bare key only, like `hash`: a plain listing of the
+    /// folder. `?simple` wins when both are given.
+    plain: Option<plain::Plain>,
 }
 
 impl Flags {
@@ -84,6 +88,10 @@ impl Flags {
                 "download" => f.download = true,
                 "hidden" => f.hidden = v == "1",
                 "hash" if !pair.contains('=') => f.hash = true,
+                "raw" if !pair.contains('=') && f.plain != Some(plain::Plain::Text) => {
+                    f.plain = Some(plain::Plain::Html);
+                }
+                "simple" if !pair.contains('=') => f.plain = Some(plain::Plain::Text),
                 _ => {}
             }
         }
@@ -192,7 +200,7 @@ async fn serve_dir(s: &AppState, ctx: &Ctx, dir: Resolved, req: Request) -> Resp
     if !ctx.path.ends_with('/') {
         return redirect_to_slash(&s.config.path_prefix, &dir.rel, ctx.query.as_deref());
     }
-    if s.config.index && !ctx.flags.browse {
+    if s.config.index && !ctx.flags.browse && ctx.flags.plain.is_none() {
         let index = format!("{}index.html", ctx.path);
         if let Ok(r) = resolve(s, index).await
             && !r.is_dir()
@@ -202,6 +210,9 @@ async fn serve_dir(s: &AppState, ctx: &Ctx, dir: Resolved, req: Request) -> Resp
     }
     if !s.config.show_dir {
         return crate::fallback::not_found(s, req).await;
+    }
+    if let Some(kind) = ctx.flags.plain {
+        return plain::respond(s, &dir, kind, ctx.flags.hidden).await;
     }
     if prefers_json(&ctx.headers) {
         return crate::api::list::listing_json(
@@ -661,6 +672,30 @@ mod tests {
             assert!(!Flags::parse(Some(q)).hash, "{q}");
         }
         assert!(!Flags::parse(None).hash);
+    }
+
+    #[test]
+    fn simple_flag_is_the_bare_key_only() {
+        for q in ["simple", "x=1&simple", "%73imple"] {
+            assert_eq!(Flags::parse(Some(q)).plain, Some(plain::Plain::Text), "{q}");
+        }
+        for q in ["simple=", "simple=1", "simple2", "x=simple", ""] {
+            assert_eq!(Flags::parse(Some(q)).plain, None, "{q}");
+        }
+        assert_eq!(Flags::parse(None).plain, None);
+    }
+
+    #[test]
+    fn raw_flag_is_the_bare_key_only_and_simple_wins() {
+        for q in ["raw", "x=1&raw", "%72aw"] {
+            assert_eq!(Flags::parse(Some(q)).plain, Some(plain::Plain::Html), "{q}");
+        }
+        for q in ["raw=", "raw=1", "raw2", "x=raw", ""] {
+            assert_eq!(Flags::parse(Some(q)).plain, None, "{q}");
+        }
+        for q in ["raw&simple", "simple&raw"] {
+            assert_eq!(Flags::parse(Some(q)).plain, Some(plain::Plain::Text), "{q}");
+        }
     }
 
     #[test]

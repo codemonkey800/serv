@@ -4,8 +4,11 @@
 #   pkgname   serv-cli-bin | serv-cli
 #   version   release version without the leading "v", e.g. 0.1.0
 #   --base-url  where the release assets and their .sha256 files live
-#               (default: https://github.com/codemonkey800/serv/releases/download/v<version>;
-#               file:///some/folder works for local tests)
+#               (default: https://github.com/codemonkey800/serv/releases/download/v<version>)
+# serv-cli-bin: render it from a checkout of the release tag. The unit's checksum is taken
+# from this checkout, but the PKGBUILD downloads the unit from GitHub at that tag, so the
+# two only agree on the tag. --base-url file://... only redirects the release assets: a local
+# test needs the tag to exist on GitHub, or a hand-edited unit source in the PKGBUILD.
 set -euo pipefail
 
 usage() { echo "usage: $0 <pkgname> <version> <outdir> [--base-url URL]" >&2; exit 2; }
@@ -45,6 +48,9 @@ sha_of() {
 declare -A sums=()
 case "$pkg" in
   serv-cli-bin)
+    # The checksum comes from this checkout, but the PKGBUILD fetches the unit from GitHub at the
+    # release tag (it is not a release asset), so render from that tag's checkout.
+    sums[SHA256_UNIT]="$(sha256sum "$here/../systemd/serv@.service" | cut -d' ' -f1)"
     sums[SHA256_X86_64]="$(sha_of serv-cli-x86_64-unknown-linux-musl.tar.xz)"
     sums[SHA256_AARCH64]="$(sha_of serv-cli-aarch64-unknown-linux-musl.tar.xz)"
     ;;

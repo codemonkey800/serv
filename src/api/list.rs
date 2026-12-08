@@ -357,6 +357,45 @@ fn parent_of(rel: &str) -> Option<String> {
     })
 }
 
+/// A folder listing answered by `render`, for the listings serv renders itself
+/// (`files::plain`). One folder read, with the rules and errors of [`listing_json`].
+/// `render` runs on the blocking thread, since building a big page is real work too.
+pub(crate) async fn listing_with<F>(
+    s: &AppState,
+    dir: &Resolved,
+    include_hidden: bool,
+    render: F,
+) -> Response
+where
+    F: FnOnce(&Listing) -> Response + Send + 'static,
+{
+    let root = s.root.clone();
+    let fs_path = dir.fs_path.clone();
+    let rel = dir.rel.clone();
+    let opts = ListOpts {
+        hidden: include_hidden && s.config.dotfiles,
+        follow_external_symlinks: s.config.follow_external_symlinks,
+        writable: s.config.write,
+        mimetypes: s.config.mimetypes.clone(),
+    };
+    let res = tokio::task::spawn_blocking(move || {
+        read_listing(&root, &fs_path, &rel, &opts).map(|l| render(&l))
+    })
+    .await;
+    match res {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) if e.kind() == io::ErrorKind::PermissionDenied => {
+            super::path_error(PathError::Forbidden)
+        }
+        Ok(Err(_)) => super::path_error(PathError::NotFound),
+        Err(_) => super::error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "listing failed",
+        ),
+    }
+}
+
 /// Natural, case-insensitive order: digit runs compare by value, so `img2` < `img10`.
 /// Ties fall back to fewer leading zeros, then the exact name, so the order is total.
 ///

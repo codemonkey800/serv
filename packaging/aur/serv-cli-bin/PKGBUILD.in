@@ -12,8 +12,11 @@ options=('!debug')
 provides=('serv-cli')
 conflicts=('serv-cli'@CONFLICTS@)
 # The binary is statically linked against musl, so there is no `depends`.
+# The unit is not in the dist archive, so it is fetched from the repo at the release tag.
+source=("serv-cli-$_ver-serv@.service::https://raw.githubusercontent.com/codemonkey800/serv/v$_ver/packaging/systemd/serv@.service")
 source_x86_64=("serv-cli-$_ver-x86_64.tar.xz::@BASE_URL@/serv-cli-x86_64-unknown-linux-musl.tar.xz")
 source_aarch64=("serv-cli-$_ver-aarch64.tar.xz::@BASE_URL@/serv-cli-aarch64-unknown-linux-musl.tar.xz")
+sha256sums=('@SHA256_UNIT@')
 sha256sums_x86_64=('@SHA256_X86_64@')
 sha256sums_aarch64=('@SHA256_AARCH64@')
 
@@ -22,4 +25,5 @@ package() {
   install -Dm755 serv "$pkgdir/usr/bin/serv"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 "$srcdir/serv-cli-$_ver-serv@.service" "$pkgdir/usr/lib/systemd/system/serv@.service"
 }

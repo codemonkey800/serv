@@ -74,6 +74,15 @@ pub struct Config {
     pub password: Option<String>,
     /// Raw `--auth USER:PASS` values, in order. Use [`Config::users`].
     pub auth: Vec<String>,
+    /// The config file's `[[user]]` entries, in order. Use [`Config::users`].
+    pub file_users: Vec<User>,
+    /// The `--config` file, for naming it in errors.
+    pub config_file: Option<PathBuf>,
+    /// The config file has `[[user]]`, `auth` or `password`. `validate` keeps such a file out of
+    /// the served folder.
+    pub config_file_has_passwords: bool,
+    /// The arg ids the config file set (not a flag or variable), so errors can name the key.
+    pub file_keys: Vec<&'static str>,
     pub tls: bool,
     pub cert: PathBuf,
     pub key: PathBuf,
@@ -142,6 +151,10 @@ impl Config {
             username: cli.username,
             password: cli.password,
             auth: cli.auth,
+            file_users: cli.file_users,
+            config_file: cli.config,
+            config_file_has_passwords: cli.file_has_passwords,
+            file_keys: cli.file_keys,
             tls: cli.tls,
             cert: cli.cert,
             key: cli.key,
@@ -191,6 +204,10 @@ impl Config {
             username: None,
             password: None,
             auth: Vec::new(),
+            file_users: Vec::new(),
+            config_file: None,
+            config_file_has_passwords: false,
+            file_keys: Vec::new(),
             tls: false,
             cert: PathBuf::from("cert.pem"),
             key: PathBuf::from("key.pem"),
@@ -221,9 +238,12 @@ impl Config {
         if !self.root.is_dir() {
             bail!("root folder {} does not exist", self.root.display());
         }
+        self.check_config_file_is_not_served()?;
+        let username = self.named("username", "--username");
+        let password = self.named("password", "--password");
         match (&self.username, &self.password) {
-            (Some(_), None) => bail!("--username is set but --password is missing"),
-            (None, Some(_)) => bail!("--password is set but --username is missing"),
+            (Some(_), None) => bail!("{username} is set but {password} is missing"),
+            (None, Some(_)) => bail!("{password} is set but {username} is missing"),
             _ => {}
         }
         self.users()?;
@@ -263,15 +283,77 @@ impl Config {
         Ok(())
     }
 
+    /// Refuses a config file that holds passwords and sits inside the served folder, because
+    /// `/serv.toml` would hand every password to any client. Paths are compared canonical, so
+    /// symlinks and `..` can't hide the file.
+    ///
+    /// With `--follow-external-symlinks` a symlink inside the folder that points at the file is
+    /// served too, so the file's own name is checked as well: only its folder is resolved, since
+    /// resolving the file itself would follow the link out of the folder.
+    fn check_config_file_is_not_served(&self) -> Result<()> {
+        let Some(file) = self.config_file.as_deref() else {
+            return Ok(());
+        };
+        if !self.config_file_has_passwords {
+            return Ok(());
+        }
+        let Ok(root_abs) = self.root.canonicalize() else {
+            return Ok(());
+        };
+        let real = file.canonicalize().ok();
+        let link = self
+            .follow_external_symlinks
+            .then(|| {
+                let dir = file.parent().filter(|d| !d.as_os_str().is_empty());
+                let dir = dir.unwrap_or(Path::new(".")).canonicalize().ok()?;
+                Some(dir.join(file.file_name()?))
+            })
+            .flatten();
+        let Some(served_as) = [real, link]
+            .into_iter()
+            .flatten()
+            .find(|p| p.starts_with(&root_abs))
+        else {
+            return Ok(());
+        };
+        bail!(
+            "config file {} holds passwords and is inside the served folder {}, \
+             so anyone could download it. Move the file outside the folder, \
+             or keep the passwords out of it and give them with --auth or SERV_AUTH",
+            served_as.display(),
+            root_abs.display()
+        );
+    }
+
+    /// The config file's name, for errors.
+    fn config_file_name(&self) -> String {
+        self.config_file
+            .as_deref()
+            .map(|p| p.file_name().unwrap_or(p.as_os_str()).to_string_lossy())
+            .unwrap_or_default()
+            .into_owned()
+    }
+
+    /// What to call a setting in an error: its `flag`, or its key and the file when the config
+    /// file gave it.
+    fn named(&self, id: &str, flag: &str) -> String {
+        if self.file_keys.contains(&id) {
+            format!("`{id}` in {}", self.config_file_name())
+        } else {
+            flag.to_string()
+        }
+    }
+
     /// Every user: the `--username`/`--password` pair first (when both are set), then each
-    /// `--auth` value in order. Names are checked, and a name may be defined once.
+    /// `--auth` value in order, then the config file's `[[user]]` entries. Names are checked, and
+    /// a name may be defined once, across all of them.
     ///
     /// Errors say where the user came from and never show a password.
     pub fn users(&self) -> Result<Users> {
         // Each user with where it came from, so a duplicate can name both.
         let mut users: Vec<(String, User)> = Vec::new();
         if let (Some(name), Some(password)) = (&self.username, &self.password) {
-            let source = "--username (or SERV_USERNAME)".to_string();
+            let source = self.named("username", "--username (or SERV_USERNAME)");
             check_name(name).map_err(|e| anyhow!("{source}: {e}"))?;
             users.push((
                 source,
@@ -282,10 +364,20 @@ impl Config {
             ));
         }
         for (i, spec) in self.auth.iter().enumerate() {
-            let source = format!("--auth value {}", i + 1);
+            let source = if self.file_keys.contains(&"auth") {
+                format!("`auth` value {} in {}", i + 1, self.config_file_name())
+            } else {
+                format!("--auth value {}", i + 1)
+            };
             let user = User::parse(spec).map_err(|e| anyhow!("{source}: {e}"))?;
             check_name(&user.name).map_err(|e| anyhow!("{source}: {e}"))?;
             users.push((source, user));
+        }
+        let file = self.config_file_name();
+        for (i, user) in self.file_users.iter().enumerate() {
+            let source = format!("[[user]] entry {} in {file}", i + 1);
+            check_name(&user.name).map_err(|e| anyhow!("{source}: {e}"))?;
+            users.push((source, user.clone()));
         }
         for (i, (source, user)) in users.iter().enumerate() {
             if let Some((first, _)) = users[..i].iter().find(|(_, u)| u.name == user.name) {
@@ -342,7 +434,9 @@ impl Config {
     /// True when any user is defined. Cheap and infallible: the write guard calls it on every
     /// write, and `validate` has already checked the names.
     pub fn has_auth(&self) -> bool {
-        (self.username.is_some() && self.password.is_some()) || !self.auth.is_empty()
+        (self.username.is_some() && self.password.is_some())
+            || !self.auth.is_empty()
+            || !self.file_users.is_empty()
     }
 
     /// `--max-upload` in bytes; `None` when unlimited (or invalid, which `validate` rejects).

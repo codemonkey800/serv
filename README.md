@@ -143,6 +143,8 @@ Or install straight from GitHub: `cargo install --git https://github.com/codemon
 
 The Linux packages and archives are static builds for x86_64 and aarch64.
 
+The `.deb`, `.rpm` and AUR packages also install a `serv@.service` systemd unit. See [`docs/systemd.md`](docs/systemd.md).
+
 </details>
 
 `ffmpeg` is optional. When it's on your `PATH`, serv adds video thumbnails and video metadata.
@@ -174,6 +176,14 @@ Folders open in a browser with list and grid views. Grid view shows thumbnails f
 A folder's README (`README.md`, `README.markdown`, `README.mdx`, `README.txt` or `README`) shows below the listing. Markdown is rendered and sanitized like the Markdown viewer, relative links and images resolve against the folder, and the panel collapses (serv remembers the choice). Use `--no-readme` to turn it off.
 
 ![serv's file browser in list view with the dark theme, with the folder's README below the listing](docs/images/browser-list-dark.png)
+
+Clients without JavaScript get a plain listing. `?raw` on a folder URL gives a server-rendered page with ordinary links that lynx, w3m and `wget -r` can walk. `?simple` gives the names alone, one per line. Both follow the same rules as the browser: logins, `--no-dotfiles`, symlinks and `-d false`.
+
+```sh
+lynx 'http://127.0.0.1:8080/?raw'
+wget -r -np -R 'index.html?raw*' 'http://127.0.0.1:8080/photos/?raw'
+curl 'http://127.0.0.1:8080/photos/?simple'
+```
 
 ### Viewers
 
@@ -249,7 +259,7 @@ Write mode is built to be safe by default:
 
 ### Logins
 
-Basic auth protects every route, including the API and WebDAV. Add one login per person:
+Basic auth protects every route, including the API and WebDAV, except the [health check](#health-check). Add one login per person:
 
 ```sh
 serv --auth alice:pw1 --auth bob:pw2 ~/share
@@ -258,6 +268,7 @@ serv --auth alice:pw1 --auth bob:pw2 ~/share
 - **`--auth USER:PASS`** adds a user. Repeat it for more. The name ends at the first `:`, so a password may hold more colons.
 - **`SERV_AUTH`** holds the same `USER:PASS` values, one per line, and keeps the passwords out of the process list. `--auth` on the command line replaces it.
 - **`--username` and `--password`** are the shorthand for one user. They combine with `--auth`, and the shorthand user comes first.
+- **`[[user]]` entries** in a [config file](#config-file) add more users. They combine with the flags.
 - **Same rights for everyone.** Every user can do what any other can. There are no per-user or per-folder permissions yet.
 - **Username rules.** A name can't be empty, can't contain `:` or control characters (a newline, say), can't be `anyone` or `users`, and can only be defined once. Names are case-sensitive, so `Anyone` is allowed. serv checks them at startup and exits with an error that names the user, never the password.
 - **Reserved names.** `--username anyone` and `--username users` used to work. They now stop serv, because later releases use those names for groups of callers.
@@ -295,6 +306,20 @@ See [`docs/api.md`](docs/api.md#webdav) for the protocol details.
 
 `--live-reload` watches the served folder and tells open pages about changes over Server-Sent Events. serv adds a small script to every HTML page it serves. When only `.css` files change, stylesheets reload in place. Any other change reloads the page. Changes are batched for 100 ms, so a build that writes many files causes one reload.
 
+### Health check
+
+`GET /__serv/health` answers 200 `ok`. It is always on and has no flag. It needs no login, even with `--auth`, and it reveals nothing else. Only that exact path is open.
+
+- With `--path-prefix /files` it is `/files/__serv/health`. With `--tls`, probe `https://` and tell the probe to accept a self-signed certificate.
+- Probes show up in the request log like any other request. `-s` turns the log off.
+- Pin the port in Docker, because without `-p` serv moves to the next free port. `wget -qO- …` works the same in images without curl.
+
+```dockerfile
+STOPSIGNAL SIGINT
+CMD ["serv", "-p", "8080", "/data"]
+HEALTHCHECK --interval=30s --timeout=3s CMD curl -fsS http://127.0.0.1:8080/__serv/health || exit 1
+```
+
 ### JSON API
 
 The web UI talks to serv through a small JSON API under `/__serv/`. You can use it from scripts too. A folder URL requested with `Accept: application/json` also returns its listing. [`docs/api.md`](docs/api.md) documents every route, parameter, JSON shape and error code.
@@ -315,6 +340,8 @@ curl 'http://127.0.0.1:8080/__serv/download?path=/photos/&format=tar.gz' | tar x
 | `/a/photo.jpg?view` | The viewer for that file |
 | `/a/`               | `index.html` if present, else the browser |
 | `/a/?browse`        | The browser, even when `index.html` exists |
+| `/a/?raw`           | A plain HTML listing of the folder, with no JavaScript |
+| `/a/?simple`        | The names in the folder, one per line |
 | `/a/file?download`  | The file as an attachment |
 | `/a/file?hash`      | The file's SHA-256, as hex |
 | `/dav/`             | The folder over read-only WebDAV, with `--webdav` |
@@ -384,6 +411,7 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `--no-thumbs`                     | Turn off thumbnails | `SERV_NO_THUMBS` |
 | `--no-readme`                     | Don't show a folder's README below its listing | `SERV_NO_README` |
 | `--no-qr`                         | Don't print a QR code in the banner | `SERV_NO_QR` |
+| `--config <FILE>`                 | Load settings from a [config file](#config-file) | `SERV_CONFIG` |
 | `-v`, `--version`                 | Print the version |  |
 | `-h`, `--help`                    | Print help |  |
 
@@ -401,7 +429,7 @@ Every flag except `-v` and `-h` also reads a variable. The name is `SERV_` plus 
 
 - **Booleans.** `true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off`, `y`, `n`, `t` and `f`, in any case. Anything else stops serv with an error.
 - **Empty is unset.** `SERV_PORT=` is the same as no variable at all. The one exception is `SERV_USERNAME`, `SERV_PASSWORD` and `SERV_AUTH`: when one is set but empty (and its flag isn't given), serv stops with an error instead of starting without auth. Unset it or give it a value.
-- **Precedence.** A flag beats its variable, and a variable beats the default. The exception is a switch: one turned on by its variable can't be turned off from the command line, because `--write=false` is rejected. Unset the variable instead. Optional-value flags, `-d` and `-i` can be turned off with `=false`.
+- **Precedence.** A flag beats its variable, a variable beats the [config file](#config-file), and the file beats the default. The exception is a switch: one turned on by its variable can't be turned off from the command line, because `--write=false` is rejected. Unset the variable instead. Optional-value flags, `-d` and `-i` can be turned off with `=false`.
 - **Kubernetes and Docker links.** `SERV_PORT` collides with the variables Kubernetes and Docker links inject for a service. A Service named `serv` sets `SERV_PORT=tcp://10.0.0.1:80`, which isn't a port. Name the Service something other than `serv`, or set `enableServiceLinks: false` on the pod.
 - **Optional values and `=`.** The boolean rule holds on the command line too, so `--spa=true` is the same as a bare `--spa`.
 - **Help.** `serv --help` lists the variable of every flag as `[env: SERV_…]`. It never prints their values.
@@ -426,6 +454,44 @@ ExecStart=/usr/local/bin/serv
 SERV_USERNAME=me
 SERV_PASSWORD=secret
 ```
+
+#### Config file
+
+`serv --config serv.toml` (or `SERV_CONFIG=serv.toml`) loads settings from a TOML file. Every flag has a key, and users go in `[[user]]` tables.
+
+```toml
+port = 3000
+write = true
+no-dotfiles = true
+cors = "Authorization"
+
+[[user]]
+name = "alice"
+password = "pw1"
+
+[[user]]
+name = "bob"
+password = "pw2"
+```
+
+The key is the flag's name without the dashes in front, so `--no-dotfiles` is `no-dotfiles`. As with variables, a short-only flag uses its field name, as the flag table shows: `show-dir`, `index`, `open` and `cache`. The folder is `path`. There is no key for `--config`, `-v` or `-h`.
+
+| Kind | TOML value | Example |
+| ---- | ---------- | ------- |
+| Switch, `show-dir`, `index` | A boolean | `write = true` |
+| `port`, `cache` | An integer | `port = 3000` |
+| Optional value (`cors`, `open`, `spa`, `robots`) | A boolean, or a string. `true` is the bare flag | `spa = "app.html"` |
+| `max-upload` | An integer (bytes), or a string | `max-upload = "500M"` |
+| Everything else | A string | `address = "127.0.0.1"` |
+| `auth` | A list of strings | `auth = ["alice:pw1"]` |
+
+- **Precedence.** A flag beats its variable, a variable beats the file, and the file beats the default. A switch the file turns on can be turned off with its variable (`SERV_WRITE=false`), but not from the command line.
+- **Only `--config` or `SERV_CONFIG` loads a file.** serv never looks for `serv.toml` on its own.
+- **Relative paths** in the file (`path`, `cert`, `key`, `mimetypes`, `cache-dir`) are relative to the file's folder, not to where you start serv. `~` isn't expanded.
+- **Mistakes stop serv.** An unknown key, a wrong type or a syntax error is an error with the file, line and column. It never prints the line itself or a password.
+- **Put top-level keys before the first `[[user]]`.** TOML reads a key after a `[[user]]` header as part of that user, so serv refuses it.
+- **Passwords are plain text for now.** Keep the file out of version control and out of the served folder. serv refuses to start when a file with `[[user]]`, `auth` or `password` is inside the folder it serves, even if a flag overrides those keys. Move the file out, or give the passwords with `SERV_AUTH`. A file without passwords can sit in the folder, but it is served like any other file, so `/serv.toml` is downloadable.
+- **Access rules** (`[[access]]`) aren't supported yet. `access` is an unknown key. See [access control](docs/access-control.md#config-file).
 
 </details>
 
