@@ -5,6 +5,8 @@ use axum::http::header::{self, HeaderValue};
 use axum::response::Response;
 
 use crate::api::list::Listing;
+use crate::fallback::escape_html;
+use crate::prefix::PathPrefix;
 use crate::safe_path::Resolved;
 use crate::state::AppState;
 
@@ -13,14 +15,112 @@ use crate::state::AppState;
 pub(super) enum Plain {
     /// `?simple`: the names, one per line.
     Text,
+    /// `?raw`: a table of links, as HTML.
+    Html,
 }
 
 /// The listing of `dir` in the requested form. One folder read, shared with the JSON listing.
 pub(super) async fn respond(s: &AppState, dir: &Resolved, kind: Plain, hidden: bool) -> Response {
+    let hidden = hidden && s.config.dotfiles;
+    let prefix = s.config.path_prefix.clone();
     crate::api::list::listing_with(s, dir, hidden, move |l| match kind {
         Plain::Text => text_response(text(l)),
+        Plain::Html => html_response(html(l, &prefix, hidden)),
     })
     .await
+}
+
+/// An href for the root-relative path `rel`: the prefix, the encoded path and `query`, escaped for
+/// an HTML attribute. Every link on the page comes from here, so every link carries the prefix.
+fn href(prefix: &PathPrefix, rel: &str, query: &str) -> String {
+    escape_html(&format!(
+        "{}{query}",
+        prefix.join(&crate::media::encode_path(rel))
+    ))
+}
+
+/// Text for the page: control characters become U+FFFD so they cannot reach a terminal, then
+/// HTML-escaped.
+fn shown(text: &str) -> String {
+    let cleaned: String = text
+        .chars()
+        .map(|c| if c.is_control() { '\u{FFFD}' } else { c })
+        .collect();
+    escape_html(&cleaned)
+}
+
+/// `YYYY-MM-DD HH:MM` in UTC, or `-` for an unknown time.
+fn modified(mtime_ms: u64) -> String {
+    i64::try_from(mtime_ms)
+        .ok()
+        .filter(|&ms| ms != 0)
+        .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
+        .map_or_else(
+            || "-".to_string(),
+            |t| t.format("%Y-%m-%d %H:%M").to_string(),
+        )
+}
+
+fn html(listing: &Listing, prefix: &PathPrefix, hidden: bool) -> String {
+    let query = if hidden { "?raw&hidden=1" } else { "?raw" };
+    let title = shown(&prefix.join(&listing.path));
+    let mut out = String::with_capacity(256 + 200 * listing.entries.len());
+    out.push_str(
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+         <meta name=\"color-scheme\" content=\"light dark\">\n",
+    );
+    out.push_str(&format!(
+        "<title>Index of {title}</title>\n</head>\n<body>\n"
+    ));
+    out.push_str(&format!("<h1>Index of {title}</h1>\n<table>\n"));
+    out.push_str("<tr><th>Name</th><th>Size</th><th>Modified (UTC)</th></tr>\n");
+    if let Some(parent) = &listing.parent {
+        out.push_str(&format!(
+            "<tr><td><a href=\"{}\">../</a></td><td>-</td><td>-</td></tr>\n",
+            href(prefix, parent, query)
+        ));
+    }
+    for e in &listing.entries {
+        let when = modified(e.mtime);
+        if e.is_dir {
+            out.push_str(&format!(
+                "<tr><td><a href=\"{}\">{}/</a></td><td>-</td><td>{when}</td></tr>\n",
+                href(prefix, &e.path, query),
+                shown(&e.name)
+            ));
+        } else {
+            out.push_str(&format!(
+                "<tr><td><a href=\"{}\">{}</a></td><td>{}</td><td>{when}</td></tr>\n",
+                href(prefix, &e.path, ""),
+                shown(&e.name),
+                e.size
+            ));
+        }
+    }
+    out.push_str("</table>\n</body>\n</html>\n");
+    out
+}
+
+fn html_response(body: String) -> Response {
+    let mut res = Response::new(Body::from(body));
+    let h = res.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
+        ),
+    );
+    res
 }
 
 /// One line for an entry: its name, a `/` after a folder. `None` when the name holds a control
@@ -86,5 +186,46 @@ mod tests {
             assert_eq!(line(name, false), None, "{name:?}");
             assert_eq!(line(name, true), None, "{name:?}");
         }
+    }
+
+    fn p(s: &str) -> PathPrefix {
+        PathPrefix::parse(s).unwrap()
+    }
+
+    #[test]
+    fn href_carries_the_prefix_and_encodes_the_path() {
+        assert_eq!(href(&PathPrefix::default(), "/a/b.txt", ""), "/a/b.txt");
+        assert_eq!(href(&p("/files"), "/a/b.txt", ""), "/files/a/b.txt");
+        assert_eq!(href(&p("/a/b"), "/sub/", "?raw"), "/a/b/sub/?raw");
+        assert_eq!(href(&p("/files"), "/", "?raw"), "/files/?raw");
+        assert_eq!(
+            href(&PathPrefix::default(), "/a b&c#d%e\"f<g>h.txt", ""),
+            "/a%20b%26c%23d%25e%22f%3Cg%3Eh.txt"
+        );
+        assert_eq!(
+            href(&PathPrefix::default(), "/日本語.txt", ""),
+            "/%E6%97%A5%E6%9C%AC%E8%AA%9E.txt"
+        );
+        assert_eq!(
+            href(&PathPrefix::default(), "/d/", "?raw&hidden=1"),
+            "/d/?raw&amp;hidden=1"
+        );
+    }
+
+    #[test]
+    fn shown_escapes_html_and_blanks_control_characters() {
+        assert_eq!(
+            shown("<a href=\"x\">&'"),
+            "&lt;a href=&quot;x&quot;&gt;&amp;&#39;"
+        );
+        assert_eq!(shown("a\nb\x1b[0m"), "a\u{FFFD}b\u{FFFD}[0m");
+        assert_eq!(shown("日本語 ok"), "日本語 ok");
+    }
+
+    #[test]
+    fn modified_is_utc_minutes_or_a_dash() {
+        assert_eq!(modified(0), "-");
+        assert_eq!(modified(u64::MAX), "-");
+        assert_eq!(modified(1_700_000_000_000), "2023-11-14 22:13");
     }
 }

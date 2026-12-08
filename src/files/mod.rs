@@ -71,7 +71,8 @@ struct Flags {
     hidden: bool,
     /// Only the bare key: `?hash=1` is an ordinary query string, such as a cache-buster.
     hash: bool,
-    /// `?simple`, bare key only, like `hash`: a plain listing of the folder.
+    /// `?raw` (HTML) or `?simple` (text), bare key only, like `hash`: a plain listing of the
+    /// folder. `?simple` wins when both are given.
     plain: Option<plain::Plain>,
 }
 
@@ -87,6 +88,9 @@ impl Flags {
                 "download" => f.download = true,
                 "hidden" => f.hidden = v == "1",
                 "hash" if !pair.contains('=') => f.hash = true,
+                "raw" if !pair.contains('=') && f.plain != Some(plain::Plain::Text) => {
+                    f.plain = Some(plain::Plain::Html);
+                }
                 "simple" if !pair.contains('=') => f.plain = Some(plain::Plain::Text),
                 _ => {}
             }
@@ -673,6 +677,19 @@ mod tests {
             assert_eq!(Flags::parse(Some(q)).plain, None, "{q}");
         }
         assert_eq!(Flags::parse(None).plain, None);
+    }
+
+    #[test]
+    fn raw_flag_is_the_bare_key_only_and_simple_wins() {
+        for q in ["raw", "x=1&raw", "%72aw"] {
+            assert_eq!(Flags::parse(Some(q)).plain, Some(plain::Plain::Html), "{q}");
+        }
+        for q in ["raw=", "raw=1", "raw2", "x=raw", ""] {
+            assert_eq!(Flags::parse(Some(q)).plain, None, "{q}");
+        }
+        for q in ["raw&simple", "simple&raw"] {
+            assert_eq!(Flags::parse(Some(q)).plain, Some(plain::Plain::Text), "{q}");
+        }
     }
 
     #[test]
