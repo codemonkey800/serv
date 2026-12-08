@@ -343,6 +343,7 @@ const READ_ROUTES: &[&str] = &[
     "/__serv/thumb?path=P&size=128",
     "/__serv/vtt?path=P",
     "/__serv/download?path=P",
+    "/__serv/download?path=P&format=tar",
 ];
 
 /// Runs `payloads` against the raw URL forms and every read route, returning failures.
@@ -861,6 +862,7 @@ async fn basic_auth_guards_every_route() {
         (Method::GET, "/__serv/thumb?path=/pic.png&size=128"),
         (Method::GET, "/__serv/vtt?path=/c.srt"),
         (Method::GET, "/__serv/download?path=/"),
+        (Method::GET, "/__serv/download?path=/&format=tar.gz"),
         (Method::GET, "/__serv/livereload"),
         (Method::GET, "/__serv/livereload.js"),
         (Method::GET, "/__serv/assets/index.html"),

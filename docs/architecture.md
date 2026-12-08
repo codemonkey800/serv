@@ -34,7 +34,7 @@ The heavier features keep work off the request path:
 - **Search** builds a recursive index the first time you search, scores matches with `nucleo-matcher` on a blocking thread, and rebuilds in the background when the index goes stale.
 - **Thumbnails** are cached on disk, keyed by a hash of the file's path, size, modification time and the requested size. Image decodes and ffmpeg runs are limited by semaphores, so a big folder can't overload the machine.
 - **Zip browsing** reads an archive's central directory once and keeps it in a small LRU cache. Entries stream straight out of the archive, with nothing extracted to disk.
-- **Folder downloads** stream a zip as it's built, without a temp file.
+- **Folder downloads** stream a zip, tar or tar.gz as it's built, without a temp file.
 - **Hashes** (`?hash`) are computed on a blocking thread that reads the file through one fixed 1 MiB buffer, so a large file never sits in memory. At most two files are hashed at once. Digests are cached in memory, keyed by path, size and modification time. A request whose client disconnects stops reading between chunks.
 - **Live reload** uses a file watcher feeding a debounce thread, which broadcasts one event per batch of changes over Server-Sent Events.
 

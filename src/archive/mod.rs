@@ -1,9 +1,11 @@
-//! Zip browsing and streamed folder downloads.
+//! Zip browsing and streamed folder downloads (zip, tar and tar.gz).
 //!
 //! [`ZipCache`] parses a zip's central directory once and keeps the result in a small LRU.
 //! Nothing is ever extracted to disk: entries are read straight out of the archive file.
+//! Folder downloads are built on the fly by [`download`] (zip) and [`tarball`] (tar, tar.gz).
 
 pub mod download;
+pub mod tarball;
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};

@@ -123,9 +123,15 @@ describe('qrPath', () => {
 });
 
 describe('downloadHref', () => {
-  it('uses ?download for a file and the zip route for a folder', () => {
+  it('uses ?download for a file and the archive route for a folder', () => {
     expect(downloadHref('/a b/f#1.png', true)).toBe('/a%20b/f%231.png?download');
+    expect(downloadHref('/a b/f#1.png', true, 'tar')).toBe('/a%20b/f%231.png?download');
     expect(downloadHref('/a b/', false)).toBe('/__serv/download?path=/a%20b/');
+    expect(downloadHref('/a b/', false, 'zip')).toBe('/__serv/download?path=/a%20b/');
+    expect(downloadHref('/a b/', false, 'tar')).toBe('/__serv/download?path=/a%20b/&format=tar');
+    expect(downloadHref('/a b/', false, 'tar.gz')).toBe(
+      '/__serv/download?path=/a%20b/&format=tar.gz',
+    );
   });
 });
 
@@ -188,17 +194,74 @@ describe('ShareMenu', () => {
     expect(toastItems().map((t) => t.message)).toContain('Link copied');
   });
 
-  it('links the download button to the folder zip or the file', () => {
-    go('/pics/2024/');
-    render(() => <ShareMenu />);
-    expect(screen.getByLabelText('Download folder')).toHaveAttribute(
-      'href',
-      '/__serv/download?path=/pics/2024/',
-    );
-    go('/pics/a b.png?view');
-    expect(screen.getByLabelText('Download file')).toHaveAttribute(
-      'href',
-      '/pics/a%20b.png?download',
-    );
+  describe('download', () => {
+    const openMenu = () => {
+      fireEvent.click(screen.getByLabelText('Download folder'));
+      flush();
+    };
+
+    it('offers a folder download as a button that opens a format menu', () => {
+      go('/pics/2024/');
+      render(() => <ShareMenu />);
+      const btn = screen.getByLabelText('Download folder');
+      expect(btn.tagName.toLowerCase()).toBe('button');
+      expect(btn).not.toHaveAttribute('href');
+      expect(btn).toHaveAttribute('aria-expanded', 'false');
+      expect(screen.queryByRole('menu')).toBeNull();
+      openMenu();
+      expect(btn).toHaveAttribute('aria-expanded', 'true');
+      const menu = screen.getByRole('menu', { name: 'Download folder' });
+      expect(menu).toHaveTextContent('Download as');
+      const items = screen.getAllByRole('menuitem');
+      expect(items.map((a) => a.getAttribute('href'))).toEqual([
+        '/__serv/download?path=/pics/2024/',
+        '/__serv/download?path=/pics/2024/&format=tar',
+        '/__serv/download?path=/pics/2024/&format=tar.gz',
+      ]);
+      expect(items.map((a) => a.textContent)).toEqual(['Zip.zip', 'Tar.tar', 'Gzipped tar.tar.gz']);
+      for (const a of items) expect(a).toHaveAttribute('download');
+    });
+
+    it('closes on Escape, returning focus to the button', () => {
+      go('/pics/');
+      render(() => <ShareMenu />);
+      openMenu();
+      expect(screen.getByRole('menu')).toBeInTheDocument();
+      fireEvent.keyDown(document, { key: 'Escape' });
+      flush();
+      expect(screen.queryByRole('menu')).toBeNull();
+      expect(screen.getByLabelText('Download folder')).toHaveFocus();
+    });
+
+    it('closes on an outside pointer-down', () => {
+      go('/pics/');
+      render(() => <ShareMenu />);
+      openMenu();
+      fireEvent.pointerDown(document.body);
+      flush();
+      expect(screen.queryByRole('menu')).toBeNull();
+    });
+
+    it('closes when an item is clicked', () => {
+      go('/pics/');
+      render(() => <ShareMenu />);
+      openMenu();
+      const tar = screen.getByRole('menuitem', { name: /^Tar\b/ });
+      // jsdom does not navigate on anchor clicks with a download attribute; the click still bubbles.
+      tar.addEventListener('click', (e) => e.preventDefault());
+      fireEvent.click(tar);
+      flush();
+      expect(screen.queryByRole('menu')).toBeNull();
+      expect(screen.getByLabelText('Download folder')).toHaveFocus();
+    });
+
+    it('keeps a direct link in a file view', () => {
+      go('/pics/a b.png?view');
+      render(() => <ShareMenu />);
+      const link = screen.getByLabelText('Download file');
+      expect(link).toHaveAttribute('href', '/pics/a%20b.png?download');
+      expect(screen.queryByLabelText('Download folder')).toBeNull();
+      expect(screen.queryByRole('menu')).toBeNull();
+    });
   });
 });

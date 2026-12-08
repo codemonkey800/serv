@@ -103,6 +103,9 @@ export interface ZipListing {
   entries: ZipEntry[];
 }
 
+/** The archive formats of a folder download. */
+export type ArchiveFormat = 'zip' | 'tar' | 'tar.gz';
+
 export type ApiErrorCode =
   | 'bad_request'
   | 'forbidden'

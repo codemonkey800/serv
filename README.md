@@ -58,7 +58,7 @@ There are plenty of good static file servers. serv is for when you want to *look
 | In-browser viewers | ✅ 12 kinds | — | README only | Plain-text editor | — |
 | Search | Fuzzy, recursive | — | Name filter, one folder | Recursive name match | — |
 | Upload, rename, delete | ✅ | — | Upload, new folder, delete | ✅ | — |
-| Download a folder | Zip | — | Tar or zip | Zip | — |
+| Download a folder | Zip, tar or tar.gz | — | Tar or zip | Zip | — |
 | Live reload | ✅ | — | — | — | — |
 | SPA and proxy fallback | Both | Proxy | SPA | SPA | — |
 | Precompressed `.gz`/`.br` files | ✅ | ✅ | — | — | — |
@@ -166,7 +166,7 @@ When you don't give a port, serv tries 8080 and then each port up to 8100. If yo
 
 ### File browser
 
-Folders open in a browser with list and grid views. Grid view shows thumbnails for images, and for videos when ffmpeg is available. You can sort by name, size, date or kind, filter by kind, show hidden files, and download any folder as a zip. Rows are virtualized, so folders with tens of thousands of entries scroll smoothly.
+Folders open in a browser with list and grid views. Grid view shows thumbnails for images, and for videos when ffmpeg is available. You can sort by name, size, date or kind, filter by kind, show hidden files, and download any folder as a zip, a tar or a gzipped tar. Rows are virtualized, so folders with tens of thousands of entries scroll smoothly.
 
 ![serv's file browser in list view with the dark theme](docs/images/browser-list-dark.png)
 
@@ -266,6 +266,7 @@ The web UI talks to serv through a small JSON API under `/__serv/`. You can use 
 ```sh
 curl -H 'Accept: application/json' http://127.0.0.1:8080/
 curl 'http://127.0.0.1:8080/__serv/api/search?q=invoice'
+curl 'http://127.0.0.1:8080/__serv/download?path=/photos/&format=tar.gz' | tar xz
 ```
 
 ## Usage

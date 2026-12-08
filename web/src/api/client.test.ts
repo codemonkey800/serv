@@ -132,6 +132,9 @@ describe('requests', () => {
     expect(thumbUrl('/p.jpg', 256)).toBe('/__serv/thumb?path=/p.jpg&size=256');
     expect(vttUrl('/s.srt')).toBe('/__serv/vtt?path=/s.srt');
     expect(downloadUrl('/d/')).toBe('/__serv/download?path=/d/');
+    expect(downloadUrl('/d/', 'zip')).toBe('/__serv/download?path=/d/');
+    expect(downloadUrl('/d/', 'tar')).toBe('/__serv/download?path=/d/&format=tar');
+    expect(downloadUrl('/d/', 'tar.gz')).toBe('/__serv/download?path=/d/&format=tar.gz');
   });
 
   describe('fileHash', () => {

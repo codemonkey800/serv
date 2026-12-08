@@ -1,8 +1,9 @@
-import { Show } from '@solidjs/web';
+import { For, Show } from '@solidjs/web';
 import { createSignal, onCleanup } from 'solid-js';
 import { create as createQr } from 'qrcode';
 import { downloadUrl } from '../api/client';
 import { currentInfo } from '../api/info';
+import type { ArchiveFormat } from '../api/types';
 import { mode, path, rawUrl } from '../app/router';
 import { Icon } from '../lib/icons';
 import { toast } from '../lib/toast';
@@ -90,12 +91,82 @@ export function qrPath(text: string): { size: number; d: string } {
   return { size: n, d };
 }
 
-/** Where the header's download button points: `?download` for a file, a zip for a folder. */
-export function downloadHref(p: string, isFile: boolean): string {
-  return isFile ? rawUrl(p) + '?download' : downloadUrl(p);
+/** Where a download link points: `?download` for a file, an archive (zip by default) for a folder. */
+export function downloadHref(p: string, isFile: boolean, format?: ArchiveFormat): string {
+  return isFile ? rawUrl(p) + '?download' : downloadUrl(p, format);
 }
 
 // ---- component ----
+
+const FORMATS: { label: string; ext: string; format?: ArchiveFormat }[] = [
+  { label: 'Zip', ext: '.zip' },
+  { label: 'Tar', ext: '.tar', format: 'tar' },
+  { label: 'Gzipped tar', ext: '.tar.gz', format: 'tar.gz' },
+];
+
+/** The header's folder download: a button opening a menu of archive formats. */
+function FolderDownload() {
+  const [open, setOpen] = createSignal(false);
+  let root: HTMLDivElement | undefined;
+  let trigger: HTMLButtonElement | undefined;
+
+  const close = (refocus = false) => {
+    setOpen(false);
+    if (refocus) trigger?.focus();
+  };
+  const onDocPointer = (e: PointerEvent) => {
+    if (open() && root && !root.contains(e.target as Node)) close();
+  };
+  const onDocKey = (e: KeyboardEvent) => {
+    if (open() && e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      close(true);
+    }
+  };
+  document.addEventListener('pointerdown', onDocPointer);
+  document.addEventListener('keydown', onDocKey, true);
+  onCleanup(() => {
+    document.removeEventListener('pointerdown', onDocPointer);
+    document.removeEventListener('keydown', onDocKey, true);
+  });
+
+  return (
+    <div class="pop" ref={root}>
+      <button
+        ref={trigger}
+        class="ibtn lbl"
+        aria-haspopup="menu"
+        aria-expanded={open() ? 'true' : 'false'}
+        aria-label="Download folder"
+        title="Download this folder"
+        onClick={() => setOpen(!open())}
+      >
+        <Icon name="download" />
+        <span class="hide-sm dl-lbl">Download folder</span>
+      </button>
+      <Show when={open()}>
+        <div class="menu" role="menu" aria-label="Download folder">
+          <div class="mhead">Download as</div>
+          <For each={FORMATS}>
+            {(f) => (
+              <a
+                class="mi"
+                role="menuitem"
+                href={downloadHref(path(), false, f.format)}
+                download=""
+                onClick={() => close(true)}
+              >
+                {f.label}
+                <small>{f.ext}</small>
+              </a>
+            )}
+          </For>
+        </div>
+      </Show>
+    </div>
+  );
+}
 
 function QrCode(props: { text: string }) {
   const qr = () => qrPath(props.text);
@@ -192,16 +263,18 @@ export function ShareMenu() {
           </div>
         </Show>
       </div>
-      <a
-        class="ibtn lbl"
-        href={downloadHref(path(), isFile())}
-        download=""
-        aria-label={isFile() ? 'Download file' : 'Download folder'}
-        title={isFile() ? 'Download this file' : 'Download this folder as a .zip'}
-      >
-        <Icon name="download" />
-        <span class="hide-sm dl-lbl">{isFile() ? 'Download' : 'Download folder'}</span>
-      </a>
+      <Show when={isFile()} fallback={<FolderDownload />}>
+        <a
+          class="ibtn lbl"
+          href={downloadHref(path(), true)}
+          download=""
+          aria-label="Download file"
+          title="Download this file"
+        >
+          <Icon name="download" />
+          <span class="hide-sm dl-lbl">Download</span>
+        </a>
+      </Show>
     </>
   );
 }

@@ -84,7 +84,7 @@ GET  /__serv/api/zip/list?path=&prefix=   {prefix, entries:[{name, entry, isDir,
 GET  /__serv/zip/entry?path=&entry=  raw decompressed entry bytes
 GET  /__serv/thumb?path=&size=128|256|512   image/jpeg or image/png; 404 = no thumbnail
 GET  /__serv/vtt?path=               text/vtt (converts .srt)
-GET  /__serv/download?path=          streamed application/zip of a folder
+GET  /__serv/download?path=&format=zip|tar|tar.gz   a folder as a streamed zip, tar or tar.gz
 PUT  /__serv/api/fs/upload?path=<dir>&name=<rel name>&overwrite=1   raw body -> Entry
 POST /__serv/api/fs/mkdir   {path, name}         -> Entry
 POST /__serv/api/fs/rename  {path, newName}      -> Entry
@@ -134,9 +134,29 @@ method returns 405 with code `bad_request`.
 - **thumb**: any other `size` gives 400. With `--no-thumbs`, every request gets 404.
   Responses carry an `ETag` and `Cache-Control: private, max-age=86400`; a matching
   `If-None-Match` gets 304.
-- **download**: `path` must be a folder. `Content-Disposition: attachment;
-  filename="<dir>.zip"`, plus `filename*` for non-ASCII names. No Content-Length, and
-  `Cache-Control: no-store`.
+- **download**:
+  - `path` must be a folder.
+  - `format` defaults to `zip`. It is `zip`, `tar` or `tar.gz`, in lowercase. Any other value,
+    including an empty one, gives 400 `bad_request`.
+  - Each format has its own `Content-Type` and file name. `<dir>` is the folder's name, or the
+    root folder's name for `/`.
+
+    | `format` | `Content-Type` | File name | Layout |
+    | --- | --- | --- | --- |
+    | `zip` (default) | `application/zip` | `<dir>.zip` | flat: `a.txt`, `sub/b.bin` |
+    | `tar` | `application/x-tar` | `<dir>.tar` | under one folder: `<dir>/a.txt` |
+    | `tar.gz` | `application/gzip` | `<dir>.tar.gz` | the same tar, gzipped |
+
+  - The response is `Content-Disposition: attachment`, with `filename*` added for non-ASCII
+    names. There is no `Content-Length`. `Cache-Control` is `no-store`. The body is never
+    compressed in transit, so there is no `Content-Encoding`.
+  - A tar keeps the read, write and execute bits and modification times, and drops setuid,
+    setgid and sticky. Owner ids are 0 and owner names are
+    empty. Symlinks are followed and stored as regular files and folders, never as links.
+    The tar skips the same things as the zip: dotfiles (with `--no-dotfiles`) and links
+    leaving the root (without `--follow-external-symlinks`).
+  - A file that changes size while it is read is cut, or padded with zeros, to the size in its
+    header. A read error mid-file ends the stream early, so the client sees a failed download.
 - **livereload**: both routes return 404 `not_found` without `--live-reload`. Changes are
   debounced for 100 ms into one event. The event is `css` when every changed file is a
   `.css`, else `reload`. Upload temp files are ignored. With `--live-reload`, served HTML
