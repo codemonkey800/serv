@@ -1864,7 +1864,10 @@ async fn a_single_switch_keeps_every_write_guard() {
         let mut failures = Vec::new();
         let mut paths = traversal_payloads(&fx.outer);
         // Renaming or deleting a link itself is fine, so those routes get paths *through* links.
-        let through: &[&str] = if matches!(op, "upload" | "mkdir") {
+        // The fixture links are Unix-only; elsewhere those paths don't exist, so skip them.
+        let through: &[&str] = if !cfg!(unix) {
+            &[]
+        } else if matches!(op, "upload" | "mkdir") {
             &["/esc_dir/", "/sub/up/"]
         } else {
             &[
@@ -1886,7 +1889,14 @@ async fn a_single_switch_keeps_every_write_guard() {
             }
         }
         if op == "upload" {
-            for n in ["../pwn", "/abs", "esc_dir/pwn", "esc_file"] {
+            // `esc_dir/pwn` and `esc_file` go through fixture symlinks that only exist on Unix;
+            // elsewhere they are ordinary uploads, not attacks.
+            let names: &[&str] = if cfg!(unix) {
+                &["../pwn", "/abs", "esc_dir/pwn", "esc_file"]
+            } else {
+                &["../pwn", "/abs"]
+            };
+            for n in names {
                 let res = upload(&fx, "/", n, true).await;
                 if !(400..500).contains(&res.status) {
                     failures.push(format!("upload name={n}: status {}", res.status));
