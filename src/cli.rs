@@ -3,7 +3,12 @@
 //! Every flag also reads a `SERV_*` environment variable: `SERV_` plus the arg id upper-cased
 //! (`--follow-external-symlinks` is `SERV_FOLLOW_EXTERNAL_SYMLINKS`). Give each new flag an
 //! explicit `env = "SERV_…"`; a test fails when one is missing or misnamed.
+//!
+//! Every flag also has a key in the config file (`--config FILE`). Give each new flag one line in
+//! the `keys!` list in `src/config_file.rs`, named after its field; a test fails when it is
+//! missing. Precedence is flags, then env vars, then the file, then the defaults.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -13,6 +18,7 @@ use clap::error::ErrorKind;
 use clap::parser::ValueSource;
 use clap::{Arg, ArgAction, ArgMatches, Command, CommandFactory, FromArgMatches, Parser};
 
+use crate::config_file::{self, LoadError};
 use crate::prefix::PathPrefix;
 
 #[derive(Debug, Clone, Parser)]
@@ -194,6 +200,10 @@ pub struct Cli {
     #[arg(long, env = "SERV_NO_QR")]
     pub no_qr: bool,
 
+    /// Read settings from a TOML config file. Flags and environment variables override it.
+    #[arg(long, value_name = "FILE", env = "SERV_CONFIG")]
+    pub config: Option<PathBuf>,
+
     /// Print version.
     #[arg(short = 'v', long, action = ArgAction::Version)]
     pub version: Option<bool>,
@@ -237,14 +247,40 @@ impl Cli {
         let args = join_open_path(args.into_iter().map(Into::into).collect());
         let mut matches = Cli::command().try_get_matches_from(args)?;
         reject_empty_credentials(&matches)?;
+        let explicit = explicit_ids(&matches);
         let auth_from_env = matches.value_source("auth") == Some(ValueSource::EnvVariable);
         let mut cli = <Cli as FromArgMatches>::from_arg_matches_mut(&mut matches)
             .map_err(|e| e.format(&mut Cli::command()))?;
         if auth_from_env {
             cli.auth = split_env_auth(&cli.auth);
         }
+        if let Some(path) = cli.config.clone() {
+            let file = config_file::load(&path).map_err(|e| {
+                let kind = match e {
+                    LoadError::Read { .. } => ErrorKind::Io,
+                    LoadError::Parse { .. } => ErrorKind::InvalidValue,
+                };
+                Cli::command().error(kind, e)
+            })?;
+            file.apply(&mut cli, |id| explicit.contains(id));
+        }
         Ok(cli)
     }
+}
+
+/// The ids of the args given as a flag or through their env var. The config file only fills in
+/// the rest, so flags beat env vars and env vars beat the file.
+fn explicit_ids(matches: &ArgMatches) -> HashSet<String> {
+    matches
+        .ids()
+        .filter(|id| {
+            matches!(
+                matches.value_source(id.as_str()),
+                Some(ValueSource::CommandLine | ValueSource::EnvVariable)
+            )
+        })
+        .map(|id| id.as_str().to_owned())
+        .collect()
 }
 
 /// `SERV_AUTH` holds one `USER:PASS` per line (`\n` or `\r\n`), so several users fit in one
