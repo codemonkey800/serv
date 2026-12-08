@@ -1,4 +1,6 @@
 import { createSignal } from 'solid-js';
+import { encodePath } from '../api/client';
+import { isServUrl, prefix, stripPrefix, withPrefix } from './prefix';
 
 export type Mode = 'browse' | 'view';
 
@@ -30,7 +32,7 @@ export function parseLocation(pathname: string, search: string, hash: string): R
   };
 }
 
-const read = (): Route => parseLocation(location.pathname, location.search, location.hash);
+const read = (): Route => parseLocation(stripPrefix(location.pathname), location.search, location.hash);
 
 const initial = read();
 const [path, setPath] = createSignal(initial.path);
@@ -69,10 +71,12 @@ export function navigate(url: string, opts: { replace?: boolean } = {}) {
 
 // ---- URL helpers ----
 
-/** Encodes each segment of a root-relative path, so `#`, `?`, spaces and unicode are safe. */
+/**
+ * URL of a root-relative path, under the path prefix. Each segment is encoded, so `#`, `?`,
+ * spaces and unicode are safe.
+ */
 export function rawUrl(p: string): string {
-  const abs = p.startsWith('/') ? p : '/' + p;
-  return abs.split('/').map(encodeURIComponent).join('/');
+  return withPrefix(encodePath(p));
 }
 
 /** Viewer URL for a file, or for an entry inside an archive. */
@@ -97,7 +101,9 @@ function shouldIntercept(e: MouseEvent, a: HTMLAnchorElement): boolean {
   const u = new URL(a.href, location.href);
   if (u.origin !== location.origin) return false;
   // Internal routes (assets, thumbs, downloads, ...) are real requests.
-  return !u.pathname.startsWith('/__serv/');
+  if (isServUrl(u.pathname)) return false;
+  // Outside the prefix the path isn't ours: another app on the same origin, so let the browser go.
+  return !prefix() || stripPrefix(u.pathname) !== u.pathname;
 }
 
 function onClick(e: MouseEvent) {

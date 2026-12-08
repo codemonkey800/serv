@@ -13,13 +13,20 @@ use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::broadcast;
 
 use crate::config::Config;
+use crate::prefix::PathPrefix;
 use crate::state::AppState;
 
 /// How long the watcher waits for quiet before publishing a batch.
 pub const DEBOUNCE: Duration = Duration::from_millis(100);
 
-/// The tag inserted into served HTML.
-pub const SCRIPT_TAG: &str = r#"<script src="/__serv/livereload.js"></script>"#;
+/// The tag inserted into served HTML. The script URL carries the path prefix, and the script
+/// finds its event stream from that URL.
+pub fn script_tag(prefix: &PathPrefix) -> String {
+    format!(
+        r#"<script src="{}"></script>"#,
+        prefix.join("/__serv/livereload.js")
+    )
+}
 
 /// One published change.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,18 +176,19 @@ pub fn maybe_inject(s: &AppState, html: Bytes) -> Option<Bytes> {
     if !s.config.live_reload {
         return None;
     }
-    Some(inject(&html))
+    Some(inject(&html, &s.config.path_prefix))
 }
 
-/// Inserts [`SCRIPT_TAG`] before the last `</body>`, else the last `</html>`, else at the end.
+/// Inserts [`script_tag`] before the last `</body>`, else the last `</html>`, else at the end.
 /// Matching is ASCII case-insensitive.
-pub fn inject(html: &[u8]) -> Bytes {
+pub fn inject(html: &[u8], prefix: &PathPrefix) -> Bytes {
+    let tag = script_tag(prefix);
     let at = rfind_ci(html, b"</body>")
         .or_else(|| rfind_ci(html, b"</html>"))
         .unwrap_or(html.len());
-    let mut out = Vec::with_capacity(html.len() + SCRIPT_TAG.len());
+    let mut out = Vec::with_capacity(html.len() + tag.len());
     out.extend_from_slice(&html[..at]);
-    out.extend_from_slice(SCRIPT_TAG.as_bytes());
+    out.extend_from_slice(tag.as_bytes());
     out.extend_from_slice(&html[at..]);
     Bytes::from(out)
 }

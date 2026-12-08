@@ -294,6 +294,30 @@ async fn subtitles_skip_dotfiles_when_disabled() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+#[tokio::test]
+async fn subtitle_src_carries_the_path_prefix() {
+    let prefix = serv::prefix::PathPrefix::parse("/files").unwrap();
+    let s = spawn(move |c| c.path_prefix = prefix).await;
+    s.write("v/a.mp4", b"video");
+    s.write("v/a.vtt", b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nhi\n");
+    s.write("v/a.en.srt", b"1\n00:00:01,000 --> 00:00:02,000\nhi\n");
+    let (status, body) = json_of(&s, "/files/__serv/api/subtitles?path=/v/a.mp4").await;
+    assert_eq!(status, StatusCode::OK);
+    let tracks = body["tracks"].as_array().expect("tracks");
+    assert_eq!(tracks.len(), 2);
+    let by_path = |p: &str| tracks.iter().find(|t| t["path"] == p).expect(p);
+    assert_eq!(by_path("/v/a.vtt")["src"], "/files/v/a.vtt");
+    assert_eq!(
+        by_path("/v/a.en.srt")["src"],
+        "/files/__serv/vtt?path=/v/a.en.srt"
+    );
+    for t in tracks {
+        let src = t["src"].as_str().unwrap();
+        let res = s.get(src).await;
+        assert_eq!(res.status(), StatusCode::OK, "{src}");
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // vtt
 // ---------------------------------------------------------------------------------------------

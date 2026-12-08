@@ -9,6 +9,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use percent_encoding::percent_decode_str;
 
+use crate::prefix::PathPrefix;
 use crate::safe_path;
 use crate::state::AppState;
 
@@ -58,7 +59,7 @@ pub async fn handle(State(s): State<AppState>, req: Request) -> Response {
         Err(res) => return res,
     };
     if resolved.is_dir() {
-        return redirect_to_ui(&resolved.rel);
+        return redirect_to_ui(&s.config.path_prefix, &resolved.rel);
     }
     let head = method == Method::HEAD;
     let headers: &HeaderMap = req.headers();
@@ -114,13 +115,15 @@ fn has_probe_segment(path: &str) -> bool {
         .any(is_probe_name)
 }
 
-/// 302 to the same folder in the web UI. `rel` is the decoded root-relative path.
-fn redirect_to_ui(rel: &str) -> Response {
-    let mut location = String::from("/");
+/// 302 to the same folder in the web UI, under the path prefix. `rel` is the decoded
+/// root-relative path.
+fn redirect_to_ui(prefix: &PathPrefix, rel: &str) -> Response {
+    let mut path = String::from("/");
     for seg in rel.split('/').filter(|s| !s.is_empty()) {
-        location.push_str(&xml::encode_segment(seg));
-        location.push('/');
+        path.push_str(&xml::encode_segment(seg));
+        path.push('/');
     }
+    let location = prefix.join(&path);
     let mut res = StatusCode::FOUND.into_response();
     if let Ok(v) = HeaderValue::from_str(&location) {
         res.headers_mut().insert(header::LOCATION, v);

@@ -2,6 +2,7 @@ import { For, Show } from '@solidjs/web';
 import { createEffect, createSignal, onCleanup, runWithOwner } from 'solid-js';
 import { meta as fetchMeta } from '../../api/client';
 import type { Entry } from '../../api/types';
+import { isServUrl } from '../../app/prefix';
 import { entry as zipEntryParam, navigate, path, viewUrl } from '../../app/router';
 import { isAbort } from '../../api/error';
 import { useShortcut } from '../../lib/keys';
@@ -290,7 +291,7 @@ function ZoomImage(props: ViewerProps) {
         return;
       }
       // Zip entries and other /__serv/ sources have no meta route.
-      if (src.startsWith('/__serv/')) {
+      if (isServUrl(src)) {
         metaCache.set(src, { status: 'none' });
         setMeta({ src, st: { status: 'none' } });
         return;

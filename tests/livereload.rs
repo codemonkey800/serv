@@ -5,10 +5,11 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use reqwest::StatusCode;
-use serv::livereload::{SCRIPT_TAG, inject, maybe_inject};
+use serv::livereload::{inject, maybe_inject, script_tag};
+use serv::prefix::PathPrefix;
 use serv::state::AppState;
 
-const TAG: &str = SCRIPT_TAG;
+const TAG: &str = r#"<script src="/__serv/livereload.js"></script>"#;
 
 fn state(live: bool) -> (AppState, tempfile::TempDir) {
     let root = tempfile::tempdir().unwrap();
@@ -20,7 +21,7 @@ fn state(live: bool) -> (AppState, tempfile::TempDir) {
 }
 
 fn inj(html: &str) -> String {
-    String::from_utf8(inject(html.as_bytes()).to_vec()).unwrap()
+    String::from_utf8(inject(html.as_bytes(), &PathPrefix::default()).to_vec()).unwrap()
 }
 
 #[test]
@@ -117,9 +118,69 @@ async fn script_is_served_no_cache() {
             .contains("javascript")
     );
     let js = res.text().await.unwrap();
-    assert!(js.contains("new EventSource('/__serv/livereload')"));
+    assert!(js.contains("new URL('livereload', src)"));
+    assert!(js.contains("document.currentScript?.src"));
     assert!(js.contains("location.reload()"));
     assert!(js.contains("stylesheet"));
+}
+
+#[test]
+fn script_tag_carries_the_prefix() {
+    let p = PathPrefix::parse("/files").unwrap();
+    assert_eq!(
+        script_tag(&p),
+        r#"<script src="/files/__serv/livereload.js"></script>"#
+    );
+    assert_eq!(script_tag(&PathPrefix::default()), TAG);
+}
+
+#[tokio::test]
+async fn prefixed_html_is_injected_with_matching_length() {
+    let s = common::spawn(|c| {
+        c.live_reload = true;
+        c.path_prefix = PathPrefix::parse("/files").unwrap();
+    })
+    .await;
+    s.write("index.html", b"<html><body><h1>x</h1></body></html>");
+    let tag = r#"<script src="/files/__serv/livereload.js"></script>"#;
+    let res = s.get("/files/index.html").await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let len: usize = res.headers()["content-length"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let body = res.text().await.unwrap();
+    assert_eq!(body, format!("<html><body><h1>x</h1>{tag}</body></html>"));
+    assert_eq!(len, body.len());
+}
+
+#[tokio::test]
+async fn prefixed_script_and_stream_are_served() {
+    let s = common::spawn(|c| {
+        c.live_reload = true;
+        c.path_prefix = PathPrefix::parse("/files").unwrap();
+    })
+    .await;
+    let res = s.get("/files/__serv/livereload.js").await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let js = res.text().await.unwrap();
+    // The root URL is only the fallback when there is no script URL to resolve against.
+    assert!(js.contains("new URL('livereload', src)"), "{js}");
+    assert!(js.contains("document.currentScript"));
+    let res = s.get("/files/__serv/livereload").await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(
+        res.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/event-stream")
+    );
+    // Outside the prefix there is nothing.
+    assert_eq!(
+        s.get("/__serv/livereload.js").await.status(),
+        StatusCode::NOT_FOUND
+    );
 }
 
 /// Reads `(event, data)` pairs off an open SSE response.

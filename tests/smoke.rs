@@ -1,6 +1,7 @@
 mod common;
 
 use serde_json::Value;
+use serv::prefix::PathPrefix;
 
 #[tokio::test]
 async fn info_route_answers_json() {
@@ -49,4 +50,13 @@ async fn harness_writes_files_under_the_root() {
     srv.mkdir("empty/dir");
     assert_eq!(std::fs::read(srv.path("/a/b/c.txt")).unwrap(), b"hi");
     assert!(srv.path("empty/dir").is_dir());
+}
+
+#[tokio::test]
+async fn info_under_a_prefix_has_no_lan_urls_on_a_loopback_bind() {
+    let srv = common::spawn(|c| c.path_prefix = PathPrefix::parse("/files").unwrap()).await;
+    let res = srv.get("/files/__serv/api/info").await;
+    assert_eq!(res.status(), 200);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["lanUrls"], serde_json::json!([]));
 }

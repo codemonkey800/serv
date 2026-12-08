@@ -3,6 +3,7 @@ import { createSignal, onCleanup } from 'solid-js';
 import { observeElementRect } from '@tanstack/virtual-core';
 import { currentInfo } from '../api/info';
 import type { Entry } from '../api/types';
+import { isServUrl } from '../app/prefix';
 import { browseUrl, viewUrl } from '../app/router';
 import { formatRelativeTime, formatSize } from '../lib/format';
 import { KindIcon } from '../lib/icons';
@@ -61,7 +62,7 @@ function Thumb(props: { entry: Entry; height: number }) {
           <img
             src={s()}
             alt=""
-            class={/^\/__serv\//.test(s()) ? undefined : 'raw'}
+            class={isServUrl(s()) ? undefined : 'raw'}
             loading="lazy"
             decoding="async"
             draggable={false}

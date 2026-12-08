@@ -310,6 +310,8 @@ curl 'http://127.0.0.1:8080/__serv/download?path=/photos/&format=tar.gz' | tar x
 
 When a path matches nothing, serv tries these in order: the `--spa` file, the `-P` proxy, a root `404.html`, and then its own 404 page. serv's own login isn't forwarded to the proxy; see [Logins](#logins).
 
+With `--path-prefix /files`, every URL above lives under that prefix (`/files/a/photo.jpg`, `/files/dav/`) and anything outside it is a 404. See [Behind a reverse proxy](#behind-a-reverse-proxy).
+
 ### More examples
 
 ```sh
@@ -360,6 +362,7 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `--live-reload`                   | Reload open pages when files change | `SERV_LIVE_RELOAD` |
 | `--write`                         | Write mode: upload, new folder, rename, delete | `SERV_WRITE` |
 | `--webdav`                        | Serve the folder over read-only WebDAV at `/dav/` | `SERV_WEBDAV` |
+| `--path-prefix <PREFIX>`          | Serve everything under this URL prefix, like `/files` | `SERV_PATH_PREFIX` |
 | `--unsafe-open-write`             | Allow `--write` on a non-loopback address without auth | `SERV_UNSAFE_OPEN_WRITE` |
 | `--max-upload <SIZE>`             | Upload size limit, like `500M` or `2G`. Default unlimited | `SERV_MAX_UPLOAD` |
 | `--follow-external-symlinks`      | Serve symlinks that point outside the root | `SERV_FOLLOW_EXTERNAL_SYMLINKS` |
@@ -411,6 +414,51 @@ SERV_PASSWORD=secret
 ```
 
 </details>
+
+### Behind a reverse proxy
+
+`--path-prefix` lets serv live at a subpath, such as `https://example.com/files/`. Bind serv to loopback and let the proxy handle TLS:
+
+```sh
+serv -a 127.0.0.1 --path-prefix /files ~/share
+```
+
+serv serves everything under `/files/` and answers 404 to any other path. That covers files, the web UI and its assets, the JSON API, `--webdav`, live reload, thumbnails, search, archives, redirects and the banner URLs. `files`, `/files` and `/files/` all mean the same prefix, and nested prefixes like `/a/b` work. Each segment may use only letters, digits, `-`, `.`, `_` and `~`. Matching is byte-exact and case-sensitive, so a request that percent-encodes part of the prefix (`/%7Efiles/`) is a 404. A bare `/files` redirects to `/files/`.
+
+**Don't strip the prefix at the proxy.** serv expects to receive `/files/a.txt` and removes `/files` itself. That is also why serv works the same with or without the proxy in front.
+
+**nginx:**
+
+```nginx
+location /files/ {
+    proxy_pass http://127.0.0.1:8080;   # no path after the port, so the prefix is kept
+    proxy_set_header Host $http_host;   # serv sees the host the browser used
+    proxy_http_version 1.1;
+    proxy_buffering off;                # live reload and streamed zip downloads
+    proxy_request_buffering off;        # uploads stream through
+    client_max_body_size 0;             # or match --max-upload
+}
+```
+
+**Caddy:**
+
+```caddyfile
+example.com {
+    redir /files /files/
+    reverse_proxy /files/* 127.0.0.1:8080
+}
+```
+
+Don't use `handle_path /files/*` in Caddy, or `proxy_pass http://127.0.0.1:8080/;` in nginx. Both strip the prefix, and every link and redirect will point at the wrong place.
+
+Things to know:
+
+- **WebDAV moves.** With `--webdav` the mount is at `https://example.com/files/dav/`.
+- **Write mode needs the `Host` header and auth.** serv checks the `Host` header of every write. Pass the original one on (`$http_host` in nginx; Caddy already does). Behind a proxy the host is a domain name, not an IP or `localhost`, so write mode also needs `--username` and `--password`.
+- **Your own pages need relative links.** serv doesn't rewrite HTML it serves. A page with `<link href="/style.css">` asks for `/style.css` outside the prefix. Use `style.css` or `../style.css`.
+- **`robots.txt` is at `/files/robots.txt`.** Crawlers only read the host's root, so set the site's `robots.txt` at the proxy. `-r` isn't useful here.
+- **`-P` proxy fallback.** The upstream sees the path inside the prefix (`/api/x`, not `/files/api/x`) plus an `X-Forwarded-Prefix: /files` header, and any `X-Forwarded-Prefix` the client sent is dropped. serv doesn't rewrite the upstream's responses, so a redirect like `Location: /login` points outside the prefix. The upstream has to honour `X-Forwarded-Prefix` or redirect with relative URLs.
+- **Paths in the JSON API don't change.** They stay root-relative. Only URLs that serv writes, like redirects, WebDAV hrefs and the live reload script, carry the prefix. See [`docs/api.md`](docs/api.md).
 
 ### Keyboard shortcuts
 
@@ -491,11 +539,11 @@ SERV_PASSWORD=secret
 serv is built for your own machine and your local network. Keep these in mind before you share it more widely:
 
 - **It listens on every interface by default.** The default address is `0.0.0.0`, so anyone on your network can browse the folder. Use `-a 127.0.0.1` to keep it local.
-- **It isn't hardened for the public internet.** If you expose it, put it behind a reverse proxy with TLS and turn on basic auth.
+- **It isn't hardened for the public internet.** If you expose it, put it behind a reverse proxy with TLS and turn on basic auth. To serve it at a subpath, see [Behind a reverse proxy](#behind-a-reverse-proxy).
 - **Every login has the same rights.** You can add several users, but there are no per-user or per-folder permissions yet.
 - **A password given as a flag is visible in the process list.** `--auth` and `--password` show up in `ps` for anyone on the machine. Prefer `SERV_AUTH` or `SERV_PASSWORD` where you can.
 - **Write mode can delete files for good.** There is no trash or undo. See [Write mode](#write-mode) for the safety checks.
-- **Basic auth over plain HTTP is clear text.** The password travels unencrypted, which matters most when you mount WebDAV over a network you don't trust. Use `--tls` or a TLS reverse proxy there.
+- **Basic auth over plain HTTP is clear text.** The password travels unencrypted, which matters most when you mount WebDAV over a network you don't trust. Use `--tls` or a [TLS reverse proxy](#behind-a-reverse-proxy) there.
 - **It never transcodes.** Media plays only if your browser can decode it.
 
 Found a security problem? Please report it privately through [GitHub's security advisories](https://github.com/codemonkey800/serv/security/advisories/new) rather than in a public issue.

@@ -3,7 +3,8 @@ import MarkdownIt from 'markdown-it';
 import anchor from 'markdown-it-anchor';
 import footnote from 'markdown-it-footnote';
 import taskLists from 'markdown-it-task-lists';
-import { zipEntryUrl } from '../../api/client';
+import { encodePath, zipEntryUrl } from '../../api/client';
+import { stripPrefix } from '../../app/prefix';
 import { browseUrl, rawUrl, viewUrl } from '../../app/router';
 import { langFor } from '../../lib/highlight';
 
@@ -101,7 +102,7 @@ export interface DocBase {
 /** The base for a viewer's file: a zip entry's `src` names its archive. */
 export function docBase(entryPath: string, src: string): DocBase {
   let archive: string | null = null;
-  if (src.startsWith('/__serv/zip/entry?')) archive = new URLSearchParams(src.slice(src.indexOf('?'))).get('path');
+  if (stripPrefix(src).startsWith('/__serv/zip/entry?')) archive = new URLSearchParams(src.slice(src.indexOf('?'))).get('path');
   const p = entryPath.startsWith('/') ? entryPath : '/' + entryPath;
   return { dir: p.slice(0, p.lastIndexOf('/') + 1), archive };
 }
@@ -122,7 +123,7 @@ export function resolveRef(ref: string, base: DocBase): { path: string; search: 
   if (!r || r.startsWith('#') || r.startsWith('//') || SCHEME.test(r)) return null;
   let u: URL;
   try {
-    u = new URL(r, 'http://doc' + rawUrl(base.dir));
+    u = new URL(r, 'http://doc' + encodePath(base.dir));
   } catch {
     return null;
   }

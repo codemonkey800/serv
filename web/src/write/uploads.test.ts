@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { setPrefixForTest } from '../app/prefix';
 import type { PickedFile } from './drop';
 import { tooLargeMessage, UploadQueue, uploadUrl, xhrSend, type SendRequest, type Transfer } from './uploads';
 
@@ -310,5 +311,14 @@ describe('xhrSend', () => {
     t.abort();
     expect((await t.done).status).toBe(-1);
     expect(uploadUrl('/', 'x', false)).toBe('/__serv/api/fs/upload?path=/&name=x');
+  });
+
+  it('builds the URL under a path prefix with a root-relative path=', () => {
+    setPrefixForTest('/files');
+    try {
+      expect(uploadUrl('/a b/', 'x', true)).toBe('/files/__serv/api/fs/upload?path=/a%20b/&name=x&overwrite=1');
+    } finally {
+      setPrefixForTest(null);
+    }
   });
 });

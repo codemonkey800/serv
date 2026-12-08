@@ -383,3 +383,63 @@ async fn default_404_is_html_page_with_path_and_home_link() {
     let bytes: Bytes = res.bytes().await.unwrap();
     assert!(String::from_utf8_lossy(&bytes).contains("/missing"));
 }
+
+#[tokio::test]
+async fn proxy_under_a_prefix_forwards_the_inner_path_and_the_prefix() {
+    let up = upstream().await;
+    let url = up.url.clone();
+    let srv = spawn(|c| {
+        c.proxy = Some(url);
+        c.path_prefix = serv::prefix::PathPrefix::parse("/files").unwrap();
+    })
+    .await;
+    let res = srv.get("/files/api/x?q=1").await;
+    assert_eq!(res.status(), 201);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["path"], "/api/x");
+    assert_eq!(body["query"], "q=1");
+    assert_eq!(body["headers"]["x-forwarded-prefix"], "/files");
+
+    // Outside the prefix never reaches the upstream.
+    let hits = up.hits.load(Ordering::SeqCst);
+    assert_eq!(srv.get("/api/x").await.status(), 404);
+    assert_eq!(up.hits.load(Ordering::SeqCst), hits);
+}
+
+#[tokio::test]
+async fn proxy_without_a_prefix_sends_no_forwarded_prefix() {
+    let up = upstream().await;
+    let url = up.url.clone();
+    let srv = spawn(|c| c.proxy = Some(url)).await;
+    let body: Value = srv.get("/api/x").await.json().await.unwrap();
+    assert!(body["headers"].get("x-forwarded-prefix").is_none());
+
+    // A client-sent value is dropped, not passed through.
+    let body: Value = srv
+        .client
+        .get(srv.at("/api/x"))
+        .header("x-forwarded-prefix", "/evil")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(body["headers"].get("x-forwarded-prefix").is_none());
+}
+
+#[tokio::test]
+async fn default_404_page_under_a_prefix_shows_the_full_path_and_links_to_the_prefix() {
+    let srv = spawn(|c| c.path_prefix = serv::prefix::PathPrefix::parse("/files").unwrap()).await;
+    let res = srv
+        .client
+        .get(srv.at("/files/missing"))
+        .header("accept", HTML)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 404);
+    let text = res.text().await.unwrap();
+    assert!(text.contains("<code>/files/missing</code>"), "{text}");
+    assert!(text.contains(r#"href="/files/""#), "{text}");
+}

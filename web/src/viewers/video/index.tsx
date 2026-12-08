@@ -2,6 +2,7 @@ import { For, Show } from '@solidjs/web';
 import { createEffect, createMemo, createSignal, onCleanup, untrack } from 'solid-js';
 import { meta as fetchMeta, subtitles as fetchSubtitles } from '../../api/client';
 import type { MetaResponse, SubtitleTrack } from '../../api/types';
+import { isServUrl } from '../../app/prefix';
 import { Icon } from '../../lib/icons';
 import { useShortcut } from '../../lib/keys';
 import Fallback from '../fallback';
@@ -61,7 +62,7 @@ export default function VideoViewer(props: ViewerProps) {
   const probe = document.createElement('video');
 
   // Zip entries and other /__serv/ byte routes have no sidecars or metadata to ask for.
-  const isRaw = () => !props.src.startsWith('/__serv/');
+  const isRaw = () => !isServUrl(props.src);
 
   // ---- metadata and subtitles, per file ----
   const [info, setInfo] = createSignal<MetaResponse | null>(null, { ownedWrite: true });
@@ -76,7 +77,7 @@ export default function VideoViewer(props: ViewerProps) {
       setTracks([]);
       setDefIdx(-1);
       setSel(-1);
-      if (src.startsWith('/__serv/')) return;
+      if (isServUrl(src)) return;
       const path = untrack(() => props.entry.path);
       const ctrl = new AbortController();
       fetchSubtitles(path, ctrl.signal).then(

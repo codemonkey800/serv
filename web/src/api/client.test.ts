@@ -13,9 +13,11 @@ import {
   vttUrl,
   zipEntryUrl,
   zipList,
+  livereloadUrl,
   folderSize,
   meta,
 } from './client';
+import { setPrefixForTest } from '../app/prefix';
 import { ApiError } from './error';
 
 const json = (body: unknown, status = 200) =>
@@ -218,5 +220,33 @@ describe('requests', () => {
     expect(lastInit(f).method).toBe('PUT');
     expect(lastInit(f).body).toBe(body);
     expect((lastInit(f).headers as Record<string, string>)['X-Serv-Write']).toBe('1');
+  });
+});
+
+describe('under a path prefix', () => {
+  afterEach(() => setPrefixForTest(null));
+
+  it('prefixes every /__serv/ URL and leaves path= root-relative', async () => {
+    setPrefixForTest('/files');
+    const f = stubFetch(json({}));
+    await fetchList('/a b/', { hidden: true });
+    expect(lastUrl(f)).toBe('/files/__serv/api/list?path=/a%20b/&hidden=1');
+    await mkdir('/d/', 'n');
+    expect(lastUrl(f)).toBe('/files/__serv/api/fs/mkdir');
+    await upload('/d/', 'a.txt', new Blob(['x']));
+    expect(lastUrl(f)).toBe('/files/__serv/api/fs/upload?path=/d/&name=a.txt');
+    expect(zipEntryUrl('/a.zip', 'x')).toBe('/files/__serv/zip/entry?path=/a.zip&entry=x');
+    expect(thumbUrl('/p.jpg', 128)).toBe('/files/__serv/thumb?path=/p.jpg&size=128');
+    expect(vttUrl('/s.srt')).toBe('/files/__serv/vtt?path=/s.srt');
+    expect(downloadUrl('/d/')).toBe('/files/__serv/download?path=/d/');
+    expect(livereloadUrl()).toBe('/files/__serv/livereload');
+    expect(downloadUrl('/d/', 'tar.gz')).toBe('/files/__serv/download?path=/d/&format=tar.gz');
+  });
+
+  it('puts the prefix in front of the file path for fileHash', async () => {
+    setPrefixForTest('/files');
+    const f = stubFetch(new Response('ab'.repeat(32)));
+    await fileHash('/a b/c.iso');
+    expect(lastUrl(f)).toBe('/files/a%20b/c.iso?hash');
   });
 });

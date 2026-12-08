@@ -1,7 +1,7 @@
 # serv HTTP API
 
 This is the contract between the server and the web UI. Every route, query parameter and JSON
-field is listed here. All internal routes live under `/__serv/`; every other path serves files, except `/dav/` with `--webdav`, which is [WebDAV](#webdav).
+field is listed here. All internal routes live under `/__serv/`; every other path serves files, except `/dav/` with `--webdav`, which is [WebDAV](#webdav). Every route here is shown at the root. With `--path-prefix /files`, each one moves under it: `/files/__serv/api/info`, `/files/dav/`.
 
 ## Conventions
 
@@ -10,6 +10,16 @@ field is listed here. All internal routes live under `/__serv/`; every other pat
   responses (Entry, Listing, search results) are plain, not encoded; encode them before
   putting them in a URL. The exception is `subtitles`, whose `path` and `src` are already
   URL-encoded so `src` can be used as is.
+- **Path prefix**: with `--path-prefix /files`, serv handles only paths under `/files/` and
+  strips the prefix before routing, so every other rule here applies to the rest of the path.
+  Paths in JSON, `path=` values and request bodies stay root-relative, with no prefix.
+  URLs that serv writes carry it, because clients use them as they are: `Location` and
+  `Content-Location` headers, WebDAV `href`s, `subtitles[].src`, `info.lanUrls` (each ends in
+  `{prefix}/`), the live reload `<script>` tag, and the shell's asset URLs. A request for the bare `/files` gets a 301 to `/files/`,
+  with the query kept. Anything else outside the prefix gets a 404, with no `WWW-Authenticate`
+  and without `--spa`, `-P` or `404.html` being tried. The body is a JSON `not_found` error
+  when the client prefers JSON, else a built-in page with no link home. Neither names the
+  prefix. The proxy must pass the prefix through, not strip it.
 - **Booleans** in query strings are `1` for true; absent means false (`hidden=1`).
 - **Times** are epoch milliseconds.
 - **JSON** responses use `Content-Type: application/json` and `X-Content-Type-Options:
@@ -127,7 +137,8 @@ method returns 405 with code `bad_request`.
   the file; its fields can each be `null`. Other kinds return `{}`.
 - **subtitles**: same-folder sidecars of a video; `path` must be a file. Tracks without a
   language sort first. `path` and `src` are URL-encoded. `src` is a `/__serv/vtt?path=` URL
-  for srt, or the raw file URL for vtt.
+  for srt, or the raw file URL for vtt. Under a path prefix `src` starts with it
+  (`/files/__serv/vtt?path=/v/a.srt`), while `path` and the `path=` value stay root-relative.
 - **vtt**: `path` must end in `.srt` or `.vtt` (400 otherwise). Files over 32 MiB give 413
   `too_large`.
 - **zip/list**: one level under `prefix` (default the archive root). A `prefix` that isn't a
@@ -163,12 +174,15 @@ method returns 405 with code `bad_request`.
 - **livereload**: both routes return 404 `not_found` without `--live-reload`. Changes are
   debounced for 100 ms into one event. The event is `css` when every changed file is a
   `.css`, else `reload`. Upload temp files are ignored. With `--live-reload`, served HTML
-  gets `<script src="/__serv/livereload.js">` before `</body>`.
+  gets `<script src="/__serv/livereload.js">` before `</body>`; under a path prefix the
+  `src` starts with it (`/files/__serv/livereload.js`). The script finds the event stream
+  next to itself, so it works under any prefix.
 
 ### Raw files
 
 - `?view` on a file, with an `Accept` header that includes `text/html`, returns the UI viewer.
-- A folder path without a trailing `/` gets a 301 to the slash form.
+- A folder path without a trailing `/` gets a 301 to the slash form. Under a path prefix the
+  `Location` keeps the prefix (`/files/dir/`).
 - A folder without `index.html` returns the UI browser; `?browse` forces it even when
   `index.html` exists. A folder request whose `Accept` prefers `application/json` over
   `text/html` returns a Listing; `hidden=1` works there too.
@@ -275,7 +289,7 @@ Any property the response can't give, such as an unknown name, another namespace
 
 ### Hrefs and names
 
-- Every `href` is absolute-path, starting with `/dav`, and percent-encoded per UTF-8 byte: everything except letters, digits, `-`, `_`, `.` and `~` is escaped. Folders end with `/`.
+- Every `href` is absolute-path, starting with `/dav` (`/files/dav` under a path prefix, and so are `Content-Location` and the redirect to the UI), and percent-encoded per UTF-8 byte: everything except letters, digits, `-`, `_`, `.` and `~` is escaped. Folders end with `/`.
 - XML text is escaped, and characters XML can't hold are replaced with U+FFFD.
 - Names that aren't UTF-8 are left out of listings.
 

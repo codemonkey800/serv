@@ -1,6 +1,8 @@
-//! Middleware stack: compression, CORS, basic auth, request log, robots.
+//! Middleware stack: compression, CORS, basic auth, path prefix, request log, robots.
 //!
-//! Outermost first: request log, basic auth, CORS, compression, then the router.
+//! Outermost first: request log, path prefix, basic auth, CORS, compression, then the router.
+//! The prefix is stripped before auth, so a request outside it gets its 404 without being
+//! asked for credentials, and everything inside it sees unprefixed paths.
 //!
 //! The request log writes its line when serv answers, with the signed-in user's name when
 //! there is one. The log layer is outside the auth layer, so it puts a [`CallerSlot`] in the
@@ -140,6 +142,8 @@ pub fn apply(router: Router, s: &AppState) -> Router {
             res
         }
     }));
+
+    router = crate::prefix::mount(router, &config.path_prefix);
 
     if !config.silent {
         let log = Arc::new(LogOpts::from_config(config));

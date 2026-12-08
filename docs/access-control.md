@@ -163,7 +163,7 @@ flowchart TD
 
 A request is checked twice: once against the path as asked, and once against where it really lands. Both must pass. This is what dufs does.
 
-`path` in the config and `DIR` in flags are relative to the served root. `/people/bob` means `<root>/people/bob`.
+`path` in the config and `DIR` in flags are relative to the served root. `/people/bob` means `<root>/people/bob`. Rules match root-relative paths, after a `--path-prefix` is stripped, so with `--path-prefix /files` a rule for `/people/bob` covers `/files/people/bob`.
 
 | Topic | Decision |
 | --- | --- |

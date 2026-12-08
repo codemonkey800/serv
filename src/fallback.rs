@@ -54,7 +54,19 @@ pub async fn not_found(s: &AppState, req: Request) -> Response {
     if prefers_json(req.headers()) {
         return crate::api::error(StatusCode::NOT_FOUND, "not_found", "not found");
     }
-    default_page(&path)
+    let prefix = &s.config.path_prefix;
+    // `path` comes from the request and may not start with `/` (`GET *`), so don't `join`.
+    default_page(Some(&format!("{prefix}{path}")), Some(&prefix.join("/")))
+}
+
+/// The 404 for a request outside the `--path-prefix`: JSON when the client prefers it, else
+/// the built-in page. It never consults `--spa`, `-P` or `404.html`, and it names neither the
+/// path nor the prefix, so it reveals nothing about where serv is mounted.
+pub fn outside_prefix(headers: &HeaderMap) -> Response {
+    if prefers_json(headers) {
+        return crate::api::error(StatusCode::NOT_FOUND, "not_found", "not found");
+    }
+    default_page(None, None)
 }
 
 /// A GET/HEAD that accepts HTML and whose last segment has no extension.
@@ -120,9 +132,23 @@ fn html_response(status: StatusCode, content_type: &str, body: Bytes) -> Respons
     res
 }
 
-/// The built-in 404 page: the path and a link home, in light and dark.
-fn default_page(path: &str) -> Response {
-    let shown = escape_html(&percent_decode_str(path).decode_utf8_lossy());
+/// The built-in 404 page, in light and dark: the path when given, and a link to `home` when
+/// given.
+fn default_page(path: Option<&str>, home: Option<&str>) -> Response {
+    let detail = match path {
+        Some(path) => format!(
+            "Nothing at <code>{}</code>",
+            escape_html(&percent_decode_str(path).decode_utf8_lossy())
+        ),
+        None => "Not found".to_string(),
+    };
+    let link = match home {
+        Some(home) => {
+            let home = escape_html(home);
+            format!("\n<p><a href=\"{home}\">Go to {home}</a></p>")
+        }
+        None => String::new(),
+    };
     let html = format!(
         r#"<!doctype html>
 <html lang="en">
@@ -151,8 +177,7 @@ a:hover {{ text-decoration: underline; }}
 <body>
 <main>
 <h1>404</h1>
-<p>Nothing at <code>{shown}</code></p>
-<p><a href="/">Go to /</a></p>
+<p>{detail}</p>{link}
 </main>
 </body>
 </html>
@@ -245,6 +270,14 @@ async fn proxy(s: &AppState, upstream: &str, req: Request) -> Response {
         HeaderName::from_static("x-forwarded-proto"),
         HeaderValue::from_static(s.config.scheme()),
     );
+    // A client-sent value is never trusted; the upstream only hears serv's own prefix. The
+    // path above is already inside the prefix, so tell the upstream where serv is mounted.
+    headers.remove("x-forwarded-prefix");
+    if !s.config.path_prefix.is_empty()
+        && let Ok(v) = HeaderValue::from_str(s.config.path_prefix.as_str())
+    {
+        headers.insert(HeaderName::from_static("x-forwarded-prefix"), v);
+    }
 
     let mut out = axum::http::Request::new(body);
     *out.method_mut() = parts.method;

@@ -3,7 +3,7 @@ import { createServer as createHttpServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createServer, type ViteDevServer } from 'vite';
+import { createServer, resolveConfig, type ViteDevServer } from 'vite';
 
 // Boots the real dev server from vite.config.ts against a stub serv, so the
 // proxy table is checked the way `pnpm dev` uses it.
@@ -69,5 +69,16 @@ describe('vite dev proxy', () => {
     const thumb = await fetch(`${base}/__serv/thumb?path=a.png&size=128`);
     expect(thumb.status).toBe(200);
     expect(proxied).toEqual(['/__serv/api/info', '/__serv/thumb?path=a.png&size=128']);
+  });
+});
+
+// One bundle has to serve under any --path-prefix, so the build is relative while the
+// dev server stays at the asset mount.
+describe('vite base', () => {
+  const configFile = fileURLToPath(new URL('./vite.config.ts', import.meta.url));
+
+  it('is relative for the build and the asset mount for the dev server', async () => {
+    expect((await resolveConfig({ configFile }, 'build')).base).toBe('./');
+    expect((await resolveConfig({ configFile }, 'serve')).base).toBe('/__serv/assets/');
   });
 });

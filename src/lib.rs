@@ -13,6 +13,7 @@ pub mod kind;
 pub mod layers;
 pub mod livereload;
 pub mod media;
+pub mod prefix;
 pub mod safe_path;
 pub mod search;
 pub mod server;
@@ -52,7 +53,9 @@ pub async fn run(config: Config) -> Result<()> {
         } else {
             format!("/{path}")
         };
-        let url = format!("{}{path}", banner::primary_url(&config, port));
+        let url = config
+            .path_prefix
+            .url(&banner::primary_url(&config, port), &path);
         if let Err(e) = open::that_detached(&url) {
             tracing::warn!("could not open the browser at {url}: {e}");
         }

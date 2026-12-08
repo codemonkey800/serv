@@ -6,14 +6,20 @@ use axum::body::to_bytes;
 use axum::http::StatusCode;
 use axum::http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE};
 use serv::config::Config;
+use serv::prefix::PathPrefix;
 use serv::state::AppState;
 
 /// Calls `ui::shell` directly: routing `?view`/`?browse` to it belongs to the file responder.
 async fn shell_html() -> (axum::http::HeaderMap, String) {
+    shell_html_with(PathPrefix::default()).await
+}
+
+async fn shell_html_with(prefix: PathPrefix) -> (axum::http::HeaderMap, String) {
     let root = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
     let mut config = Config::for_root(root.path());
     config.cache_dir = cache.path().to_path_buf();
+    config.path_prefix = prefix;
     let state = AppState::new(config, "127.0.0.1:0".parse().unwrap()).unwrap();
     let res = serv::ui::shell(&state);
     assert_eq!(res.status(), StatusCode::OK);
@@ -157,4 +163,59 @@ fn only_vite_output_is_hashed() {
     assert!(serv::ui::is_hashed("immutable/index-B89JeIby.js"));
     assert!(!serv::ui::is_hashed("index.html"));
     assert!(!serv::ui::is_hashed("theme-boot.js"));
+}
+
+/// Every `src="…"` and `href="…"` value in `html`.
+fn attr_urls(html: &str) -> Vec<String> {
+    ["src=\"", "href=\""]
+        .iter()
+        .flat_map(|attr| html.split(attr).skip(1))
+        .map(|part| part.split('"').next().unwrap_or("").to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn shell_urls_start_at_the_asset_root_without_a_prefix() {
+    let (_, html) = shell_html().await;
+    assert!(
+        html.contains("<meta name=\"serv-path-prefix\" content=\"\""),
+        "{html}"
+    );
+    for url in attr_urls(&html) {
+        assert!(url.starts_with("/__serv/assets/"), "{url} in {html}");
+    }
+}
+
+#[tokio::test]
+async fn shell_urls_carry_the_prefix() {
+    let prefix = PathPrefix::parse("/files").unwrap();
+    let (_, html) = shell_html_with(prefix.clone()).await;
+    assert!(
+        html.contains("<meta name=\"serv-path-prefix\" content=\"/files\""),
+        "{html}"
+    );
+    let shell_urls = attr_urls(&html);
+    for url in &shell_urls {
+        assert!(url.starts_with("/files/__serv/assets/"), "{url} in {html}");
+    }
+
+    let s = common::spawn(move |c| c.path_prefix = prefix).await;
+    let res = s.get("/files/?browse").await;
+    assert_eq!(res.status(), 200);
+    let served = res.text().await.unwrap();
+    assert!(
+        served.contains("<meta name=\"serv-path-prefix\" content=\"/files\""),
+        "{served}"
+    );
+    assert_eq!(attr_urls(&served), shell_urls);
+
+    if shell_urls.is_empty() {
+        eprintln!("note: skipping the asset fetches, the shell references no assets");
+    }
+    for url in &shell_urls {
+        let res = s.get(url).await;
+        assert_eq!(res.status(), 200, "GET {url}");
+    }
+    assert_eq!(s.get("/files/__serv/assets/index.html").await.status(), 200);
+    assert_eq!(s.get("/__serv/assets/index.html").await.status(), 404);
 }

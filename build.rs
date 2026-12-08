@@ -13,7 +13,7 @@ use std::process::Command;
 
 const SKIP_VAR: &str = "SERV_SKIP_WEB_BUILD";
 const PREBUILT_VAR: &str = "SERV_WEB_PREBUILT";
-const ASSET_MARKER: &str = "/__serv/assets/immutable/";
+const ASSET_MARKER: &str = "./immutable/";
 
 const PLACEHOLDER: &str = "<!doctype html>
 <html lang=\"en\">

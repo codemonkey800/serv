@@ -1,5 +1,6 @@
 import { flush } from 'solid-js';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { setPrefixForTest, stripPrefix } from './prefix';
 import {
   browseUrl,
   dir,
@@ -161,5 +162,75 @@ describe('navigation', () => {
       expect(ev.defaultPrevented).toBe(false);
     }
     expect(location.href).toBe(before);
+  });
+});
+
+describe('under a path prefix', () => {
+  beforeEach(() => setPrefixForTest('/files'));
+  afterEach(() => setPrefixForTest(null));
+
+  it('rawUrl, viewUrl and browseUrl carry the prefix', () => {
+    expect(rawUrl('/a b/c')).toBe('/files/a%20b/c');
+    expect(rawUrl('/')).toBe('/files/');
+    expect(viewUrl('/a b/c.png')).toBe('/files/a%20b/c.png?view');
+    expect(viewUrl('/z.zip', 'in side.txt')).toBe('/files/z.zip?view&entry=in%20side.txt');
+    expect(browseUrl('/a b')).toBe('/files/a%20b/');
+    expect(browseUrl('/')).toBe('/files/');
+  });
+
+  it('parses the location with the prefix stripped into a root-relative path', () => {
+    const u = new URL(viewUrl('/we ird/ünï.txt'), 'http://x');
+    expect(parseLocation(stripPrefix(u.pathname), u.search, u.hash).path).toBe('/we ird/ünï.txt');
+    expect(parseLocation(stripPrefix('/files'), '', '').path).toBe('/');
+    expect(parseLocation(stripPrefix('/files/'), '', '').path).toBe('/');
+  });
+
+  describe('navigation', () => {
+    let stop: () => void;
+    beforeEach(() => {
+      history.replaceState(null, '', '/files/');
+      syncRoute();
+      flush();
+      stop = startRouter();
+    });
+    afterEach(() => {
+      stop();
+      history.replaceState(null, '', '/');
+    });
+
+    function click(href: string) {
+      const a = document.createElement('a');
+      a.setAttribute('href', href);
+      document.body.appendChild(a);
+      let intercepted = false;
+      const spy = (e: Event) => {
+        intercepted = e.defaultPrevented;
+        e.preventDefault();
+      };
+      document.addEventListener('click', spy);
+      a.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+      document.removeEventListener('click', spy);
+      a.remove();
+      flush();
+      return intercepted;
+    }
+
+    it('reads the route from the prefixed location', () => {
+      history.replaceState(null, '', '/files/a%20b/c.txt?view');
+      syncRoute();
+      flush();
+      expect(path()).toBe('/a b/c.txt');
+      expect(mode()).toBe('view');
+      expect(dir()).toBe('/a b/');
+    });
+
+    it('intercepts links inside the prefix only', () => {
+      expect(click('/files/a/')).toBe(true);
+      expect(path()).toBe('/a/');
+      expect(click('/files/__serv/download?path=/x')).toBe(false);
+      expect(click('/__serv/download?path=/x')).toBe(false);
+      expect(click('/other/')).toBe(false);
+      expect(path()).toBe('/a/');
+    });
   });
 });

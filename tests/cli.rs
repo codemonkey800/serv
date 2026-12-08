@@ -94,6 +94,7 @@ fn defaults() {
     assert!(!c.follow_external_symlinks);
     assert!(c.cache_dir.ends_with("serv") || c.cache_dir.ends_with("serv-cache"));
     assert!(c.thumbs && c.qr && c.readme);
+    assert!(c.path_prefix.is_empty());
 }
 
 #[test]
@@ -448,6 +449,53 @@ fn files_and_sizes() {
     );
     let c = try_parse_env(&[], &[("SERV_CACHE_DIR", "/tmp/env-cache")]).unwrap();
     assert_eq!(c.cache_dir, PathBuf::from("/tmp/env-cache"));
+}
+
+#[test]
+fn path_prefix_flag_and_env() {
+    assert_eq!(
+        parse(&["--path-prefix", "/files"]).path_prefix.as_str(),
+        "/files"
+    );
+    assert_eq!(
+        parse(&["--path-prefix=files/"]).path_prefix.as_str(),
+        "/files"
+    );
+    assert_eq!(
+        parse(&["--path-prefix", "/a/b/"]).path_prefix.as_str(),
+        "/a/b"
+    );
+    let c = try_parse_env(&[], &[("SERV_PATH_PREFIX", "files/")]).unwrap();
+    assert_eq!(c.path_prefix.as_str(), "/files");
+    // The flag wins over the env.
+    let c = try_parse_env(&["--path-prefix", "/flag"], &[("SERV_PATH_PREFIX", "/env")]).unwrap();
+    assert_eq!(c.path_prefix.as_str(), "/flag");
+}
+
+#[test]
+fn path_prefix_root_and_empty_mean_none() {
+    assert!(parse(&["--path-prefix", "/"]).path_prefix.is_empty());
+    assert!(parse(&["--path-prefix", ""]).path_prefix.is_empty());
+    let c = try_parse_env(&[], &[("SERV_PATH_PREFIX", "")]).unwrap();
+    assert!(c.path_prefix.is_empty());
+    let c = try_parse_env(&[], &[("SERV_PATH_PREFIX", "/")]).unwrap();
+    assert!(c.path_prefix.is_empty());
+}
+
+#[test]
+fn path_prefix_bad_value_is_an_error() {
+    for bad in ["/a//b", "/a/../b", "/a b", "/a?x", "/a/./b"] {
+        let e = parse_err(&["--path-prefix", bad]);
+        assert_eq!(e.kind(), clap::error::ErrorKind::ValueValidation, "{bad}");
+    }
+    let e = try_parse_env(&[], &[("SERV_PATH_PREFIX", "/a//b")]).unwrap_err();
+    assert_eq!(e.kind(), clap::error::ErrorKind::ValueValidation);
+}
+
+#[test]
+fn help_lists_path_prefix() {
+    let help = parse_err(&["--help"]).to_string();
+    assert!(help.contains("--path-prefix <PREFIX>"), "{help}");
 }
 
 #[test]

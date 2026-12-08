@@ -8,6 +8,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::media::{self, SubFormat};
+use crate::prefix::PathPrefix;
 use crate::safe_path::{self, PathError, ResolveOpts, Resolved, Root};
 use crate::state::AppState;
 
@@ -39,7 +40,8 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
     }
     let root = s.root.clone();
     let opts = s.config.resolve_opts();
-    let tracks = tokio::task::spawn_blocking(move || find_tracks(&root, &opts, &resolved))
+    let prefix = s.config.path_prefix.clone();
+    let tracks = tokio::task::spawn_blocking(move || find_tracks(&root, &opts, &prefix, &resolved))
         .await
         .unwrap_or_else(|e| {
             tracing::warn!("subtitle scan task failed: {e}");
@@ -49,7 +51,14 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
 }
 
 /// Same-folder sidecars of the video at `video`, sorted with the language-less ones first.
-fn find_tracks(root: &Root, opts: &ResolveOpts, video: &Resolved) -> Vec<Track> {
+///
+/// `path` stays root-relative; `src` is what a browser fetches, so it carries the path prefix.
+fn find_tracks(
+    root: &Root,
+    opts: &ResolveOpts,
+    prefix: &PathPrefix,
+    video: &Resolved,
+) -> Vec<Track> {
     // The requested folder and name, not the canonical ones: a symlinked video looks for
     // sidecars beside the link.
     let Some((parent_rel, video_name)) = video.rel.rsplit_once('/') else {
@@ -86,8 +95,8 @@ fn find_tracks(root: &Root, opts: &ResolveOpts, video: &Resolved) -> Vec<Track> 
         .map(|(name, side)| {
             let path = media::encode_path(&format!("{parent_rel}/{name}"));
             let src = match side.format {
-                SubFormat::Vtt => path.clone(),
-                SubFormat::Srt => format!("/__serv/vtt?path={path}"),
+                SubFormat::Vtt => prefix.join(&path),
+                SubFormat::Srt => prefix.join(&format!("/__serv/vtt?path={path}")),
             };
             Track {
                 label: side.label(),
