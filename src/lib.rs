@@ -6,6 +6,7 @@ pub mod archive;
 pub mod banner;
 pub mod cli;
 pub mod config;
+pub mod config_file;
 pub mod dav;
 pub mod fallback;
 pub mod files;
