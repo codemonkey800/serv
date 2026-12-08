@@ -497,10 +497,14 @@ async fn listing_can_defaults_to_read() {
     assert_eq!(body["can"], serde_json::json!(["read"]));
     assert_eq!(body["writable"], false);
     // `can` sits between `parent` and `writable`, and `entries` stays last.
-    let keys: Vec<&String> = body.as_object().unwrap().keys().collect();
-    for k in ["path", "parent", "can", "writable", "entries"] {
-        assert!(keys.iter().any(|x| *x == k), "missing {k}");
-    }
+    let res = srv.get("/__serv/api/list").await;
+    let text = res.text().await.unwrap();
+    let at = |k: &str| {
+        text.find(&format!("\"{k}\":"))
+            .unwrap_or_else(|| panic!("missing {k}"))
+    };
+    let order = ["path", "parent", "can", "writable", "entries"].map(at);
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "key order: {text}");
 }
 
 #[tokio::test]
