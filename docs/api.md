@@ -114,7 +114,7 @@ method returns 405 with code `bad_request`.
 
 ### Notes per route
 
-- **health**: 200 with the body `ok` and `Cache-Control: no-store`. `HEAD` works too. It never asks for credentials and ignores an `Authorization` header, so it also answers when the header is wrong. Only the exact path is exempt: `/__serv/health/` and every other route are checked as usual. Under a path prefix it is `/files/__serv/health`. Another method gets 405. It says the process answers HTTP, not that the served folder is readable.
+- **health**: 200 with the body `ok` and `Cache-Control: no-store`. `HEAD` works too. It never asks for credentials and ignores an `Authorization` header, so it also answers when the header is wrong. Only the exact path is exempt: `/__serv/health/` and every other route are checked as usual. Under a path prefix it is `/files/__serv/health`. Another method gets 405, except `OPTIONS` with `--cors`, which the CORS layer answers first. It says the process answers HTTP, not that the served folder is readable.
 - **info**: `rootName` is the root folder's name, or its full path when it has none. `auth` is true when at least one user is defined.
   `thumbs` is false with `--no-thumbs`. `readme` is false with `--no-readme`. `ffmpeg` is true when ffmpeg was found on PATH.
   `lanUrls` is the list the banner prints. `maxUpload` is in bytes, or `null` when unlimited.

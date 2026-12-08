@@ -150,4 +150,17 @@ async fn health_gets_cors_headers_with_cors_on() {
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(res.headers()["access-control-allow-origin"], "*");
     assert_eq!(res.text().await.unwrap(), "ok");
+
+    // With --cors the CORS layer answers a preflight itself, so OPTIONS is not the 405 that
+    // every other method gets.
+    let pre = s
+        .client
+        .request(Method::OPTIONS, s.at("/__serv/health"))
+        .header("Origin", "https://example.com")
+        .header("Access-Control-Request-Method", "GET")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pre.status(), StatusCode::OK);
+    assert_eq!(pre.headers()["access-control-allow-origin"], "*");
 }
