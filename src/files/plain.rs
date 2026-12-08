@@ -20,10 +20,16 @@ pub(super) enum Plain {
 }
 
 /// The listing of `dir` in the requested form. One folder read, shared with the JSON listing.
-pub(super) async fn respond(s: &AppState, dir: &Resolved, kind: Plain, hidden: bool) -> Response {
+pub(super) async fn respond(
+    s: &AppState,
+    dir: &Resolved,
+    kind: Plain,
+    hidden: bool,
+    caller: &crate::access::Caller,
+) -> Response {
     let hidden = hidden && s.config.dotfiles;
     let prefix = s.config.path_prefix.clone();
-    crate::api::list::listing_with(s, dir, hidden, move |l| match kind {
+    crate::api::list::listing_with(s, dir, hidden, caller, move |l| match kind {
         Plain::Text => text_response(text(l)),
         Plain::Html => html_response(html(l, &prefix, hidden)),
     })

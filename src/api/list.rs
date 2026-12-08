@@ -364,6 +364,7 @@ pub(crate) async fn listing_with<F>(
     s: &AppState,
     dir: &Resolved,
     include_hidden: bool,
+    caller: &Caller,
     render: F,
 ) -> Response
 where
@@ -375,7 +376,7 @@ where
     let opts = ListOpts {
         hidden: include_hidden && s.config.dotfiles,
         follow_external_symlinks: s.config.follow_external_symlinks,
-        writable: s.config.write,
+        can: s.access.ops(caller),
         mimetypes: s.config.mimetypes.clone(),
     };
     let res = tokio::task::spawn_blocking(move || {
