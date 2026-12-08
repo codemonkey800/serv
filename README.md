@@ -40,12 +40,13 @@ serv is a Rust alternative to NPM's [`http-server`](https://github.com/http-part
 ## Highlights
 
 - **One binary, no runtime.** The web UI is compiled into the executable. There is nothing else to install or ship.
-- **A real file browser.** List and grid views with thumbnails, sorting and filters. It stays smooth past 10,000 entries.
-- **Viewers for most file types.** Images, video, audio, PDF, Markdown, code, CSV, JSON, fonts, zip archives and HTML.
+- **A real file browser.** List and grid views with thumbnails, sorting and filters, the folder's README underneath, and folder downloads as zip, tar or tar.gz. It stays smooth past 10,000 entries.
+- **Viewers for most file types.** Images, video, audio, PDF, Markdown, code, CSV, JSON, fonts, zip archives and HTML, each with a SHA-256 checksum button.
 - **Fuzzy search.** Press `/` to search the folder you're in, or everything under the root.
 - **Write mode.** Uploads, new folders, rename and delete with one flag, guarded by safety checks.
 - **Read-only WebDAV.** `--webdav` mounts the folder in Finder, Windows, rclone or davfs2.
-- **Still a full static server.** SPA mode, proxy fallback, live reload, compression, CORS, HTTPS and basic auth.
+- **Ready for a reverse proxy.** `--path-prefix /files` runs serv at a subpath of your domain.
+- **Still a full static server.** SPA mode, proxy fallback, live reload, compression, CORS, HTTPS and multiple logins.
 
 ## Why serv
 
@@ -61,6 +62,7 @@ There are plenty of good static file servers. serv is for when you want to *look
 | Download a folder | Zip, tar or tar.gz | — | Tar or zip | Zip | — |
 | Live reload | ✅ | — | — | — | — |
 | SPA and proxy fallback | Both | Proxy | SPA | SPA | — |
+| Serve under a subpath | ✅ | — | ✅ | ✅ | — |
 | Precompressed `.gz`/`.br` files | ✅ | ✅ | — | — | — |
 | QR code for your phone | ✅ | — | ✅ | — | — |
 | WebDAV | Read-only | — | Read-only | ✅ | — |
@@ -148,12 +150,13 @@ The Linux packages and archives are static builds for x86_64 and aarch64.
 ## Quick start
 
 ```sh
-serv                              # serve ./public if it exists, else the current folder, on :8080
-serv ~/Pictures                   # serve a folder
-serv -p 0 .                       # pick any free port; the banner prints it
-serv dist --spa                   # single-page app: unknown routes get index.html
-serv --live-reload site           # reload open pages when files change
-serv -a 127.0.0.1 --write ~/inbox # accept uploads, loopback only
+serv                                         # serve ./public if it exists, else the current folder, on :8080
+serv ~/Pictures                              # serve a folder
+serv -p 0 .                                  # pick any free port; the banner prints it
+serv dist --spa                              # single-page app: unknown routes get index.html
+serv --live-reload site                      # reload open pages when files change
+serv -a 127.0.0.1 --write ~/inbox            # accept uploads, loopback only
+serv --auth alice:pw1 --auth bob:pw2 ~/share # two logins
 ```
 
 <p align="center">
@@ -318,7 +321,6 @@ With `--path-prefix /files`, every URL above lives under that prefix (`/files/a/
 serv -a 127.0.0.1 -p 3000 dist                        # loopback only, port 3000
 serv -P http://localhost:5000 .                       # proxy anything that isn't a file
 serv --write --username me --password secret ~/share  # write mode on the LAN, with auth
-serv --auth alice:pw1 --auth bob:pw2 ~/share          # two logins
 serv -S -C cert.pem -K key.pem .                      # HTTPS
 ```
 
@@ -454,7 +456,7 @@ Don't use `handle_path /files/*` in Caddy, or `proxy_pass http://127.0.0.1:8080/
 Things to know:
 
 - **WebDAV moves.** With `--webdav` the mount is at `https://example.com/files/dav/`.
-- **Write mode needs the `Host` header and auth.** serv checks the `Host` header of every write. Pass the original one on (`$http_host` in nginx; Caddy already does). Behind a proxy the host is a domain name, not an IP or `localhost`, so write mode also needs `--username` and `--password`.
+- **Write mode needs the `Host` header and auth.** serv checks the `Host` header of every write. Pass the original one on (`$http_host` in nginx; Caddy already does). Behind a proxy the host is a domain name, not an IP or `localhost`, so write mode also needs a login: `--auth`, or `--username` and `--password`.
 - **Your own pages need relative links.** serv doesn't rewrite HTML it serves. A page with `<link href="/style.css">` asks for `/style.css` outside the prefix. Use `style.css` or `../style.css`.
 - **`robots.txt` is at `/files/robots.txt`.** Crawlers only read the host's root, so set the site's `robots.txt` at the proxy. `-r` isn't useful here.
 - **`-P` proxy fallback.** The upstream sees the path inside the prefix (`/api/x`, not `/files/api/x`) plus an `X-Forwarded-Prefix: /files` header, and any `X-Forwarded-Prefix` the client sent is dropped. serv doesn't rewrite the upstream's responses, so a redirect like `Location: /login` points outside the prefix. The upstream has to honour `X-Forwarded-Prefix` or redirect with relative URLs.
