@@ -45,6 +45,8 @@ sha_of() {
 declare -A sums=()
 case "$pkg" in
   serv-cli-bin)
+    # The unit comes from this checkout (not a release asset), so render from the release tag.
+    sums[SHA256_UNIT]="$(sha256sum "$here/../systemd/serv@.service" | cut -d' ' -f1)"
     sums[SHA256_X86_64]="$(sha_of serv-cli-x86_64-unknown-linux-musl.tar.xz)"
     sums[SHA256_AARCH64]="$(sha_of serv-cli-aarch64-unknown-linux-musl.tar.xz)"
     ;;

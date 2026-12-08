@@ -1,0 +1,54 @@
+# serv@.service: serve one folder per instance, read-only, in a sandbox.
+# The instance name is the folder's path, escaped with systemd-escape:
+#   systemctl enable --now "$(systemd-escape --template=serv@.service --path /srv/files)"
+# Flags are set as SERV_* variables in a drop-in (systemctl edit).
+# Docs: https://github.com/codemonkey800/serv/blob/main/docs/systemd.md
+
+[Unit]
+Description=serv file server for %f
+Documentation=https://github.com/codemonkey800/serv/blob/main/docs/systemd.md
+Wants=network-online.target
+After=network-online.target
+RequiresMountsFor=%f
+
+[Service]
+ExecStart=/usr/bin/serv --cache-dir ${CACHE_DIRECTORY} -- %f
+Restart=on-failure
+RestartSec=2
+
+# A throwaway user that owns nothing. It reads the folder through the "other" permission bits.
+DynamicUser=yes
+# Thumbnail cache: /var/cache/serv/<instance>
+CacheDirectory=serv/%i
+
+# The whole file system is read-only, including the served folder.
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectClock=yes
+ProtectHostname=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

@@ -40,4 +40,5 @@ package() {
   install -Dm755 target/release/serv "$pkgdir/usr/bin/serv"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 'packaging/systemd/serv@.service' "$pkgdir/usr/lib/systemd/system/serv@.service"
 }
