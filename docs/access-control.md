@@ -117,8 +117,8 @@ Every stored user is compared, in constant time, so timing doesn't reveal which 
 
 ### The gate
 
-- **If no rule grants `anyone` anything**, every anonymous request gets 401, including `/__serv/` assets. This is exactly today's behavior with `--username`. A setup with no users and no `anyone` grant can't start, so this 401 always has a login behind it ([startup checks](#startup-checks)).
-- **Otherwise** anonymous requests go through and are checked per path. The UI's static assets, `/__serv/api/info` and the sign-in URL need no permission. The folder page itself is checked like any other path.
+- **If no rule grants `anyone` anything**, every anonymous request gets 401, including `/__serv/` assets. The one exception is `/__serv/health`, which is answered even when the gate would send 401. This is exactly today's behavior with `--username`. A setup with no users and no `anyone` grant can't start, so this 401 always has a login behind it ([startup checks](#startup-checks)).
+- **Otherwise** anonymous requests go through and are checked per path. The UI's static assets, `/__serv/api/info`, `/__serv/health` and the sign-in URL need no permission. The folder page itself is checked like any other path.
 
 ### When a check fails
 
@@ -202,6 +202,7 @@ A request is checked twice: once against the path as asked, and once against whe
 | `fs/rename` | `rename` on the entry and on the folder holding it. For a symlink, the entry is the link. See [folders with rules](#operations-that-span-rules). |
 | `fs/delete` | `delete` on the entry and on the folder holding it. For a symlink, the entry is the link. See [folders with rules](#operations-that-span-rules). |
 | `info`, `/__serv/assets/*`, `livereload.js`, `/__serv?login` | Nothing beyond the gate. |
+| `health` | Nothing. Answered before the gate, for the exact path only. |
 
 - **A hidden folder can still hold a visible one.** If `/a` grants nothing and `/a/b` grants `read`, `/a` is left out of listings but `/a/b/` works by URL. The listing of `/a/b/` sends `parent: null`, so the UI shows no link up into `/a`.
 - **Caching.** With `-c`, responses to requests that carried credentials send `private` in `Cache-Control`. RFC 9111 section 3.5 already stops a shared cache from reusing them, because serv never sends `public` or `s-maxage`. `private` makes that explicit. Anonymous responses are unchanged, so shared caches can still keep public files.

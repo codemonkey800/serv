@@ -26,7 +26,7 @@ flowchart LR
 
 A request goes through these steps:
 
-1. **Middleware.** The request log, the path prefix, basic auth, CORS and compression wrap the router, in that order. The log prints the path as received. The prefix step comes before auth, so a request outside the prefix gets its 404 without being asked for credentials.
+1. **Middleware.** The request log, the path prefix, basic auth, CORS and compression wrap the router, in that order. The log prints the path as received. The prefix step comes before auth, so a request outside the prefix gets its 404 without being asked for credentials. Auth lets `/__serv/health` through without credentials, by exact path.
 2. **Path prefix.** With `--path-prefix`, `prefix::mount` is the only place that strips it. It rewrites the request's path and query, so everything after it, including auth, CORS and the handlers, sees paths without the prefix. A request outside the prefix gets a 404 (a 301 for the bare prefix). Without the flag, the router is used as is.
 3. **Routing.** Paths under `/__serv/` go to internal routes: the JSON API, thumbnails, zip entries, folder downloads, live reload and the UI's own assets. With `--webdav`, paths under `/dav/` go to the WebDAV handler. Every other path is a file request.
 4. **Path safety.** Every path from a URL, query string or request body goes through `safe_path`. It decodes the path once, rejects anything that escapes the root, and handles symlinks and dotfiles according to your flags.

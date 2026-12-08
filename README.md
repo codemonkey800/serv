@@ -243,7 +243,7 @@ Write mode is built to be safe by default:
 
 ### Logins
 
-Basic auth protects every route, including the API and WebDAV. Add one login per person:
+Basic auth protects every route, including the API and WebDAV, except the [health check](#health-check). Add one login per person:
 
 ```sh
 serv --auth alice:pw1 --auth bob:pw2 ~/share
@@ -288,6 +288,19 @@ See [`docs/api.md`](docs/api.md#webdav) for the protocol details.
 ### Live reload
 
 `--live-reload` watches the served folder and tells open pages about changes over Server-Sent Events. serv adds a small script to every HTML page it serves. When only `.css` files change, stylesheets reload in place. Any other change reloads the page. Changes are batched for 100 ms, so a build that writes many files causes one reload.
+
+### Health check
+
+`GET /__serv/health` answers 200 `ok`. It is always on and has no flag. It needs no login, even with `--auth`, and it reveals nothing else. Only that exact path is open.
+
+- With `--path-prefix /files` it is `/files/__serv/health`. With `--tls`, probe `https://` and tell the probe to accept a self-signed certificate.
+- Probes show up in the request log like any other request. `-s` turns the log off.
+- Pin the port in Docker, because without `-p` serv moves to the next free port. `wget -qO- …` works the same in images without curl.
+
+```dockerfile
+CMD ["serv", "-p", "8080", "/data"]
+HEALTHCHECK --interval=30s --timeout=3s CMD curl -fsS http://127.0.0.1:8080/__serv/health || exit 1
+```
 
 ### JSON API
 

@@ -26,7 +26,7 @@ field is listed here. All internal routes live under `/__serv/`; every other pat
   nosniff`. Inside strings, `<`, `>` and `&` are written as `\u003c`, `\u003e` and
   `\u0026`, so a file name can never be read as HTML. Any JSON parser reads them back.
 - **Basic auth**: with any user defined (`--auth`, or `--username` and `--password`), every
-  route, including `/__serv/`, needs the credentials of one of them. Every user has the
+  route except `/__serv/health` needs the credentials of one of them. Every user has the
   same access. Without credentials, or with wrong ones, a request gets 401 `unauthorized`
   with `WWW-Authenticate: Basic realm="serv"`. With no user defined, `Authorization` is
   ignored.
@@ -86,6 +86,7 @@ field is listed here. All internal routes live under `/__serv/`; every other pat
 ## Routes
 
 ```
+GET|HEAD /__serv/health      text/plain "ok"; no login needed
 GET  /__serv/api/info        {version, rootName, writable, auth, tls, liveReload, thumbs, readme, ffmpeg, lanUrls[], maxUpload|null}
 GET  /__serv/api/list?path=&hidden=1   Listing  (also: GET /<dir>/ with Accept: application/json)
 GET  /__serv/api/search?q=&path=&limit=&hidden=1   {results:[{path,name,kind,isDir,score,indices[]}], truncated, indexing}
@@ -113,6 +114,7 @@ method returns 405 with code `bad_request`.
 
 ### Notes per route
 
+- **health**: 200 with the body `ok` and `Cache-Control: no-store`. `HEAD` works too. It never asks for credentials and ignores an `Authorization` header, so it also answers when the header is wrong. Only the exact path is exempt: `/__serv/health/` and every other route are checked as usual. Under a path prefix it is `/files/__serv/health`. Another method gets 405. It says the process answers HTTP, not that the served folder is readable.
 - **info**: `rootName` is the root folder's name, or its full path when it has none. `auth` is true when at least one user is defined.
   `thumbs` is false with `--no-thumbs`. `readme` is false with `--no-readme`. `ffmpeg` is true when ffmpeg was found on PATH.
   `lanUrls` is the list the banner prints. `maxUpload` is in bytes, or `null` when unlimited.
