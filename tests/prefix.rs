@@ -203,6 +203,65 @@ async fn auth_is_not_asked_outside_the_prefix() {
 }
 
 #[tokio::test]
+async fn every_auth_user_signs_in_under_the_prefix() {
+    let s = spawn_with("/files", |c| {
+        c.auth = vec!["alice:pw1".into(), "bob:pw2".into()];
+    })
+    .await;
+    s.write("a.txt", b"hello");
+
+    assert!(
+        s.get("/a.txt")
+            .await
+            .headers()
+            .get("www-authenticate")
+            .is_none()
+    );
+    assert_eq!(
+        s.get("/files/a.txt").await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    for login in ["alice:pw1", "bob:pw2"] {
+        let token = base64::engine::general_purpose::STANDARD.encode(login);
+        let res = s
+            .client
+            .get(s.at("/files/a.txt"))
+            .header("authorization", format!("Basic {token}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{login}");
+    }
+}
+
+#[tokio::test]
+async fn hash_and_tar_downloads_work_under_the_prefix() {
+    let s = spawn_with("/files", |_| {}).await;
+    s.write("sub/a.txt", b"hello");
+
+    let res = s.get("/files/sub/a.txt?hash").await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.text().await.unwrap().trim(),
+        "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    );
+    assert_eq!(
+        s.get("/sub/a.txt?hash").await.status(),
+        StatusCode::NOT_FOUND
+    );
+
+    let res = s.get("/files/__serv/download?path=/sub/&format=tar").await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.bytes().await.unwrap();
+    assert!(body.windows(5).any(|w| w == b"hello"), "tar holds the file");
+    let res = s
+        .get("/files/__serv/download?path=/sub/&format=tar.gz")
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(&res.bytes().await.unwrap()[..2], &[0x1f, 0x8b]);
+}
+
+#[tokio::test]
 async fn write_routes_work_under_the_prefix() {
     let s = spawn_with("/files", |c| c.write = true).await;
     let res = s
@@ -334,6 +393,7 @@ fn routes() -> Vec<Case> {
         case("HEAD", "/a.txt", 200),
         case("GET", "/a.txt?view", 200),
         case("GET", "/a.txt?download", 200),
+        case("GET", "/a.txt?hash", 200),
         case("GET", "/page.html", 200),
         case("GET", "/", 200),
         case("GET", "/sub/", 200),
@@ -351,6 +411,8 @@ fn routes() -> Vec<Case> {
         case("GET", "/__serv/thumb?path=/pic.png&size=128", 200),
         case("GET", "/__serv/vtt?path=/video.en.srt", 200),
         case("GET", "/__serv/download?path=/sub/", 200),
+        case("GET", "/__serv/download?path=/sub/&format=tar", 200),
+        case("GET", "/__serv/download?path=/sub/&format=tar.gz", 200),
         case("GET", "/__serv/nope", 404),
         // Live reload and the UI assets.
         case("GET", "/__serv/livereload", 200),
