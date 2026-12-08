@@ -546,6 +546,8 @@ async fn a_redirect_an_api_call_and_the_shell_all_name_the_prefix() {
         .iter()
         .flat_map(|attr| html.split(attr).skip(1))
         .map(|part| part.split('"').next().unwrap_or("").to_string())
+        // The `<noscript>` link is relative, so it keeps the prefix without naming it.
+        .filter(|url| url != "?raw")
         .collect();
     for url in &urls {
         assert!(url.starts_with("/files/__serv/assets/"), "{url} in {html}");

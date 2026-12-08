@@ -23,7 +23,8 @@ struct Dist;
 
 /// The Content-Security-Policy sent with the shell. No inline scripts: anything that must run
 /// before first paint is an external file in `web/public/`. `frame-ancestors` stops another
-/// site from framing the UI to click its write buttons.
+/// site from framing the UI to click its write buttons. The `<noscript>` link `render_shell`
+/// adds is plain navigation, which none of these directives restrict, so it needs no change.
 pub const CSP: &str = "default-src 'self'; \
     img-src * data: blob:; \
     media-src 'self' blob:; \
@@ -73,6 +74,12 @@ const PREFIX_META: &str = "serv-path-prefix";
 /// gets `<meta name="serv-path-prefix" content="{prefix}">` before its first script (empty
 /// content with no prefix), which is how the UI learns the prefix at runtime. The prefix only
 /// holds unreserved characters, so it is safe to write into an attribute.
+///
+/// Right after the `<body …>` tag goes a `<noscript>` block that links to the plain version of
+/// the page, for text browsers and other clients without JavaScript. A page with no `<body>` tag
+/// gets none. The href is the relative reference `?raw`: a query-only reference keeps the current
+/// path, so it carries the prefix by construction and needs no request path here. It lands on
+/// the plain listing when the shell is a folder and on the raw file when it is a `?view` page.
 pub fn render_shell(html: &str, prefix: &PathPrefix) -> String {
     let base = prefix.join("/__serv/assets/");
     let mut out = String::with_capacity(html.len() + 128);
@@ -89,7 +96,32 @@ pub fn render_shell(html: &str, prefix: &PathPrefix) -> String {
     let head_end = out.find("</head>").unwrap_or(out.len());
     let at = out[..head_end].find("<script").unwrap_or(head_end);
     out.insert_str(at, &format!("{meta}\n    "));
+
+    if let Some(at) = body_tag_end(&out) {
+        out.insert_str(at, NOSCRIPT);
+    }
     out
+}
+
+/// What a client without JavaScript sees in place of the UI.
+const NOSCRIPT: &str = "<noscript><p>This page needs JavaScript. <a href=\"?raw\">Open the plain version</a>.</p></noscript>";
+
+/// The byte offset just past the `>` that closes the `<body …>` tag, if there is one.
+fn body_tag_end(html: &str) -> Option<usize> {
+    let mut from = 0;
+    while let Some(found) = html[from..].find("<body") {
+        let start = from + found;
+        let after = start + "<body".len();
+        let boundary = html[after..]
+            .chars()
+            .next()
+            .is_some_and(|c| c == '>' || c.is_ascii_whitespace());
+        if boundary {
+            return html[after..].find('>').map(|i| after + i + 1);
+        }
+        from = after;
+    }
+    None
 }
 
 /// The byte offset of the next `./` that starts an `src="…"` or `href="…"` value.
@@ -242,7 +274,7 @@ mod tests {
     }
 
     #[test]
-    fn placeholder_page_gets_only_the_meta() {
+    fn placeholder_page_gets_only_the_meta_and_the_noscript_block() {
         let page = "<!doctype html><html><head><title>serv</title></head><body></body></html>";
         let out = render_shell(page, &prefix("/files"));
         let meta = "<meta name=\"serv-path-prefix\" content=\"/files\" />";
@@ -250,10 +282,35 @@ mod tests {
         assert!(at < out.find("</head>").unwrap(), "{out}");
         assert_eq!(
             out.replacen(meta, "", 1)
+                .replacen(NOSCRIPT, "", 1)
                 .split_whitespace()
                 .collect::<String>(),
             page.split_whitespace().collect::<String>()
         );
+    }
+
+    #[test]
+    fn noscript_link_comes_right_after_the_body_tag_once() {
+        let out = render_shell(BUILT, &prefix("/files"));
+        assert_eq!(out.matches("<noscript>").count(), 1, "{out}");
+        assert!(out.contains(&format!("<body>{NOSCRIPT}</body>")), "{out}");
+        assert!(NOSCRIPT.contains("href=\"?raw\""));
+
+        let page = r#"<html><head></head><body class="a" id="b"><p>hi</p></body></html>"#;
+        let out = render_shell(page, &PathPrefix::default());
+        assert_eq!(out.matches("<noscript>").count(), 1, "{out}");
+        assert!(
+            out.contains(&format!("<body class=\"a\" id=\"b\">{NOSCRIPT}<p>hi")),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_page_without_a_body_tag_gets_no_noscript_block() {
+        for page in ["<head></head>", "<bodyguard>x</bodyguard>", "<body"] {
+            let out = render_shell(page, &PathPrefix::default());
+            assert!(!out.contains("<noscript>"), "{page}: {out}");
+        }
     }
 
     #[test]

@@ -165,12 +165,14 @@ fn only_vite_output_is_hashed() {
     assert!(!serv::ui::is_hashed("theme-boot.js"));
 }
 
-/// Every `src="…"` and `href="…"` value in `html`.
+/// Every `src="…"` and `href="…"` value in `html`, except the one `?raw` link of the
+/// `<noscript>` block, which is not an asset URL.
 fn attr_urls(html: &str) -> Vec<String> {
     ["src=\"", "href=\""]
         .iter()
         .flat_map(|attr| html.split(attr).skip(1))
         .map(|part| part.split('"').next().unwrap_or("").to_string())
+        .filter(|url| url != "?raw")
         .collect()
 }
 
@@ -218,4 +220,19 @@ async fn shell_urls_carry_the_prefix() {
     }
     assert_eq!(s.get("/files/__serv/assets/index.html").await.status(), 200);
     assert_eq!(s.get("/__serv/assets/index.html").await.status(), 404);
+}
+
+#[tokio::test]
+async fn shell_has_one_noscript_link_to_the_plain_listing() {
+    for prefix in [PathPrefix::default(), PathPrefix::parse("/files").unwrap()] {
+        let (_, html) = shell_html_with(prefix.clone()).await;
+        assert_eq!(html.matches("<noscript>").count(), 1, "{html}");
+        assert_eq!(html.matches("</noscript>").count(), 1, "{html}");
+        assert_eq!(html.matches("href=\"?raw\"").count(), 1, "{html}");
+        let open = html.find("<noscript>").unwrap();
+        let close = html.find("</noscript>").unwrap();
+        assert!(html[open..close].contains("href=\"?raw\""), "{html}");
+        assert!(open > html.find("<body").unwrap(), "{html}");
+        assert!(html.find("<body").unwrap() < close, "{html}");
+    }
 }

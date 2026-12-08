@@ -612,3 +612,54 @@ async fn raw_pages_can_be_walked_like_wget_does() {
         .collect();
     assert_eq!(found, want);
 }
+
+// ---------- the shell's noscript link ----------
+
+async fn assert_shell_links_to_plain(srv: &common::TestServer, base: &str) {
+    let noscript = r#"<a href="?raw">Open the plain version</a>"#;
+
+    // A folder: the shell links to `?raw`, and `?raw` is the plain page.
+    let (status, shell) = raw(srv, &format!("{base}/sub/")).await;
+    assert_eq!(status, 200);
+    assert!(shell.contains(noscript), "{shell}");
+    assert!(shell.contains("<noscript>"), "{shell}");
+    let (status, plain) = raw(srv, &format!("{base}/sub/?raw")).await;
+    assert_eq!(status, 200);
+    assert!(!plain.contains("<noscript>"), "{plain}");
+    assert!(plain.contains("a.txt"), "{plain}");
+
+    // A `?view` page: the shell links to `?raw`, and `?raw` is the file itself.
+    let res = srv
+        .client
+        .get(srv.at(&format!("{base}/a.txt?view")))
+        .header(ACCEPT, "text/html")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let shell = res.text().await.unwrap();
+    assert!(shell.contains(noscript), "{shell}");
+    assert_eq!(
+        raw(srv, &format!("{base}/a.txt?raw")).await,
+        (200, "file bytes".to_string())
+    );
+}
+
+#[tokio::test]
+async fn the_shell_links_to_the_plain_version() {
+    let srv = common::spawn(|_| {}).await;
+    srv.write("sub/a.txt", b"x");
+    srv.write("a.txt", b"file bytes");
+    assert_shell_links_to_plain(&srv, "").await;
+}
+
+#[tokio::test]
+async fn the_shell_links_to_the_plain_version_under_a_path_prefix() {
+    let srv = common::spawn(|c| {
+        c.path_prefix = serv::prefix::PathPrefix::parse("/files").unwrap();
+    })
+    .await;
+    srv.write("sub/a.txt", b"x");
+    srv.write("a.txt", b"file bytes");
+    assert_shell_links_to_plain(&srv, "/files").await;
+}
