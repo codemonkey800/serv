@@ -263,7 +263,7 @@ Flags cover one shape: every user has the same rights, visitors may get read acc
 
 | Flag | Meaning | Issue |
 | --- | --- | --- |
-| `--auth <USER:PASS>` | Adds a user. Repeatable. | [#11](https://github.com/codemonkey800/serv/issues/11) |
+| `--auth <USER:PASS>` | Adds a user. Repeatable. `SERV_AUTH` takes one per line. | [#11](https://github.com/codemonkey800/serv/issues/11) |
 | `--username`, `--password` | Unchanged. Shorthand for one `--auth`. | |
 | `--auth-file <FILE>` | Adds users from a file. | [#13](https://github.com/codemonkey800/serv/issues/13) |
 | `--allow-upload[=DIR]`, `--allow-mkdir[=DIR]`, `--allow-rename[=DIR]`, `--allow-delete[=DIR]` | Grants one write operation, everywhere or only under `DIR`. | [#14](https://github.com/codemonkey800/serv/issues/14), [#15](https://github.com/codemonkey800/serv/issues/15) |

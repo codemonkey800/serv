@@ -110,8 +110,9 @@ pub struct Cli {
 
     /// Add a basic auth user as `USER:PASS`. Repeat it for more users.
     ///
-    /// `--username` and `--password` are shorthand for one more.
-    #[arg(long, value_name = "USER:PASS")]
+    /// `--username` and `--password` are shorthand for one more. `SERV_AUTH` takes one
+    /// `USER:PASS` per line.
+    #[arg(long, value_name = "USER:PASS", env = "SERV_AUTH")]
     pub auth: Vec<String>,
 
     /// Serve HTTPS.
@@ -225,15 +226,36 @@ impl Cli {
         let args = join_open_path(args.into_iter().map(Into::into).collect());
         let mut matches = Cli::command().try_get_matches_from(args)?;
         reject_empty_credentials(&matches)?;
-        <Cli as FromArgMatches>::from_arg_matches_mut(&mut matches)
-            .map_err(|e| e.format(&mut Cli::command()))
+        let auth_from_env = matches.value_source("auth") == Some(ValueSource::EnvVariable);
+        let mut cli = <Cli as FromArgMatches>::from_arg_matches_mut(&mut matches)
+            .map_err(|e| e.format(&mut Cli::command()))?;
+        if auth_from_env {
+            cli.auth = split_env_auth(&cli.auth);
+        }
+        Ok(cli)
     }
 }
 
-/// An empty `SERV_USERNAME` or `SERV_PASSWORD` counts as unset like every other variable, which
-/// would silently start the server without auth. Fail instead, unless the flag was given.
+/// `SERV_AUTH` holds one `USER:PASS` per line (`\n` or `\r\n`), so several users fit in one
+/// variable. Blank lines are dropped. A password can't hold a line break this way; use `--auth`.
+fn split_env_auth(values: &[String]) -> Vec<String> {
+    values
+        .iter()
+        .flat_map(|v| v.lines())
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// An empty `SERV_USERNAME`, `SERV_PASSWORD` or `SERV_AUTH` counts as unset like every other
+/// variable, which would silently start the server without auth. Fail instead, unless the flag
+/// was given.
 fn reject_empty_credentials(matches: &ArgMatches) -> Result<(), clap::Error> {
-    for (id, var) in [("username", "SERV_USERNAME"), ("password", "SERV_PASSWORD")] {
+    for (id, var) in [
+        ("username", "SERV_USERNAME"),
+        ("password", "SERV_PASSWORD"),
+        ("auth", "SERV_AUTH"),
+    ] {
         let given = matches.value_source(id) == Some(ValueSource::CommandLine);
         if !given && std::env::var_os(var).is_some_and(|v| v.is_empty()) {
             return Err(Cli::command().error(

@@ -243,6 +243,7 @@ serv --auth alice:pw1 --auth bob:pw2 ~/share
 ```
 
 - **`--auth USER:PASS`** adds a user. Repeat it for more. The name ends at the first `:`, so a password may hold more colons.
+- **`SERV_AUTH`** holds the same `USER:PASS` values, one per line, and keeps the passwords out of the process list. `--auth` on the command line replaces it.
 - **`--username` and `--password`** are the shorthand for one user. They combine with `--auth`, and the shorthand user comes first.
 - **Same rights for everyone.** Every user can do what any other can. There are no per-user or per-folder permissions yet.
 - **Username rules.** A name can't be empty, can't contain `:` or control characters (a newline, say), can't be `anyone` or `users`, and can only be defined once. Names are case-sensitive, so `Anyone` is allowed. serv checks them at startup and exits with an error that names the user, never the password.
@@ -317,7 +318,7 @@ serv --auth alice:pw1 --auth bob:pw2 ~/share          # two logins
 serv -S -C cert.pem -K key.pem .                      # HTTPS
 ```
 
-Set `SERV_PASSWORD` instead of `--password` to keep the password out of the process list.
+Set `SERV_PASSWORD` instead of `--password`, or `SERV_AUTH` instead of `--auth`, to keep the password out of the process list.
 
 ### Flags
 
@@ -376,9 +377,10 @@ Every flag except `-v` and `-h` also reads a variable. The name is `SERV_` plus 
 | Switch | A boolean. `true` turns it on, `false` is the same as unset | `SERV_WRITE=1` |
 | `-d` and `-i` | A boolean | `SERV_SHOW_DIR=false` |
 | Optional value | A boolean, or the value. `true` is the bare flag | `SERV_SPA=true`, `SERV_SPA=app.html` |
+| `--auth` | One `USER:PASS` per line | `SERV_AUTH=$'alice:pw1\nbob:pw2'` |
 
 - **Booleans.** `true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off`, `y`, `n`, `t` and `f`, in any case. Anything else stops serv with an error.
-- **Empty is unset.** `SERV_PORT=` is the same as no variable at all. The one exception is `SERV_USERNAME` and `SERV_PASSWORD`: when either is set but empty (and its flag isn't given), serv stops with an error instead of starting without auth. Unset it or give it a value.
+- **Empty is unset.** `SERV_PORT=` is the same as no variable at all. The one exception is `SERV_USERNAME`, `SERV_PASSWORD` and `SERV_AUTH`: when one is set but empty (and its flag isn't given), serv stops with an error instead of starting without auth. Unset it or give it a value.
 - **Precedence.** A flag beats its variable, and a variable beats the default. The exception is a switch: one turned on by its variable can't be turned off from the command line, because `--write=false` is rejected. Unset the variable instead. Optional-value flags, `-d` and `-i` can be turned off with `=false`.
 - **Kubernetes and Docker links.** `SERV_PORT` collides with the variables Kubernetes and Docker links inject for a service. A Service named `serv` sets `SERV_PORT=tcp://10.0.0.1:80`, which isn't a port. Name the Service something other than `serv`, or set `enableServiceLinks: false` on the pod.
 - **Optional values and `=`.** The boolean rule holds on the command line too, so `--spa=true` is the same as a bare `--spa`.
@@ -488,7 +490,7 @@ serv is built for your own machine and your local network. Keep these in mind be
 - **It listens on every interface by default.** The default address is `0.0.0.0`, so anyone on your network can browse the folder. Use `-a 127.0.0.1` to keep it local.
 - **It isn't hardened for the public internet.** If you expose it, put it behind a reverse proxy with TLS and turn on basic auth.
 - **Every login has the same rights.** You can add several users, but there are no per-user or per-folder permissions yet.
-- **A password given as a flag is visible in the process list.** `--auth` and `--password` show up in `ps` for anyone on the machine. Prefer `SERV_PASSWORD` where you can.
+- **A password given as a flag is visible in the process list.** `--auth` and `--password` show up in `ps` for anyone on the machine. Prefer `SERV_AUTH` or `SERV_PASSWORD` where you can.
 - **Write mode can delete files for good.** There is no trash or undo. See [Write mode](#write-mode) for the safety checks.
 - **Basic auth over plain HTTP is clear text.** The password travels unencrypted, which matters most when you mount WebDAV over a network you don't trust. Use `--tls` or a TLS reverse proxy there.
 - **It never transcodes.** Media plays only if your browser can decode it.

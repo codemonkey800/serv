@@ -303,6 +303,31 @@ fn auth_flag_is_repeatable() {
 }
 
 #[test]
+fn auth_env_takes_one_user_per_line() {
+    let c = try_parse_env(&[], &[("SERV_AUTH", "a:1")]).unwrap();
+    assert_eq!(c.auth, ["a:1"]);
+    assert!(c.has_auth());
+
+    // One user per line. CRLF works and blank lines are skipped. Spaces and commas stay in
+    // the password.
+    let c = try_parse_env(&[], &[("SERV_AUTH", "a:p w,1\r\n\nb:2\n")]).unwrap();
+    assert_eq!(c.auth, ["a:p w,1", "b:2"]);
+
+    // The shorthand pair still comes first.
+    let c = try_parse_env(
+        &["--username", "u", "--password", "p"],
+        &[("SERV_AUTH", "a:1\nb:2")],
+    )
+    .unwrap();
+    let users = c.users().unwrap();
+    assert_eq!(users.names().collect::<Vec<_>>(), ["u", "a", "b"]);
+
+    // `--auth` on the command line replaces the variable, and isn't split on newlines.
+    let c = try_parse_env(&["--auth", "c:3"], &[("SERV_AUTH", "a:1\nb:2")]).unwrap();
+    assert_eq!(c.auth, ["c:3"]);
+}
+
+#[test]
 fn auth_flag_keeps_the_open_path_form() {
     let c = parse(&["--auth", "a:1", "-o", "/docs/"]);
     assert_eq!(c.auth, ["a:1"]);
@@ -316,7 +341,9 @@ fn auth_flag_keeps_the_open_path_form() {
 /// The binary with the login env vars removed, so a developer's own settings can't leak in.
 fn serv_bin() -> std::process::Command {
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_serv"));
-    cmd.env_remove("SERV_USERNAME").env_remove("SERV_PASSWORD");
+    cmd.env_remove("SERV_USERNAME")
+        .env_remove("SERV_PASSWORD")
+        .env_remove("SERV_AUTH");
     cmd
 }
 
@@ -926,7 +953,7 @@ fn empty_env_vars_count_as_unset() {
 
 #[test]
 fn empty_credential_variables_fail() {
-    for var in ["SERV_USERNAME", "SERV_PASSWORD"] {
+    for var in ["SERV_USERNAME", "SERV_PASSWORD", "SERV_AUTH"] {
         let err = try_parse_env(&[], &[(var, "")]).unwrap_err().to_string();
         assert!(
             err.contains(&format!(
