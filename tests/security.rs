@@ -1068,11 +1068,6 @@ async fn health_bypass_covers_only_the_exact_path() {
             let res = get(&fx, &target).await;
             assert!(!res.leaks(), "{target}: {}", res.head);
             assert!(!contains(&res.body, b"hello world"), "{target}");
-            // hyper may refuse a target (400) before serv sees it; the assertion that
-            // matters is that it is never answered without credentials.
-            if res.status == 400 {
-                continue;
-            }
             assert_eq!(res.status, 401, "{target}: {}", res.head);
             assert!(res.header("www-authenticate").is_some(), "{target}");
         }
