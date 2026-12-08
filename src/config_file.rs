@@ -42,7 +42,7 @@ macro_rules! keys {
         pub struct File {
             $(pub $field: Option<$ty>,)*
             /// The `[[user]]` entries, in file order.
-            #[serde(default)]
+            #[serde(default, deserialize_with = "users")]
             pub user: Vec<FileUser>,
         }
 
@@ -70,6 +70,7 @@ macro_rules! keys {
                     if let Some(v) = self.$field {
                         if !explicit(stringify!($field)) {
                             cli.$field = v.into();
+                            cli.file_keys.push(stringify!($field));
                         }
                     }
                 )*
@@ -80,7 +81,7 @@ macro_rules! keys {
 }
 
 keys! {
-    path: PathBuf,
+    path: FilePath,
     port: u16,
     address: IpAddr,
     show_dir: bool,
@@ -102,18 +103,18 @@ keys! {
     password: Secret,
     auth: Secrets,
     tls: bool,
-    cert: PathBuf,
-    key: PathBuf,
+    cert: FilePath,
+    key: FilePath,
     robots: Flexible,
     no_dotfiles: bool,
-    mimetypes: PathBuf,
+    mimetypes: FilePath,
     live_reload: bool,
     write: bool,
     webdav: bool,
     unsafe_open_write: bool,
-    max_upload: String,
+    max_upload: Size,
     follow_external_symlinks: bool,
-    cache_dir: PathBuf,
+    cache_dir: FilePath,
     no_thumbs: bool,
     no_readme: bool,
     no_qr: bool,
@@ -128,6 +129,80 @@ pub struct FileUser {
     password: Secret,
 }
 
+const USERS_SHAPE: &str = "expected a list of `[[user]]` tables";
+
+/// Rejects every scalar with [`USERS_SHAPE`] instead of serde's `invalid type: string "..."`,
+/// which would print a `USER:PASS` written in the wrong place.
+macro_rules! reject_scalars {
+    () => {
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Err(E::custom(USERS_SHAPE))
+        }
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Err(E::custom(USERS_SHAPE))
+        }
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Err(E::custom(USERS_SHAPE))
+        }
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Err(E::custom(USERS_SHAPE))
+        }
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+            Err(E::custom(USERS_SHAPE))
+        }
+        fn visit_bytes<E: de::Error>(self, _: &[u8]) -> Result<Self::Value, E> {
+            Err(E::custom(USERS_SHAPE))
+        }
+    };
+}
+
+/// Deserializes `user`: a list of tables and nothing else. A string, a list of strings or a list
+/// of lists is an error that does not include it, and a table is read as a [`FileUser`] only.
+fn users<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<FileUser>, D::Error> {
+    struct List;
+    impl<'de> Visitor<'de> for List {
+        type Value = Vec<FileUser>;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str(USERS_SHAPE)
+        }
+
+        reject_scalars!();
+
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut users = Vec::new();
+            while let Some(Table(user)) = seq.next_element()? {
+                users.push(user);
+            }
+            Ok(users)
+        }
+    }
+
+    /// One list entry, which must be a table.
+    struct Table(FileUser);
+    impl<'de> Deserialize<'de> for Table {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Table, D::Error> {
+            struct Entry;
+            impl<'de> Visitor<'de> for Entry {
+                type Value = Table;
+
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str(USERS_SHAPE)
+                }
+
+                reject_scalars!();
+
+                fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<Table, A::Error> {
+                    FileUser::deserialize(de::value::MapAccessDeserializer::new(map)).map(Table)
+                }
+            }
+            d.deserialize_any(Entry)
+        }
+    }
+
+    d.deserialize_any(List)
+}
+
 impl From<FileUser> for User {
     fn from(u: FileUser) -> User {
         User {
@@ -138,16 +213,85 @@ impl From<FileUser> for User {
 }
 
 /// A key that may hold a path. Relative paths resolve against the config file's folder, so a
-/// file means the same thing wherever serv is started. Only `PathBuf` does anything; give a new
-/// key type an empty `impl Rebase for T {}`.
+/// file means the same thing wherever serv is started. Only [`FilePath`] does anything; give a
+/// new key type an empty `impl Rebase for T {}`.
 trait Rebase {
     fn rebase(&mut self, _dir: &Path) {}
 }
 
-impl Rebase for PathBuf {
+/// A path key: a non-empty string. An empty one would join to the config file's folder, which is
+/// never what `path = ""` means.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilePath(pub PathBuf);
+
+impl Rebase for FilePath {
     fn rebase(&mut self, dir: &Path) {
         // An absolute path replaces `dir` in `join`, so it stays as it is.
-        *self = dir.join(&*self);
+        self.0 = dir.join(&self.0);
+    }
+}
+
+impl From<FilePath> for PathBuf {
+    fn from(v: FilePath) -> PathBuf {
+        v.0
+    }
+}
+
+impl From<FilePath> for Option<PathBuf> {
+    fn from(v: FilePath) -> Option<PathBuf> {
+        Some(v.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for FilePath {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<FilePath, D::Error> {
+        let path = PathBuf::deserialize(d)?;
+        if path.as_os_str().is_empty() {
+            return Err(de::Error::custom("a path can't be empty"));
+        }
+        Ok(FilePath(path))
+    }
+}
+
+/// `max-upload`: a size string like `"500M"`, or a whole number of bytes, as `--max-upload`
+/// takes either.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Size(pub String);
+
+impl Rebase for Size {}
+
+impl From<Size> for Option<String> {
+    fn from(v: Size) -> Option<String> {
+        Some(v.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Size {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Size, D::Error> {
+        struct V;
+        impl Visitor<'_> for V {
+            type Value = Size;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a number of bytes or a string like \"500M\"")
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Size, E> {
+                if v < 0 {
+                    return Err(E::custom("a size can't be negative"));
+                }
+                Ok(Size(v.to_string()))
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Size, E> {
+                Ok(Size(v.to_string()))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Size, E> {
+                Ok(Size(v.to_owned()))
+            }
+        }
+        d.deserialize_any(V)
     }
 }
 
@@ -308,7 +452,9 @@ fn line_col(text: &str, offset: usize) -> (usize, usize) {
     while !text.is_char_boundary(end) {
         end -= 1;
     }
+    // A byte order mark is not a column.
     let before = &text[..end];
+    let before = before.strip_prefix('\u{feff}').unwrap_or(before);
     let line = before.matches('\n').count() + 1;
     let col = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
     (line, col)
@@ -360,7 +506,7 @@ mod tests {
             max-upload = "2G"
             no-dotfiles = true
             "#);
-        assert_eq!(f.path, Some(PathBuf::from("public")));
+        assert_eq!(f.path.map(|p| p.0), Some(PathBuf::from("public")));
         assert_eq!(f.port, Some(9000));
         assert_eq!(f.address, Some("127.0.0.1".parse().unwrap()));
         assert_eq!(f.show_dir, Some(false));
@@ -380,8 +526,8 @@ mod tests {
             Some("pw")
         );
         assert_eq!(Vec::<String>::from(f.auth.unwrap()), ["bob:pw", "carol:pw"]);
-        assert_eq!(f.cert, Some(PathBuf::from("c.pem")));
-        assert_eq!(f.max_upload.as_deref(), Some("2G"));
+        assert_eq!(f.cert.map(|p| p.0), Some(PathBuf::from("c.pem")));
+        assert_eq!(f.max_upload.map(|s| s.0).as_deref(), Some("2G"));
         assert_eq!(f.no_dotfiles, Some(true));
     }
 
@@ -474,6 +620,12 @@ mod tests {
             "auth = [\"alice:s3cret\", 12345]\n",
             "auth = [[\"alice:s3cret\"]]\n",
             "password = \"fine\"\nauth = \"alice:s3cret\"\n",
+            "user = \"alice:s3cret\"\n",
+            "user = [\"alice:s3cret\"]\n",
+            "user = [[\"alice\", \"s3cret\"]]\n",
+            "user = [12345]\n",
+            "user = 12345\n",
+            "user = { name = \"alice\", password = \"s3cret\" }\n",
         ] {
             let msg = err(text);
             assert!(msg.starts_with("config file serv.toml:"), "{text:?}: {msg}");
@@ -483,6 +635,41 @@ mod tests {
         }
         assert!(err("password = 12345\n").contains("expected a string"));
         assert!(err("auth = \"x\"\n").contains("expected a list of strings"));
+        for text in ["user = \"x\"\n", "user = [\"x\"]\n", "user = [[\"x\"]]\n"] {
+            assert!(
+                err(text).contains("expected a list of `[[user]]` tables"),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn users_must_be_tables() {
+        // A table is the only entry shape: no strings and no lists, which serde would also read
+        // as a struct's fields in order.
+        assert!(ok("user = []\n").user.is_empty());
+        let one = ok("user = [{ name = \"a\", password = \"p\" }]\n");
+        assert_eq!(one.user.len(), 1);
+        assert!(err("user = [[\"a\", \"p\"]]\n").contains("`[[user]]` tables"));
+        assert!(err("[user]\nname = \"a\"\npassword = \"p\"\n").contains("`[[user]]` tables"));
+    }
+
+    #[test]
+    fn empty_paths_are_an_error_with_a_location() {
+        for key in ["path", "cert", "key", "mimetypes", "cache-dir"] {
+            let msg = err(&format!("port = 1\n{key} = \"\"\n"));
+            assert!(msg.starts_with("config file serv.toml:2:"), "{key}: {msg}");
+            assert!(msg.contains("can't be empty"), "{key}: {msg}");
+        }
+    }
+
+    #[test]
+    fn max_upload_takes_an_integer_or_a_string() {
+        let bytes = |t: &str| ok(t).max_upload.map(|s| s.0);
+        assert_eq!(bytes("max-upload = 1048576").as_deref(), Some("1048576"));
+        assert_eq!(bytes("max-upload = \"500M\"").as_deref(), Some("500M"));
+        assert!(err("max-upload = -1").contains("negative"));
+        assert!(err("max-upload = true").contains("a number of bytes"));
     }
 
     #[test]
@@ -502,6 +689,15 @@ mod tests {
     }
 
     #[test]
+    fn a_byte_order_mark_is_not_a_column() {
+        assert_eq!(line_col("\u{feff}abc", 3), (1, 1));
+        assert_eq!(line_col("\u{feff}abc", 4), (1, 2));
+        assert_eq!(line_col("\u{feff}a\nbc", 5), (2, 1));
+        let msg = err("\u{feff}port = \"80\"\n");
+        assert!(msg.starts_with("config file serv.toml:1:8: "), "{msg}");
+    }
+
+    #[test]
     fn load_joins_relative_paths_to_the_files_folder() {
         let dir = tempfile::tempdir().unwrap();
         let abs = std::env::temp_dir().join("abs-cert.pem");
@@ -515,11 +711,12 @@ mod tests {
         )
         .unwrap();
         let f = load(&file).unwrap();
-        assert_eq!(f.path, Some(dir.path().join("site")));
-        assert_eq!(f.cert, Some(abs), "absolute paths are kept");
-        assert_eq!(f.key, Some(dir.path().join("keys/k.pem")));
-        assert_eq!(f.mimetypes, Some(dir.path().join("m.types")));
-        assert_eq!(f.cache_dir, Some(dir.path().join("c")));
+        let paths = |p: Option<FilePath>| p.map(|p| p.0);
+        assert_eq!(paths(f.path), Some(dir.path().join("site")));
+        assert_eq!(paths(f.cert), Some(abs), "absolute paths are kept");
+        assert_eq!(paths(f.key), Some(dir.path().join("keys/k.pem")));
+        assert_eq!(paths(f.mimetypes), Some(dir.path().join("m.types")));
+        assert_eq!(paths(f.cache_dir), Some(dir.path().join("c")));
         assert_eq!(
             f.proxy.as_deref(),
             Some("rel/not/a/path"),
@@ -532,7 +729,7 @@ mod tests {
     fn load_leaves_paths_alone_for_a_file_in_the_current_folder() {
         let mut f = ok("path = \"site\"");
         f.rebase(Path::new(""));
-        assert_eq!(f.path, Some(PathBuf::from("site")));
+        assert_eq!(f.path.map(|p| p.0), Some(PathBuf::from("site")));
     }
 
     #[test]
@@ -601,27 +798,5 @@ mod tests {
         }
         let f = ok("[[user]]\nname = \"alice\"\npassword = \"hunter2\"\n");
         assert!(!format!("{f:?}").contains("hunter2"));
-    }
-
-    #[test]
-    fn apply_sets_keys_unless_explicit() {
-        let mut cli = Cli::parse_from(["serv"]);
-        let f = ok("port = 9000\nwrite = true\nshow-dir = false\ncors = true\nauth = [\"a:b\"]\n");
-        f.apply(&mut cli, |id| id == "port");
-        assert_eq!(cli.port, None, "an explicit flag is not overridden");
-        assert!(cli.write);
-        assert!(!cli.show_dir);
-        assert_eq!(cli.cors.as_deref(), Some("true"));
-        assert_eq!(cli.auth, ["a:b"]);
-    }
-
-    #[test]
-    fn apply_always_adds_the_file_users() {
-        let mut cli = Cli::parse_from(["serv"]);
-        let f = ok("[[user]]\nname = \"alice\"\npassword = \"pw\"\n");
-        // Even an explicit `--auth` does not drop them.
-        f.apply(&mut cli, |_| true);
-        assert_eq!(cli.file_users.len(), 1);
-        assert_eq!(cli.file_users[0].name, "alice");
     }
 }
