@@ -4,6 +4,7 @@ use axum::extract::{Request, State};
 use axum::response::Response;
 use serde::Serialize;
 
+use crate::access::{Caller, Ops};
 use crate::state::AppState;
 
 #[derive(Debug, Clone, Serialize)]
@@ -11,6 +12,7 @@ use crate::state::AppState;
 pub struct Info {
     pub version: &'static str,
     pub root_name: String,
+    pub can: Ops,
     pub writable: bool,
     pub auth: bool,
     pub tls: bool,
@@ -22,7 +24,7 @@ pub struct Info {
     pub max_upload: Option<u64>,
 }
 
-pub async fn handler(State(s): State<AppState>, _req: Request) -> Response {
+pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
     let config = s.config.clone();
     let port = s.local_addr.port();
     // Interface enumeration is a syscall; keep it off the async runtime.
@@ -30,10 +32,12 @@ pub async fn handler(State(s): State<AppState>, _req: Request) -> Response {
         .await
         .unwrap_or_default();
     let c = &s.config;
+    let can = s.access.ops(&Caller::of(req.extensions()));
     let info = Info {
         version: env!("CARGO_PKG_VERSION"),
         root_name: root_name(&s.root.canon),
-        writable: c.write,
+        can,
+        writable: can.any_write(),
         auth: c.has_auth(),
         tls: c.tls,
         live_reload: c.live_reload,

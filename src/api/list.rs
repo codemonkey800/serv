@@ -13,6 +13,7 @@ use axum::response::Response;
 use serde::Serialize;
 
 use super::search::{raw_params, raw_path};
+use crate::access::{Caller, Ops};
 use crate::files::mime;
 use crate::kind;
 use crate::safe_path::{self, PathError, Resolved, Root};
@@ -38,6 +39,7 @@ pub struct Entry {
 pub struct Listing {
     pub path: String,
     pub parent: Option<String>,
+    pub can: Ops,
     pub writable: bool,
     pub entries: Vec<Entry>,
 }
@@ -108,7 +110,9 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
         .await
         .unwrap_or(Err(PathError::NotFound));
     match resolved {
-        Ok(dir) if dir.is_dir() => listing_json(&s, &dir, hidden).await,
+        Ok(dir) if dir.is_dir() => {
+            listing_json(&s, &dir, hidden, &Caller::of(req.extensions())).await
+        }
         Ok(_) => super::error(
             StatusCode::BAD_REQUEST,
             "bad_request",
@@ -119,14 +123,19 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
 }
 
 /// The folder listing JSON for `dir`, shared with `GET /<dir>/` + `Accept: application/json`.
-pub async fn listing_json(s: &AppState, dir: &Resolved, include_hidden: bool) -> Response {
+pub async fn listing_json(
+    s: &AppState,
+    dir: &Resolved,
+    include_hidden: bool,
+    caller: &Caller,
+) -> Response {
     let root = s.root.clone();
     let fs_path = dir.fs_path.clone();
     let rel = dir.rel.clone();
     let opts = ListOpts {
         hidden: include_hidden && s.config.dotfiles,
         follow_external_symlinks: s.config.follow_external_symlinks,
-        writable: s.config.write,
+        can: s.access.ops(caller),
         mimetypes: s.config.mimetypes.clone(),
     };
     // Serializing a big listing is real work too, so it stays on the blocking thread.
@@ -172,6 +181,7 @@ fn listing_body(listing: &Listing) -> serde_json::Result<Vec<u8>> {
     let shell = Listing {
         path: listing.path.clone(),
         parent: listing.parent.clone(),
+        can: listing.can,
         writable: listing.writable,
         entries: Vec::new(),
     };
@@ -219,7 +229,7 @@ fn listing_body(listing: &Listing) -> serde_json::Result<Vec<u8>> {
 struct ListOpts {
     hidden: bool,
     follow_external_symlinks: bool,
-    writable: bool,
+    can: Ops,
     mimetypes: Option<std::path::PathBuf>,
 }
 
@@ -320,7 +330,8 @@ fn read_listing(root: &Root, fs_path: &Path, rel: &str, opts: &ListOpts) -> io::
     Ok(Listing {
         path: rel.to_string(),
         parent: parent_of(rel),
-        writable: opts.writable,
+        can: opts.can,
+        writable: opts.can.any_write(),
         entries,
     })
 }
@@ -411,6 +422,7 @@ fn digit_run(s: &[u8], start: usize) -> (&[u8], usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::access::Op;
 
     #[test]
     fn natural_order() {
@@ -524,6 +536,7 @@ mod tests {
         Listing {
             path: "/d/".into(),
             parent: Some("/".into()),
+            can: Ops::READ.union(Ops::of(Op::Upload)),
             writable: true,
             entries,
         }
