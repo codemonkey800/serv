@@ -70,6 +70,7 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
       }
     });
   };
+  const batchErrors = new Set<string>();
   const queue = new UploadQueue({
     send,
     maxUpload: () => currentInfo()?.maxUpload,
@@ -78,12 +79,23 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
       dirs.forEach(invalidate);
       if (dirs.includes(h.dir())) refreshSoon();
     },
-    onError: (item: UploadItem) => toast(`Couldn't upload “${item.name}”: ${item.error}`, { kind: 'error' }),
+    onError: (item: UploadItem) => {
+      // One toast per batch for an error that repeats, e.g. a dropped folder on a server without
+      // mkdir fails every nested file the same way. The queue panel still lists each one.
+      const msg = item.error ?? '';
+      if (batchErrors.has(msg)) return;
+      batchErrors.add(msg);
+      toast(`Couldn't upload “${item.name}”: ${msg}`, { kind: 'error' });
+    },
   });
   onCleanup(() => queue.cancelAll());
-  const enqueue = (files: PickedFile[], dir = h.dir()) => {
-    if (!files.length || !canUpload()) return;
-    queue.add(files, dir);
+  // Callers check `canUpload` when the files are picked or dropped. The folder and whether it
+  // allows overwriting are fixed then too, since a drop is read asynchronously and the user may
+  // have navigated away by the time it finishes.
+  const enqueue = (files: PickedFile[], dir = h.dir(), canOverwrite = canDelete()) => {
+    if (!files.length) return;
+    batchErrors.clear();
+    queue.add(files, dir, canOverwrite);
     setShowQueue(true);
   };
   const conflict = createMemo(() => (queue.version(), queue.conflict));
@@ -156,16 +168,19 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
   onSettled(() => {
     const root = h.root;
     let depth = 0;
+    // Every file drag in browse mode is cancelled, so a miss never navigates the tab to the file
+    // (and kills in-flight uploads). Only the overlay and the upload depend on `can`.
     const enter = (e: DragEvent) => {
-      if (!hasFiles(e) || !browsing() || !canUpload()) return;
+      if (!hasFiles(e) || !browsing()) return;
       e.preventDefault();
+      if (!canUpload()) return;
       depth++;
       setDrag({ count: e.dataTransfer?.items?.length ?? 0 });
     };
     const over = (e: DragEvent) => {
-      if (!hasFiles(e) || !browsing() || !canUpload()) return;
+      if (!hasFiles(e) || !browsing()) return;
       e.preventDefault();
-      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+      if (e.dataTransfer) e.dataTransfer.dropEffect = canUpload() ? 'copy' : 'none';
     };
     const leave = (e: DragEvent) => {
       if (!hasFiles(e)) return;
@@ -173,14 +188,20 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
       if (!depth) setDrag(null);
     };
     const drop = (e: DragEvent) => {
-      if (!hasFiles(e) || !browsing() || !canUpload() || !e.dataTransfer) return;
+      if (!hasFiles(e) || !browsing()) return;
       e.preventDefault();
       depth = 0;
       setDrag(null);
+      if (!canUpload()) {
+        toast('Uploads are not allowed in this folder.', { kind: 'error' });
+        return;
+      }
+      if (!e.dataTransfer) return;
       const dir = h.dir();
+      const overwrite = canDelete();
       filesFromDrop(e.dataTransfer).then(
         (files) => {
-          if (files.length) enqueue(files, dir);
+          if (files.length) enqueue(files, dir, overwrite);
           else toast('Nothing to upload in that drop.', { kind: 'error' });
         },
         (x) => toast(errorText(x), { kind: 'error' }),
@@ -294,7 +315,7 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
           <ConflictDialog
             item={c()}
             more={moreConflicts()}
-            canOverwrite={h.can().includes('delete')}
+            canOverwrite={c().canOverwrite}
             onResolve={(r, all) => queue.resolve(c().id, r, all)}
           />
         )}

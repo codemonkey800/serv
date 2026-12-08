@@ -88,8 +88,9 @@ export function Browser() {
     const l = load();
     return l.status === 'ok' ? entriesOf(l.listing) : [];
   });
-  const can = createMemo((): readonly Op[] => {
+  const can = createMemo((prev?: readonly Op[]): readonly Op[] => {
     const l = load();
+    if (l.status === 'loading') return prev ?? NO_OPS;
     return l.status === 'ok' && Array.isArray(l.listing?.can) ? l.listing.can : NO_OPS;
   });
   const shown = createMemo(() => sortEntries(filterEntries(entries(), browserOrder().filter), browserOrder().sort));

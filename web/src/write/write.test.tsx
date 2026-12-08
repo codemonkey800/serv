@@ -8,6 +8,7 @@ import { setView } from '../browser/order';
 import { selection } from '../browser/selection';
 import { entry, fakeLayout, go, INFO, listing, press, resetAll, settle, stubServer } from '../browser/testutil';
 import { ToastHost } from '../lib/toast';
+import { browseUrl, navigate } from '../app/router';
 import { WriteLayer } from '.';
 import type { SendRequest, Transfer } from './uploads';
 
@@ -716,5 +717,136 @@ describe('per-operation gating', () => {
     expect(container.querySelector('.scroll.w')).toBeNull();
     expect(button('Upload')).toBeNull();
     expect(button(/New folder/)).toBeNull();
+  });
+});
+
+describe('drops while the folder changes', () => {
+  const drop = (...names: string[]) => {
+    const ev = new Event('drop', { bubbles: true, cancelable: true }) as DragEvent;
+    const items = names.map((name) => ({
+      kind: 'file',
+      webkitGetAsEntry: () => ({
+        isFile: true,
+        isDirectory: false,
+        name,
+        file: (ok: (f: File) => void) => ok(new File([name], name)),
+      }),
+    }));
+    Object.defineProperty(ev, 'dataTransfer', { value: { types: ['Files'], items, files: [], dropEffect: 'none' } });
+    return ev;
+  };
+  const enter = () => {
+    const ev = new Event('dragenter', { bubbles: true, cancelable: true }) as DragEvent;
+    Object.defineProperty(ev, 'dataTransfer', { value: { types: ['Files'], items: [], files: [], dropEffect: 'none' } });
+    return ev;
+  };
+  /** Makes listing `/d/sub/` hang until `release` is called. */
+  function hangSub() {
+    const real = globalThis.fetch;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).includes('/__serv/api/list') && decodeURIComponent(String(input)).includes('/d/sub/')) await gate;
+        return real(input, init);
+      }),
+    );
+    return release;
+  }
+
+  it('keeps the write controls and accepts a drop while the next folder loads', async () => {
+    const { send, calls } = sender();
+    const { container } = await mount(files(), {}, send);
+    hangSub();
+    navigate(browseUrl('/d/sub/'));
+    await settle();
+    expect(container.querySelector('[data-upload-input]')).not.toBeNull();
+    expect(screen.queryAllByRole('button', { name: 'Upload' }).length).toBeGreaterThan(0);
+    const root = container.querySelector('[data-browser]')!;
+    const over = enter();
+    root.dispatchEvent(over);
+    expect(over.defaultPrevented).toBe(true);
+    const d = drop('x.md');
+    root.dispatchEvent(d);
+    expect(d.defaultPrevented).toBe(true);
+    await settle();
+    expect(calls.map((c) => [c.req.dir, c.req.name])).toEqual([['/d/sub/', 'x.md']]);
+  });
+
+  it('cancels a file drop on an error page and says why', async () => {
+    const { send, calls } = sender();
+    const { container } = await mount(files(), {}, send);
+    navigate(browseUrl('/d/missing/'));
+    await settle();
+    expect(container.querySelector('[data-upload-input]')).toBeNull();
+    const root = container.querySelector('[data-browser]')!;
+    const over = enter();
+    root.dispatchEvent(over);
+    expect(over.defaultPrevented).toBe(true);
+    flush();
+    expect(container.querySelector('[data-drop]')).toBeNull();
+    const d = drop('x.md');
+    root.dispatchEvent(d);
+    expect(d.defaultPrevented).toBe(true);
+    await settle();
+    expect(calls).toHaveLength(0);
+    expect(toasts().some((t) => t?.includes('not allowed'))).toBe(true);
+  });
+
+  it('uploads into the folder it was dropped on, even after navigating away', async () => {
+    const { send, calls } = sender();
+    const { container } = await mount(files(), {}, send);
+    const root = container.querySelector('[data-browser]')!;
+    root.dispatchEvent(drop('x.md'));
+    navigate(browseUrl('/d/missing/'));
+    await settle();
+    expect(calls.map((c) => [c.req.dir, c.req.name])).toEqual([['/d/', 'x.md']]);
+  });
+
+  it('offers Overwrite by the upload folder, not the folder on screen', async () => {
+    const { send, calls } = sender();
+    const { container } = await mount(files(), {}, send);
+    const root = container.querySelector('[data-browser]')!;
+    root.dispatchEvent(drop('x.md'));
+    await settle();
+    navigate(browseUrl('/d/missing/'));
+    await settle();
+    calls[0].reply(409, { error: 'exists', message: 'exists' });
+    await settle();
+    expect(screen.getByRole('button', { name: /Overwrite/ })).toBeInTheDocument();
+  });
+});
+
+describe('repeated upload errors', () => {
+  it('toasts once per batch for the same message', async () => {
+    const { send, calls } = sender();
+    const { container } = await mount(files(), { can: ['read', 'upload'] }, send);
+    const ev = new Event('drop', { bubbles: true, cancelable: true }) as DragEvent;
+    const file = (name: string) => ({
+      isFile: true,
+      isDirectory: false,
+      name,
+      file: (ok: (f: File) => void) => ok(new File([name], name)),
+    });
+    const dir = {
+      isFile: false,
+      isDirectory: true,
+      name: 'trip',
+      createReader: () => {
+        let done = false;
+        return { readEntries: (ok: (l: unknown[]) => void) => ok(done ? [] : ((done = true), [file('a'), file('b'), file('c')])) };
+      },
+    };
+    Object.defineProperty(ev, 'dataTransfer', {
+      value: { types: ['Files'], items: [{ kind: 'file', webkitGetAsEntry: () => dir }], files: [], dropEffect: 'none' },
+    });
+    container.querySelector('[data-browser]')!.dispatchEvent(ev);
+    await settle();
+    expect(calls).toHaveLength(3);
+    for (const c of calls) c.reply(403, { error: 'forbidden', message: 'needs a new folder, mkdir is not allowed' });
+    await settle();
+    expect(toasts().filter((t) => t?.includes('mkdir is not allowed'))).toHaveLength(1);
+    expect(screen.getByRole('region', { name: 'Uploads' }).querySelectorAll('[data-status=failed]')).toHaveLength(3);
   });
 });

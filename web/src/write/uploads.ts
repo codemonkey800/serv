@@ -15,6 +15,8 @@ export interface UploadItem {
   readonly file: Blob;
   /** Target folder, ending in `/`. */
   readonly dir: string;
+  /** Whether `dir` allowed `delete` when the upload was queued, which Overwrite needs. */
+  readonly canOverwrite: boolean;
   /** The name as picked or dropped, `/`-separated below `dir`. */
   readonly original: string;
   /** The name being sent: `original`, or a `name (n).ext` copy after Keep both. */
@@ -154,7 +156,7 @@ export class UploadQueue {
     return this.items.find((i) => i.status === 'conflict');
   }
 
-  add(files: PickedFile[], dir: string): UploadItem[] {
+  add(files: PickedFile[], dir: string, canOverwrite = false): UploadItem[] {
     if (!files.length) return [];
     if (!this.busy) {
       this.batchStart = Date.now();
@@ -165,6 +167,7 @@ export class UploadQueue {
       id: this.nextId++,
       file: f.file,
       dir,
+      canOverwrite,
       original: f.name,
       name: f.name,
       size: f.file.size,

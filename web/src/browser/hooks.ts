@@ -10,7 +10,11 @@ export interface BrowserHandle {
   dir: Accessor<string>;
   /** Every entry in the loaded listing, unfiltered. Empty until it loads. */
   entries: Accessor<Entry[]>;
-  /** The caller's operations in the loaded folder. Empty until it loads, and on error. */
+  /**
+   * The caller's operations in the loaded folder. While another folder loads it keeps the previous
+   * value, so write controls don't unmount on every navigation. Empty before the first listing and
+   * after an error.
+   */
   can: Accessor<readonly Op[]>;
   /** Entries in display order, after the type filter. */
   shown: Accessor<Entry[]>;
