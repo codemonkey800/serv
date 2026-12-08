@@ -214,6 +214,11 @@ pub struct Cli {
     #[arg(skip)]
     pub file_has_passwords: bool,
 
+    /// The arg ids the config file set, so an error can name the key instead of a flag. Not a
+    /// flag: [`config_file::File::apply`] fills it.
+    #[arg(skip)]
+    pub file_keys: Vec<&'static str>,
+
     /// Print version.
     #[arg(short = 'v', long, action = ArgAction::Version)]
     pub version: Option<bool>,
