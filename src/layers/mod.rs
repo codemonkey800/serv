@@ -14,7 +14,8 @@
 //! the [`Caller`] in the request extensions (and in the response's). With no users defined it
 //! ignores `Authorization` and every caller is anonymous. With users defined, a good login's
 //! `Authorization` header is removed before the request goes inward, so serv's credentials
-//! never reach a `-P` proxy upstream.
+//! never reach a `-P` proxy upstream. The one exception is `/__serv/health`, matched by exact
+//! path: it is answered without credentials and its `Authorization` header is ignored.
 
 use std::io::Write;
 use std::net::SocketAddr;
@@ -116,12 +117,13 @@ pub fn apply(router: Router, s: &AppState) -> Router {
     }
 
     // Always installed, so every request carries a `Caller`. With no users it never reads
-    // `Authorization`: `-P` proxy setups send their own bearer tokens upstream.
+    // `Authorization`: `-P` proxy setups send their own bearer tokens upstream. The health
+    // check is answered without a login, for its exact path only.
     let users = s.users.clone();
     router = router.layer(middleware::from_fn(move |mut req: Request, next: Next| {
         let users = users.clone();
         async move {
-            let caller = if users.is_empty() {
+            let caller = if users.is_empty() || req.uri().path() == crate::api::health::PATH {
                 Caller::Anonymous
             } else {
                 match sign_in(&users, req.headers()) {

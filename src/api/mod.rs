@@ -2,6 +2,7 @@
 
 pub mod download;
 pub mod fs;
+pub mod health;
 pub mod info;
 pub mod list;
 pub mod livereload;
@@ -48,6 +49,7 @@ pub fn routes(config: &Config) -> Router<AppState> {
         .route("/__serv/livereload", get(livereload::events))
         .route("/__serv/livereload.js", get(livereload::script))
         .route("/__serv/assets/{*file}", get(crate::ui::asset))
+        .route(health::PATH, get(health::handler))
         .route("/__serv", any(unknown))
         .route("/__serv/", any(unknown))
         .route("/__serv/{*rest}", any(unknown));
