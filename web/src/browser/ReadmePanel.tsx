@@ -1,6 +1,7 @@
 import { Show } from '@solidjs/web';
 import { createEffect, createMemo, createSignal } from 'solid-js';
 import { isAbort } from '../api/error';
+import { stripPrefix } from '../app/prefix';
 import { browseUrl, navigate, parseLocation, rawUrl, viewUrl } from '../app/router';
 import { resolvedTheme } from '../app/theme';
 import { formatSize } from '../lib/format';
@@ -131,7 +132,7 @@ export default function ReadmePanel(props: {
     // The renderer can't tell `docs` from a file, so a link to one of this listing's folders
     // that lacks the slash is sent to the browser, not the viewer.
     const u = new URL(link.href, location.href);
-    const r = parseLocation(u.pathname, u.search, u.hash);
+    const r = parseLocation(stripPrefix(u.pathname), u.search, u.hash);
     let href = link.href;
     if (r.mode === 'view' && r.entry == null && props.dirs?.has(r.path.replace(/\/+$/, ''))) {
       href = browseUrl(r.path) + u.hash;

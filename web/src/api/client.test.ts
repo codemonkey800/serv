@@ -240,5 +240,13 @@ describe('under a path prefix', () => {
     expect(vttUrl('/s.srt')).toBe('/files/__serv/vtt?path=/s.srt');
     expect(downloadUrl('/d/')).toBe('/files/__serv/download?path=/d/');
     expect(livereloadUrl()).toBe('/files/__serv/livereload');
+    expect(downloadUrl('/d/', 'tar.gz')).toBe('/files/__serv/download?path=/d/&format=tar.gz');
+  });
+
+  it('puts the prefix in front of the file path for fileHash', async () => {
+    setPrefixForTest('/files');
+    const f = stubFetch(new Response('ab'.repeat(32)));
+    await fileHash('/a b/c.iso');
+    expect(lastUrl(f)).toBe('/files/a%20b/c.iso?hash');
   });
 });

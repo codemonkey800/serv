@@ -120,7 +120,7 @@ export async function fetchText(url: string, signal?: AbortSignal): Promise<stri
  * Anything else, such as an HTML page from a dev server or proxy, is rejected.
  */
 export async function fileHash(path: string, signal?: AbortSignal): Promise<string> {
-  const res = await send(encodePath(path) + '?hash', { signal });
+  const res = await send(withPrefix(encodePath(path)) + '?hash', { signal });
   const reject = () => {
     void res.body?.cancel().catch(() => {});
     return new ApiError('unknown', 'invalid hash response', 200);

@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { createSignal, flush } from 'solid-js';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Entry } from '../api/types';
+import { setPrefixForTest } from '../app/prefix';
 import { syncRoute } from '../app/router';
 import { theme } from '../app/theme';
 import ReadmePanel from './ReadmePanel';
@@ -176,6 +177,32 @@ describe('links', () => {
     fireEvent.click(screen.getByText('plain'));
     expect(location.pathname + location.search).toBe('/docs/notes?view');
     expect(open).toHaveBeenCalledTimes(1);
+  });
+
+  it('fetches and routes links under a path prefix', async () => {
+    setPrefixForTest('/files');
+    try {
+      history.replaceState(null, '', '/files/docs/');
+      syncRoute();
+      const f = serve('[sub](sub)\n\n[plain](notes)');
+      const dirs = new Set(['/docs/sub']);
+      const open = vi.fn();
+      render(() => <ReadmePanel readme={md()} active dirs={dirs} onOpenFile={open} />);
+      await settle();
+      expect(f.mock.calls[0][0]).toBe('/files/docs/README.md');
+      expect(screen.getByText('sub').getAttribute('href')).toBe('/files/docs/sub?view');
+
+      fireEvent.click(screen.getByText('sub'));
+      expect(location.pathname + location.search).toBe('/files/docs/sub/');
+      expect(open).not.toHaveBeenCalled();
+      history.replaceState(null, '', '/files/docs/');
+      syncRoute();
+      fireEvent.click(screen.getByText('plain'));
+      expect(location.pathname + location.search).toBe('/files/docs/notes?view');
+      expect(open).toHaveBeenCalledTimes(1);
+    } finally {
+      setPrefixForTest(null);
+    }
   });
 
   it('keeps a slash-less folder link as a viewer link without the listing folders', async () => {
