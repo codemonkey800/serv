@@ -209,6 +209,11 @@ pub struct Cli {
     #[arg(skip)]
     pub file_users: Vec<User>,
 
+    /// True when the config file has `[[user]]`, `auth` or `password`, whether or not a flag
+    /// overrode them. Not a flag: [`config_file::File::apply`] fills it.
+    #[arg(skip)]
+    pub file_has_passwords: bool,
+
     /// Print version.
     #[arg(short = 'v', long, action = ArgAction::Version)]
     pub version: Option<bool>,

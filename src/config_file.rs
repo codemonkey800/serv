@@ -62,6 +62,10 @@ macro_rules! keys {
             /// Sets each key on `cli` unless `explicit(arg_id)` says the flag or its variable
             /// was given, so flags beat env vars and env vars beat the file.
             pub fn apply(self, cli: &mut Cli, explicit: impl Fn(&str) -> bool) {
+                // Whatever the flags override, the file still holds the passwords it holds.
+                cli.file_has_passwords = !self.user.is_empty()
+                    || self.auth.is_some()
+                    || self.password.is_some();
                 $(
                     if let Some(v) = self.$field {
                         if !explicit(stringify!($field)) {

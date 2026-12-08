@@ -78,6 +78,9 @@ pub struct Config {
     pub file_users: Vec<User>,
     /// The `--config` file, for naming it in errors.
     pub config_file: Option<PathBuf>,
+    /// The config file has `[[user]]`, `auth` or `password`. `validate` keeps such a file out of
+    /// the served folder.
+    pub config_file_has_passwords: bool,
     pub tls: bool,
     pub cert: PathBuf,
     pub key: PathBuf,
@@ -140,6 +143,7 @@ impl Config {
             auth: cli.auth,
             file_users: cli.file_users,
             config_file: cli.config,
+            config_file_has_passwords: cli.file_has_passwords,
             tls: cli.tls,
             cert: cli.cert,
             key: cli.key,
@@ -187,6 +191,7 @@ impl Config {
             auth: Vec::new(),
             file_users: Vec::new(),
             config_file: None,
+            config_file_has_passwords: false,
             tls: false,
             cert: PathBuf::from("cert.pem"),
             key: PathBuf::from("key.pem"),
@@ -213,6 +218,7 @@ impl Config {
         if !self.root.is_dir() {
             bail!("root folder {} does not exist", self.root.display());
         }
+        self.check_config_file_is_not_served()?;
         match (&self.username, &self.password) {
             (Some(_), None) => bail!("--username is set but --password is missing"),
             (None, Some(_)) => bail!("--password is set but --username is missing"),
@@ -250,6 +256,31 @@ impl Config {
                  or pass --unsafe-open-write \
                  (or bind to loopback with -a 127.0.0.1)",
                 self.address
+            );
+        }
+        Ok(())
+    }
+
+    /// Refuses a config file that holds passwords and sits inside the served folder, because
+    /// `/serv.toml` would hand every password to any client. Paths are compared canonical, so
+    /// symlinks and `..` can't hide the file.
+    fn check_config_file_is_not_served(&self) -> Result<()> {
+        let Some(file) = self.config_file.as_deref() else {
+            return Ok(());
+        };
+        if !self.config_file_has_passwords {
+            return Ok(());
+        }
+        let (Ok(file_abs), Ok(root_abs)) = (file.canonicalize(), self.root.canonicalize()) else {
+            return Ok(());
+        };
+        if file_abs.starts_with(&root_abs) {
+            bail!(
+                "config file {} holds passwords and is inside the served folder {}, \
+                 so anyone could download it. Move the file outside the folder, \
+                 or keep the passwords out of it and give them with --auth or SERV_AUTH",
+                file_abs.display(),
+                root_abs.display()
             );
         }
         Ok(())

@@ -556,3 +556,80 @@ fn write_on_all_interfaces_passes_validate_with_only_file_users() {
     );
     assert!(c.validate().is_err());
 }
+
+fn validate_config_in(root: &Path, file: &Path) -> anyhow::Result<()> {
+    let c = try_parse_env(&["--config", s(file), s(root)], &[]).unwrap();
+    c.validate()
+}
+
+#[test]
+fn a_config_file_with_users_inside_the_root_is_refused() {
+    let (dir, file) = config(ALICE);
+    let err = validate_config_in(dir.path(), &file).expect_err("served passwords");
+    let msg = err.to_string();
+    assert!(msg.contains("serv.toml"), "{msg}");
+    assert!(msg.contains("inside the served folder"), "{msg}");
+    assert!(msg.contains("SERV_AUTH"), "{msg}");
+    assert!(!msg.contains("a-pw"), "{msg}");
+}
+
+#[test]
+fn a_config_file_with_auth_or_password_inside_the_root_is_refused() {
+    for text in [
+        "auth = [\"carol:c-pw\"]\n",
+        "username = \"c\"\npassword = \"c-pw\"\n",
+    ] {
+        let (dir, file) = config(text);
+        assert!(validate_config_in(dir.path(), &file).is_err(), "{text}");
+    }
+}
+
+#[test]
+fn a_flag_that_overrides_the_files_passwords_does_not_lift_the_refusal() {
+    let (dir, file) = config("auth = [\"carol:c-pw\"]\n");
+    let c = try_parse_env(
+        &["--config", s(&file), "--auth", "dave:d-pw", s(dir.path())],
+        &[],
+    )
+    .unwrap();
+    assert!(c.validate().is_err());
+}
+
+#[test]
+fn a_config_file_without_passwords_inside_the_root_starts() {
+    let (dir, file) = config("port = 9000\n");
+    validate_config_in(dir.path(), &file).unwrap();
+}
+
+#[test]
+fn a_config_file_with_users_outside_the_root_starts() {
+    let (_cfg_dir, file) = config(ALICE);
+    let root = tempfile::tempdir().unwrap();
+    validate_config_in(root.path(), &file).unwrap();
+}
+
+#[test]
+fn a_config_file_in_a_subfolder_of_the_root_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let sub = root.path().join("conf").join("deep");
+    std::fs::create_dir_all(&sub).unwrap();
+    let file = sub.join("serv.toml");
+    std::fs::write(&file, ALICE).unwrap();
+    assert!(validate_config_in(root.path(), &file).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_root_or_dotdot_path_does_not_hide_the_file() {
+    let (dir, file) = config(ALICE);
+    let link_parent = tempfile::tempdir().unwrap();
+    let link = link_parent.path().join("link");
+    std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+    // Root reached through a symlink, file through its real path.
+    assert!(validate_config_in(&link, &file).is_err());
+    // File reached through `..`.
+    let sub = dir.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let dotdot = sub.join("..").join("serv.toml");
+    assert!(validate_config_in(dir.path(), &dotdot).is_err());
+}
