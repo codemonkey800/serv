@@ -85,6 +85,7 @@ describe('info()', () => {
     tls: false,
     liveReload: false,
     thumbs: true,
+    readme: true,
     ffmpeg: false,
     lanUrls: [],
     maxUpload: null,

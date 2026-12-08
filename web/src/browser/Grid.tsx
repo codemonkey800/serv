@@ -184,6 +184,7 @@ export function Grid(props: ViewProps) {
           )}
         </For>
       </div>
+      {props.after?.()}
     </div>
   );
 }

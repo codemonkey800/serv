@@ -76,7 +76,7 @@ field is listed here. All internal routes live under `/__serv/`; every other pat
 ## Routes
 
 ```
-GET  /__serv/api/info        {version, rootName, writable, auth, tls, liveReload, thumbs, ffmpeg, lanUrls[], maxUpload|null}
+GET  /__serv/api/info        {version, rootName, writable, auth, tls, liveReload, thumbs, readme, ffmpeg, lanUrls[], maxUpload|null}
 GET  /__serv/api/list?path=&hidden=1   Listing  (also: GET /<dir>/ with Accept: application/json)
 GET  /__serv/api/search?q=&path=&limit=&hidden=1   {results:[{path,name,kind,isDir,score,indices[]}], truncated, indexing}
 GET  /__serv/api/size?path=          {bytes, files, partial}
@@ -104,8 +104,9 @@ method returns 405 with code `bad_request`.
 ### Notes per route
 
 - **info**: `rootName` is the root folder's name, or its full path when it has none. `auth` is true when at least one user is defined.
-  `thumbs` is false with `--no-thumbs`. `ffmpeg` is true when ffmpeg was found on PATH.
+  `thumbs` is false with `--no-thumbs`. `readme` is false with `--no-readme`. `ffmpeg` is true when ffmpeg was found on PATH.
   `lanUrls` is the list the banner prints. `maxUpload` is in bytes, or `null` when unlimited.
+  There is no README route. The UI picks the README from the `Listing` entries (so hidden-file and symlink rules apply) and fetches it as a raw file.
 - **list**: `path` defaults to `/` and must be a folder; a file gives 400 `bad_request`.
   Dotfiles are listed only with `hidden=1`, and never with `--no-dotfiles`. Folders sort
   first, then natural case-insensitive name order. Names that aren't UTF-8, broken symlinks,

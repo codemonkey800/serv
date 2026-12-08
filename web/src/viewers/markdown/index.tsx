@@ -12,9 +12,7 @@ import { preloadedText } from '../../viewer/preload';
 import Fallback from '../fallback';
 import type { ViewerProps } from '../types';
 import { IconCode } from './icons';
-import { drawDiagrams } from './mermaid';
-import { ID_PREFIX, docBase, renderMarkdown } from './render';
-import './markdown.css';
+import { articleLink, docBase, enhance, hashTarget, renderMarkdown } from './article';
 
 /** Persisted Rendered / Raw choice. */
 export const RAW_KEY = 'serv:md-raw';
@@ -73,20 +71,6 @@ function countLines(s: string): number {
   return s.endsWith('\n') ? n - 1 : n;
 }
 
-/** The element a `#slug` points at. Content ids carry DOMPurify's prefix. */
-function target(root: HTMLElement, hash: string): HTMLElement | null {
-  let id = hash.replace(/^#/, '');
-  if (!id) return null;
-  try {
-    id = decodeURIComponent(id);
-  } catch {
-    // keep it as written
-  }
-  const all = root.querySelectorAll<HTMLElement>('[id]');
-  for (const el of all) if (el.id === ID_PREFIX + id || el.id === id) return el;
-  return null;
-}
-
 /**
  * Markdown viewer: GitHub-flavored rendering with highlighted fences, Mermaid diagrams drawn on
  * demand, and a persisted Raw toggle that shows the highlighted source.
@@ -128,7 +112,7 @@ export default function MarkdownViewer(props: ViewerProps) {
 
   const scrollToHash = (hash: string) => {
     if (!article || /^#L\d/.test(hash)) return;
-    target(article, hash)?.scrollIntoView?.({ block: 'start' });
+    hashTarget(article, hash)?.scrollIntoView?.({ block: 'start' });
   };
 
   // Render the document when it's shown. Switching to raw and back keeps what was rendered.
@@ -154,19 +138,7 @@ export default function MarkdownViewer(props: ViewerProps) {
     ({ d, theme }) => {
       if (!d || !article) return;
       let stale = false;
-      const root = article;
-      for (const pre of root.querySelectorAll<HTMLElement>('pre.fence[data-lang]')) {
-        const code = pre.querySelector('code');
-        if (!code) continue;
-        const src = (code.textContent ?? '').replace(/\n$/, '');
-        highlight(src, pre.dataset.lang ?? null, theme).then(
-          (html) => {
-            if (!stale && code.isConnected) code.innerHTML = html;
-          },
-          () => {},
-        );
-      }
-      drawDiagrams(root, theme, () => stale).catch(() => {});
+      enhance(article, theme, () => stale);
       return () => {
         stale = true;
       };
@@ -209,19 +181,18 @@ export default function MarkdownViewer(props: ViewerProps) {
   onCleanup(() => window.removeEventListener('hashchange', onHash));
 
   const onArticleClick = (e: MouseEvent) => {
-    const a = (e.target as Element | null)?.closest?.('a');
-    if (!a || !article?.contains(a)) return;
-    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-    const href = a.getAttribute('href') ?? '';
-    if (a.hasAttribute('data-hash')) {
+    if (!article) return;
+    const link = articleLink(e, article);
+    if (!link) return;
+    if (link.kind === 'hash') {
       e.preventDefault();
-      const el = target(article, href);
+      const el = hashTarget(article, link.href);
       if (!el) return;
-      history.pushState(history.state, '', location.pathname + location.search + href);
+      history.pushState(history.state, '', location.pathname + location.search + link.href);
       el.scrollIntoView?.({ block: 'start' });
-    } else if (a.hasAttribute('data-internal')) {
+    } else {
       e.preventDefault();
-      navigate(href);
+      navigate(link.href);
     }
   };
 

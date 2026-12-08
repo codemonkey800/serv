@@ -6,6 +6,7 @@ import { theme } from '../../app/theme';
 import { clearPreloads } from '../../viewer/preload';
 import type { ViewerProps } from '../types';
 import MarkdownViewer, { RAW_KEY, RAW_ONLY_BYTES } from '.';
+import { articleLink, hashTarget } from './article';
 import { docBase, fenceLang, hasMermaid, linkRef, rawRef, renderMarkdown, slugify } from './render';
 
 const mm = vi.hoisted(() => ({
@@ -188,6 +189,38 @@ describe('links and images', () => {
     expect(by('j').getAttribute('href')).toBe('mailto:x@y.z');
   });
 
+  it('leaves query links to the browser and keeps ?view links as routes', () => {
+    const d = html('[a](f.zip?download) [b](f.png?raw) [c](g.md?view) [d](g.md)');
+    const by = (t: string) => [...d.querySelectorAll('a')].find((a) => a.textContent === t)!;
+    expect(by('a').getAttribute('href')).toBe('/docs/guide/f.zip?download');
+    expect(by('a').hasAttribute('data-external')).toBe(true);
+    expect(by('a').hasAttribute('data-internal')).toBe(false);
+    expect(by('a').hasAttribute('target')).toBe(false);
+    expect(by('b').hasAttribute('data-external')).toBe(true);
+    for (const t of ['c', 'd']) {
+      expect(by(t).hasAttribute('data-internal')).toBe(true);
+      expect(by(t).hasAttribute('data-external')).toBe(false);
+    }
+  });
+
+  it('drops image and media sources that point at /__serv/ routes', () => {
+    const d = html(
+      [
+        '![a](/__serv/download?path=/big)',
+        '![b](/__serv/api/size?path=/)',
+        '![c](../../__serv/x.png)',
+        '![d](/%5F_serv/download)',
+        '<video src="/__serv/download?path=/v" poster="/__serv/thumb?path=/v"></video>',
+        '![ok](img/a.png)',
+      ].join('\n\n'),
+    );
+    const imgs = [...d.querySelectorAll('img')];
+    expect(imgs.map((i) => i.getAttribute('src'))).toEqual([null, null, null, null, '/docs/guide/img/a.png']);
+    const v = d.querySelector('video')!;
+    expect(v.hasAttribute('src')).toBe(false);
+    expect(v.hasAttribute('poster')).toBe(false);
+  });
+
   it('resolves images and links inside an archive against the archive', () => {
     const b = docBase('docs/readme.md', '/__serv/zip/entry?path=/a%20b.zip&entry=docs%2Freadme.md');
     expect(b).toEqual({ dir: '/docs/', archive: '/a b.zip' });
@@ -338,5 +371,104 @@ describe('raw toggle', () => {
     const { container } = render(() => <MarkdownViewer {...props(entry('gone.md'))} />);
     await settle();
     expect(container.querySelector('[data-viewer=fallback]')).not.toBeNull();
+  });
+});
+
+describe('article helpers', () => {
+  const article = (md: string) => {
+    const root = document.createElement('article');
+    root.append(renderMarkdown(md, base));
+    document.body.append(root);
+    return root;
+  };
+  const click = (el: Element, init: MouseEventInit = {}) => {
+    let ev!: MouseEvent;
+    el.addEventListener('click', (e) => (ev = e as MouseEvent), { once: true });
+    el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0, ...init }));
+    return ev;
+  };
+
+  afterEach(() => {
+    document.body.replaceChildren();
+  });
+
+  describe('hashTarget', () => {
+    it('finds a heading by its slug, through the id prefix', () => {
+      const root = article('# First\n\n# Second\n');
+      expect(hashTarget(root, '#second')?.id).toBe('user-content-second');
+      expect(hashTarget(root, 'first')?.id).toBe('user-content-first');
+    });
+
+    it('matches a plain id', () => {
+      const root = document.createElement('div');
+      root.innerHTML = '<p id="plain">x</p>';
+      expect(hashTarget(root, '#plain')?.id).toBe('plain');
+    });
+
+    it('decodes a percent-encoded hash', () => {
+      const root = article('# Café au lait\n');
+      expect(hashTarget(root, '#caf%C3%A9-au-lait')?.textContent).toBe('Café au lait');
+    });
+
+    it('returns null for an empty, unknown or malformed hash', () => {
+      const root = article('# First\n');
+      expect(hashTarget(root, '')).toBeNull();
+      expect(hashTarget(root, '#')).toBeNull();
+      expect(hashTarget(root, '#missing')).toBeNull();
+      expect(hashTarget(root, '#%E0%A4%A')).toBeNull();
+    });
+  });
+
+  describe('articleLink', () => {
+    const link = (md: string, text: string, init?: MouseEventInit) => {
+      const root = article(md);
+      const a = [...root.querySelectorAll('a')].find((x) => x.textContent === text)!;
+      return { root, result: articleLink(click(a, init), root) };
+    };
+
+    it('classifies a #fragment link as hash', () => {
+      expect(link('[jump](#section)', 'jump').result).toEqual({ kind: 'hash', href: '#section' });
+    });
+
+    it('classifies a relative link as internal', () => {
+      expect(link('[next](next.md)', 'next').result).toEqual({ kind: 'internal', href: '/docs/guide/next.md?view' });
+    });
+
+    it('ignores a query link, which the browser follows', () => {
+      expect(link('[dl](f.zip?download)', 'dl').result).toBeNull();
+    });
+
+    it('ignores an external link', () => {
+      expect(link('[out](https://example.com/)', 'out').result).toBeNull();
+    });
+
+    it('ignores modified and non-primary clicks', () => {
+      for (const init of [{ ctrlKey: true }, { metaKey: true }, { shiftKey: true }, { altKey: true }, { button: 1 }]) {
+        expect(link('[next](next.md)', 'next', init).result).toBeNull();
+      }
+    });
+
+    it('ignores a click that was already prevented', () => {
+      const root = article('[next](next.md)');
+      const a = root.querySelector('a')!;
+      a.addEventListener('click', (e) => e.preventDefault());
+      expect(articleLink(click(a), root)).toBeNull();
+    });
+
+    it('ignores clicks off a link, and links outside the root', () => {
+      const root = article('text [next](next.md)');
+      expect(articleLink(click(root.querySelector('p')!), root)).toBeNull();
+      const other = document.createElement('a');
+      other.setAttribute('data-internal', '');
+      other.href = '/x';
+      document.body.append(other);
+      expect(articleLink(click(other), root)).toBeNull();
+    });
+
+    it('finds the link from an element inside it', () => {
+      const root = article('[**bold** jump](#section)');
+      const strong = root.querySelector('a strong')!;
+      expect(articleLink(click(strong), root)).toEqual({ kind: 'hash', href: '#section' });
+    });
   });
 });

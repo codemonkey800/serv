@@ -6,6 +6,7 @@ import { resetInfo } from '../api/info';
 import type { Entry, EntryKind, Info, Listing, SizeResponse } from '../api/types';
 import { syncRoute } from '../app/router';
 import { resetOrder } from './order';
+import { resetReadme } from './readme';
 import { resetSelection } from './selection';
 import { resetThumbFailures, sizes } from './sizes';
 
@@ -17,6 +18,7 @@ export const INFO: Info = {
   tls: false,
   liveReload: false,
   thumbs: true,
+  readme: true,
   ffmpeg: true,
   lanUrls: [],
   maxUpload: null,
@@ -54,6 +56,8 @@ export interface Routes {
   lists?: Record<string, Listing | number>;
   /** Folder path to listing with hidden=1. */
   hiddenLists?: Record<string, Listing | number>;
+  /** Raw file path to its body, or a status code. Served for paths outside `/__serv/`. */
+  files?: Record<string, string | number>;
   size?: (path: string, signal: AbortSignal | undefined) => Promise<SizeResponse> | SizeResponse;
 }
 
@@ -78,6 +82,11 @@ export function stubServer(r: Routes) {
     if (u.pathname === '/__serv/api/size') {
       if (!r.size) return json({ bytes: 0, files: 0, partial: false });
       return json(await r.size(p, init?.signal ?? undefined));
+    }
+    if (!u.pathname.startsWith('/__serv/') && r.files) {
+      const v = r.files[decodeURIComponent(u.pathname)];
+      if (typeof v === 'string') return new Response(v, { headers: { 'Content-Type': 'text/plain' } });
+      if (typeof v === 'number') return new Response('', { status: v });
     }
     return json({ error: 'not_found', message: 'not found' }, 404);
   });
@@ -106,6 +115,7 @@ export function resetAll() {
   listings.clear();
   resetInfo();
   resetOrder();
+  resetReadme();
   resetSelection();
   resetThumbFailures();
   sizes.clear();
