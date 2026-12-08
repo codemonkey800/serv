@@ -1,4 +1,4 @@
-use serv::access::{Caller, User, UserError, Users, check_name};
+use serv::access::{Access, Caller, Op, Ops, User, UserError, Users, check_name};
 
 fn user(name: &str, password: &str) -> User {
     User {
@@ -131,4 +131,135 @@ fn debug_never_prints_the_password() {
     let shown = format!("{users:?}");
     assert!(shown.contains("alice"), "{shown}");
     assert!(!shown.contains("s3cret"), "{shown}");
+}
+
+#[test]
+fn op_names_and_order() {
+    let names: Vec<_> = Op::ALL.iter().map(|op| op.name()).collect();
+    assert_eq!(names, ["read", "upload", "mkdir", "rename", "delete"]);
+    assert_eq!(Op::Mkdir.to_string(), "mkdir");
+    assert_eq!(Op::WRITE, [Op::Upload, Op::Mkdir, Op::Rename, Op::Delete]);
+}
+
+#[test]
+fn ops_constants() {
+    assert!(Ops::NONE.is_empty());
+    assert_eq!(Ops::default(), Ops::NONE);
+    assert_eq!(Ops::READ.iter().collect::<Vec<_>>(), [Op::Read]);
+    assert_eq!(Ops::WRITE.iter().collect::<Vec<_>>(), Op::WRITE);
+    assert_eq!(Ops::ALL.iter().collect::<Vec<_>>(), Op::ALL);
+    assert!(!Ops::WRITE.contains(Op::Read));
+}
+
+#[test]
+fn ops_set_operations() {
+    let s = Ops::of(Op::Delete).with(Op::Upload);
+    assert!(s.contains(Op::Delete) && s.contains(Op::Upload));
+    assert!(!s.contains(Op::Mkdir) && !s.is_empty());
+    assert_eq!(s.union(Ops::READ).iter().count(), 3);
+    assert_eq!(Ops::NONE.union(Ops::NONE), Ops::NONE);
+}
+
+#[test]
+fn ops_any_write() {
+    assert!(!Ops::NONE.any_write());
+    assert!(!Ops::READ.any_write());
+    assert!(Ops::READ.with(Op::Rename).any_write());
+    assert!(Ops::WRITE.any_write());
+}
+
+#[test]
+fn ops_iterate_in_the_fixed_order() {
+    let s = Ops::NONE
+        .with(Op::Delete)
+        .with(Op::Read)
+        .with(Op::Mkdir)
+        .with(Op::Upload);
+    assert_eq!(
+        s.iter().collect::<Vec<_>>(),
+        [Op::Read, Op::Upload, Op::Mkdir, Op::Delete]
+    );
+}
+
+#[test]
+fn ops_serialize_as_names() {
+    let json = |o: Ops| serde_json::to_value(o).unwrap();
+    assert_eq!(
+        json(Ops::READ.with(Op::Upload)),
+        serde_json::json!(["read", "upload"])
+    );
+    assert_eq!(json(Ops::NONE), serde_json::json!([]));
+    assert_eq!(
+        json(Ops::ALL),
+        serde_json::json!(["read", "upload", "mkdir", "rename", "delete"])
+    );
+}
+
+#[test]
+fn ops_debug_lists_names() {
+    assert_eq!(
+        format!("{:?}", Ops::READ.with(Op::Mkdir)),
+        r#"["read", "mkdir"]"#
+    );
+}
+
+fn alice() -> Caller {
+    Caller::User("alice".into())
+}
+
+#[test]
+fn access_no_flags_no_users() {
+    let a = Access::from_flags(Ops::NONE, false);
+    assert_eq!(a.ops(&Caller::Anonymous), Ops::READ);
+    assert!(!a.any_write());
+    assert!(!a.open_write());
+}
+
+#[test]
+fn access_all_flags_no_users() {
+    let a = Access::from_flags(Ops::WRITE, false);
+    assert_eq!(a.ops(&Caller::Anonymous), Ops::ALL);
+    assert_eq!(a.ops(&alice()), Ops::ALL);
+    assert!(a.any_write());
+    assert!(a.open_write());
+}
+
+#[test]
+fn access_no_flags_with_users() {
+    let a = Access::from_flags(Ops::NONE, true);
+    assert_eq!(a.ops(&alice()), Ops::READ);
+    assert_eq!(a.ops(&Caller::Anonymous), Ops::NONE);
+    assert!(!a.can(&Caller::Anonymous, Op::Read));
+    assert!(!a.any_write());
+    assert!(!a.open_write());
+}
+
+#[test]
+fn access_all_flags_with_users() {
+    let a = Access::from_flags(Ops::WRITE, true);
+    assert_eq!(a.ops(&alice()), Ops::ALL);
+    assert_eq!(a.ops(&Caller::Anonymous), Ops::NONE);
+    assert!(a.any_write());
+    assert!(!a.open_write());
+}
+
+#[test]
+fn access_upload_only() {
+    let a = Access::from_flags(Ops::of(Op::Upload), false);
+    let c = Caller::Anonymous;
+    assert!(a.can(&c, Op::Read));
+    assert!(a.can(&c, Op::Upload));
+    assert!(!a.can(&c, Op::Mkdir));
+    assert!(!a.can(&c, Op::Rename));
+    assert!(!a.can(&c, Op::Delete));
+    assert!(a.any_write());
+    assert!(a.open_write());
+}
+
+#[test]
+fn caller_of_extensions() {
+    let mut ext = axum::http::Extensions::new();
+    assert_eq!(Caller::of(&ext), Caller::Anonymous);
+    ext.insert(alice());
+    assert_eq!(Caller::of(&ext), alice());
 }

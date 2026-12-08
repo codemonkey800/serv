@@ -4,12 +4,15 @@
 //! login defined with `--auth` (or `--username` and `--password`), and [`Users::verify`]
 //! checks a set of credentials against all of them in constant time.
 //!
-//! Rules (`Op`, `Rule`, `Access`) and the per-folder or per-user rights built on them arrive
-//! with #14 to #16. Until then every user has the same rights.
+//! An [`Op`] is one thing a caller can do, and [`Ops`] is a set of them. [`Access`] says which
+//! operations a caller holds. It has one rule, for `/`, built from the `--write` and
+//! `--allow-*` flags: path rules come with #15 and per-user rules with #16. Until then every
+//! user has the same rights.
 
 use std::fmt;
 use std::sync::Arc;
 
+use serde::{Serialize, Serializer};
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 use thiserror::Error;
 
@@ -32,6 +35,161 @@ impl Caller {
             Caller::Anonymous => None,
             Caller::User(name) => Some(name),
         }
+    }
+
+    /// The caller the auth layer stored in `extensions`, or `Anonymous` when there is none.
+    pub fn of(extensions: &axum::http::Extensions) -> Caller {
+        extensions
+            .get::<Caller>()
+            .cloned()
+            .unwrap_or(Caller::Anonymous)
+    }
+}
+
+/// One thing a caller can do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Op {
+    Read,
+    Upload,
+    Mkdir,
+    Rename,
+    Delete,
+}
+
+impl Op {
+    /// Every operation, in the order they are listed in JSON.
+    pub const ALL: [Op; 5] = [Op::Read, Op::Upload, Op::Mkdir, Op::Rename, Op::Delete];
+
+    /// The operations that change files: all but `Read`.
+    pub const WRITE: [Op; 4] = [Op::Upload, Op::Mkdir, Op::Rename, Op::Delete];
+
+    /// The lowercase name used in JSON, messages and flags.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Op::Read => "read",
+            Op::Upload => "upload",
+            Op::Mkdir => "mkdir",
+            Op::Rename => "rename",
+            Op::Delete => "delete",
+        }
+    }
+
+    const fn bit(self) -> u8 {
+        1 << self as u8
+    }
+}
+
+impl fmt::Display for Op {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// A set of [`Op`]s, kept as one byte of bits.
+///
+/// It serializes as an array of names in the fixed [`Op::ALL`] order, such as
+/// `["read","upload"]`.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub struct Ops(u8);
+
+impl Ops {
+    pub const NONE: Ops = Ops(0);
+    pub const READ: Ops = Ops::of(Op::Read);
+    /// The four write operations, without `read`.
+    pub const WRITE: Ops =
+        Ops(Op::Upload.bit() | Op::Mkdir.bit() | Op::Rename.bit() | Op::Delete.bit());
+    pub const ALL: Ops = Ops(Ops::READ.0 | Ops::WRITE.0);
+
+    /// The set holding only `op`.
+    pub const fn of(op: Op) -> Ops {
+        Ops(op.bit())
+    }
+
+    /// This set plus `op`.
+    pub const fn with(self, op: Op) -> Ops {
+        Ops(self.0 | op.bit())
+    }
+
+    /// Everything in either set.
+    pub const fn union(self, other: Ops) -> Ops {
+        Ops(self.0 | other.0)
+    }
+
+    pub const fn contains(self, op: Op) -> bool {
+        self.0 & op.bit() != 0
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Whether the set holds any write operation (`read` alone does not count).
+    pub const fn any_write(self) -> bool {
+        self.0 & Ops::WRITE.0 != 0
+    }
+
+    /// The operations in the set, in [`Op::ALL`] order.
+    pub fn iter(self) -> impl Iterator<Item = Op> {
+        Op::ALL.into_iter().filter(move |op| self.contains(*op))
+    }
+}
+
+impl fmt::Debug for Ops {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.iter().map(Op::name)).finish()
+    }
+}
+
+impl Serialize for Ops {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.iter().map(Op::name))
+    }
+}
+
+/// What each caller may do.
+///
+/// There is one rule, for `/`: it holds `read` plus the write operations the flags turn on.
+/// It applies to everyone when no user is defined, and to signed-in users only when there are
+/// users (the default group). #15 adds path rules and #16 per-user rules, and both will add a
+/// path argument to the checks here.
+#[derive(Debug, Clone)]
+pub struct Access {
+    root: Ops,
+    users: bool,
+}
+
+impl Access {
+    /// Builds the rule. `write` is the write operations the flags turn on, and `read` is always
+    /// added. `users` is true when any user is defined, which makes the default group `users`.
+    pub fn from_flags(write: Ops, users: bool) -> Access {
+        Access {
+            root: Ops::READ.union(write),
+            users,
+        }
+    }
+
+    /// The operations `caller` holds. An anonymous caller holds none when users exist.
+    pub fn ops(&self, caller: &Caller) -> Ops {
+        if self.users && matches!(caller, Caller::Anonymous) {
+            Ops::NONE
+        } else {
+            self.root
+        }
+    }
+
+    /// Whether `caller` may do `op`.
+    pub fn can(&self, caller: &Caller, op: Op) -> bool {
+        self.ops(caller).contains(op)
+    }
+
+    /// Whether some rule grants a write operation to anyone (guard 1).
+    pub fn any_write(&self) -> bool {
+        self.root.any_write()
+    }
+
+    /// Whether a caller who isn't signed in holds a write operation.
+    pub fn open_write(&self) -> bool {
+        !self.users && self.root.any_write()
     }
 }
 
