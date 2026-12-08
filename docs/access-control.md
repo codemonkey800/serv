@@ -1,6 +1,6 @@
 # Design: access control
 
-Status: partly built. [#11](https://github.com/codemonkey800/serv/issues/11) is done: `--auth`, `Caller`, the all-users check and the name in the request log. The rest is still proposed. This is the design asked for in [#4](https://github.com/codemonkey800/serv/issues/4). The access-control issues ([#11](https://github.com/codemonkey800/serv/issues/11) to [#16](https://github.com/codemonkey800/serv/issues/16)) implement it.
+Status: partly built. [#11](https://github.com/codemonkey800/serv/issues/11) and [#33](https://github.com/codemonkey800/serv/issues/33) are done: `--auth`, `Caller`, the all-users check, the name in the request log, and the config file with its `[[user]]` list. The rest is still proposed. This is the design asked for in [#4](https://github.com/codemonkey800/serv/issues/4). The access-control issues ([#11](https://github.com/codemonkey800/serv/issues/11) to [#16](https://github.com/codemonkey800/serv/issues/16)) implement it.
 
 serv has several logins, all with the same rights, and one `--write` switch today. This design replaces both with a single model: **rules** that say **who** may do **which operations** under **which folder**. Existing commands keep their current behavior, with two small exceptions listed under [Existing commands](#existing-commands).
 
@@ -318,7 +318,7 @@ The two commands without users grant `anyone` a write operation, so off loopback
 
 ## Config file
 
-The config file ([#33](https://github.com/codemonkey800/serv/issues/33)) can write any rule. The examples use TOML only for illustration. The format is that issue's decision.
+The config file ([#33](https://github.com/codemonkey800/serv/issues/33)) can write any rule. It is a TOML file, loaded with `--config FILE` or `SERV_CONFIG`. It is built so far as keys for every flag and the `[[user]]` list. The `[[access]]` rules below are the design for [#16](https://github.com/codemonkey800/serv/issues/16): until it ships, `access` is an unknown key and stops serv, so a rule is never ignored silently. Passwords in the file are plain text until [#12](https://github.com/codemonkey800/serv/issues/12) adds hashes, so the `sha256:...` values below are the planned form. The README's [Config file](../README.md#config-file) section covers what works today.
 
 ```toml
 [[user]]
@@ -453,7 +453,7 @@ Rule lookup is a scan over a handful of rules, longest first. No trie is needed.
 | [#14](https://github.com/codemonkey800/serv/issues/14) Write switches | `Op`, `--allow-*`, per-operation checks, `can` in the listing. | More than one rule. |
 | [#15](https://github.com/codemonkey800/serv/issues/15) Subfolder limit | `=DIR`, rule lookup, both path checks for writes, and pinned folders. | Read filters. Flags alone can't make `read` differ between folders until `--anonymous=DIR`. |
 | [#16](https://github.com/codemonkey800/serv/issues/16) Per-folder rules | `--anonymous`, the gate, the sign-in URL and UI, every read filter, the config `access` key and its startup checks. [Open question 12](#open-questions) is decided before it ships. | |
-| [#33](https://github.com/codemonkey800/serv/issues/33) Config file | Loading the file, and the `user` key. | |
+| [#33](https://github.com/codemonkey800/serv/issues/33) Config file | Loading the file, and the `user` key. Done. | |
 
 ## Open questions
 

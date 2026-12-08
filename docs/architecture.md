@@ -52,6 +52,7 @@ The heavier features keep work off the request path:
 src/
   main.rs, lib.rs   entry point and app assembly
   cli.rs, config.rs CLI flags, their env vars and validated config
+  config_file.rs    the TOML config file: a key per flag, and [[user]]
   api/              /__serv/ route table and JSON handlers
   files/            raw file responses: Range, ETag, MIME, precompressed siblings, plain listings
   access/           users and the caller of a request
