@@ -43,7 +43,7 @@ serv is a Rust alternative to NPM's [`http-server`](https://github.com/http-part
 - **A real file browser.** List and grid views with thumbnails, sorting and filters, the folder's README underneath, and folder downloads as zip, tar or tar.gz. It stays smooth past 10,000 entries.
 - **Viewers for most file types.** Images, video, audio, PDF, Markdown, code, CSV, JSON, fonts, zip archives and HTML, each with a SHA-256 checksum button.
 - **Fuzzy search.** Press `/` to search the folder you're in, or everything under the root.
-- **Write mode.** Uploads, new folders, rename and delete with one flag, guarded by safety checks.
+- **Write mode.** Uploads, new folders, rename and delete with one flag, or one switch each, guarded by safety checks.
 - **Read-only WebDAV.** `--webdav` mounts the folder in Finder, Windows, rclone or davfs2.
 - **Ready for a reverse proxy.** `--path-prefix /files` runs serv at a subpath of your domain.
 - **Still a full static server.** SPA mode, proxy fallback, live reload, compression, CORS, HTTPS and multiple logins.
@@ -226,13 +226,21 @@ Press `/` or `Cmd+K` anywhere to open fuzzy search. Search the current folder or
 
 ![Upload queue showing four files in progress](docs/images/write-upload.png)
 
+To allow only some of that, use `--allow-upload`, `--allow-mkdir`, `--allow-rename` and `--allow-delete` instead. `--write` is all four. For an upload-only drop box:
+
+```sh
+serv -a 127.0.0.1 --allow-upload ~/inbox
+```
+
+The browser hides the actions that aren't allowed, and the server refuses them with 403. Uploading into folders that don't exist yet also needs `--allow-mkdir`, and replacing an existing file also needs `--allow-delete`. Every safety check below applies to each switch.
+
 Write mode is built to be safe by default:
 
 - **Root only.** Every write path is checked, so nothing lands outside the served folder. Writes never follow symlinks.
 - **Atomic uploads.** Uploads stream to a temp file and move into place only when complete.
 - **Cross-site protection.** Write requests need an `X-Serv-Write: 1` header, which a form or link on another site can't send. When the browser sends `Origin`, it must match the host.
 - **DNS rebinding protection.** Without auth, writes only work through an IP address, `localhost` or `*.localhost`.
-- **Auth on the network.** `--write` on a non-loopback address won't start without a login: `--auth`, or `--username` and `--password`. The default address is `0.0.0.0`, so either add auth or bind with `-a 127.0.0.1`. `--unsafe-open-write` skips this check. Use it only on a network you trust.
+- **Auth on the network.** `--write` or any `--allow-*` flag on a non-loopback address won't start without a login: `--auth`, or `--username` and `--password`. The default address is `0.0.0.0`, so either add auth or bind with `-a 127.0.0.1`. `--unsafe-open-write` skips this check. Use it only on a network you trust.
 - **No silent overwrites.** Rename never replaces an existing name. Uploads ask before they overwrite.
 - **Size limits.** `--max-upload` caps the size of each upload.
 
@@ -362,10 +370,14 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `--no-dotfiles`                   | Hide and refuse dotfiles | `SERV_NO_DOTFILES` |
 | `--mimetypes <FILE>`              | Extra MIME mappings in Apache `.types` format | `SERV_MIMETYPES` |
 | `--live-reload`                   | Reload open pages when files change | `SERV_LIVE_RELOAD` |
-| `--write`                         | Write mode: upload, new folder, rename, delete | `SERV_WRITE` |
+| `--write`                         | Write mode: all of upload, new folder, rename, delete | `SERV_WRITE` |
+| `--allow-upload`                  | Allow uploading new files. Replacing one also needs `--allow-delete` | `SERV_ALLOW_UPLOAD` |
+| `--allow-mkdir`                   | Allow new folders, including the ones an upload creates | `SERV_ALLOW_MKDIR` |
+| `--allow-rename`                  | Allow renaming files and folders | `SERV_ALLOW_RENAME` |
+| `--allow-delete`                  | Allow deleting files and folders | `SERV_ALLOW_DELETE` |
 | `--webdav`                        | Serve the folder over read-only WebDAV at `/dav/` | `SERV_WEBDAV` |
 | `--path-prefix <PREFIX>`          | Serve everything under this URL prefix, like `/files` | `SERV_PATH_PREFIX` |
-| `--unsafe-open-write`             | Allow `--write` on a non-loopback address without auth | `SERV_UNSAFE_OPEN_WRITE` |
+| `--unsafe-open-write`             | Allow `--write` or any `--allow-*` flag on a non-loopback address without auth | `SERV_UNSAFE_OPEN_WRITE` |
 | `--max-upload <SIZE>`             | Upload size limit, like `500M` or `2G`. Default unlimited | `SERV_MAX_UPLOAD` |
 | `--follow-external-symlinks`      | Serve symlinks that point outside the root | `SERV_FOLLOW_EXTERNAL_SYMLINKS` |
 | `--cache-dir <DIR>`               | Thumbnail cache. Default the OS cache folder plus `/serv` | `SERV_CACHE_DIR` |

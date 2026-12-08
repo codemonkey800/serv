@@ -58,10 +58,12 @@ field is listed here. All internal routes live under `/__serv/`; every other pat
 ### Listing
 
 ```json
-{ "path": "/pics/", "parent": "/", "writable": false, "entries": [Entry, ...] }
+{ "path": "/pics/", "parent": "/", "can": ["read"], "writable": false, "entries": [Entry, ...] }
 ```
 
-`parent` is `null` at the root. `writable` mirrors `--write`.
+`parent` is `null` at the root. `can` lists the operations the caller has in this folder, in the
+order `read`, `upload`, `mkdir`, `rename`, `delete`. `writable` is true when `can` holds any write
+operation.
 
 ### Error
 
@@ -73,12 +75,12 @@ field is listed here. All internal routes live under `/__serv/`; every other pat
 | ----------------- | ------ | ----------------------------------------------- |
 | `bad_request`     | 400    | malformed path or parameter (405 for a method, 416 for an unsatisfiable `Range`) |
 | `unauthorized`    | 401    | basic auth missing or wrong                     |
-| `forbidden`       | 403    | the path is outside what serv may serve         |
+| `forbidden`       | 403    | the path is outside what serv may serve, or the operation isn't allowed (`--allow-*`) |
 | `not_found`       | 404    | nothing there                                   |
 | `conflict`        | 409    | the target exists, or a folder isn't empty      |
 | `too_large`       | 413    | the upload exceeds `--max-upload`, or a subtitle file is over 32 MiB |
 | `unsupported`     | 415    | an archive that is unreadable, encrypted, uses an unsupported compression method, or has more than 200,000 entries |
-| `write_disabled`  | 403    | a write route without `--write`, or a failed write guard |
+| `write_disabled`  | 403    | a write route with no write operation on, or a failed write guard |
 | `internal`        | 500    | unexpected server error                         |
 | `bad_gateway`     | 502    | proxy upstream unreachable                      |
 | `not_implemented` | 501    | the route isn't built yet; no v1 route returns it |
@@ -86,7 +88,7 @@ field is listed here. All internal routes live under `/__serv/`; every other pat
 ## Routes
 
 ```
-GET  /__serv/api/info        {version, rootName, writable, auth, tls, liveReload, thumbs, readme, ffmpeg, lanUrls[], maxUpload|null}
+GET  /__serv/api/info        {version, rootName, writable, can, auth, tls, liveReload, thumbs, readme, ffmpeg, lanUrls[], maxUpload|null}
 GET  /__serv/api/list?path=&hidden=1   Listing  (also: GET /<dir>/ with Accept: application/json)
 GET  /__serv/api/search?q=&path=&limit=&hidden=1   {results:[{path,name,kind,isDir,score,indices[]}], truncated, indexing}
 GET  /__serv/api/size?path=          {bytes, files, partial}
@@ -115,6 +117,8 @@ method returns 405 with code `bad_request`.
 
 - **info**: `rootName` is the root folder's name, or its full path when it has none. `auth` is true when at least one user is defined.
   `thumbs` is false with `--no-thumbs`. `readme` is false with `--no-readme`. `ffmpeg` is true when ffmpeg was found on PATH.
+  `writable` is true when the caller holds any write operation. `can` lists the caller's operations at the root, in the same
+  order as a Listing's `can`; each Listing's `can` gives them per folder.
   `lanUrls` is the list the banner prints. `maxUpload` is in bytes, or `null` when unlimited.
   There is no README route. The UI picks the README from the `Listing` entries (so hidden-file and symlink rules apply) and fetches it as a raw file.
 - **list**: `path` defaults to `/` and must be a folder; a file gives 400 `bad_request`.
@@ -212,26 +216,30 @@ sha256sum big.iso
 ### Write routes
 
 The `/__serv/api/fs/*` routes check these guards in order. Each failure is 403
-`write_disabled`:
+`write_disabled`, except step 2:
 
-1. `--write` must be on.
-2. The header `X-Serv-Write: 1` must be present.
-3. An `Origin` header, when sent, must match the request's host: scheme defaults aside,
+1. A write operation must be on: `--write` or an `--allow-*` flag.
+2. The route's own operation must be allowed (`upload`, `mkdir`, `rename` or `delete`), else
+   403 `forbidden`. The check runs before the body is read.
+3. The header `X-Serv-Write: 1` must be present.
+4. An `Origin` header, when sent, must match the request's host: scheme defaults aside,
    the same host and port as `Host` (or the URI authority on HTTP/2). No `Origin` passes.
-4. Without a login, the host must be an IPv4 or bracketed IPv6 literal, `localhost`,
+5. Without a login, the host must be an IPv4 or bracketed IPv6 literal, `localhost`,
    or a `*.localhost` name, compared case-insensitively with the port and a trailing dot
    dropped. It comes from `Host`, else the URI authority; none at all fails. This blocks DNS
    rebinding, where an attacker's hostname resolves to serv and so looks same-origin.
 
 They never get CORS headers, even with `--cors`.
 
-At startup, `--write` on a non-loopback address refuses to run without a login (`--auth`, or
+At startup, `--write` or any `--allow-*` flag on a non-loopback address refuses to run without a login (`--auth`, or
 `--username` and `--password`), unless `--unsafe-open-write` is given.
 
 - **upload**: `path` defaults to `/` and must be a folder. `name` is required and may hold
   `/`, which creates the missing folders. The body streams to a temp file that is moved into
   place when complete. An existing file gives 409 unless `overwrite=1`; a folder with the
-  name always gives 409. A `Content-Length` over `--max-upload` gives 413 before the body is
+  name always gives 409. New folders in `name` need `mkdir` too: without it the answer is 403
+  `forbidden` and nothing is created. `overwrite=1` is ignored without `delete`, so an existing
+  file gives 409. A `Content-Length` over `--max-upload` gives 413 before the body is
   read.
 - **mkdir**: `name` is a single segment. An existing name gives 409.
 - **rename**: within the same folder, never replacing anything: an existing `newName` gives
