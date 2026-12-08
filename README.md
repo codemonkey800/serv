@@ -478,7 +478,7 @@ The key is the flag's name without the dashes in front, so `--no-dotfiles` is `n
 
 | Kind | TOML value | Example |
 | ---- | ---------- | ------- |
-| Switch, `show-dir`, `index` | A boolean | `write = true` |
+| Switch, `show-dir`, `index` | A boolean | `write = true`, `allow-upload = true` |
 | `port`, `cache` | An integer | `port = 3000` |
 | Optional value (`cors`, `open`, `spa`, `robots`) | A boolean, or a string. `true` is the bare flag | `spa = "app.html"` |
 | `max-upload` | An integer (bytes), or a string | `max-upload = "500M"` |

@@ -135,13 +135,13 @@ The unit is read-only on purpose. Three things have to be true for write mode:
 
 | Part | Setting |
 | --- | --- |
-| serv is told to write | `Environment=SERV_WRITE=1` |
+| serv is told to write | `Environment=SERV_WRITE=1`, or only the operations you want: `SERV_ALLOW_UPLOAD=1`, `SERV_ALLOW_MKDIR=1`, `SERV_ALLOW_RENAME=1`, `SERV_ALLOW_DELETE=1` |
 | The sandbox allows writes to that one folder | `ReadWritePaths=%f` (`%f` is the folder path) |
 | The service user can write to the folder | `User=` set to the folder's owner, with `DynamicUser=no` |
 
 The last row is not optional. A dynamic user owns nothing, so it can't write to your folder. Don't `chmod` the folder to open it up either: a dynamic user's number is recycled, so files it creates would end up owned by whoever gets that number next. Use the real owner.
 
-Write mode on a non-loopback address won't start without a login. See the safety checks in the [README](../README.md#write-mode). Put the login in an `EnvironmentFile=` as shown above:
+Write mode, or any `SERV_ALLOW_*` switch, on a non-loopback address won't start without a login. See the safety checks in the [README](../README.md#write-mode). Put the login in an `EnvironmentFile=` as shown above:
 
 ```ini
 [Service]
@@ -151,6 +151,8 @@ DynamicUser=no
 User=alice
 EnvironmentFile=/etc/serv-files.env
 ```
+
+For an upload-only drop box, use `Environment=SERV_ALLOW_UPLOAD=1` in place of `SERV_WRITE=1`.
 
 Deleting is permanent. There is no trash and no undo.
 
