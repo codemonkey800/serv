@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 
 use crate::archive::ZipCache;
 use crate::config::Config;
+use crate::files::hash::Hashes;
 use crate::livereload::Reload;
 use crate::safe_path::Root;
 use crate::search::Search;
@@ -25,6 +26,7 @@ pub struct AppState {
     pub thumbs: Arc<Thumbs>,
     pub search: Arc<Search>,
     pub zip: Arc<ZipCache>,
+    pub hashes: Arc<Hashes>,
     pub reload: Arc<Reload>,
 }
 
@@ -40,6 +42,7 @@ impl AppState {
             thumbs: Arc::new(Thumbs::new(&config)),
             search: Arc::new(Search::new(&config)),
             zip: Arc::new(ZipCache::new(&config)),
+            hashes: Arc::new(Hashes::new()),
             reload: Arc::new(Reload::new(&config)),
             config: Arc::new(config),
         })

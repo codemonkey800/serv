@@ -93,7 +93,7 @@ GET  /__serv/livereload      text/event-stream (event: reload | css, data: root-
 GET  /__serv/livereload.js
 GET  /__serv/assets/*file    embedded UI assets
 OPTIONS|PROPFIND|GET|HEAD /dav, /dav/, /dav/<path>   read-only WebDAV, with --webdav (see below)
-GET|HEAD /<anything else>    raw files; ?view / ?browse -> UI; ?download -> attachment
+GET|HEAD /<anything else>    raw files; ?view / ?browse -> UI; ?download -> attachment; ?hash -> SHA-256 hex
 ```
 
 Any other path under `/__serv/` returns 404 `not_found`. A known route called with the wrong
@@ -150,12 +150,27 @@ method returns 405 with code `bad_request`.
   `index.html` exists. A folder request whose `Accept` prefers `application/json` over
   `text/html` returns a Listing; `hidden=1` works there too.
 - `?download` adds `Content-Disposition: attachment`.
+- `?hash` on a file returns its SHA-256 instead of its bytes.
+  - **Trigger.** Only the bare key counts, alone or next to other parameters (`?download&hash`). `?hash=` and `?hash=abc` are ordinary query strings, so the file is served as usual. That keeps cache-busters like `app.js?hash=3f2a1` working.
+  - **Response.** 200 with exactly 64 lowercase hex characters and no trailing newline, so it compares directly with `sha256sum`. Headers: `Content-Type: text/plain; charset=utf-8`, `Content-Length: 64`, `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`. There is no JSON form.
+  - **Access.** It goes through the same checks as a plain `GET` of the file (auth, `--no-dotfiles`, symlinks, `..`), with no flag of its own. A missing path takes the usual fallback chain.
+  - **Folders.** A folder, with or without the trailing `/`, and anything that is not a regular file gives 400 `bad_request`. There is no redirect, and `index.html` is not hashed in its place.
+  - **Which bytes.** The digest is of the file on disk. Precompressed siblings (`-g`, `-b`), on-the-fly compression and the `--live-reload` script change nothing, so HTML that `--live-reload` serves with a script added will not match its digest. `Range` is ignored. `-e` applies as usual: `/page?hash` hashes `page.html`.
+  - **`?view` and `?download`.** `?view` with an `Accept` that includes `text/html` still returns the UI. `?hash` wins over `?download`, so there is no `Content-Disposition`.
+  - **`HEAD`** returns the same headers and an empty body without reading the file.
+  - **Cost.** The file is read in 1 MiB chunks on a blocking thread, and at most two files are hashed at once. Further requests wait their turn. Digests are cached in memory by path, size and modification time (up to 4096 entries), so a changed file is hashed again and a repeat request answers at once. The cache is dropped on restart.
+  - **Large files.** The response is sent only after the whole file has been read, so a big file can take a while. If the client disconnects, hashing stops. Behind a reverse proxy, raise its read timeout; a proxy that gives up first never gets the digest.
 - Methods other than GET and HEAD get 405 `bad_request` with `Allow: GET, HEAD`. With `-P`,
   they go to the proxy when the path doesn't exist.
 - A path that resolves to nothing tries, in order: the `--spa` file (GET or HEAD that
   accepts HTML, last segment without an extension), the `-P` proxy (502 `bad_gateway` when
   unreachable), a root `404.html`, then a built-in 404: JSON when the client prefers it,
   else a small HTML page.
+
+```sh
+curl 'http://127.0.0.1:8080/big.iso?hash'
+sha256sum big.iso
+```
 
 ### Write routes
 
@@ -266,7 +281,7 @@ Any property the response can't give, such as an unknown name, another namespace
 
 Under `/dav`, these are ignored or off:
 
-- `?view`, `?browse` and `?download`.
+- `?view`, `?browse`, `?download` and `?hash`.
 - `-e` (extensionless paths) and `-i` (`index.html` for folders), because a folder is never served as a page.
 - `--spa` and `-P`.
 - Live reload: no script is injected.

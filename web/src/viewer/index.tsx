@@ -12,6 +12,7 @@ import { useShortcut } from '../lib/keys';
 import { toast } from '../lib/toast';
 import { viewerFor } from '../viewers/registry';
 import type { ViewerAction, ViewerProps } from '../viewers/types';
+import { Checksum } from './checksum';
 import { IconExt, IconSwipe } from './icons';
 import { synthEntry } from './kind';
 import { preload } from './preload';
@@ -328,6 +329,9 @@ export function ViewerFrame() {
               </button>
             )}
           </For>
+          <Show when={archive() == null && !current().isDir}>
+            <Checksum entry={current()} />
+          </Show>
           <a class="ibtn" href={downloadHref()} download={current().name} aria-label="Download" title="Download">
             <Icon name="download" />
           </a>

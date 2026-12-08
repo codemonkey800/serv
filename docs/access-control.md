@@ -186,7 +186,7 @@ A request is checked twice: once against the path as asked, and once against whe
 
 | Route | Needs |
 | --- | --- |
-| `GET`, `HEAD` on a file | `read`. |
+| `GET`, `HEAD` on a file, including `?hash` | `read`. |
 | Folder page, `index.html`, `?view`, `?browse` | `read` on the folder. `index.html` also needs `read` at its own real location. A 401 here is what makes a shared private link prompt for sign-in. |
 | `-e` extension, `.br` or `.gz` sibling | `read` at that file's real location, else the file asked for is served as if the other weren't there. |
 | `--spa` file, `404.html` | `read` at that file's real location, else the built-in 404. |
@@ -215,7 +215,7 @@ A request is checked twice: once against the path as asked, and once against whe
 | Move ([#17](https://github.com/codemonkey800/serv/issues/17)) | See [below](#operations-that-span-rules). |
 | `curl -T` ([#22](https://github.com/codemonkey800/serv/issues/22)), resumable uploads ([#23](https://github.com/codemonkey800/serv/issues/23)), pastebin ([#19](https://github.com/codemonkey800/serv/issues/19)) | `upload`, plus `delete` to replace a file. |
 | Edit in the browser ([#24](https://github.com/codemonkey800/serv/issues/24)) | New file: `upload`. Existing file: `read`, `upload` and `delete`. |
-| SHA-256 ([#38](https://github.com/codemonkey800/serv/issues/38)), tar download ([#37](https://github.com/codemonkey800/serv/issues/37)) | `read`. |
+| Tar download ([#37](https://github.com/codemonkey800/serv/issues/37)) | `read`. |
 | Read-only WebDAV ([#46](https://github.com/codemonkey800/serv/issues/46)) | `PROPFIND`, `GET`, `HEAD`: `read`, with the same listing filter. |
 | Read-write WebDAV | `PUT`: as upload. `MKCOL`: `mkdir`. `DELETE`: as delete. `MOVE`: as move. `COPY`: `read` at the source, `upload` or `mkdir` at the destination. |
 

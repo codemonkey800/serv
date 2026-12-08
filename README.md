@@ -172,7 +172,7 @@ Folders open in a browser with list and grid views. Grid view shows thumbnails f
 
 ### Viewers
 
-Add `?view` to any file URL, or click a file in the browser, to open it in a viewer. The left and right arrow keys move to the previous and next file in the folder.
+Add `?view` to any file URL, or click a file in the browser, to open it in a viewer. The left and right arrow keys move to the previous and next file in the folder. Every file viewer, except for entries inside an archive, has a checksum button that shows the file's SHA-256 and copies it.
 
 | | |
 | --- | --- |
@@ -279,6 +279,7 @@ curl 'http://127.0.0.1:8080/__serv/api/search?q=invoice'
 | `/a/`               | `index.html` if present, else the browser |
 | `/a/?browse`        | The browser, even when `index.html` exists |
 | `/a/file?download`  | The file as an attachment |
+| `/a/file?hash`      | The file's SHA-256, as hex |
 | `/dav/`             | The folder over read-only WebDAV, with `--webdav` |
 
 When a path matches nothing, serv tries these in order: the `--spa` file, the `-P` proxy, a root `404.html`, and then its own 404 page.

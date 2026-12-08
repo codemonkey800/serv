@@ -1,5 +1,6 @@
 //! Raw file responder: the fallback for every GET/HEAD outside `/__serv/`.
 
+pub mod hash;
 pub mod mime;
 pub mod range;
 
@@ -66,6 +67,8 @@ struct Flags {
     browse: bool,
     download: bool,
     hidden: bool,
+    /// Only the bare key: `?hash=1` is an ordinary query string, such as a cache-buster.
+    hash: bool,
 }
 
 impl Flags {
@@ -79,6 +82,7 @@ impl Flags {
                 "browse" => f.browse = true,
                 "download" => f.download = true,
                 "hidden" => f.hidden = v == "1",
+                "hash" if !pair.contains('=') => f.hash = true,
                 _ => {}
             }
         }
@@ -181,6 +185,9 @@ fn with_default_ext(path: &str, ext: &str) -> Option<String> {
 }
 
 async fn serve_dir(s: &AppState, ctx: &Ctx, dir: Resolved, req: Request) -> Response {
+    if ctx.flags.hash {
+        return crate::api::error(StatusCode::BAD_REQUEST, "bad_request", "hash needs a file");
+    }
     if !ctx.path.ends_with('/') {
         return redirect_to_slash(&dir.rel, ctx.query.as_deref());
     }
@@ -237,6 +244,9 @@ async fn serve_file(s: &AppState, ctx: &Ctx, file: Resolved) -> Response {
 
     if ctx.flags.view && accepts_html(&ctx.headers) {
         return crate::ui::shell(s);
+    }
+    if ctx.flags.hash {
+        return hash_response(s, ctx, &file).await;
     }
 
     let is_html = mime::essence(&content_type) == "text/html";
@@ -351,6 +361,48 @@ async fn serve_file(s: &AppState, ctx: &Ctx, file: Resolved) -> Response {
     }
     let body = Body::from_stream(ReaderStream::with_capacity(f.take(count), CHUNK));
     respond(status, headers, body)
+}
+
+/// `?hash`: the SHA-256 of the file on disk as 64 lowercase hex characters. `HEAD` answers
+/// with the headers alone, since the length is always 64.
+async fn hash_response(s: &AppState, ctx: &Ctx, file: &Resolved) -> Response {
+    if !file.meta.is_file() {
+        return crate::api::error(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "hash needs a regular file",
+        );
+    }
+    let digest = if ctx.head {
+        String::new()
+    } else {
+        match s.hashes.sha256(file).await {
+            Ok(d) => d,
+            Err(hash::HashError::NotFound) => {
+                return crate::api::path_error(PathError::NotFound);
+            }
+            Err(hash::HashError::Io(e)) => {
+                tracing::warn!(path = %file.rel, error = %e, "hashing failed");
+                return crate::api::error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    "could not read the file",
+                );
+            }
+        }
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("64"));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    respond(StatusCode::OK, headers, Body::from(digest))
 }
 
 /// HTML with live reload: read it whole, inject, serve without Range support.
@@ -590,6 +642,17 @@ mod tests {
         assert!(!accepts_encoding("br;q=0, *", "br"));
         assert!(!accepts_encoding("gzip", "br"));
         assert!(!accepts_encoding("", "gzip"));
+    }
+
+    #[test]
+    fn hash_flag_is_the_bare_key_only() {
+        for q in ["hash", "download&hash", "hash&x=1", "x=1&hash", "%68ash"] {
+            assert!(Flags::parse(Some(q)).hash, "{q}");
+        }
+        for q in ["hash=", "hash=1", "xhash", "hash2", "x=hash", ""] {
+            assert!(!Flags::parse(Some(q)).hash, "{q}");
+        }
+        assert!(!Flags::parse(None).hash);
     }
 
     #[test]
