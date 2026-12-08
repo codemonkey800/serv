@@ -74,6 +74,10 @@ pub struct Config {
     pub password: Option<String>,
     /// Raw `--auth USER:PASS` values, in order. Use [`Config::users`].
     pub auth: Vec<String>,
+    /// The config file's `[[user]]` entries, in order. Use [`Config::users`].
+    pub file_users: Vec<User>,
+    /// The `--config` file, for naming it in errors.
+    pub config_file: Option<PathBuf>,
     pub tls: bool,
     pub cert: PathBuf,
     pub key: PathBuf,
@@ -134,6 +138,8 @@ impl Config {
             username: cli.username,
             password: cli.password,
             auth: cli.auth,
+            file_users: cli.file_users,
+            config_file: cli.config,
             tls: cli.tls,
             cert: cli.cert,
             key: cli.key,
@@ -179,6 +185,8 @@ impl Config {
             username: None,
             password: None,
             auth: Vec::new(),
+            file_users: Vec::new(),
+            config_file: None,
             tls: false,
             cert: PathBuf::from("cert.pem"),
             key: PathBuf::from("key.pem"),
@@ -248,7 +256,8 @@ impl Config {
     }
 
     /// Every user: the `--username`/`--password` pair first (when both are set), then each
-    /// `--auth` value in order. Names are checked, and a name may be defined once.
+    /// `--auth` value in order, then the config file's `[[user]]` entries. Names are checked, and
+    /// a name may be defined once, across all of them.
     ///
     /// Errors say where the user came from and never show a password.
     pub fn users(&self) -> Result<Users> {
@@ -271,6 +280,16 @@ impl Config {
             check_name(&user.name).map_err(|e| anyhow!("{source}: {e}"))?;
             users.push((source, user));
         }
+        let file = self
+            .config_file
+            .as_deref()
+            .map(|p| p.file_name().unwrap_or(p.as_os_str()).to_string_lossy())
+            .unwrap_or_default();
+        for (i, user) in self.file_users.iter().enumerate() {
+            let source = format!("[[user]] entry {} in {file}", i + 1);
+            check_name(&user.name).map_err(|e| anyhow!("{source}: {e}"))?;
+            users.push((source, user.clone()));
+        }
         for (i, (source, user)) in users.iter().enumerate() {
             if let Some((first, _)) = users[..i].iter().find(|(_, u)| u.name == user.name) {
                 bail!(
@@ -285,7 +304,9 @@ impl Config {
     /// True when any user is defined. Cheap and infallible: the write guard calls it on every
     /// write, and `validate` has already checked the names.
     pub fn has_auth(&self) -> bool {
-        (self.username.is_some() && self.password.is_some()) || !self.auth.is_empty()
+        (self.username.is_some() && self.password.is_some())
+            || !self.auth.is_empty()
+            || !self.file_users.is_empty()
     }
 
     /// `--max-upload` in bytes; `None` when unlimited (or invalid, which `validate` rejects).

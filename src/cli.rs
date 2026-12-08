@@ -18,6 +18,7 @@ use clap::error::ErrorKind;
 use clap::parser::ValueSource;
 use clap::{Arg, ArgAction, ArgMatches, Command, CommandFactory, FromArgMatches, Parser};
 
+use crate::access::User;
 use crate::config_file::{self, LoadError};
 use crate::prefix::PathPrefix;
 
@@ -203,6 +204,10 @@ pub struct Cli {
     /// Read settings from a TOML config file. Flags and environment variables override it.
     #[arg(long, value_name = "FILE", env = "SERV_CONFIG")]
     pub config: Option<PathBuf>,
+
+    /// The config file's `[[user]]` entries. Not a flag: [`config_file::File::apply`] fills it.
+    #[arg(skip)]
+    pub file_users: Vec<User>,
 
     /// Print version.
     #[arg(short = 'v', long, action = ArgAction::Version)]

@@ -407,3 +407,152 @@ fn binary_refuses_a_bad_config_file() {
         assert!(stderr.contains(name), "{name}: {stderr}");
     }
 }
+
+const ALICE: &str = "[[user]]\nname = \"alice\"\npassword = \"a-pw\"\n";
+const BOB: &str = "[[user]]\nname = \"bob\"\npassword = \"b-pw\"\n";
+
+fn names(c: &Config) -> Vec<String> {
+    c.users()
+        .unwrap()
+        .names()
+        .map(str::to_owned)
+        .collect::<Vec<_>>()
+}
+
+#[test]
+fn file_users_alone_turn_auth_on() {
+    let c = load_ok(&format!("{ALICE}{BOB}"), &[], &[]);
+    assert!(c.has_auth());
+    let users = c.users().unwrap();
+    assert!(users.verify(b"alice", b"a-pw").is_some());
+    assert!(users.verify(b"bob", b"b-pw").is_some());
+    assert!(users.verify(b"alice", b"b-pw").is_none());
+    assert!(!load_ok("", &[], &[]).has_auth());
+}
+
+#[test]
+fn file_users_follow_the_flag_users_in_order() {
+    let c = load_ok(
+        &format!("{ALICE}{BOB}"),
+        &[
+            "--username",
+            "carol",
+            "--password",
+            "c-pw",
+            "--auth",
+            "dave:d-pw",
+        ],
+        &[],
+    );
+    assert_eq!(names(&c), ["carol", "dave", "alice", "bob"]);
+}
+
+#[test]
+fn file_users_combine_with_auth_from_the_env() {
+    let c = load_ok(ALICE, &[], &[("SERV_AUTH", "dave:d-pw\nerin:e-pw\n")]);
+    assert_eq!(names(&c), ["dave", "erin", "alice"]);
+}
+
+#[test]
+fn a_name_in_the_file_and_in_a_flag_is_an_error_naming_both_sources() {
+    let c = load_ok(ALICE, &["--auth", "alice:other"], &[]);
+    let msg = c.users().expect_err("duplicate name").to_string();
+    assert!(msg.contains("\"alice\""), "{msg}");
+    assert!(msg.contains("--auth value 1"), "{msg}");
+    assert!(msg.contains("[[user]] entry 1 in serv.toml"), "{msg}");
+    assert!(!msg.contains("a-pw") && !msg.contains("other"), "{msg}");
+
+    let c = load_ok(ALICE, &["--username", "alice", "--password", "x"], &[]);
+    let msg = c.users().expect_err("duplicate name").to_string();
+    assert!(msg.contains("--username"), "{msg}");
+    assert!(msg.contains("[[user]] entry 1 in serv.toml"), "{msg}");
+}
+
+#[test]
+fn a_name_defined_twice_in_the_file_is_an_error() {
+    let c = load_ok(&format!("{ALICE}{ALICE}"), &[], &[]);
+    let msg = c.users().expect_err("duplicate name").to_string();
+    assert!(msg.contains("entry 1") && msg.contains("entry 2"), "{msg}");
+}
+
+#[test]
+fn bad_file_user_names_are_refused_without_echoing_a_password() {
+    for name in ["", "anyone", "users", "a:b"] {
+        let text = format!("{BOB}[[user]]\nname = \"{name}\"\npassword = \"hunter2\"\n");
+        let c = load_ok(&text, &[], &[]);
+        let msg = c.users().expect_err(name).to_string();
+        assert!(msg.contains("[[user]] entry 2 in serv.toml"), "{msg}");
+        assert!(!msg.contains("hunter2"), "{msg}");
+    }
+}
+
+#[test]
+fn an_unknown_key_in_a_user_entry_fails() {
+    let (_dir, res) = with_config(
+        "[[user]]\nname = \"alice\"\npassword = \"p\"\nrole = \"admin\"\n",
+        &[],
+        &[],
+    );
+    let e = res.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidValue);
+    let msg = e.to_string();
+    assert!(msg.contains("serv.toml:4:1"), "{msg}");
+    assert!(msg.contains("unknown field `role`"), "{msg}");
+}
+
+#[test]
+fn a_user_entry_needs_a_name_and_a_password() {
+    for text in [
+        "[[user]]\nname = \"alice\"\n",
+        "[[user]]\npassword = \"p\"\n",
+    ] {
+        let (_dir, res) = with_config(text, &[], &[]);
+        let msg = res.unwrap_err().to_string();
+        assert!(msg.contains("missing field"), "{msg}");
+    }
+}
+
+#[test]
+fn a_top_level_key_after_a_user_header_fails() {
+    let (_dir, res) = with_config(&format!("{ALICE}port = 9000\n"), &[], &[]);
+    let msg = res.unwrap_err().to_string();
+    assert!(msg.contains("unknown field `port`"), "{msg}");
+}
+
+#[test]
+fn a_user_password_of_the_wrong_type_does_not_echo_it() {
+    let (_dir, res) = with_config("[[user]]\nname = \"alice\"\npassword = 12345\n", &[], &[]);
+    let msg = res.unwrap_err().to_string();
+    assert!(!msg.contains("12345"), "{msg}");
+}
+
+#[test]
+fn auth_flag_replaces_the_files_auth_key_but_not_its_users() {
+    // Top-level keys go before the first `[[user]]`.
+    let text = format!("auth = [\"erin:e-pw\"]\n{ALICE}");
+    let c = load_ok(&text, &[], &[]);
+    assert_eq!(names(&c), ["erin", "alice"]);
+
+    let c = load_ok(&text, &["--auth", "dave:d-pw"], &[]);
+    assert_eq!(names(&c), ["dave", "alice"]);
+
+    let c = load_ok(&text, &[], &[("SERV_AUTH", "frank:f-pw")]);
+    assert_eq!(names(&c), ["frank", "alice"]);
+}
+
+#[test]
+fn write_on_all_interfaces_passes_validate_with_only_file_users() {
+    let root = tempfile::tempdir().unwrap();
+    let text = format!("write = true\naddress = \"0.0.0.0\"\n{ALICE}");
+    let c = load_ok(&text, &[s(root.path())], &[]);
+    assert!(c.write && !c.address.is_loopback());
+    c.validate().unwrap();
+
+    // Without the user the same file is refused.
+    let c = load_ok(
+        "write = true\naddress = \"0.0.0.0\"\n",
+        &[s(root.path())],
+        &[],
+    );
+    assert!(c.validate().is_err());
+}

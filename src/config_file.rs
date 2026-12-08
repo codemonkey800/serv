@@ -21,6 +21,7 @@ use serde::de::{self, IgnoredAny, Visitor};
 use serde::{Deserialize, Deserializer};
 use thiserror::Error;
 
+use crate::access::User;
 use crate::cli::Cli;
 use crate::prefix::PathPrefix;
 
@@ -30,6 +31,9 @@ use crate::prefix::PathPrefix;
 /// The field is the [`Cli`] field and the TOML key is the field with `-` for `_`. The type is the
 /// key's TOML type and must convert with `.into()` to the field's type (`T` to `T` and `T` to
 /// `Option<T>` already do) and implement [`Rebase`].
+///
+/// `[[user]]` is not a flag, so the macro adds it by hand: every entry is added to the users from
+/// the flags, whatever the flags say.
 macro_rules! keys {
     ($($field:ident: $ty:ty,)*) => {
         /// A parsed config file: every flag as an optional key.
@@ -37,6 +41,9 @@ macro_rules! keys {
         #[serde(rename_all = "kebab-case", deny_unknown_fields)]
         pub struct File {
             $(pub $field: Option<$ty>,)*
+            /// The `[[user]]` entries, in file order.
+            #[serde(default)]
+            pub user: Vec<FileUser>,
         }
 
         /// The arg id of every flag that has a key.
@@ -62,6 +69,7 @@ macro_rules! keys {
                         }
                     }
                 )*
+                cli.file_users = self.user.into_iter().map(User::from).collect();
             }
         }
     };
@@ -105,6 +113,24 @@ keys! {
     no_thumbs: bool,
     no_readme: bool,
     no_qr: bool,
+}
+
+/// One `[[user]]` entry. Both keys are required and nothing else is allowed, so a top-level key
+/// written after a `[[user]]` header (which TOML reads as part of that user) is an error.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileUser {
+    name: String,
+    password: Secret,
+}
+
+impl From<FileUser> for User {
+    fn from(u: FileUser) -> User {
+        User {
+            name: u.name,
+            password: u.password.0,
+        }
+    }
 }
 
 /// A key that may hold a path. Relative paths resolve against the config file's folder, so a
@@ -525,6 +551,55 @@ mod tests {
     }
 
     #[test]
+    fn user_entries_parse_in_order() {
+        let f = ok(
+            "[[user]]\nname = \"alice\"\npassword = \"a\"\n[[user]]\nname = \"bob\"\npassword = \"b\"\n",
+        );
+        let users: Vec<User> = f.user.into_iter().map(User::from).collect();
+        assert_eq!(users.len(), 2);
+        assert_eq!(
+            (users[0].name.as_str(), users[0].password.as_str()),
+            ("alice", "a")
+        );
+        assert_eq!(
+            (users[1].name.as_str(), users[1].password.as_str()),
+            ("bob", "b")
+        );
+        assert!(ok("port = 1\n").user.is_empty());
+    }
+
+    #[test]
+    fn user_entries_need_both_keys_and_allow_no_others() {
+        assert!(err("[[user]]\nname = \"a\"\n").contains("missing field `password`"));
+        assert!(err("[[user]]\npassword = \"a\"\n").contains("missing field `name`"));
+        assert!(
+            err("[[user]]\nname = \"a\"\npassword = \"p\"\nrole = \"x\"\n")
+                .contains("unknown field `role`")
+        );
+        // A top-level key after a header belongs to that user.
+        let msg = err("[[user]]\nname = \"a\"\npassword = \"p\"\nport = 9000\n");
+        assert!(msg.starts_with("config file serv.toml:4:1: "), "{msg}");
+        assert!(msg.contains("unknown field `port`"), "{msg}");
+    }
+
+    #[test]
+    fn user_passwords_never_show_in_errors_or_debug() {
+        for text in [
+            "[[user]]\nname = \"alice\"\npassword = hunter2\n",
+            "[[user]]\nname = \"alice\"\npassword = 12345\n",
+            "[[user]]\nname = \"alice\"\npassword = [\"hunter2\"]\n",
+        ] {
+            let msg = err(text);
+            assert!(msg.starts_with("config file serv.toml:"), "{text:?}: {msg}");
+            for secret in ["hunter2", "12345"] {
+                assert!(!msg.contains(secret), "{text:?} leaked {secret:?}: {msg}");
+            }
+        }
+        let f = ok("[[user]]\nname = \"alice\"\npassword = \"hunter2\"\n");
+        assert!(!format!("{f:?}").contains("hunter2"));
+    }
+
+    #[test]
     fn apply_sets_keys_unless_explicit() {
         let mut cli = Cli::parse_from(["serv"]);
         let f = ok("port = 9000\nwrite = true\nshow-dir = false\ncors = true\nauth = [\"a:b\"]\n");
@@ -534,5 +609,15 @@ mod tests {
         assert!(!cli.show_dir);
         assert_eq!(cli.cors.as_deref(), Some("true"));
         assert_eq!(cli.auth, ["a:b"]);
+    }
+
+    #[test]
+    fn apply_always_adds_the_file_users() {
+        let mut cli = Cli::parse_from(["serv"]);
+        let f = ok("[[user]]\nname = \"alice\"\npassword = \"pw\"\n");
+        // Even an explicit `--auth` does not drop them.
+        f.apply(&mut cli, |_| true);
+        assert_eq!(cli.file_users.len(), 1);
+        assert_eq!(cli.file_users[0].name, "alice");
     }
 }
