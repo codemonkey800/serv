@@ -298,6 +298,7 @@ See [`docs/api.md`](docs/api.md#webdav) for the protocol details.
 - Pin the port in Docker, because without `-p` serv moves to the next free port. `wget -qO- …` works the same in images without curl.
 
 ```dockerfile
+STOPSIGNAL SIGINT
 CMD ["serv", "-p", "8080", "/data"]
 HEALTHCHECK --interval=30s --timeout=3s CMD curl -fsS http://127.0.0.1:8080/__serv/health || exit 1
 ```
