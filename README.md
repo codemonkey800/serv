@@ -469,11 +469,12 @@ The key is the flag's name without the dashes in front, so `--no-dotfiles` is `n
 | Switch, `show-dir`, `index` | A boolean | `write = true` |
 | `port`, `cache` | An integer | `port = 3000` |
 | Optional value (`cors`, `open`, `spa`, `robots`) | A boolean, or a string. `true` is the bare flag | `spa = "app.html"` |
+| `max-upload` | An integer (bytes), or a string | `max-upload = "500M"` |
 | Everything else | A string | `address = "127.0.0.1"` |
 | `auth` | A list of strings | `auth = ["alice:pw1"]` |
 
 - **Precedence.** A flag beats its variable, a variable beats the file, and the file beats the default. A switch the file turns on can be turned off with its variable (`SERV_WRITE=false`), but not from the command line.
-- **Only `--config` loads a file.** serv never looks for `serv.toml` on its own.
+- **Only `--config` or `SERV_CONFIG` loads a file.** serv never looks for `serv.toml` on its own.
 - **Relative paths** in the file (`path`, `cert`, `key`, `mimetypes`, `cache-dir`) are relative to the file's folder, not to where you start serv. `~` isn't expanded.
 - **Mistakes stop serv.** An unknown key, a wrong type or a syntax error is an error with the file, line and column. It never prints the line itself or a password.
 - **Put top-level keys before the first `[[user]]`.** TOML reads a key after a `[[user]]` header as part of that user, so serv refuses it.
