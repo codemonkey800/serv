@@ -10,6 +10,9 @@ Documentation=https://github.com/codemonkey800/serv/blob/main/docs/systemd.md
 Wants=network-online.target
 After=network-online.target
 RequiresMountsFor=%f
+# Give up after 5 failed starts in 30 seconds, so a broken instance doesn't loop forever.
+StartLimitIntervalSec=30
+StartLimitBurst=5
 
 [Service]
 ExecStart=/usr/bin/serv --cache-dir ${CACHE_DIRECTORY} -- %f
