@@ -204,6 +204,57 @@ async fn proxy_forwards_path_query_headers_and_status() {
     assert_eq!(h["host"], up.url.trim_start_matches("http://"));
 }
 
+/// With users defined, a good login's `Authorization` is serv's own credential and stays out of
+/// the upstream's request. With no users, a bearer token is the upstream's and must reach it.
+#[tokio::test]
+async fn proxy_does_not_forward_servs_login_but_forwards_tokens_without_users() {
+    let up = upstream().await;
+    let url = up.url.clone();
+    let srv = spawn(|c| {
+        c.proxy = Some(url);
+        c.auth = vec!["alice:pw1".into(), "bob:pw2".into()];
+    })
+    .await;
+    let res = srv
+        .client
+        .get(srv.at("/api/x"))
+        .header("x-custom", "kept")
+        .basic_auth("alice", Some("pw1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 201);
+    let body: Value = res.json().await.unwrap();
+    let h = &body["headers"];
+    assert!(h.get("authorization").is_none(), "login forwarded: {h}");
+    assert_eq!(h["x-custom"], "kept");
+    assert_eq!(up.hits.load(Ordering::SeqCst), 1);
+
+    // A refused login never reaches the upstream.
+    let res = srv
+        .client
+        .get(srv.at("/api/x"))
+        .basic_auth("alice", Some("wrong"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 401);
+    assert_eq!(up.hits.load(Ordering::SeqCst), 1);
+
+    let up = upstream().await;
+    let url = up.url.clone();
+    let open = spawn(|c| c.proxy = Some(url)).await;
+    let res = open
+        .client
+        .get(open.at("/api/x"))
+        .header("authorization", "Bearer upstream-token")
+        .send()
+        .await
+        .unwrap();
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["headers"]["authorization"], "Bearer upstream-token");
+}
+
 #[tokio::test]
 async fn proxy_forwards_post_body() {
     let up = upstream().await;

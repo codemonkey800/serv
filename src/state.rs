@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 
+use crate::access::Users;
 use crate::archive::ZipCache;
 use crate::config::Config;
 use crate::files::hash::Hashes;
@@ -28,13 +29,17 @@ pub struct AppState {
     pub zip: Arc<ZipCache>,
     pub hashes: Arc<Hashes>,
     pub reload: Arc<Reload>,
+    /// Every login. Empty when no user is defined.
+    pub users: Arc<Users>,
 }
 
 impl AppState {
     pub fn new(config: Config, local_addr: SocketAddr) -> Result<AppState> {
         let canon = std::fs::canonicalize(&config.root)
             .with_context(|| format!("cannot open root folder {}", config.root.display()))?;
+        let users = Arc::new(config.users()?);
         Ok(AppState {
+            users,
             root: Arc::new(Root { canon }),
             local_addr,
             ffmpeg: which::which("ffmpeg").ok(),

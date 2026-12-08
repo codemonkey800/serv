@@ -5,8 +5,9 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 
+use crate::access::{User, Users, check_name};
 use crate::cli::Cli;
 use crate::safe_path::ResolveOpts;
 
@@ -68,6 +69,8 @@ pub struct Config {
     pub spa: Option<String>,
     pub username: Option<String>,
     pub password: Option<String>,
+    /// Raw `--auth USER:PASS` values, in order. Use [`Config::users`].
+    pub auth: Vec<String>,
     pub tls: bool,
     pub cert: PathBuf,
     pub key: PathBuf,
@@ -124,6 +127,7 @@ impl Config {
             spa: optional_value(cli.spa, "index.html"),
             username: cli.username,
             password: cli.password,
+            auth: cli.auth,
             tls: cli.tls,
             cert: cli.cert,
             key: cli.key,
@@ -166,6 +170,7 @@ impl Config {
             spa: None,
             username: None,
             password: None,
+            auth: Vec::new(),
             tls: false,
             cert: PathBuf::from("cert.pem"),
             key: PathBuf::from("key.pem"),
@@ -196,6 +201,7 @@ impl Config {
             (None, Some(_)) => bail!("--password is set but --username is missing"),
             _ => {}
         }
+        self.users()?;
         if self.tls {
             for (flag, path) in [("--cert", &self.cert), ("--key", &self.key)] {
                 if !path.is_file() {
@@ -223,7 +229,8 @@ impl Config {
         {
             bail!(
                 "--write on {} would let anyone on the network change files. \
-                 Set --username and --password, or pass --unsafe-open-write \
+                 Add a login with --auth USER:PASS (or --username and --password), \
+                 or pass --unsafe-open-write \
                  (or bind to loopback with -a 127.0.0.1)",
                 self.address
             );
@@ -231,8 +238,45 @@ impl Config {
         Ok(())
     }
 
+    /// Every user: the `--username`/`--password` pair first (when both are set), then each
+    /// `--auth` value in order. Names are checked, and a name may be defined once.
+    ///
+    /// Errors say where the user came from and never show a password.
+    pub fn users(&self) -> Result<Users> {
+        // Each user with where it came from, so a duplicate can name both.
+        let mut users: Vec<(String, User)> = Vec::new();
+        if let (Some(name), Some(password)) = (&self.username, &self.password) {
+            let source = "--username (or SERV_USERNAME)".to_string();
+            check_name(name).map_err(|e| anyhow!("{source}: {e}"))?;
+            users.push((
+                source,
+                User {
+                    name: name.clone(),
+                    password: password.clone(),
+                },
+            ));
+        }
+        for (i, spec) in self.auth.iter().enumerate() {
+            let source = format!("--auth value {}", i + 1);
+            let user = User::parse(spec).map_err(|e| anyhow!("{source}: {e}"))?;
+            check_name(&user.name).map_err(|e| anyhow!("{source}: {e}"))?;
+            users.push((source, user));
+        }
+        for (i, (source, user)) in users.iter().enumerate() {
+            if let Some((first, _)) = users[..i].iter().find(|(_, u)| u.name == user.name) {
+                bail!(
+                    "the username {:?} is defined more than once ({first} and {source})",
+                    user.name
+                );
+            }
+        }
+        Users::new(users.into_iter().map(|(_, u)| u).collect()).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// True when any user is defined. Cheap and infallible: the write guard calls it on every
+    /// write, and `validate` has already checked the names.
     pub fn has_auth(&self) -> bool {
-        self.username.is_some() && self.password.is_some()
+        (self.username.is_some() && self.password.is_some()) || !self.auth.is_empty()
     }
 
     /// `--max-upload` in bytes; `None` when unlimited (or invalid, which `validate` rejects).

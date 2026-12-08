@@ -64,7 +64,7 @@ There are plenty of good static file servers. serv is for when you want to *look
 | Precompressed `.gz`/`.br` files | ✅ | ✅ | — | — | — |
 | QR code for your phone | ✅ | — | ✅ | — | — |
 | WebDAV | Read-only | — | Read-only | ✅ | — |
-| Multiple users or per-path permissions | — | — | Multiple users | ✅ | — |
+| Multiple users or per-path permissions | Multiple users | — | Multiple users | ✅ | — |
 
 Need read-write WebDAV or per-user permissions? dufs is a better fit. Need only a quick listing with nothing to install? `python -m http.server` is already on most machines. Comparison checked against http-server 14.1.1, miniserve 0.35.0, dufs 0.47.0 and Python 3.15, in December 2026.
 
@@ -227,12 +227,35 @@ Write mode is built to be safe by default:
 - **Atomic uploads.** Uploads stream to a temp file and move into place only when complete.
 - **Cross-site protection.** Write requests need an `X-Serv-Write: 1` header, which a form or link on another site can't send. When the browser sends `Origin`, it must match the host.
 - **DNS rebinding protection.** Without auth, writes only work through an IP address, `localhost` or `*.localhost`.
-- **Auth on the network.** `--write` on a non-loopback address won't start without `--username` and `--password`. The default address is `0.0.0.0`, so either add auth or bind with `-a 127.0.0.1`. `--unsafe-open-write` skips this check. Use it only on a network you trust.
+- **Auth on the network.** `--write` on a non-loopback address won't start without a login: `--auth`, or `--username` and `--password`. The default address is `0.0.0.0`, so either add auth or bind with `-a 127.0.0.1`. `--unsafe-open-write` skips this check. Use it only on a network you trust.
 - **No silent overwrites.** Rename never replaces an existing name. Uploads ask before they overwrite.
 - **Size limits.** `--max-upload` caps the size of each upload.
 
 > [!WARNING]
 > Delete is permanent. There is no trash and no undo. The browser asks before every delete, and deleting a folder removes everything in it.
+
+### Logins
+
+Basic auth protects every route, including the API and WebDAV. Add one login per person:
+
+```sh
+serv --auth alice:pw1 --auth bob:pw2 ~/share
+```
+
+- **`--auth USER:PASS`** adds a user. Repeat it for more. The name ends at the first `:`, so a password may hold more colons.
+- **`SERV_AUTH`** holds the same `USER:PASS` values, one per line, and keeps the passwords out of the process list. `--auth` on the command line replaces it.
+- **`--username` and `--password`** are the shorthand for one user. They combine with `--auth`, and the shorthand user comes first.
+- **Same rights for everyone.** Every user can do what any other can. There are no per-user or per-folder permissions yet.
+- **Username rules.** A name can't be empty, can't contain `:` or control characters (a newline, say), can't be `anyone` or `users`, and can only be defined once. Names are case-sensitive, so `Anyone` is allowed. serv checks them at startup and exits with an error that names the user, never the password.
+- **Reserved names.** `--username anyone` and `--username users` used to work. They now stop serv, because later releases use those names for groups of callers.
+- **Without a login.** When no user is defined, serv ignores the `Authorization` header.
+- **The login isn't forwarded.** With a login defined, serv removes the `Authorization` header from a signed-in request before `-P` sends it upstream, so your users' passwords never reach the proxied app. With no login defined, the header goes through untouched, so an upstream's own bearer tokens still work.
+- **The request log shows who signed in.** The name comes after the IP, when `--log-ip` is on. A request that isn't signed in, including a failed login, gets no name. Lines are written when serv answers, not when the request arrives.
+
+```text
+[Tue Dec 01 2026 18:00:00 GMT+0000] 10.0.0.2 alice "GET /a.txt" "curl/8"
+[Tue Dec 01 2026 18:00:01 GMT+0000] 10.0.0.2 "GET /a.txt" "curl/8"
+```
 
 ### WebDAV
 
@@ -283,7 +306,7 @@ curl 'http://127.0.0.1:8080/__serv/download?path=/photos/&format=tar.gz' | tar x
 | `/a/file?hash`      | The file's SHA-256, as hex |
 | `/dav/`             | The folder over read-only WebDAV, with `--webdav` |
 
-When a path matches nothing, serv tries these in order: the `--spa` file, the `-P` proxy, a root `404.html`, and then its own 404 page.
+When a path matches nothing, serv tries these in order: the `--spa` file, the `-P` proxy, a root `404.html`, and then its own 404 page. serv's own login isn't forwarded to the proxy; see [Logins](#logins).
 
 ### More examples
 
@@ -291,10 +314,11 @@ When a path matches nothing, serv tries these in order: the `--spa` file, the `-
 serv -a 127.0.0.1 -p 3000 dist                        # loopback only, port 3000
 serv -P http://localhost:5000 .                       # proxy anything that isn't a file
 serv --write --username me --password secret ~/share  # write mode on the LAN, with auth
+serv --auth alice:pw1 --auth bob:pw2 ~/share          # two logins
 serv -S -C cert.pem -K key.pem .                      # HTTPS
 ```
 
-Set `SERV_PASSWORD` instead of `--password` to keep the password out of the process list.
+Set `SERV_PASSWORD` instead of `--password`, or `SERV_AUTH` instead of `--auth`, to keep the password out of the process list.
 
 ### Flags
 
@@ -322,6 +346,7 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `--log-ip`                        | Log the client IP address | `SERV_LOG_IP` |
 | `-P`, `--proxy <URL>`             | Proxy requests that resolve to nothing | `SERV_PROXY` |
 | `--spa[=FILE]`                    | Serve this root file, default `index.html`, for unknown extension-less HTML requests | `SERV_SPA` |
+| `--auth <USER:PASS>`              | Add a basic auth user. Repeat it for more users | `SERV_AUTH` |
 | `--username <USER>`               | Basic auth user | `SERV_USERNAME` |
 | `--password <PASS>`               | Basic auth password | `SERV_PASSWORD` |
 | `-S`, `--tls`, `--ssl`            | Serve HTTPS | `SERV_TLS` |
@@ -352,9 +377,10 @@ Every flag except `-v` and `-h` also reads a variable. The name is `SERV_` plus 
 | Switch | A boolean. `true` turns it on, `false` is the same as unset | `SERV_WRITE=1` |
 | `-d` and `-i` | A boolean | `SERV_SHOW_DIR=false` |
 | Optional value | A boolean, or the value. `true` is the bare flag | `SERV_SPA=true`, `SERV_SPA=app.html` |
+| `--auth` | One `USER:PASS` per line | `SERV_AUTH=$'alice:pw1\nbob:pw2'` |
 
 - **Booleans.** `true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off`, `y`, `n`, `t` and `f`, in any case. Anything else stops serv with an error.
-- **Empty is unset.** `SERV_PORT=` is the same as no variable at all. The one exception is `SERV_USERNAME` and `SERV_PASSWORD`: when either is set but empty (and its flag isn't given), serv stops with an error instead of starting without auth. Unset it or give it a value.
+- **Empty is unset.** `SERV_PORT=` is the same as no variable at all. The one exception is `SERV_USERNAME`, `SERV_PASSWORD` and `SERV_AUTH`: when one is set but empty (and its flag isn't given), serv stops with an error instead of starting without auth. Unset it or give it a value.
 - **Precedence.** A flag beats its variable, and a variable beats the default. The exception is a switch: one turned on by its variable can't be turned off from the command line, because `--write=false` is rejected. Unset the variable instead. Optional-value flags, `-d` and `-i` can be turned off with `=false`.
 - **Kubernetes and Docker links.** `SERV_PORT` collides with the variables Kubernetes and Docker links inject for a service. A Service named `serv` sets `SERV_PORT=tcp://10.0.0.1:80`, which isn't a port. Name the Service something other than `serv`, or set `enableServiceLinks: false` on the pod.
 - **Optional values and `=`.** The boolean rule holds on the command line too, so `--spa=true` is the same as a bare `--spa`.
@@ -463,7 +489,8 @@ serv is built for your own machine and your local network. Keep these in mind be
 
 - **It listens on every interface by default.** The default address is `0.0.0.0`, so anyone on your network can browse the folder. Use `-a 127.0.0.1` to keep it local.
 - **It isn't hardened for the public internet.** If you expose it, put it behind a reverse proxy with TLS and turn on basic auth.
-- **Auth is one shared login.** Basic auth takes a single username and password. There are no per-user accounts or per-folder permissions.
+- **Every login has the same rights.** You can add several users, but there are no per-user or per-folder permissions yet.
+- **A password given as a flag is visible in the process list.** `--auth` and `--password` show up in `ps` for anyone on the machine. Prefer `SERV_AUTH` or `SERV_PASSWORD` where you can.
 - **Write mode can delete files for good.** There is no trash or undo. See [Write mode](#write-mode) for the safety checks.
 - **Basic auth over plain HTTP is clear text.** The password travels unencrypted, which matters most when you mount WebDAV over a network you don't trust. Use `--tls` or a TLS reverse proxy there.
 - **It never transcodes.** Media plays only if your browser can decode it.

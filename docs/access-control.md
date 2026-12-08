@@ -1,8 +1,8 @@
 # Design: access control
 
-Status: proposed, not built. This is the design asked for in [#4](https://github.com/codemonkey800/serv/issues/4). The access-control issues ([#11](https://github.com/codemonkey800/serv/issues/11) to [#16](https://github.com/codemonkey800/serv/issues/16)) implement it.
+Status: partly built. [#11](https://github.com/codemonkey800/serv/issues/11) is done: `--auth`, `Caller`, the all-users check and the name in the request log. The rest is still proposed. This is the design asked for in [#4](https://github.com/codemonkey800/serv/issues/4). The access-control issues ([#11](https://github.com/codemonkey800/serv/issues/11) to [#16](https://github.com/codemonkey800/serv/issues/16)) implement it.
 
-serv has one shared login and one `--write` switch today. This design replaces both with a single model: **rules** that say **who** may do **which operations** under **which folder**. Existing commands keep their current behavior, with two small exceptions listed under [Existing commands](#existing-commands).
+serv has several logins, all with the same rights, and one `--write` switch today. This design replaces both with a single model: **rules** that say **who** may do **which operations** under **which folder**. Existing commands keep their current behavior, with two small exceptions listed under [Existing commands](#existing-commands).
 
 ## Contents
 
@@ -59,7 +59,7 @@ serv has one shared login and one `--write` switch today. This design replaces b
 | `<name>` | That one user. |
 
 - **No groups.** `users` is the only group. See [open question 5](#open-questions).
-- **Usernames** can't be empty, can't contain `:` (basic auth can't carry it), and can't be `anyone` or `users`. Both names are valid today, so this is one of the two [compatibility exceptions](#existing-commands).
+- **Usernames** can't be empty, can't contain `:` (basic auth can't carry it), can't contain control characters (a newline would forge a line in the request log), and can't be `anyone` or `users`. Spaces are allowed. The reserved names used to be valid, so this is one of the two [compatibility exceptions](#existing-commands).
 
 ## Rules
 
@@ -113,7 +113,7 @@ serv keeps HTTP basic auth. curl, rclone and WebDAV clients all speak it, and it
 | Valid credentials | That user. |
 | Invalid credentials | Refused with 401, on every route. A typo never falls back to anonymous access. |
 
-Every stored user is compared, in constant time, so timing doesn't reveal which names exist.
+Every stored user is compared, in constant time, so timing doesn't reveal which names exist. One leak remains: `ct_eq` on slices of different lengths returns early, so the timing shows whether a guessed name or password has the length of a stored one. Hashed passwords have a fixed length, so [#12](https://github.com/codemonkey800/serv/issues/12) closes this for passwords; names stay as they are.
 
 ### The gate
 
@@ -263,7 +263,7 @@ Flags cover one shape: every user has the same rights, visitors may get read acc
 
 | Flag | Meaning | Issue |
 | --- | --- | --- |
-| `--auth <USER:PASS>` | Adds a user. Repeatable. | [#11](https://github.com/codemonkey800/serv/issues/11) |
+| `--auth <USER:PASS>` | Adds a user. Repeatable. `SERV_AUTH` takes one per line. | [#11](https://github.com/codemonkey800/serv/issues/11) |
 | `--username`, `--password` | Unchanged. Shorthand for one `--auth`. | |
 | `--auth-file <FILE>` | Adds users from a file. | [#13](https://github.com/codemonkey800/serv/issues/13) |
 | `--allow-upload[=DIR]`, `--allow-mkdir[=DIR]`, `--allow-rename[=DIR]`, `--allow-delete[=DIR]` | Grants one write operation, everywhere or only under `DIR`. | [#14](https://github.com/codemonkey800/serv/issues/14), [#15](https://github.com/codemonkey800/serv/issues/15) |
@@ -295,7 +295,11 @@ A flag given with a folder grants nothing at `/`. It can't be used together with
 Two things do change for existing setups:
 
 - **`Cache-Control` with a login and `-c`.** `serv --username u --password p -c 3600` sends `private, max-age=3600` instead of `max-age=3600`, because every request carries credentials. See [caching](#todays-routes).
-- **Reserved usernames.** `--username anyone` and `--username users` work today and stop serv after this change.
+- **Reserved usernames.** `--username anyone` and `--username users` used to work. They now stop serv. So do an empty name, a name with a control character, and a name with `:`: `--username ""` started with an empty name, and `--username a:b` started but nobody could sign in.
+
+One more change is visible but isn't an access change:
+
+- **Request log.** A signed-in request's log line gains the user's name after the IP: `[date] 10.0.0.2 alice "GET /a" "ua"`. Lines appear when serv answers, not when the request arrives. A request that isn't signed in is unchanged.
 
 ### New commands
 

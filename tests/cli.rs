@@ -79,6 +79,7 @@ fn defaults() {
     assert_eq!(c.spa, None);
     assert_eq!(c.username, None);
     assert_eq!(c.password, None);
+    assert!(c.auth.is_empty());
     assert!(!c.tls);
     assert_eq!(c.cert, PathBuf::from("cert.pem"));
     assert_eq!(c.key, PathBuf::from("key.pem"));
@@ -278,6 +279,135 @@ fn auth_flags_and_env() {
 }
 
 #[test]
+fn auth_flag_is_repeatable() {
+    let c = parse(&["--auth", "a:1", "--auth", "b:2"]);
+    assert_eq!(c.auth, ["a:1", "b:2"]);
+    assert!(c.has_auth());
+
+    let c = parse(&["--auth=a:1"]);
+    assert_eq!(c.auth, ["a:1"]);
+
+    // The shorthand pair comes first, then each `--auth` in order.
+    let c = parse(&[
+        "--auth",
+        "a:1",
+        "--username",
+        "u",
+        "--password",
+        "p",
+        "--auth",
+        "b:2",
+    ]);
+    let users = c.users().unwrap();
+    assert_eq!(users.names().collect::<Vec<_>>(), ["u", "a", "b"]);
+}
+
+#[test]
+fn auth_env_takes_one_user_per_line() {
+    let c = try_parse_env(&[], &[("SERV_AUTH", "a:1")]).unwrap();
+    assert_eq!(c.auth, ["a:1"]);
+    assert!(c.has_auth());
+
+    // One user per line. CRLF works and blank lines are skipped. Spaces and commas stay in
+    // the password.
+    let c = try_parse_env(&[], &[("SERV_AUTH", "a:p w,1\r\n\nb:2\n")]).unwrap();
+    assert_eq!(c.auth, ["a:p w,1", "b:2"]);
+
+    // The shorthand pair still comes first.
+    let c = try_parse_env(
+        &["--username", "u", "--password", "p"],
+        &[("SERV_AUTH", "a:1\nb:2")],
+    )
+    .unwrap();
+    let users = c.users().unwrap();
+    assert_eq!(users.names().collect::<Vec<_>>(), ["u", "a", "b"]);
+
+    // `--auth` on the command line replaces the variable, and isn't split on newlines.
+    let c = try_parse_env(&["--auth", "c:3"], &[("SERV_AUTH", "a:1\nb:2")]).unwrap();
+    assert_eq!(c.auth, ["c:3"]);
+}
+
+#[test]
+fn auth_flag_keeps_the_open_path_form() {
+    let c = parse(&["--auth", "a:1", "-o", "/docs/"]);
+    assert_eq!(c.auth, ["a:1"]);
+    assert_eq!(c.open.as_deref(), Some("/docs/"));
+    assert_eq!(c.root, default_root_in(std::path::Path::new(".")));
+
+    let err = parse_err(&["--auth"]);
+    assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue);
+}
+
+/// The binary with the login env vars removed, so a developer's own settings can't leak in.
+fn serv_bin() -> std::process::Command {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_serv"));
+    cmd.env_remove("SERV_USERNAME")
+        .env_remove("SERV_PASSWORD")
+        .env_remove("SERV_AUTH");
+    cmd
+}
+
+/// `anyone` and `users` used to be ordinary usernames. They are reserved now, so serv refuses to
+/// start rather than silently giving them a meaning they never had.
+///
+/// If the check regressed, serv would start and serve forever, so each run has a deadline.
+#[test]
+fn binary_refuses_reserved_user_names() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    /// Kills the child when the test ends, however it ends.
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let cases: [(&[&str], &str); 2] = [
+        (&["--auth", "anyone:pw"], "anyone"),
+        (&["--username", "users", "--password", "p"], "users"),
+    ];
+    for (args, name) in cases {
+        let child = serv_bin()
+            .args(["-a", "127.0.0.1", "-p", "0", "--no-qr"])
+            .args(args)
+            .arg(root.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut child = KillOnDrop(child);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{args:?}: serv kept running instead of refusing to start"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(!status.success(), "{args:?} should not start");
+        let mut stderr = String::new();
+        std::io::Read::read_to_string(child.0.stderr.as_mut().unwrap(), &mut stderr).unwrap();
+        assert!(stderr.contains(name), "{args:?}: {stderr}");
+    }
+}
+
+#[test]
+fn help_lists_the_auth_flag() {
+    let out = serv_bin().arg("--help").output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("--auth <USER:PASS>"), "{stdout}");
+}
+
+#[test]
 fn tls_flags() {
     for flag in ["-S", "--tls", "--ssl"] {
         assert!(parse(&[flag]).tls, "{flag}");
@@ -407,6 +537,104 @@ fn validate_half_auth() {
 }
 
 #[test]
+fn validate_auth_users() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = valid(&root);
+    c.username = Some("u".into());
+    c.password = Some("p".into());
+    c.auth = vec!["a:1".into(), "b:2:3".into()];
+    c.validate().unwrap();
+    let users = c.users().unwrap();
+    assert_eq!(users.len(), 3);
+    assert_eq!(users.names().collect::<Vec<_>>(), ["u", "a", "b"]);
+
+    // Same names, different case, are different users; an empty password is allowed.
+    c.username = None;
+    c.password = None;
+    c.auth = vec!["Anyone:pw".into(), "a:".into()];
+    c.validate().unwrap();
+}
+
+#[test]
+fn validate_auth_rejects_bad_users() {
+    let root = tempfile::tempdir().unwrap();
+    let fail = |setup: &dyn Fn(&mut Config)| {
+        let mut c = valid(&root);
+        setup(&mut c);
+        err_of(&c)
+    };
+
+    let e = fail(&|c| c.auth = vec!["a:1".into(), "a:1".into()]);
+    assert!(e.contains("\"a\"") && e.contains("more than once"), "{e}");
+    assert!(
+        e.contains("--auth value 1") && e.contains("--auth value 2"),
+        "{e}"
+    );
+    let e = fail(&|c| {
+        c.username = Some("a".into());
+        c.password = Some("p".into());
+        c.auth = vec!["a:2".into()];
+    });
+    assert!(e.contains("\"a\"") && e.contains("more than once"), "{e}");
+    assert!(
+        e.contains("--username") && e.contains("--auth value 1"),
+        "{e}"
+    );
+    let e = fail(&|c| c.auth = vec![":pw".into()]);
+    assert!(e.contains("--auth value 1") && e.contains("empty"), "{e}");
+    let e = fail(&|c| c.auth = vec!["ok:1".into(), "alice".into()]);
+    assert!(
+        e.contains("--auth value 2") && e.contains("USER:PASS"),
+        "{e}"
+    );
+    assert!(!e.contains("alice"), "{e}");
+    for name in ["anyone", "users"] {
+        let e = fail(&|c| c.auth = vec![format!("{name}:pw")]);
+        assert!(e.contains(name) && e.contains("reserved"), "{e}");
+        let e = fail(&|c| {
+            c.username = Some(name.into());
+            c.password = Some("p".into());
+        });
+        assert!(e.contains("--username") && e.contains("reserved"), "{e}");
+    }
+    let e = fail(&|c| {
+        c.username = Some(String::new());
+        c.password = Some("p".into());
+    });
+    assert!(e.contains("--username") && e.contains("empty"), "{e}");
+    let e = fail(&|c| {
+        c.username = Some("a:b".into());
+        c.password = Some("p".into());
+    });
+    assert!(e.contains("--username") && e.contains("':'"), "{e}");
+    assert!(!e.contains("\"p\""), "{e}");
+    // The value may come from the environment, so the error names both ways to set it.
+    assert!(e.contains("SERV_USERNAME"), "{e}");
+}
+
+/// `--username alice:s3cret` is a password typed in the wrong flag, so the error must not
+/// print it, from `Config::users` (via `validate`) or from the name check itself.
+#[test]
+fn bad_username_errors_do_not_echo_the_value() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = valid(&root);
+    c.username = Some("alice:s3cret".into());
+    c.password = Some("x".into());
+    for e in [err_of(&c), c.users().unwrap_err().to_string()] {
+        assert!(e.contains("--username") && e.contains("':'"), "{e}");
+        assert!(!e.contains("s3cret") && !e.contains("alice"), "{e}");
+    }
+    c.username = None;
+    c.password = None;
+    c.auth = vec!["alice:s3cret:more".into()];
+    c.validate().unwrap();
+    c.auth = vec!["bo\nb:pw".into()];
+    let e = err_of(&c);
+    assert!(e.contains("--auth value 1") && e.contains("control"), "{e}");
+    assert!(!e.contains("bo"), "{e}");
+}
+
+#[test]
 fn validate_tls_files() {
     let root = tempfile::tempdir().unwrap();
     let mut c = valid(&root);
@@ -460,6 +688,31 @@ fn validate_webdav_needs_listings() {
 }
 
 #[test]
+fn has_auth_counts_auth_values() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = valid(&root);
+    assert!(!c.has_auth());
+    c.auth = vec!["a:1".into()];
+    assert!(c.has_auth());
+    c.auth.clear();
+    c.username = Some("u".into());
+    c.password = Some("p".into());
+    assert!(c.has_auth());
+}
+
+#[test]
+fn validate_open_write_with_auth_values() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = valid(&root);
+    c.write = true;
+    c.address = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    let e = err_of(&c);
+    assert!(e.contains("--auth"), "{e}");
+    c.auth = vec!["a:1".into()];
+    c.validate().unwrap();
+}
+
+#[test]
 fn validate_open_write() {
     let root = tempfile::tempdir().unwrap();
     let mut c = valid(&root);
@@ -469,7 +722,10 @@ fn validate_open_write() {
     c.address = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
     let e = err_of(&c);
     assert!(e.contains("--username") && e.contains("--password"), "{e}");
-    assert!(e.contains("--unsafe-open-write"), "{e}");
+    assert!(
+        e.contains("--auth") && e.contains("--unsafe-open-write"),
+        "{e}"
+    );
 
     c.unsafe_open_write = true;
     c.validate().unwrap();
@@ -697,7 +953,7 @@ fn empty_env_vars_count_as_unset() {
 
 #[test]
 fn empty_credential_variables_fail() {
-    for var in ["SERV_USERNAME", "SERV_PASSWORD"] {
+    for var in ["SERV_USERNAME", "SERV_PASSWORD", "SERV_AUTH"] {
         let err = try_parse_env(&[], &[(var, "")]).unwrap_err().to_string();
         assert!(
             err.contains(&format!(

@@ -953,6 +953,79 @@ async fn basic_auth_guards_every_route() {
     assert_eq!(res.status, 200, "{}", res.head);
 }
 
+#[tokio::test]
+async fn basic_auth_guards_every_route_with_several_users() {
+    let fx = fixture(|c| {
+        c.auth = vec![format!("{USER}:{PASS}"), "bob:hunter2".into()];
+        c.write = true;
+        c.robots = Some("User-agent: *".into());
+    })
+    .await;
+    let routes: &[(Method, &str)] = &[
+        (Method::GET, "/ok.txt"),
+        (Method::GET, "/__serv/api/info"),
+        (Method::POST, "/__serv/api/fs/mkdir"),
+    ];
+    let bad_creds = [
+        None,
+        Some(basic(USER, "hunter2")),
+        Some(basic("bob", PASS)),
+        Some(basic(&format!("{USER}:{PASS}"), "")),
+        Some(basic("bob:hunter2", "")),
+        Some(basic("anyone", PASS)),
+        Some(basic("users", "hunter2")),
+        Some(basic("", PASS)),
+        Some(basic("", "")),
+    ];
+    for (method, path) in routes {
+        for creds in &bad_creds {
+            let mut req = fx
+                .ts
+                .client
+                .request(method.clone(), fx.ts.at(path))
+                .header("X-Serv-Write", "1");
+            if let Some(c) = creds {
+                req = req.header("Authorization", c);
+            }
+            let res = req.send().await.expect("send");
+            assert_eq!(
+                res.status(),
+                StatusCode::UNAUTHORIZED,
+                "{method} {path} with {creds:?}"
+            );
+        }
+        for (user, pass) in [(USER, PASS), ("bob", "hunter2")] {
+            let res = fx
+                .ts
+                .client
+                .request(method.clone(), fx.ts.at(path))
+                .header("Authorization", basic(user, pass))
+                .send()
+                .await
+                .expect("send");
+            assert_ne!(
+                res.status(),
+                StatusCode::UNAUTHORIZED,
+                "{method} {path} {user}"
+            );
+        }
+    }
+
+    // A hostname Host is fine for writes when a user comes from `--auth` alone.
+    let res = raw(
+        &fx,
+        "POST",
+        "/__serv/api/fs/mkdir",
+        &format!(
+            "{WRITE_HDR}Authorization: {}\r\nContent-Type: application/json\r\n",
+            basic("bob", "hunter2")
+        ),
+        br#"{"path":"/","name":"made"}"#,
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.head);
+}
+
 // ---------------------------------------------------------------------------------------
 // Write-mode CSRF and DNS rebinding
 // ---------------------------------------------------------------------------------------

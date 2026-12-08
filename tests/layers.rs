@@ -2,13 +2,15 @@ mod common;
 
 use std::net::SocketAddr;
 
-use axum::Router;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::get;
+use axum::{Extension, Router};
 use base64::Engine;
+use serv::access::Caller;
 use serv::config::Config;
 use serv::state::AppState;
+use tower::ServiceExt;
 
 const BIG: usize = 8 * 1024;
 
@@ -351,6 +353,126 @@ async fn auth_password_may_contain_colons() {
     assert_eq!(ok.status(), StatusCode::OK);
 }
 
+/// Three users: the `--username` pair, then two `--auth` values (one with a colon in the
+/// password).
+fn three_users(c: &mut Config) {
+    c.username = Some("carol".into());
+    c.password = Some("pw3".into());
+    c.auth = vec!["alice:pw1".into(), "bob:pw:2".into()];
+    c.robots = Some("x".into());
+}
+
+#[tokio::test]
+async fn every_user_can_sign_in() {
+    let s = common::spawn(three_users).await;
+    let get = |auth: Option<String>| {
+        let s = &s;
+        async move {
+            let mut req = s.client.get(s.at("/robots.txt"));
+            if let Some(a) = auth {
+                req = req.header("authorization", a);
+            }
+            req.send().await.unwrap()
+        }
+    };
+
+    for (user, pass) in [("alice", "pw1"), ("bob", "pw:2"), ("carol", "pw3")] {
+        let res = get(Some(basic(user, pass))).await;
+        assert_eq!(res.status(), StatusCode::OK, "{user}");
+    }
+    for auth in [
+        None,
+        Some(basic("alice", "pw:2")),
+        Some(basic("bob", "pw1")),
+        Some(basic("mallory", "pw1")),
+        Some(basic("alice", "")),
+    ] {
+        let res = get(auth.clone()).await;
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{auth:?}");
+        assert_eq!(res.headers()["www-authenticate"], "Basic realm=\"serv\"");
+    }
+}
+
+#[tokio::test]
+async fn no_users_ignores_authorization() {
+    let s = common::spawn(|c| c.robots = Some("x".into())).await;
+    for auth in ["Bearer x".to_string(), basic("alice", "wrong")] {
+        let res = s
+            .client
+            .get(s.at("/robots.txt"))
+            .header("authorization", &auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{auth}");
+    }
+}
+
+/// Sends `req` through `layers::apply` in process, around a route that echoes the request's
+/// `Caller` name.
+async fn caller_through_layers(
+    f: impl FnOnce(&mut Config),
+    authorization: Option<String>,
+) -> axum::response::Response {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = Config::for_root(root.path());
+    config.cache_dir = root.path().join(".cache");
+    f(&mut config);
+    let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let state = AppState::new(config, addr).unwrap();
+    let router = Router::new().route(
+        "/who",
+        get(|Extension(caller): Extension<Caller>| async move {
+            caller.name().unwrap_or("(anonymous)").to_string()
+        }),
+    );
+    let router = serv::layers::apply(router, &state);
+    let mut req = axum::http::Request::builder().uri("/who");
+    if let Some(a) = authorization {
+        req = req.header(header::AUTHORIZATION, a);
+    }
+    router
+        .oneshot(req.body(axum::body::Body::empty()).unwrap())
+        .await
+        .unwrap()
+}
+
+async fn body_text(res: axum::response::Response) -> String {
+    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+#[tokio::test]
+async fn caller_reaches_the_handler_and_the_response() {
+    let res = caller_through_layers(three_users, Some(basic("bob", "pw:2"))).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.extensions().get::<Caller>(),
+        Some(&Caller::User("bob".into()))
+    );
+    assert_eq!(body_text(res).await, "bob");
+
+    let res = caller_through_layers(|_| {}, None).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.extensions().get::<Caller>(), Some(&Caller::Anonymous));
+    assert_eq!(body_text(res).await, "(anonymous)");
+
+    // With no users, the header is not read, even a basic one.
+    let res = caller_through_layers(|_| {}, Some(basic("alice", "pw1"))).await;
+    assert_eq!(res.extensions().get::<Caller>(), Some(&Caller::Anonymous));
+}
+
+#[tokio::test]
+async fn failed_sign_in_carries_no_caller() {
+    for auth in [None, Some(basic("bob", "wrong"))] {
+        let res = caller_through_layers(three_users, auth).await;
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert!(res.extensions().get::<Caller>().is_none());
+    }
+}
+
 #[tokio::test]
 async fn robots_body() {
     let s = common::spawn(|c| c.robots = Some(serv::config::DEFAULT_ROBOTS.into())).await;
@@ -439,6 +561,7 @@ fn log_line_format() {
     let line = serv::layers::log_line(
         "Tue, 01 Dec 2026 18:00:00 GMT",
         None,
+        None,
         &Method::GET,
         "/a b.txt?x=1",
         "curl/8",
@@ -450,11 +573,23 @@ fn log_line_format() {
     let line = serv::layers::log_line(
         "d",
         Some("10.0.0.2".parse().unwrap()),
+        None,
         &Method::HEAD,
         "/",
         "",
     );
     assert_eq!(line, "[d] 10.0.0.2 \"HEAD /\" \"\"");
+    let line = serv::layers::log_line(
+        "d",
+        Some("10.0.0.2".parse().unwrap()),
+        Some("alice"),
+        &Method::GET,
+        "/a",
+        "ua",
+    );
+    assert_eq!(line, "[d] 10.0.0.2 alice \"GET /a\" \"ua\"");
+    let line = serv::layers::log_line("d", None, Some("alice"), &Method::GET, "/a", "ua");
+    assert_eq!(line, "[d] alice \"GET /a\" \"ua\"");
 }
 
 #[test]
@@ -546,4 +681,195 @@ async fn request_log_does_not_disturb_responses() {
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(res.text().await.unwrap(), "logged");
     }
+}
+
+/// Kills the child when dropped, so a failed assertion can't leave a server running.
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Reads lines from the server's stdout until one satisfies `pred`, or fails after a deadline
+/// so a missing line can't hang the test.
+fn wait_for_line(
+    rx: &std::sync::mpsc::Receiver<String>,
+    seen: &mut Vec<String>,
+    what: &str,
+    pred: impl Fn(&str) -> bool,
+) -> String {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(line) => {
+                seen.push(line.clone());
+                if pred(&line) {
+                    return line;
+                }
+            }
+            Err(e) => panic!("no line for {what} ({e}); stdout so far: {seen:#?}"),
+        }
+    }
+}
+
+/// `--auth` from the command line to the name in the request log. The log goes to stdout, which
+/// an in-process test can't read, so this runs the real binary.
+#[tokio::test]
+async fn auth_flags_name_the_user_in_the_request_log() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let root = tempfile::tempdir().unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_serv"))
+        .env_remove("SERV_USERNAME")
+        .env_remove("SERV_PASSWORD")
+        .args(["-a", "127.0.0.1", "-p", "0", "--no-qr"])
+        .args(["--auth", "alice:pw1", "--auth", "bob:pw2"])
+        .arg(root.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut child = KillOnDrop(child);
+
+    let stdout = child.0.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut seen = Vec::new();
+    let banner = wait_for_line(&rx, &mut seen, "the banner's Local line", |l| {
+        l.trim_start().starts_with("Local:")
+    });
+    let base = banner
+        .trim_start()
+        .trim_start_matches("Local:")
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+    assert!(base.starts_with("http://127.0.0.1:"), "{banner}");
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .unwrap();
+
+    let res = client
+        .get(format!("{base}/"))
+        .basic_auth("alice", Some("pw1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    wait_for_line(&rx, &mut seen, "alice's request", |l| {
+        l.contains(" alice \"GET /")
+    });
+
+    let res = client
+        .get(format!("{base}/"))
+        .basic_auth("bob", Some("pw2"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    wait_for_line(&rx, &mut seen, "bob's request", |l| {
+        l.contains(" bob \"GET /")
+    });
+
+    let res = client.get(format!("{base}/")).send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    let line = wait_for_line(&rx, &mut seen, "the refused request", |l| {
+        l.contains("] \"GET /")
+    });
+    assert!(!line.contains("alice") && !line.contains("bob"), "{line}");
+}
+
+/// A signed-in request that is dropped before serv answers is still logged with its name, so
+/// it doesn't look like a refused login. Here the `-P` upstream accepts the connection and
+/// never answers, and the client gives up.
+#[tokio::test]
+async fn dropped_signed_in_request_is_logged_with_its_name() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    // Holds every connection open without replying.
+    let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!("http://{}", stalled.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((conn, _)) = stalled.accept().await {
+            held.push(conn);
+        }
+    });
+
+    let root = tempfile::tempdir().unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_serv"))
+        .env_remove("SERV_USERNAME")
+        .env_remove("SERV_PASSWORD")
+        .args(["-a", "127.0.0.1", "-p", "0", "--no-qr"])
+        .args(["--auth", "alice:pw1", "-P", &upstream])
+        .arg(root.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut child = KillOnDrop(child);
+
+    let stdout = child.0.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut seen = Vec::new();
+    let banner = wait_for_line(&rx, &mut seen, "the banner's Local line", |l| {
+        l.trim_start().starts_with("Local:")
+    });
+    let base = banner
+        .trim_start()
+        .trim_start_matches("Local:")
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+    assert!(base.starts_with("http://127.0.0.1:"), "{banner}");
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(500))
+        .build()
+        .unwrap();
+    let err = client
+        .get(format!("{base}/no-such-file"))
+        .basic_auth("alice", Some("pw1"))
+        .send()
+        .await
+        .unwrap_err();
+    assert!(err.is_timeout(), "{err}");
+    // Close the connection now: the wait below blocks this thread, and the runtime has to run
+    // the connection task for the socket to close.
+    drop(client);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    wait_for_line(&rx, &mut seen, "the dropped request", |l| {
+        l.contains(" alice \"GET /no-such-file\"")
+    });
 }

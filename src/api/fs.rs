@@ -163,9 +163,9 @@ fn guard(s: &AppState, headers: &HeaderMap, uri: &Uri) -> Result<(), Response> {
     if !origin_allowed(headers, uri) {
         return deny("cross-origin writes are refused");
     }
-    // Without auth, a DNS-rebound hostname would make an attacker's page same-origin.
+    // Without a login, a DNS-rebound hostname would make an attacker's page same-origin.
     if !s.config.has_auth() && !host_is_literal(headers, uri) {
-        return deny("writes without --username need an IP address or localhost in the URL");
+        return deny("writes without a login need an IP address or localhost in the URL");
     }
     Ok(())
 }
