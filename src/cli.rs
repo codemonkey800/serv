@@ -165,15 +165,31 @@ pub struct Cli {
     #[arg(long, env = "SERV_LIVE_RELOAD")]
     pub live_reload: bool,
 
-    /// Enable write mode: upload, mkdir, rename, delete.
+    /// Enable write mode: all of upload, mkdir, rename and delete.
     #[arg(long, env = "SERV_WRITE")]
     pub write: bool,
+
+    /// Allow uploading new files. Replacing one also needs --allow-delete.
+    #[arg(long, env = "SERV_ALLOW_UPLOAD")]
+    pub allow_upload: bool,
+
+    /// Allow creating folders, including the ones an upload creates.
+    #[arg(long, env = "SERV_ALLOW_MKDIR")]
+    pub allow_mkdir: bool,
+
+    /// Allow renaming files and folders.
+    #[arg(long, env = "SERV_ALLOW_RENAME")]
+    pub allow_rename: bool,
+
+    /// Allow deleting files and folders.
+    #[arg(long, env = "SERV_ALLOW_DELETE")]
+    pub allow_delete: bool,
 
     /// Serve the folder over read-only WebDAV at /dav/.
     #[arg(long, env = "SERV_WEBDAV")]
     pub webdav: bool,
 
-    /// Allow --write on a non-loopback address without auth.
+    /// Allow --write or any --allow-* flag on a non-loopback address without auth.
     #[arg(long, env = "SERV_UNSAFE_OPEN_WRITE")]
     pub unsafe_open_write: bool,
 

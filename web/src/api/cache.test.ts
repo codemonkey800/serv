@@ -3,7 +3,7 @@ import { list, ListingCache } from './cache';
 import { info, currentInfo, resetInfo } from './info';
 import type { Info, Listing } from './types';
 
-const L = (path: string): Listing => ({ path, parent: '/', writable: false, entries: [] });
+const L = (path: string): Listing => ({ path, parent: '/', can: ['read'], writable: false, entries: [] });
 
 describe('ListingCache', () => {
   it('evicts the least recently used folder beyond 20', () => {
@@ -81,6 +81,7 @@ describe('info()', () => {
     version: '1',
     rootName: 'r',
     writable: true,
+    can: ['read', 'upload', 'mkdir', 'rename', 'delete'],
     auth: false,
     tls: false,
     liveReload: false,

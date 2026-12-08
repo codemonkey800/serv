@@ -475,3 +475,121 @@ async fn info_lan_urls_match_banner() {
         assert!(u.as_str().unwrap().ends_with(&format!(":{port}")));
     }
 }
+
+// ---------- can: the caller's operations ----------
+
+async fn raw_json(srv: &common::TestServer, path: &str) -> Value {
+    let res = srv
+        .client
+        .get(srv.at(path))
+        .header("accept", "application/json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    res.json().await.unwrap()
+}
+
+#[tokio::test]
+async fn listing_can_defaults_to_read() {
+    let srv = common::spawn(|_| {}).await;
+    let (_, body) = list(&srv, "").await;
+    assert_eq!(body["can"], serde_json::json!(["read"]));
+    assert_eq!(body["writable"], false);
+    // `can` sits between `parent` and `writable`, and `entries` stays last.
+    let res = srv.get("/__serv/api/list").await;
+    let text = res.text().await.unwrap();
+    let at = |k: &str| {
+        text.find(&format!("\"{k}\":"))
+            .unwrap_or_else(|| panic!("missing {k}"))
+    };
+    let order = ["path", "parent", "can", "writable", "entries"].map(at);
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "key order: {text}");
+}
+
+#[tokio::test]
+async fn listing_can_follows_the_switches() {
+    let srv = common::spawn(|c| c.allow_upload = true).await;
+    srv.mkdir("d");
+    let (_, body) = list(&srv, "").await;
+    assert_eq!(body["can"], serde_json::json!(["read", "upload"]));
+    assert_eq!(body["writable"], true);
+    let (_, body) = list(&srv, "?path=/d/").await;
+    assert_eq!(body["can"], serde_json::json!(["read", "upload"]));
+    assert_eq!(body["writable"], true);
+
+    let srv = common::spawn(|c| c.allow_delete = true).await;
+    let (_, body) = list(&srv, "").await;
+    assert_eq!(body["can"], serde_json::json!(["read", "delete"]));
+
+    let srv = common::spawn(|c| c.write = true).await;
+    let (_, body) = list(&srv, "").await;
+    assert_eq!(
+        body["can"],
+        serde_json::json!(["read", "upload", "mkdir", "rename", "delete"])
+    );
+    assert_eq!(body["writable"], true);
+}
+
+#[tokio::test]
+async fn folder_accept_json_carries_can() {
+    let srv = common::spawn(|c| c.allow_upload = true).await;
+    srv.mkdir("d");
+    let body = raw_json(&srv, "/d/").await;
+    assert_eq!(body["can"], serde_json::json!(["read", "upload"]));
+    assert_eq!(body["writable"], true);
+    let (_, api) = list(&srv, "?path=/d/").await;
+    assert_eq!(body, api);
+}
+
+#[tokio::test]
+async fn info_can_and_writable_follow_the_switches() {
+    let srv = common::spawn(|_| {}).await;
+    let body = info(&srv).await;
+    assert_eq!(body["can"], serde_json::json!(["read"]));
+    assert_eq!(body["writable"], false);
+
+    let srv = common::spawn(|c| c.allow_upload = true).await;
+    let body = info(&srv).await;
+    assert_eq!(body["can"], serde_json::json!(["read", "upload"]));
+    assert_eq!(body["writable"], true);
+
+    let srv = common::spawn(|c| c.write = true).await;
+    let body = info(&srv).await;
+    assert_eq!(
+        body["can"],
+        serde_json::json!(["read", "upload", "mkdir", "rename", "delete"])
+    );
+    assert_eq!(body["writable"], true);
+}
+
+#[tokio::test]
+async fn signed_in_listing_shows_the_switches() {
+    let srv = common::spawn(|c| {
+        c.allow_rename = true;
+        c.username = Some("u".into());
+        c.password = Some("p".into());
+    })
+    .await;
+    let res = srv
+        .client
+        .get(srv.at("/__serv/api/list"))
+        .basic_auth("u", Some("p"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["can"], serde_json::json!(["read", "rename"]));
+    assert_eq!(body["writable"], true);
+    let res = srv
+        .client
+        .get(srv.at("/__serv/api/info"))
+        .basic_auth("u", Some("p"))
+        .send()
+        .await
+        .unwrap();
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["can"], serde_json::json!(["read", "rename"]));
+    assert_eq!(body["writable"], true);
+}

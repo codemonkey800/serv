@@ -212,10 +212,23 @@ async fn serve_dir(s: &AppState, ctx: &Ctx, dir: Resolved, req: Request) -> Resp
         return crate::fallback::not_found(s, req).await;
     }
     if let Some(kind) = ctx.flags.plain {
-        return plain::respond(s, &dir, kind, ctx.flags.hidden).await;
+        return plain::respond(
+            s,
+            &dir,
+            kind,
+            ctx.flags.hidden,
+            &crate::access::Caller::of(req.extensions()),
+        )
+        .await;
     }
     if prefers_json(&ctx.headers) {
-        return crate::api::list::listing_json(s, &dir, ctx.flags.hidden).await;
+        return crate::api::list::listing_json(
+            s,
+            &dir,
+            ctx.flags.hidden,
+            &crate::access::Caller::of(req.extensions()),
+        )
+        .await;
     }
     crate::ui::shell(s)
 }

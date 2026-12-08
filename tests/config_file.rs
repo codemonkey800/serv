@@ -136,6 +136,10 @@ fn every_key_works_under_its_kebab_case_name() {
         ("mimetypes", "\"m.types\""),
         ("live_reload", "true"),
         ("write", "true"),
+        ("allow_upload", "true"),
+        ("allow_mkdir", "true"),
+        ("allow_rename", "true"),
+        ("allow_delete", "true"),
         ("webdav", "true"),
         ("unsafe_open_write", "true"),
         ("max_upload", "\"2G\""),
@@ -181,6 +185,7 @@ fn every_key_works_under_its_kebab_case_name() {
     assert!(!c.dotfiles);
     assert_eq!(c.mimetypes, Some(d.join("m.types")));
     assert!(c.live_reload && c.write && c.webdav && c.unsafe_open_write);
+    assert!(c.allow_upload && c.allow_mkdir && c.allow_rename && c.allow_delete);
     assert_eq!(c.max_upload.as_deref(), Some("2G"));
     assert!(c.follow_external_symlinks);
     assert_eq!(c.cache_dir, d.join("cache"));

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 
-use crate::access::{User, Users, check_name};
+use crate::access::{Access, Op, Ops, User, Users, check_name};
 use crate::cli::Cli;
 use crate::prefix::PathPrefix;
 use crate::safe_path::ResolveOpts;
@@ -93,6 +93,14 @@ pub struct Config {
     pub mimetypes: Option<PathBuf>,
     pub live_reload: bool,
     pub write: bool,
+    /// `--allow-upload`: allow uploading new files.
+    pub allow_upload: bool,
+    /// `--allow-mkdir`: allow creating folders.
+    pub allow_mkdir: bool,
+    /// `--allow-rename`: allow renaming.
+    pub allow_rename: bool,
+    /// `--allow-delete`: allow deleting.
+    pub allow_delete: bool,
     /// `--webdav`: serve the root read-only over WebDAV at `/dav/`.
     pub webdav: bool,
     pub unsafe_open_write: bool,
@@ -155,6 +163,10 @@ impl Config {
             mimetypes: cli.mimetypes,
             live_reload: cli.live_reload,
             write: cli.write,
+            allow_upload: cli.allow_upload,
+            allow_mkdir: cli.allow_mkdir,
+            allow_rename: cli.allow_rename,
+            allow_delete: cli.allow_delete,
             webdav: cli.webdav,
             unsafe_open_write: cli.unsafe_open_write,
             max_upload: cli.max_upload,
@@ -204,6 +216,10 @@ impl Config {
             mimetypes: None,
             live_reload: false,
             write: false,
+            allow_upload: false,
+            allow_mkdir: false,
+            allow_rename: false,
+            allow_delete: false,
             webdav: false,
             unsafe_open_write: false,
             max_upload: None,
@@ -254,13 +270,13 @@ impl Config {
                  remove -d false or drop --webdav"
             );
         }
-        if self.write && !self.address.is_loopback() && !self.has_auth() && !self.unsafe_open_write
-        {
+        if self.access().open_write() && !self.address.is_loopback() && !self.unsafe_open_write {
             bail!(
-                "--write on {} would let anyone on the network change files. \
+                "{} on {} would let anyone on the network change files. \
                  Add a login with --auth USER:PASS (or --username and --password), \
                  or pass --unsafe-open-write \
                  (or bind to loopback with -a 127.0.0.1)",
+                self.write_flags(),
                 self.address
             );
         }
@@ -372,6 +388,47 @@ impl Config {
             }
         }
         Users::new(users.into_iter().map(|(_, u)| u).collect()).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// The write operations the flags turn on: all four with `--write`, else the `--allow-*`
+    /// flags that are set.
+    pub fn write_ops(&self) -> Ops {
+        if self.write {
+            return Ops::WRITE;
+        }
+        [
+            (self.allow_upload, Op::Upload),
+            (self.allow_mkdir, Op::Mkdir),
+            (self.allow_rename, Op::Rename),
+            (self.allow_delete, Op::Delete),
+        ]
+        .into_iter()
+        .filter(|(on, _)| *on)
+        .fold(Ops::NONE, |ops, (_, op)| ops.with(op))
+    }
+
+    /// Who may do what, from the flags: one rule for `/`.
+    pub fn access(&self) -> Access {
+        Access::from_flags(self.write_ops(), self.has_auth())
+    }
+
+    /// The write flags that were given, for messages: `--write`, or the `--allow-*` flags joined.
+    fn write_flags(&self) -> String {
+        let mut flags: Vec<&str> = Vec::new();
+        if self.write {
+            flags.push("--write");
+        }
+        for (on, name) in [
+            (self.allow_upload, "--allow-upload"),
+            (self.allow_mkdir, "--allow-mkdir"),
+            (self.allow_rename, "--allow-rename"),
+            (self.allow_delete, "--allow-delete"),
+        ] {
+            if on {
+                flags.push(name);
+            }
+        }
+        flags.join(" ")
     }
 
     /// True when any user is defined. Cheap and infallible: the write guard calls it on every

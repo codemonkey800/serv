@@ -695,3 +695,170 @@ async fn writes_through_external_symlink_are_refused_even_with_follow() {
         .collect();
     assert_eq!(names.len(), 2, "{names:?}");
 }
+
+// ---- per-operation switches ----
+
+/// A server with exactly one write switch on.
+async fn only(op: &str) -> TestServer {
+    spawn(|c| match op {
+        "upload" => c.allow_upload = true,
+        "mkdir" => c.allow_mkdir = true,
+        "rename" => c.allow_rename = true,
+        "delete" => c.allow_delete = true,
+        _ => unreachable!(),
+    })
+    .await
+}
+
+/// Runs the route for `op` against a fixture made by [`seed`].
+async fn call(t: &TestServer, op: &str) -> reqwest::Response {
+    match op {
+        "upload" => upload(t, "path=/&name=u.txt", b"hi").await,
+        "mkdir" => post(t, "mkdir", json!({"path": "/", "name": "n"})).await,
+        "rename" => post(t, "rename", json!({"path": "/f.txt", "newName": "g.txt"})).await,
+        "delete" => post(t, "delete", json!({"path": "/f.txt"})).await,
+        _ => unreachable!(),
+    }
+}
+
+fn seed(t: &TestServer) {
+    t.write("f.txt", b"keep");
+}
+
+/// Every path under the root with its content, to compare before and after a refusal.
+fn tree(t: &TestServer) -> Vec<(String, Option<Vec<u8>>)> {
+    let mut v: Vec<_> = walkdir_names(t.root_path())
+        .into_iter()
+        .map(|p| {
+            let c = std::fs::read(&p).ok();
+            (p, c)
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+const OPS: [&str; 4] = ["upload", "mkdir", "rename", "delete"];
+
+#[tokio::test]
+async fn each_switch_allows_only_its_own_route() {
+    for allowed in OPS {
+        for refused in OPS.iter().copied().filter(|o| *o != allowed) {
+            let t = only(allowed).await;
+            seed(&t);
+            let before = tree(&t);
+            let r = call(&t, refused).await;
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "{allowed} on: {refused}");
+            let v: Value = r.json().await.unwrap();
+            assert_eq!(v["error"], "forbidden", "{allowed} on: {refused}");
+            let msg = v["message"].as_str().unwrap();
+            assert!(msg.starts_with(refused), "{msg}");
+            assert!(msg.contains(&format!("--allow-{refused}")), "{msg}");
+            assert!(msg.contains("--write"), "{msg}");
+            assert_eq!(tree(&t), before, "{allowed} on: {refused} changed the disk");
+        }
+        let t = only(allowed).await;
+        seed(&t);
+        let r = call(&t, allowed).await;
+        assert_eq!(r.status(), StatusCode::OK, "{allowed} on its own route");
+    }
+}
+
+#[tokio::test]
+async fn one_switch_still_needs_the_header_and_a_same_origin() {
+    for allowed in OPS {
+        let t = only(allowed).await;
+        seed(&t);
+        let before = tree(&t);
+        let url = |op: &str| t.at(&format!("/__serv/api/fs/{op}"));
+        let send = |origin: Option<&str>, header: bool| {
+            let mut b = match allowed {
+                "upload" => t
+                    .client
+                    .put(format!("{}?path=/&name=u.txt", url("upload")))
+                    .body("hi"),
+                "mkdir" => t
+                    .client
+                    .post(url("mkdir"))
+                    .json(&json!({"path": "/", "name": "n"})),
+                "rename" => t
+                    .client
+                    .post(url("rename"))
+                    .json(&json!({"path": "/f.txt", "newName": "g.txt"})),
+                _ => t
+                    .client
+                    .post(url("delete"))
+                    .json(&json!({"path": "/f.txt"})),
+            };
+            if header {
+                b = b.header("X-Serv-Write", "1");
+            }
+            if let Some(o) = origin {
+                b = b.header("Origin", o);
+            }
+            b.send()
+        };
+        for (origin, header) in [(None, false), (Some("http://evil.example"), true)] {
+            let r = send(origin, header).await.expect("request");
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "{allowed}");
+            assert_eq!(error_code(r).await, "write_disabled", "{allowed}");
+            assert_eq!(tree(&t), before, "{allowed}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn upload_into_a_new_folder_needs_mkdir() {
+    let t = only("upload").await;
+    let r = upload(&t, "path=/&name=a/b/c.txt", b"x").await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["error"], "forbidden");
+    assert_eq!(
+        v["message"],
+        "this upload needs a new folder, and mkdir is not allowed"
+    );
+    assert!(!t.path("a").exists());
+    assert!(part_files(t.root_path()).is_empty());
+
+    // Folders that already exist need no mkdir.
+    t.mkdir("a/b");
+    let r = upload(&t, "path=/&name=a/b/c.txt", b"x").await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(t.path("a/b/c.txt").is_file());
+
+    // Only the missing one is refused.
+    let r = upload(&t, "path=/&name=a/new/d.txt", b"x").await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert!(!t.path("a/new").exists());
+
+    let t = spawn(|c| {
+        c.allow_upload = true;
+        c.allow_mkdir = true;
+    })
+    .await;
+    let r = upload(&t, "path=/&name=a/b/c.txt", b"x").await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(t.path("a/b/c.txt").is_file());
+}
+
+#[tokio::test]
+async fn overwrite_needs_delete() {
+    let t = only("upload").await;
+    t.write("f.txt", b"old");
+    let r = upload(&t, "path=/&name=f.txt&overwrite=1", b"new").await;
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+    assert_eq!(error_code(r).await, "conflict");
+    assert_eq!(std::fs::read(t.path("f.txt")).unwrap(), b"old");
+    assert!(part_files(t.root_path()).is_empty());
+
+    let t = spawn(|c| {
+        c.allow_upload = true;
+        c.allow_delete = true;
+    })
+    .await;
+    t.write("f.txt", b"old");
+    let r = upload(&t, "path=/&name=f.txt&overwrite=1", b"new").await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(std::fs::read(t.path("f.txt")).unwrap(), b"new");
+}

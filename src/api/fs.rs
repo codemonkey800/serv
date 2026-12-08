@@ -1,4 +1,7 @@
 //! Write-mode routes under `/__serv/api/fs/`. The filesystem work lives in [`crate::write`].
+//!
+//! Each route checks its own operation ([`Op`]) for the caller before anything else, then the
+//! header, origin and host guards that every write route shares. See [`guard`].
 
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -12,6 +15,7 @@ use serde_json::json;
 use tokio::io::AsyncWriteExt;
 
 use super::search::{raw_params, raw_path};
+use crate::access::{Caller, Op, Ops};
 use crate::state::AppState;
 use crate::write::{self, Ctx, PartGuard, WriteError, WriteResult};
 
@@ -19,9 +23,11 @@ use crate::write::{self, Ctx, PartGuard, WriteError, WriteResult};
 const MAX_JSON_BODY: usize = 64 * 1024;
 
 pub async fn upload(State(s): State<AppState>, req: Request) -> Response {
-    if let Err(r) = guard(&s, req.headers(), req.uri()) {
+    let caller = Caller::of(req.extensions());
+    if let Err(r) = guard(&s, &caller, Op::Upload, req.headers(), req.uri()) {
         return r;
     }
+    let can = s.access.ops(&caller);
     let mut path = String::from("/");
     let mut name = None;
     let mut overwrite = false;
@@ -48,7 +54,7 @@ pub async fn upload(State(s): State<AppState>, req: Request) -> Response {
         return write_error(WriteError::TooLarge);
     }
     let ctx = ctx(&s);
-    match do_upload(ctx, path, name, overwrite, max, req.into_body()).await {
+    match do_upload(ctx, path, name, overwrite, can, max, req.into_body()).await {
         Ok(entry) => super::json_ok(&entry),
         Err(e) => write_error(e),
     }
@@ -59,11 +65,12 @@ async fn do_upload(
     path: String,
     name: String,
     overwrite: bool,
+    can: Ops,
     max: Option<u64>,
     body: Body,
 ) -> WriteResult<crate::api::list::Entry> {
     let c = ctx.clone();
-    let up = blocking(move || write::prepare_upload(&c, &path, &name, overwrite)).await?;
+    let up = blocking(move || write::prepare_upload(&c, &path, &name, overwrite, can)).await?;
     let mut file = tokio::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -93,7 +100,7 @@ struct MkdirBody {
 }
 
 pub async fn mkdir(State(s): State<AppState>, req: Request) -> Response {
-    let b: MkdirBody = match guarded_json(&s, req).await {
+    let b: MkdirBody = match guarded_json(&s, Op::Mkdir, req).await {
         Ok(b) => b,
         Err(r) => return r,
     };
@@ -112,7 +119,7 @@ struct RenameBody {
 }
 
 pub async fn rename(State(s): State<AppState>, req: Request) -> Response {
-    let b: RenameBody = match guarded_json(&s, req).await {
+    let b: RenameBody = match guarded_json(&s, Op::Rename, req).await {
         Ok(b) => b,
         Err(r) => return r,
     };
@@ -131,7 +138,7 @@ struct DeleteBody {
 }
 
 pub async fn delete(State(s): State<AppState>, req: Request) -> Response {
-    let b: DeleteBody = match guarded_json(&s, req).await {
+    let b: DeleteBody = match guarded_json(&s, Op::Delete, req).await {
         Ok(b) => b,
         Err(r) => return r,
     };
@@ -150,12 +157,31 @@ fn ctx(s: &AppState) -> Ctx {
     }
 }
 
-/// The write guards, in order: `--write`, the `X-Serv-Write: 1` header, then a same-origin
-/// `Origin` when one is sent.
-fn guard(s: &AppState, headers: &HeaderMap, uri: &Uri) -> Result<(), Response> {
+/// The write guards, in order:
+///
+/// 1. Some write operation is on (`--write` or an `--allow-*` flag): else 403 `write_disabled`.
+/// 2. The caller may do this route's `op`: else 403 `forbidden`, naming the operation and the
+///    flag that would allow it. Needs no path yet, so an upload is refused before its body is read.
+/// 3. The `X-Serv-Write: 1` header.
+/// 4. A same-origin `Origin` when one is sent.
+/// 5. Without a login, a literal IP or `localhost` host (DNS rebinding).
+fn guard(
+    s: &AppState,
+    caller: &Caller,
+    op: Op,
+    headers: &HeaderMap,
+    uri: &Uri,
+) -> Result<(), Response> {
     let deny = |msg: &str| Err(super::error(StatusCode::FORBIDDEN, "write_disabled", msg));
-    if !s.config.write {
-        return deny("write mode is off; start serv with --write");
+    if !s.access.any_write() {
+        return deny("write mode is off; start serv with --write or an --allow-* flag");
+    }
+    if !s.access.can(caller, op) {
+        return Err(super::error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            format!("{op} is not allowed; start serv with --allow-{op} or --write"),
+        ));
     }
     if headers.get("x-serv-write").map(|v| v.as_bytes()) != Some(b"1") {
         return deny("missing X-Serv-Write: 1 header");
@@ -236,9 +262,19 @@ fn normalize_authority(authority: &str, scheme: &str) -> String {
     }
 }
 
-/// Runs the guards, then reads and parses a small JSON body.
-async fn guarded_json<T: DeserializeOwned>(s: &AppState, req: Request) -> Result<T, Response> {
-    guard(s, req.headers(), req.uri())?;
+/// Runs the guards for `op`, then reads and parses a small JSON body.
+async fn guarded_json<T: DeserializeOwned>(
+    s: &AppState,
+    op: Op,
+    req: Request,
+) -> Result<T, Response> {
+    guard(
+        s,
+        &Caller::of(req.extensions()),
+        op,
+        req.headers(),
+        req.uri(),
+    )?;
     let bytes = axum::body::to_bytes(req.into_body(), MAX_JSON_BODY)
         .await
         .map_err(|_| bad_request("unreadable or oversized body"))?;

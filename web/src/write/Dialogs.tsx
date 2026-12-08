@@ -264,6 +264,8 @@ export function DeleteDialog(props: { entry: Entry; onDelete: () => Promise<unkn
 export function ConflictDialog(props: {
   item: UploadItem;
   more: boolean;
+  /** False when the caller lacks `delete`: replacing a file is not offered. */
+  canOverwrite: boolean;
   onResolve: (r: Resolution, all: boolean) => void;
 }) {
   const [all, setAll] = createSignal(false, { ownedWrite: true });
@@ -275,8 +277,10 @@ export function ConflictDialog(props: {
       <div class="dlg" role="alertdialog" aria-modal="true" aria-label="File already exists">
         <h2>“{props.item.original.split('/').pop()}” already exists</h2>
         <p>
-          <span class="path">{props.item.dir + props.item.original}</span> is already there. Replace it, skip
-          this file, or keep both with a numbered copy.
+          <span class="path">{props.item.dir + props.item.original}</span> is already there.{' '}
+          {props.canOverwrite
+            ? 'Replace it, skip this file, or keep both with a numbered copy.'
+            : 'Skip this file, or keep both with a numbered copy.'}
         </p>
         <Show when={props.more}>
           <label class="ck">
@@ -291,9 +295,11 @@ export function ConflictDialog(props: {
           <button class="btn" type="button" ref={(el: HTMLButtonElement) => (keepBtn = el)} onClick={() => pick('keep')}>
             Keep both
           </button>
-          <button class="btn pri" type="button" onClick={() => pick('overwrite')}>
-            Overwrite
-          </button>
+          <Show when={props.canOverwrite}>
+            <button class="btn pri" type="button" onClick={() => pick('overwrite')}>
+              Overwrite
+            </button>
+          </Show>
         </div>
       </div>
     </Scrim>

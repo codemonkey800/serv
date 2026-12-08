@@ -1,5 +1,5 @@
 // Write mode: drag-and-drop and picker uploads, new folder, rename and delete. Mounted only when
-// the server runs with --write; it plugs into the browser through its hooks.
+// the server has a write operation on; each action also needs its operation in the folder's `can`. It plugs into the browser through its hooks.
 import { Portal, Show } from '@solidjs/web';
 import type { JSX } from '@solidjs/web';
 import { createEffect, createMemo, createSignal, onCleanup, onSettled, untrack } from 'solid-js';
@@ -47,6 +47,11 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
   const [showQueue, setShowQueue] = createSignal(false, { ownedWrite: true });
   let picker: HTMLInputElement | undefined;
   const browsing = () => mode() === 'browse';
+  // What the current folder allows. A hidden button is a courtesy: the server decides.
+  const canUpload = () => h.can().includes('upload');
+  const canMkdir = () => h.can().includes('mkdir');
+  const canRename = () => h.can().includes('rename');
+  const canDelete = () => h.can().includes('delete');
 
   // ---- uploads ----
   let refreshing = false;
@@ -65,6 +70,7 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
       }
     });
   };
+  const batchErrors = new Set<string>();
   const queue = new UploadQueue({
     send,
     maxUpload: () => currentInfo()?.maxUpload,
@@ -73,12 +79,23 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
       dirs.forEach(invalidate);
       if (dirs.includes(h.dir())) refreshSoon();
     },
-    onError: (item: UploadItem) => toast(`Couldn't upload “${item.name}”: ${item.error}`, { kind: 'error' }),
+    onError: (item: UploadItem) => {
+      // One toast per batch for an error that repeats, e.g. a dropped folder on a server without
+      // mkdir fails every nested file the same way. The queue panel still lists each one.
+      const msg = item.error ?? '';
+      if (batchErrors.has(msg)) return;
+      batchErrors.add(msg);
+      toast(`Couldn't upload “${item.name}”: ${msg}`, { kind: 'error' });
+    },
   });
   onCleanup(() => queue.cancelAll());
-  const enqueue = (files: PickedFile[], dir = h.dir()) => {
+  // Callers check `canUpload` when the files are picked or dropped. The folder and whether it
+  // allows overwriting are fixed then too, since a drop is read asynchronously and the user may
+  // have navigated away by the time it finishes.
+  const enqueue = (files: PickedFile[], dir = h.dir(), canOverwrite = canDelete()) => {
     if (!files.length) return;
-    queue.add(files, dir);
+    batchErrors.clear();
+    queue.add(files, dir, canOverwrite);
     setShowQueue(true);
   };
   const conflict = createMemo(() => (queue.version(), queue.conflict));
@@ -86,15 +103,15 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
 
   // ---- actions ----
   const siblings = () => h.entries().map((e) => e.name);
-  const openMkdir = () => browsing() && setDialog({ type: 'mkdir' });
+  const openMkdir = () => browsing() && canMkdir() && setDialog({ type: 'mkdir' });
   const startRename = (e: Entry | undefined) => {
-    if (!e || !browsing()) return;
+    if (!e || !browsing() || !canRename()) return;
     setMenu(null);
     if (h.view() === 'list') setRenaming(e.path);
     else setDialog({ type: 'rename', entry: e });
   };
   const askDelete = (e: Entry | undefined) => {
-    if (!e || !browsing()) return;
+    if (!e || !browsing() || !canDelete()) return;
     setMenu(null);
     setDialog({ type: 'delete', entry: e });
   };
@@ -108,29 +125,39 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
   useShortcut('mod+Backspace', () => askDelete(h.selected()), opts);
 
   // ---- browser row additions ----
-  onCleanup(
-    setRowSlot({
-      actions: (e) => (
-        <>
-          <button class="ibtn" aria-label="Rename" title="Rename (F2)" onClick={() => startRename(e)}>
-            <Icon name="rename" />
-          </button>
-          <button class="ibtn" aria-label="Delete" title="Delete" onClick={() => askDelete(e)}>
-            <Icon name="trash" />
-          </button>
-        </>
-      ),
-      contextMenu: (entry, x, y) => setMenu({ entry, x, y }),
-      editing: (p) => renaming() === p,
-      editor: (e) => (
-        <InlineRename
-          entry={e}
-          siblings={siblings().filter((n) => n !== e.name)}
-          onCommit={(name) => doRename(e, name)}
-          onDone={() => setRenaming(null)}
-        />
-      ),
-    }),
+  // With neither rename nor delete there is nothing to put in the actions column or the menu, so no
+  // slot is installed at all. The effect follows `can`: it is empty until the first listing loads.
+  createEffect(
+    () => canRename() || canDelete(),
+    (any) => {
+      if (!any) return;
+      return setRowSlot({
+        actions: (e) => (
+          <>
+            <Show when={canRename()}>
+              <button class="ibtn" aria-label="Rename" title="Rename (F2)" onClick={() => startRename(e)}>
+                <Icon name="rename" />
+              </button>
+            </Show>
+            <Show when={canDelete()}>
+              <button class="ibtn" aria-label="Delete" title="Delete" onClick={() => askDelete(e)}>
+                <Icon name="trash" />
+              </button>
+            </Show>
+          </>
+        ),
+        contextMenu: (entry, x, y) => setMenu({ entry, x, y }),
+        editing: (p) => canRename() && renaming() === p,
+        editor: (e) => (
+          <InlineRename
+            entry={e}
+            siblings={siblings().filter((n) => n !== e.name)}
+            onCommit={(name) => doRename(e, name)}
+            onDone={() => setRenaming(null)}
+          />
+        ),
+      });
+    },
   );
   // Leaving the folder ends an inline rename.
   createEffect(h.dir, (d, prev) => {
@@ -141,16 +168,19 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
   onSettled(() => {
     const root = h.root;
     let depth = 0;
+    // Every file drag in browse mode is cancelled, so a miss never navigates the tab to the file
+    // (and kills in-flight uploads). Only the overlay and the upload depend on `can`.
     const enter = (e: DragEvent) => {
       if (!hasFiles(e) || !browsing()) return;
       e.preventDefault();
+      if (!canUpload()) return;
       depth++;
       setDrag({ count: e.dataTransfer?.items?.length ?? 0 });
     };
     const over = (e: DragEvent) => {
       if (!hasFiles(e) || !browsing()) return;
       e.preventDefault();
-      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+      if (e.dataTransfer) e.dataTransfer.dropEffect = canUpload() ? 'copy' : 'none';
     };
     const leave = (e: DragEvent) => {
       if (!hasFiles(e)) return;
@@ -158,14 +188,20 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
       if (!depth) setDrag(null);
     };
     const drop = (e: DragEvent) => {
-      if (!hasFiles(e) || !browsing() || !e.dataTransfer) return;
+      if (!hasFiles(e) || !browsing()) return;
       e.preventDefault();
       depth = 0;
       setDrag(null);
+      if (!canUpload()) {
+        toast('Uploads are not allowed in this folder.', { kind: 'error' });
+        return;
+      }
+      if (!e.dataTransfer) return;
       const dir = h.dir();
+      const overwrite = canDelete();
       filesFromDrop(e.dataTransfer).then(
         (files) => {
-          if (files.length) enqueue(files, dir);
+          if (files.length) enqueue(files, dir, overwrite);
           else toast('Nothing to upload in that drop.', { kind: 'error' });
         },
         (x) => toast(errorText(x), { kind: 'error' }),
@@ -186,35 +222,43 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
   const actionsMount = () => h.root.closest('.app')?.querySelector<HTMLElement>('.hdr-top .actions') ?? null;
   const buttons = () => (
     <span class="wbtns" data-write>
-      <button class="btn hide-sm" onClick={openMkdir} title="New folder (Shift+N)">
-        <Icon name="folderplus" />
-        New folder
-      </button>
-      <button class="btn pri hide-sm" onClick={() => picker?.click()} title="Upload files">
-        <Icon name="upload" />
-        Upload
-      </button>
+      <Show when={canMkdir()}>
+        <button class="btn hide-sm" onClick={openMkdir} title="New folder (Shift+N)">
+          <Icon name="folderplus" />
+          New folder
+        </button>
+      </Show>
+      <Show when={canUpload()}>
+        <button class="btn pri hide-sm" onClick={() => picker?.click()} title="Upload files">
+          <Icon name="upload" />
+          Upload
+        </button>
+      </Show>
     </span>
   );
 
   return (
     <>
-      <input
-        type="file"
-        multiple
-        hidden
-        data-upload-input
-        ref={(el: HTMLInputElement) => (picker = el)}
-        onChange={(e: Event) => {
-          const el = e.currentTarget as HTMLInputElement;
-          enqueue(filesFromInput(el.files));
-          el.value = '';
-        }}
-      />
-      <Show when={browsing()}>
+      <Show when={canUpload()}>
+        <input
+          type="file"
+          multiple
+          hidden
+          data-upload-input
+          ref={(el: HTMLInputElement) => (picker = el)}
+          onChange={(e: Event) => {
+            const el = e.currentTarget as HTMLInputElement;
+            enqueue(filesFromInput(el.files));
+            el.value = '';
+          }}
+        />
+      </Show>
+      <Show when={browsing() && (canUpload() || canMkdir())}>
         <Show when={actionsMount()} fallback={buttons()}>
           {(m) => <Portal mount={m()}>{buttons()}</Portal>}
         </Show>
+      </Show>
+      <Show when={browsing() && canUpload()}>
         <Portal mount={h.root}>
           <button class="fab" aria-label="Upload" onClick={() => picker?.click()}>
             <Icon name="upload" />
@@ -252,7 +296,7 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
           }}
         />
       </Show>
-      <Show when={menu()}>{(m) => <RowMenu {...m()} onClose={() => setMenu(null)} onRename={startRename} onDelete={askDelete} />}</Show>
+      <Show when={menu()}>{(m) => <RowMenu {...m()} canRename={canRename()} canDelete={canDelete()} onClose={() => setMenu(null)} onRename={startRename} onDelete={askDelete} />}</Show>
       <Show when={dialog()}>
         {(d) => {
           const close = () => setDialog(null);
@@ -268,7 +312,12 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
       </Show>
       <Show when={!dialog() && conflict()}>
         {(c) => (
-          <ConflictDialog item={c()} more={moreConflicts()} onResolve={(r, all) => queue.resolve(c().id, r, all)} />
+          <ConflictDialog
+            item={c()}
+            more={moreConflicts()}
+            canOverwrite={c().canOverwrite}
+            onResolve={(r, all) => queue.resolve(c().id, r, all)}
+          />
         )}
       </Show>
     </>
@@ -352,6 +401,8 @@ function RowMenu(props: {
   entry: Entry;
   x: number;
   y: number;
+  canRename: boolean;
+  canDelete: boolean;
   onClose: () => void;
   onRename: (e: Entry) => void;
   onDelete: (e: Entry) => void;
@@ -402,9 +453,11 @@ function RowMenu(props: {
       {item('Open', '↵', props.entry.isDir ? 'folder' : 'eye', () =>
         navigate(props.entry.isDir ? browseUrl(props.entry.path) : viewUrl(props.entry.path)),
       )}
-      {item('Rename', 'F2', 'rename', () => props.onRename(props.entry))}
-      <div class="msep" />
-      {item('Delete', 'Del', 'trash', () => props.onDelete(props.entry))}
+      <Show when={props.canRename}>{item('Rename', 'F2', 'rename', () => props.onRename(props.entry))}</Show>
+      <Show when={props.canRename && props.canDelete}>
+        <div class="msep" />
+      </Show>
+      <Show when={props.canDelete}>{item('Delete', 'Del', 'trash', () => props.onDelete(props.entry))}</Show>
     </div>
   );
 }

@@ -1147,3 +1147,152 @@ fn optional_values_read_the_same_words_as_switches() {
         );
     }
 }
+
+// ---- --allow-* switches ----
+
+mod allow_switches {
+    use super::*;
+    use serv::access::{Caller, Op, Ops};
+
+    const FLAGS: [(&str, &str); 4] = [
+        ("--allow-upload", "SERV_ALLOW_UPLOAD"),
+        ("--allow-mkdir", "SERV_ALLOW_MKDIR"),
+        ("--allow-rename", "SERV_ALLOW_RENAME"),
+        ("--allow-delete", "SERV_ALLOW_DELETE"),
+    ];
+
+    fn fields(c: &Config) -> [bool; 4] {
+        [
+            c.allow_upload,
+            c.allow_mkdir,
+            c.allow_rename,
+            c.allow_delete,
+        ]
+    }
+
+    fn ops_of(flags: &[&str]) -> Ops {
+        parse(flags).write_ops()
+    }
+
+    #[test]
+    fn defaults_are_off() {
+        let c = parse(&[]);
+        assert_eq!(fields(&c), [false; 4]);
+        assert!(c.write_ops().is_empty());
+    }
+
+    #[test]
+    fn each_flag_sets_only_its_field() {
+        for (i, (flag, _)) in FLAGS.iter().enumerate() {
+            let c = parse(&[flag]);
+            let mut want = [false; 4];
+            want[i] = true;
+            assert_eq!(fields(&c), want, "{flag}");
+            assert!(!c.write, "{flag}");
+        }
+    }
+
+    #[test]
+    fn write_leaves_the_fields_false_but_means_all_four() {
+        let c = parse(&["--write"]);
+        assert_eq!(fields(&c), [false; 4]);
+        assert_eq!(c.write_ops(), Ops::WRITE);
+    }
+
+    #[test]
+    fn write_ops_table() {
+        assert!(ops_of(&[]).is_empty());
+        assert_eq!(ops_of(&["--allow-upload"]), Ops::NONE.with(Op::Upload));
+        assert_eq!(ops_of(&["--allow-mkdir"]), Ops::NONE.with(Op::Mkdir));
+        assert_eq!(ops_of(&["--allow-rename"]), Ops::NONE.with(Op::Rename));
+        assert_eq!(ops_of(&["--allow-delete"]), Ops::NONE.with(Op::Delete));
+        assert_eq!(
+            ops_of(&["--allow-upload", "--allow-delete"]),
+            Ops::NONE.with(Op::Upload).with(Op::Delete)
+        );
+        assert_eq!(ops_of(&["--write", "--allow-rename"]), Ops::WRITE);
+        assert_eq!(
+            ops_of(&[
+                "--allow-upload",
+                "--allow-mkdir",
+                "--allow-rename",
+                "--allow-delete"
+            ]),
+            Ops::WRITE
+        );
+    }
+
+    #[test]
+    fn env_vars_turn_a_switch_on_or_leave_it_off() {
+        for (i, (_, var)) in FLAGS.iter().enumerate() {
+            let on = try_parse_env(&[], &[(var, "true")]).unwrap();
+            let mut want = [false; 4];
+            want[i] = true;
+            assert_eq!(fields(&on), want, "{var}=true");
+            let off = try_parse_env(&[], &[(var, "false")]).unwrap();
+            assert_eq!(fields(&off), [false; 4], "{var}=false");
+        }
+    }
+
+    #[test]
+    fn a_value_with_equals_is_a_parse_error() {
+        parse_err(&["--allow-upload=inbox"]);
+    }
+
+    #[test]
+    fn a_value_after_a_space_is_the_root() {
+        let c = parse(&["--allow-upload", "inbox"]);
+        assert_eq!(c.root, PathBuf::from("inbox"));
+        assert!(c.allow_upload);
+        assert!(!c.allow_mkdir && !c.allow_rename && !c.allow_delete);
+    }
+
+    #[test]
+    fn access_follows_the_flags_and_the_users() {
+        let anon = Caller::Anonymous;
+        let c = parse(&["--allow-upload"]);
+        let a = c.access();
+        assert!(a.can(&anon, Op::Read) && a.can(&anon, Op::Upload));
+        assert!(!a.can(&anon, Op::Delete));
+
+        let c = parse(&["--allow-upload", "--auth", "alice:pw"]);
+        let a = c.access();
+        let alice = Caller::User("alice".into());
+        assert!(a.can(&alice, Op::Read) && a.can(&alice, Op::Upload));
+        assert!(!a.can(&alice, Op::Mkdir));
+        assert!(a.ops(&anon).is_empty());
+    }
+
+    #[test]
+    fn open_write_check_names_each_flag() {
+        let root = tempfile::tempdir().unwrap();
+        for (flag, _) in FLAGS {
+            let mut c = parse(&[flag]);
+            c.root = root.path().to_path_buf();
+            c.address = IpAddr::V4(Ipv4Addr::LOCALHOST);
+            c.validate().unwrap();
+
+            c.address = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+            let e = err_of(&c);
+            assert!(e.contains(flag), "{flag}: {e}");
+            assert!(e.contains("--unsafe-open-write"), "{flag}: {e}");
+            assert!(e.contains("--auth USER:PASS"), "{flag}: {e}");
+
+            c.unsafe_open_write = true;
+            c.validate().unwrap();
+            c.unsafe_open_write = false;
+
+            c.auth = vec!["a:1".into()];
+            c.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn open_write_check_names_write_when_given() {
+        let root = tempfile::tempdir().unwrap();
+        let mut c = valid(&root);
+        c.write = true;
+        c.address = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        assert!(err_of(&c).starts_with("--write on"));
+    }
+}

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 
-use crate::access::Users;
+use crate::access::{Access, Users};
 use crate::archive::ZipCache;
 use crate::config::Config;
 use crate::files::hash::Hashes;
@@ -31,6 +31,8 @@ pub struct AppState {
     pub reload: Arc<Reload>,
     /// Every login. Empty when no user is defined.
     pub users: Arc<Users>,
+    /// Who may do what, built from the write flags.
+    pub access: Arc<Access>,
 }
 
 impl AppState {
@@ -38,8 +40,10 @@ impl AppState {
         let canon = std::fs::canonicalize(&config.root)
             .with_context(|| format!("cannot open root folder {}", config.root.display()))?;
         let users = Arc::new(config.users()?);
+        let access = Arc::new(config.access());
         Ok(AppState {
             users,
+            access,
             root: Arc::new(Root { canon }),
             local_addr,
             ffmpeg: which::which("ffmpeg").ok(),
