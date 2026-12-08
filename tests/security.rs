@@ -1026,6 +1026,62 @@ async fn basic_auth_guards_every_route_with_several_users() {
     assert_eq!(res.status, 200, "{}", res.head);
 }
 
+/// The login bypass for `/__serv/health` is an exact match on the raw path: every near miss
+/// still needs credentials, with and without a path prefix.
+#[tokio::test]
+async fn health_bypass_covers_only_the_exact_path() {
+    const NEAR_MISSES: &[&str] = &[
+        "/__serv/health/",
+        "/__serv/health/x",
+        "/__serv/healthz",
+        "/__serv/health.txt",
+        "/__serv/healt",
+        "/__serv/HEALTH",
+        "/__serv/Health",
+        "/__serv/%68ealth",
+        "/__serv/health%2f",
+        "/__serv/health%00",
+        "/__serv/health;x",
+        "//__serv/health",
+        "/__serv//health",
+        "/./__serv/health",
+        "/__serv/./health",
+        "/__serv/health/..",
+        "/__serv/health/../api/info",
+        "/__serv/health/../../ok.txt",
+        "/x/../__serv/health",
+        "/health",
+        "/__serv/api/health",
+    ];
+
+    for prefix in ["", "/files"] {
+        let parsed = serv::prefix::PathPrefix::parse(prefix).expect("prefix");
+        let fx = fixture(|c| {
+            c.username = Some(USER.into());
+            c.password = Some(PASS.into());
+            c.path_prefix = parsed;
+        })
+        .await;
+
+        for near in NEAR_MISSES {
+            let target = format!("{prefix}{near}");
+            let res = get(&fx, &target).await;
+            assert!(!res.leaks(), "{target}: {}", res.head);
+            assert!(!contains(&res.body, b"hello world"), "{target}");
+            assert_eq!(res.status, 401, "{target}: {}", res.head);
+            assert!(res.header("www-authenticate").is_some(), "{target}");
+        }
+
+        // The positive control: the exact path, with or without a query, is open.
+        for target in ["/__serv/health", "/__serv/health?x=/../ok.txt"] {
+            let target = format!("{prefix}{target}");
+            let res = get(&fx, &target).await;
+            assert_eq!(res.status, 200, "{target}: {}", res.head);
+            assert_eq!(res.body, b"ok", "{target}");
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------
 // Write-mode CSRF and DNS rebinding
 // ---------------------------------------------------------------------------------------

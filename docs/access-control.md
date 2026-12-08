@@ -111,14 +111,14 @@ serv keeps HTTP basic auth. curl, rclone and WebDAV clients all speak it, and it
 | --- | --- |
 | No `Authorization` header | Anonymous. |
 | Valid credentials | That user. |
-| Invalid credentials | Refused with 401, on every route. A typo never falls back to anonymous access. |
+| Invalid credentials | Refused with 401, on every route except `/__serv/health`. A typo never falls back to anonymous access. |
 
 Every stored user is compared, in constant time, so timing doesn't reveal which names exist. One leak remains: `ct_eq` on slices of different lengths returns early, so the timing shows whether a guessed name or password has the length of a stored one. Hashed passwords have a fixed length, so [#12](https://github.com/codemonkey800/serv/issues/12) closes this for passwords; names stay as they are.
 
 ### The gate
 
-- **If no rule grants `anyone` anything**, every anonymous request gets 401, including `/__serv/` assets. This is exactly today's behavior with `--username`. A setup with no users and no `anyone` grant can't start, so this 401 always has a login behind it ([startup checks](#startup-checks)).
-- **Otherwise** anonymous requests go through and are checked per path. The UI's static assets, `/__serv/api/info` and the sign-in URL need no permission. The folder page itself is checked like any other path.
+- **If no rule grants `anyone` anything**, every anonymous request gets 401, including `/__serv/` assets. The one exception is `/__serv/health`, which is answered even when the gate would send 401. This is exactly today's behavior with `--username`. A setup with no users and no `anyone` grant can't start, so this 401 always has a login behind it ([startup checks](#startup-checks)).
+- **Otherwise** anonymous requests go through and are checked per path. The UI's static assets, `/__serv/api/info`, `/__serv/health` and the sign-in URL need no permission. The folder page itself is checked like any other path.
 
 ### When a check fails
 
@@ -143,7 +143,9 @@ Browsers only send basic credentials after a 401. With anonymous read, a visitor
 
 ```mermaid
 flowchart TD
-  reqIn["Request"] --> credCheck{"Authorization header?"}
+  reqIn["Request"] --> healthCheck{"Exact path<br/>/__serv/health?"}
+  healthCheck -->|"yes"| healthNode["200 ok, no credentials asked"]
+  healthCheck -->|"no"| credCheck{"Authorization header?"}
   credCheck -->|"none"| anonNode["Caller is anonymous"]
   credCheck -->|"valid"| userNode["Caller is that user"]
   credCheck -->|"invalid"| deny401["401 with challenge"]
@@ -202,6 +204,7 @@ A request is checked twice: once against the path as asked, and once against whe
 | `fs/rename` | `rename` on the entry and on the folder holding it. For a symlink, the entry is the link. See [folders with rules](#operations-that-span-rules). |
 | `fs/delete` | `delete` on the entry and on the folder holding it. For a symlink, the entry is the link. See [folders with rules](#operations-that-span-rules). |
 | `info`, `/__serv/assets/*`, `livereload.js`, `/__serv?login` | Nothing beyond the gate. |
+| `health` | Nothing. Answered before the gate, for the exact path only. |
 
 - **A hidden folder can still hold a visible one.** If `/a` grants nothing and `/a/b` grants `read`, `/a` is left out of listings but `/a/b/` works by URL. The listing of `/a/b/` sends `parent: null`, so the UI shows no link up into `/a`.
 - **Caching.** With `-c`, responses to requests that carried credentials send `private` in `Cache-Control`. RFC 9111 section 3.5 already stops a shared cache from reusing them, because serv never sends `public` or `s-maxage`. `private` makes that explicit. Anonymous responses are unchanged, so shared caches can still keep public files.
@@ -289,7 +292,7 @@ A flag given with a folder grants nothing at `/`. It can't be used together with
 | --- | --- | --- |
 | `serv` | `/`: anyone = read | None. |
 | `serv --write` | `/`: anyone = all | None. |
-| `serv --username u --password p` | `/`: users = read | None. `anyone` holds nothing, so the gate sends 401 on every route. |
+| `serv --username u --password p` | `/`: users = read | None. `anyone` holds nothing, so the gate sends 401 on every route except `/__serv/health`. |
 | `serv --username u --password p --write` | `/`: users = all | None. |
 
 Two things do change for existing setups:

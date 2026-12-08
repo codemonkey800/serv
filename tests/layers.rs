@@ -795,6 +795,18 @@ async fn auth_flags_name_the_user_in_the_request_log() {
         l.contains("] \"GET /")
     });
     assert!(!line.contains("alice") && !line.contains("bob"), "{line}");
+
+    // A health probe needs no login and is logged like any other request, without a name.
+    let res = client
+        .get(format!("{base}/__serv/health"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let line = wait_for_line(&rx, &mut seen, "the health probe", |l| {
+        l.contains("\"GET /__serv/health")
+    });
+    assert!(!line.contains("alice") && !line.contains("bob"), "{line}");
 }
 
 /// A signed-in request that is dropped before serv answers is still logged with its name, so
