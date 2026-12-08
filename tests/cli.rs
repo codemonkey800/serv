@@ -340,12 +340,14 @@ fn auth_flag_keeps_the_open_path_form() {
     assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue);
 }
 
-/// The binary with the login env vars removed, so a developer's own settings can't leak in.
+/// The binary with every variable the command declares removed, so neither a developer's own
+/// settings nor a value another test has set right now (they share this process's environment, and
+/// the child is spawned without holding `ENV`) can leak in.
 fn serv_bin() -> std::process::Command {
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_serv"));
-    cmd.env_remove("SERV_USERNAME")
-        .env_remove("SERV_PASSWORD")
-        .env_remove("SERV_AUTH");
+    for k in env_vars() {
+        cmd.env_remove(k);
+    }
     cmd
 }
 
@@ -836,12 +838,7 @@ fn package_is_named_serv_cli() {
 
 #[test]
 fn binary_prints_version() {
-    // The child inherits the environment, so hold the lock while no other test sets variables.
-    let _g = lock();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_serv"))
-        .arg("--version")
-        .output()
-        .unwrap();
+    let out = serv_bin().arg("--version").output().unwrap();
     assert!(out.status.success());
     let stdout = String::from_utf8(out.stdout).unwrap();
     let line = stdout.lines().next().unwrap();

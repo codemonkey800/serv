@@ -116,6 +116,7 @@ assets = [
   ["target/release/serv", "usr/bin/", "755"],
   ["README.md", "usr/share/doc/serv-cli/", "644"],
   ["LICENSE", "usr/share/doc/serv-cli/", "644"],
+  ["packaging/systemd/serv@.service", "usr/lib/systemd/system/", "644"],
 ]
 
 [package.metadata.generate-rpm]
@@ -124,6 +125,7 @@ assets = [
   { source = "target/release/serv", dest = "/usr/bin/serv", mode = "755" },
   { source = "LICENSE", dest = "/usr/share/licenses/serv-cli/LICENSE", mode = "644" },
   { source = "README.md", dest = "/usr/share/doc/serv-cli/README.md", mode = "644", doc = true },
+  { source = "packaging/systemd/serv@.service", dest = "/usr/lib/systemd/system/serv@.service", mode = "644" },
 ]
 
 [package.metadata.generate-rpm.suggests]

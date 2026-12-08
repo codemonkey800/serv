@@ -86,6 +86,8 @@ release exists. Replace `0.1.0` with the version you released.
    ```
 
    `serv-cli` compiles from source, so its test build needs Rust, Node and pnpm.
+
+   `render.sh serv-cli-bin` hashes `packaging/systemd/serv@.service` from the checkout, so run it from a checkout of the release tag.
 4. Add the private key as the repo secret:
 
    ```sh
