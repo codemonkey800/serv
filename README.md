@@ -177,6 +177,14 @@ A folder's README (`README.md`, `README.markdown`, `README.mdx`, `README.txt` or
 
 ![serv's file browser in list view with the dark theme, with the folder's README below the listing](docs/images/browser-list-dark.png)
 
+Clients without JavaScript get a plain listing. `?raw` on a folder URL gives a server-rendered page with ordinary links that lynx, w3m and `wget -r` can walk. `?simple` gives the names alone, one per line. Both follow the same rules as the browser: logins, `--no-dotfiles`, symlinks and `-d false`.
+
+```sh
+lynx 'http://127.0.0.1:8080/?raw'
+wget -r -np -R 'index.html?raw*' 'http://127.0.0.1:8080/photos/?raw'
+curl 'http://127.0.0.1:8080/photos/?simple'
+```
+
 ### Viewers
 
 Add `?view` to any file URL, or click a file in the browser, to open it in a viewer. The left and right arrow keys move to the previous and next file in the folder. Every file viewer, except for entries inside an archive, has a checksum button that shows the file's SHA-256 and copies it.
@@ -323,6 +331,8 @@ curl 'http://127.0.0.1:8080/__serv/download?path=/photos/&format=tar.gz' | tar x
 | `/a/photo.jpg?view` | The viewer for that file |
 | `/a/`               | `index.html` if present, else the browser |
 | `/a/?browse`        | The browser, even when `index.html` exists |
+| `/a/?raw`           | A plain HTML listing of the folder, with no JavaScript |
+| `/a/?simple`        | The names in the folder, one per line |
 | `/a/file?download`  | The file as an attachment |
 | `/a/file?hash`      | The file's SHA-256, as hex |
 | `/dav/`             | The folder over read-only WebDAV, with `--webdav` |

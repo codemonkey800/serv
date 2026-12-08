@@ -106,7 +106,7 @@ GET  /__serv/livereload      text/event-stream (event: reload | css, data: root-
 GET  /__serv/livereload.js
 GET  /__serv/assets/*file    embedded UI assets
 OPTIONS|PROPFIND|GET|HEAD /dav, /dav/, /dav/<path>   read-only WebDAV, with --webdav (see below)
-GET|HEAD /<anything else>    raw files; ?view / ?browse -> UI; ?download -> attachment; ?hash -> SHA-256 hex
+GET|HEAD /<anything else>    raw files; ?view / ?browse -> UI; ?raw / ?simple -> plain folder listing; ?download -> attachment; ?hash -> SHA-256 hex
 ```
 
 Any other path under `/__serv/` returns 404 `not_found`. A known route called with the wrong
@@ -188,6 +188,12 @@ method returns 405 with code `bad_request`.
 - A folder without `index.html` returns the UI browser; `?browse` forces it even when
   `index.html` exists. A folder request whose `Accept` prefers `application/json` over
   `text/html` returns a Listing; `hidden=1` works there too.
+- `?raw` and `?simple` on a folder return a listing rendered on the server, for clients without JavaScript.
+  - **Trigger.** Only the bare key counts, as with `?hash`. `?raw=1` and `?simple=1` are ordinary query strings. On a file both are ignored and the file is served as usual. They win over `index.html`, `?browse` and `Accept: application/json`. With both, `?simple` wins. `?hash` on a folder is still a 400.
+  - **`?raw`.** `text/html; charset=utf-8`. A table with one row per entry: name, size in bytes and modification time in UTC. Folder links keep `?raw`, file links are the raw file, and a `../` row links to the parent except at the root. Hrefs are absolute paths, percent-encoded, and start with the path prefix. Names are HTML-escaped, with control characters shown as U+FFFD. There is no script or style. It is sent with `Content-Security-Policy: default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'`.
+  - **`?simple`.** `text/plain; charset=utf-8`. One name per line, each line ending in a line feed, folders with a trailing `/`. Names are as on disk, not URL-encoded. A name with a control character, such as a line break, is left out. An empty folder gives an empty body.
+  - **Rules.** The same entries and order as `list`. `hidden=1` adds dotfiles, and the links in `?raw` keep it. `--no-dotfiles`, symlinks and basic auth apply as for `list`. With `-d false` the request takes the fallback chain, so 404 by default. A folder serv can't read gives 403 `forbidden`, as a JSON error. Both send `Cache-Control: no-cache` and `X-Content-Type-Options: nosniff`.
+  - **Shell.** The UI shell carries a `<noscript>` link to `?raw`. It is a relative link, so it works under any path prefix.
 - `?download` adds `Content-Disposition: attachment`.
 - `?hash` on a file returns its SHA-256 instead of its bytes.
   - **Trigger.** Only the bare key counts, alone or next to other parameters (`?download&hash`). `?hash=` and `?hash=abc` are ordinary query strings, so the file is served as usual. That keeps cache-busters like `app.js?hash=3f2a1` working.
@@ -209,6 +215,7 @@ method returns 405 with code `bad_request`.
 ```sh
 curl 'http://127.0.0.1:8080/big.iso?hash'
 sha256sum big.iso
+curl 'http://127.0.0.1:8080/photos/?simple'
 ```
 
 ### Write routes
