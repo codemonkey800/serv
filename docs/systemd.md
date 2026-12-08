@@ -46,13 +46,15 @@ One instance serves one folder. To serve another folder, enable another instance
 | Mode | Read-only |
 | Thumbnail cache | `/var/cache/serv/<instance>` |
 | User | A throwaway user, created for each instance (`DynamicUser=yes`) |
-| Restart | `on-failure`, after 2 seconds |
+| Restart | `on-failure`, after 2 seconds. After 5 failed starts within 30 seconds (`StartLimitBurst=`, `StartLimitIntervalSec=`) systemd stops retrying and the instance stays failed |
 
 The service starts after `network-online.target`. It also waits for the mount of the folder (`RequiresMountsFor=`), so a folder on a NAS or a USB disk works.
 
 ## File permissions
 
 The service runs as a throwaway user that owns nothing. It reads the folder through the "other" permission bits. The folder, all its parents and the files must be readable by other users (`chmod o+rX`).
+
+`PrivateTmp=yes` gives the instance its own empty `/tmp` and `/var/tmp`, so a folder under either one can't be served. Serve a folder somewhere else, such as `/srv`.
 
 To serve files that are not world-readable, run the instance as a real user. Use a drop-in (see the next section):
 
@@ -82,6 +84,8 @@ Restart the instance after you save: `sudo systemctl restart "serv@$(systemd-esc
 - Don't set `SERV_PATH`. The instance name is the folder.
 - `SERV_CACHE_DIR` has no effect, because the unit passes `--cache-dir` and a flag beats its variable. The cache lives in `/var/cache/serv/<instance>`. `SERV_NO_THUMBS=1` turns thumbnails off.
 - Write `%` as `%%` in `Environment=` lines, because systemd reads `%` as a specifier.
+- Folder paths that contain `$$` or `${NAME}` aren't supported. systemd's variable substitution rewrites them in `ExecStart=` before serv sees the path.
+- The unit has no `WorkingDirectory=`, so relative paths in file-valued flags (`SERV_CERT` and `SERV_KEY`, which default to `cert.pem` and `key.pem`, and `SERV_MIMETYPES`) resolve against `/`. Use absolute paths. The throwaway user also can't read a key file that only root can read. For HTTPS, run the instance as a real user that can read the key (the `User=` drop-in above), or terminate TLS in a reverse proxy.
 
 ### Secrets
 
@@ -149,6 +153,8 @@ EnvironmentFile=/etc/serv-files.env
 ```
 
 Deleting is permanent. There is no trash and no undo.
+
+serv only cleans up on SIGINT, and systemd stops a service with SIGTERM. `systemctl stop` or `restart` during an upload can leave a `.serv-upload-<id>.part` file in the served folder. Delete it by hand.
 
 ## What the sandbox does
 
