@@ -363,6 +363,7 @@ async fn raw_escapes_hostile_names() {
         "a\"b'c.txt",
         "q?x.txt",
         "a\nb.txt",
+        "esc\x1b[31m.txt",
     ];
     for f in files {
         srv.write(f, f.as_bytes());
@@ -387,6 +388,29 @@ async fn raw_escapes_hostile_names() {
         assert_eq!(res.status(), 200, "{l}");
         let bytes = res.bytes().await.unwrap();
         assert!(files.iter().any(|f| f.as_bytes() == bytes.as_ref()), "{l}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn plain_listings_of_an_unreadable_folder_are_403() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let srv = common::spawn(|_| {}).await;
+    srv.write("locked/a.txt", b"a");
+    let locked = srv.path("locked");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = std::fs::read_dir(&locked).is_ok(); // running as root
+    let raw_res = srv.get("/locked/?raw").await;
+    let simple_res = srv.get("/locked/?simple").await;
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if readable {
+        return;
+    }
+    for res in [raw_res, simple_res] {
+        assert_eq!(res.status(), 403);
+        let body: serde_json::Value = res.json().await.unwrap();
+        assert_eq!(body["error"], "forbidden");
     }
 }
 

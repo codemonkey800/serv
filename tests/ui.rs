@@ -233,6 +233,6 @@ async fn shell_has_one_noscript_link_to_the_plain_listing() {
         let close = html.find("</noscript>").unwrap();
         assert!(html[open..close].contains("href=\"?raw\""), "{html}");
         assert!(open > html.find("<body").unwrap(), "{html}");
-        assert!(html.find("<body").unwrap() < close, "{html}");
+        assert!(close < html.find("</body>").unwrap(), "{html}");
     }
 }
