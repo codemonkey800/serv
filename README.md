@@ -173,7 +173,7 @@ Folders open in a browser with list and grid views. Grid view shows thumbnails f
 
 A folder's README (`README.md`, `README.markdown`, `README.mdx`, `README.txt` or `README`) shows below the listing. Markdown is rendered and sanitized like the Markdown viewer, relative links and images resolve against the folder, and the panel collapses (serv remembers the choice). Use `--no-readme` to turn it off.
 
-![serv's file browser in list view with the dark theme](docs/images/browser-list-dark.png)
+![serv's file browser in list view with the dark theme, with the folder's README below the listing](docs/images/browser-list-dark.png)
 
 ### Viewers
 
