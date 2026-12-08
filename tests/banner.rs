@@ -87,6 +87,62 @@ fn render_warnings() {
 }
 
 #[test]
+fn render_names_the_write_operations_that_are_on() {
+    let urls = urls_for(&cfg(), 8080, &[]);
+    let banner = |c: &Config| render(c, Path::new("/r"), &urls, false);
+
+    let mut c = cfg();
+    let out = banner(&c);
+    assert!(
+        !out.contains("Write mode") && !out.contains("No auth"),
+        "{out}"
+    );
+
+    c.allow_upload = true;
+    let out = banner(&c);
+    assert!(
+        out.contains("  ! Write mode is ON: visitors can upload.\n"),
+        "{out}"
+    );
+    assert!(!out.contains("rename") && !out.contains("delete"), "{out}");
+    assert!(out.contains("No auth is set"), "{out}");
+
+    c.allow_mkdir = true;
+    assert!(
+        banner(&c).contains("visitors can upload and create folders.\n"),
+        "{}",
+        banner(&c)
+    );
+
+    c.allow_delete = true;
+    assert!(
+        banner(&c).contains("visitors can upload, create folders and delete.\n"),
+        "{}",
+        banner(&c)
+    );
+
+    c.allow_rename = true;
+    assert!(
+        banner(&c).contains("Write mode is ON: visitors can upload, rename and delete files.\n"),
+        "{}",
+        banner(&c)
+    );
+
+    let mut only_rename = cfg();
+    only_rename.allow_rename = true;
+    assert!(banner(&only_rename).contains("visitors can rename.\n"));
+
+    // A login removes the no-auth line but not the write warning.
+    c.username = Some("u".into());
+    c.password = Some("p".into());
+    let out = banner(&c);
+    assert!(
+        out.contains("Write mode is ON") && !out.contains("No auth"),
+        "{out}"
+    );
+}
+
+#[test]
 fn render_webdav_line_and_warning() {
     let mut c = cfg();
     let root = tempfile::tempdir().unwrap();

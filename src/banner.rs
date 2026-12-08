@@ -8,6 +8,7 @@ use std::path::Path;
 use qrcode::QrCode;
 use qrcode::render::unicode::Dense1x2;
 
+use crate::access::{Op, Ops};
 use crate::config::Config;
 use crate::prefix::PathPrefix;
 
@@ -85,6 +86,29 @@ pub fn primary_url(config: &Config, port: u16) -> String {
         .unwrap_or_default()
 }
 
+/// What visitors can do with the write operations in `ops`. All four keeps the long-standing
+/// wording; a subset names each operation.
+fn write_actions(ops: Ops) -> String {
+    if ops == Ops::WRITE {
+        return "upload, rename and delete files".to_string();
+    }
+    let names: Vec<&str> = ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::Upload => Some("upload"),
+            Op::Mkdir => Some("create folders"),
+            Op::Rename => Some("rename"),
+            Op::Delete => Some("delete"),
+            Op::Read => None,
+        })
+        .collect();
+    match names.as_slice() {
+        [] => String::new(),
+        [only] => (*only).to_string(),
+        [init @ .., last] => format!("{} and {last}", init.join(", ")),
+    }
+}
+
 /// Renders the banner. `urls` holds origins; `config.path_prefix` is added to each one. `qr`
 /// draws a QR code of the first LAN URL when there is one.
 pub fn render(config: &Config, root: &Path, urls: &Urls, qr: bool) -> String {
@@ -111,10 +135,12 @@ pub fn render(config: &Config, root: &Path, urls: &Urls, qr: bool) -> String {
             );
         }
     }
-    if config.write {
+    let write = config.write_ops();
+    if write.any_write() {
         let _ = writeln!(
             out,
-            "  ! Write mode is ON: visitors can upload, rename and delete files."
+            "  ! Write mode is ON: visitors can {}.",
+            write_actions(write)
         );
         if !config.has_auth() {
             let _ = writeln!(
