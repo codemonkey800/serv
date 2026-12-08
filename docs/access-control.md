@@ -111,7 +111,7 @@ serv keeps HTTP basic auth. curl, rclone and WebDAV clients all speak it, and it
 | --- | --- |
 | No `Authorization` header | Anonymous. |
 | Valid credentials | That user. |
-| Invalid credentials | Refused with 401, on every route. A typo never falls back to anonymous access. |
+| Invalid credentials | Refused with 401, on every route except `/__serv/health`. A typo never falls back to anonymous access. |
 
 Every stored user is compared, in constant time, so timing doesn't reveal which names exist. One leak remains: `ct_eq` on slices of different lengths returns early, so the timing shows whether a guessed name or password has the length of a stored one. Hashed passwords have a fixed length, so [#12](https://github.com/codemonkey800/serv/issues/12) closes this for passwords; names stay as they are.
 
@@ -143,7 +143,9 @@ Browsers only send basic credentials after a 401. With anonymous read, a visitor
 
 ```mermaid
 flowchart TD
-  reqIn["Request"] --> credCheck{"Authorization header?"}
+  reqIn["Request"] --> healthCheck{"Exact path<br/>/__serv/health?"}
+  healthCheck -->|"yes"| healthNode["200 ok, no credentials asked"]
+  healthCheck -->|"no"| credCheck{"Authorization header?"}
   credCheck -->|"none"| anonNode["Caller is anonymous"]
   credCheck -->|"valid"| userNode["Caller is that user"]
   credCheck -->|"invalid"| deny401["401 with challenge"]
@@ -290,7 +292,7 @@ A flag given with a folder grants nothing at `/`. It can't be used together with
 | --- | --- | --- |
 | `serv` | `/`: anyone = read | None. |
 | `serv --write` | `/`: anyone = all | None. |
-| `serv --username u --password p` | `/`: users = read | None. `anyone` holds nothing, so the gate sends 401 on every route. |
+| `serv --username u --password p` | `/`: users = read | None. `anyone` holds nothing, so the gate sends 401 on every route except `/__serv/health`. |
 | `serv --username u --password p --write` | `/`: users = all | None. |
 
 Two things do change for existing setups:
