@@ -273,10 +273,19 @@ Basic auth protects every route, including the API and WebDAV, except the [healt
 serv --auth alice:pw1 --auth bob:pw2 ~/share
 ```
 
-- **`--auth USER:PASS`** adds a user. Repeat it for more. The name ends at the first `:`, so a password may hold more colons.
+To keep a password off the command line, hash it first:
+
+```sh
+serv --hash-password                 # asks for the password, prints sha256:<hex>
+serv --auth alice:sha256:<hex> ~/share
+```
+
+- **`--auth USER:PASS`** adds a user. Repeat it for more. The name ends at the first `:`, so a password may hold more colons. `PASS` can be a hash, as below.
 - **`SERV_AUTH`** holds the same `USER:PASS` values, one per line, and keeps the passwords out of the process list. `--auth` on the command line replaces it.
 - **`--username` and `--password`** are the shorthand for one user. They combine with `--auth`, and the shorthand user comes first.
 - **`[[user]]` entries** in a [config file](#config-file) add more users. They combine with the flags.
+- **Hashed passwords.** Anywhere a password is accepted, you can give its SHA-256 or SHA-512 hash instead, as `sha256:<hex>` or `sha512:<hex>`, so the password itself stays out of the shell history, the process list and the config file. It works in `--auth`, `SERV_AUTH`, `--password`, `SERV_PASSWORD`, the `auth` and `password` config keys and `[[user]]` entries. The hex can be upper or lower case, and so can the scheme name. `serv --hash-password` makes one: it asks for the password without showing it, then prints `sha256:<hex>`. `--hash-password=sha512` prints a SHA-512 hash. Piped input works too, and is how you script it. To hash by hand, use `printf %s 'pw' | sha256sum` and put `sha256:` in front. Use `printf`, not `echo`: `echo` adds a newline, and the hash of `pw\n` is a different hash.
+- **A password that starts with `sha256:` or `sha512:` is always a hash.** If what follows isn't exactly 64 (or 128) hex characters, serv refuses to start rather than treat the text as a password. This is a change: such a password used to work as plain text. If your real password starts that way, give its hash instead. A hash can stand for any password.
 - **Same rights for everyone.** Every user can do what any other can. There are no per-user or per-folder permissions yet.
 - **Username rules.** A name can't be empty, can't contain `:` or control characters (a newline, say), can't be `anyone` or `users`, and can only be defined once. Names are case-sensitive, so `Anyone` is allowed. serv checks them at startup and exits with an error that names the user, never the password.
 - **Reserved names.** `--username anyone` and `--username users` used to work. They now stop serv, because later releases use those names for groups of callers.
@@ -367,7 +376,7 @@ serv --write --username me --password secret ~/share  # write mode on the LAN, w
 serv -S -C cert.pem -K key.pem .                      # HTTPS
 ```
 
-Set `SERV_PASSWORD` instead of `--password`, or `SERV_AUTH` instead of `--auth`, to keep the password out of the process list.
+Set `SERV_PASSWORD` instead of `--password`, or `SERV_AUTH` instead of `--auth`, to keep the password out of the process list. Either one can hold a `sha256:` or `sha512:` [hash](#logins) instead of the password.
 
 ### Flags
 
@@ -395,9 +404,10 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `--log-ip`                        | Log the client IP address | `SERV_LOG_IP` |
 | `-P`, `--proxy <URL>`             | Proxy requests that resolve to nothing | `SERV_PROXY` |
 | `--spa[=FILE]`                    | Serve this root file, default `index.html`, for unknown extension-less HTML requests | `SERV_SPA` |
-| `--auth <USER:PASS>`              | Add a basic auth user. Repeat it for more users | `SERV_AUTH` |
+| `--auth <USER:PASS>`              | Add a basic auth user. `PASS` can be a `sha256:` or `sha512:` hash. Repeat it for more users | `SERV_AUTH` |
 | `--username <USER>`               | Basic auth user | `SERV_USERNAME` |
-| `--password <PASS>`               | Basic auth password | `SERV_PASSWORD` |
+| `--password <PASS>`               | Basic auth password, or its `sha256:` or `sha512:` hash | `SERV_PASSWORD` |
+| `--hash-password[=SCHEME]`        | Print the hash of a password, asked for without echo or read from stdin, and exit. `SCHEME` is `sha256` (default) or `sha512` |  |
 | `-S`, `--tls`, `--ssl`            | Serve HTTPS | `SERV_TLS` |
 | `-C`, `--cert <FILE>`             | TLS certificate. Default `cert.pem` | `SERV_CERT` |
 | `-K`, `--key <FILE>`              | TLS private key. Default `key.pem` | `SERV_KEY` |
@@ -425,7 +435,7 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 
 #### Environment variables
 
-Every flag except `-v` and `-h` also reads a variable. The name is `SERV_` plus the flag name in capitals, with `-` as `_`. `--follow-external-symlinks` is `SERV_FOLLOW_EXTERNAL_SYMLINKS`. A short-only flag uses its field name, as the table shows.
+Every flag except `-v`, `-h` and `--hash-password` also reads a variable. The name is `SERV_` plus the flag name in capitals, with `-` as `_`. `--follow-external-symlinks` is `SERV_FOLLOW_EXTERNAL_SYMLINKS`. A short-only flag uses its field name, as the table shows.
 
 | Kind | Variable value | Example |
 | ---- | -------------- | ------- |
@@ -464,10 +474,10 @@ password = "pw1"
 
 [[user]]
 name = "bob"
-password = "pw2"
+password = "sha256:93915a0a4bf8f634cb1856494dd4304472ad46b9827f541f76b6761c49cc55b0"
 ```
 
-The key is the flag's name without the dashes in front, so `--no-dotfiles` is `no-dotfiles`. As with variables, a short-only flag uses its field name, as the flag table shows: `show-dir`, `index`, `open` and `cache`. The folder is `path`. There is no key for `--config`, `-v` or `-h`.
+The key is the flag's name without the dashes in front, so `--no-dotfiles` is `no-dotfiles`. As with variables, a short-only flag uses its field name, as the flag table shows: `show-dir`, `index`, `open` and `cache`. The folder is `path`. There is no key for `--config`, `-v`, `-h` or `--hash-password`.
 
 | Kind | TOML value | Example |
 | ---- | ---------- | ------- |
@@ -483,7 +493,7 @@ The key is the flag's name without the dashes in front, so `--no-dotfiles` is `n
 - **Relative paths** in the file (`path`, `cert`, `key`, `mimetypes`, `cache-dir`) are relative to the file's folder, not to where you start serv. `~` isn't expanded.
 - **Mistakes stop serv.** An unknown key, a wrong type or a syntax error is an error with the file, line and column. It never prints the line itself or a password.
 - **Put top-level keys before the first `[[user]]`.** TOML reads a key after a `[[user]]` header as part of that user, so serv refuses it.
-- **Passwords are plain text for now.** Keep the file out of version control and out of the served folder. serv refuses to start when a file with `[[user]]`, `auth` or `password` is inside the folder it serves, even if a flag overrides those keys. Move the file out, or give the passwords with `SERV_AUTH`. A file without passwords can sit in the folder, but it is served like any other file, so `/serv.toml` is downloadable.
+- **Passwords can be hashes.** A `password` or `auth` value can be a `sha256:` or `sha512:` [hash](#logins), as `bob` is above. Hashed or not, treat the file as a secret: keep it out of version control and out of the served folder. serv refuses to start when a file with `[[user]]`, `auth` or `password` is inside the folder it serves, even if a flag overrides those keys. Move the file out, or give the passwords with `SERV_AUTH`. A file without passwords can sit in the folder, but it is served like any other file, so `/serv.toml` is downloadable.
 - **Access rules** (`[[access]]`) aren't supported yet. `access` is an unknown key. See [access control](docs/access-control.md#config-file).
 
 </details>
@@ -614,7 +624,8 @@ serv is built for your own machine and your local network. Keep these in mind be
 - **It listens on every interface by default.** The default address is `0.0.0.0`, so anyone on your network can browse the folder. Use `-a 127.0.0.1` to keep it local.
 - **It isn't hardened for the public internet.** If you expose it, put it behind a reverse proxy with TLS and turn on basic auth. To serve it at a subpath, see [Behind a reverse proxy](#behind-a-reverse-proxy).
 - **Every login has the same rights.** You can add several users, but there are no per-user or per-folder permissions yet.
-- **A password given as a flag is visible in the process list.** `--auth` and `--password` show up in `ps` for anyone on the machine. Prefer `SERV_AUTH` or `SERV_PASSWORD` where you can.
+- **A password given as a flag is visible in the process list.** `--auth` and `--password` show up in `ps` for anyone on the machine. Prefer `SERV_AUTH` or `SERV_PASSWORD` where you can, or give a [hash](#logins) instead of the password.
+- **A hash keeps the password out of sight, not out of reach.** With `sha256:` or `sha512:` in place of a password, the password itself never lands in `ps`, the shell history or a config file, and the hash can't be used to sign in. But the hash is unsalted and fast, so someone who gets it can guess a short or common password from it offline. Use a long random password. Basic auth over plain HTTP still sends the password itself.
 - **Write mode can delete files for good.** There is no trash or undo. See [Write mode](#write-mode) for the safety checks.
 - **Basic auth over plain HTTP is clear text.** The password travels unencrypted, which matters most when you mount WebDAV over a network you don't trust. Use `--tls` or a [TLS reverse proxy](#behind-a-reverse-proxy) there.
 - **It never transcodes.** Media plays only if your browser can decode it.
