@@ -271,8 +271,9 @@ At startup, `--write` or any `--allow-*` flag on a non-loopback address refuses 
   - **Errors.** An `onConflict` other than `fail`, `overwrite` or `rename` (including an empty or
     differently cased value) gives 400 `bad_request` (`onConflict must be fail, overwrite or
     rename`) before the body is read, and nothing is created. A numbered name over 255 bytes gives
-    400 `bad_request` (`the numbered name is too long`); when the name is already taken this
-    arrives before the body is read. If `name` and its first 9999 numbered names are all taken,
+    400 `bad_request` (`the numbered name is too long`); when the name is taken and even ` (1)`
+    doesn't fit, this arrives before the body is read, while a longer number can still give it
+    after the body is read. If `name` and its first 9999 numbered names are all taken,
     the answer is 409 `conflict` (`too many copies of that name`).
 - **mkdir**: `name` is a single segment. An existing name gives 409.
 - **rename**: within the same folder, never replacing anything: an existing `newName` gives

@@ -30,9 +30,10 @@ export interface Entry {
   hidden: boolean;
 }
 
-/** One operation a caller can hold in a folder. The server lists them in this order. */
 /** What the upload route does when the name is taken. */
 export type OnConflict = 'fail' | 'overwrite' | 'rename';
+
+/** One operation a caller can hold in a folder. The server lists them in this order. */
 export type Op = 'read' | 'upload' | 'mkdir' | 'rename' | 'delete';
 
 export interface Listing {
