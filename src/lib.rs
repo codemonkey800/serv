@@ -41,13 +41,12 @@ pub fn app(state: AppState) -> Router {
 /// Validates, binds, prints the banner, opens the browser for `-o`, and serves until Ctrl-C.
 pub async fn run(config: Config) -> Result<()> {
     config.validate()?;
-    let listener = server::bind(&config)
-        .await
-        .with_context(|| match config.port {
-            Some(p) => format!("cannot listen on {}:{p}", config.address),
-            None => format!("cannot listen on {}", config.address),
-        })?;
-    let port = listener.local_addr()?.port();
+    let listeners = server::bind(&config).await?;
+    let port = listeners
+        .first()
+        .context("no listener was bound")?
+        .local_addr()?
+        .port();
     let root = std::fs::canonicalize(&config.root)?;
     banner::print(&config, &root, port);
     if let Some(path) = &config.open {
@@ -63,21 +62,36 @@ pub async fn run(config: Config) -> Result<()> {
             tracing::warn!("could not open the browser at {url}: {e}");
         }
     }
-    serve(listener, config).await
+    serve_all(listeners, config).await
 }
 
 /// Serves on a pre-bound listener until Ctrl-C, then shuts down gracefully.
 pub async fn serve(listener: TcpListener, config: Config) -> Result<()> {
+    serve_all(vec![listener], config).await
+}
+
+/// Serves on several pre-bound listeners with one app until Ctrl-C, then shuts
+/// down gracefully. `AppState.local_addr` is the first listener's address.
+pub async fn serve_all(listeners: Vec<TcpListener>, config: Config) -> Result<()> {
     config.validate()?;
-    let state = AppState::new(config, listener.local_addr()?)?;
+    let first = listeners.first().context("no listener to serve on")?;
+    let state = AppState::new(config, first.local_addr()?)?;
     let tls = state.config.tls;
     let config = state.config.clone();
     let app = app(state);
-    if tls {
-        server::serve_tls(listener, app, &config, shutdown_signal()).await
-    } else {
-        server::serve_plain(listener, app, shutdown_signal()).await
-    }
+    let servers = listeners.into_iter().map(|listener| {
+        let app = app.clone();
+        let config = config.clone();
+        async move {
+            if tls {
+                server::serve_tls(listener, app, &config, shutdown_signal()).await
+            } else {
+                server::serve_plain(listener, app, shutdown_signal()).await
+            }
+        }
+    });
+    futures_util::future::try_join_all(servers).await?;
+    Ok(())
 }
 
 async fn shutdown_signal() {

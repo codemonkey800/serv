@@ -1089,8 +1089,8 @@ async fn port_zero_is_ephemeral() {
     let root = tempfile::tempdir().unwrap();
     let mut c = valid(&root);
     c.port = Some(0);
-    let l = serv::server::bind(&c).await.unwrap();
-    assert_ne!(l.local_addr().unwrap().port(), 0);
+    let ls = serv::server::bind(&c).await.unwrap();
+    assert_ne!(ls[0].local_addr().unwrap().port(), 0);
 }
 
 #[tokio::test]
@@ -1110,8 +1110,8 @@ async fn auto_port_walks_to_next_free() {
     let start = busy.local_addr().unwrap().port();
     let end = start.saturating_add(20);
     let c = valid(&root);
-    let l = serv::server::bind_first_free(&c, start, end).await.unwrap();
-    let got = l.local_addr().unwrap().port();
+    let ls = serv::server::bind_first_free(&c, start, end).await.unwrap();
+    let got = ls[0].local_addr().unwrap().port();
     assert!(got > start && got <= end, "{got} not in ({start}, {end}]");
 
     // A fully busy range fails.
