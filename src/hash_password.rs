@@ -1,10 +1,10 @@
 //! `serv --hash-password`: prints the hash of a password for use in `--auth`, `--password` or the
 //! config file, so the password itself never sits on a command line or in a file.
 //!
-//! The password comes from the terminal (asked twice, without echo) or from stdin when it is
-//! piped. It is never an argument, because an argument shows up in `ps` and the shell history.
+//! The password comes from the terminal (asked twice, without echo) or, when stdin is not a
+//! terminal, from stdin read to its end (not hidden). It is never an argument, because an argument shows up in `ps` and the shell history.
 
-use std::io::{IsTerminal, Read};
+use std::io::{IsTerminal, Read, Write};
 
 use anyhow::{Context, Result, bail};
 
@@ -20,6 +20,7 @@ pub fn run(scheme: Scheme) -> Result<()> {
         if first != second {
             bail!("the passwords don't match");
         }
+        check_chars(&first)?;
         first
     } else {
         read_piped(stdin.lock())?
@@ -27,7 +28,22 @@ pub fn run(scheme: Scheme) -> Result<()> {
     if password.is_empty() {
         bail!("no password given");
     }
-    println!("{}", scheme.hash(password.as_bytes()));
+    // `println!` would panic on a full or closed stdout.
+    writeln!(
+        std::io::stdout().lock(),
+        "{}",
+        scheme.hash(password.as_bytes())
+    )
+    .context("cannot write the hash")?;
+    Ok(())
+}
+
+/// Refuses control characters (tab, escape, ...). The terminal prompt drops them silently, so
+/// both paths refuse them and give the same hash for the same input.
+fn check_chars(password: &str) -> Result<()> {
+    if password.chars().any(char::is_control) {
+        bail!("the password cannot contain control characters, such as a tab");
+    }
     Ok(())
 }
 
@@ -48,12 +64,13 @@ fn read_piped(mut input: impl Read) -> Result<String> {
     if text.contains('\n') || text.contains('\r') {
         bail!("the password must be a single line");
     }
+    check_chars(&text)?;
     Ok(text)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::read_piped;
+    use super::{check_chars, read_piped};
 
     fn read(input: &str) -> anyhow::Result<String> {
         read_piped(input.as_bytes())
@@ -88,5 +105,29 @@ mod tests {
     #[test]
     fn invalid_utf8_is_an_error() {
         read_piped(&[0xff, 0xfe][..]).unwrap_err();
+    }
+
+    #[test]
+    fn piped_control_characters_are_refused() {
+        for bad in ["a\tb\n", "a\u{1b}[0m", "a\u{7f}", "a\0b"] {
+            let e = read(bad).unwrap_err();
+            assert!(e.to_string().contains("control"), "{bad:?}: {e}");
+        }
+        assert_eq!(read("p@ss w0rd ünï\n").unwrap(), "p@ss w0rd ünï");
+    }
+
+    #[test]
+    fn control_characters_are_refused() {
+        for bad in ["a\tb", "a\u{1b}[0m", "a\u{7f}", "a\0b"] {
+            let e = check_chars(bad).unwrap_err();
+            assert!(e.to_string().contains("control"), "{bad:?}: {e}");
+        }
+        check_chars("p@ss w0rd ünï").unwrap();
+    }
+
+    #[test]
+    fn a_lone_carriage_return_is_not_a_line_ending() {
+        read("abc\r").unwrap_err();
+        read("a\rb").unwrap_err();
     }
 }

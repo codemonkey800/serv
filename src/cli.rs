@@ -134,8 +134,10 @@ pub struct Cli {
 
     /// Print the hash of a password and exit, for use as `PASS` in `--auth` or as `--password`.
     ///
-    /// Asks for the password without showing it, or reads it from stdin when piped.
-    /// `--hash-password=sha512` uses SHA-512.
+    /// Asks for the password twice without showing it. When stdin is not a terminal it reads
+    /// stdin to its end instead (not hidden): one line, with one trailing newline allowed.
+    /// Control characters are refused. `--hash-password=sha512` uses SHA-512. The `SERV_*`
+    /// variables are ignored.
     #[arg(long, value_name = "SCHEME", num_args = 0..=1, require_equals = true, default_missing_value = "sha256")]
     pub hash_password: Option<Scheme>,
 
@@ -286,8 +288,17 @@ impl Cli {
         T: Into<OsString> + Clone,
     {
         let args = join_open_path(args.into_iter().map(Into::into).collect());
-        let mut matches = Cli::command().try_get_matches_from(args)?;
-        reject_empty_credentials(&matches)?;
+        // `--hash-password` is an action that never reads the environment, so a bad or empty
+        // `SERV_*` variable can't get in its way.
+        let hash_mode = asks_for_hash_password(&args);
+        let mut command = Cli::command();
+        if hash_mode {
+            command = command.mut_args(|arg| arg.env(Resettable::Reset));
+        }
+        let mut matches = command.try_get_matches_from(args)?;
+        if !hash_mode {
+            reject_empty_credentials(&matches)?;
+        }
         let explicit = explicit_ids(&matches);
         let auth_from_env = matches.value_source("auth") == Some(ValueSource::EnvVariable);
         let mut cli = <Cli as FromArgMatches>::from_arg_matches_mut(&mut matches)
@@ -310,6 +321,16 @@ impl Cli {
         }
         Ok(cli)
     }
+}
+
+/// Whether `args` (program name first) hold `--hash-password` or `--hash-password=SCHEME` before
+/// any `--`.
+fn asks_for_hash_password(args: &[OsString]) -> bool {
+    args.iter()
+        .skip(1)
+        .take_while(|a| *a != "--")
+        .filter_map(|a| a.to_str())
+        .any(|a| a == "--hash-password" || a.starts_with("--hash-password="))
 }
 
 /// The ids of the args given as a flag or through their env var. The config file only fills in
