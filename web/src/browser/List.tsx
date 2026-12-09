@@ -7,6 +7,7 @@ import { formatRelativeTime, formatSize } from '../lib/format';
 import { Icon, KindIcon } from '../lib/icons';
 import { createVirtualizer } from '../lib/virtual';
 import { rowSlot } from './hooks';
+import { LinkTarget } from './LinkTarget';
 import { browserOrder, kindLabel, sortBy, type SortKey } from './order';
 import { ab, INITIAL_RECT, NARROW, pointerHandlers, sizeText, type ViewProps } from './shared';
 import { sizes } from './sizes';
@@ -159,6 +160,7 @@ function Row(p: { entry: Entry; index: number; top: number; selected: boolean; p
           fallback={
             <a class="nm" href={p.entry.isDir ? browseUrl(p.entry.path) : viewUrl(p.entry.path)} tabindex="-1">
               {p.entry.name}
+              <LinkTarget entry={p.entry} />
             </a>
           }
         >
