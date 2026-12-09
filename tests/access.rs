@@ -1,4 +1,6 @@
-use serv::access::{Access, Caller, Op, Ops, User, UserError, Users, check_name};
+use std::str::FromStr;
+
+use serv::access::{Access, Caller, Op, Ops, Password, Scheme, User, UserError, Users, check_name};
 
 fn user(name: &str, password: &str) -> User {
     User {
@@ -262,4 +264,215 @@ fn caller_of_extensions() {
     assert_eq!(Caller::of(&ext), Caller::Anonymous);
     ext.insert(alice());
     assert_eq!(Caller::of(&ext), alice());
+}
+
+// ---- hashed passwords ----
+
+const ABC_256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+const ABC_512: &str = "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f";
+const PW1_256: &str = "c592df4a86933b92addc9842402ddf198c638ea9be58916ee6e3734e1e3152f8";
+
+fn hashed(name: &str, scheme: Scheme, password: &str) -> User {
+    user(name, &scheme.hash(password.as_bytes()))
+}
+
+#[test]
+fn scheme_hash_matches_known_vectors() {
+    assert_eq!(Scheme::Sha256.hash(b"abc"), format!("sha256:{ABC_256}"));
+    assert_eq!(Scheme::Sha512.hash(b"abc"), format!("sha512:{ABC_512}"));
+    assert_eq!(Scheme::Sha256.hash(b"pw1"), format!("sha256:{PW1_256}"));
+}
+
+#[test]
+fn scheme_names_and_lengths() {
+    assert_eq!(Scheme::Sha256.name(), "sha256");
+    assert_eq!(Scheme::Sha512.name(), "sha512");
+    assert_eq!(Scheme::Sha256.hex_len(), 64);
+    assert_eq!(Scheme::Sha512.hex_len(), 128);
+    assert_eq!(Scheme::Sha512.to_string(), "sha512");
+    assert_eq!(Scheme::ALL, [Scheme::Sha256, Scheme::Sha512]);
+}
+
+#[test]
+fn scheme_from_str_takes_the_two_names_only() {
+    assert_eq!(Scheme::from_str("sha256"), Ok(Scheme::Sha256));
+    assert_eq!(Scheme::from_str("sha512"), Ok(Scheme::Sha512));
+    for bad in ["", "md5", "SHA256", "sha384", "sha256:"] {
+        let e = Scheme::from_str(bad).unwrap_err();
+        assert!(e.contains("sha256") && e.contains("sha512"), "{bad}: {e}");
+    }
+}
+
+#[test]
+fn parse_round_trips_a_hash() {
+    for scheme in Scheme::ALL {
+        let p = Password::parse(&scheme.hash(b"pw")).unwrap();
+        assert_eq!(p.scheme(), scheme);
+        let users = Users::new(vec![hashed("a", scheme, "pw")]).unwrap();
+        assert!(users.verify(b"a", b"pw").is_some());
+    }
+}
+
+#[test]
+fn hashed_users_sign_in_with_the_real_password_only() {
+    let users = Users::new(vec![
+        hashed("alice", Scheme::Sha256, "pw1"),
+        hashed("bob", Scheme::Sha512, "pw2"),
+    ])
+    .unwrap();
+    assert_eq!(users.verify(b"alice", b"pw1"), signed_in("alice"));
+    assert_eq!(users.verify(b"bob", b"pw2"), signed_in("bob"));
+
+    let alice_hash = Scheme::Sha256.hash(b"pw1");
+    let bob_hash = Scheme::Sha512.hash(b"pw2");
+    assert_eq!(users.verify(b"alice", alice_hash.as_bytes()), None);
+    assert_eq!(users.verify(b"alice", PW1_256.as_bytes()), None);
+    assert_eq!(users.verify(b"bob", bob_hash.as_bytes()), None);
+    assert_eq!(users.verify(b"alice", b"wrong"), None);
+    assert_eq!(users.verify(b"alice", b"pw2"), None);
+    assert_eq!(users.verify(b"bob", b"pw1"), None);
+    assert_eq!(users.verify(b"alice", b""), None);
+}
+
+#[test]
+fn mixed_lists_sign_every_user_in() {
+    let users = Users::new(vec![
+        user("plain", "pw0"),
+        hashed("one", Scheme::Sha256, "pw1"),
+        hashed("two", Scheme::Sha512, "pw2"),
+    ])
+    .unwrap();
+    for (name, pw) in [("plain", "pw0"), ("one", "pw1"), ("two", "pw2")] {
+        assert_eq!(
+            users.verify(name.as_bytes(), pw.as_bytes()),
+            signed_in(name),
+            "{name}"
+        );
+    }
+    assert_eq!(users.verify(b"plain", b"pw1"), None);
+    assert_eq!(users.verify(b"one", b"pw0"), None);
+}
+
+#[test]
+fn upper_case_hex_and_scheme_names_are_accepted() {
+    for text in [
+        format!("sha256:{}", ABC_256.to_uppercase()),
+        format!("SHA256:{ABC_256}"),
+        format!("Sha256:{}", ABC_256.to_uppercase()),
+    ] {
+        let users = Users::new(vec![user("a", &text)]).unwrap();
+        assert!(users.verify(b"a", b"abc").is_some(), "{text}");
+        assert!(users.verify(b"a", text.as_bytes()).is_none(), "{text}");
+    }
+    let text = format!("SHA512:{}", ABC_512.to_uppercase());
+    let users = Users::new(vec![user("a", &text)]).unwrap();
+    assert!(users.verify(b"a", b"abc").is_some());
+}
+
+#[test]
+fn malformed_hashes_are_refused_without_echoing_the_value() {
+    let cases = [
+        (
+            "too short",
+            format!("sha256:{}", &ABC_256[..63]),
+            "sha256",
+            "64",
+        ),
+        ("too long", format!("sha256:{ABC_256}0"), "sha256", "64"),
+        (
+            "non-hex",
+            format!("sha256:{}g", &ABC_256[..63]),
+            "sha256",
+            "64",
+        ),
+        ("nothing after", "sha256:".to_string(), "sha256", "64"),
+        (
+            "sha512 prefix, 64 chars",
+            format!("sha512:{ABC_256}"),
+            "sha512",
+            "128",
+        ),
+        (
+            "short sha512",
+            format!("sha512:{}", &ABC_512[..127]),
+            "sha512",
+            "128",
+        ),
+        (
+            "leading space",
+            format!("sha256: {}", &ABC_256[1..]),
+            "sha256",
+            "64",
+        ),
+        (
+            "trailing space",
+            format!("sha256:{} ", ABC_256),
+            "sha256",
+            "64",
+        ),
+        (
+            "upper-case name, short",
+            "SHA512:abcd".to_string(),
+            "sha512",
+            "128",
+        ),
+    ];
+    for (what, text, scheme, len) in cases {
+        let err = Users::new(vec![user("a", &text)]).unwrap_err();
+        assert!(matches!(err, UserError::Password(_)), "{what}: {err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains(scheme) && msg.contains(len), "{what}: {msg}");
+        assert!(msg.contains("--hash-password"), "{what}: {msg}");
+        let rest = text.split_once(':').unwrap().1;
+        if !rest.is_empty() {
+            assert!(!msg.contains(rest), "{what}: {msg}");
+        }
+        assert!(Password::parse(&text).is_err(), "{what}");
+    }
+}
+
+#[test]
+fn other_passwords_stay_plain() {
+    for text in [
+        "sha1:abc",
+        "sha256",
+        "xsha256:abc",
+        "sha384:abc",
+        "sha25:abc",
+        "sha256abc",
+        "md5:abc",
+        "$6$salt$hash",
+        " sha256:abc",
+        "éa",
+        "\u{1F600}sha256:abc",
+        "sha2é:abc",
+        "sha256\u{FF1A}abc",
+    ] {
+        let users = Users::new(vec![user("a", text)]).unwrap();
+        assert!(users.verify(b"a", text.as_bytes()).is_some(), "{text}");
+        assert!(users.verify(b"a", b"other").is_none(), "{text}");
+    }
+}
+
+#[test]
+fn debug_shows_no_digest() {
+    let hash = Scheme::Sha256.hash(b"pw1");
+    let p = Password::parse(&hash).unwrap();
+    assert_eq!(format!("{p:?}"), "Password(sha256)");
+    assert_eq!(
+        format!("{:?}", Password::parse(&Scheme::Sha512.hash(b"x")).unwrap()),
+        "Password(sha512)"
+    );
+    let plain = format!("{:?}", Password::parse("hunter2").unwrap());
+    assert!(
+        !plain.contains("hunter2") && !plain.contains(PW1_256),
+        "{plain}"
+    );
+
+    let users = Users::new(vec![user("alice", &hash), user("bob", "hunter2")]).unwrap();
+    let shown = format!("{users:?}");
+    assert!(
+        !shown.contains(PW1_256) && !shown.contains("hunter2"),
+        "{shown}"
+    );
 }

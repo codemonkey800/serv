@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 
-use crate::access::{Access, Op, Ops, User, Users, check_name};
+use crate::access::{Access, Op, Ops, Password, User, Users, check_name};
 use crate::cli::Cli;
 use crate::prefix::PathPrefix;
 use crate::safe_path::ResolveOpts;
@@ -355,6 +355,8 @@ impl Config {
         if let (Some(name), Some(password)) = (&self.username, &self.password) {
             let source = self.named("username", "--username (or SERV_USERNAME)");
             check_name(name).map_err(|e| anyhow!("{source}: {e}"))?;
+            let password_source = self.named("password", "--password (or SERV_PASSWORD)");
+            Password::parse(password).map_err(|e| anyhow!("{password_source}: {e}"))?;
             users.push((
                 source,
                 User {
@@ -371,12 +373,14 @@ impl Config {
             };
             let user = User::parse(spec).map_err(|e| anyhow!("{source}: {e}"))?;
             check_name(&user.name).map_err(|e| anyhow!("{source}: {e}"))?;
+            Password::parse(&user.password).map_err(|e| anyhow!("{source}: {e}"))?;
             users.push((source, user));
         }
         let file = self.config_file_name();
         for (i, user) in self.file_users.iter().enumerate() {
             let source = format!("[[user]] entry {} in {file}", i + 1);
             check_name(&user.name).map_err(|e| anyhow!("{source}: {e}"))?;
+            Password::parse(&user.password).map_err(|e| anyhow!("{source}: {e}"))?;
             users.push((source, user.clone()));
         }
         for (i, (source, user)) in users.iter().enumerate() {

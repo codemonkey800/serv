@@ -118,14 +118,14 @@ pub struct Cli {
     #[arg(long, env = "SERV_USERNAME")]
     pub username: Option<String>,
 
-    /// Basic auth password.
+    /// Basic auth password, or its hash as `sha256:<hex>` or `sha512:<hex>`.
     #[arg(long, env = "SERV_PASSWORD", hide_env_values = true)]
     pub password: Option<String>,
 
     /// Add a basic auth user as `USER:PASS`. Repeat it for more users.
     ///
-    /// `--username` and `--password` are shorthand for one more. `SERV_AUTH` takes one
-    /// `USER:PASS` per line.
+    /// `PASS` may be a hash, `sha256:<hex>` or `sha512:<hex>`. `--username` and `--password` are
+    /// shorthand for one more. `SERV_AUTH` takes one `USER:PASS` per line.
     #[arg(long, value_name = "USER:PASS", env = "SERV_AUTH")]
     pub auth: Vec<String>,
 

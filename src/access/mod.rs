@@ -2,12 +2,15 @@
 //!
 //! A [`Caller`] is either anonymous or a signed-in [`User`]. The [`Users`] list holds every
 //! login defined with `--auth` (or `--username` and `--password`), and [`Users::verify`]
-//! checks a set of credentials against all of them in constant time.
+//! checks a set of credentials against all of them in constant time. A password is plain or a
+//! `sha256:<hex>` / `sha512:<hex>` hash (see [`Password`]), and every check compares digests.
 //!
 //! An [`Op`] is one thing a caller can do, and [`Ops`] is a set of them. [`Access`] says which
 //! operations a caller holds. It has one rule, for `/`, built from the `--write` and
 //! `--allow-*` flags: path rules come with #15 and per-user rules with #16. Until then every
 //! user has the same rights.
+
+mod password;
 
 use std::fmt;
 use std::sync::Arc;
@@ -15,6 +18,8 @@ use std::sync::Arc;
 use serde::{Serialize, Serializer};
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 use thiserror::Error;
+
+pub use password::{Password, PasswordError, Presented, Scheme};
 
 /// Names that stand for a group of callers in rules, so no user may take them.
 pub const RESERVED_NAMES: [&str; 2] = ["anyone", "users"];
@@ -211,6 +216,9 @@ pub enum UserError {
     Reserved(String),
     #[error("the username {0:?} is defined more than once")]
     Duplicate(String),
+    /// A `sha256:` or `sha512:` password that is not a valid hash. The value is not echoed.
+    #[error(transparent)]
+    Password(#[from] PasswordError),
 }
 
 /// Checks that `name` can be a username: not empty, no `:`, no control characters, not
@@ -234,6 +242,9 @@ pub fn check_name(name: &str) -> Result<(), UserError> {
 }
 
 /// A login: a name and its password.
+///
+/// `password` is as written: plain text, or `sha256:<hex>` / `sha512:<hex>`. [`Users::new`]
+/// parses it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct User {
     pub name: String,
@@ -262,14 +273,21 @@ impl fmt::Debug for User {
     }
 }
 
+/// A user with the password parsed to the digest it is compared by.
+#[derive(Clone)]
+struct Entry {
+    name: String,
+    password: Password,
+}
+
 /// Every user serv knows, with names checked and unique.
 #[derive(Clone, Default)]
 pub struct Users {
-    users: Vec<User>,
+    users: Vec<Entry>,
 }
 
 impl Users {
-    /// Builds the list, refusing a bad name or a name defined twice.
+    /// Builds the list, refusing a bad name, a name defined twice or a malformed hash.
     pub fn new(users: Vec<User>) -> Result<Users, UserError> {
         for (i, user) in users.iter().enumerate() {
             check_name(&user.name)?;
@@ -277,6 +295,15 @@ impl Users {
                 return Err(UserError::Duplicate(user.name.clone()));
             }
         }
+        let users = users
+            .into_iter()
+            .map(|user| {
+                Ok(Entry {
+                    password: Password::parse(&user.password)?,
+                    name: user.name,
+                })
+            })
+            .collect::<Result<Vec<_>, UserError>>()?;
         Ok(Users { users })
     }
 
@@ -296,14 +323,15 @@ impl Users {
     /// Returns the user whose name and password both match.
     ///
     /// Every user is compared in constant time, with no early return, and the result is read
-    /// once after the loop. `ct_eq` on slices of different lengths returns early, so the timing
-    /// still shows whether a name or password has the right length (#12 removes this for
-    /// passwords). An empty list returns `None`.
+    /// once after the loop. Passwords are compared as digests of fixed length, so their length
+    /// does not show in the timing. `ct_eq` on names of different lengths returns early, so the
+    /// timing still shows whether a name has the right length. An empty list returns `None`.
     pub fn verify(&self, name: &[u8], password: &[u8]) -> Option<Caller> {
+        let presented = Presented::new(password);
         let mut found = Choice::from(0);
         let mut index = 0u64;
         for (i, user) in self.users.iter().enumerate() {
-            let ok = name.ct_eq(user.name.as_bytes()) & password.ct_eq(user.password.as_bytes());
+            let ok = name.ct_eq(user.name.as_bytes()) & user.password.matches(&presented);
             index.conditional_assign(&(i as u64), ok);
             found |= ok;
         }

@@ -2,6 +2,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
+use serv::access::Scheme;
 use serv::cli::Cli;
 use serv::config::{Config, DEFAULT_ROBOTS, default_root_in, parse_size};
 
@@ -661,6 +662,69 @@ fn validate_auth_rejects_bad_users() {
     assert!(!e.contains("\"p\""), "{e}");
     // The value may come from the environment, so the error names both ways to set it.
     assert!(e.contains("SERV_USERNAME"), "{e}");
+}
+
+const HASH_A: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+#[test]
+fn validate_hashed_passwords() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = valid(&root);
+    c.auth = vec![format!("a:sha256:{HASH_A}")];
+    c.validate().unwrap();
+    assert!(c.users().unwrap().verify(b"a", b"abc").is_some());
+
+    c.auth.clear();
+    c.username = Some("u".into());
+    c.password = Some(Scheme::Sha512.hash(b"abc"));
+    c.validate().unwrap();
+    assert!(c.users().unwrap().verify(b"u", b"abc").is_some());
+
+    let c = try_parse_env(
+        &[],
+        &[(
+            "SERV_AUTH",
+            &format!("a:sha256:{HASH_A}\nb:{}\n", Scheme::Sha512.hash(b"xyz")),
+        )],
+    )
+    .unwrap();
+    let users = c.users().unwrap();
+    assert!(users.verify(b"a", b"abc").is_some());
+    assert!(users.verify(b"b", b"xyz").is_some());
+}
+
+#[test]
+fn validate_rejects_malformed_hashes_naming_the_source() {
+    let root = tempfile::tempdir().unwrap();
+    let bad = "sha256:deadbeef";
+    let secret = "deadbeef";
+
+    let mut c = valid(&root);
+    c.auth = vec!["ok:1".into(), format!("b:{bad}")];
+    let e = err_of(&c);
+    assert!(e.contains("--auth value 2") && e.contains("sha256"), "{e}");
+    assert!(!e.contains(secret), "{e}");
+
+    let mut c = valid(&root);
+    c.username = Some("u".into());
+    c.password = Some(bad.into());
+    let e = err_of(&c);
+    assert!(e.contains("--password") && e.contains("64"), "{e}");
+    assert!(!e.contains(secret), "{e}");
+
+    let c = try_parse_env(
+        &[],
+        &[("SERV_USERNAME", "u"), ("SERV_PASSWORD", "sha512:abcd")],
+    )
+    .unwrap();
+    let e = c.users().unwrap_err().to_string();
+    assert!(e.contains("SERV_PASSWORD") && e.contains("128"), "{e}");
+    assert!(!e.contains("abcd"), "{e}");
+
+    let c = try_parse_env(&[], &[("SERV_AUTH", &format!("a:1\nb:{bad}"))]).unwrap();
+    let e = c.users().unwrap_err().to_string();
+    assert!(e.contains("--auth value 2"), "{e}");
+    assert!(!e.contains(secret), "{e}");
 }
 
 /// `--username alice:s3cret` is a password typed in the wrong flag, so the error must not
