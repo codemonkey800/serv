@@ -199,7 +199,7 @@ A request is checked twice: once against the path as asked, and once against whe
 | `download` | `read`. Subtrees the caller can't read are skipped, judged at their real location. |
 | `meta`, `thumb`, `subtitles`, `vtt`, `zip/list`, `zip/entry` | `read` on the file. Sidecar subtitles also need `read` at their own real location. The thumbnail cache stays shared, since the check runs first. |
 | `livereload` events | Each subscriber only gets changes under folders it can read. The filter sees every path in a debounced batch, not just the last. |
-| `fs/upload` | `upload` on the target folder. `mkdir` on each folder it has to create. `overwrite=1` is treated as off when the caller lacks `delete`, so an existing file gives 409 instead of being replaced. |
+| `fs/upload` | `upload` on the target folder. `mkdir` on each folder it has to create. `onConflict=rename` needs nothing beyond `upload`: it never replaces or removes anything. `onConflict=overwrite` follows the `overwrite=1` rule: it is treated as off when the caller lacks `delete`, so an existing file gives 409 instead of being replaced. |
 | `fs/mkdir` | `mkdir` on the parent folder. |
 | `fs/rename` | `rename` on the entry and on the folder holding it. For a symlink, the entry is the link. See [folders with rules](#operations-that-span-rules). |
 | `fs/delete` | `delete` on the entry and on the folder holding it. For a symlink, the entry is the link. See [folders with rules](#operations-that-span-rules). |
@@ -209,7 +209,7 @@ A request is checked twice: once against the path as asked, and once against whe
 - **A hidden folder can still hold a visible one.** If `/a` grants nothing and `/a/b` grants `read`, `/a` is left out of listings but `/a/b/` works by URL. The listing of `/a/b/` sends `parent: null`, so the UI shows no link up into `/a`.
 - **Caching.** With `-c`, responses to requests that carried credentials send `private` in `Cache-Control`. RFC 9111 section 3.5 already stops a shared cache from reusing them, because serv never sends `public` or `s-maxage`. `private` makes that explicit. Anonymous responses are unchanged, so shared caches can still keep public files.
 - **Background requests can prompt.** A same-origin `fetch` or image request that gets a 401 with a Basic challenge makes the browser show its login dialog. The listing and search filters above keep the UI from asking for what the caller can't read. [Open question 13](#open-questions) covers the rest.
-- **Overwrite is decided up front.** `delete` is checked before the body arrives, but the replace happens once the upload is written. Treating `overwrite=1` as off keeps the atomic no-replace path for callers without `delete`.
+- **Overwrite is decided up front.** `delete` is checked before the body arrives, but the replace happens once the upload is written. Treating `onConflict=overwrite` (and the older `overwrite=1`) as off keeps the atomic no-replace path for callers without `delete`.
 
 ### Planned features
 
@@ -242,7 +242,7 @@ Rules decide who may do what through serv. They don't make a file safe to open.
 | Threat | Covered | How |
 | --- | --- | --- |
 | A caller reads, lists or changes what no rule grants them | Yes | One check on every route, against the path as asked and the real location. |
-| A caller learns what exists in a folder they can't read | Mostly | Checks use the path, and a missing path is checked through its deepest ancestor. A refusal still shows that a rule covers the path, and a drop box answers 409 for a taken name. |
+| A caller learns what exists in a folder they can't read | Mostly | Checks use the path, and a missing path is checked through its deepest ancestor. A refusal still shows that a rule covers the path, and a drop box answers 409 for a taken name, or a numbered name with `onConflict=rename`. |
 | Another site makes a visitor's browser write | Yes | Write guards 2 to 4, as today. |
 | Hard links | No | See [Paths and symlinks](#paths-and-symlinks). |
 | Files outside the root with `--follow-external-symlinks` | No | Only the link's path is checked. |
@@ -357,7 +357,7 @@ allow = { anyone = "upload", alice = "all" }
 - **It works through the API only, for now.** Uploads go through `fs/upload`, and later `curl -T` ([#22](https://github.com/codemonkey800/serv/issues/22)). The browser UI can't use it: the folder page and `list` need `read`, so a visitor who opens `/drop/` gets a 401 and a login prompt. See [open question 11](#open-questions).
 - **It needs `--unsafe-open-write` on the default `0.0.0.0`.** It grants `anyone` a write operation ([startup checks](#startup-checks)).
 - **It needs an IP address or `localhost` in the URL.** Write guard 4 applies to every anonymous write, so a drop box reached by hostname always fails ([write guards](#write-guards)).
-- **It still answers 409** when a name is taken, so an uploader without `read` can learn that a name exists.
+- **It still answers 409** when a name is taken, so an uploader without `read` can learn that a name exists. With `onConflict=rename` the answer is a numbered name instead, which tells the uploader the same thing.
 
 ## Startup checks
 
