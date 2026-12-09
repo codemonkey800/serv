@@ -212,6 +212,11 @@ pub enum UserError {
     /// The name is not echoed: control characters would forge lines in the log or the terminal.
     #[error("a username cannot contain control characters, such as a newline")]
     ControlInName,
+    /// `--auth sha256:<hex>` has no `USER:` part, so it would read as the user `sha256`.
+    #[error(
+        "{0:?} is a hash scheme, not a username: the USER: part is missing (write USER:{0}:<hex>)"
+    )]
+    HashSchemeName(String),
     #[error("{0:?} is a reserved name and cannot be a username")]
     Reserved(String),
     #[error("the username {0:?} is defined more than once")]
@@ -222,7 +227,8 @@ pub enum UserError {
 }
 
 /// Checks that `name` can be a username: not empty, no `:`, no control characters, not
-/// reserved. The name goes into the request log, so a newline would forge a line there.
+/// reserved, not `sha256` or `sha512` in any case (a mistyped `--auth sha256:<hex>` has no name).
+/// The name goes into the request log, so a newline would forge a line there.
 ///
 /// Spaces are allowed. Reserved names match exactly, so `Anyone` is allowed.
 pub fn check_name(name: &str) -> Result<(), UserError> {
@@ -234,6 +240,12 @@ pub fn check_name(name: &str) -> Result<(), UserError> {
     }
     if name.chars().any(char::is_control) {
         return Err(UserError::ControlInName);
+    }
+    if Scheme::ALL
+        .iter()
+        .any(|scheme| scheme.name().eq_ignore_ascii_case(name))
+    {
+        return Err(UserError::HashSchemeName(name.to_string()));
     }
     if RESERVED_NAMES.contains(&name) {
         return Err(UserError::Reserved(name.to_string()));

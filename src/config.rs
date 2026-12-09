@@ -118,6 +118,16 @@ pub struct Config {
     pub size_deadline: Duration,
 }
 
+/// Checks one user's name and password, naming where each came from in the error. Every source of
+/// users calls it, so a future `--auth-file` ([#13]) should too.
+///
+/// [#13]: https://github.com/codemonkey800/serv/issues/13
+fn check_user(name_source: &str, password_source: &str, user: &User) -> Result<()> {
+    check_name(&user.name).map_err(|e| anyhow!("{name_source}: {e}"))?;
+    Password::parse(&user.password).map_err(|e| anyhow!("{password_source}: {e}"))?;
+    Ok(())
+}
+
 impl Config {
     pub fn from_args(cli: Cli) -> Config {
         let root = cli.path.unwrap_or_else(|| default_root_in(Path::new(".")));
@@ -354,16 +364,13 @@ impl Config {
         let mut users: Vec<(String, User)> = Vec::new();
         if let (Some(name), Some(password)) = (&self.username, &self.password) {
             let source = self.named("username", "--username (or SERV_USERNAME)");
-            check_name(name).map_err(|e| anyhow!("{source}: {e}"))?;
             let password_source = self.named("password", "--password (or SERV_PASSWORD)");
-            Password::parse(password).map_err(|e| anyhow!("{password_source}: {e}"))?;
-            users.push((
-                source,
-                User {
-                    name: name.clone(),
-                    password: password.clone(),
-                },
-            ));
+            let user = User {
+                name: name.clone(),
+                password: password.clone(),
+            };
+            check_user(&source, &password_source, &user)?;
+            users.push((source, user));
         }
         for (i, spec) in self.auth.iter().enumerate() {
             let source = if self.file_keys.contains(&"auth") {
@@ -372,15 +379,13 @@ impl Config {
                 format!("--auth value {}", i + 1)
             };
             let user = User::parse(spec).map_err(|e| anyhow!("{source}: {e}"))?;
-            check_name(&user.name).map_err(|e| anyhow!("{source}: {e}"))?;
-            Password::parse(&user.password).map_err(|e| anyhow!("{source}: {e}"))?;
+            check_user(&source, &source, &user)?;
             users.push((source, user));
         }
         let file = self.config_file_name();
         for (i, user) in self.file_users.iter().enumerate() {
             let source = format!("[[user]] entry {} in {file}", i + 1);
-            check_name(&user.name).map_err(|e| anyhow!("{source}: {e}"))?;
-            Password::parse(&user.password).map_err(|e| anyhow!("{source}: {e}"))?;
+            check_user(&source, &source, user)?;
             users.push((source, user.clone()));
         }
         for (i, (source, user)) in users.iter().enumerate() {
