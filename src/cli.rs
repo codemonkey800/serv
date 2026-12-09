@@ -7,6 +7,9 @@
 //! Every flag also has a key in the config file (`--config FILE`). Give each new flag one line in
 //! the `keys!` list in `src/config_file.rs`, named after its field; a test fails when it is
 //! missing. Precedence is flags, then env vars, then the file, then the defaults.
+//!
+//! `-v`, `-h` and `--hash-password` are actions, not settings: they have no variable and no config
+//! key. `--hash-password` returns before the config file is loaded.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -18,7 +21,7 @@ use clap::error::ErrorKind;
 use clap::parser::ValueSource;
 use clap::{Arg, ArgAction, ArgMatches, Command, CommandFactory, FromArgMatches, Parser};
 
-use crate::access::User;
+use crate::access::{Scheme, User};
 use crate::config_file::{self, LoadError};
 use crate::prefix::PathPrefix;
 
@@ -128,6 +131,13 @@ pub struct Cli {
     /// shorthand for one more. `SERV_AUTH` takes one `USER:PASS` per line.
     #[arg(long, value_name = "USER:PASS", env = "SERV_AUTH")]
     pub auth: Vec<String>,
+
+    /// Print the hash of a password and exit, for use as `PASS` in `--auth` or as `--password`.
+    ///
+    /// Asks for the password without showing it, or reads it from stdin when piped.
+    /// `--hash-password=sha512` uses SHA-512.
+    #[arg(long, value_name = "SCHEME", num_args = 0..=1, require_equals = true, default_missing_value = "sha256")]
+    pub hash_password: Option<Scheme>,
 
     /// Serve HTTPS.
     #[arg(short = 'S', long = "tls", visible_alias = "ssl", env = "SERV_TLS")]
@@ -284,6 +294,9 @@ impl Cli {
             .map_err(|e| e.format(&mut Cli::command()))?;
         if auth_from_env {
             cli.auth = split_env_auth(&cli.auth);
+        }
+        if cli.hash_password.is_some() {
+            return Ok(cli);
         }
         if let Some(path) = cli.config.clone() {
             let file = config_file::load(&path).map_err(|e| {

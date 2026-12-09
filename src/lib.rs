@@ -10,6 +10,7 @@ pub mod config_file;
 pub mod dav;
 pub mod fallback;
 pub mod files;
+pub mod hash_password;
 pub mod kind;
 pub mod layers;
 pub mod livereload;

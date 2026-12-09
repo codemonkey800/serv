@@ -2,7 +2,7 @@
 //!
 //! The key is the flag's arg id with `_` as `-` (`--no-dotfiles` is `no-dotfiles`). Short-only
 //! flags use their field name (`show-dir`, `index`, `open`, `cache`) and the folder is `path`.
-//! There is no key for `--config`, `-v` or `-h`.
+//! There is no key for `--config`, `-v`, `-h` or `--hash-password`.
 //!
 //! Give each new flag one line in the [`keys!`] list below, named after its field in
 //! [`Cli`](crate::cli::Cli). A misspelled field fails to compile and a missing line fails the

@@ -91,7 +91,7 @@ fn every_arg_has_its_config_key() {
     let args: BTreeSet<String> = raw_command()
         .get_arguments()
         .map(|a| a.get_id().to_string())
-        .filter(|id| !["version", "help", "config"].contains(&id.as_str()))
+        .filter(|id| !["version", "help", "config", "hash_password"].contains(&id.as_str()))
         .collect();
     let keys: BTreeSet<String> = FLAG_KEYS.iter().map(|k| k.to_string()).collect();
     let missing: Vec<_> = args.difference(&keys).collect();
