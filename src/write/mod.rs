@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use percent_encoding::percent_decode_str;
 
 use crate::access::{Op, Ops};
-use crate::api::list::Entry;
+use crate::api::list::{Entry, link_target};
 use crate::files::mime;
 use crate::safe_path::{self, PathError, ResolveOpts, Resolved, Root};
 
@@ -92,12 +92,21 @@ impl Ctx {
         } else {
             lmeta
         };
+        // A broken link, or one that can't be shown, gets no target.
+        let target = if is_symlink {
+            fs::canonicalize(path)
+                .ok()
+                .and_then(|c| link_target(&self.root, &c, meta.is_dir(), self.dotfiles))
+        } else {
+            None
+        };
         let overrides = self.mimetypes.as_deref().map(mime::load_overrides);
         Ok(Entry::new(
             dir_rel,
             name,
             &meta,
             is_symlink,
+            target,
             overrides.as_deref(),
         ))
     }

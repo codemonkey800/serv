@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Request, State};
@@ -31,6 +31,10 @@ pub struct Entry {
     pub mtime: u64,
     pub is_dir: bool,
     pub is_symlink: bool,
+    /// For a symlink that resolves inside the root: its final target as a root-relative
+    /// path. Omitted when there is no target to show (see [`link_target`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_target: Option<String>,
     pub hidden: bool,
 }
 
@@ -46,12 +50,14 @@ pub struct Listing {
 
 impl Entry {
     /// Builds an entry for `name` inside the folder `dir_rel` (root-relative, ending in `/`).
-    /// `meta` follows symlinks. `overrides` are the `--mimetypes` overrides, if any.
+    /// `meta` follows symlinks. `link_target` is the shown target of a symlink, if any.
+    /// `overrides` are the `--mimetypes` overrides, if any.
     pub fn new(
         dir_rel: &str,
         name: &str,
         meta: &fs::Metadata,
         is_symlink: bool,
+        link_target: Option<String>,
         overrides: Option<&std::collections::HashMap<String, String>>,
     ) -> Entry {
         let is_dir = meta.is_dir();
@@ -78,6 +84,7 @@ impl Entry {
             mtime: meta.modified().map(epoch_ms).unwrap_or(0),
             is_dir,
             is_symlink,
+            link_target,
             hidden: name.starts_with('.'),
         }
     }
@@ -135,6 +142,7 @@ pub async fn listing_json(
     let opts = ListOpts {
         hidden: include_hidden && s.config.dotfiles,
         follow_external_symlinks: s.config.follow_external_symlinks,
+        dotfiles: s.config.dotfiles,
         can: s.access.ops(caller),
         mimetypes: s.config.mimetypes.clone(),
     };
@@ -229,6 +237,8 @@ fn listing_body(listing: &Listing) -> serde_json::Result<Vec<u8>> {
 struct ListOpts {
     hidden: bool,
     follow_external_symlinks: bool,
+    /// False with `--no-dotfiles`: link targets under a dotfile are withheld.
+    dotfiles: bool,
     can: Ops,
     mimetypes: Option<std::path::PathBuf>,
 }
@@ -257,14 +267,55 @@ pub(crate) fn visible_meta(
     is_symlink: bool,
     follow_external_symlinks: bool,
 ) -> Option<fs::Metadata> {
+    visible(root, full, is_symlink, follow_external_symlinks).map(|(meta, _)| meta)
+}
+
+/// Like [`visible_meta`], and for a symlink also the canonical path of its target, which
+/// the listing reuses for `linkTarget` instead of reading the link again.
+pub(crate) fn visible(
+    root: &Root,
+    full: &Path,
+    is_symlink: bool,
+    follow_external_symlinks: bool,
+) -> Option<(fs::Metadata, Option<PathBuf>)> {
+    let mut canon = None;
     if is_symlink {
         // Broken links and loops fail to canonicalize.
         let target = fs::canonicalize(full).ok()?;
         if !follow_external_symlinks && !target.starts_with(&root.canon) {
             return None;
         }
+        canon = Some(target);
     }
-    fs::metadata(full).ok()
+    Some((fs::metadata(full).ok()?, canon))
+}
+
+/// The root-relative form of a symlink's canonical target `canon`, or `None` when it must
+/// not be shown: it is outside the root, a part isn't valid UTF-8, or `dotfiles` is false
+/// and a part starts with `.`. Folders end in `/`; a link to the root itself is `/`.
+pub(crate) fn link_target(
+    root: &Root,
+    canon: &Path,
+    is_dir: bool,
+    dotfiles: bool,
+) -> Option<String> {
+    let rel = canon.strip_prefix(&root.canon).ok()?;
+    let mut out = String::new();
+    for part in rel.components() {
+        let Component::Normal(seg) = part else {
+            return None;
+        };
+        let seg = seg.to_str()?;
+        if !dotfiles && seg.starts_with('.') {
+            return None;
+        }
+        out.push('/');
+        out.push_str(seg);
+    }
+    if out.is_empty() || is_dir {
+        out.push('/');
+    }
+    Some(out)
 }
 
 /// Reads `fs_path` once and builds the sorted listing. Blocking.
@@ -290,8 +341,11 @@ fn read_listing(root: &Root, fs_path: &Path, rel: &str, opts: &ListOpts) -> io::
             .iter()
             .filter_map(|(name, is_symlink)| {
                 let full = fs_path.join(name);
-                let meta = visible_meta(root, &full, *is_symlink, opts.follow_external_symlinks)?;
-                Some(Entry::new(rel, name, &meta, *is_symlink, overrides))
+                let (meta, canon) =
+                    visible(root, &full, *is_symlink, opts.follow_external_symlinks)?;
+                let target =
+                    canon.and_then(|c| link_target(root, &c, meta.is_dir(), opts.dotfiles));
+                Some(Entry::new(rel, name, &meta, *is_symlink, target, overrides))
             })
             .collect();
         out.sort_unstable_by(listing_order);
@@ -376,6 +430,7 @@ where
     let opts = ListOpts {
         hidden: include_hidden && s.config.dotfiles,
         follow_external_symlinks: s.config.follow_external_symlinks,
+        dotfiles: s.config.dotfiles,
         can: s.access.ops(caller),
         mimetypes: s.config.mimetypes.clone(),
     };
@@ -570,6 +625,7 @@ mod tests {
                 mtime: 1_700_000_000_000 + i as u64,
                 is_dir: i % 7 == 0,
                 is_symlink: i % 11 == 0,
+                link_target: (i % 22 == 0).then(|| format!("/t<{i}>&\"é/")),
                 hidden: false,
             })
             .collect();
@@ -641,6 +697,53 @@ mod tests {
         assert_eq!(link.len(), 5);
         assert!(visible_meta(&root, &dir.join("broken"), true, false).is_none());
         assert!(visible_meta(&root, &dir.join("broken"), true, true).is_none());
+    }
+
+    #[test]
+    fn link_target_is_root_relative() {
+        let root = Root {
+            canon: PathBuf::from("/tmp/root"),
+        };
+        let t = |p: &str, dir, dot| link_target(&root, Path::new(p), dir, dot);
+        assert_eq!(t("/tmp/root/a/b.txt", false, true), Some("/a/b.txt".into()));
+        assert_eq!(t("/tmp/root/a", true, true), Some("/a/".into()));
+        assert_eq!(t("/tmp/root", true, true), Some("/".into()));
+        assert_eq!(t("/tmp/other/a.txt", false, true), None);
+        assert_eq!(t("/tmp/root2/a.txt", false, true), None);
+        assert_eq!(t("/tmp", true, true), None);
+    }
+
+    #[test]
+    fn link_target_withholds_dot_parts_without_dotfiles() {
+        let root = Root {
+            canon: PathBuf::from("/tmp/root"),
+        };
+        let p = Path::new("/tmp/root/.secret/key.txt");
+        assert_eq!(link_target(&root, p, false, false), None);
+        assert_eq!(
+            link_target(&root, p, false, true),
+            Some("/.secret/key.txt".into())
+        );
+        let p = Path::new("/tmp/root/a/.hidden");
+        assert_eq!(link_target(&root, p, true, false), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn visible_returns_the_canonical_target_of_links_only() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("root");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("a.txt"), "hello").unwrap();
+        symlink("a.txt", dir.join("inner")).unwrap();
+        let root = Root::new(&dir).unwrap();
+
+        let (_, canon) = visible(&root, &dir.join("a.txt"), false, false).unwrap();
+        assert_eq!(canon, None);
+        let (meta, canon) = visible(&root, &dir.join("inner"), true, false).unwrap();
+        assert_eq!(meta.len(), 5);
+        assert_eq!(canon, Some(root.canon.join("a.txt")));
     }
 
     #[cfg(unix)]

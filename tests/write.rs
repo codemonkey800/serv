@@ -359,6 +359,7 @@ async fn rename_symlink_renames_the_link() {
     assert_eq!(r.status(), StatusCode::OK);
     let v: Value = r.json().await.unwrap();
     assert_eq!(v["isSymlink"], true);
+    assert_eq!(v["linkTarget"], "/target.txt");
     assert!(t.path("target.txt").is_file());
     assert!(!t.path("link").exists());
     let m = std::fs::symlink_metadata(t.path("link2")).unwrap();
