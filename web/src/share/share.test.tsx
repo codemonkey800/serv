@@ -3,6 +3,7 @@ import { flush } from 'solid-js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { info, resetInfo } from '../api/info';
 import { syncRoute } from '../app/router';
+import { setShowHidden } from '../browser/order';
 import { toastItems } from '../lib/toast';
 import { downloadCommand } from './command';
 import { copyText, downloadHref, isLoopback, qrPath, shareableUrl, ShareMenu } from './index';
@@ -272,6 +273,9 @@ describe('ShareMenu', () => {
         render(() => <ShareMenu />);
         openMenu();
         expect(screen.getByRole('menu')).toHaveTextContent('Copy command');
+        const group = screen.getByRole('group', { name: 'Copy command' });
+        expect(group).toContainElement(copyItems()[0]);
+        expect(copyItems().map((el) => el.getAttribute('aria-label'))).toEqual([null, null, null, null]);
         const items = copyItems();
         expect(items.map((el) => el.getAttribute('data-copy'))).toEqual([...KINDS]);
         expect(items.map((el) => el.textContent)).toEqual([
@@ -285,6 +289,7 @@ describe('ShareMenu', () => {
 
       it.each(KINDS)('copies the %s command, toasts, closes and refocuses', async (kind) => {
         go('/pics/2024/');
+        await loadInfo([]);
         const writeText = stubClipboard();
         render(() => <ShareMenu />);
         openMenu();
@@ -296,7 +301,7 @@ describe('ShareMenu', () => {
           downloadCommand(kind, {
             origin: location.origin,
             path: '/pics/2024/',
-            rootName: undefined,
+            rootName: 'r',
             auth: false,
             hidden: false,
           }),
@@ -328,8 +333,86 @@ describe('ShareMenu', () => {
         expect(writeText.mock.calls[0]?.[0]).toContain('-u USER');
       });
 
+      it('writes to the clipboard synchronously when info is loaded', async () => {
+        go('/pics/');
+        await loadInfo([]);
+        const writeText = stubClipboard();
+        render(() => <ShareMenu />);
+        openMenu();
+        fireEvent.click(copyItems()[0]);
+        // No await between the click and the write, so Safari still sees the user gesture.
+        expect(writeText).toHaveBeenCalledTimes(1);
+        await tick();
+        flush();
+      });
+
+      it('loads info first when it has not loaded yet', async () => {
+        go('/pics/');
+        vi.stubGlobal(
+          'fetch',
+          vi.fn(
+            async () =>
+              new Response(JSON.stringify({ ...baseInfo, auth: true, lanUrls: [] }), {
+                status: 200,
+              }),
+          ),
+        );
+        const writeText = stubClipboard();
+        render(() => <ShareMenu />);
+        openMenu();
+        fireEvent.click(copyItems()[0]);
+        await tick();
+        flush();
+        expect(writeText.mock.calls[0]?.[0]).toContain('-u USER');
+        expect(toastItems().map((t) => t.message)).toContain('Command copied');
+      });
+
+      it('toasts an error and copies nothing when info cannot load, then retries', async () => {
+        go('/pics/');
+        const fetchMock = vi.fn(async () => new Response('nope', { status: 500 }));
+        vi.stubGlobal('fetch', fetchMock);
+        const writeText = stubClipboard();
+        render(() => <ShareMenu />);
+        openMenu();
+        fireEvent.click(copyItems()[0]);
+        await tick();
+        flush();
+        expect(writeText).not.toHaveBeenCalled();
+        expect(toastItems().map((t) => t.message)).toContain('Could not copy the command');
+
+        fetchMock.mockImplementation(
+          async () =>
+            new Response(JSON.stringify({ ...baseInfo, auth: true, lanUrls: [] }), { status: 200 }),
+        );
+        openMenu();
+        fireEvent.click(copyItems()[0]);
+        await tick();
+        flush();
+        expect(writeText.mock.calls[0]?.[0]).toContain('-u USER');
+      });
+
+      it('copies a wget command with hidden files and the root name at /', async () => {
+        go('/');
+        await loadInfo([]);
+        setShowHidden(true);
+        try {
+          const writeText = stubClipboard();
+          render(() => <ShareMenu />);
+          openMenu();
+          fireEvent.click(copyItems().find((el) => el.getAttribute('data-copy') === 'wget')!);
+          await tick();
+          flush();
+          const cmd = writeText.mock.calls[0]?.[0] ?? '';
+          expect(cmd).toContain(`'${location.origin}/?raw&hidden=1'`);
+          expect(cmd).toContain(`-P 'r'`);
+        } finally {
+          setShowHidden(false);
+        }
+      });
+
       it('toasts an error when the copy fails', async () => {
         go('/pics/');
+        await loadInfo([]);
         stubClipboard(vi.fn(async (_t: string) => Promise.reject(new Error('denied'))));
         document.execCommand = vi.fn(() => false);
         render(() => <ShareMenu />);
