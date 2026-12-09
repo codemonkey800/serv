@@ -1,8 +1,9 @@
 //! The startup banner: version, root, URLs, warnings and a QR code of the LAN URL.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::io::IsTerminal;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 
 use qrcode::QrCode;
@@ -12,51 +13,81 @@ use crate::access::{Op, Ops};
 use crate::config::Config;
 use crate::prefix::PathPrefix;
 
-/// URLs the server answers on.
+/// URLs the server answers on. Each list puts IPv4 before IPv6 and holds no repeats.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Urls {
-    /// The loopback URL, when the bind address covers loopback.
-    pub local: Option<String>,
+    /// Loopback URLs, for the bound addresses that cover loopback.
+    pub local: Vec<String>,
     /// URLs reachable from other machines.
     pub lan: Vec<String>,
 }
 
-/// Non-loopback, non-link-local IPv4 addresses of this machine's interfaces.
-pub fn interface_ipv4s() -> Vec<Ipv4Addr> {
-    let mut ips: Vec<Ipv4Addr> = if_addrs::get_if_addrs()
+/// Non-loopback, non-link-local IPv4 and IPv6 addresses of this machine's interfaces, IPv4
+/// first. Link-local IPv6 needs a zone id, which a browser URL can't carry.
+pub fn interface_ips() -> Vec<IpAddr> {
+    let mut ips: Vec<IpAddr> = if_addrs::get_if_addrs()
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|i| match i.ip() {
-            IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_link_local() => Some(v4),
-            _ => None,
-        })
+        .map(|i| i.ip())
+        .filter(|ip| usable_interface_ip(*ip))
         .collect();
     ips.sort();
     ips.dedup();
     ips
 }
 
-/// Builds the URL list for a bind address and port, given the machine's interface IPs.
-pub fn urls_for(config: &Config, port: u16, ips: &[Ipv4Addr]) -> Urls {
-    let scheme = config.scheme();
-    let url = |ip: IpAddr| format!("{scheme}://{}", SocketAddr::new(ip, port));
-    let addr = config.address;
-    if addr.is_unspecified() {
-        Urls {
-            local: Some(url(IpAddr::V4(Ipv4Addr::LOCALHOST))),
-            lan: ips.iter().map(|ip| url(IpAddr::V4(*ip))).collect(),
-        }
-    } else if addr.is_loopback() {
-        Urls {
-            local: Some(url(addr)),
-            lan: Vec::new(),
-        }
-    } else {
-        Urls {
-            local: None,
-            lan: vec![url(addr)],
+/// Whether `ip` is an interface address worth listing as a network URL.
+fn usable_interface_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => !v4.is_loopback() && !v4.is_link_local(),
+        IpAddr::V6(v6) => !v6.is_loopback() && !v6.is_unicast_link_local(),
+    }
+}
+
+/// Builds the URL lists for the bound addresses `addrs` and `port`, given the machine's
+/// interface addresses `ips`.
+///
+/// `0.0.0.0` gives `127.0.0.1` (local) and each IPv4 interface address (network); `::` gives
+/// `[::1]` and each usable IPv6 interface address; a loopback address is local; any other
+/// address is network.
+pub fn urls(scheme: &str, addrs: &[IpAddr], port: u16, ips: &[IpAddr]) -> Urls {
+    let mut local: Vec<IpAddr> = Vec::new();
+    let mut lan: Vec<IpAddr> = Vec::new();
+    for &addr in addrs {
+        if addr.is_unspecified() {
+            local.push(match addr {
+                IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+            });
+            lan.extend(
+                ips.iter()
+                    .copied()
+                    .filter(|ip| ip.is_ipv4() == addr.is_ipv4() && usable_interface_ip(*ip)),
+            );
+        } else if addr.is_loopback() {
+            local.push(addr);
+        } else {
+            lan.push(addr);
         }
     }
+    let render = |mut list: Vec<IpAddr>| -> Vec<String> {
+        // Stable, so each family keeps the order it came in.
+        list.sort_by_key(|ip| ip.is_ipv6());
+        let mut seen = HashSet::new();
+        list.retain(|ip| seen.insert(*ip));
+        list.into_iter()
+            .map(|ip| format!("{scheme}://{}", SocketAddr::new(ip, port)))
+            .collect()
+    };
+    Urls {
+        local: render(local),
+        lan: render(lan),
+    }
+}
+
+/// Builds the URL lists for the bind address and port, given the machine's interface IPs.
+pub fn urls_for(config: &Config, port: u16, ips: &[IpAddr]) -> Urls {
+    urls(config.scheme(), &[config.address], port, ips)
 }
 
 /// The URL of the site root for an `origin`: the origin itself, or origin, prefix and `/`.
@@ -71,18 +102,21 @@ pub fn root_url(prefix: &PathPrefix, origin: &str) -> String {
 /// The LAN URLs for this machine, as printed in the banner and returned by the info API.
 /// With a path prefix each one ends in `{prefix}/`.
 pub fn lan_urls(config: &Config, port: u16) -> Vec<String> {
-    urls_for(config, port, &interface_ipv4s())
+    urls_for(config, port, &interface_ips())
         .lan
         .iter()
         .map(|origin| root_url(&config.path_prefix, origin))
         .collect()
 }
 
-/// The origin to open with `-o`, or to show first. Add the prefix with [`PathPrefix::url`].
+/// The origin to open with `-o`: the first local URL, else the first network one. Add the
+/// prefix with [`PathPrefix::url`].
 pub fn primary_url(config: &Config, port: u16) -> String {
     let urls = urls_for(config, port, &[]);
     urls.local
-        .or_else(|| urls.lan.into_iter().next())
+        .into_iter()
+        .chain(urls.lan)
+        .next()
         .unwrap_or_default()
 }
 
@@ -116,14 +150,14 @@ pub fn render(config: &Config, root: &Path, urls: &Urls, qr: bool) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "serv v{}", env!("CARGO_PKG_VERSION"));
     let _ = writeln!(out, "  Root:     {}", root.display());
-    if let Some(local) = &urls.local {
+    for local in &urls.local {
         let _ = writeln!(out, "  Local:    {}", root_url(prefix, local));
     }
     for lan in &urls.lan {
         let _ = writeln!(out, "  Network:  {}", root_url(prefix, lan));
     }
     if config.webdav {
-        if let Some(base) = urls.lan.first().or(urls.local.as_ref()) {
+        if let Some(base) = urls.lan.first().or(urls.local.first()) {
             let _ = writeln!(out, "  WebDAV:   {} (read-only)", prefix.url(base, "/dav/"));
         }
         if root.join("dav").exists() {
@@ -184,7 +218,7 @@ pub fn print(config: &Config, root: &Path, port: u16) {
     if config.silent {
         return;
     }
-    let urls = urls_for(config, port, &interface_ipv4s());
+    let urls = urls_for(config, port, &interface_ips());
     let qr = config.qr && std::io::stdout().is_terminal();
     print!("{}", render(config, root, &urls, qr));
 }
