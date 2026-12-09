@@ -21,7 +21,11 @@ export interface CommandOptions {
   hidden: boolean;
 }
 
-/** Wraps `s` in single quotes, writing each `'` as `'\''`. Safe in sh, bash, zsh and fish. */
+/**
+ * Wraps `s` in single quotes, writing each `'` as `'\''`. Safe in sh, bash and zsh for any `s`.
+ * fish also reads `\\` and `\'` inside single quotes as escapes, so callers must not pass a
+ * backslash: `outputName` replaces it and URLs encode it as `%5C`.
+ */
 export function shellQuote(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
 }
@@ -49,6 +53,14 @@ const FORMAT: Record<Exclude<CommandKind, 'wget'>, { format: ArchiveFormat; ext:
   'curl-tar.gz': { format: 'tar.gz', ext: '.tar.gz' },
 };
 
+/**
+ * Which URLs wget may fetch: a name that does not end in `/` and has no query (files, however
+ * they are linked), or a folder's own `?raw` listing. Query-string links to files, such as
+ * `style.css?v=2`, would save under that name. `[?]` rather than `\?` keeps the command free of
+ * backslashes.
+ */
+const ACCEPT_REGEX = '^[^?]*[^/?]$|/[?]raw(&hidden=1)?$';
+
 /** The command for `kind` that downloads the folder at `opts.path`. It never holds a password. */
 export function downloadCommand(kind: CommandKind, opts: CommandOptions): string {
   const path = opts.path.endsWith('/') ? opts.path : opts.path + '/';
@@ -66,6 +78,7 @@ export function downloadCommand(kind: CommandKind, opts: CommandOptions): string
   const user = opts.auth ? ' --user=USER --ask-password' : '';
   return (
     `wget -r -l inf -np -nH --cut-dirs=${cutDirs} -e robots=off` +
-    ` -R 'index.html?raw*' --reject-regex '/$'${user} -P ${shellQuote(name)} ${shellQuote(url)}`
+    ` -R 'index.html?raw*' --accept-regex ${shellQuote(ACCEPT_REGEX)}${user}` +
+    ` -P ${shellQuote(name)} ${shellQuote(url)}`
   );
 }

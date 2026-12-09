@@ -80,7 +80,7 @@ describe('downloadCommand: exact output', () => {
       `curl -fL -o '2024.tar.gz' 'http://192.168.1.24:8080/__serv/download?path=/photos/2024/&format=tar.gz'`,
     );
     expect(downloadCommand('wget', plain)).toBe(
-      `wget -r -l inf -np -nH --cut-dirs=2 -e robots=off -R 'index.html?raw*' --reject-regex '/$' -P '2024' 'http://192.168.1.24:8080/photos/2024/?raw'`,
+      `wget -r -l inf -np -nH --cut-dirs=2 -e robots=off -R 'index.html?raw*' --accept-regex '^[^?]*[^/?]$|/[?]raw(&hidden=1)?$' -P '2024' 'http://192.168.1.24:8080/photos/2024/?raw'`,
     );
   });
 
@@ -96,7 +96,7 @@ describe('downloadCommand: exact output', () => {
       `curl -fL -u USER -o 'it'\\''s (1) & co!.zip' 'https://example.com/files/__serv/download?path=/it%27s%20(1)%20%26%20co!/'`,
     );
     expect(downloadCommand('wget', opts)).toBe(
-      `wget -r -l inf -np -nH --cut-dirs=2 -e robots=off -R 'index.html?raw*' --reject-regex '/$' --user=USER --ask-password -P 'it'\\''s (1) & co!' 'https://example.com/files/it%27s%20(1)%20%26%20co!/?raw&hidden=1'`,
+      `wget -r -l inf -np -nH --cut-dirs=2 -e robots=off -R 'index.html?raw*' --accept-regex '^[^?]*[^/?]$|/[?]raw(&hidden=1)?$' --user=USER --ask-password -P 'it'\\''s (1) & co!' 'https://example.com/files/it%27s%20(1)%20%26%20co!/?raw&hidden=1'`,
     );
   });
 
@@ -113,13 +113,13 @@ describe('downloadCommand: exact output', () => {
       `curl -fL -o 'media.zip' 'https://example.com/files/__serv/download?path=/'`,
     );
     expect(downloadCommand('wget', opts)).toBe(
-      `wget -r -l inf -np -nH --cut-dirs=1 -e robots=off -R 'index.html?raw*' --reject-regex '/$' -P 'media' 'https://example.com/files/?raw'`,
+      `wget -r -l inf -np -nH --cut-dirs=1 -e robots=off -R 'index.html?raw*' --accept-regex '^[^?]*[^/?]$|/[?]raw(&hidden=1)?$' -P 'media' 'https://example.com/files/?raw'`,
     );
   });
 
   it('counts no directories for an unprefixed root', () => {
     expect(downloadCommand('wget', { ...plain, path: '/', rootName: 'r' })).toBe(
-      `wget -r -l inf -np -nH --cut-dirs=0 -e robots=off -R 'index.html?raw*' --reject-regex '/$' -P 'r' 'http://192.168.1.24:8080/?raw'`,
+      `wget -r -l inf -np -nH --cut-dirs=0 -e robots=off -R 'index.html?raw*' --accept-regex '^[^?]*[^/?]$|/[?]raw(&hidden=1)?$' -P 'r' 'http://192.168.1.24:8080/?raw'`,
     );
   });
 });
@@ -178,7 +178,7 @@ describe('downloadCommand: prefix', () => {
       `curl -fL -o '2024.tar' 'http://192.168.1.24:8080/files/__serv/download?path=/photos/2024/&format=tar'`,
     );
     expect(downloadCommand('wget', plain)).toBe(
-      `wget -r -l inf -np -nH --cut-dirs=3 -e robots=off -R 'index.html?raw*' --reject-regex '/$' -P '2024' 'http://192.168.1.24:8080/files/photos/2024/?raw'`,
+      `wget -r -l inf -np -nH --cut-dirs=3 -e robots=off -R 'index.html?raw*' --accept-regex '^[^?]*[^/?]$|/[?]raw(&hidden=1)?$' -P '2024' 'http://192.168.1.24:8080/files/photos/2024/?raw'`,
     );
   });
 
@@ -188,7 +188,7 @@ describe('downloadCommand: prefix', () => {
       `curl -fL -o '2024.zip' 'http://192.168.1.24:8080/a/b/__serv/download?path=/photos/2024/'`,
     );
     expect(downloadCommand('wget', plain)).toBe(
-      `wget -r -l inf -np -nH --cut-dirs=4 -e robots=off -R 'index.html?raw*' --reject-regex '/$' -P '2024' 'http://192.168.1.24:8080/a/b/photos/2024/?raw'`,
+      `wget -r -l inf -np -nH --cut-dirs=4 -e robots=off -R 'index.html?raw*' --accept-regex '^[^?]*[^/?]$|/[?]raw(&hidden=1)?$' -P '2024' 'http://192.168.1.24:8080/a/b/photos/2024/?raw'`,
     );
   });
 });
@@ -204,7 +204,7 @@ describe('downloadCommand: logins', () => {
     expect(downloadCommand('curl-tar', { ...plain, auth: true })).toContain(' -u USER ');
     expect(downloadCommand('curl-tar.gz', { ...plain, auth: true })).toContain(' -u USER ');
     expect(downloadCommand('wget', { ...plain, auth: true })).toContain(
-      " --reject-regex '/$' --user=USER --ask-password -P ",
+      " --accept-regex '^[^?]*[^/?]$|/[?]raw(&hidden=1)?$' --user=USER --ask-password -P ",
     );
   });
 
@@ -221,7 +221,7 @@ describe('downloadCommand: logins', () => {
 describe('downloadCommand: hidden files', () => {
   it('adds hidden=1 to wget only', () => {
     expect(downloadCommand('wget', { ...plain, hidden: true })).toBe(
-      `wget -r -l inf -np -nH --cut-dirs=2 -e robots=off -R 'index.html?raw*' --reject-regex '/$' -P '2024' 'http://192.168.1.24:8080/photos/2024/?raw&hidden=1'`,
+      `wget -r -l inf -np -nH --cut-dirs=2 -e robots=off -R 'index.html?raw*' --accept-regex '^[^?]*[^/?]$|/[?]raw(&hidden=1)?$' -P '2024' 'http://192.168.1.24:8080/photos/2024/?raw&hidden=1'`,
     );
     for (const kind of ['curl-zip', 'curl-tar', 'curl-tar.gz'] as const) {
       expect(downloadCommand(kind, { ...plain, hidden: true })).toBe(downloadCommand(kind, plain));
@@ -237,5 +237,23 @@ describe('downloadCommand: path normalising', () => {
         downloadCommand(kind, plain),
       );
     }
+  });
+});
+
+describe('downloadCommand: backslashes', () => {
+  it('never holds a backslash, which fish reads as an escape inside single quotes', () => {
+    setPrefixForTest('/fi\\les');
+    for (const kind of ['curl-zip', 'curl-tar', 'curl-tar.gz', 'wget'] as const) {
+      for (const hidden of [false, true]) {
+        const cmd = downloadCommand(kind, {
+          ...plain,
+          path: '/a\\b/c\\/',
+          rootName: 'r\\oot',
+          hidden,
+        });
+        expect(cmd).not.toContain('\\');
+      }
+    }
+    expect(downloadCommand('wget', { ...plain, path: '/', rootName: 'a\\b' })).toContain(`-P 'a_b'`);
   });
 });
