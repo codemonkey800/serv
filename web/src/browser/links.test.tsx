@@ -47,7 +47,7 @@ describe.each(views)('link mark in the %s view', (_name, view) => {
     expect(lt?.querySelector('svg')).not.toBeNull();
     expect(lt?.textContent).toBe('/real/file.txt');
     expect(lt?.getAttribute('title')).toBe('Link to /real/file.txt');
-    expect(lt?.querySelector('[role=img]')?.getAttribute('aria-label')).toBe('Link to /real/file.txt');
+    expect(lt?.querySelector('[role=img]')?.getAttribute('aria-label')).toBe('Symbolic link');
   });
 
   it('shows only the icon when the target is withheld', async () => {
@@ -68,6 +68,18 @@ describe.each(views)('link mark in the %s view', (_name, view) => {
     const a = c.querySelector('a');
     expect(a?.getAttribute('href')).toContain('link.txt');
     expect(a?.getAttribute('href')).not.toContain('real');
+  });
+
+  it('keeps the mark out of the name anchor so it is never clipped', async () => {
+    const c = await mount(entry(D, 'link.txt', 'text', { isSymlink: true, linkTarget: '/real/file.txt' }));
+    const a = c.querySelector('a');
+    const lt = c.querySelector('.lt');
+    expect(a?.contains(lt ?? null)).toBe(false);
+    expect(a?.textContent).toBe('link.txt');
+    if (_name === 'list') {
+      expect(lt?.previousElementSibling).toBe(a);
+      expect(a?.parentElement?.classList.contains('nml')).toBe(true);
+    }
   });
 
   it('renders a target holding markup as text', async () => {

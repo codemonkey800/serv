@@ -125,6 +125,15 @@ export function List(props: ViewProps) {
   );
 }
 
+/** The name anchor. A symlink's mark sits beside it, never inside, so the mark can't be clipped. */
+function NameLink(p: { entry: Entry }) {
+  return (
+    <a class="nm" href={p.entry.isDir ? browseUrl(p.entry.path) : viewUrl(p.entry.path)} tabindex="-1">
+      {p.entry.name}
+    </a>
+  );
+}
+
 function Row(p: { entry: Entry; index: number; top: number; selected: boolean; props: ViewProps }) {
   const h = pointerHandlers(() => p.index, p.props);
   const slot = rowSlot;
@@ -158,10 +167,12 @@ function Row(p: { entry: Entry; index: number; top: number; selected: boolean; p
         <Show
           when={slot()?.editing?.(p.entry.path) && slot()?.editor}
           fallback={
-            <a class="nm" href={p.entry.isDir ? browseUrl(p.entry.path) : viewUrl(p.entry.path)} tabindex="-1">
-              {p.entry.name}
-              <LinkTarget entry={p.entry} />
-            </a>
+            <Show when={p.entry.isSymlink} fallback={<NameLink entry={p.entry} />}>
+              <span class="nml">
+                <NameLink entry={p.entry} />
+                <LinkTarget entry={p.entry} />
+              </span>
+            </Show>
           }
         >
           {(ed) => ed()(p.entry)}

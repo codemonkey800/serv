@@ -6,14 +6,14 @@ import { Icon } from '../lib/icons';
 export function LinkTarget(props: { entry: Entry }) {
   return (
     <Show when={props.entry.isSymlink}>
-      <span class="lt" title={label(props.entry)}>
-        <span role="img" aria-label={label(props.entry)}>
+      <span class="lt" title={title(props.entry)}>
+        <span role="img" aria-label="Symbolic link">
           <Icon name="link" />
         </span>
-        <Show when={props.entry.linkTarget}>{(t) => t()}</Show>
+        <Show when={props.entry.linkTarget}>{(t) => <span class="lt-t">{t()}</span>}</Show>
       </span>
     </Show>
   );
 }
 
-const label = (e: Entry) => (e.linkTarget ? `Link to ${e.linkTarget}` : 'Symbolic link');
+const title = (e: Entry) => (e.linkTarget ? `Link to ${e.linkTarget}` : 'Symbolic link');
