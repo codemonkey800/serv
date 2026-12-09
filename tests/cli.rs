@@ -509,6 +509,73 @@ fn hash_password_skips_the_config_file() {
     assert_eq!(out.stdout, format!("{}\n", Scheme::Sha256.hash(b"hunter2")));
 }
 
+/// The helper ignores the environment: an empty credential or a bad value in an unrelated
+/// variable must not stop it.
+#[test]
+fn hash_password_ignores_the_environment() {
+    for (var, value) in [
+        ("SERV_PASSWORD", ""),
+        ("SERV_USERNAME", ""),
+        ("SERV_AUTH", ""),
+        ("SERV_PORT", "abc"),
+    ] {
+        for arg in ["--hash-password", "--hash-password=sha512"] {
+            let mut cmd = serv_bin();
+            cmd.env(var, value).arg(arg);
+            let out = run_with_deadline(cmd, b"hunter2\n");
+            assert!(
+                out.status.success(),
+                "{var}={value:?} {arg}: {}",
+                out.stderr
+            );
+            assert!(out.stdout.starts_with("sha"), "{var}: {}", out.stdout);
+        }
+    }
+}
+
+#[test]
+fn hash_password_scheme_is_case_insensitive() {
+    let out = hash_password_bin(&["--hash-password=SHA512"], b"hunter2\n");
+    assert!(out.status.success(), "{}", out.stderr);
+    assert_eq!(out.stdout, format!("{}\n", Scheme::Sha512.hash(b"hunter2")));
+}
+
+#[test]
+fn hash_password_refuses_control_characters() {
+    let out = hash_password_bin(&["--hash-password"], b"a\tb\n");
+    assert!(!out.status.success());
+    assert!(out.stderr.contains("control"), "{}", out.stderr);
+    assert_eq!(out.stdout, "");
+}
+
+/// A closed or full stdout is an error message and exit 1, not a panic.
+#[cfg(target_os = "linux")]
+#[test]
+fn hash_password_reports_a_write_error() {
+    use std::process::Stdio;
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let mut cmd = serv_bin();
+    cmd.arg("--hash-password")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(full))
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    {
+        use std::io::Write;
+        child.stdin.take().unwrap().write_all(b"hunter2\n").unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.starts_with("serv: ") && stderr.contains("cannot write the hash"),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn help_lists_hash_password() {
     let out = serv_bin().arg("--help").output().unwrap();
@@ -793,6 +860,20 @@ fn validate_auth_rejects_bad_users() {
             c.password = Some("p".into());
         });
         assert!(e.contains("--username") && e.contains("reserved"), "{e}");
+    }
+    // `--auth sha256:<hex>` is a hash with the `USER:` part missing, not the user `sha256`.
+    for name in ["sha256", "sha512", "SHA256", "Sha512"] {
+        let e = fail(&|c| c.auth = vec![format!("{name}:{HASH_A}")]);
+        assert!(
+            e.contains("--auth value 1") && e.contains("USER:") && e.contains("missing"),
+            "{e}"
+        );
+        assert!(!e.contains(HASH_A), "{e}");
+        let e = fail(&|c| {
+            c.username = Some(name.into());
+            c.password = Some("p".into());
+        });
+        assert!(e.contains("--username") && e.contains("missing"), "{e}");
     }
     let e = fail(&|c| {
         c.username = Some(String::new());

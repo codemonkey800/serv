@@ -59,7 +59,7 @@ serv has several logins, all with the same rights, and one `--write` switch toda
 | `<name>` | That one user. |
 
 - **No groups.** `users` is the only group. See [open question 5](#open-questions).
-- **Usernames** can't be empty, can't contain `:` (basic auth can't carry it), can't contain control characters (a newline would forge a line in the request log), and can't be `anyone` or `users`. Spaces are allowed. The reserved names used to be valid, so this is one of the two [compatibility exceptions](#existing-commands).
+- **Usernames** can't be empty, can't contain `:` (basic auth can't carry it), can't contain control characters (a newline would forge a line in the request log), can't be `anyone` or `users`, and can't be `sha256` or `sha512` in any case (that is a hash with its `USER:` part missing). Spaces are allowed. The reserved names used to be valid, so this is one of the two [compatibility exceptions](#existing-commands).
 
 ## Rules
 
@@ -268,7 +268,7 @@ Flags cover one shape: every user has the same rights, visitors may get read acc
 | --- | --- | --- |
 | `--auth <USER:PASS>` | Adds a user. Repeatable. `SERV_AUTH` takes one per line. `PASS` may be `sha256:<hex>` or `sha512:<hex>`. | [#11](https://github.com/codemonkey800/serv/issues/11), [#12](https://github.com/codemonkey800/serv/issues/12) |
 | `--username`, `--password` | Shorthand for one `--auth`. `--password` may be a hash too. | [#12](https://github.com/codemonkey800/serv/issues/12) |
-| `--hash-password[=SCHEME]` | Prints the hash of a password, `sha256` by default or `sha512`, and exits. Asks twice without echo on a terminal, reads one line from stdin when piped. An action like `-v`: no variable, no config key. | [#12](https://github.com/codemonkey800/serv/issues/12) |
+| `--hash-password[=SCHEME]` | Prints the hash of a password, `sha256` by default or `sha512`, and exits. Asks twice without echo on a terminal. When stdin is not a terminal it reads stdin to its end (not hidden), one line with one trailing newline allowed. Control characters are refused in both. The `SERV_*` variables are ignored. An action like `-v`: no variable, no config key. | [#12](https://github.com/codemonkey800/serv/issues/12) |
 | `--auth-file <FILE>` | Adds users from a file. | [#13](https://github.com/codemonkey800/serv/issues/13) |
 | `--allow-upload[=DIR]`, `--allow-mkdir[=DIR]`, `--allow-rename[=DIR]`, `--allow-delete[=DIR]` | Grants one write operation, everywhere or only under `DIR`. | [#14](https://github.com/codemonkey800/serv/issues/14), [#15](https://github.com/codemonkey800/serv/issues/15) |
 | `--write` | Unchanged. All four write operations everywhere. | |
