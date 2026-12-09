@@ -4,7 +4,7 @@ use axum::body::Body;
 use axum::http::header::{self, HeaderValue};
 use axum::response::Response;
 
-use crate::api::list::Listing;
+use crate::api::list::{Entry, Listing};
 use crate::fallback::escape_html;
 use crate::prefix::PathPrefix;
 use crate::safe_path::Resolved;
@@ -55,6 +55,18 @@ fn shown(text: &str) -> String {
     escape_html(&cleaned)
 }
 
+/// What follows the name of a symlink: ` -> target`, or ` (link)` when there is no target to show.
+/// Empty for any other entry. Plain text after the anchor, so it adds no link to walk.
+fn link_note(e: &Entry) -> String {
+    if !e.is_symlink {
+        return String::new();
+    }
+    match &e.link_target {
+        Some(t) => format!(" -&gt; {}", shown(t)),
+        None => " (link)".to_string(),
+    }
+}
+
 /// `YYYY-MM-DD HH:MM` in UTC, or `-` for an unknown time.
 fn modified(mtime_ms: u64) -> String {
     i64::try_from(mtime_ms)
@@ -91,15 +103,17 @@ fn html(listing: &Listing, prefix: &PathPrefix, hidden: bool) -> String {
         let when = modified(e.mtime);
         if e.is_dir {
             out.push_str(&format!(
-                "<tr><td><a href=\"{}\">{}/</a></td><td>-</td><td>{when}</td></tr>\n",
+                "<tr><td><a href=\"{}\">{}/</a>{}</td><td>-</td><td>{when}</td></tr>\n",
                 href(prefix, &e.path, query),
-                shown(&e.name)
+                shown(&e.name),
+                link_note(e)
             ));
         } else {
             out.push_str(&format!(
-                "<tr><td><a href=\"{}\">{}</a></td><td>{}</td><td>{when}</td></tr>\n",
+                "<tr><td><a href=\"{}\">{}</a>{}</td><td>{}</td><td>{when}</td></tr>\n",
                 href(prefix, &e.path, ""),
                 shown(&e.name),
+                link_note(e),
                 e.size
             ));
         }
@@ -226,6 +240,44 @@ mod tests {
         );
         assert_eq!(shown("a\nb\x1b[0m"), "a\u{FFFD}b\u{FFFD}[0m");
         assert_eq!(shown("日本語 ok"), "日本語 ok");
+    }
+
+    fn entry(is_symlink: bool, link_target: Option<&str>) -> Entry {
+        Entry {
+            name: "n".into(),
+            path: "/n".into(),
+            kind: crate::kind::Kind::Other,
+            mime: std::borrow::Cow::Borrowed("application/octet-stream"),
+            size: 0,
+            mtime: 0,
+            is_dir: false,
+            is_symlink,
+            link_target: link_target.map(str::to_string),
+            hidden: false,
+        }
+    }
+
+    #[test]
+    fn link_note_is_empty_for_a_plain_entry() {
+        assert_eq!(link_note(&entry(false, None)), "");
+    }
+
+    #[test]
+    fn link_note_shows_the_target_or_marks_the_link() {
+        assert_eq!(
+            link_note(&entry(true, Some("/real/file.txt"))),
+            " -&gt; /real/file.txt"
+        );
+        assert_eq!(link_note(&entry(true, Some("/real/"))), " -&gt; /real/");
+        assert_eq!(link_note(&entry(true, None)), " (link)");
+    }
+
+    #[test]
+    fn link_note_escapes_the_target() {
+        assert_eq!(
+            link_note(&entry(true, Some("/a<b>&\"c\nd.txt"))),
+            " -&gt; /a&lt;b&gt;&amp;&quot;c\u{FFFD}d.txt"
+        );
     }
 
     #[test]
