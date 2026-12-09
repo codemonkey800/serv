@@ -173,13 +173,13 @@ When you don't give a port, serv tries 8080 and then each port up to 8100. If yo
 
 ### File browser
 
-Folders open in a browser with list and grid views. Grid view shows thumbnails for images, and for videos when ffmpeg is available. You can sort by name, size, date or kind, filter by kind, show hidden files, and download any folder as a zip, a tar or a gzipped tar. The same menu copies a ready-to-run `curl` or `wget` command for the folder, written for POSIX shells (sh, bash, zsh and fish), with a `USER` placeholder when logins are on, so the password is asked for and never lands in your shell history. Rows are virtualized, so folders with tens of thousands of entries scroll smoothly.
+Folders open in a browser with list and grid views. Grid view shows thumbnails for images, and for videos when ffmpeg is available. You can sort by name, size, date or kind, filter by kind, show hidden files, and download any folder as a zip, a tar or a gzipped tar. The same menu copies a ready-to-run `curl` or `wget` command for the folder, written for POSIX shells (sh, bash, zsh and fish), with a `USER` placeholder when logins are on, so the password is asked for and never lands in your shell history. Rows are virtualized, so folders with tens of thousands of entries scroll smoothly. A symlink shows a link icon, and the list and grid also show where it points, as a path relative to the served folder. Paths outside the served folder are never shown.
 
 A folder's README (`README.md`, `README.markdown`, `README.mdx`, `README.txt` or `README`) shows below the listing. Markdown is rendered and sanitized like the Markdown viewer, relative links and images resolve against the folder, and the panel collapses (serv remembers the choice). Use `--no-readme` to turn it off.
 
 ![serv's file browser in list view with the dark theme, with the folder's README below the listing](docs/images/browser-list-dark.png)
 
-Clients without JavaScript get a plain listing. `?raw` on a folder URL gives a server-rendered page with ordinary links that lynx, w3m and `wget -r` can walk. `?simple` gives the names alone, one per line. Both follow the same rules as the browser: logins, `--no-dotfiles`, symlinks and `-d false`.
+Clients without JavaScript get a plain listing. `?raw` on a folder URL gives a server-rendered page with ordinary links that lynx, w3m and `wget -r` can walk. A symlink's row ends in ` -> /target`, or ` (link)` when there is no target to show. `?simple` gives the names alone, one per line. Both follow the same rules as the browser: logins, `--no-dotfiles`, symlinks and `-d false`.
 
 ```sh
 lynx 'http://127.0.0.1:8080/?raw'
