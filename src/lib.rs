@@ -4,6 +4,7 @@ pub mod access;
 pub mod api;
 pub mod archive;
 pub mod banner;
+pub mod bind;
 pub mod cli;
 pub mod config;
 pub mod config_file;
