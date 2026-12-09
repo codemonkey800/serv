@@ -606,8 +606,8 @@ fn assert_no_link_leak(fx: &Fx, res: &Raw, what: &str) {
 }
 
 /// Every read surface that can show a link, each checked for leak markers. Returns the JSON
-/// of the root listing (with `hidden=1` when `dot`) and the `?raw` page.
-async fn link_surfaces(fx: &Fx, dot: bool) -> (Value, String) {
+/// of the root listing and the `?raw` page.
+async fn link_surfaces(fx: &Fx) -> (Value, String) {
     let mut root_json = Value::Null;
     let mut raw_page = String::new();
     for (what, target, accept) in [
@@ -622,7 +622,7 @@ async fn link_surfaces(fx: &Fx, dot: bool) -> (Value, String) {
         let res = raw(fx, "GET", target, accept, b"").await;
         assert_eq!(res.status, 200, "{what}: {}", res.head);
         assert_no_link_leak(fx, &res, what);
-        if what == "list /" || what == "list / hidden" && dot {
+        if what == "list /" {
             root_json = serde_json::from_slice(&res.body).expect("listing json");
         }
         if what == "raw" {
@@ -648,7 +648,7 @@ async fn link_targets_never_name_a_path_outside_the_root() {
     let fx = fixture(|_| {}).await;
     #[cfg(unix)]
     add_target_links(&fx);
-    let (list, page) = link_surfaces(&fx, false).await;
+    let (list, page) = link_surfaces(&fx).await;
 
     for (name, target) in [
         ("in_rel", "/sub/inner.txt"),
@@ -707,7 +707,7 @@ async fn escaping_links_have_no_target_even_when_followed() {
     let fx = fixture(|c| c.follow_external_symlinks = true).await;
     #[cfg(unix)]
     add_target_links(&fx);
-    let (list, page) = link_surfaces(&fx, false).await;
+    let (list, page) = link_surfaces(&fx).await;
     for name in ["esc_file", "esc_dir", "esc.png", "esc.zip", "video.en.srt"] {
         let e = entry_of(&list, name).unwrap_or_else(|| panic!("{name} missing: {list}"));
         assert_eq!(e["isSymlink"], json!(true), "{name}");
@@ -765,6 +765,29 @@ async fn link_targets_under_dotfiles_are_withheld_without_dotfiles() {
 
 #[tokio::test]
 #[cfg_attr(windows, ignore = "the fixture creates symlinks only on Unix")]
+async fn rename_response_withholds_a_dotfile_target_without_dotfiles() {
+    let fx = fixture(|c| {
+        c.write = true;
+        c.dotfiles = false;
+    })
+    .await;
+    #[cfg(unix)]
+    add_target_links(&fx);
+    let res = post_json(
+        &fx,
+        "rename",
+        &json!({"path": "/to_dot", "newName": "to_dot2"}),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.head);
+    let v: Value = serde_json::from_slice(&res.body).expect("rename json");
+    assert_eq!(v["isSymlink"], json!(true), "{v}");
+    assert!(v.get("linkTarget").is_none(), "{v}");
+    assert!(!contains(&res.body, b".secret"), "{v}");
+}
+
+#[tokio::test]
+#[cfg_attr(windows, ignore = "the fixture creates symlinks only on Unix")]
 async fn rename_responses_never_name_a_path_outside_the_root() {
     for follow in [false, true] {
         let fx = fixture(|c| {
@@ -775,13 +798,22 @@ async fn rename_responses_never_name_a_path_outside_the_root() {
         #[cfg(unix)]
         add_target_links(&fx);
         for (path, new_name) in [("/esc_file", "renamed_esc"), ("/broken", "renamed_broken")] {
+            let what = format!("rename {path} (follow={follow})");
             let res = post_json(&fx, "rename", &json!({"path": path, "newName": new_name})).await;
-            assert_no_link_leak(&fx, &res, &format!("rename {path} (follow={follow})"));
+            assert_eq!(res.status, 200, "{what}: {}", res.head);
+            assert_no_link_leak(&fx, &res, &what);
             assert!(
                 !contains(&res.body, b"linkTarget"),
-                "rename {path} (follow={follow}): {}",
+                "{what}: {}",
                 String::from_utf8_lossy(&res.body)
             );
+            // Without the follow flag the response describes the link, not what it points
+            // at, so the outside file's size can't show.
+            if !follow {
+                let v: Value = serde_json::from_slice(&res.body).expect("rename json");
+                assert_ne!(v["size"], json!(SENTINEL.len()), "{what}: {v}");
+                assert_eq!(v["isDir"], json!(false), "{what}: {v}");
+            }
         }
         let res = post_json(
             &fx,

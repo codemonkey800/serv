@@ -54,7 +54,7 @@ field is listed here. All internal routes live under `/__serv/`; every other pat
 - `kind` is one of `directory`, `image`, `video`, `audio`, `pdf`, `markdown`, `code`, `text`,
   `csv`, `json`, `font`, `archive`, `html`, `other`.
 - `size` is 0 for folders. `hidden` is true for dotfiles.
-- `linkTarget` is present only on a symlink that resolves inside the root. It is the root-relative path of the final target, with a trailing `/` for a folder (`/` for the root itself), and not URL-encoded. It is omitted, never `null`, on every other entry, on a link leaving the root (listed only with `--follow-external-symlinks`), when the target is not valid UTF-8, when the target path has a dotfile part and `--no-dotfiles` is set, and on a broken link in a write response. Paths outside the root are never shown. Example: `{ "name": "latest", "path": "/pics/latest", "isSymlink": true, "linkTarget": "/pics/2025/", ... }`.
+- `linkTarget` is present only on a symlink that resolves inside the root. It is the root-relative path of the final target, with a trailing `/` for a folder (`/` for the root itself), and not URL-encoded. It is omitted, never `null`, on every other entry, on a link leaving the root (listed only with `--follow-external-symlinks`), when the target is not valid UTF-8, when the target path has a dotfile part and `--no-dotfiles` is set, on a broken link in a write response, and in every write response when directory listings are off (`-d false`). A write response for a link leaving the root also describes the link itself, not the outside target. Paths outside the root are never shown. Example: `{ "name": "latest", "path": "/pics/latest", "isSymlink": true, "linkTarget": "/pics/2025/", ... }`.
 
 ### Listing
 

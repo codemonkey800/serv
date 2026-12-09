@@ -54,6 +54,11 @@ pub struct Ctx {
     pub root: std::sync::Arc<Root>,
     /// False with `--no-dotfiles`: dotfile names and parents are refused.
     pub dotfiles: bool,
+    /// False with `-d false`: a response never names another path, so no `linkTarget`.
+    pub show_dir: bool,
+    /// `--follow-external-symlinks`: a link leaving the root reports its target's metadata,
+    /// as a listing does. The target is still never named.
+    pub follow_external: bool,
     pub mimetypes: Option<PathBuf>,
 }
 
@@ -87,19 +92,24 @@ impl Ctx {
     fn entry(&self, dir_rel: &str, name: &str, path: &Path) -> WriteResult<Entry> {
         let lmeta = fs::symlink_metadata(path)?;
         let is_symlink = lmeta.file_type().is_symlink();
-        let meta = if is_symlink {
-            fs::metadata(path).unwrap_or(lmeta)
-        } else {
-            lmeta
-        };
-        // A broken link, or one that can't be shown, gets no target.
-        let target = if is_symlink {
-            fs::canonicalize(path)
-                .ok()
-                .and_then(|c| link_target(&self.root, &c, meta.is_dir(), self.dotfiles))
+        // Resolve a link once: a broken link or loop has no canonical path. Its metadata
+        // follows the link only where a listing would, so an outside target's size, mtime
+        // and type never reach the response.
+        let canon = if is_symlink {
+            fs::canonicalize(path).ok()
         } else {
             None
         };
+        let meta = match &canon {
+            Some(c) if self.follow_external || c.starts_with(&self.root.canon) => {
+                fs::metadata(path).unwrap_or(lmeta)
+            }
+            _ => lmeta,
+        };
+        // A broken link, or one that can't be shown, gets no target.
+        let target = canon
+            .filter(|_| self.show_dir)
+            .and_then(|c| link_target(&self.root, &c, meta.is_dir(), self.dotfiles));
         let overrides = self.mimetypes.as_deref().map(mime::load_overrides);
         Ok(Entry::new(
             dir_rel,

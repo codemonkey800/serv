@@ -366,6 +366,23 @@ async fn rename_symlink_renames_the_link() {
     assert!(m.file_type().is_symlink());
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn rename_symlink_has_no_target_with_listings_off() {
+    let t = spawn(|c| {
+        c.write = true;
+        c.show_dir = false;
+    })
+    .await;
+    t.write("target.txt", b"t");
+    std::os::unix::fs::symlink(t.path("target.txt"), t.path("link")).unwrap();
+    let r = post(&t, "rename", json!({"path": "/link", "newName": "link2"})).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["isSymlink"], true);
+    assert!(v.get("linkTarget").is_none(), "{v}");
+}
+
 // ---- delete ----
 
 #[tokio::test]
