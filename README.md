@@ -167,7 +167,7 @@ curl 'http://127.0.0.1:8080/?simple'         # list a folder from the shell
   <img src="docs/images/terminal.png" alt="serv's startup banner with local and network URLs and a QR code" width="560">
 </p>
 
-When you don't give a port, serv tries 8080 and then each port up to 8100. If you do give one and it's busy, serv exits with an error. The banner lists the local and network URLs, with a QR code for the first network URL so you can open it on your phone.
+When you don't give a port, serv tries 8080 and then each port up to 8100. If you do give one and it's busy, serv exits with an error. The banner lists a URL for every address serv listens on, IPv4 first, then IPv6. The QR code is for the first network URL, so you can open it on your phone.
 
 ## Features
 
@@ -258,7 +258,7 @@ Write mode is built to be safe by default:
 - **Atomic uploads.** Uploads stream to a temp file and move into place only when complete.
 - **Cross-site protection.** Write requests need an `X-Serv-Write: 1` header, which a form or link on another site can't send. When the browser sends `Origin`, it must match the host.
 - **DNS rebinding protection.** Without auth, writes only work through an IP address, `localhost` or `*.localhost`.
-- **Auth on the network.** `--write` or any `--allow-*` flag on a non-loopback address won't start without a login: `--auth`, or `--username` and `--password`. The default address is `0.0.0.0`, so either add auth or bind with `-a 127.0.0.1`. `--unsafe-open-write` skips this check. Use it only on a network you trust.
+- **Auth on the network.** `--write` or any `--allow-*` flag on a non-loopback address won't start without a login: `--auth`, or `--username` and `--password`. The default addresses are every interface over IPv4 and IPv6 (`0.0.0.0` and `::`), so either add auth or bind with `-a 127.0.0.1`. `--unsafe-open-write` skips this check. Use it only on a network you trust.
 - **No silent overwrites.** Rename never replaces an existing name. Uploads ask before they overwrite, and can keep both files under a numbered name such as `photo (1).jpg`.
 - **Size limits.** `--max-upload` caps the size of each upload.
 
@@ -371,6 +371,7 @@ With `--path-prefix /files`, every URL above lives under that prefix (`/files/a/
 
 ```sh
 serv -a 127.0.0.1 -p 3000 dist                        # loopback only, port 3000
+serv -a 127.0.0.1 -a ::1 dist                         # loopback only, IPv4 and IPv6
 serv -P http://localhost:5000 .                       # proxy anything that isn't a file
 serv --write --username me --password secret ~/share  # write mode on the LAN, with auth
 serv -S -C cert.pem -K key.pem .                      # HTTPS
@@ -389,7 +390,7 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | --------------------------------- | ------------ | -------- |
 | `[path]`                          | Folder to serve. Default `./public` if it exists, else `.` | `SERV_PATH` |
 | `-p`, `--port <PORT>`             | Port. `0` picks a free one | `SERV_PORT` |
-| `-a`, `--address <IP>`            | Address to bind. Default `0.0.0.0` | `SERV_ADDRESS` |
+| `-a`, `--address <ADDR>`          | Address to bind. Repeat it, or separate addresses with commas, to listen on several. Default `0.0.0.0` and `::`, every interface over IPv4 and IPv6 | `SERV_ADDRESS` |
 | `-d <BOOL>`                       | Show folder listings. Default `true` | `SERV_SHOW_DIR` |
 | `-i <BOOL>`                       | Serve `index.html` for folders. Default `true` | `SERV_INDEX` |
 | `-g`, `--gzip`                    | Serve a `.gz` sibling when the client accepts gzip | `SERV_GZIP` |
@@ -433,6 +434,8 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `-v`, `--version`                 | Print the version |  |
 | `-h`, `--help`                    | Print help |  |
 
+`::` is IPv6 only on every OS, so to get both families list both, as the default does. On a host without IPv6 the default runs on IPv4 alone. An address you list yourself that can't bind is an error.
+
 #### Environment variables
 
 Every flag except `-v`, `-h` and `--hash-password` also reads a variable. The name is `SERV_` plus the flag name in capitals, with `-` as `_`. `--follow-external-symlinks` is `SERV_FOLLOW_EXTERNAL_SYMLINKS`. A short-only flag uses its field name, as the table shows.
@@ -444,6 +447,7 @@ Every flag except `-v`, `-h` and `--hash-password` also reads a variable. The na
 | `-d` and `-i` | A boolean | `SERV_SHOW_DIR=false` |
 | Optional value | A boolean, or the value. `true` is the bare flag | `SERV_SPA=true`, `SERV_SPA=app.html` |
 | `--auth` | One `USER:PASS` per line | `SERV_AUTH=$'alice:pw1\nbob:pw2'` |
+| `--address` | Comma-separated | `SERV_ADDRESS=127.0.0.1,::1` |
 
 - **Booleans.** `true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off`, `y`, `n`, `t` and `f`, in any case. Anything else stops serv with an error.
 - **Empty is unset.** `SERV_PORT=` is the same as no variable at all. The one exception is `SERV_USERNAME`, `SERV_PASSWORD` and `SERV_AUTH`: when one is set but empty (and its flag isn't given), serv stops with an error instead of starting without auth. Unset it or give it a value.
@@ -485,7 +489,8 @@ The key is the flag's name without the dashes in front, so `--no-dotfiles` is `n
 | `port`, `cache` | An integer | `port = 3000` |
 | Optional value (`cors`, `open`, `spa`, `robots`) | A boolean, or a string. `true` is the bare flag | `spa = "app.html"` |
 | `max-upload` | An integer (bytes), or a string | `max-upload = "500M"` |
-| Everything else | A string | `address = "127.0.0.1"` |
+| Everything else | A string | `path-prefix = "/files"` |
+| `address` | A string, or a list of strings | `address = ["127.0.0.1", "::1"]` |
 | `auth` | A list of strings | `auth = ["alice:pw1"]` |
 
 - **Precedence.** A flag beats its variable, a variable beats the file, and the file beats the default. A switch the file turns on can be turned off with its variable (`SERV_WRITE=false`), but not from the command line.
@@ -621,7 +626,7 @@ Things to know:
 
 serv is built for your own machine and your local network. Keep these in mind before you share it more widely:
 
-- **It listens on every interface by default.** The default address is `0.0.0.0`, so anyone on your network can browse the folder. Use `-a 127.0.0.1` to keep it local.
+- **It listens on every interface by default.** The default addresses are `0.0.0.0` and `::`, every interface over IPv4 and IPv6, so anyone on your network can browse the folder. Use `-a 127.0.0.1` to keep it local.
 - **It isn't hardened for the public internet.** If you expose it, put it behind a reverse proxy with TLS and turn on basic auth. To serve it at a subpath, see [Behind a reverse proxy](#behind-a-reverse-proxy).
 - **Every login has the same rights.** You can add several users, but there are no per-user or per-folder permissions yet.
 - **A password given as a flag is visible in the process list.** `--auth` and `--password` show up in `ps` for anyone on the machine. Prefer `SERV_AUTH` or `SERV_PASSWORD` where you can, or give a [hash](#logins) instead of the password.
