@@ -268,7 +268,7 @@ Flags cover one shape: every user has the same rights, visitors may get read acc
 | --- | --- | --- |
 | `--auth <USER:PASS>` | Adds a user. Repeatable. `SERV_AUTH` takes one per line. `PASS` may be `sha256:<hex>` or `sha512:<hex>`. | [#11](https://github.com/codemonkey800/serv/issues/11), [#12](https://github.com/codemonkey800/serv/issues/12) |
 | `--username`, `--password` | Shorthand for one `--auth`. `--password` may be a hash too. | [#12](https://github.com/codemonkey800/serv/issues/12) |
-| `--hash-password[=SCHEME]` | Prints the hash of a password, `sha256` by default or `sha512`, and exits. Asks without echo on a terminal, reads stdin when piped. An action like `-v`: no variable, no config key. | [#12](https://github.com/codemonkey800/serv/issues/12) |
+| `--hash-password[=SCHEME]` | Prints the hash of a password, `sha256` by default or `sha512`, and exits. Asks twice without echo on a terminal, reads one line from stdin when piped. An action like `-v`: no variable, no config key. | [#12](https://github.com/codemonkey800/serv/issues/12) |
 | `--auth-file <FILE>` | Adds users from a file. | [#13](https://github.com/codemonkey800/serv/issues/13) |
 | `--allow-upload[=DIR]`, `--allow-mkdir[=DIR]`, `--allow-rename[=DIR]`, `--allow-delete[=DIR]` | Grants one write operation, everywhere or only under `DIR`. | [#14](https://github.com/codemonkey800/serv/issues/14), [#15](https://github.com/codemonkey800/serv/issues/15) |
 | `--write` | Unchanged. All four write operations everywhere. | |
@@ -319,7 +319,7 @@ The two commands without users grant `anyone` a write operation, so off loopback
 
 ## Config file
 
-The config file ([#33](https://github.com/codemonkey800/serv/issues/33)) can write any rule. It is a TOML file, loaded with `--config FILE` or `SERV_CONFIG`. It is built so far as keys for every flag and the `[[user]]` list. The `[[access]]` rules below are the design for [#16](https://github.com/codemonkey800/serv/issues/16): until it ships, `access` is an unknown key and stops serv, so a rule is never ignored silently. Passwords in the file can be plain text or `sha256:` and `sha512:` hashes ([#12](https://github.com/codemonkey800/serv/issues/12)), so the `sha256:...` values below work today. The README's [Config file](../README.md#config-file) section covers what works today.
+The config file ([#33](https://github.com/codemonkey800/serv/issues/33)) can write any rule. It is a TOML file, loaded with `--config FILE` or `SERV_CONFIG`. It is built so far as keys for every flag and the `[[user]]` list. The `[[access]]` rules below are the design for [#16](https://github.com/codemonkey800/serv/issues/16): until it ships, `access` is an unknown key and stops serv, so a rule is never ignored silently. Passwords in the file can be plain text or `sha256:` and `sha512:` hashes ([#12](https://github.com/codemonkey800/serv/issues/12)), so the `sha256:...` values below, where `...` stands for the hex digits, are a form that works today (the `[[access]]` rules around them don't). The README's [Config file](../README.md#config-file) section covers what works today.
 
 ```toml
 [[user]]
