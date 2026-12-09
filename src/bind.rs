@@ -57,7 +57,7 @@ impl FromStr for BindAddr {
     type Err = AddrParseError;
 
     fn from_str(s: &str) -> Result<BindAddr, AddrParseError> {
-        s.parse::<IpAddr>().map(BindAddr::Ip)
+        s.trim().parse::<IpAddr>().map(BindAddr::Ip)
     }
 }
 
@@ -204,6 +204,12 @@ mod tests {
         assert_eq!(a, BindAddr::Ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
         assert_eq!(a.to_string(), "::1");
         assert_eq!(addr("2001:db8::1").to_string(), "2001:db8::1");
+    }
+
+    #[test]
+    fn trims_whitespace_around_an_address() {
+        assert_eq!(addr(" ::1"), BindAddr::from(Ipv6Addr::LOCALHOST));
+        assert_eq!(addr("127.0.0.1 "), BindAddr::from(Ipv4Addr::LOCALHOST));
     }
 
     #[test]
