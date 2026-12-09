@@ -10,6 +10,7 @@ use axum_server::tls_rustls::RustlsConfig;
 use socket2::SockRef;
 use tokio::net::{TcpListener, TcpSocket};
 
+use crate::bind::BindAddr;
 use crate::config::{AUTO_PORT_END, AUTO_PORT_START, Config};
 
 /// Why [`bind`] or [`bind_first_free`] failed.
@@ -76,6 +77,11 @@ fn bind_all(addrs: &[IpAddr], port: u16) -> Result<Vec<TcpListener>, BindError> 
     Ok(listeners)
 }
 
+/// The IP addresses of `config.address`.
+fn config_ips(config: &Config) -> Vec<IpAddr> {
+    config.address.iter().filter_map(BindAddr::ip).collect()
+}
+
 /// Most times `-p 0` picks a new ephemeral port when a later address has it taken.
 const EPHEMERAL_ATTEMPTS: usize = 16;
 
@@ -83,7 +89,7 @@ const EPHEMERAL_ATTEMPTS: usize = 16;
 /// ephemeral port (retrying if a later address has it taken); no port walks
 /// 8080..=8100 for the first one free on every address.
 pub async fn bind(config: &Config) -> Result<Vec<TcpListener>, BindError> {
-    let addrs = [config.address];
+    let addrs = config_ips(config);
     match config.port {
         Some(0) => {
             let mut last = None;
@@ -109,7 +115,7 @@ pub async fn bind_first_free(
     start: u16,
     end: u16,
 ) -> Result<Vec<TcpListener>, BindError> {
-    let addrs = [config.address];
+    let addrs = config_ips(config);
     for port in start..=end {
         match bind_all(&addrs, port) {
             Ok(listeners) => return Ok(listeners),

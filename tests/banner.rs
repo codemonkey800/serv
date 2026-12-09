@@ -7,7 +7,7 @@ use serv::prefix::PathPrefix;
 
 fn cfg() -> Config {
     let mut c = Config::for_root(".");
-    c.address = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    c.address = vec![Ipv4Addr::UNSPECIFIED.into()];
     c
 }
 
@@ -29,7 +29,7 @@ fn urls_for_unspecified_lists_loopback_and_lan() {
 #[test]
 fn urls_for_loopback_has_no_lan() {
     let mut c = cfg();
-    c.address = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    c.address = vec![Ipv4Addr::LOCALHOST.into()];
     let u = urls_for(&c, 9000, &LAN);
     assert_eq!(u.local, vec!["http://127.0.0.1:9000"]);
     assert!(u.lan.is_empty());
@@ -38,12 +38,12 @@ fn urls_for_loopback_has_no_lan() {
 #[test]
 fn urls_for_specific_address_and_tls() {
     let mut c = cfg();
-    c.address = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5));
+    c.address = vec![Ipv4Addr::new(192, 168, 1, 5).into()];
     c.tls = true;
     let u = urls_for(&c, 443, &LAN);
     assert!(u.local.is_empty());
     assert_eq!(u.lan, vec!["https://192.168.1.5:443"]);
-    c.address = "::1".parse().unwrap();
+    c.address = vec!["::1".parse().unwrap()];
     assert_eq!(urls_for(&c, 8443, &[]).local, vec!["https://[::1]:8443"]);
 }
 
@@ -170,7 +170,7 @@ fn render_webdav_line_and_warning() {
     );
 
     // Loopback only: the local URL stands in for the missing LAN one.
-    c.address = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    c.address = vec![Ipv4Addr::LOCALHOST.into()];
     let urls = urls_for(&c, 8080, &LAN);
     let out = render(&c, root.path(), &urls, false);
     assert!(
@@ -273,7 +273,7 @@ fn render_under_a_prefix_puts_webdav_under_it() {
     assert!(!out.contains('!'), "{out}");
 
     // Loopback only: the local URL stands in.
-    c.address = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    c.address = vec![Ipv4Addr::LOCALHOST.into()];
     let urls = urls_for(&c, 8080, &LAN);
     let out = render(&c, root.path(), &urls, false);
     assert!(

@@ -14,7 +14,6 @@
 
 use std::fmt;
 use std::fs;
-use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use serde::de::{self, IgnoredAny, Visitor};
@@ -22,6 +21,7 @@ use serde::{Deserialize, Deserializer};
 use thiserror::Error;
 
 use crate::access::User;
+use crate::bind::Addresses;
 use crate::cli::Cli;
 use crate::prefix::PathPrefix;
 
@@ -83,7 +83,7 @@ macro_rules! keys {
 keys! {
     path: FilePath,
     port: u16,
-    address: IpAddr,
+    address: Addresses,
     show_dir: bool,
     index: bool,
     gzip: bool,
@@ -302,7 +302,7 @@ impl<'de> Deserialize<'de> for Size {
 impl Rebase for bool {}
 impl Rebase for u16 {}
 impl Rebase for i64 {}
-impl Rebase for IpAddr {}
+impl Rebase for Addresses {}
 impl Rebase for String {}
 impl Rebase for PathPrefix {}
 impl Rebase for Flexible {}
@@ -512,7 +512,10 @@ mod tests {
             "#);
         assert_eq!(f.path.map(|p| p.0), Some(PathBuf::from("public")));
         assert_eq!(f.port, Some(9000));
-        assert_eq!(f.address, Some("127.0.0.1".parse().unwrap()));
+        assert_eq!(
+            f.address,
+            Some(Addresses(vec!["127.0.0.1".parse().unwrap()]))
+        );
         assert_eq!(f.show_dir, Some(false));
         assert_eq!(f.index, Some(false));
         assert_eq!(f.gzip, Some(true));

@@ -23,12 +23,10 @@ pub async fn spawn(f: impl FnOnce(&mut Config)) -> TestServer {
     f(&mut config);
     config.validate().expect("test config must validate");
     let scheme = config.scheme();
-    let listener = tokio::net::TcpListener::bind((config.address, 0))
-        .await
-        .expect("bind 127.0.0.1:0");
-    let addr = listener.local_addr().expect("local addr");
+    let listeners = serv::server::bind(&config).await.expect("bind 127.0.0.1:0");
+    let addr = listeners[0].local_addr().expect("local addr");
     tokio::spawn(async move {
-        if let Err(e) = serv::serve(listener, config).await {
+        if let Err(e) = serv::serve_all(listeners, config).await {
             eprintln!("test server exited: {e:#}");
         }
     });

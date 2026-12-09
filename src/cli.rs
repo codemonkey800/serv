@@ -13,7 +13,6 @@
 
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::net::IpAddr;
 use std::path::PathBuf;
 
 use clap::builder::{BoolishValueParser, Resettable};
@@ -22,6 +21,7 @@ use clap::parser::ValueSource;
 use clap::{Arg, ArgAction, ArgMatches, Command, CommandFactory, FromArgMatches, Parser};
 
 use crate::access::{Scheme, User};
+use crate::bind::BindAddr;
 use crate::config_file::{self, LoadError};
 use crate::prefix::PathPrefix;
 
@@ -42,9 +42,16 @@ pub struct Cli {
     #[arg(short = 'p', long, env = "SERV_PORT")]
     pub port: Option<u16>,
 
-    /// Address to bind.
-    #[arg(short = 'a', long, env = "SERV_ADDRESS", default_value = "0.0.0.0")]
-    pub address: IpAddr,
+    /// Address to bind. Repeat it, or separate addresses with commas, to listen on several.
+    #[arg(
+        short = 'a',
+        long,
+        value_name = "ADDR",
+        value_delimiter = ',',
+        env = "SERV_ADDRESS",
+        default_value = "0.0.0.0"
+    )]
+    pub address: Vec<BindAddr>,
 
     /// Show directory listings.
     #[arg(short = 'd', value_name = "BOOL", env = "SERV_SHOW_DIR", default_value_t = true, action = ArgAction::Set, value_parser = BoolishValueParser::new())]

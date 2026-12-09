@@ -10,6 +10,7 @@ use qrcode::QrCode;
 use qrcode::render::unicode::Dense1x2;
 
 use crate::access::{Op, Ops};
+use crate::bind::BindAddr;
 use crate::config::Config;
 use crate::prefix::PathPrefix;
 
@@ -87,7 +88,8 @@ pub fn urls(scheme: &str, addrs: &[IpAddr], port: u16, ips: &[IpAddr]) -> Urls {
 
 /// Builds the URL lists for the bind address and port, given the machine's interface IPs.
 pub fn urls_for(config: &Config, port: u16, ips: &[IpAddr]) -> Urls {
-    urls(config.scheme(), &[config.address], port, ips)
+    let addrs: Vec<IpAddr> = config.address.iter().filter_map(BindAddr::ip).collect();
+    urls(config.scheme(), &addrs, port, ips)
 }
 
 /// The URL of the site root for an `origin`: the origin itself, or origin, prefix and `/`.
