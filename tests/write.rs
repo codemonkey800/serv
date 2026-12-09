@@ -911,15 +911,21 @@ async fn rename_numbering_table() {
     t.write("Makefile", b"x");
     t.write("sub/x.txt", b"x");
     t.write("trip/IMG.HEIC", b"x");
+    // Win32 drops a trailing dot from a file name, so `odd.` can't be a fixture there. The
+    // `numbered_names` unit test covers it.
+    #[cfg(not(windows))]
     t.write("odd.", b"x");
-    for (name, path) in [
+    #[allow(unused_mut)]
+    let mut cases = vec![
         ("a.tar.gz", "/a.tar (1).gz"),
         (".env", "/.env (1)"),
         ("Makefile", "/Makefile (1)"),
         ("sub/x.txt", "/sub/x (1).txt"),
         ("trip/IMG.HEIC", "/trip/IMG (1).HEIC"),
-        ("odd.", "/odd (1)."),
-    ] {
+    ];
+    #[cfg(not(windows))]
+    cases.push(("odd.", "/odd (1)."));
+    for (name, path) in cases {
         let enc = name.replace('/', "%2F");
         let (s, v) = upload_json(&t, &format!("path=/&name={enc}&onConflict=rename"), b"n").await;
         assert_eq!(s, StatusCode::OK, "{name}");
