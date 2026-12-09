@@ -434,7 +434,7 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `-v`, `--version`                 | Print the version |  |
 | `-h`, `--help`                    | Print help |  |
 
-`::` is IPv6 only on every OS, so to get both families list both, as the default does. On a host without IPv6 the default runs on IPv4 alone. An address you list yourself that can't bind is an error.
+`::` is IPv6 only on every OS, so to get both families list both, as the default does. On a host without IPv6 the default runs on IPv4 alone. An address you list yourself that can't bind is an error. The default `::` can be reachable from outside your network if the machine has a global IPv6 address and no inbound firewall; `-a 0.0.0.0` gives IPv4 only.
 
 #### Environment variables
 
@@ -626,7 +626,7 @@ Things to know:
 
 serv is built for your own machine and your local network. Keep these in mind before you share it more widely:
 
-- **It listens on every interface by default.** The default addresses are `0.0.0.0` and `::`, every interface over IPv4 and IPv6, so anyone on your network can browse the folder. Use `-a 127.0.0.1` to keep it local.
+- **It listens on every interface by default.** The default addresses are `0.0.0.0` and `::`, every interface over IPv4 and IPv6, so anyone on your network can browse the folder. A machine with a global IPv6 address and no inbound IPv6 firewall may also be reachable from the internet. `-a 0.0.0.0` gives IPv4 only; `-a 127.0.0.1` keeps it local.
 - **It isn't hardened for the public internet.** If you expose it, put it behind a reverse proxy with TLS and turn on basic auth. To serve it at a subpath, see [Behind a reverse proxy](#behind-a-reverse-proxy).
 - **Every login has the same rights.** You can add several users, but there are no per-user or per-folder permissions yet.
 - **A password given as a flag is visible in the process list.** `--auth` and `--password` show up in `ps` for anyone on the machine. Prefer `SERV_AUTH` or `SERV_PASSWORD` where you can, or give a [hash](#logins) instead of the password.

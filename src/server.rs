@@ -1,7 +1,7 @@
 //! Binding and serving, plain and TLS.
 
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
 use anyhow::{Context, Result};
 use axum::Router;
@@ -16,13 +16,13 @@ use crate::config::{AUTO_PORT_END, AUTO_PORT_START, Config};
 /// Why [`bind`] or [`bind_first_free`] failed.
 #[derive(Debug, thiserror::Error)]
 pub enum BindError {
-    #[error("cannot listen on {addr}: {source}")]
+    #[error("cannot listen on {addr}")]
     Listen {
         addr: SocketAddr,
         #[source]
         source: io::Error,
     },
-    #[error("cannot listen on {addresses}: no free port in {start}..={end}")]
+    #[error("no free port in {start}..={end} on {addresses}")]
     NoFreePort {
         addresses: String,
         start: u16,
@@ -63,15 +63,41 @@ fn listen(addr: SocketAddr) -> io::Result<TcpListener> {
 ///
 /// With `best_effort_v6`, an IPv6 address that fails with anything but `AddrInUse`
 /// is skipped (a host without IPv6), as long as another listener is already bound.
+/// So is `::` when IPv6 is unusable (see [`ipv6_usable`]), since binding it can
+/// succeed on a host with IPv6 disabled by sysctl.
 fn bind_all(
     addrs: &[IpAddr],
     port: u16,
     best_effort_v6: bool,
 ) -> Result<Vec<TcpListener>, BindError> {
+    bind_all_with(addrs, port, best_effort_v6, ipv6_usable)
+}
+
+/// Whether IPv6 works on this host: `[::1]` can be listened on. Binding `::` alone
+/// proves nothing, it succeeds with `net.ipv6.conf.all.disable_ipv6=1`.
+fn ipv6_usable() -> bool {
+    listen(SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 0)).is_ok()
+}
+
+/// [`bind_all`] with the IPv6 probe passed in, so tests can fake a host without IPv6.
+fn bind_all_with(
+    addrs: &[IpAddr],
+    port: u16,
+    best_effort_v6: bool,
+    v6_usable: impl Fn() -> bool,
+) -> Result<Vec<TcpListener>, BindError> {
     let mut listeners: Vec<TcpListener> = Vec::with_capacity(addrs.len());
     let mut port = port;
     for &ip in addrs {
         let addr = SocketAddr::new(ip, port);
+        if best_effort_v6
+            && ip == IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+            && !listeners.is_empty()
+            && !v6_usable()
+        {
+            tracing::debug!("skipping {addr}: IPv6 is not usable on this host");
+            continue;
+        }
         let listener = match listen(addr) {
             Ok(listener) => listener,
             Err(source)
@@ -168,6 +194,19 @@ pub async fn serve_plain(
     Ok(())
 }
 
+/// Reads the `-C`/`-K` PEM files once, so several listeners can share the result.
+pub async fn load_tls(config: &Config) -> Result<RustlsConfig> {
+    RustlsConfig::from_pem_file(&config.cert, &config.key)
+        .await
+        .with_context(|| {
+            format!(
+                "cannot load TLS cert {} and key {}",
+                config.cert.display(),
+                config.key.display()
+            )
+        })
+}
+
 /// Serves HTTPS with the `-C`/`-K` PEM files until `shutdown` resolves, then drains
 /// connections like [`serve_plain`].
 pub async fn serve_tls(
@@ -176,15 +215,17 @@ pub async fn serve_tls(
     config: &Config,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
-    let tls = RustlsConfig::from_pem_file(&config.cert, &config.key)
-        .await
-        .with_context(|| {
-            format!(
-                "cannot load TLS cert {} and key {}",
-                config.cert.display(),
-                config.key.display()
-            )
-        })?;
+    let tls = load_tls(config).await?;
+    serve_tls_with(listener, app, tls, shutdown).await
+}
+
+/// [`serve_tls`] with the certificate already loaded.
+pub async fn serve_tls_with(
+    listener: TcpListener,
+    app: Router,
+    tls: RustlsConfig,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<()> {
     let handle = Handle::new();
     let on_shutdown = handle.clone();
     tokio::spawn(async move {
@@ -272,6 +313,35 @@ mod tests {
 
         let err = bind_all(&[V4_LO, V6_UNOWNED], 0, false).unwrap_err();
         assert!(err.to_string().contains("2001:db8::1"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn best_effort_skips_wildcard_v6_when_the_probe_fails() {
+        let ls = bind_all_with(&[V4_LO, V6_ALL], 0, true, || false).unwrap();
+        assert_eq!(ls.len(), 1);
+        assert!(ls[0].local_addr().unwrap().is_ipv4());
+    }
+
+    #[tokio::test]
+    async fn best_effort_keeps_wildcard_v6_when_the_probe_passes() {
+        if !have_ipv6() {
+            return;
+        }
+        let ls = bind_all_with(&[V4_LO, V6_ALL], 0, true, || true).unwrap();
+        assert_eq!(ls.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn probe_is_ignored_unless_best_effort_or_a_listener_exists() {
+        if !have_ipv6() {
+            return;
+        }
+        // An address the user listed: no skipping, whatever the probe says.
+        let ls = bind_all_with(&[V4_LO, V6_ALL], 0, false, || false).unwrap();
+        assert_eq!(ls.len(), 2);
+        // `::` alone: never skipped, the process needs one listener.
+        let ls = bind_all_with(&[V6_ALL], 0, true, || false).unwrap();
+        assert_eq!(ls.len(), 1);
     }
 
     #[tokio::test]
