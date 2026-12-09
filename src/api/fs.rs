@@ -17,7 +17,7 @@ use tokio::io::AsyncWriteExt;
 use super::search::{raw_params, raw_path};
 use crate::access::{Caller, Op, Ops};
 use crate::state::AppState;
-use crate::write::{self, Ctx, PartGuard, WriteError, WriteResult};
+use crate::write::{self, Ctx, OnConflict, PartGuard, WriteError, WriteResult};
 
 /// The largest JSON body the mkdir, rename and delete routes accept.
 const MAX_JSON_BODY: usize = 64 * 1024;
@@ -31,17 +31,37 @@ pub async fn upload(State(s): State<AppState>, req: Request) -> Response {
     let mut path = String::from("/");
     let mut name = None;
     let mut overwrite = false;
+    let mut on_conflict = None;
+    let mut bad_on_conflict = false;
     for (key, raw) in raw_params(req.uri().query()) {
         match key.as_str() {
             "path" => path = raw_path(raw),
             "name" => name = decode_value(raw),
             "overwrite" => overwrite = raw == "1",
+            "onConflict" => {
+                on_conflict = match raw {
+                    "fail" => Some(OnConflict::Fail),
+                    "overwrite" => Some(OnConflict::Overwrite),
+                    "rename" => Some(OnConflict::Rename),
+                    _ => None,
+                };
+                bad_on_conflict = on_conflict.is_none();
+            }
             _ => {}
         }
+    }
+    if bad_on_conflict {
+        return bad_request("onConflict must be fail, overwrite or rename");
     }
     let Some(name) = name else {
         return bad_request("name is required and must be UTF-8");
     };
+    // `onConflict` wins over the older `overwrite=1`.
+    let on_conflict = on_conflict.unwrap_or(if overwrite {
+        OnConflict::Overwrite
+    } else {
+        OnConflict::Fail
+    });
     let max = s.config.max_upload_bytes();
     let declared = req
         .headers()
@@ -54,7 +74,7 @@ pub async fn upload(State(s): State<AppState>, req: Request) -> Response {
         return write_error(WriteError::TooLarge);
     }
     let ctx = ctx(&s);
-    match do_upload(ctx, path, name, overwrite, can, max, req.into_body()).await {
+    match do_upload(ctx, path, name, on_conflict, can, max, req.into_body()).await {
         Ok(entry) => super::json_ok(&entry),
         Err(e) => write_error(e),
     }
@@ -64,13 +84,13 @@ async fn do_upload(
     ctx: Ctx,
     path: String,
     name: String,
-    overwrite: bool,
+    on_conflict: OnConflict,
     can: Ops,
     max: Option<u64>,
     body: Body,
 ) -> WriteResult<crate::api::list::Entry> {
     let c = ctx.clone();
-    let up = blocking(move || write::prepare_upload(&c, &path, &name, overwrite, can)).await?;
+    let up = blocking(move || write::prepare_upload(&c, &path, &name, on_conflict, can)).await?;
     let mut file = tokio::fs::OpenOptions::new()
         .write(true)
         .create_new(true)

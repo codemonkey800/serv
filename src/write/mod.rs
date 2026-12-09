@@ -216,6 +216,20 @@ fn same_file(_a: &fs::Metadata, _b: &fs::Metadata) -> bool {
     false
 }
 
+/// What an upload does when its name is already taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnConflict {
+    /// Refuse with 409 and leave the existing entry alone.
+    Fail,
+    /// Replace an existing file. Needs `delete`; without it this acts like `Fail`.
+    Overwrite,
+    /// Keep both: save under `name (1).ext`, `name (2).ext`, ... and never touch what's there.
+    Rename,
+}
+
+/// The most numbered copies of one name an upload will look through.
+const MAX_COPIES: u32 = 9999;
+
 /// Where an upload lands, worked out before the body is read.
 #[derive(Debug)]
 pub struct UploadTarget {
@@ -225,29 +239,38 @@ pub struct UploadTarget {
     pub target: PathBuf,
     /// The `.serv-upload-<random>.part` file the body streams into.
     pub part: PathBuf,
-    pub overwrite: bool,
+    pub on_conflict: OnConflict,
 }
 
 /// Checks an upload against what the caller `can` do. Missing intermediate folders are created
-/// with `mkdir`, and refused (creating nothing) without it. `overwrite` is ignored without
-/// `delete`, so an existing file is a conflict and keeps its content.
+/// with `mkdir`, and refused (creating nothing) without it. `Overwrite` is treated as `Fail`
+/// without `delete`, so an existing file is a conflict and keeps its content. `Rename` needs
+/// nothing beyond `upload`.
 pub fn prepare_upload(
     ctx: &Ctx,
     path: &str,
     rel_name: &str,
-    overwrite: bool,
+    on_conflict: OnConflict,
     can: Ops,
 ) -> WriteResult<UploadTarget> {
-    let overwrite = overwrite && can.contains(Op::Delete);
+    let on_conflict = match on_conflict {
+        OnConflict::Overwrite if !can.contains(Op::Delete) => OnConflict::Fail,
+        other => other,
+    };
     ctx.check_new_name(rel_name)?;
     let dir = ctx.folder(path)?;
     let target = safe_path::resolve_new(&ctx.root, path, rel_name)?;
+    let (subdirs, file_name) = rel_name.rsplit_once('/').unwrap_or(("", rel_name));
     match fs::symlink_metadata(&target) {
+        Ok(_) if on_conflict == OnConflict::Rename => {
+            check_numbered_name(file_name, 1)?;
+        }
         Ok(m) if m.is_dir() => return Err(WriteError::Conflict("a folder has that name")),
-        Ok(_) if !overwrite => return Err(WriteError::Conflict("the file already exists")),
+        Ok(_) if on_conflict != OnConflict::Overwrite => {
+            return Err(WriteError::Conflict("the file already exists"));
+        }
         _ => {}
     }
-    let (subdirs, file_name) = rel_name.rsplit_once('/').unwrap_or(("", rel_name));
     let Some(target_dir) = target.parent() else {
         return Err(WriteError::BadRequest("invalid name"));
     };
@@ -273,37 +296,106 @@ pub fn prepare_upload(
         file_name: file_name.to_string(),
         target: target_dir.join(file_name),
         part: target_dir.join(format!(".serv-upload-{:016x}.part", rand::random::<u64>())),
-        overwrite,
+        on_conflict,
     })
 }
 
-/// Moves a fully written, fsynced part file into place. Without `overwrite` the move is
-/// atomic no-replace (a hard link), so of two concurrent uploads exactly one wins.
-pub fn finish_upload(ctx: &Ctx, up: &UploadTarget) -> WriteResult<Entry> {
-    if up.overwrite {
-        if fs::symlink_metadata(&up.target).is_ok_and(|m| m.is_dir()) {
-            return Err(WriteError::Conflict("a folder has that name"));
+/// `name` with ` (n)` before the extension: `photo.jpg` -> `photo (1).jpg`. The extension starts
+/// at the last `.` unless that is the first character, so `.env` -> `.env (1)`. Takes a single
+/// path segment.
+fn numbered_name(name: &str, n: u32) -> String {
+    match name.rfind('.') {
+        Some(i) if i > 0 => format!("{} ({n}){}", &name[..i], &name[i..]),
+        _ => format!("{name} ({n})"),
+    }
+}
+
+/// A numbered name must still be a valid name (at most 255 bytes).
+fn check_numbered_name(name: &str, n: u32) -> WriteResult<String> {
+    let numbered = numbered_name(name, n);
+    safe_path::validate_name(&numbered)
+        .map_err(|_| WriteError::BadRequest("the numbered name is too long"))?;
+    Ok(numbered)
+}
+
+/// Moves `part` to `target` without ever replacing something already there. `Ok(true)` means
+/// it was placed (and `part` is gone); `Ok(false)` means the name is taken and `part` is still
+/// there. A hard link is atomic no-replace; filesystems without them use
+/// [`reserve_then_rename`].
+fn place_no_replace(part: &Path, target: &Path) -> io::Result<bool> {
+    match fs::hard_link(part, target) {
+        Ok(()) => {
+            let _ = fs::remove_file(part);
+            Ok(true)
         }
-        fs::rename(&up.part, &up.target)?;
-    } else {
-        match fs::hard_link(&up.part, &up.target) {
-            Ok(()) => {
-                let _ = fs::remove_file(&up.part);
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                return Err(WriteError::Conflict("the file already exists"));
-            }
-            // Filesystems without hard links: check, then rename.
-            Err(_) => {
-                if fs::symlink_metadata(&up.target).is_ok() {
-                    return Err(WriteError::Conflict("the file already exists"));
-                }
-                fs::rename(&up.part, &up.target)?;
-            }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(_) => reserve_then_rename(part, target),
+    }
+}
+
+/// Fallback for filesystems without hard links: `create_new` atomically claims the name (and
+/// never follows a symlink), then the part file is renamed over the empty placeholder.
+fn reserve_then_rename(part: &Path, target: &Path) -> io::Result<bool> {
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)
+    {
+        Ok(placeholder) => drop(placeholder),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(e) => return Err(e),
+    }
+    if let Err(e) = fs::rename(part, target) {
+        let _ = fs::remove_file(target);
+        return Err(e);
+    }
+    Ok(true)
+}
+
+/// Places `part` as `name` in `dir`, or as the first free `name (n)` up to `max`. Returns the
+/// name that was used.
+fn place_numbered(part: &Path, dir: &Path, name: &str, max: u32) -> WriteResult<String> {
+    if place_no_replace(part, &dir.join(name))? {
+        return Ok(name.to_string());
+    }
+    for n in 1..=max {
+        let candidate = check_numbered_name(name, n)?;
+        if place_no_replace(part, &dir.join(&candidate))? {
+            return Ok(candidate);
         }
     }
-    sync_dir(&up.target);
-    ctx.entry(&up.dir_rel, &up.file_name, &up.target)
+    Err(WriteError::Conflict("too many copies of that name"))
+}
+
+/// Moves a fully written, fsynced part file into place. `Overwrite` replaces an existing file.
+/// `Fail` and `Rename` are atomic no-replace, so of two concurrent uploads of one name exactly
+/// one wins (`Fail`) or each gets its own name (`Rename`). The returned entry has the final
+/// name.
+pub fn finish_upload(ctx: &Ctx, up: &UploadTarget) -> WriteResult<Entry> {
+    let mut name = up.file_name.clone();
+    let mut target = up.target.clone();
+    match up.on_conflict {
+        OnConflict::Overwrite => {
+            if fs::symlink_metadata(&up.target).is_ok_and(|m| m.is_dir()) {
+                return Err(WriteError::Conflict("a folder has that name"));
+            }
+            fs::rename(&up.part, &up.target)?;
+        }
+        OnConflict::Fail => {
+            if !place_no_replace(&up.part, &up.target)? {
+                return Err(WriteError::Conflict("the file already exists"));
+            }
+        }
+        OnConflict::Rename => {
+            let Some(dir) = up.target.parent() else {
+                return Err(WriteError::BadRequest("invalid name"));
+            };
+            name = place_numbered(&up.part, dir, &up.file_name, MAX_COPIES)?;
+            target = dir.join(&name);
+        }
+    }
+    sync_dir(&target);
+    ctx.entry(&up.dir_rel, &name, &target)
 }
 
 /// Best-effort fsync of the folder holding `path`, so the rename is durable.
@@ -325,5 +417,115 @@ pub struct PartGuard(pub PathBuf);
 impl Drop for PartGuard {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbered_names() {
+        for (name, n, want) in [
+            ("photo.jpg", 1, "photo (1).jpg"),
+            ("a.tar.gz", 1, "a.tar (1).gz"),
+            (".env", 1, ".env (1)"),
+            ("Makefile", 1, "Makefile (1)"),
+            ("foo.", 1, "foo (1)."),
+            ("photo.jpg", 12, "photo (12).jpg"),
+            (".env.local", 2, ".env (2).local"),
+        ] {
+            assert_eq!(numbered_name(name, n), want, "{name} {n}");
+        }
+    }
+
+    fn part(dir: &Path, body: &str) -> PathBuf {
+        let p = dir.join(".serv-upload-test.part");
+        fs::write(&p, body).unwrap();
+        p
+    }
+
+    #[test]
+    fn reserve_then_rename_places_on_a_free_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = part(dir.path(), "new");
+        let target = dir.path().join("f.txt");
+        assert!(reserve_then_rename(&part, &target).unwrap());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+        assert!(!part.exists());
+    }
+
+    #[test]
+    fn reserve_then_rename_leaves_a_taken_name_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = part(dir.path(), "new");
+        let target = dir.path().join("f.txt");
+        fs::write(&target, "old").unwrap();
+        assert!(!reserve_then_rename(&part, &target).unwrap());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "old");
+        assert_eq!(fs::read_to_string(&part).unwrap(), "new");
+    }
+
+    #[test]
+    fn place_numbered_uses_the_first_free_number() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("f.txt"), "0").unwrap();
+        fs::write(dir.path().join("f (2).txt"), "2").unwrap();
+        let part = part(dir.path(), "new");
+        let name = place_numbered(&part, dir.path(), "f.txt", 2).unwrap();
+        assert_eq!(name, "f (1).txt");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("f (1).txt")).unwrap(),
+            "new"
+        );
+        assert_eq!(fs::read_to_string(dir.path().join("f.txt")).unwrap(), "0");
+        assert!(!part.exists());
+    }
+
+    #[test]
+    fn place_numbered_keeps_a_free_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = part(dir.path(), "new");
+        let name = place_numbered(&part, dir.path(), "f.txt", 2).unwrap();
+        assert_eq!(name, "f.txt");
+    }
+
+    #[test]
+    fn place_numbered_gives_up_after_max() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in ["f.txt", "f (1).txt", "f (2).txt"] {
+            fs::write(dir.path().join(n), n).unwrap();
+        }
+        let part = part(dir.path(), "new");
+        let err = place_numbered(&part, dir.path(), "f.txt", 2).unwrap_err();
+        assert!(matches!(
+            err,
+            WriteError::Conflict("too many copies of that name")
+        ));
+        assert!(part.exists());
+    }
+
+    #[test]
+    fn place_numbered_steps_around_a_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("d")).unwrap();
+        let part = part(dir.path(), "new");
+        let name = place_numbered(&part, dir.path(), "d", 2).unwrap();
+        assert_eq!(name, "d (1)");
+        assert!(dir.path().join("d").is_dir());
+        assert_eq!(fs::read_to_string(dir.path().join("d (1)")).unwrap(), "new");
+    }
+
+    #[test]
+    fn place_numbered_rejects_an_overlong_numbered_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = format!("{}.txt", "x".repeat(251));
+        fs::write(dir.path().join(&name), "old").unwrap();
+        let part = part(dir.path(), "new");
+        let err = place_numbered(&part, dir.path(), &name, 2).unwrap_err();
+        assert!(matches!(
+            err,
+            WriteError::BadRequest("the numbered name is too long")
+        ));
     }
 }
