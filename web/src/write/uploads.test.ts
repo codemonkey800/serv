@@ -168,10 +168,10 @@ describe('UploadQueue conflicts', () => {
     expect(q.busy).toBe(true);
   });
 
-  it('Overwrite resends with overwrite=1', async () => {
+  it('Overwrite resends with onConflict=overwrite', async () => {
     const { q, calls } = await conflicted();
     q.resolve(q.items[0].id, 'overwrite');
-    expect(calls[1].req).toMatchObject({ name: 'photo.jpg', overwrite: true });
+    expect(calls[1].req).toMatchObject({ name: 'photo.jpg', onConflict: 'overwrite' });
     calls[1].reply(200);
     await tick();
     expect(q.items[0].status).toBe('done');
@@ -185,18 +185,57 @@ describe('UploadQueue conflicts', () => {
     expect(q.busy).toBe(false);
   });
 
-  it('Keep both retries as name (1).ext, then (2) if that is taken too', async () => {
+  it('Keep both resends once with onConflict=rename and shows the name the server picked', async () => {
     const { q, calls } = await conflicted();
     q.resolve(q.items[0].id, 'keep');
-    expect(calls[1].req).toMatchObject({ name: 'photo (1).jpg', overwrite: false });
-    calls[1].reply(409);
-    await tick();
-    expect(calls[2].req.name).toBe('photo (2).jpg');
-    expect(q.items[0].status).toBe('uploading');
-    calls[2].reply(200);
+    expect(calls[1].req).toMatchObject({ name: 'photo.jpg', onConflict: 'rename' });
+    calls[1].reply(200, { name: 'photo (1).jpg', path: '/d/photo (1).jpg' });
     await tick();
     expect(q.items[0].status).toBe('done');
+    expect(q.items[0].name).toBe('photo (1).jpg');
     expect(q.items[0].original).toBe('photo.jpg');
+    expect(calls).toHaveLength(2);
+  });
+
+  it('Keep both keeps the folders of a nested name', async () => {
+    const { q, calls } = await conflicted(['trip/IMG.HEIC']);
+    q.resolve(q.items[0].id, 'keep');
+    expect(calls[1].req).toMatchObject({ name: 'trip/IMG.HEIC', onConflict: 'rename' });
+    calls[1].reply(200, { name: 'IMG (1).HEIC', path: '/d/trip/IMG (1).HEIC' });
+    await tick();
+    expect(q.items[0].name).toBe('trip/IMG (1).HEIC');
+    expect(q.items[0].original).toBe('trip/IMG.HEIC');
+  });
+
+  it('Keep both leaves the name alone when the reply is not JSON', async () => {
+    const { send, calls } = manualSender();
+    const q = new UploadQueue({ send });
+    q.add(pick('photo.jpg'), '/d/');
+    calls[0].reply(409, { error: 'conflict', message: 'exists' });
+    await tick();
+    q.resolve(q.items[0].id, 'keep');
+    calls[1].reply(200, 'ok');
+    await tick();
+    expect(q.items[0].status).toBe('done');
+    expect(q.items[0].name).toBe('photo.jpg');
+  });
+
+  it('a 409 after Keep both fails with the server message and sends nothing more', async () => {
+    const onError = vi.fn();
+    const { send, calls } = manualSender();
+    const q = new UploadQueue({ send, onError });
+    q.add(pick('photo.jpg'), '/d/');
+    calls[0].reply(409, { error: 'conflict', message: 'exists' });
+    await tick();
+    q.resolve(q.items[0].id, 'keep');
+    calls[1].reply(409, { error: 'conflict', message: 'too many copies of that name' });
+    await tick();
+    await tick();
+    expect(q.items[0].status).toBe('failed');
+    expect(q.items[0].error).toBe('too many copies of that name');
+    expect(q.conflict).toBeUndefined();
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(onError).toHaveBeenCalledWith(q.items[0]);
   });
 
   it('an answer for all applies to the open conflicts and later ones', async () => {
@@ -213,6 +252,21 @@ describe('UploadQueue conflicts', () => {
     expect(q.items[2].status).toBe('skipped');
   });
 
+  it('Keep both for all resends each conflict with onConflict=rename', async () => {
+    const { send, calls } = manualSender();
+    const q = new UploadQueue({ send });
+    q.add(pick('a', 'b', 'c'), '/');
+    calls[0].reply(409);
+    calls[1].reply(409);
+    await tick();
+    q.resolve(q.items[0].id, 'keep', true);
+    expect(calls[3].req).toMatchObject({ name: 'a', onConflict: 'rename' });
+    expect(calls[4].req).toMatchObject({ name: 'b', onConflict: 'rename' });
+    calls[2].reply(409);
+    await tick();
+    expect(calls[5].req).toMatchObject({ name: 'c', onConflict: 'rename' });
+  });
+
   for (const all of [false, true]) {
     it(`a 409 after Overwrite fails with the server message (all=${all})`, async () => {
       const onError = vi.fn();
@@ -222,7 +276,7 @@ describe('UploadQueue conflicts', () => {
       calls[0].reply(409, { error: 'conflict', message: 'already exists' });
       await tick();
       q.resolve(q.items[0].id, 'overwrite', all);
-      expect(calls[1].req.overwrite).toBe(true);
+      expect(calls[1].req.onConflict).toBe('overwrite');
       calls[1].reply(409, { error: 'conflict', message: 'a folder has that name' });
       await tick();
       await tick();
@@ -291,10 +345,10 @@ describe('xhrSend', () => {
     vi.stubGlobal('XMLHttpRequest', FakeXhr);
     const file = new File(['abc'], 'x');
     const progress = vi.fn();
-    const t = xhrSend({ dir: '/a b/', name: 'trip/c d.txt', overwrite: true, file }, progress);
+    const t = xhrSend({ dir: '/a b/', name: 'trip/c d.txt', onConflict: 'overwrite', file }, progress);
     const x = FakeXhr.last;
     expect(x.method).toBe('PUT');
-    expect(x.url).toBe('/__serv/api/fs/upload?path=/a%20b/&name=trip%2Fc%20d.txt&overwrite=1');
+    expect(x.url).toBe('/__serv/api/fs/upload?path=/a%20b/&name=trip%2Fc%20d.txt&onConflict=overwrite');
     expect(x.headers['X-Serv-Write']).toBe('1');
     expect(x.body).toBe(file);
     x.upload.onprogress?.({ loaded: 2 });
@@ -307,16 +361,19 @@ describe('xhrSend', () => {
 
   it('reports an abort as -1', async () => {
     vi.stubGlobal('XMLHttpRequest', FakeXhr);
-    const t = xhrSend({ dir: '/', name: 'x', overwrite: false, file: new Blob() }, () => {});
+    const t = xhrSend({ dir: '/', name: 'x', onConflict: 'fail', file: new Blob() }, () => {});
     t.abort();
     expect((await t.done).status).toBe(-1);
-    expect(uploadUrl('/', 'x', false)).toBe('/__serv/api/fs/upload?path=/&name=x');
+    expect(uploadUrl('/', 'x', 'fail')).toBe('/__serv/api/fs/upload?path=/&name=x');
+    expect(uploadUrl('/', 'x', 'rename')).toBe('/__serv/api/fs/upload?path=/&name=x&onConflict=rename');
   });
 
   it('builds the URL under a path prefix with a root-relative path=', () => {
     setPrefixForTest('/files');
     try {
-      expect(uploadUrl('/a b/', 'x', true)).toBe('/files/__serv/api/fs/upload?path=/a%20b/&name=x&overwrite=1');
+      expect(uploadUrl('/a b/', 'x', 'overwrite')).toBe(
+        '/files/__serv/api/fs/upload?path=/a%20b/&name=x&onConflict=overwrite',
+      );
     } finally {
       setPrefixForTest(null);
     }

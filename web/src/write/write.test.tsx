@@ -549,20 +549,23 @@ describe('uploads', () => {
     return { ...r, calls };
   }
 
-  it('a 409 asks; Overwrite resends with overwrite', async () => {
+  it('a 409 asks; Overwrite resends with onConflict=overwrite', async () => {
     const { calls } = await conflict();
     expect(screen.getByRole('alertdialog')).toHaveTextContent('“a.txt” already exists');
     fireEvent.click(screen.getByRole('button', { name: 'Overwrite' }));
     flush();
-    expect(calls[1].req).toMatchObject({ name: 'a.txt', overwrite: true });
+    expect(calls[1].req).toMatchObject({ name: 'a.txt', onConflict: 'overwrite' });
     expect(screen.queryByRole('alertdialog')).toBeNull();
   });
 
-  it('Keep both retries as a numbered copy', async () => {
+  it('Keep both asks the server to number the copy and shows its name', async () => {
     const { calls } = await conflict();
     fireEvent.click(screen.getByRole('button', { name: 'Keep both' }));
     flush();
-    expect(calls[1].req).toMatchObject({ name: 'a (1).txt', overwrite: false });
+    expect(calls[1].req).toMatchObject({ name: 'a.txt', onConflict: 'rename' });
+    calls[1].reply(200, entry(D, 'a (1).txt', 'text'));
+    await settle();
+    expect(screen.getByRole('region', { name: 'Uploads' })).toHaveTextContent('a (1).txt');
   });
 
   it('Skip, or Escape, sends nothing more', async () => {

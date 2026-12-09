@@ -212,14 +212,22 @@ describe('requests', () => {
     expect(await remove('/d/m', true)).toEqual({ ok: true });
   });
 
-  it('upload PUTs the raw body with overwrite=1', async () => {
+  it('upload PUTs the raw body with onConflict=overwrite', async () => {
     const f = stubFetch(json({ name: 'a.txt' }));
     const body = new Blob(['hi']);
-    await upload('/d/', 'sub/a b.txt', body, { overwrite: true });
-    expect(lastUrl(f)).toBe('/__serv/api/fs/upload?path=/d/&name=sub%2Fa%20b.txt&overwrite=1');
+    await upload('/d/', 'sub/a b.txt', body, { onConflict: 'overwrite' });
+    expect(lastUrl(f)).toBe('/__serv/api/fs/upload?path=/d/&name=sub%2Fa%20b.txt&onConflict=overwrite');
     expect(lastInit(f).method).toBe('PUT');
     expect(lastInit(f).body).toBe(body);
     expect((lastInit(f).headers as Record<string, string>)['X-Serv-Write']).toBe('1');
+  });
+
+  it('upload sends onConflict=rename, and nothing for fail', async () => {
+    const f = stubFetch(json({ name: 'a (1).txt' }));
+    await upload('/d/', 'a.txt', new Blob(['hi']), { onConflict: 'rename' });
+    expect(lastUrl(f)).toBe('/__serv/api/fs/upload?path=/d/&name=a.txt&onConflict=rename');
+    await upload('/d/', 'a.txt', new Blob(['hi']), { onConflict: 'fail' });
+    expect(lastUrl(f)).toBe('/__serv/api/fs/upload?path=/d/&name=a.txt');
   });
 });
 

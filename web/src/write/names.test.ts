@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { guessKind, keepBothName, nameError, parentDir, stemLength, touchedDirs } from './names';
+import { guessKind, nameError, parentDir, stemLength, touchedDirs } from './names';
 
 describe('nameError', () => {
   it('accepts ordinary names, dotfiles and spaces', () => {
@@ -26,21 +26,6 @@ describe('nameError', () => {
     expect(nameError('pics', ['pics', 'b'])).toBe('An item named “pics” already exists here.');
     expect(nameError('pics', ['pics'], 'folder')).toBe('A folder named “pics” already exists here.');
     expect(nameError('Pics', ['pics'])).toBeNull();
-  });
-});
-
-describe('keepBothName', () => {
-  it('numbers before the extension', () => {
-    expect(keepBothName('photo.jpg', 1)).toBe('photo (1).jpg');
-    expect(keepBothName('photo.jpg', 2)).toBe('photo (2).jpg');
-    expect(keepBothName('a.tar.gz', 1)).toBe('a.tar (1).gz');
-  });
-
-  it('keeps folders in the relative name and handles dotfiles and no extension', () => {
-    expect(keepBothName('trip/day 1/IMG.HEIC', 1)).toBe('trip/day 1/IMG (1).HEIC');
-    expect(keepBothName('.env', 1)).toBe('.env (1)');
-    expect(keepBothName('Makefile', 3)).toBe('Makefile (3)');
-    expect(keepBothName('v1.2/notes', 1)).toBe('v1.2/notes (1)');
   });
 });
 

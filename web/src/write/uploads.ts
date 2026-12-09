@@ -1,11 +1,11 @@
 // The upload queue: XMLHttpRequest PUTs (fetch can't report upload progress), a few at a time,
-// with cancel, retry and the 409 Overwrite / Skip / Keep both choice.
+// with cancel, retry and the 409 Overwrite / Skip / Keep both choice. Keep both is one more
+// request with onConflict=rename: the server picks the free name.
 import { createSignal } from 'solid-js';
 import { encodePath, servUrl } from '../api/client';
-import type { Entry } from '../api/types';
+import type { Entry, OnConflict } from '../api/types';
 import { formatSize } from '../lib/format';
 import type { PickedFile } from './drop';
-import { keepBothName } from './names';
 
 export type UploadStatus = 'waiting' | 'uploading' | 'done' | 'failed' | 'canceled' | 'skipped' | 'conflict';
 export type Resolution = 'overwrite' | 'skip' | 'keep';
@@ -19,15 +19,14 @@ export interface UploadItem {
   readonly canOverwrite: boolean;
   /** The name as picked or dropped, `/`-separated below `dir`. */
   readonly original: string;
-  /** The name being sent: `original`, or a `name (n).ext` copy after Keep both. */
+  /** The name being sent: `original`, or the server's final name once Keep both has placed it. */
   name: string;
   size: number;
   loaded: number;
   status: UploadStatus;
   error?: string;
-  overwrite: boolean;
-  /** The `(n)` of a Keep both copy, 0 otherwise. */
-  copy: number;
+  /** How the server treats a taken name: `fail` first, then what the user picked. */
+  onConflict: OnConflict;
   startedAt: number;
   entry?: Entry;
 }
@@ -35,7 +34,7 @@ export interface UploadItem {
 export interface SendRequest {
   dir: string;
   name: string;
-  overwrite: boolean;
+  onConflict: OnConflict;
   file: Blob;
 }
 
@@ -48,10 +47,10 @@ export interface Transfer {
 export type Sender = (req: SendRequest, onProgress: (loaded: number) => void) => Transfer;
 
 /** The upload URL from docs/api.md: the folder is a path, the name a fully encoded value. */
-export function uploadUrl(dir: string, name: string, overwrite: boolean): string {
+export function uploadUrl(dir: string, name: string, onConflict: OnConflict): string {
   return (
     servUrl(`/api/fs/upload?path=${encodePath(dir)}&name=${encodeURIComponent(name)}`) +
-    (overwrite ? '&overwrite=1' : '')
+    (onConflict === 'fail' ? '' : `&onConflict=${onConflict}`)
   );
 }
 
@@ -63,7 +62,7 @@ export const xhrSend: Sender = (req, onProgress) => {
     xhr.onerror = () => ok({ status: 0, body: '' });
     xhr.onabort = () => ok({ status: -1, body: '' });
   });
-  xhr.open('PUT', uploadUrl(req.dir, req.name, req.overwrite));
+  xhr.open('PUT', uploadUrl(req.dir, req.name, req.onConflict));
   xhr.setRequestHeader('X-Serv-Write', '1');
   xhr.setRequestHeader('Accept', 'application/json');
   if (xhr.upload) xhr.upload.onprogress = (e) => onProgress(e.loaded);
@@ -173,8 +172,7 @@ export class UploadQueue {
       size: f.file.size,
       loaded: 0,
       status: 'waiting',
-      overwrite: false,
-      copy: 0,
+      onConflict: 'fail',
       startedAt: 0,
     }));
     this.items.push(...added);
@@ -196,7 +194,7 @@ export class UploadQueue {
     item.loaded = 0;
     item.error = undefined;
     item.startedAt = Date.now();
-    const t = this.send({ dir: item.dir, name: item.name, overwrite: item.overwrite, file: item.file }, (n) => {
+    const t = this.send({ dir: item.dir, name: item.name, onConflict: item.onConflict, file: item.file }, (n) => {
       if (item.status !== 'uploading') return;
       item.loaded = Math.min(n, item.size);
       this.bumpSoon();
@@ -221,9 +219,13 @@ export class UploadQueue {
       } catch {
         item.entry = undefined;
       }
+      if (item.onConflict === 'rename' && typeof item.entry?.name === 'string' && item.entry.name) {
+        // The server picked the final name; show it, keeping any folders of the original.
+        item.name = item.original.slice(0, item.original.lastIndexOf('/') + 1) + item.entry.name;
+      }
       this.opts.onDone?.(item);
     } else if (status === 409) {
-      this.onConflict(item, body);
+      this.conflicted(item, body);
     } else if (status === -1) {
       item.status = 'canceled';
     } else {
@@ -241,16 +243,14 @@ export class UploadQueue {
     this.bump();
   }
 
-  private onConflict(item: UploadItem, body: string) {
+  private conflicted(item: UploadItem, body: string) {
     item.loaded = 0;
-    if (item.overwrite) {
-      // Overwrite still conflicts: a folder holds the name, and asking again can't help.
+    if (item.onConflict !== 'fail') {
+      // Overwrite still conflicts (a folder holds the name) or Keep both ran out of numbers:
+      // asking again can't help.
       item.status = 'failed';
       item.error = serverMessage(body, 409);
       this.opts.onError?.(item);
-    } else if (item.copy > 0) {
-      // A Keep both copy that also exists: try the next number.
-      this.apply(item, 'keep');
     } else if (this.policy) {
       this.apply(item, this.policy);
     } else {
@@ -263,12 +263,7 @@ export class UploadQueue {
       item.status = 'skipped';
       return;
     }
-    if (r === 'overwrite') {
-      item.overwrite = true;
-    } else {
-      item.copy += 1;
-      item.name = keepBothName(item.original, item.copy);
-    }
+    item.onConflict = r === 'overwrite' ? 'overwrite' : 'rename';
     item.status = 'waiting';
   }
 
