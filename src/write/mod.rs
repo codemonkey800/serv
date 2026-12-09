@@ -329,6 +329,9 @@ fn place_no_replace(part: &Path, target: &Path) -> io::Result<bool> {
             Ok(true)
         }
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        // The part file is gone (a client disconnect dropped its guard): nothing to place, and
+        // the fallback must not create anything in the folder.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(e),
         Err(_) => reserve_then_rename(part, target),
     }
 }
@@ -346,7 +349,11 @@ fn reserve_then_rename(part: &Path, target: &Path) -> io::Result<bool> {
         Err(e) => return Err(e),
     }
     if let Err(e) = fs::rename(part, target) {
-        let _ = fs::remove_file(target);
+        // Only undo our own placeholder: an empty regular file. Anything else was put there by
+        // someone else after we claimed the name.
+        if fs::symlink_metadata(target).is_ok_and(|m| m.is_file() && m.len() == 0) {
+            let _ = fs::remove_file(target);
+        }
         return Err(e);
     }
     Ok(true)
@@ -464,6 +471,22 @@ mod tests {
         assert!(!reserve_then_rename(&part, &target).unwrap());
         assert_eq!(fs::read_to_string(&target).unwrap(), "old");
         assert_eq!(fs::read_to_string(&part).unwrap(), "new");
+    }
+
+    #[test]
+    fn place_no_replace_with_a_missing_part_leaves_the_folder_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join(".serv-upload-gone.part");
+        let target = dir.path().join("f.txt");
+        let err = place_no_replace(&part, &target).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(!target.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        // A taken name is also left alone.
+        fs::write(&target, "old").unwrap();
+        assert!(place_no_replace(&part, &target).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "old");
     }
 
     #[test]
