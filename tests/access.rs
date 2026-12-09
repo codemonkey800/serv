@@ -297,7 +297,9 @@ fn scheme_names_and_lengths() {
 fn scheme_from_str_takes_the_two_names_only() {
     assert_eq!(Scheme::from_str("sha256"), Ok(Scheme::Sha256));
     assert_eq!(Scheme::from_str("sha512"), Ok(Scheme::Sha512));
-    for bad in ["", "md5", "SHA256", "sha384", "sha256:"] {
+    assert_eq!(Scheme::from_str("SHA256"), Ok(Scheme::Sha256));
+    assert_eq!(Scheme::from_str("Sha512"), Ok(Scheme::Sha512));
+    for bad in ["", "md5", "sha384", "sha256:", " sha256"] {
         let e = Scheme::from_str(bad).unwrap_err();
         assert!(e.contains("sha256") && e.contains("sha512"), "{bad}: {e}");
     }

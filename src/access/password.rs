@@ -71,7 +71,7 @@ impl FromStr for Scheme {
     fn from_str(s: &str) -> Result<Scheme, String> {
         Scheme::ALL
             .into_iter()
-            .find(|scheme| scheme.name() == s)
+            .find(|scheme| scheme.name().eq_ignore_ascii_case(s))
             .ok_or_else(|| {
                 let names: Vec<&str> = Scheme::ALL.iter().map(|s| s.name()).collect();
                 format!("unknown hash `{s}`: use {}", names.join(" or "))
