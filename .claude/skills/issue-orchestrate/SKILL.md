@@ -158,8 +158,10 @@ Report PRs in a table (issue, PR link, size, CI, state), then deviations, then m
 - **One go-ahead at a time.** Each orchestrator rebases at merge time, and two merging at
   once race. The user replies "go ahead" in that orchestrator's session and waits for its
   "merged and closed" report before the next.
-- If the user tells this session to merge several, relay "go ahead" with
-  `nexus_session_prompt` to one orchestrator, `nexus_session_wait` for it, then the next.
+- **To merge a whole wave, use the `merge-train` skill** instead of relaying go-aheads. It
+  archives the orchestrators idle at their handoff and launches one merge coordinator,
+  which merges the PRs one at a time and takes over step 7 (merge, close, clean up) for
+  each.
 
 ## 7. Next wave
 
