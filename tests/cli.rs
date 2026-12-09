@@ -65,7 +65,8 @@ fn parse_err(args: &[&str]) -> clap::Error {
 fn defaults() {
     let c = parse(&[]);
     assert_eq!(c.port, None);
-    assert_eq!(c.address, vec![Ipv4Addr::UNSPECIFIED.into()]);
+    assert_eq!(c.address, vec![v4("0.0.0.0"), v6("::")]);
+    assert!(c.address_is_default);
     assert!(c.show_dir);
     assert!(c.index);
     assert!(!c.gzip && !c.brotli);
@@ -143,6 +144,14 @@ fn address_is_repeatable_and_comma_separated() {
     assert_eq!(parse(&["--address", "127.0.0.1,::1"]).address, want);
     let env = try_parse_env(&[], &[("SERV_ADDRESS", "127.0.0.1,::1")]).unwrap();
     assert_eq!(env.address, want);
+}
+
+#[test]
+fn a_flag_or_a_variable_clears_address_is_default() {
+    assert!(parse(&[]).address_is_default);
+    assert!(!parse(&["-a", "0.0.0.0"]).address_is_default);
+    let env = try_parse_env(&[], &[("SERV_ADDRESS", "::1")]).unwrap();
+    assert!(!env.address_is_default);
 }
 
 #[test]
@@ -1211,6 +1220,21 @@ async fn auto_port_skips_a_port_busy_on_one_of_two_addresses() {
     let port = ls[0].local_addr().unwrap().port();
     assert!(port > start, "{port} should be past {start}");
     assert_eq!(ls[1].local_addr().unwrap().port(), port);
+}
+
+#[tokio::test]
+async fn binding_the_default_gives_the_ipv4_listener_on_one_port() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = valid(&root);
+    c.address = serv::bind::BindAddr::defaults();
+    c.address_is_default = true;
+    let ls = serv::server::bind(&c).await.unwrap();
+    assert!(matches!(ls.len(), 1 | 2), "{} listeners", ls.len());
+    let first = ls[0].local_addr().unwrap();
+    assert!(first.is_ipv4());
+    for l in &ls {
+        assert_eq!(l.local_addr().unwrap().port(), first.port());
+    }
 }
 
 #[tokio::test]

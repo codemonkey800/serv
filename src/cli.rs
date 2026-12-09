@@ -43,13 +43,13 @@ pub struct Cli {
     pub port: Option<u16>,
 
     /// Address to bind. Repeat it, or separate addresses with commas, to listen on several.
+    /// Default: 0.0.0.0 and ::, every interface over IPv4 and IPv6.
     #[arg(
         short = 'a',
         long,
         value_name = "ADDR",
         value_delimiter = ',',
-        env = "SERV_ADDRESS",
-        default_value = "0.0.0.0"
+        env = "SERV_ADDRESS"
     )]
     pub address: Vec<BindAddr>,
 

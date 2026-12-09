@@ -39,9 +39,14 @@ pub fn app(state: AppState) -> Router {
 }
 
 /// Validates, binds, prints the banner, opens the browser for `-o`, and serves until Ctrl-C.
-pub async fn run(config: Config) -> Result<()> {
+pub async fn run(mut config: Config) -> Result<()> {
     config.validate()?;
     let listeners = server::bind(&config).await?;
+    // Show and open what was bound: the default `::` may have been skipped.
+    config.address = listeners
+        .iter()
+        .map(|l| l.local_addr().map(|a| a.ip().into()))
+        .collect::<std::io::Result<_>>()?;
     let port = listeners
         .first()
         .context("no listener was bound")?

@@ -60,12 +60,31 @@ fn listen(addr: SocketAddr) -> io::Result<TcpListener> {
 /// Binds every address on one port, in order. Port 0: the first address takes an
 /// ephemeral port and the rest bind that same port. On an error the listeners made
 /// so far are dropped.
-fn bind_all(addrs: &[IpAddr], port: u16) -> Result<Vec<TcpListener>, BindError> {
+///
+/// With `best_effort_v6`, an IPv6 address that fails with anything but `AddrInUse`
+/// is skipped (a host without IPv6), as long as another listener is already bound.
+fn bind_all(
+    addrs: &[IpAddr],
+    port: u16,
+    best_effort_v6: bool,
+) -> Result<Vec<TcpListener>, BindError> {
     let mut listeners: Vec<TcpListener> = Vec::with_capacity(addrs.len());
     let mut port = port;
     for &ip in addrs {
         let addr = SocketAddr::new(ip, port);
-        let listener = listen(addr).map_err(|source| BindError::Listen { addr, source })?;
+        let listener = match listen(addr) {
+            Ok(listener) => listener,
+            Err(source)
+                if best_effort_v6
+                    && ip.is_ipv6()
+                    && !listeners.is_empty()
+                    && source.kind() != io::ErrorKind::AddrInUse =>
+            {
+                tracing::debug!("skipping {addr}: {source}");
+                continue;
+            }
+            Err(source) => return Err(BindError::Listen { addr, source }),
+        };
         if port == 0 {
             port = listener
                 .local_addr()
@@ -94,7 +113,7 @@ pub async fn bind(config: &Config) -> Result<Vec<TcpListener>, BindError> {
         Some(0) => {
             let mut last = None;
             for _ in 0..EPHEMERAL_ATTEMPTS {
-                match bind_all(&addrs, 0) {
+                match bind_all(&addrs, 0, config.address_is_default) {
                     Ok(listeners) => return Ok(listeners),
                     Err(e) if e.kind() == io::ErrorKind::AddrInUse && addrs.len() > 1 => {
                         last = Some(e)
@@ -104,7 +123,7 @@ pub async fn bind(config: &Config) -> Result<Vec<TcpListener>, BindError> {
             }
             Err(last.expect("at least one attempt was made"))
         }
-        Some(port) => bind_all(&addrs, port),
+        Some(port) => bind_all(&addrs, port, config.address_is_default),
         None => bind_first_free(config, AUTO_PORT_START, AUTO_PORT_END).await,
     }
 }
@@ -117,7 +136,7 @@ pub async fn bind_first_free(
 ) -> Result<Vec<TcpListener>, BindError> {
     let addrs = config_ips(config);
     for port in start..=end {
-        match bind_all(&addrs, port) {
+        match bind_all(&addrs, port, config.address_is_default) {
             Ok(listeners) => return Ok(listeners),
             Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
             Err(e) => return Err(e),
@@ -201,7 +220,7 @@ mod tests {
         if !have_ipv6() {
             return;
         }
-        let ls = bind_all(&[V4_ALL, V6_ALL], 0).unwrap();
+        let ls = bind_all(&[V4_ALL, V6_ALL], 0, false).unwrap();
         assert_eq!(ls.len(), 2);
         let (a, b) = (ls[0].local_addr().unwrap(), ls[1].local_addr().unwrap());
         assert!(a.is_ipv4() && b.is_ipv6());
@@ -213,7 +232,7 @@ mod tests {
         if !have_ipv6() {
             return;
         }
-        let ls = bind_all(&[V4_LO, V6_LO], 0).unwrap();
+        let ls = bind_all(&[V4_LO, V6_LO], 0, false).unwrap();
         let port = ls[0].local_addr().unwrap().port();
         assert_eq!(ls[1].local_addr().unwrap().port(), port);
         for (l, ip) in ls.iter().zip([V4_LO, V6_LO]) {
@@ -230,15 +249,42 @@ mod tests {
             return;
         }
         // A port that is busy on ::1 only: bind both on port 0, drop the IPv4 one.
-        let mut both = bind_all(&[V4_LO, V6_LO], 0).unwrap();
+        let mut both = bind_all(&[V4_LO, V6_LO], 0, false).unwrap();
         let port = both[0].local_addr().unwrap().port();
         let _v6 = both.pop().unwrap();
         drop(both);
 
-        let err = bind_all(&[V4_LO, V6_LO], port).unwrap_err();
+        let err = bind_all(&[V4_LO, V6_LO], port, false).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
         assert!(err.to_string().contains(&format!("[::1]:{port}")), "{err}");
         // The IPv4 listener made before the failure is gone again.
         listen(SocketAddr::new(V4_LO, port)).expect("IPv4 side of the port is free");
+    }
+
+    /// An IPv6 address no host owns, so binding it fails with `AddrNotAvailable`.
+    const V6_UNOWNED: IpAddr = IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
+
+    #[tokio::test]
+    async fn best_effort_skips_an_ipv6_address_that_cannot_bind() {
+        let ls = bind_all(&[V4_LO, V6_UNOWNED], 0, true).unwrap();
+        assert_eq!(ls.len(), 1);
+        assert!(ls[0].local_addr().unwrap().is_ipv4());
+
+        let err = bind_all(&[V4_LO, V6_UNOWNED], 0, false).unwrap_err();
+        assert!(err.to_string().contains("2001:db8::1"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn best_effort_still_fails_when_ipv6_port_is_taken() {
+        if !have_ipv6() {
+            return;
+        }
+        let mut both = bind_all(&[V4_ALL, V6_ALL], 0, false).unwrap();
+        let port = both[0].local_addr().unwrap().port();
+        let _v6 = both.pop().unwrap();
+        drop(both);
+
+        let err = bind_all(&[V4_ALL, V6_ALL], port, true).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
     }
 }

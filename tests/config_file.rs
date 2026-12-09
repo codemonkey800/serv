@@ -856,4 +856,13 @@ fn a_flag_and_a_variable_each_replace_the_files_address_list() {
     assert_eq!(c.address, vec!["192.168.1.5".parse().unwrap()]);
     let c = load_ok(text, &[], &[("SERV_ADDRESS", "0.0.0.0")]);
     assert_eq!(c.address, vec![Ipv4Addr::UNSPECIFIED.into()]);
+    assert!(!c.address_is_default);
+}
+
+#[test]
+fn an_address_key_clears_address_is_default() {
+    let c = load_ok("address = \"::1\"\n", &[], &[]);
+    assert!(!c.address_is_default);
+    let c = load_ok("port = 9000\n", &[], &[]);
+    assert!(c.address_is_default);
 }

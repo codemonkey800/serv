@@ -45,6 +45,9 @@ pub struct Config {
     /// `None` walks 8080..=8100 for a free port. `Some(0)` is ephemeral.
     pub port: Option<u16>,
     pub address: Vec<BindAddr>,
+    /// No address was given, so `address` is the default list. Only then is a failing
+    /// IPv6 listener skipped instead of fatal.
+    pub address_is_default: bool,
     /// `-d`: directory listings.
     pub show_dir: bool,
     /// `-i`: serve index.html for folders.
@@ -140,10 +143,17 @@ impl Config {
                 .collect()
         });
         let ext = cli.ext.trim_start_matches('.').to_string();
+        let address_is_default = cli.address.is_empty();
+        let address = if address_is_default {
+            BindAddr::defaults()
+        } else {
+            bind::normalize(cli.address)
+        };
         Config {
             root,
             port: cli.port,
-            address: bind::normalize(cli.address),
+            address,
+            address_is_default,
             show_dir: cli.show_dir,
             index: cli.index,
             gzip: cli.gzip,
@@ -197,6 +207,7 @@ impl Config {
             root: path.as_ref().to_path_buf(),
             port: Some(0),
             address: vec![Ipv4Addr::LOCALHOST.into()],
+            address_is_default: false,
             show_dir: true,
             index: true,
             gzip: false,
