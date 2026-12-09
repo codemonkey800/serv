@@ -5,8 +5,10 @@ import { downloadUrl } from '../api/client';
 import { currentInfo } from '../api/info';
 import type { ArchiveFormat } from '../api/types';
 import { mode, path, rawUrl } from '../app/router';
+import { showHidden } from '../browser/order';
 import { Icon } from '../lib/icons';
 import { toast } from '../lib/toast';
+import { downloadCommand, type CommandKind } from './command';
 import './share.css';
 
 // ---- helpers (exported for tests) ----
@@ -104,6 +106,18 @@ const FORMATS: { label: string; ext: string; format?: ArchiveFormat }[] = [
   { label: 'Gzipped tar', ext: '.tar.gz', format: 'tar.gz' },
 ];
 
+const COMMANDS: { kind: CommandKind; label: string; hint: string; aria: string }[] = [
+  { kind: 'curl-zip', label: 'curl', hint: '.zip', aria: 'Copy curl command for a zip' },
+  { kind: 'curl-tar', label: 'curl', hint: '.tar', aria: 'Copy curl command for a tar' },
+  {
+    kind: 'curl-tar.gz',
+    label: 'curl',
+    hint: '.tar.gz',
+    aria: 'Copy curl command for a gzipped tar',
+  },
+  { kind: 'wget', label: 'wget', hint: 'recursive', aria: 'Copy recursive wget command' },
+];
+
 /** The header's folder download: a button opening a menu of archive formats. */
 function FolderDownload() {
   const [open, setOpen] = createSignal(false);
@@ -123,6 +137,18 @@ function FolderDownload() {
       e.stopPropagation();
       close(true);
     }
+  };
+  const copyCommand = async (kind: CommandKind) => {
+    const cmd = downloadCommand(kind, {
+      origin: location.origin,
+      path: path(),
+      rootName: currentInfo()?.rootName,
+      auth: currentInfo()?.auth ?? false,
+      hidden: showHidden(),
+    });
+    close(true);
+    if (await copyText(cmd)) toast('Command copied');
+    else toast('Could not copy the command', { kind: 'error' });
   };
   document.addEventListener('pointerdown', onDocPointer);
   document.addEventListener('keydown', onDocKey, true);
@@ -160,6 +186,22 @@ function FolderDownload() {
                 {f.label}
                 <small>{f.ext}</small>
               </a>
+            )}
+          </For>
+          <div class="msep" />
+          <div class="mhead">Copy command</div>
+          <For each={COMMANDS}>
+            {(c) => (
+              <button
+                class="mi"
+                role="menuitem"
+                data-copy={c.kind}
+                aria-label={c.aria}
+                onClick={() => copyCommand(c.kind)}
+              >
+                {c.label}
+                <small>{c.hint}</small>
+              </button>
             )}
           </For>
         </div>
