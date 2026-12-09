@@ -50,6 +50,8 @@ One instance serves one folder. To serve another folder, enable another instance
 
 The service starts after `network-online.target`. It also waits for the mount of the folder (`RequiresMountsFor=`), so a folder on a NAS or a USB disk works.
 
+For monitoring, probe the [health check](../README.md#health-check): `curl -fsS http://127.0.0.1:3000/__serv/health` answers `ok` without a login. Fix the port with `SERV_PORT` first, since the default moves to the next free port.
+
 ## File permissions
 
 The service runs as a throwaway user that owns nothing. It reads the folder through the "other" permission bits. The folder, all its parents and the files must be readable by other users (`chmod o+rX`).
@@ -115,6 +117,37 @@ For several logins, use `SERV_AUTH`. It is one double-quoted value with one `USE
 SERV_AUTH="alice:pw1
 bob:pw2"
 ```
+
+### Config file
+
+A [config file](../README.md#config-file) works too. Set `SERV_CONFIG` to it. Unlike an `EnvironmentFile=`, which systemd reads as root, serv reads the config file itself, as the service user. A file only root can read stops serv with `cannot read config file`, and a file the throwaway user can read is readable by every other user too.
+
+When the file holds passwords (`[[user]]` or `auth`), hand it over as a credential. systemd reads it as root and gives this instance alone a private copy, under a path that `%d` stands for:
+
+```sh
+sudo install -m 600 /dev/null /etc/serv-files.toml
+sudoedit /etc/serv-files.toml
+```
+
+```toml
+# /etc/serv-files.toml
+port = 3000
+no-dotfiles = true
+
+[[user]]
+name = "alice"
+password = "pw1"
+```
+
+```ini
+[Service]
+LoadCredential=serv.toml:/etc/serv-files.toml
+Environment=SERV_CONFIG=%d/serv.toml
+```
+
+- A file without passwords can be world-readable. Point `SERV_CONFIG` at it directly, with no `LoadCredential=`.
+- `path` and `cache-dir` in the file have no effect, because the unit passes the folder and `--cache-dir` as flags, and a flag beats the file. A `SERV_*` variable in the drop-in beats the file too.
+- Relative paths in the file resolve against the file's folder. For a credential that is the private copy's folder, so give `cert`, `key` and `mimetypes` as absolute paths.
 
 ## Ports under 1024
 

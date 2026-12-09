@@ -40,12 +40,12 @@ serv is a Rust alternative to NPM's [`http-server`](https://github.com/http-part
 ## Highlights
 
 - **One binary, no runtime.** The web UI is compiled into the executable. There is nothing else to install or ship.
-- **A real file browser.** List and grid views with thumbnails, sorting and filters, the folder's README underneath, and folder downloads as zip, tar or tar.gz. It stays smooth past 10,000 entries.
+- **A real file browser.** List and grid views with thumbnails, sorting and filters, the folder's README underneath, and folder downloads as zip, tar or tar.gz. It stays smooth past 10,000 entries. curl, lynx and `wget -r` get plain listings.
 - **Viewers for most file types.** Images, video, audio, PDF, Markdown, code, CSV, JSON, fonts, zip archives and HTML, each with a SHA-256 checksum button.
 - **Fuzzy search.** Press `/` to search the folder you're in, or everything under the root.
 - **Write mode.** Uploads, new folders, rename and delete with one flag, or one switch each, guarded by safety checks.
 - **Read-only WebDAV.** `--webdav` mounts the folder in Finder, Windows, rclone or davfs2.
-- **Ready for a reverse proxy.** `--path-prefix /files` runs serv at a subpath of your domain.
+- **Ready for a server.** A TOML config file, a hardened systemd unit in the Linux packages, a health check endpoint, and `--path-prefix /files` to run behind a reverse proxy.
 - **Still a full static server.** SPA mode, proxy fallback, live reload, compression, CORS, HTTPS and multiple logins.
 
 ## Why serv
@@ -159,6 +159,8 @@ serv dist --spa                              # single-page app: unknown routes g
 serv --live-reload site                      # reload open pages when files change
 serv -a 127.0.0.1 --write ~/inbox            # accept uploads, loopback only
 serv --auth alice:pw1 --auth bob:pw2 ~/share # two logins
+serv --config serv.toml                      # settings from a config file
+curl 'http://127.0.0.1:8080/?simple'         # list a folder from the shell
 ```
 
 <p align="center">
@@ -438,22 +440,7 @@ Every flag except `-v` and `-h` also reads a variable. The name is `SERV_` plus 
 SERV_PORT=3000 SERV_WRITE=1 SERV_USERNAME=me SERV_PASSWORD=secret SERV_PATH=~/share serv        # a one-liner
 ```
 
-```ini
-# systemd unit. Keep the credentials in a file only root can read (chmod 600), not in the unit:
-# `systemctl show` prints Environment= and unit files are world-readable.
-[Service]
-Environment=SERV_PORT=3000
-Environment=SERV_WRITE=1
-Environment=SERV_PATH=/srv/share
-EnvironmentFile=/etc/serv.env
-ExecStart=/usr/local/bin/serv
-```
-
-```sh
-# /etc/serv.env, mode 600
-SERV_USERNAME=me
-SERV_PASSWORD=secret
-```
+Under systemd, set the variables in a drop-in for the `serv@.service` unit that the Linux packages ship. [`docs/systemd.md`](docs/systemd.md) covers that, plus keeping passwords out of the unit and loading a config file.
 
 #### Config file
 
