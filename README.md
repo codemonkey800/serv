@@ -187,6 +187,10 @@ wget -r -np -R 'index.html?raw*' 'http://127.0.0.1:8080/photos/?raw'
 curl 'http://127.0.0.1:8080/photos/?simple'
 ```
 
+<p align="center">
+  <img src="docs/images/plain-listing.png" alt="lynx showing serv's plain listing of a Documents folder, with file names, sizes and modified times" width="600">
+</p>
+
 ### Viewers
 
 Add `?view` to any file URL, or click a file in the browser, to open it in a viewer. The left and right arrow keys move to the previous and next file in the folder. Every file viewer, except for entries inside an archive, has a checksum button that shows the file's SHA-256 and copies it.
