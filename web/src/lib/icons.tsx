@@ -159,6 +159,14 @@ export function IconUpload(props: IconProps) {
   );
 }
 
+export function IconCamera(props: IconProps) {
+  return (
+    <svg class={'i' + (props.class ? ' ' + props.class : '')} viewBox="0 0 24 24" aria-hidden="true">
+      <g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"><path d="M13.997 4a2 2 0 0 1 1.76 1.05l.486.9A2 2 0 0 0 18.003 7H20a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h1.997a2 2 0 0 0 1.759-1.048l.489-.904A2 2 0 0 1 10.004 4z"/><circle cx="12" cy="13" r="3"/></g>
+    </svg>
+  );
+}
+
 export function IconPlus(props: IconProps) {
   return (
     <svg class={'i' + (props.class ? ' ' + props.class : '')} viewBox="0 0 24 24" aria-hidden="true">
@@ -363,6 +371,7 @@ export const icons = {
   monitor: IconMonitor,
   folderplus: IconFolderplus,
   upload: IconUpload,
+  camera: IconCamera,
   plus: IconPlus,
   chl: IconChl,
   folderx: IconFolderx,
