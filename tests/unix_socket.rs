@@ -182,3 +182,221 @@ async fn bind_sockets_failure_removes_the_sockets_made_before_it() {
     assert!(!first.exists(), "the first socket is removed again");
     assert_eq!(fs::read_to_string(&second).unwrap(), "in the way");
 }
+
+// ---- Serving on the socket ----
+
+use std::time::Duration;
+
+use serv::config::Config;
+
+/// A config over a fresh root and cache folder.
+fn config_in(root: &tempfile::TempDir, cache: &tempfile::TempDir) -> Config {
+    let mut config = Config::for_root(root.path());
+    config.cache_dir = cache.path().to_path_buf();
+    config
+}
+
+/// A client that sends every request over the socket at `path`.
+fn socket_client(path: &Path) -> reqwest::Client {
+    reqwest::Client::builder()
+        .unix_socket(path)
+        .build()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn round_trip_over_the_socket() {
+    let (root, cache, dir) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    fs::write(root.path().join("hello.txt"), "hello over a socket").unwrap();
+    let path = sock_in(&dir, "s.sock");
+    let config = config_in(&root, &cache);
+    let listeners = bind_sockets(&[BindAddr::Unix(path.clone())]).unwrap();
+    let server = tokio::spawn(serv::serve_all(listeners, config));
+
+    let client = socket_client(&path);
+    let res = client
+        .get("http://localhost/__serv/health")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.text().await.unwrap(), "ok");
+
+    let res = client
+        .get("http://localhost/hello.txt")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.text().await.unwrap(), "hello over a socket");
+    server.abort();
+}
+
+#[tokio::test]
+async fn info_over_a_socket_only_server_has_no_lan_urls() {
+    let (root, cache, dir) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let path = sock_in(&dir, "s.sock");
+    let listeners = bind_sockets(&[BindAddr::Unix(path.clone())]).unwrap();
+    let server = tokio::spawn(serv::serve_all(listeners, config_in(&root, &cache)));
+
+    let res = socket_client(&path)
+        .get("http://localhost/__serv/api/info")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let info: serde_json::Value = res.json().await.unwrap();
+    assert_eq!(info["lanUrls"], serde_json::json!([]));
+    server.abort();
+}
+
+#[tokio::test]
+async fn one_server_answers_on_tcp_and_on_a_socket() {
+    let (root, cache, dir) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let path = sock_in(&dir, "s.sock");
+    let mut config = config_in(&root, &cache);
+    config.port = Some(0);
+    config.address = vec![
+        BindAddr::Ip("127.0.0.1".parse().unwrap()),
+        BindAddr::Unix(path.clone()),
+    ];
+    let mut listeners: Vec<Listener> = serv::server::bind(&config)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(Listener::from)
+        .collect();
+    listeners.extend(bind_sockets(&config.address).unwrap());
+    let port = listeners[0].tcp_addr().unwrap().unwrap().port();
+    let server = tokio::spawn(serv::serve_all(listeners, config));
+
+    let tcp = reqwest::get(format!("http://127.0.0.1:{port}/__serv/health"))
+        .await
+        .unwrap();
+    assert_eq!(tcp.text().await.unwrap(), "ok");
+    let unix = socket_client(&path)
+        .get("http://localhost/__serv/health")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unix.text().await.unwrap(), "ok");
+    server.abort();
+}
+
+#[tokio::test]
+async fn graceful_shutdown_removes_the_socket() {
+    let (root, cache, dir) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let path = sock_in(&dir, "s.sock");
+    let app = {
+        let state = serv::state::AppState::new(config_in(&root, &cache), None).unwrap();
+        serv::app(state)
+    };
+    let socket = UnixSocket::bind(&path).unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(socket.serve(app, async {
+        let _ = rx.await;
+    }));
+
+    // It serves before the signal.
+    let res = socket_client(&path)
+        .get("http://localhost/__serv/health")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    assert!(path.exists());
+
+    tx.send(()).unwrap();
+    let out = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server stops after shutdown")
+        .unwrap();
+    assert!(out.is_ok(), "{out:?}");
+    assert!(!path.exists(), "the socket is removed on shutdown");
+}
+
+#[tokio::test]
+async fn aborting_serve_all_removes_the_socket() {
+    let (root, cache, dir) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let path = sock_in(&dir, "s.sock");
+    let listeners = bind_sockets(&[BindAddr::Unix(path.clone())]).unwrap();
+    let server = tokio::spawn(serv::serve_all(listeners, config_in(&root, &cache)));
+    let res = socket_client(&path)
+        .get("http://localhost/__serv/health")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+    assert!(
+        !path.exists(),
+        "the socket is removed when the task is dropped"
+    );
+}
+
+#[tokio::test]
+async fn tls_with_a_socket_is_refused() {
+    let (root, cache, dir) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let ck = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let mut config = config_in(&root, &cache);
+    config.cert = dir.path().join("cert.pem");
+    config.key = dir.path().join("key.pem");
+    fs::write(&config.cert, ck.cert.pem()).unwrap();
+    fs::write(&config.key, ck.signing_key.serialize_pem()).unwrap();
+    config.tls = true;
+
+    let path = sock_in(&dir, "s.sock");
+    let listeners = bind_sockets(&[BindAddr::Unix(path.clone())]).unwrap();
+    let err = serv::serve_all(listeners, config).await.unwrap_err();
+    assert!(err.to_string().contains("--tls"), "{err:#}");
+    assert!(!path.exists(), "the socket is removed again");
+}
+
+#[test]
+fn binary_refuses_a_regular_file_at_the_socket_path() {
+    let (root, dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let file = dir.path().join("precious");
+    fs::write(&file, "keep me").unwrap();
+
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_serv"));
+    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("SERV_")) {
+        cmd.env_remove(k);
+    }
+    // No `-o`: it would open a browser if the bind unexpectedly worked.
+    let out = cmd
+        .arg("-a")
+        .arg(format!("unix:{}", file.display()))
+        .arg(root.path())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("not a socket"), "{stderr}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "keep me");
+}

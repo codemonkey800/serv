@@ -20,8 +20,9 @@ pub struct AppState {
     pub config: Arc<Config>,
     /// The canonical root folder.
     pub root: Arc<Root>,
-    /// The address the server is bound to (the real port when `-p 0`).
-    pub local_addr: SocketAddr,
+    /// The first IP address the server is bound to (the real port when `-p 0`). `None` when it
+    /// listens only on Unix sockets.
+    pub local_addr: Option<SocketAddr>,
     pub ffmpeg: Option<PathBuf>,
     pub ffprobe: Option<PathBuf>,
     pub thumbs: Arc<Thumbs>,
@@ -36,7 +37,7 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(config: Config, local_addr: SocketAddr) -> Result<AppState> {
+    pub fn new(config: Config, local_addr: impl Into<Option<SocketAddr>>) -> Result<AppState> {
         let canon = std::fs::canonicalize(&config.root)
             .with_context(|| format!("cannot open root folder {}", config.root.display()))?;
         let users = Arc::new(config.users()?);
@@ -45,7 +46,7 @@ impl AppState {
             users,
             access,
             root: Arc::new(Root { canon }),
-            local_addr,
+            local_addr: local_addr.into(),
             ffmpeg: which::which("ffmpeg").ok(),
             ffprobe: which::which("ffprobe").ok(),
             thumbs: Arc::new(Thumbs::new(&config)),

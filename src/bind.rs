@@ -16,6 +16,7 @@ use std::{
     path::Path,
 };
 
+use axum::Router;
 use serde::{
     Deserialize, Deserializer,
     de::{self, Visitor},
@@ -288,6 +289,27 @@ impl UnixSocket {
     /// The tokio listener, for accepting connections.
     pub fn listener(&self) -> &tokio::net::UnixListener {
         &self.listener
+    }
+
+    /// Serves `app` on the socket until `shutdown` resolves, then drains connections. The socket
+    /// file is removed when this returns or the future is dropped. Requests have no client IP,
+    /// so there is no `ConnectInfo`.
+    pub async fn serve(
+        self,
+        app: Router,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> anyhow::Result<()> {
+        // The guard lives until the end of the function, so the file is removed afterwards.
+        let UnixSocket {
+            listener,
+            _guard: guard,
+            ..
+        } = self;
+        let _guard = guard;
+        axum::serve(listener, app.into_make_service())
+            .with_graceful_shutdown(shutdown)
+            .await?;
+        Ok(())
     }
 }
 
