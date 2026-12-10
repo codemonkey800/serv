@@ -4,6 +4,7 @@ import {
   fetchList,
   fileHash,
   mkdir,
+  move,
   remove,
   rename,
   search,
@@ -208,6 +209,12 @@ describe('requests', () => {
     await rename('/d/n', 'm');
     expect(JSON.parse(lastInit(f).body as string)).toEqual({ path: '/d/n', newName: 'm' });
 
+    await move('/d/m', '/e/');
+    expect(lastUrl(f)).toBe('/__serv/api/fs/move');
+    expect(lastInit(f).method).toBe('POST');
+    expect((lastInit(f).headers as Record<string, string>)['X-Serv-Write']).toBe('1');
+    expect(JSON.parse(lastInit(f).body as string)).toEqual({ path: '/d/m', dest: '/e/' });
+
     stubFetch(json({ ok: true }));
     expect(await remove('/d/m', true)).toEqual({ ok: true });
   });
@@ -241,6 +248,9 @@ describe('under a path prefix', () => {
     expect(lastUrl(f)).toBe('/files/__serv/api/list?path=/a%20b/&hidden=1');
     await mkdir('/d/', 'n');
     expect(lastUrl(f)).toBe('/files/__serv/api/fs/mkdir');
+    await move('/d/n', '/e/');
+    expect(lastUrl(f)).toBe('/files/__serv/api/fs/move');
+    expect(JSON.parse(lastInit(f).body as string)).toEqual({ path: '/d/n', dest: '/e/' });
     await upload('/d/', 'a.txt', new Blob(['x']));
     expect(lastUrl(f)).toBe('/files/__serv/api/fs/upload?path=/d/&name=a.txt');
     expect(zipEntryUrl('/a.zip', 'x')).toBe('/files/__serv/zip/entry?path=/a.zip&entry=x');
