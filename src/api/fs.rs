@@ -1,9 +1,8 @@
 //! Write-mode routes under `/__serv/api/fs/`. The filesystem work lives in [`crate::write`].
 //!
 //! Each route checks its own operation ([`Op`]) for the caller before anything else, then the
-//! header, origin and host guards that every write route shares. See [`guard`].
-
-use std::path::Path;
+//! header, origin and host guards that every write route shares. See [`guard`]. The checks
+//! against the folder rules need the path, so they run in [`crate::write`].
 
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -17,7 +16,7 @@ use serde_json::json;
 use tokio::io::AsyncWriteExt;
 
 use super::search::{raw_params, raw_path};
-use crate::access::{Caller, Op, Ops};
+use crate::access::{Caller, Op};
 use crate::state::AppState;
 use crate::write::{self, Ctx, OnConflict, PartGuard, WriteError, WriteResult};
 
@@ -29,7 +28,6 @@ pub async fn upload(State(s): State<AppState>, req: Request) -> Response {
     if let Err(r) = guard(&s, &caller, Op::Upload, req.headers(), req.uri()) {
         return r;
     }
-    let can = s.access.ops(&caller, Path::new(""));
     let mut path = String::from("/");
     let mut name = None;
     let mut overwrite = false;
@@ -75,8 +73,8 @@ pub async fn upload(State(s): State<AppState>, req: Request) -> Response {
     {
         return write_error(WriteError::TooLarge);
     }
-    let ctx = ctx(&s);
-    match do_upload(ctx, path, name, on_conflict, can, max, req.into_body()).await {
+    let ctx = ctx(&s, caller);
+    match do_upload(ctx, path, name, on_conflict, max, req.into_body()).await {
         Ok(entry) => super::json_ok(&entry),
         Err(e) => write_error(e),
     }
@@ -87,12 +85,11 @@ async fn do_upload(
     path: String,
     name: String,
     on_conflict: OnConflict,
-    can: Ops,
     max: Option<u64>,
     body: Body,
 ) -> WriteResult<crate::api::list::Entry> {
     let c = ctx.clone();
-    let up = blocking(move || write::prepare_upload(&c, &path, &name, on_conflict, can)).await?;
+    let up = blocking(move || write::prepare_upload(&c, &path, &name, on_conflict)).await?;
     let mut file = tokio::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -122,11 +119,12 @@ struct MkdirBody {
 }
 
 pub async fn mkdir(State(s): State<AppState>, req: Request) -> Response {
-    let b: MkdirBody = match guarded_json(&s, Op::Mkdir, req).await {
+    let caller = Caller::of(req.extensions());
+    let b: MkdirBody = match guarded_json(&s, &caller, Op::Mkdir, req).await {
         Ok(b) => b,
         Err(r) => return r,
     };
-    let ctx = ctx(&s);
+    let ctx = ctx(&s, caller);
     match blocking(move || write::mkdir(&ctx, &b.path, &b.name)).await {
         Ok(entry) => super::json_ok(&entry),
         Err(e) => write_error(e),
@@ -141,11 +139,12 @@ struct RenameBody {
 }
 
 pub async fn rename(State(s): State<AppState>, req: Request) -> Response {
-    let b: RenameBody = match guarded_json(&s, Op::Rename, req).await {
+    let caller = Caller::of(req.extensions());
+    let b: RenameBody = match guarded_json(&s, &caller, Op::Rename, req).await {
         Ok(b) => b,
         Err(r) => return r,
     };
-    let ctx = ctx(&s);
+    let ctx = ctx(&s, caller);
     match blocking(move || write::rename(&ctx, &b.path, &b.new_name)).await {
         Ok(entry) => super::json_ok(&entry),
         Err(e) => write_error(e),
@@ -160,20 +159,23 @@ struct DeleteBody {
 }
 
 pub async fn delete(State(s): State<AppState>, req: Request) -> Response {
-    let b: DeleteBody = match guarded_json(&s, Op::Delete, req).await {
+    let caller = Caller::of(req.extensions());
+    let b: DeleteBody = match guarded_json(&s, &caller, Op::Delete, req).await {
         Ok(b) => b,
         Err(r) => return r,
     };
-    let ctx = ctx(&s);
+    let ctx = ctx(&s, caller);
     match blocking(move || write::delete(&ctx, &b.path, b.recursive)).await {
         Ok(()) => super::json_ok(&json!({ "ok": true })),
         Err(e) => write_error(e),
     }
 }
 
-fn ctx(s: &AppState) -> Ctx {
+fn ctx(s: &AppState, caller: Caller) -> Ctx {
     Ctx {
         root: s.root.clone(),
+        access: s.access.clone(),
+        caller,
         dotfiles: s.config.dotfiles,
         show_dir: s.config.show_dir,
         follow_external: s.config.follow_external_symlinks,
@@ -184,11 +186,16 @@ fn ctx(s: &AppState) -> Ctx {
 /// The write guards, in order:
 ///
 /// 1. Some write operation is on (`--write` or an `--allow-*` flag): else 403 `write_disabled`.
-/// 2. The caller may do this route's `op`: else 403 `forbidden`, naming the operation and the
-///    flag that would allow it. Needs no path yet, so an upload is refused before its body is read.
+/// 2. The caller holds this route's `op` in some rule: else 403 `forbidden`, naming the operation
+///    and the flag that would allow it. Needs no path yet, so an upload is refused before its
+///    body is read.
 /// 3. The `X-Serv-Write: 1` header.
 /// 4. A same-origin `Origin` when one is sent.
 /// 5. Without a login, a literal IP or `localhost` host (DNS rebinding).
+///
+/// What follows is per path: [`crate::write`] checks the folder as asked, then its real
+/// location, against the folder rules. A refusal there is 403 `forbidden` too. An upload's path
+/// is in the query, so that check also runs before its body is read.
 fn guard(
     s: &AppState,
     caller: &Caller,
@@ -289,16 +296,11 @@ fn normalize_authority(authority: &str, scheme: &str) -> String {
 /// Runs the guards for `op`, then reads and parses a small JSON body.
 async fn guarded_json<T: DeserializeOwned>(
     s: &AppState,
+    caller: &Caller,
     op: Op,
     req: Request,
 ) -> Result<T, Response> {
-    guard(
-        s,
-        &Caller::of(req.extensions()),
-        op,
-        req.headers(),
-        req.uri(),
-    )?;
+    guard(s, caller, op, req.headers(), req.uri())?;
     let bytes = axum::body::to_bytes(req.into_body(), MAX_JSON_BODY)
         .await
         .map_err(|_| bad_request("unreadable or oversized body"))?;
@@ -332,6 +334,7 @@ fn write_error(e: WriteError) -> Response {
         WriteError::Path(p) => super::path_error(p),
         WriteError::BadRequest(m) => bad_request(m),
         WriteError::Forbidden(m) => super::error(StatusCode::FORBIDDEN, "forbidden", m),
+        WriteError::Denied { op, folder } => super::denied(op, &folder),
         WriteError::Conflict(m) => super::error(StatusCode::CONFLICT, "conflict", m),
         WriteError::TooLarge => super::error(
             StatusCode::PAYLOAD_TOO_LARGE,

@@ -22,6 +22,7 @@ use axum::routing::{any, get, post, put};
 use serde::Serialize;
 use serde_json::json;
 
+use crate::access::Op;
 use crate::config::Config;
 use crate::safe_path::PathError;
 use crate::state::AppState;
@@ -70,6 +71,17 @@ pub fn error(status: StatusCode, code: &str, message: impl Into<String>) -> Resp
     let mut res = json_ok(&body);
     *res.status_mut() = status;
     res
+}
+
+/// The 403 `forbidden` for a write that a folder's rule doesn't allow. `folder` is the folder
+/// as the request named it (root-relative, ending in `/`), never its real location, so a
+/// symlink's target is not leaked. #16 adds the 401 case here, for a caller who could sign in.
+pub(crate) fn denied(op: Op, folder: &str) -> Response {
+    error(
+        StatusCode::FORBIDDEN,
+        "forbidden",
+        format!("{op} is not allowed in {folder}"),
+    )
 }
 
 /// A 200 JSON response. Every serv JSON body goes through here: `<`, `>` and `&` inside

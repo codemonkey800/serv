@@ -1,7 +1,10 @@
 //! Write mode: upload, mkdir, rename, delete.
 //!
-//! Which of them a caller may do is decided in [`crate::api::fs`]; [`prepare_upload`] also
-//! takes the caller's operations, because an upload may need `mkdir` and `delete` too.
+//! [`crate::api::fs`] checks that the caller holds an operation in some rule. The per-path
+//! checks live here, because the path is only known once the request is read: each write is
+//! checked against the rule of the folder as asked (before the disk is touched), then against
+//! the rule of its real location, and a rename or delete of a folder that has its own rule, or
+//! holds one, is refused. An upload may need `mkdir` and `delete` too.
 //!
 //! The filesystem side of the `/__serv/api/fs/*` routes. Everything here is blocking; the
 //! handlers in [`crate::api::fs`] call it from `spawn_blocking`. Every path is resolved with
@@ -10,10 +13,11 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use percent_encoding::percent_decode_str;
 
-use crate::access::{Op, Ops};
+use crate::access::{Access, Caller, Op};
 use crate::api::list::{Entry, link_target};
 use crate::files::mime;
 use crate::safe_path::{self, PathError, ResolveOpts, Resolved, Root};
@@ -24,6 +28,11 @@ pub enum WriteError {
     Path(PathError),
     BadRequest(&'static str),
     Forbidden(&'static str),
+    /// A folder's rule doesn't allow `op`. `folder` is the folder as asked, ending in `/`.
+    Denied {
+        op: Op,
+        folder: String,
+    },
     Conflict(&'static str),
     TooLarge,
     Io(io::Error),
@@ -51,7 +60,10 @@ pub type WriteResult<T> = Result<T, WriteError>;
 /// What every write op needs from the app state.
 #[derive(Debug, Clone)]
 pub struct Ctx {
-    pub root: std::sync::Arc<Root>,
+    pub root: Arc<Root>,
+    /// The folder rules, checked against every write path.
+    pub access: Arc<Access>,
+    pub caller: Caller,
     /// False with `--no-dotfiles`: dotfile names and parents are refused.
     pub dotfiles: bool,
     /// False with `-d false`: a response never names another path, so no `linkTarget`.
@@ -69,6 +81,66 @@ impl Ctx {
             allow_dotfiles: self.dotfiles,
             follow_external_symlinks: false,
         }
+    }
+
+    /// The folder as asked, for a message: `/` or `/a/b/`.
+    fn label(asked: &Path) -> String {
+        let mut s = String::from("/");
+        for part in asked.components() {
+            s.push_str(&part.as_os_str().to_string_lossy());
+            s.push('/');
+        }
+        s
+    }
+
+    /// The first check, with no disk access: the rule of the folder as asked allows `op`.
+    fn check_asked(&self, op: Op, asked: &Path) -> WriteResult<()> {
+        if self.access.can(&self.caller, asked, op) {
+            return Ok(());
+        }
+        Err(WriteError::Denied {
+            op,
+            folder: Self::label(asked),
+        })
+    }
+
+    /// The second check: the rule of the real location allows `op` too. The refusal names the
+    /// folder as asked, never the real one.
+    fn check_real(&self, op: Op, asked: &Path, real: &Path) -> WriteResult<()> {
+        if self.access.can(&self.caller, real, op) {
+            return Ok(());
+        }
+        Err(WriteError::Denied {
+            op,
+            folder: Self::label(asked),
+        })
+    }
+
+    /// Whether `op` holds both at the folder as asked and at its real location.
+    fn holds(&self, op: Op, asked: &Path, real: &Path) -> bool {
+        self.access.can(&self.caller, asked, op) && self.access.can(&self.caller, real, op)
+    }
+
+    /// The root-relative real location of a resolved (canonical) path.
+    fn real_of(&self, resolved: &Resolved) -> WriteResult<PathBuf> {
+        self.root
+            .rel_of(&resolved.fs_path)
+            .map(Path::to_path_buf)
+            .ok_or(WriteError::Path(PathError::Forbidden))
+    }
+
+    /// A real folder with a rule of its own, or one below it, can't be renamed or deleted, by
+    /// anyone. A symlink is the entry itself, so it never is pinned.
+    fn check_pinned(&self, src: &Existing) -> WriteResult<()> {
+        if !src.lmeta.is_dir() {
+            return Ok(());
+        }
+        let asked = src.asked_parent.join(&src.name);
+        let real = src.real_parent.join(&src.name);
+        if self.access.has_rule_within(&asked) || self.access.has_rule_within(&real) {
+            return Err(WriteError::Forbidden(PINNED));
+        }
+        Ok(())
     }
 
     /// Resolves an existing folder that a new entry goes into.
@@ -122,17 +194,25 @@ impl Ctx {
     }
 }
 
+/// Why a folder with its own access rule, or one holding such a folder, is kept.
+const PINNED: &str =
+    "this folder has its own access rule, or holds one, so it can't be renamed or deleted";
+
 /// An existing entry found without following its final component, so a symlink is the
 /// link itself.
 struct Existing {
     parent: Resolved,
+    /// The folder holding the entry as asked, and where it really is (both root-relative).
+    asked_parent: PathBuf,
+    real_parent: PathBuf,
     name: String,
     path: PathBuf,
     lmeta: fs::Metadata,
 }
 
-/// Locates an existing entry from a percent-encoded request path. The root gives 400.
-fn locate(ctx: &Ctx, url_path: &str) -> WriteResult<Existing> {
+/// Locates an existing entry from a percent-encoded request path, after checking that the
+/// caller may do `op` in the folder holding it, as asked and for real. The root gives 400.
+fn locate(ctx: &Ctx, op: Op, url_path: &str) -> WriteResult<Existing> {
     let trimmed = url_path.trim_end_matches('/');
     let (parent_raw, last_raw) = trimmed.rsplit_once('/').unwrap_or(("", trimmed));
     let name = percent_decode_str(last_raw)
@@ -151,14 +231,20 @@ fn locate(ctx: &Ctx, url_path: &str) -> WriteResult<Existing> {
     } else {
         parent_raw
     };
+    let asked_parent = safe_path::asked(parent_raw, ctx.dotfiles)?;
+    ctx.check_asked(op, &asked_parent)?;
     let parent = safe_path::resolve(&ctx.root, parent_raw, &ctx.opts())?;
     if !parent.is_dir() {
         return Err(WriteError::Path(PathError::NotFound));
     }
+    let real_parent = ctx.real_of(&parent)?;
+    ctx.check_real(op, &asked_parent, &real_parent)?;
     let path = parent.fs_path.join(&name);
     let lmeta = fs::symlink_metadata(&path)?;
     Ok(Existing {
         parent,
+        asked_parent,
+        real_parent,
         name,
         path,
         lmeta,
@@ -169,7 +255,10 @@ fn locate(ctx: &Ctx, url_path: &str) -> WriteResult<Existing> {
 pub fn mkdir(ctx: &Ctx, path: &str, name: &str) -> WriteResult<Entry> {
     safe_path::validate_name(name)?;
     ctx.check_new_name(name)?;
+    let asked = safe_path::asked(path, ctx.dotfiles)?;
+    ctx.check_asked(Op::Mkdir, &asked)?;
     let dir = ctx.folder(path)?;
+    ctx.check_real(Op::Mkdir, &asked, &ctx.real_of(&dir)?)?;
     let target = safe_path::resolve_new(&ctx.root, path, name)?;
     fs::create_dir(&target).map_err(|e| match e.kind() {
         io::ErrorKind::AlreadyExists => WriteError::Conflict("the name already exists"),
@@ -182,7 +271,8 @@ pub fn mkdir(ctx: &Ctx, path: &str, name: &str) -> WriteResult<Entry> {
 pub fn rename(ctx: &Ctx, path: &str, new_name: &str) -> WriteResult<Entry> {
     safe_path::validate_name(new_name)?;
     ctx.check_new_name(new_name)?;
-    let src = locate(ctx, path)?;
+    let src = locate(ctx, Op::Rename, path)?;
+    ctx.check_pinned(&src)?;
     let dst = src.parent.fs_path.join(new_name);
     match fs::symlink_metadata(&dst) {
         // A case-only rename on a case-insensitive filesystem sees the source itself.
@@ -199,7 +289,8 @@ pub fn rename(ctx: &Ctx, path: &str, new_name: &str) -> WriteResult<Entry> {
 
 /// `POST delete {path, recursive}`: permanent. A symlink loses the link only.
 pub fn delete(ctx: &Ctx, path: &str, recursive: bool) -> WriteResult<()> {
-    let src = locate(ctx, path)?;
+    let src = locate(ctx, Op::Delete, path)?;
+    ctx.check_pinned(&src)?;
     if src.lmeta.is_dir() {
         if recursive {
             // std's remove_dir_all removes links inside the tree without following them.
@@ -261,28 +352,64 @@ pub struct UploadTarget {
     pub on_conflict: OnConflict,
 }
 
-/// Checks an upload against what the caller `can` do. Missing intermediate folders are created
-/// with `mkdir`, and refused (creating nothing) without it. `Overwrite` is treated as `Fail`
-/// without `delete`, so an existing file is a conflict and keeps its content. `Rename` needs
-/// nothing beyond `upload`.
+/// Checks an upload against the folder rules, before the body is read.
+///
+/// The target folder (`path` plus the folders in `rel_name`) needs `upload`, as asked and for
+/// real. Each missing folder is created with `mkdir`, checked in its parent the same way, and
+/// refused (creating nothing) without it. `Overwrite` is treated as `Fail` unless `delete`
+/// holds on the target folder, so an existing file is a conflict and keeps its content.
+/// `Rename` needs nothing beyond `upload`.
 pub fn prepare_upload(
     ctx: &Ctx,
     path: &str,
     rel_name: &str,
     on_conflict: OnConflict,
-    can: Ops,
 ) -> WriteResult<UploadTarget> {
-    let on_conflict = match on_conflict {
-        OnConflict::Overwrite if !can.contains(Op::Delete) => OnConflict::Fail,
-        other => other,
-    };
+    // The names are checked first, so a `..` never reaches the rule lookup.
+    safe_path::validate_rel_name(rel_name)?;
     ctx.check_new_name(rel_name)?;
+    let (subdirs, file_name) = rel_name.rsplit_once('/').unwrap_or(("", rel_name));
+    let subdirs: Vec<&str> = subdirs.split('/').filter(|n| !n.is_empty()).collect();
+
+    let asked_base = safe_path::asked(path, ctx.dotfiles)?;
+    let mut asked_dir = asked_base.clone();
+    asked_dir.extend(&subdirs);
+    ctx.check_asked(Op::Upload, &asked_dir)?;
+
     let dir = ctx.folder(path)?;
     let target = safe_path::resolve_new(&ctx.root, path, rel_name)?;
-    let (subdirs, file_name) = rel_name.rsplit_once('/').unwrap_or(("", rel_name));
+    let Some(target_dir) = target.parent() else {
+        return Err(WriteError::BadRequest("invalid name"));
+    };
+    let real_dir = safe_path::real_of_new(&ctx.root, target_dir)?;
+    ctx.check_real(Op::Upload, &asked_dir, &real_dir)?;
+
+    // Every folder the upload has to create needs `mkdir` in its parent.
+    let mut creating = false;
+    let mut cur_fs = dir.fs_path.clone();
+    let mut cur_asked = asked_base;
+    for name in &subdirs {
+        creating = creating
+            || matches!(fs::symlink_metadata(cur_fs.join(name)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound);
+        if creating {
+            let cur_real = safe_path::real_of_new(&ctx.root, &cur_fs)?;
+            if !ctx.holds(Op::Mkdir, &cur_asked, &cur_real) {
+                return Err(mkdir_refused(ctx, &cur_asked));
+            }
+        }
+        cur_fs.push(name);
+        cur_asked.push(name);
+    }
+
+    let on_conflict = match on_conflict {
+        OnConflict::Overwrite if !ctx.holds(Op::Delete, &asked_dir, &real_dir) => OnConflict::Fail,
+        other => other,
+    };
+    let file_name = file_name.to_string();
     match fs::symlink_metadata(&target) {
         Ok(_) if on_conflict == OnConflict::Rename => {
-            check_numbered_name(file_name, 1)?;
+            check_numbered_name(&file_name, 1)?;
         }
         Ok(m) if m.is_dir() => return Err(WriteError::Conflict("a folder has that name")),
         Ok(_) if on_conflict != OnConflict::Overwrite => {
@@ -290,33 +417,40 @@ pub fn prepare_upload(
         }
         _ => {}
     }
-    let Some(target_dir) = target.parent() else {
-        return Err(WriteError::BadRequest("invalid name"));
-    };
-    if can.contains(Op::Mkdir) {
+    if creating {
         fs::create_dir_all(target_dir)?;
-    } else if !target_dir.is_dir() {
-        return Err(WriteError::Forbidden(
-            "this upload needs a new folder, and mkdir is not allowed",
-        ));
     }
     // Re-check after creating folders, in case a link was swapped in meanwhile.
     let target_dir = fs::canonicalize(target_dir)?;
-    if !target_dir.starts_with(&ctx.root.canon) {
+    let Some(real_now) = ctx.root.rel_of(&target_dir) else {
         return Err(WriteError::Path(PathError::Forbidden));
-    }
+    };
+    ctx.check_real(Op::Upload, &asked_dir, real_now)?;
     let mut dir_rel = dir.rel;
     if !subdirs.is_empty() {
-        dir_rel.push_str(subdirs);
+        dir_rel.push_str(&subdirs.join("/"));
         dir_rel.push('/');
     }
     Ok(UploadTarget {
         dir_rel,
-        file_name: file_name.to_string(),
-        target: target_dir.join(file_name),
+        target: target_dir.join(&file_name),
         part: target_dir.join(format!(".serv-upload-{:016x}.part", rand::random::<u64>())),
+        file_name,
         on_conflict,
     })
+}
+
+/// The refusal for an upload that needs a new folder in `parent` (as asked). Without `mkdir`
+/// anywhere the message says so; otherwise it names the folder.
+fn mkdir_refused(ctx: &Ctx, parent: &Path) -> WriteError {
+    if ctx.access.ops_anywhere(&ctx.caller).contains(Op::Mkdir) {
+        WriteError::Denied {
+            op: Op::Mkdir,
+            folder: Ctx::label(parent),
+        }
+    } else {
+        WriteError::Forbidden("this upload needs a new folder, and mkdir is not allowed")
+    }
 }
 
 /// `name` with ` (n)` before the extension: `photo.jpg` -> `photo (1).jpg`. The extension starts

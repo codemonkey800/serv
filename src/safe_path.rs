@@ -187,6 +187,57 @@ pub fn resolve(root: &Root, url_path: &str, opts: &ResolveOpts) -> Result<Resolv
     })
 }
 
+/// The decoded, checked segments of a request path as a root-relative path (the root is the
+/// empty path), with no disk access. This is the folder as asked, before any link is followed.
+pub fn asked(url_path: &str, allow_dotfiles: bool) -> Result<PathBuf, PathError> {
+    let (segs, _) = segments(url_path, allow_dotfiles)?;
+    Ok(segs.iter().collect())
+}
+
+/// Checks every `/`-separated name of an upload's `name` (already decoded), with no disk access.
+pub fn validate_rel_name(rel_name: &str) -> Result<(), PathError> {
+    for n in rel_name.split('/') {
+        validate_name(n)?;
+        if bad_on_platform(n) {
+            return Err(PathError::BadRequest);
+        }
+    }
+    Ok(())
+}
+
+/// The real, root-relative location of `target`, which may not exist yet: the canonical deepest
+/// existing ancestor plus the names that are missing. `Forbidden` when that ancestor is outside
+/// the root, or when a link on the way can't be resolved.
+pub fn real_of_new(root: &Root, target: &Path) -> Result<PathBuf, PathError> {
+    let mut missing = Vec::new();
+    let mut cur = target;
+    let canon = loop {
+        match fs::canonicalize(cur) {
+            Ok(c) => break c,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // A dangling link is not a missing name: its target is unknown.
+                if fs::symlink_metadata(cur).is_ok() {
+                    return Err(PathError::Forbidden);
+                }
+                match (cur.file_name(), cur.parent()) {
+                    (Some(name), Some(parent)) => {
+                        missing.push(name);
+                        cur = parent;
+                    }
+                    _ => return Err(PathError::Forbidden),
+                }
+            }
+            Err(_) => return Err(PathError::Forbidden),
+        }
+    };
+    let mut real = root
+        .rel_of(&canon)
+        .ok_or(PathError::Forbidden)?
+        .to_path_buf();
+    real.extend(missing.iter().rev());
+    Ok(real)
+}
+
 /// Checks a single file or folder name supplied by a client.
 pub fn validate_name(name: &str) -> Result<(), PathError> {
     let bad = name.is_empty()

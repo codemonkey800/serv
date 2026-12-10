@@ -7,6 +7,7 @@ use std::time::Duration;
 use common::{TestServer, spawn};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
+use serv::access::Op;
 
 async fn writable() -> TestServer {
     spawn(|c| c.write = true).await
@@ -1330,4 +1331,399 @@ async fn rename_through_external_symlink_is_refused_even_with_follow() {
     assert!(!t.path("vlink (1)").exists());
     assert!(!t.path("dangling (1)").exists());
     assert!(part_files(t.root_path()).is_empty());
+}
+
+// ---- folder limits ----
+
+/// A server whose write switches are limited to folders. `dirs` are created under the root
+/// first, `everywhere` are the bare switches and `rules` the `--allow-OP=DIR` forms.
+async fn limited(dirs: &[&str], everywhere: &[Op], rules: &[(Op, &str)]) -> TestServer {
+    spawn(|c| {
+        for d in dirs {
+            std::fs::create_dir_all(c.root.join(d)).unwrap();
+        }
+        for op in everywhere {
+            match op {
+                Op::Upload => c.allow_upload = true,
+                Op::Mkdir => c.allow_mkdir = true,
+                Op::Rename => c.allow_rename = true,
+                Op::Delete => c.allow_delete = true,
+                Op::Read => {}
+            }
+        }
+        c.allow_dirs = rules.iter().map(|(op, d)| (*op, d.to_string())).collect();
+    })
+    .await
+}
+
+/// A 403 `forbidden` that says `op` is not allowed in `folder`.
+async fn assert_denied(r: reqwest::Response, op: &str, folder: &str, what: &str) {
+    assert_eq!(r.status(), StatusCode::FORBIDDEN, "{what}");
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["error"], "forbidden", "{what}");
+    assert_eq!(
+        v["message"],
+        format!("{op} is not allowed in {folder}"),
+        "{what}"
+    );
+}
+
+const PINNED: &str =
+    "this folder has its own access rule, or holds one, so it can't be renamed or deleted";
+
+#[tokio::test]
+async fn upload_is_limited_to_its_folder() {
+    let t = limited(
+        &["inbox", "other", "inboxes"],
+        &[],
+        &[(Op::Upload, "inbox")],
+    )
+    .await;
+    let r = upload(&t, "path=/inbox&name=u.txt", b"hi").await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(std::fs::read(t.path("inbox/u.txt")).unwrap(), b"hi");
+
+    let before = tree(&t);
+    for folder in ["/", "/other/", "/inboxes/"] {
+        let r = upload(&t, &format!("path={folder}&name=u.txt"), b"hi").await;
+        assert_denied(r, "upload", folder, folder).await;
+        assert_eq!(tree(&t), before, "{folder}");
+        assert!(part_files(t.root_path()).is_empty(), "{folder}");
+    }
+}
+
+#[tokio::test]
+async fn upload_name_crossing_into_the_folder_is_checked_there() {
+    let t = limited(&["inbox", "other"], &[], &[(Op::Upload, "inbox")]).await;
+    let r = upload(&t, "path=/&name=inbox/x.txt", b"x").await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(t.path("inbox/x.txt").is_file());
+
+    let before = tree(&t);
+    for q in [
+        "path=/inbox&name=../x.txt",
+        "path=/inbox&name=sub/../../x.txt",
+        "path=/inbox&name=/abs.txt",
+    ] {
+        let r = upload(&t, q, b"x").await;
+        assert!(r.status().is_client_error(), "{q}: {}", r.status());
+        assert_eq!(tree(&t), before, "{q}");
+    }
+    // Leaving the folder by a path that is allowed in the request is refused too.
+    let r = upload(&t, "path=/other&name=x.txt", b"x").await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert_eq!(tree(&t), before);
+}
+
+#[tokio::test]
+async fn nested_upload_names_need_mkdir_in_the_folder() {
+    let t = limited(&["inbox", "other"], &[], &[(Op::Upload, "inbox")]).await;
+    let before = tree(&t);
+    let r = upload(&t, "path=/inbox&name=new/f.txt", b"x").await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert_eq!(error_code(r).await, "forbidden");
+    assert_eq!(tree(&t), before);
+
+    let t = limited(
+        &["inbox", "other"],
+        &[],
+        &[(Op::Upload, "inbox"), (Op::Mkdir, "inbox")],
+    )
+    .await;
+    let r = upload(&t, "path=/inbox&name=new/f.txt", b"x").await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(t.path("inbox/new/f.txt").is_file());
+
+    // mkdir allowed only in another folder
+    let t = limited(
+        &["inbox", "other"],
+        &[],
+        &[(Op::Upload, "inbox"), (Op::Mkdir, "other")],
+    )
+    .await;
+    let before = tree(&t);
+    let r = upload(&t, "path=/inbox&name=new/f.txt", b"x").await;
+    assert_denied(r, "mkdir", "/inbox/", "mkdir elsewhere").await;
+    assert_eq!(tree(&t), before);
+    assert!(part_files(t.root_path()).is_empty());
+}
+
+#[tokio::test]
+async fn overwrite_needs_delete_in_the_target_folder() {
+    let t = limited(&["trash", "other"], &[Op::Upload], &[(Op::Delete, "trash")]).await;
+    t.write("trash/f.txt", b"old");
+    t.write("other/f.txt", b"old");
+    let r = upload(&t, "path=/trash&name=f.txt&onConflict=overwrite", b"new").await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(std::fs::read(t.path("trash/f.txt")).unwrap(), b"new");
+
+    let r = upload(&t, "path=/other&name=f.txt&onConflict=overwrite", b"new").await;
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+    assert_eq!(std::fs::read(t.path("other/f.txt")).unwrap(), b"old");
+    assert!(part_files(t.root_path()).is_empty());
+}
+
+#[tokio::test]
+async fn mkdir_is_limited_to_its_folder() {
+    let t = limited(&["inbox/sub", "other"], &[], &[(Op::Mkdir, "inbox")]).await;
+    for (path, name) in [("/inbox", "a"), ("/inbox/sub/", "b")] {
+        let r = post(&t, "mkdir", json!({"path": path, "name": name})).await;
+        assert_eq!(r.status(), StatusCode::OK, "{path}");
+    }
+    assert!(t.path("inbox/a").is_dir());
+    assert!(t.path("inbox/sub/b").is_dir());
+    let before = tree(&t);
+    for folder in ["/", "/other/"] {
+        let r = post(&t, "mkdir", json!({"path": folder, "name": "n"})).await;
+        assert_denied(r, "mkdir", folder, folder).await;
+    }
+    assert_eq!(tree(&t), before);
+}
+
+#[tokio::test]
+async fn rename_is_limited_to_its_folder() {
+    let t = limited(&["inbox/sub", "other"], &[], &[(Op::Rename, "inbox")]).await;
+    for f in ["f.txt", "inbox/f.txt", "inbox/sub/f.txt", "other/f.txt"] {
+        t.write(f, b"x");
+    }
+    for (path, new) in [("/inbox/f.txt", "g.txt"), ("/inbox/sub/f.txt", "g.txt")] {
+        let r = post(&t, "rename", json!({"path": path, "newName": new})).await;
+        assert_eq!(r.status(), StatusCode::OK, "{path}");
+    }
+    assert!(t.path("inbox/g.txt").is_file() && t.path("inbox/sub/g.txt").is_file());
+    let before = tree(&t);
+    for (path, folder) in [("/f.txt", "/"), ("/other/f.txt", "/other/")] {
+        let r = post(&t, "rename", json!({"path": path, "newName": "g.txt"})).await;
+        assert_denied(r, "rename", folder, path).await;
+    }
+    assert_eq!(tree(&t), before);
+}
+
+#[tokio::test]
+async fn delete_is_limited_to_its_folder() {
+    let t = limited(&["inbox/sub", "other"], &[], &[(Op::Delete, "inbox")]).await;
+    for f in ["f.txt", "inbox/f.txt", "inbox/sub/f.txt", "other/f.txt"] {
+        t.write(f, b"x");
+    }
+    for path in ["/inbox/f.txt", "/inbox/sub/f.txt", "/inbox/sub/"] {
+        let r = post(&t, "delete", json!({"path": path})).await;
+        assert_eq!(r.status(), StatusCode::OK, "{path}");
+    }
+    assert!(!t.path("inbox/f.txt").exists() && !t.path("inbox/sub").exists());
+    let before = tree(&t);
+    for (path, folder) in [("/f.txt", "/"), ("/other/f.txt", "/other/")] {
+        let r = post(&t, "delete", json!({"path": path})).await;
+        assert_denied(r, "delete", folder, path).await;
+    }
+    let r = post(&t, "delete", json!({"path": "/other/", "recursive": true})).await;
+    assert_denied(r, "delete", "/", "folder in the root").await;
+    assert_eq!(tree(&t), before);
+}
+
+#[tokio::test]
+async fn a_nested_rule_adds_to_its_parent_only_below_it() {
+    let t = limited(&["a/b"], &[], &[(Op::Upload, "a"), (Op::Delete, "a/b")]).await;
+    t.write("a/f.txt", b"x");
+    t.write("a/b/f.txt", b"x");
+    for q in ["path=/a&name=u.txt", "path=/a/b&name=u.txt"] {
+        let r = upload(&t, q, b"x").await;
+        assert_eq!(r.status(), StatusCode::OK, "{q}");
+    }
+    let r = post(&t, "delete", json!({"path": "/a/f.txt"})).await;
+    assert_denied(r, "delete", "/a/", "delete in a").await;
+    assert!(t.path("a/f.txt").is_file());
+    let r = post(&t, "delete", json!({"path": "/a/b/f.txt"})).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(!t.path("a/b/f.txt").exists());
+}
+
+#[tokio::test]
+async fn a_folder_with_a_rule_at_or_below_it_is_pinned() {
+    let t = spawn(|c| {
+        std::fs::create_dir_all(c.root.join("a/b")).unwrap();
+        std::fs::create_dir_all(c.root.join("a/other")).unwrap();
+        c.write = true;
+        c.allow_dirs = vec![(Op::Upload, "a/b".into())];
+    })
+    .await;
+    t.write("a/b/f.txt", b"x");
+    t.write("a/other/f.txt", b"x");
+    let before = tree(&t);
+    for path in ["/a", "/a/", "/a/b", "/a/b/"] {
+        let r = post(&t, "rename", json!({"path": path, "newName": "z"})).await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "rename {path}");
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["error"], "forbidden");
+        assert_eq!(v["message"], PINNED);
+        for recursive in [false, true] {
+            let r = post(&t, "delete", json!({"path": path, "recursive": recursive})).await;
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "delete {path}");
+            let v: Value = r.json().await.unwrap();
+            assert_eq!(v["error"], "forbidden");
+            assert_eq!(v["message"], PINNED);
+        }
+    }
+    assert_eq!(tree(&t), before);
+
+    // What is inside is not pinned.
+    let r = post(
+        &t,
+        "rename",
+        json!({"path": "/a/b/f.txt", "newName": "g.txt"}),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let r = post(&t, "delete", json!({"path": "/a/b/g.txt"})).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let r = post(&t, "rename", json!({"path": "/a/other/", "newName": "o2"})).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let r = post(&t, "delete", json!({"path": "/a/o2/", "recursive": true})).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(t.path("a/b").is_dir());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn links_are_checked_at_both_ends() {
+    let t = limited(
+        &["inbox", "other"],
+        &[],
+        &[
+            (Op::Upload, "inbox"),
+            (Op::Mkdir, "inbox"),
+            (Op::Rename, "inbox"),
+            (Op::Delete, "inbox"),
+        ],
+    )
+    .await;
+    t.write("other/v.txt", b"v");
+    t.write("inbox/f.txt", b"f");
+    std::os::unix::fs::symlink("../other", t.path("inbox/to_other")).unwrap();
+    std::os::unix::fs::symlink("../inbox", t.path("other/to_inbox")).unwrap();
+    let before = tree(&t);
+
+    // A link inside the folder to a folder outside it.
+    let r = upload(&t, "path=/inbox/to_other/&name=x.txt", b"x").await;
+    assert_denied(r, "upload", "/inbox/to_other/", "upload through link").await;
+    let r = upload(&t, "path=/inbox&name=to_other/x.txt", b"x").await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN, "name through link");
+    let r = post(
+        &t,
+        "mkdir",
+        json!({"path": "/inbox/to_other/", "name": "d"}),
+    )
+    .await;
+    assert_denied(r, "mkdir", "/inbox/to_other/", "mkdir through link").await;
+    let r = post(
+        &t,
+        "rename",
+        json!({"path": "/inbox/to_other/v.txt", "newName": "w.txt"}),
+    )
+    .await;
+    assert_denied(r, "rename", "/inbox/to_other/", "rename through link").await;
+    let r = post(&t, "delete", json!({"path": "/inbox/to_other/v.txt"})).await;
+    assert_denied(r, "delete", "/inbox/to_other/", "delete through link").await;
+
+    // A link outside the folder pointing into it.
+    let r = upload(&t, "path=/other/to_inbox/&name=x.txt", b"x").await;
+    assert_denied(r, "upload", "/other/to_inbox/", "upload via outside link").await;
+    let r = post(&t, "delete", json!({"path": "/other/to_inbox/f.txt"})).await;
+    assert_denied(r, "delete", "/other/to_inbox/", "delete via outside link").await;
+
+    assert_eq!(tree(&t), before);
+    assert_eq!(std::fs::read(t.path("other/v.txt")).unwrap(), b"v");
+
+    // The link itself is an entry of the folder: it can be renamed and deleted.
+    let r = post(
+        &t,
+        "rename",
+        json!({"path": "/inbox/to_other", "newName": "l2"}),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let r = post(&t, "delete", json!({"path": "/inbox/l2"})).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(!t.path("inbox/l2").exists());
+    assert_eq!(std::fs::read(t.path("other/v.txt")).unwrap(), b"v");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_to_a_rule_folder_can_be_renamed_and_deleted() {
+    let t = spawn(|c| {
+        std::fs::create_dir_all(c.root.join("a/b")).unwrap();
+        c.write = true;
+        c.allow_dirs = vec![(Op::Upload, "a/b".into())];
+    })
+    .await;
+    std::os::unix::fs::symlink("a/b", t.path("lnk")).unwrap();
+    let r = post(&t, "rename", json!({"path": "/lnk", "newName": "lnk2"})).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let r = post(&t, "delete", json!({"path": "/lnk2"})).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(!t.path("lnk2").exists());
+    assert!(t.path("a/b").is_dir());
+}
+
+#[tokio::test]
+async fn limits_hold_for_a_signed_in_user() {
+    let t = spawn(|c| {
+        std::fs::create_dir_all(c.root.join("inbox")).unwrap();
+        std::fs::create_dir_all(c.root.join("other")).unwrap();
+        c.auth = vec!["alice:pw".into()];
+        c.allow_dirs = vec![(Op::Upload, "inbox".into())];
+    })
+    .await;
+    let send = |q: &str| {
+        t.client
+            .put(t.at(&format!("/__serv/api/fs/upload?{q}")))
+            .header("X-Serv-Write", "1")
+            .basic_auth("alice", Some("pw"))
+            .body("hi")
+            .send()
+    };
+    let r = send("path=/inbox&name=u.txt").await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(t.path("inbox/u.txt").is_file());
+    let r = send("path=/other&name=u.txt").await.unwrap();
+    assert_denied(r, "upload", "/other/", "other").await;
+    assert!(!t.path("other/u.txt").exists());
+}
+
+#[tokio::test]
+async fn the_query_path_is_not_prefixed() {
+    let t = spawn(|c| {
+        std::fs::create_dir_all(c.root.join("inbox")).unwrap();
+        std::fs::create_dir_all(c.root.join("other")).unwrap();
+        c.path_prefix = serv::prefix::PathPrefix::parse("/files").unwrap();
+        c.allow_dirs = vec![(Op::Upload, "inbox".into())];
+    })
+    .await;
+    let send = |q: &str| {
+        t.client
+            .put(t.at(&format!("/files/__serv/api/fs/upload?{q}")))
+            .header("X-Serv-Write", "1")
+            .body("hi")
+            .send()
+    };
+    let r = send("path=/inbox&name=u.txt").await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(t.path("inbox/u.txt").is_file());
+    let r = send("path=/other&name=u.txt").await.unwrap();
+    assert_denied(r, "upload", "/other/", "other").await;
+}
+
+#[tokio::test]
+async fn an_allowed_folder_still_needs_the_write_header() {
+    let t = limited(&["inbox"], &[], &[(Op::Upload, "inbox")]).await;
+    let r = t
+        .client
+        .put(t.at("/__serv/api/fs/upload?path=/inbox&name=u.txt"))
+        .body("hi")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert_eq!(error_code(r).await, "write_disabled");
+    assert!(!t.path("inbox/u.txt").exists());
 }
