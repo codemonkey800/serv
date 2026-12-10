@@ -67,7 +67,8 @@ order `read`, `upload`, `mkdir`, `rename`, `delete`. It is per folder: with `--a
 `/inbox/` and the folders under it list `upload` and every other folder does not. It is what both
 [write path checks](#folder-limits) allow, so it is what a write to that folder can do: a symlink
 that leads to a folder with fewer operations lists only what both ends allow. `writable` is true
-when `can` holds any write operation.
+when `can` holds any write operation. A folder outside the served folder, reached through a link with
+`--follow-external-symlinks`, lists only `read`: writes never go there.
 
 ### Error
 
@@ -322,6 +323,8 @@ renamed or deleted, by any caller: with `--allow-upload=a/b`, neither `/a` nor `
 or deleted, not even with `recursive`. Doing so would change which folder the rule covers. The answer
 is 403 `forbidden`: `this folder has its own access rule, or holds one, so it can't be renamed or
 deleted`. Files and other folders inside are not pinned. A symlink to a pinned folder is not pinned.
+The folder is recognized by what is on disk, not by the name in the request: on a case-insensitive
+filesystem `/INBOX` is the pinned folder `inbox` too.
 
 ## WebDAV
 

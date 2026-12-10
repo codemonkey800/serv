@@ -137,7 +137,10 @@ impl Ctx {
         }
         let asked = src.asked_parent.join(&src.name);
         let real = src.real_parent.join(&src.name);
-        if self.access.has_rule_within(&asked) || self.access.has_rule_within(&real) {
+        if self.access.has_rule_within(&asked)
+            || self.access.has_rule_within(&real)
+            || is_rule_folder_or_ancestor(&self.root, &self.access, &src.path)
+        {
             return Err(WriteError::Forbidden(PINNED));
         }
         Ok(())
@@ -315,6 +318,41 @@ pub fn delete(ctx: &Ctx, path: &str, recursive: bool) -> WriteResult<()> {
     }
 }
 
+/// Whether the folder at `path` is a rule's folder or one above it, judged by what is on disk
+/// and not by the names typed: on a case-insensitive filesystem `/INBOX` is the folder `inbox`.
+/// Each rule folder, and each of its ancestors below the root, is compared by file identity
+/// (device and inode on Unix, canonical path elsewhere).
+fn is_rule_folder_or_ancestor(root: &Root, access: &Access, path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    let canon = if cfg!(unix) {
+        None
+    } else {
+        fs::canonicalize(path).ok()
+    };
+    let mut seen: Vec<PathBuf> = Vec::new();
+    for rule in access.rules() {
+        let mut cur = PathBuf::new();
+        for part in rule.folder.components() {
+            cur.push(part);
+            if seen.contains(&cur) {
+                continue;
+            }
+            seen.push(cur.clone());
+            let full = root.canon.join(&cur);
+            let same = match &canon {
+                Some(c) => fs::canonicalize(&full).is_ok_and(|f| &f == c),
+                None => fs::metadata(&full).is_ok_and(|m| same_file(&meta, &m)),
+            };
+            if same {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(unix)]
 fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -425,6 +463,11 @@ pub fn prepare_upload(
     let Some(real_now) = ctx.root.rel_of(&target_dir) else {
         return Err(WriteError::Path(PathError::Forbidden));
     };
+    // The mkdir and overwrite decisions above were made for `real_dir`, so a folder that
+    // resolves anywhere else now (a link swapped in meanwhile) fails closed.
+    if real_now != real_dir {
+        return Err(WriteError::Path(PathError::Forbidden));
+    }
     ctx.check_real(Op::Upload, &asked_dir, real_now)?;
     let mut dir_rel = dir.rel;
     if !subdirs.is_empty() {
@@ -583,6 +626,32 @@ impl Drop for PartGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A folder is judged by what it is on disk, not by how its path is spelled.
+    #[test]
+    fn pinned_folders_are_found_by_identity() {
+        use crate::access::Ops;
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::new(dir.path()).unwrap();
+        fs::create_dir_all(root.canon.join("a/b")).unwrap();
+        fs::create_dir_all(root.canon.join("a/other")).unwrap();
+        fs::create_dir(root.canon.join("plain")).unwrap();
+        let access = Access::from_flags(
+            Ops::NONE,
+            &[(PathBuf::from("a/b"), Ops::of(Op::Upload))],
+            false,
+        );
+        let pinned = |p: &str| is_rule_folder_or_ancestor(&root, &access, &root.canon.join(p));
+        assert!(pinned("a/b"));
+        assert!(pinned("a"));
+        assert!(pinned("plain/../a/b"));
+        assert!(pinned("./a/./b"));
+        assert!(pinned("plain/../a"));
+        assert!(!pinned("a/other"));
+        assert!(!pinned("plain"));
+        assert!(!pinned("a/b/missing"));
+        assert!(!pinned("nope"));
+    }
 
     #[test]
     fn numbered_names() {

@@ -1582,6 +1582,41 @@ async fn a_folder_with_a_rule_at_or_below_it_is_pinned() {
     assert!(t.path("a/b").is_dir());
 }
 
+/// Whether the filesystem under the test root ignores case (macOS and Windows by default).
+fn case_insensitive(dir: &std::path::Path) -> bool {
+    let probe = dir.join("CaseProbe");
+    std::fs::write(&probe, b"x").unwrap();
+    let same = dir.join("caseprobe").exists();
+    std::fs::remove_file(&probe).unwrap();
+    same
+}
+
+#[tokio::test]
+async fn a_wrong_case_name_cannot_get_around_a_pinned_folder() {
+    let t = spawn(|c| {
+        std::fs::create_dir_all(c.root.join("inbox")).unwrap();
+        std::fs::create_dir_all(c.root.join("a/b")).unwrap();
+        c.write = true;
+        c.allow_dirs = vec![(Op::Upload, "inbox".into()), (Op::Upload, "a/b".into())];
+    })
+    .await;
+    if !case_insensitive(&t.path("")) {
+        eprintln!("skipped: this filesystem is case-sensitive");
+        return;
+    }
+    let before = tree(&t);
+    for path in ["/INBOX", "/Inbox/", "/A", "/A/B", "/a/B"] {
+        let r = post(&t, "rename", json!({"path": path, "newName": "z"})).await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "rename {path}");
+        for recursive in [false, true] {
+            let r = post(&t, "delete", json!({"path": path, "recursive": recursive})).await;
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "delete {path}");
+        }
+    }
+    assert_eq!(tree(&t), before);
+    assert!(t.path("inbox").is_dir() && t.path("a/b").is_dir());
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn links_are_checked_at_both_ends() {
