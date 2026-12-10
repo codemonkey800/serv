@@ -1074,3 +1074,87 @@ async fn a_folder_shell_has_no_single_file_tag() {
     assert!(!html.contains("serv-single-file"), "{html}");
     assert!(html.contains("serv-path-prefix"));
 }
+
+mod banner {
+    use std::net::Ipv4Addr;
+    use std::path::Path;
+
+    use serv::banner::{Urls, render};
+
+    use super::*;
+
+    fn urls() -> Urls {
+        Urls {
+            local: vec!["http://127.0.0.1:8080".into()],
+            lan: vec!["http://10.0.0.2:8080".into()],
+        }
+    }
+
+    fn cfg(root: &Path) -> Config {
+        let mut c = Config::for_root(root);
+        c.address = vec![Ipv4Addr::UNSPECIFIED.into()];
+        c
+    }
+
+    #[test]
+    fn a_file_shows_file_and_viewer_lines() {
+        let (_d, file) = file_root();
+        let out = render(&cfg(&file), &file, &urls(), false);
+        assert!(
+            out.contains(&format!("  File:     {}\n", file.display())),
+            "{out}"
+        );
+        assert!(!out.contains("Root:"), "{out}");
+        assert!(
+            out.contains("  Viewer:   http://10.0.0.2:8080/report.pdf?view\n"),
+            "{out}"
+        );
+        // The root URLs still point at the file itself.
+        assert!(out.contains("  Local:    http://127.0.0.1:8080\n"), "{out}");
+        assert!(out.contains("  Network:  http://10.0.0.2:8080\n"), "{out}");
+    }
+
+    #[test]
+    fn the_viewer_url_carries_the_prefix_and_encodes_the_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("my report #1.pdf");
+        std::fs::write(&file, b"x").unwrap();
+        let mut c = cfg(&file);
+        c.path_prefix = PathPrefix::parse("/files").unwrap();
+        let out = render(&c, &file, &urls(), false);
+        assert!(
+            out.contains("  Viewer:   http://10.0.0.2:8080/files/my%20report%20%231.pdf?view\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("  Network:  http://10.0.0.2:8080/files/\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn the_viewer_url_falls_back_to_the_local_url() {
+        let (_d, file) = file_root();
+        let u = Urls {
+            local: vec!["http://127.0.0.1:8080".into()],
+            lan: vec![],
+        };
+        let out = render(&cfg(&file), &file, &u, false);
+        assert!(
+            out.contains("  Viewer:   http://127.0.0.1:8080/report.pdf?view\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_folder_still_shows_root_and_no_viewer() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = render(&cfg(dir.path()), dir.path(), &urls(), false);
+        assert!(
+            out.contains(&format!("  Root:     {}\n", dir.path().display())),
+            "{out}"
+        );
+        assert!(!out.contains("File:"), "{out}");
+        assert!(!out.contains("Viewer:"), "{out}");
+    }
+}
