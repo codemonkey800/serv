@@ -1266,6 +1266,22 @@ async fn rename_steps_around_an_in_root_symlink() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["name"], "link (1)");
     assert_eq!(v["isSymlink"], false);
+    // The renamed upload is a plain file: it gets no linkTarget, and the link keeps its own.
+    assert!(v.get("linkTarget").is_none(), "{v}");
+    let list: Value = req(&t, Method::GET, "/__serv/api/list?path=/")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let link = list["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "link")
+        .unwrap_or_else(|| panic!("link missing: {list}"));
+    assert_eq!(link["linkTarget"], "/real.txt");
     assert!(
         std::fs::symlink_metadata(t.path("link"))
             .unwrap()
