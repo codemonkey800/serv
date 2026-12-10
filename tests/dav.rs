@@ -345,6 +345,26 @@ async fn dotfiles_off_hides_dotfiles() {
 }
 
 #[tokio::test]
+async fn hidden_names_are_404() {
+    let srv = spawn(|c| {
+        c.webdav = true;
+        c.hide = vec!["*.log".parse().unwrap(), "node_modules".parse().unwrap()];
+    })
+    .await;
+    srv.write("a.log", b"SECRET=1");
+    srv.write("node_modules/x.js", b"SECRET=2");
+    srv.write("a.txt", b"real");
+    for path in ["/dav/a.log", "/dav/node_modules/x.js", "/dav/node_modules/"] {
+        let res = send(&srv, "GET", path).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "GET {path}");
+        assert!(!res.text().await.unwrap().contains("SECRET"), "GET {path}");
+        let res = propfind_raw(&srv, path, Some("0"), "").await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "PROPFIND {path}");
+    }
+    assert_eq!(srv.get("/dav/a.txt").await.status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn probe_names_are_404() {
     let srv = spawn(|c| c.webdav = true).await;
     srv.write(".DS_Store", b"junk");

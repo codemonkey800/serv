@@ -19,6 +19,7 @@ use tokio::sync::{Semaphore, watch};
 
 use crate::config::Config;
 use crate::kind::{self, Kind};
+use crate::names::NameFilter;
 use crate::safe_path::{self, PathError, ResolveOpts, Root};
 
 /// Most entries the index holds. Past this the index is cut short and reports `truncated`.
@@ -208,7 +209,7 @@ struct IndexState {
 
 pub struct Search {
     index_opts: IndexOpts,
-    dotfiles: bool,
+    names: Arc<NameFilter>,
     resolve_opts: ResolveOpts,
     stale_after: Duration,
     first_wait: Duration,
@@ -229,15 +230,18 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Search {
-    pub fn new(config: &Config) -> Search {
+    pub fn new(config: &Config, names: Arc<NameFilter>) -> Search {
         Search {
             index_opts: IndexOpts {
-                dotfiles: config.dotfiles,
+                dotfiles: names.dotfiles(),
                 follow_external_symlinks: config.follow_external_symlinks,
                 max_entries: MAX_ENTRIES,
             },
-            dotfiles: config.dotfiles,
-            resolve_opts: config.resolve_opts(),
+            resolve_opts: ResolveOpts {
+                names: names.clone(),
+                follow_external_symlinks: config.follow_external_symlinks,
+            },
+            names,
             stale_after: config.search_stale_after,
             first_wait: FIRST_QUERY_WAIT,
             size_deadline: config.size_deadline,
@@ -321,7 +325,7 @@ impl Search {
         let prefix = match q.path.as_deref() {
             None | Some("") => None,
             Some(p) => {
-                let (root2, p2, opts) = (root.clone(), p.to_owned(), self.resolve_opts);
+                let (root2, p2, opts) = (root.clone(), p.to_owned(), self.resolve_opts.clone());
                 let resolved =
                     tokio::task::spawn_blocking(move || safe_path::resolve(&root2, &p2, &opts))
                         .await
@@ -333,7 +337,7 @@ impl Search {
             }
         };
         let limit = q.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
-        let hidden = q.hidden && self.dotfiles;
+        let hidden = q.hidden && self.names.dotfiles();
 
         let index = match self.current(root) {
             Ok(index) => index,
@@ -368,7 +372,7 @@ impl Search {
 
     /// Recursive size of the folder at `path` (percent-encoded). Cached for [`SIZE_TTL`].
     pub async fn size(&self, root: &Root, path: &str) -> Result<SizeResponse, QueryError> {
-        let (root2, p, opts) = (root.clone(), path.to_owned(), self.resolve_opts);
+        let (root2, p, opts) = (root.clone(), path.to_owned(), self.resolve_opts.clone());
         let resolved = tokio::task::spawn_blocking(move || safe_path::resolve(&root2, &p, &opts))
             .await
             .map_err(|_| QueryError::Internal)??;
@@ -386,7 +390,7 @@ impl Search {
             .acquire()
             .await
             .map_err(|_| QueryError::Internal)?;
-        let (dir, deadline, dotfiles) = (key.clone(), self.size_deadline, self.dotfiles);
+        let (dir, deadline, dotfiles) = (key.clone(), self.size_deadline, self.names.dotfiles());
         let size = tokio::task::spawn_blocking(move || dir_size(&dir, deadline, dotfiles))
             .await
             .map_err(|_| QueryError::Internal)?;

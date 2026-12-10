@@ -17,7 +17,7 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
         return super::error(StatusCode::BAD_REQUEST, "bad_request", "path is required");
     };
     let root = s.root.clone();
-    let opts = s.config.resolve_opts();
+    let opts = s.resolve_opts();
     let resolved =
         match tokio::task::spawn_blocking(move || safe_path::resolve(&root, &path, &opts)).await {
             Ok(Ok(r)) => r,

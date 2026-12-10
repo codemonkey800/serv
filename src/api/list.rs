@@ -112,7 +112,7 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
         }
     }
     let root = s.root.clone();
-    let opts = s.config.resolve_opts();
+    let opts = s.resolve_opts();
     let resolved = tokio::task::spawn_blocking(move || safe_path::resolve(&root, &path, &opts))
         .await
         .unwrap_or(Err(PathError::NotFound));

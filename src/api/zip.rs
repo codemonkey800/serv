@@ -96,7 +96,7 @@ pub(super) async fn resolve_param(s: &AppState, query: &str) -> Result<Resolved,
         ));
     };
     let root = s.root.clone();
-    let opts = s.config.resolve_opts();
+    let opts = s.resolve_opts();
     match tokio::task::spawn_blocking(move || safe_path::resolve(&root, &path, &opts)).await {
         Ok(Ok(r)) => Ok(r),
         Ok(Err(e)) => Err(super::path_error(e)),

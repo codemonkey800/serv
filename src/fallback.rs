@@ -105,7 +105,7 @@ async fn serve_404_html(s: &AppState) -> Option<Response> {
 async fn resolve_root_file(s: &AppState, rel: &str) -> Option<Resolved> {
     let path = format!("/{}", rel.trim_start_matches('/'));
     let root = s.root.clone();
-    let opts = s.config.resolve_opts();
+    let opts = s.resolve_opts();
     let r = tokio::task::spawn_blocking(move || safe_path::resolve(&root, &path, &opts))
         .await
         .ok()?

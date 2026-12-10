@@ -249,7 +249,7 @@ async fn query_without_index_reports_indexing_and_concurrent_queries_share_a_bui
     let root = tempfile::tempdir().expect("root");
     std::fs::write(root.path().join("a.txt"), b"").expect("write");
     let config = Config::for_root(root.path());
-    let search = Search::new(&config).with_first_wait(Duration::ZERO);
+    let search = Search::new(&config, Default::default()).with_first_wait(Duration::ZERO);
     let root = Root::new(root.path()).expect("root");
     let q = SearchQuery {
         q: "a".into(),
@@ -282,7 +282,7 @@ async fn first_query_waits_for_a_shared_build() {
         std::fs::write(root.path().join(format!("f{i}.txt")), b"").expect("write");
     }
     let config = Config::for_root(root.path());
-    let search = Search::new(&config).with_first_wait(Duration::from_secs(10));
+    let search = Search::new(&config, Default::default()).with_first_wait(Duration::from_secs(10));
     let root = Root::new(root.path()).expect("root");
     let q = SearchQuery {
         q: "f".into(),
@@ -308,7 +308,7 @@ async fn index_cap_reports_truncated() {
         std::fs::write(root.path().join(format!("f{i}.txt")), b"").expect("write");
     }
     let config = Config::for_root(root.path());
-    let search = Search::new(&config)
+    let search = Search::new(&config, Default::default())
         .with_max_entries(3)
         .with_first_wait(Duration::from_secs(10));
     let root = Root::new(root.path()).expect("root");

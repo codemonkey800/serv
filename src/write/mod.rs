@@ -16,6 +16,7 @@ use percent_encoding::percent_decode_str;
 use crate::access::{Op, Ops};
 use crate::api::list::{Entry, link_target};
 use crate::files::mime;
+use crate::names::{Excluded, NameFilter};
 use crate::safe_path::{self, PathError, ResolveOpts, Resolved, Root};
 
 /// Why a write failed. [`crate::api::fs`] maps each variant to the JSON error shape.
@@ -52,8 +53,8 @@ pub type WriteResult<T> = Result<T, WriteError>;
 #[derive(Debug, Clone)]
 pub struct Ctx {
     pub root: std::sync::Arc<Root>,
-    /// False with `--no-dotfiles`: dotfile names and parents are refused.
-    pub dotfiles: bool,
+    /// Dotfiles (with `--no-dotfiles`) and `--hide` names: refused as new names and parents.
+    pub names: std::sync::Arc<NameFilter>,
     /// False with `-d false`: a response never names another path, so no `linkTarget`.
     pub show_dir: bool,
     /// `--follow-external-symlinks`: a link leaving the root reports its target's metadata,
@@ -66,7 +67,7 @@ impl Ctx {
     /// Parents resolve with the dotfile policy applied and the follow flag always off.
     fn opts(&self) -> ResolveOpts {
         ResolveOpts {
-            allow_dotfiles: self.dotfiles,
+            names: self.names.clone(),
             follow_external_symlinks: false,
         }
     }
@@ -80,10 +81,19 @@ impl Ctx {
         Ok(dir)
     }
 
-    /// Refuses new names with a dotfile segment under `--no-dotfiles`.
+    /// Refuses new names with a segment that is a dotfile under `--no-dotfiles`, or matches
+    /// a `--hide` pattern.
     fn check_new_name(&self, rel_name: &str) -> WriteResult<()> {
-        if !self.dotfiles && rel_name.split('/').any(|s| s.starts_with('.')) {
-            return Err(WriteError::Forbidden("dotfiles are disabled"));
+        for seg in rel_name.split('/') {
+            match self.names.why(seg) {
+                Some(Excluded::Dotfile) => {
+                    return Err(WriteError::Forbidden("dotfiles are disabled"));
+                }
+                Some(Excluded::Hidden) => {
+                    return Err(WriteError::Forbidden("the name matches a --hide pattern"));
+                }
+                None => {}
+            }
         }
         Ok(())
     }
@@ -109,7 +119,7 @@ impl Ctx {
         // A broken link, or one that can't be shown, gets no target.
         let target = canon
             .filter(|_| self.show_dir)
-            .and_then(|c| link_target(&self.root, &c, meta.is_dir(), self.dotfiles));
+            .and_then(|c| link_target(&self.root, &c, meta.is_dir(), self.names.dotfiles()));
         let overrides = self.mimetypes.as_deref().map(mime::load_overrides);
         Ok(Entry::new(
             dir_rel,
@@ -143,7 +153,7 @@ fn locate(ctx: &Ctx, url_path: &str) -> WriteResult<Existing> {
         return Err(WriteError::BadRequest("the root can't be changed"));
     }
     safe_path::validate_name(&name)?;
-    if !ctx.dotfiles && name.starts_with('.') {
+    if ctx.names.excludes(&name) {
         return Err(WriteError::Path(PathError::NotFound));
     }
     let parent_raw = if parent_raw.is_empty() {

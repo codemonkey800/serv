@@ -12,7 +12,6 @@ use crate::bind::{self, BindAddr};
 use crate::cli::Cli;
 use crate::names::{NameFilter, Pattern};
 use crate::prefix::PathPrefix;
-use crate::safe_path::ResolveOpts;
 
 pub const DEFAULT_ROBOTS: &str = "User-agent: *\nDisallow: /";
 
@@ -487,14 +486,6 @@ impl Config {
     pub fn names(&self) -> Result<NameFilter> {
         NameFilter::new(self.dotfiles, &self.hide)
             .map_err(|e| anyhow!("{}: {e}", self.named("hide", "--hide")))
-    }
-
-    /// Path-resolution options for reads.
-    pub fn resolve_opts(&self) -> ResolveOpts {
-        ResolveOpts {
-            allow_dotfiles: self.dotfiles,
-            follow_external_symlinks: self.follow_external_symlinks,
-        }
     }
 
     pub fn scheme(&self) -> &'static str {

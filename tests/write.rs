@@ -287,6 +287,68 @@ async fn no_dotfiles_refuses_dot_names() {
     assert!(!t.path("a").exists());
 }
 
+#[tokio::test]
+async fn hide_refuses_matching_new_names() {
+    let t = spawn(|c| {
+        c.write = true;
+        c.hide = vec!["*.log".parse().unwrap(), "node_modules".parse().unwrap()];
+    })
+    .await;
+    t.write("f.txt", b"x");
+    let r = upload(&t, "path=/&name=a.log", b"x").await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["error"], "forbidden");
+    assert_eq!(v["message"], "the name matches a --hide pattern");
+    let r = upload(&t, "path=/&name=a/node_modules/x.txt", b"x").await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert_eq!(error_code(r).await, "forbidden");
+    let r = post(&t, "mkdir", json!({"path": "/", "name": "node_modules"})).await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert_eq!(error_code(r).await, "forbidden");
+    let r = post(&t, "rename", json!({"path": "/f.txt", "newName": "f.LOG"})).await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert_eq!(error_code(r).await, "forbidden");
+    assert!(!t.path("a.log").exists());
+    assert!(!t.path("a").exists());
+    assert!(!t.path("node_modules").exists());
+    assert!(t.path("f.txt").is_file());
+    assert!(!t.path("f.LOG").exists());
+}
+
+#[tokio::test]
+async fn hide_makes_existing_hidden_entries_not_found() {
+    let t = spawn(|c| {
+        c.write = true;
+        c.hide = vec!["*.log".parse().unwrap(), "node_modules".parse().unwrap()];
+    })
+    .await;
+    t.write("old.log", b"x");
+    t.write("node_modules/keep.txt", b"x");
+    let r = post(
+        &t,
+        "rename",
+        json!({"path": "/old.log", "newName": "new.txt"}),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    let r = post(&t, "delete", json!({"path": "/old.log"})).await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    let r = post(
+        &t,
+        "delete",
+        json!({"path": "/node_modules/", "recursive": true}),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    let r = upload(&t, "path=/node_modules/&name=x.txt", b"x").await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    assert!(t.path("old.log").is_file());
+    assert!(t.path("node_modules/keep.txt").is_file());
+    assert!(!t.path("node_modules/x.txt").exists());
+    assert!(!t.path("new.txt").exists());
+}
+
 // ---- rename ----
 
 #[tokio::test]
