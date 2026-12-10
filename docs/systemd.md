@@ -160,7 +160,32 @@ AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 ```
 
-If you can, bind serv to loopback (`SERV_ADDRESS=127.0.0.1`, or `SERV_ADDRESS=127.0.0.1,::1` for IPv4 and IPv6) and put a reverse proxy in front. See [Behind a reverse proxy](../README.md#behind-a-reverse-proxy).
+If you can, put a reverse proxy in front and keep serv off the network: bind it to loopback (`SERV_ADDRESS=127.0.0.1`, or `SERV_ADDRESS=127.0.0.1,::1` for IPv4 and IPv6), or have it listen on a [Unix socket](#unix-socket). See [Behind a reverse proxy](../README.md#behind-a-reverse-proxy).
+
+## Unix socket
+
+To let a reverse proxy on the same machine reach serv without a TCP port, listen on a Unix socket. Add this drop-in:
+
+```ini
+[Service]
+Environment=SERV_ADDRESS=unix:%t/serv-files/serv.sock
+RuntimeDirectory=serv-files
+Group=www-data
+```
+
+- `%t` is the runtime directory root, `/run` for a system service. `Environment=` lines accept specifiers.
+- `ProtectSystem=strict` makes `/run` read-only, so the socket needs a `RuntimeDirectory=`. systemd creates `/run/serv-files` for the service user and deletes it, socket included, when the instance stops. That is also what cleans up after `systemctl stop`, which sends SIGTERM (serv only removes its socket itself on SIGINT). Give each instance its own directory name.
+- The socket's mode is `0660`, so the proxy must be in its group. Set `Group=` to the proxy's group: `www-data` on Debian and Ubuntu, `nginx` on Fedora and RHEL, `http` on Arch, `caddy` for Caddy. With `DynamicUser=yes`, systemd uses a group that already exists in the system's group database as it is. A name that doesn't exist becomes a dynamic group.
+- The runtime directory has mode `0755` (`RuntimeDirectoryMode=` changes it), so the proxy can reach the socket in it.
+- With `SERV_ADDRESS` set to only a socket, serv opens no TCP port and `SERV_PORT` is ignored. `--tls` isn't allowed with a socket.
+
+Probe the [health check](../README.md#health-check) over the socket:
+
+```sh
+curl -fsS --unix-socket /run/serv-files/serv.sock http://localhost/__serv/health
+```
+
+Point the proxy at `/run/serv-files/serv.sock`. The README shows the [nginx and Caddy settings](../README.md#over-a-unix-socket).
 
 ## Write mode
 
@@ -209,4 +234,4 @@ See the score for one instance with `systemd-analyze security "serv@$(systemd-es
 
 ## Not yet
 
-Socket activation isn't supported. It waits for Unix socket support, tracked in [#28](https://github.com/codemonkey800/serv/issues/28).
+Socket activation isn't supported. serv can listen on a [Unix socket](#unix-socket) it creates itself, but not on one that a `.socket` unit hands to it.
