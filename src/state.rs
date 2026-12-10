@@ -55,10 +55,10 @@ impl AppState {
             ffmpeg: which::which("ffmpeg").ok(),
             ffprobe: which::which("ffprobe").ok(),
             thumbs: Arc::new(Thumbs::new(&config)),
-            search: Arc::new(Search::new(&config, names)),
+            search: Arc::new(Search::new(&config, names.clone())),
             zip: Arc::new(ZipCache::new(&config)),
             hashes: Arc::new(Hashes::new()),
-            reload: Arc::new(Reload::new(&config)),
+            reload: Arc::new(Reload::new(&config, names.clone())),
             config: Arc::new(config),
         })
     }
