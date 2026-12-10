@@ -98,8 +98,8 @@ pub fn epoch_ms(t: SystemTime) -> u64 {
 }
 
 pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
-    // `-d false` hides folder contents; match the raw folder route's 404.
-    if !s.config.show_dir {
+    // `-d false` and a single served file hide folder contents; match the raw folder route's 404.
+    if !s.listings_on() {
         return super::path_error(PathError::NotFound);
     }
     let mut path = String::from("/");

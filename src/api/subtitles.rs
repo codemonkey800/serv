@@ -38,6 +38,10 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
             "path must be a file",
         );
     }
+    // Sidecar subtitles are other files in the folder: never scan it for one served file.
+    if s.root.file.is_some() {
+        return super::json_ok(&json!({ "tracks": Vec::<Track>::new() }));
+    }
     let root = s.root.clone();
     let opts = s.config.resolve_opts();
     let prefix = s.config.path_prefix.clone();

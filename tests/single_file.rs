@@ -542,3 +542,412 @@ async fn basic_auth_still_guards_the_file() {
         assert_eq!(res.status(), StatusCode::OK, "{path}");
     }
 }
+
+// ---------------------------------------------------------------------------------------
+// Every internal route stays inside the one file
+// ---------------------------------------------------------------------------------------
+
+/// One kind of served file, the decoys beside it, and what its own routes must answer.
+struct Scene {
+    /// Name of the served file, which is `files[0]`.
+    target: &'static str,
+    /// Every file in the folder as `(relative path, bytes)`; the target comes first.
+    files: Vec<(&'static str, Vec<u8>)>,
+    /// Routes (with `{n}` standing for the served name) that answer 200 for the file.
+    own: Vec<&'static str>,
+}
+
+fn png() -> Vec<u8> {
+    let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(64, 48, |x, y| {
+        image::Rgb([x as u8, y as u8, 128])
+    }));
+    let mut out = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .unwrap();
+    out
+}
+
+fn zip_of(marker: &str) -> Vec<u8> {
+    use std::io::Write;
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default();
+    w.start_file("x.txt", opts).unwrap();
+    w.write_all(marker.as_bytes()).unwrap();
+    w.finish().unwrap().into_inner()
+}
+
+const SRT: &[u8] = b"1\n00:00:01,000 --> 00:00:02,000\nhello\n";
+
+/// Folders and files that are never the served one, in every scene.
+fn common_decoys() -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        ("decoy-secret.txt", b"decoy-secret-bytes".to_vec()),
+        ("decoy-sub/inner.txt", b"decoy-inner-bytes".to_vec()),
+        (".decoy-hidden", b"decoy-hidden-bytes".to_vec()),
+        ("decoy-pic.png", png()),
+        ("decoy-other.zip", zip_of("decoy-zip-bytes")),
+        ("decoy-other.srt", SRT.to_vec()),
+        (
+            "decoy-other.vtt",
+            b"WEBVTT\n\n00:01.000 --> 00:02.000\ndecoy\n".to_vec(),
+        ),
+    ]
+}
+
+fn scenes() -> Vec<Scene> {
+    let mut scenes = Vec::new();
+    let mut add = |target: &'static str,
+                   bytes: Vec<u8>,
+                   extra: &[(&'static str, Vec<u8>)],
+                   own: &[&'static str]| {
+        let mut files = vec![(target, bytes)];
+        files.extend(extra.iter().cloned());
+        files.extend(common_decoys());
+        scenes.push(Scene {
+            target,
+            files,
+            own: own.to_vec(),
+        });
+    };
+    add(
+        "note.txt",
+        b"the one file".to_vec(),
+        &[],
+        &[
+            "/{n}",
+            "/",
+            "/{n}?hash",
+            "/__serv/api/meta?path=/{n}",
+            "/__serv/api/meta?path=",
+            "/__serv/api/meta?path=/",
+            "/__serv/api/subtitles?path=/{n}",
+            "/__serv/api/subtitles?path=",
+        ],
+    );
+    add(
+        "photo.png",
+        png(),
+        &[],
+        &[
+            "/__serv/thumb?size=256&path=/{n}",
+            "/__serv/thumb?size=256&path=",
+            "/__serv/thumb?size=256&path=/",
+            "/__serv/api/meta?path=/{n}",
+            "/{n}?hash",
+        ],
+    );
+    add(
+        "movie.mp4",
+        b"not really a video".to_vec(),
+        // Sidecars that `subtitles` would list for a video in a folder.
+        &[
+            ("movie.srt", SRT.to_vec()),
+            (
+                "movie.en.vtt",
+                b"WEBVTT\n\n00:01.000 --> 00:02.000\ndecoy-sidecar\n".to_vec(),
+            ),
+        ],
+        &[
+            "/{n}",
+            "/__serv/api/subtitles?path=/{n}",
+            "/__serv/api/subtitles?path=",
+        ],
+    );
+    add(
+        "movie.srt",
+        SRT.to_vec(),
+        &[(
+            "movie.en.vtt",
+            b"WEBVTT\n\n00:01.000 --> 00:02.000\ndecoy-sidecar\n".to_vec(),
+        )],
+        &[
+            "/__serv/vtt?path=/{n}",
+            "/__serv/vtt?path=",
+            "/__serv/vtt?path=/",
+        ],
+    );
+    add(
+        "archive.zip",
+        zip_of("the-one-entry"),
+        &[],
+        &[
+            "/__serv/api/zip/list?path=/{n}",
+            "/__serv/api/zip/list?path=",
+            "/__serv/zip/entry?entry=x.txt&path=/{n}",
+            "/__serv/zip/entry?entry=x.txt&path=",
+            "/{n}?hash",
+        ],
+    );
+    scenes
+}
+
+/// Routes that must answer 404 for the single-file server, however they are asked.
+fn blocked(target: &str, decoys: &[&str]) -> Vec<String> {
+    let mut urls: Vec<String> = [
+        "/__serv/api/list",
+        "/__serv/api/list?path=/",
+        "/__serv/api/list?path=/decoy-sub/",
+        "/__serv/api/list?path=/decoy-sub",
+        "/__serv/api/list?path=/&hidden=1",
+        "/__serv/api/list?path=/{n}",
+        "/__serv/api/search?q=decoy",
+        "/__serv/api/search?q=secret&hidden=1",
+        "/__serv/api/search?q={n}",
+        "/__serv/api/search?q=",
+        "/__serv/api/size",
+        "/__serv/api/size?path=/",
+        "/__serv/api/size?path=/decoy-sub/",
+        "/__serv/download",
+        "/__serv/download?format=zip",
+        "/__serv/download?format=tar",
+        "/__serv/download?format=tar.gz",
+        "/__serv/download?path=/decoy-sub/&format=zip",
+        "/__serv/download?path=/{n}&format=zip",
+        // Traversal through a query value is a bad request or a miss, never the folder.
+        "/__serv/api/meta?path=/../decoy-secret.txt",
+        "/__serv/api/meta?path=/{n}/../decoy-secret.txt",
+        "/__serv/api/meta?path=%2e%2e/decoy-secret.txt",
+        "/__serv/api/meta?path=%2F%2e%2e%2Fdecoy-secret.txt",
+        "/__serv/api/subtitles?path=/{n}/../decoy-secret.txt",
+        "/__serv/thumb?size=64&path=/../decoy-pic.png",
+        "/__serv/thumb?size=64&path=%2e%2e/decoy-pic.png",
+        "/__serv/vtt?path=/../decoy-other.srt",
+        "/__serv/api/zip/list?path=/../decoy-other.zip",
+        "/__serv/zip/entry?entry=x.txt&path=/{n}/../decoy-other.zip",
+        // The file as a folder.
+        "/{n}/",
+        "/{n}/decoy-secret.txt",
+        "/__serv/api/zip/list?path=/{n}/",
+        "/__serv/api/meta?path=/{n}/",
+    ]
+    .iter()
+    .map(|u| u.replace("{n}", target))
+    .collect();
+    for d in decoys {
+        let path = format!("/{d}");
+        urls.extend([
+            path.clone(),
+            format!("{path}?hash"),
+            format!("{path}?view"),
+            format!("{path}?download"),
+            format!("/__serv/api/meta?path={path}"),
+            format!("/__serv/api/subtitles?path={path}"),
+            format!("/__serv/thumb?size=64&path={path}"),
+            format!("/__serv/vtt?path={path}"),
+            format!("/__serv/api/zip/list?path={path}"),
+            format!("/__serv/zip/entry?entry=x.txt&path={path}"),
+        ]);
+    }
+    urls
+}
+
+/// Every file and folder under `dir` with its bytes, for a before/after comparison.
+fn snapshot(dir: &std::path::Path) -> Vec<(String, Option<Vec<u8>>)> {
+    fn walk(
+        dir: &std::path::Path,
+        base: &std::path::Path,
+        out: &mut Vec<(String, Option<Vec<u8>>)>,
+    ) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            let rel = p.strip_prefix(base).unwrap().display().to_string();
+            if e.file_type().unwrap().is_dir() {
+                out.push((rel, None));
+                walk(&p, base, out);
+            } else {
+                out.push((rel, Some(std::fs::read(&p).unwrap_or_default())));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
+/// Fails if `body` holds a decoy's bytes and, for a 200, a decoy's name. A miss may echo the
+/// path that was asked for (the built-in 404 page does), so names are only checked on a hit.
+fn assert_clean(label: &str, status: StatusCode, body: &[u8], decoy_names: &[&str]) {
+    let text = String::from_utf8_lossy(body);
+    for marker in ["-bytes", "decoy-sidecar"] {
+        assert!(!text.contains(marker), "{label}: a decoy leaked: {text}");
+    }
+    if status == StatusCode::OK {
+        for name in decoy_names {
+            let leaf = name.rsplit('/').next().unwrap();
+            assert!(
+                !text.contains(leaf),
+                "{label}: decoy name {leaf} leaked: {text}"
+            );
+        }
+    }
+}
+
+async fn run_scene(scene: &Scene, follow: bool, prefix: &str) {
+    let tag = format!("{} follow={follow} prefix={prefix:?}", scene.target);
+    let files = scene.files.clone();
+    let target = scene.target;
+    let prefix_owned = prefix.to_owned();
+    let s = common::spawn(move |c| {
+        for (rel, bytes) in &files {
+            let path = c.root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+        // A symlink to a sibling, which `--follow-external-symlinks` must not make reachable.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("decoy-secret.txt", c.root.join("decoy-link")).unwrap();
+        c.root = c.root.join(target);
+        c.follow_external_symlinks = follow;
+        c.gzip = true;
+        c.brotli = true;
+        if !prefix_owned.is_empty() {
+            c.path_prefix = PathPrefix::parse(&prefix_owned).unwrap();
+        }
+    })
+    .await;
+    let folder = s.root_path().to_path_buf();
+    let before = snapshot(&folder);
+
+    let mut decoys: Vec<&str> = scene
+        .files
+        .iter()
+        .skip(1)
+        .map(|(rel, _)| *rel)
+        .filter(|rel| *rel != target)
+        .collect();
+    decoys.extend(["decoy-sub", "decoy-sub/", "decoy-link"]);
+    // The leaf names that must never show up in a body; `decoy-sub` also stands for its folder.
+    let names: Vec<&str> = scene
+        .files
+        .iter()
+        .skip(1)
+        .map(|(rel, _)| *rel)
+        .chain(["decoy-sub", "decoy-link"])
+        .collect();
+
+    // The file's own routes answer, and say nothing about the decoys.
+    for route in &scene.own {
+        let url = format!("{prefix}{}", route.replace("{n}", target));
+        let res = s.get(&url).await;
+        assert_eq!(res.status(), StatusCode::OK, "{tag}: {url}");
+        assert_clean(
+            &format!("{tag}: {url}"),
+            StatusCode::OK,
+            &body_of(res).await,
+            &names,
+        );
+    }
+    // Sidecars are other files: the subtitle list is empty even for a video that has some.
+    if scene.own.iter().any(|r| r.contains("subtitles")) {
+        let url = format!("{prefix}/__serv/api/subtitles?path=/{target}");
+        let v: serde_json::Value = s.get(&url).await.json().await.unwrap();
+        assert_eq!(v, serde_json::json!({ "tracks": [] }), "{tag}");
+    }
+
+    // Everything else is a miss (or a bad request for traversal), never a 200.
+    for route in blocked(target, &decoys) {
+        let url = format!("{prefix}{route}");
+        let res = s.get(&url).await;
+        let status = res.status();
+        assert!(
+            status == StatusCode::NOT_FOUND || status == StatusCode::BAD_REQUEST,
+            "{tag}: {url} answered {status}"
+        );
+        assert_clean(
+            &format!("{tag}: {url}"),
+            status,
+            &body_of(res).await,
+            &names,
+        );
+    }
+
+    // The write API: every operation is refused and the folder is untouched.
+    let w = |m: reqwest::Method, path: &str| {
+        s.client
+            .request(m, s.at(&format!("{prefix}{path}")))
+            .header("X-Serv-Write", "1")
+    };
+    let attempts = [
+        w(
+            reqwest::Method::PUT,
+            "/__serv/api/fs/upload?path=/&name=evil.txt",
+        )
+        .body("x"),
+        w(
+            reqwest::Method::PUT,
+            "/__serv/api/fs/upload?path=/&name=decoy-secret.txt&overwrite=1",
+        )
+        .body("x"),
+        w(reqwest::Method::POST, "/__serv/api/fs/mkdir")
+            .json(&serde_json::json!({ "path": "/", "name": "evil" })),
+        w(reqwest::Method::POST, "/__serv/api/fs/rename")
+            .json(&serde_json::json!({ "path": "/decoy-secret.txt", "newName": "evil.txt" })),
+        w(reqwest::Method::POST, "/__serv/api/fs/rename")
+            .json(&serde_json::json!({ "path": format!("/{target}"), "newName": "evil.txt" })),
+        w(reqwest::Method::POST, "/__serv/api/fs/delete")
+            .json(&serde_json::json!({ "path": "/decoy-secret.txt" })),
+        w(reqwest::Method::POST, "/__serv/api/fs/delete")
+            .json(&serde_json::json!({ "path": format!("/{target}") })),
+        w(reqwest::Method::POST, "/__serv/api/fs/delete")
+            .json(&serde_json::json!({ "path": "/decoy-sub/", "recursive": true })),
+    ];
+    for (i, req) in attempts.into_iter().enumerate() {
+        let res = req.send().await.unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::FORBIDDEN,
+            "{tag}: write attempt {i}"
+        );
+        let v: serde_json::Value = res.json().await.unwrap();
+        assert_eq!(v["error"], "write_disabled", "{tag}: write attempt {i}");
+    }
+    assert_eq!(snapshot(&folder), before, "{tag}: the folder changed");
+
+    // WebDAV is not mounted: `/dav` is an ordinary path, so it is a miss and never a 207.
+    for (method, path) in [
+        ("PROPFIND", "/dav/"),
+        ("PROPFIND", "/dav"),
+        ("OPTIONS", "/dav/"),
+        ("GET", "/dav/decoy-secret.txt"),
+        ("GET", "/dav/"),
+    ] {
+        let res = s
+            .client
+            .request(method.parse().unwrap(), s.at(&format!("{prefix}{path}")))
+            .header("Depth", "1")
+            .send()
+            .await
+            .unwrap();
+        let status = res.status();
+        assert!(
+            status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED,
+            "{tag}: {method} {path} answered {status}"
+        );
+        assert!(!res.headers().contains_key("dav"), "{tag}: {method} {path}");
+        assert_clean(
+            &format!("{tag}: {method} {path}"),
+            status,
+            &body_of(res).await,
+            &names,
+        );
+    }
+}
+
+#[tokio::test]
+async fn every_internal_route_stays_inside_the_one_file() {
+    for scene in scenes() {
+        for follow in [false, true] {
+            run_scene(&scene, follow, "").await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_internal_routes_stay_inside_the_file_under_a_path_prefix() {
+    for scene in scenes() {
+        for follow in [false, true] {
+            run_scene(&scene, follow, "/files").await;
+        }
+    }
+}

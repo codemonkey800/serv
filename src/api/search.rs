@@ -18,8 +18,8 @@ pub(crate) fn listings_disabled() -> Response {
 }
 
 pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
-    // Checked before parsing so a bad query can't tell `-d false` apart.
-    if !s.config.show_dir {
+    // Checked before parsing so a bad query can't tell `-d false` (or a single file) apart.
+    if !s.listings_on() {
         return listings_disabled();
     }
     let mut q = SearchQuery::default();
