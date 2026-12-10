@@ -42,8 +42,9 @@ impl FromStr for Pattern {
             return Err(PatternError::Braces);
         }
         // Case is folded everywhere: macOS and Windows filesystems fold it, so a case-sensitive
-        // match would let `/server.KEY` past `*.key` there.
-        GlobBuilder::new(s)
+        // match would let `/server.KEY` past `*.key` there. Globset only folds ASCII, so both
+        // the pattern and the name (see [`NameFilter::why`]) are lowercased with Unicode rules.
+        GlobBuilder::new(&s.to_lowercase())
             .case_insensitive(true)
             .backslash_escape(true)
             .build()
@@ -147,7 +148,7 @@ impl NameFilter {
         if !self.dotfiles && name.starts_with('.') {
             return Some(Excluded::Dotfile);
         }
-        if !self.hide.is_empty() && self.hide.is_match(name) {
+        if !self.hide.is_empty() && self.hide.is_match(name.to_lowercase()) {
             return Some(Excluded::Hidden);
         }
         None
@@ -230,6 +231,20 @@ mod tests {
         assert_eq!(f.why("A.LOG"), Some(Excluded::Hidden));
         assert_eq!(f.why(".x.log"), Some(Excluded::Hidden));
         assert_eq!(f.why("a.log.txt"), None);
+    }
+
+    #[test]
+    fn case_folding_is_unicode() {
+        let f = filter(true, &["ärger*", "STRASSE", "ÉCOLE.txt"]);
+        assert_eq!(f.why("Ärger.txt"), Some(Excluded::Hidden));
+        assert_eq!(f.why("ÄRGER.TXT"), Some(Excluded::Hidden));
+        assert_eq!(f.why("ärger.txt"), Some(Excluded::Hidden));
+        assert_eq!(f.why("strasse"), Some(Excluded::Hidden));
+        assert_eq!(f.why("école.TXT"), Some(Excluded::Hidden));
+        assert_eq!(f.why("Arger.txt"), None);
+        // `?` and `[...]` count bytes, so a single non-ASCII character is not one of them.
+        let f = filter(true, &["caf?.txt", "caf[éè].txt"]);
+        assert!(!f.excludes("café.txt"));
     }
 
     #[test]
