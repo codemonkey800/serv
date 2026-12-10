@@ -262,7 +262,7 @@ impl Config {
         } else if self.root.is_file() {
             self.check_flags_for_single_file()?;
         } else if !self.root.exists() {
-            bail!("root folder {} does not exist", self.root.display());
+            bail!("{} does not exist", self.root.display());
         } else {
             bail!("{} is not a folder or a regular file", self.root.display());
         }
