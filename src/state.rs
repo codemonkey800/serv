@@ -18,7 +18,7 @@ use crate::thumbs::Thumbs;
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<Config>,
-    /// The canonical root folder.
+    /// The canonical root: the served folder, or the one served file.
     pub root: Arc<Root>,
     /// The address the server is bound to (the real port when `-p 0`).
     pub local_addr: SocketAddr,
@@ -37,14 +37,14 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(config: Config, local_addr: SocketAddr) -> Result<AppState> {
-        let canon = std::fs::canonicalize(&config.root)
-            .with_context(|| format!("cannot open root folder {}", config.root.display()))?;
+        let root = Root::new(&config.root)
+            .with_context(|| format!("cannot open {}", config.root.display()))?;
         let users = Arc::new(config.users()?);
         let access = Arc::new(config.access());
         Ok(AppState {
             users,
             access,
-            root: Arc::new(Root { canon }),
+            root: Arc::new(root),
             local_addr,
             ffmpeg: which::which("ffmpeg").ok(),
             ffprobe: which::which("ffprobe").ok(),
@@ -55,5 +55,11 @@ impl AppState {
             reload: Arc::new(Reload::new(&config)),
             config: Arc::new(config),
         })
+    }
+
+    /// Whether folder listings, search, sizes and folder downloads are on: `-d` is not `false`
+    /// and the root is a folder, not one file.
+    pub fn listings_on(&self) -> bool {
+        self.config.show_dir && self.root.file.is_none()
     }
 }

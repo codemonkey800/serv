@@ -703,6 +703,7 @@ mod tests {
     fn link_target_is_root_relative() {
         let root = Root {
             canon: PathBuf::from("/tmp/root"),
+            file: None,
         };
         let t = |p: &str, dir, dot| link_target(&root, Path::new(p), dir, dot);
         assert_eq!(t("/tmp/root/a/b.txt", false, true), Some("/a/b.txt".into()));
@@ -717,6 +718,7 @@ mod tests {
     fn link_target_withholds_dot_parts_without_dotfiles() {
         let root = Root {
             canon: PathBuf::from("/tmp/root"),
+            file: None,
         };
         let p = Path::new("/tmp/root/.secret/key.txt");
         assert_eq!(link_target(&root, p, false, false), None);

@@ -8,19 +8,37 @@ use std::path::{Path, PathBuf};
 
 use percent_encoding::percent_decode_str;
 
-/// The served root folder, stored canonicalized.
+/// The served root, stored canonicalized: a folder, or the one served file.
 #[derive(Debug, Clone)]
 pub struct Root {
+    /// Canonical path of the root folder, or of the file when serving a single file.
     pub canon: PathBuf,
+    /// The name the file is served under, when the root is one file; `None` for a folder.
+    pub file: Option<String>,
 }
 
 impl Root {
     /// Canonicalizes `path` so every later containment check compares canonical paths.
+    /// When `path` is a regular file, the root is that file alone (see [`served_name`]).
     pub fn new(path: impl AsRef<Path>) -> io::Result<Root> {
-        Ok(Root {
-            canon: fs::canonicalize(path)?,
-        })
+        let path = path.as_ref();
+        let canon = fs::canonicalize(path)?;
+        let file = fs::metadata(&canon)?
+            .is_file()
+            .then(|| served_name(path, &canon));
+        Ok(Root { canon, file })
     }
+}
+
+/// The name a single served file answers to: the last component of the path as given (so a
+/// symlink is served under the link's name), else the canonical file's name. Non-UTF-8 names
+/// are used lossily.
+pub fn served_name(given: &Path, canon: &Path) -> String {
+    given
+        .file_name()
+        .or_else(|| canon.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 /// A request path that exists and is allowed to be served.
@@ -108,6 +126,9 @@ fn build_rel(segs: &[String], is_dir: bool) -> String {
 
 /// Resolves a percent-encoded URL path or query value against `root`.
 pub fn resolve(root: &Root, url_path: &str, opts: &ResolveOpts) -> Result<Resolved, PathError> {
+    if let Some(name) = &root.file {
+        return resolve_file(root, name, url_path);
+    }
     let (segs, trailing_slash) = segments(url_path, opts.allow_dotfiles)?;
     let joined = join_all(&root.canon, &segs);
     // Missing paths, symlink loops and non-folder intermediates all read as not found.
@@ -128,6 +149,31 @@ pub fn resolve(root: &Root, url_path: &str, opts: &ResolveOpts) -> Result<Resolv
         rel,
         meta,
         is_symlink,
+    })
+}
+
+/// Resolves a request against a root that is one file: only `/` and `/<name>` exist.
+/// Nothing is ever joined onto the file's path, so no sibling can be reached.
+fn resolve_file(root: &Root, name: &str, url_path: &str) -> Result<Resolved, PathError> {
+    // The operator named this file, so dotfiles are allowed; `..`, NUL and bad UTF-8 still fail.
+    let (segs, trailing_slash) = segments(url_path, true)?;
+    let hit = match segs.as_slice() {
+        [] => true,
+        [only] => only == name && !trailing_slash,
+        _ => false,
+    };
+    if !hit {
+        return Err(PathError::NotFound);
+    }
+    let meta = fs::metadata(&root.canon).map_err(|_| PathError::NotFound)?;
+    if !meta.is_file() {
+        return Err(PathError::NotFound);
+    }
+    Ok(Resolved {
+        fs_path: root.canon.clone(),
+        rel: format!("/{name}"),
+        meta,
+        is_symlink: false,
     })
 }
 
@@ -154,6 +200,9 @@ pub fn validate_name(name: &str) -> Result<(), PathError> {
 ///
 /// Dotfile policy is not applied here; callers enforce `--no-dotfiles` themselves.
 pub fn resolve_new(root: &Root, parent_rel: &str, rel_name: &str) -> Result<PathBuf, PathError> {
+    if root.file.is_some() {
+        return Err(PathError::Forbidden);
+    }
     let opts = ResolveOpts {
         allow_dotfiles: true,
         follow_external_symlinks: false,

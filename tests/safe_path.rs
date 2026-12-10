@@ -392,3 +392,144 @@ mod symlinks {
         );
     }
 }
+
+// ---- a root that is one file ----
+
+/// A file root named `name` next to decoys. Returns the dir and the root.
+fn file_root(name: &str) -> (TempDir, Root) {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    fs::write(p.join(name), "the file").unwrap();
+    fs::write(p.join("secret.txt"), "secret").unwrap();
+    fs::create_dir(p.join("sub")).unwrap();
+    fs::write(p.join("sub/x"), "x").unwrap();
+    fs::write(p.join(".env"), "env").unwrap();
+    let root = Root::new(p.join(name)).unwrap();
+    (dir, root)
+}
+
+const ALLOWED_FILE_PATHS: [&str; 8] = ["/", "", "//", "/.", "/%2e", "/name", "/%6eame", "/./name"];
+const REFUSED_FILE_PATHS: [&str; 8] = [
+    "/secret.txt",
+    "/sub/x",
+    "/sub",
+    "/name/",
+    "/name/x",
+    "/.env",
+    "/NAME",
+    "/name/secret.txt",
+];
+
+fn check_file_root(root: &Root, opts: &ResolveOpts) {
+    for p in ALLOWED_FILE_PATHS {
+        let r = resolve(root, p, opts).unwrap_or_else(|e| panic!("{p:?}: {e:?}"));
+        assert_eq!(r.rel, "/name", "{p:?}");
+        assert_eq!(r.fs_path, root.canon, "{p:?}");
+        assert!(!r.is_dir());
+        assert!(!r.is_symlink);
+    }
+    for p in REFUSED_FILE_PATHS {
+        assert_eq!(err(root, p, opts), PathError::NotFound, "{p:?}");
+    }
+    for p in [
+        "/name/../secret.txt",
+        "/sub/../name",
+        "/../secret.txt",
+        "/%2e%2e/secret.txt",
+        "/%ff",
+        "/name%00",
+    ] {
+        assert_eq!(err(root, p, opts), PathError::BadRequest, "{p:?}");
+    }
+}
+
+#[test]
+fn file_root_new_records_the_name() {
+    let (dir, root) = file_root("name");
+    assert_eq!(root.file.as_deref(), Some("name"));
+    assert_eq!(
+        root.canon,
+        fs::canonicalize(dir.path().join("name")).unwrap()
+    );
+    let (_d, folder) = fixture();
+    assert_eq!(folder.file, None);
+}
+
+#[test]
+fn file_root_serves_only_the_file() {
+    let (_d, root) = file_root("name");
+    for opts in [DEFAULT, DOTS, FOLLOW] {
+        check_file_root(&root, &opts);
+    }
+    let both = ResolveOpts {
+        allow_dotfiles: true,
+        follow_external_symlinks: true,
+    };
+    check_file_root(&root, &both);
+}
+
+#[test]
+fn file_root_with_a_dotfile_name_resolves_without_dotfiles() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join(".secret"), "s").unwrap();
+    fs::write(dir.path().join("other"), "o").unwrap();
+    let root = Root::new(dir.path().join(".secret")).unwrap();
+    assert_eq!(root.file.as_deref(), Some(".secret"));
+    for p in ["/", "/.secret"] {
+        let r = resolve(&root, p, &DEFAULT).unwrap();
+        assert_eq!(r.rel, "/.secret");
+        assert_eq!(r.fs_path, root.canon);
+    }
+    assert_eq!(err(&root, "/other", &DEFAULT), PathError::NotFound);
+}
+
+#[test]
+fn file_root_name_with_special_characters() {
+    let (_d, root) = file_root("héllo wörld #1%.txt");
+    let r = resolve(&root, "/h%C3%A9llo%20w%C3%B6rld%20%231%25.txt", &DEFAULT).unwrap();
+    assert_eq!(r.rel, "/héllo wörld #1%.txt");
+    assert_eq!(err(&root, "/h%25C3%25A9llo", &DEFAULT), PathError::NotFound);
+}
+
+#[cfg(unix)]
+#[test]
+fn file_root_symlink_is_served_under_the_link_name() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("real.txt"), "r").unwrap();
+    fs::write(dir.path().join("other.txt"), "o").unwrap();
+    std::os::unix::fs::symlink("real.txt", dir.path().join("link.txt")).unwrap();
+    let root = Root::new(dir.path().join("link.txt")).unwrap();
+    assert_eq!(root.file.as_deref(), Some("link.txt"));
+    for p in ["/", "/link.txt"] {
+        let r = resolve(&root, p, &DEFAULT).unwrap();
+        assert_eq!(r.rel, "/link.txt");
+        assert_eq!(
+            r.fs_path,
+            fs::canonicalize(dir.path().join("real.txt")).unwrap()
+        );
+        assert!(!r.is_symlink);
+    }
+    for p in ["/real.txt", "/other.txt"] {
+        assert_eq!(err(&root, p, &FOLLOW), PathError::NotFound, "{p:?}");
+    }
+}
+
+#[test]
+fn file_root_gone_after_startup_is_not_found() {
+    let (dir, root) = file_root("name");
+    fs::remove_file(dir.path().join("name")).unwrap();
+    assert_eq!(err(&root, "/", &DEFAULT), PathError::NotFound);
+    assert_eq!(err(&root, "/name", &DEFAULT), PathError::NotFound);
+}
+
+#[test]
+fn file_root_refuses_writes() {
+    let (_d, root) = file_root("name");
+    for (parent, name) in [("/", "new.txt"), ("/", "name"), ("/sub", "y"), ("", "a/b")] {
+        assert_eq!(
+            resolve_new(&root, parent, name).unwrap_err(),
+            PathError::Forbidden,
+            "{parent:?} {name:?}"
+        );
+    }
+}
