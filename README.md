@@ -375,7 +375,7 @@ With `--path-prefix /files`, every URL above lives under that prefix (`/files/a/
 ```sh
 serv -a 127.0.0.1 -p 3000 dist                        # loopback only, port 3000
 serv -a 127.0.0.1 -a ::1 dist                         # loopback only, IPv4 and IPv6
-serv -a unix:/run/serv/serv.sock dist                # a Unix socket, for a reverse proxy
+serv -a unix:/run/serv/serv.sock dist                 # a Unix socket, for a reverse proxy
 serv -P http://localhost:5000 .                       # proxy anything that isn't a file
 serv --write --username me --password secret ~/share  # write mode on the LAN, with auth
 serv -S -C cert.pem -K key.pem .                      # HTTPS
