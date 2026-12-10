@@ -2630,6 +2630,7 @@ dependencies = [
  "encoding_rs",
  "flate2",
  "futures-util",
+ "globset",
  "http-body-util",
  "httpdate",
  "hyper",

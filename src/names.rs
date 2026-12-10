@@ -1,0 +1,279 @@
+//! Which file and folder names serv never lists and never serves.
+//!
+//! Two rules feed one predicate: `--no-dotfiles` (names starting with `.`) and `--hide` (glob
+//! patterns matched against a single name, never a path). Every site that lists, walks or
+//! resolves names asks [`NameFilter::excludes`], so the two flags cannot drift apart.
+
+use std::fmt;
+use std::str::FromStr;
+
+use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
+use serde::de::{self, Deserialize, Deserializer, Visitor};
+
+/// Why a `--hide` pattern was refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PatternError {
+    #[error("a pattern can't be empty")]
+    Empty,
+    #[error("patterns match names, not paths, so `/` isn't allowed")]
+    Slash,
+    #[error("`{{` and `}}` aren't allowed, and commas always separate patterns")]
+    Braces,
+    #[error("{0}")]
+    Invalid(String),
+}
+
+/// One `--hide` pattern: a glob matched against a single file or folder name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pattern(Glob);
+
+impl FromStr for Pattern {
+    type Err = PatternError;
+
+    fn from_str(s: &str) -> Result<Pattern, PatternError> {
+        let s = s.trim();
+        if s.is_empty() {
+            return Err(PatternError::Empty);
+        }
+        if s.contains('/') {
+            return Err(PatternError::Slash);
+        }
+        if s.contains(['{', '}']) {
+            return Err(PatternError::Braces);
+        }
+        // Case is folded everywhere: macOS and Windows filesystems fold it, so a case-sensitive
+        // match would let `/server.KEY` past `*.key` there.
+        GlobBuilder::new(s)
+            .case_insensitive(true)
+            .backslash_escape(true)
+            .build()
+            .map(Pattern)
+            .map_err(|e| PatternError::Invalid(e.kind().to_string()))
+    }
+}
+
+impl fmt::Display for Pattern {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(self.0.glob())
+    }
+}
+
+/// The config file's `hide` key: a string or a list of strings, each split on commas.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Patterns(pub Vec<Pattern>);
+
+impl From<Patterns> for Vec<Pattern> {
+    fn from(p: Patterns) -> Vec<Pattern> {
+        p.0
+    }
+}
+
+fn split(v: &str, out: &mut Vec<Pattern>) -> Result<(), PatternError> {
+    for part in v.split(',') {
+        out.push(part.parse()?);
+    }
+    Ok(())
+}
+
+impl<'de> Deserialize<'de> for Patterns {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Patterns, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Patterns;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a glob pattern or a list of glob patterns")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Patterns, E> {
+                let mut out = Vec::new();
+                split(v, &mut out).map_err(E::custom)?;
+                Ok(Patterns(out))
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Patterns, A::Error> {
+                let mut out = Vec::new();
+                while let Some(s) = seq.next_element::<String>()? {
+                    split(&s, &mut out).map_err(de::Error::custom)?;
+                }
+                Ok(Patterns(out))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// Which rule refuses a name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Excluded {
+    /// A dotfile, with `--no-dotfiles`.
+    Dotfile,
+    /// A `--hide` pattern matched.
+    Hidden,
+}
+
+/// The names serv never lists and never serves.
+#[derive(Debug, Clone)]
+pub struct NameFilter {
+    dotfiles: bool,
+    hide: GlobSet,
+}
+
+// Not derived: a derived default has `dotfiles: false`, which would refuse every dotfile.
+impl Default for NameFilter {
+    fn default() -> NameFilter {
+        NameFilter {
+            dotfiles: true,
+            hide: GlobSet::empty(),
+        }
+    }
+}
+
+impl NameFilter {
+    /// `dotfiles` is true when dotfiles are shown (no `--no-dotfiles`).
+    pub fn new(dotfiles: bool, hide: &[Pattern]) -> Result<NameFilter, globset::Error> {
+        let mut b = GlobSetBuilder::new();
+        for p in hide {
+            b.add(p.0.clone());
+        }
+        Ok(NameFilter {
+            dotfiles,
+            hide: b.build()?,
+        })
+    }
+
+    /// Which rule refuses `name` (one path segment), dotfiles first.
+    pub fn why(&self, name: &str) -> Option<Excluded> {
+        if !self.dotfiles && name.starts_with('.') {
+            return Some(Excluded::Dotfile);
+        }
+        if !self.hide.is_empty() && self.hide.is_match(name) {
+            return Some(Excluded::Hidden);
+        }
+        None
+    }
+
+    pub fn excludes(&self, name: &str) -> bool {
+        self.why(name).is_some()
+    }
+
+    /// False with `--no-dotfiles`. Only for the `hidden=1` toggle and `ignore`'s `.hidden()`.
+    pub fn dotfiles(&self) -> bool {
+        self.dotfiles
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pat(s: &str) -> Pattern {
+        s.parse().unwrap()
+    }
+
+    fn filter(dotfiles: bool, globs: &[&str]) -> NameFilter {
+        let hide: Vec<Pattern> = globs.iter().map(|g| pat(g)).collect();
+        NameFilter::new(dotfiles, &hide).unwrap()
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct File {
+        hide: Patterns,
+    }
+
+    use serde::Deserialize;
+
+    fn file(toml: &str) -> Result<Vec<String>, String> {
+        toml::from_str::<File>(toml)
+            .map(|f| f.hide.0.iter().map(|p| p.to_string()).collect())
+            .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn pattern_trims_whitespace() {
+        assert_eq!(pat("  *.log ").to_string(), "*.log");
+    }
+
+    #[test]
+    fn pattern_errors() {
+        assert_eq!("".parse::<Pattern>().unwrap_err(), PatternError::Empty);
+        assert_eq!("  ".parse::<Pattern>().unwrap_err(), PatternError::Empty);
+        assert_eq!("a/b".parse::<Pattern>().unwrap_err(), PatternError::Slash);
+        assert_eq!("{a".parse::<Pattern>().unwrap_err(), PatternError::Braces);
+        assert_eq!("b}".parse::<Pattern>().unwrap_err(), PatternError::Braces);
+        assert!(matches!(
+            "[ab".parse::<Pattern>().unwrap_err(),
+            PatternError::Invalid(_)
+        ));
+    }
+
+    #[test]
+    fn default_excludes_nothing() {
+        let f = NameFilter::default();
+        assert!(f.dotfiles());
+        assert!(!f.excludes(".env"));
+        assert!(!f.excludes("a.txt"));
+    }
+
+    #[test]
+    fn no_dotfiles_excludes_dot_names() {
+        let f = filter(false, &[]);
+        assert_eq!(f.why(".env"), Some(Excluded::Dotfile));
+        assert_eq!(f.why("a.txt"), None);
+        assert!(!f.dotfiles());
+    }
+
+    #[test]
+    fn star_extension() {
+        let f = filter(true, &["*.log"]);
+        assert_eq!(f.why("a.log"), Some(Excluded::Hidden));
+        assert_eq!(f.why("A.LOG"), Some(Excluded::Hidden));
+        assert_eq!(f.why(".x.log"), Some(Excluded::Hidden));
+        assert_eq!(f.why("a.log.txt"), None);
+    }
+
+    #[test]
+    fn literal_name() {
+        let f = filter(true, &["node_modules"]);
+        assert!(f.excludes("node_modules"));
+        assert!(f.excludes("Node_Modules"));
+        assert!(!f.excludes("node_modules2"));
+    }
+
+    #[test]
+    fn question_mark_and_class() {
+        let f = filter(true, &["a?c", "x[ab]"]);
+        assert!(f.excludes("abc"));
+        assert!(!f.excludes("ac"));
+        assert!(f.excludes("xa"));
+        assert!(f.excludes("xb"));
+        assert!(!f.excludes("xc"));
+    }
+
+    #[test]
+    fn escaped_star_is_literal() {
+        let f = filter(true, &[r"\*"]);
+        assert!(f.excludes("*"));
+        assert!(!f.excludes("a"));
+    }
+
+    #[test]
+    fn dotfile_rule_reports_first() {
+        let f = filter(false, &[".*.log"]);
+        assert_eq!(f.why(".x.log"), Some(Excluded::Dotfile));
+        assert_eq!(
+            filter(true, &[".*.log"]).why(".x.log"),
+            Some(Excluded::Hidden)
+        );
+    }
+
+    #[test]
+    fn patterns_from_toml() {
+        assert_eq!(file(r#"hide = "a,b""#).unwrap(), ["a", "b"]);
+        assert_eq!(file(r#"hide = ["a", "b,c"]"#).unwrap(), ["a", "b", "c"]);
+        assert!(file("hide = []").unwrap().is_empty());
+        assert!(file("hide = 5").is_err());
+        assert!(file(r#"hide = ["a/b"]"#).is_err());
+        assert!(file(r#"hide = "a,,b""#).is_err());
+    }
+}
