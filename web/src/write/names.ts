@@ -17,16 +17,6 @@ export function nameError(name: string, existing: readonly string[] = [], what =
   return null;
 }
 
-/** `photo.jpg` gives `photo (n).jpg`; a folder prefix and dotfiles are kept: `a/.env (n)`. */
-export function keepBothName(rel: string, n: number): string {
-  const slash = rel.lastIndexOf('/');
-  const prefix = rel.slice(0, slash + 1);
-  const base = rel.slice(slash + 1);
-  const dot = base.lastIndexOf('.');
-  const [stem, ext] = dot > 0 ? [base.slice(0, dot), base.slice(dot)] : [base, ''];
-  return `${prefix}${stem} (${n})${ext}`;
-}
-
 /** Length of the name without its extension, for selecting the stem in a rename field. */
 export function stemLength(name: string, isDir: boolean): number {
   if (isDir) return name.length;

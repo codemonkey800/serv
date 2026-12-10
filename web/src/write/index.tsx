@@ -21,7 +21,7 @@ import './write.css';
 
 export { UploadQueue, xhrSend, uploadUrl, tooLargeMessage } from './uploads';
 export { filesFromDrop, filesFromInput, walkEntry } from './drop';
-export { keepBothName, nameError } from './names';
+export { nameError } from './names';
 
 type Dialog = { type: 'mkdir' } | { type: 'rename'; entry: Entry } | { type: 'delete'; entry: Entry };
 

@@ -239,12 +239,17 @@ async fn post_json(fx: &Fx, op: &str, body: &Value) -> Raw {
 }
 
 async fn upload(fx: &Fx, path: &str, name: &str, overwrite: bool) -> Raw {
-    let name = utf8_percent_encode(name, NON_ALPHANUMERIC);
     let ow = if overwrite { "&overwrite=1" } else { "" };
+    upload_with(fx, path, name, ow).await
+}
+
+/// An upload with extra, already-encoded query text such as `&onConflict=rename`.
+async fn upload_with(fx: &Fx, path: &str, name: &str, extra: &str) -> Raw {
+    let name = utf8_percent_encode(name, NON_ALPHANUMERIC);
     raw(
         fx,
         "PUT",
-        &format!("/__serv/api/fs/upload?path={path}&name={name}{ow}"),
+        &format!("/__serv/api/fs/upload?path={path}&name={name}{extra}"),
         WRITE_HDR,
         b"PWNED",
     )
@@ -610,6 +615,11 @@ async fn write_attacks(fx: &Fx) -> Vec<String> {
             &mut failures,
         );
         check(
+            format!("upload onConflict=rename path={p}"),
+            upload_with(fx, p, "pwn.txt", "&onConflict=rename").await,
+            &mut failures,
+        );
+        check(
             format!("mkdir path={p}"),
             post_json(fx, "mkdir", &json!({"path": p, "name": "pwn"})).await,
             &mut failures,
@@ -672,6 +682,11 @@ async fn write_attacks(fx: &Fx) -> Vec<String> {
         check(
             format!("upload name={n:?}"),
             upload(fx, "/", n, true).await,
+            &mut failures,
+        );
+        check(
+            format!("upload onConflict=rename name={n:?}"),
+            upload_with(fx, "/", n, "&onConflict=rename").await,
             &mut failures,
         );
     }

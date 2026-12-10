@@ -862,3 +862,438 @@ async fn overwrite_needs_delete() {
     assert_eq!(r.status(), StatusCode::OK);
     assert_eq!(std::fs::read(t.path("f.txt")).unwrap(), b"new");
 }
+
+// ---- onConflict ----
+
+/// Uploads `body` and returns the status and the parsed JSON.
+async fn upload_json(t: &TestServer, query: &str, body: &'static [u8]) -> (StatusCode, Value) {
+    let r = upload(t, query, body).await;
+    let status = r.status();
+    (status, r.json().await.expect("JSON body"))
+}
+
+#[tokio::test]
+async fn rename_keeps_both_and_numbers_up() {
+    let t = writable().await;
+    t.write("f.txt", b"old");
+
+    let (s, v) = upload_json(&t, "path=/&name=f.txt&onConflict=rename", b"first").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_entry_shape(&v);
+    assert_eq!(v["name"], "f (1).txt");
+    assert_eq!(v["path"], "/f (1).txt");
+    assert_eq!(v["size"], 5);
+    assert_eq!(std::fs::read(t.path("f.txt")).unwrap(), b"old");
+    assert_eq!(std::fs::read(t.path("f (1).txt")).unwrap(), b"first");
+
+    let (s, v) = upload_json(&t, "path=/&name=f.txt&onConflict=rename", b"second").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["name"], "f (2).txt");
+    assert_eq!(v["path"], "/f (2).txt");
+    assert_eq!(std::fs::read(t.path("f.txt")).unwrap(), b"old");
+    assert_eq!(std::fs::read(t.path("f (1).txt")).unwrap(), b"first");
+    assert_eq!(std::fs::read(t.path("f (2).txt")).unwrap(), b"second");
+
+    // A free name is saved unchanged.
+    let (s, v) = upload_json(&t, "path=/&name=free.txt&onConflict=rename", b"free").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["name"], "free.txt");
+    assert_eq!(v["path"], "/free.txt");
+    assert_eq!(std::fs::read(t.path("free.txt")).unwrap(), b"free");
+    assert!(part_files(t.root_path()).is_empty());
+}
+
+#[tokio::test]
+async fn rename_numbering_table() {
+    let t = writable().await;
+    t.write("a.tar.gz", b"x");
+    t.write(".env", b"x");
+    t.write("Makefile", b"x");
+    t.write("sub/x.txt", b"x");
+    t.write("trip/IMG.HEIC", b"x");
+    // Win32 drops a trailing dot from a file name, so `odd.` can't be a fixture there. The
+    // `numbered_names` unit test covers it.
+    #[cfg(not(windows))]
+    t.write("odd.", b"x");
+    #[allow(unused_mut)]
+    let mut cases = vec![
+        ("a.tar.gz", "/a.tar (1).gz"),
+        (".env", "/.env (1)"),
+        ("Makefile", "/Makefile (1)"),
+        ("sub/x.txt", "/sub/x (1).txt"),
+        ("trip/IMG.HEIC", "/trip/IMG (1).HEIC"),
+    ];
+    #[cfg(not(windows))]
+    cases.push(("odd.", "/odd (1)."));
+    for (name, path) in cases {
+        let enc = name.replace('/', "%2F");
+        let (s, v) = upload_json(&t, &format!("path=/&name={enc}&onConflict=rename"), b"n").await;
+        assert_eq!(s, StatusCode::OK, "{name}");
+        assert_eq!(v["path"], path, "{name}");
+        assert_eq!(
+            std::fs::read(t.path(path.trim_start_matches('/'))).unwrap(),
+            b"n",
+            "{name}"
+        );
+    }
+    // The occupants are untouched.
+    assert_eq!(std::fs::read(t.path("sub/x.txt")).unwrap(), b"x");
+    assert_eq!(std::fs::read(t.path(".env")).unwrap(), b"x");
+
+    // Gaps are filled: the first free number wins.
+    t.write("g.txt", b"x");
+    t.write("g (2).txt", b"x");
+    let (s, v) = upload_json(&t, "path=/&name=g.txt&onConflict=rename", b"n").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["name"], "g (1).txt");
+    let (_, v) = upload_json(&t, "path=/&name=g.txt&onConflict=rename", b"n").await;
+    assert_eq!(v["name"], "g (3).txt");
+
+    // `path` is a folder, `name` carries the file only.
+    let (s, v) = upload_json(&t, "path=/sub/&name=x.txt&onConflict=rename", b"n").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["path"], "/sub/x (2).txt");
+    assert!(part_files(t.root_path()).is_empty());
+}
+
+#[tokio::test]
+async fn rename_steps_around_a_folder_but_fail_and_overwrite_do_not() {
+    let t = writable().await;
+    t.write("d/inner.txt", b"x");
+    let (s, v) = upload_json(&t, "path=/&name=d&onConflict=rename", b"file").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["name"], "d (1)");
+    assert_eq!(v["isDir"], false);
+    assert!(t.path("d").is_dir());
+    assert!(t.path("d/inner.txt").is_file());
+    assert_eq!(std::fs::read(t.path("d (1)")).unwrap(), b"file");
+
+    for q in [
+        "path=/&name=d&onConflict=fail",
+        "path=/&name=d&onConflict=overwrite",
+    ] {
+        let r = upload(&t, q, b"x").await;
+        assert_eq!(r.status(), StatusCode::CONFLICT, "{q}");
+        assert_eq!(error_code(r).await, "conflict", "{q}");
+        assert!(t.path("d").is_dir(), "{q}");
+    }
+    assert!(part_files(t.root_path()).is_empty());
+}
+
+#[tokio::test]
+async fn rename_needs_only_upload() {
+    let t = only("upload").await;
+    t.write("f.txt", b"old");
+    let before = tree(&t);
+    let (s, v) = upload_json(&t, "path=/&name=f.txt&onConflict=rename", b"new").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["name"], "f (1).txt");
+    let after = tree(&t);
+    // Exactly one new entry; everything else is as it was.
+    assert_eq!(after.len(), before.len() + 1);
+    for entry in &before {
+        assert!(after.contains(entry), "{entry:?} changed");
+    }
+    assert_eq!(std::fs::read(t.path("f (1).txt")).unwrap(), b"new");
+
+    // New folders in `name` still need mkdir.
+    let before = tree(&t);
+    let r = upload(&t, "path=/&name=new/x.txt&onConflict=rename", b"x").await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert_eq!(error_code(r).await, "forbidden");
+    assert_eq!(tree(&t), before);
+    assert!(!t.path("new").exists());
+
+    // An existing folder in `name` needs no mkdir, and numbering stays inside it.
+    t.write("a/x.txt", b"old");
+    let (s, v) = upload_json(&t, "path=/&name=a/x.txt&onConflict=rename", b"n").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["path"], "/a/x (1).txt");
+    assert!(part_files(t.root_path()).is_empty());
+}
+
+#[tokio::test]
+async fn on_conflict_overwrite_replaces_like_the_old_flag() {
+    let t = writable().await;
+    t.write("f.txt", b"old");
+    let (s, v) = upload_json(&t, "path=/&name=f.txt&onConflict=overwrite", b"newer").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["name"], "f.txt");
+    assert_eq!(v["size"], 5);
+    assert_eq!(std::fs::read(t.path("f.txt")).unwrap(), b"newer");
+    assert!(!t.path("f (1).txt").exists());
+
+    // Without `delete` it behaves as `fail`.
+    let t = only("upload").await;
+    t.write("f.txt", b"old");
+    let r = upload(&t, "path=/&name=f.txt&onConflict=overwrite", b"new").await;
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+    assert_eq!(error_code(r).await, "conflict");
+    assert_eq!(std::fs::read(t.path("f.txt")).unwrap(), b"old");
+
+    // With `delete` it replaces.
+    let t = spawn(|c| {
+        c.allow_upload = true;
+        c.allow_delete = true;
+    })
+    .await;
+    t.write("f.txt", b"old");
+    let r = upload(&t, "path=/&name=f.txt&onConflict=overwrite", b"new").await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(std::fs::read(t.path("f.txt")).unwrap(), b"new");
+    assert!(part_files(t.root_path()).is_empty());
+}
+
+#[tokio::test]
+async fn on_conflict_fail_is_the_default_behaviour() {
+    let t = writable().await;
+    t.write("f.txt", b"old");
+    let r = upload(&t, "path=/&name=f.txt&onConflict=fail", b"new").await;
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+    assert_eq!(std::fs::read(t.path("f.txt")).unwrap(), b"old");
+    let r = upload(&t, "path=/&name=g.txt&onConflict=fail", b"new").await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(std::fs::read(t.path("g.txt")).unwrap(), b"new");
+    assert!(part_files(t.root_path()).is_empty());
+}
+
+#[tokio::test]
+async fn on_conflict_wins_over_overwrite() {
+    let t = writable().await;
+    t.write("f.txt", b"old");
+    for q in [
+        "path=/&name=f.txt&overwrite=1&onConflict=rename",
+        "path=/&name=f.txt&onConflict=rename&overwrite=1",
+    ] {
+        let (s, v) = upload_json(&t, q, b"copy").await;
+        assert_eq!(s, StatusCode::OK, "{q}");
+        assert!(v["name"].as_str().unwrap().starts_with("f ("), "{q}: {v}");
+        assert_eq!(std::fs::read(t.path("f.txt")).unwrap(), b"old", "{q}");
+    }
+    assert!(t.path("f (1).txt").is_file());
+    assert!(t.path("f (2).txt").is_file());
+
+    let r = upload(&t, "path=/&name=f.txt&overwrite=1&onConflict=fail", b"x").await;
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+    assert_eq!(error_code(r).await, "conflict");
+    assert_eq!(std::fs::read(t.path("f.txt")).unwrap(), b"old");
+
+    // The other way round: `onConflict=overwrite` is not undone by `overwrite=0`.
+    let r = upload(
+        &t,
+        "path=/&name=f.txt&overwrite=0&onConflict=overwrite",
+        b"x",
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(std::fs::read(t.path("f.txt")).unwrap(), b"x");
+    assert!(part_files(t.root_path()).is_empty());
+}
+
+#[tokio::test]
+async fn bad_on_conflict_values_are_refused_before_the_body() {
+    let t = writable().await;
+    t.write("f.txt", b"old");
+    let before = tree(&t);
+    for value in [
+        "bogus",
+        "",
+        "Rename",
+        "RENAME",
+        "rename%20",
+        "1",
+        "fail,rename",
+    ] {
+        let r = upload(&t, &format!("path=/&name=f.txt&onConflict={value}"), b"x").await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{value:?}");
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["error"], "bad_request", "{value:?}");
+        assert_eq!(
+            v["message"], "onConflict must be fail, overwrite or rename",
+            "{value:?}"
+        );
+        assert_eq!(tree(&t), before, "{value:?} changed the disk");
+    }
+    // A bare key with no value is empty too.
+    let r = upload(&t, "path=/&name=f.txt&onConflict", b"x").await;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    // Even for a name that is free, and even for a new folder.
+    let r = upload(&t, "path=/&name=new/free.txt&onConflict=nope", b"x").await;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(tree(&t), before);
+
+    // A repeated parameter: the last one wins.
+    let (s, v) = upload_json(
+        &t,
+        "path=/&name=f.txt&onConflict=bogus&onConflict=rename",
+        b"x",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["name"], "f (1).txt");
+    let r = upload(
+        &t,
+        "path=/&name=f.txt&onConflict=rename&onConflict=bogus",
+        b"x",
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert!(!t.path("f (2).txt").exists());
+    assert!(part_files(t.root_path()).is_empty());
+}
+
+#[tokio::test]
+async fn rename_with_a_too_long_numbered_name_is_a_bad_request() {
+    let t = writable().await;
+    let name = format!("{}.txt", "x".repeat(251));
+    assert_eq!(name.len(), 255);
+    t.write(&name, b"old");
+    let before = tree(&t);
+    let r = upload(&t, &format!("path=/&name={name}&onConflict=rename"), b"x").await;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["error"], "bad_request");
+    assert_eq!(v["message"], "the numbered name is too long");
+    assert_eq!(tree(&t), before);
+    assert_eq!(std::fs::read(t.path(&name)).unwrap(), b"old");
+
+    // A free 255-byte name is fine: nothing needs numbering.
+    let free = format!("{}.txt", "y".repeat(251));
+    let (s, v) = upload_json(&t, &format!("path=/&name={free}&onConflict=rename"), b"x").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["name"], free.as_str());
+    assert!(part_files(t.root_path()).is_empty());
+}
+
+#[tokio::test]
+async fn rename_still_refuses_dotfiles_without_dotfiles() {
+    let t = spawn(|c| {
+        c.write = true;
+        c.dotfiles = false;
+    })
+    .await;
+    t.write(".env", b"old");
+    let before = tree(&t);
+    for q in [
+        "path=/&name=.env&onConflict=rename",
+        "path=/&name=a/.env&onConflict=rename",
+        "path=/&name=.fresh&onConflict=rename",
+    ] {
+        let r = upload(&t, q, b"x").await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "{q}");
+    }
+    assert_eq!(tree(&t), before);
+    assert!(!t.path(".env (1)").exists());
+}
+
+#[tokio::test]
+async fn concurrent_renames_of_one_name_each_get_their_own_file() {
+    type Body = Result<Vec<u8>, std::io::Error>;
+    let t = writable().await;
+    let (tx1, rx1) = tokio::sync::mpsc::channel::<Body>(4);
+    let (tx2, rx2) = tokio::sync::mpsc::channel::<Body>(4);
+    let send = |rx: tokio::sync::mpsc::Receiver<Body>| {
+        let body = reqwest::Body::wrap_stream(tokio_stream(rx));
+        req(
+            &t,
+            Method::PUT,
+            "/__serv/api/fs/upload?path=/&name=same.txt&onConflict=rename",
+        )
+        .body(body)
+        .send()
+    };
+    let f1 = tokio::spawn(send(rx1));
+    let f2 = tokio::spawn(send(rx2));
+    tx1.send(Ok(b"one-".to_vec())).await.unwrap();
+    tx2.send(Ok(b"two-".to_vec())).await.unwrap();
+    // Both are mid-stream before either finishes.
+    wait_until(|| part_files(t.root_path()).len() == 2).await;
+    tx1.send(Ok(b"first".to_vec())).await.unwrap();
+    tx2.send(Ok(b"second".to_vec())).await.unwrap();
+    drop(tx1);
+    drop(tx2);
+    let r1 = f1.await.unwrap().unwrap();
+    let r2 = f2.await.unwrap().unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert_eq!(r2.status(), StatusCode::OK);
+    let v1: Value = r1.json().await.unwrap();
+    let v2: Value = r2.json().await.unwrap();
+    let mut names = [
+        v1["name"].as_str().unwrap().to_string(),
+        v2["name"].as_str().unwrap().to_string(),
+    ];
+    names.sort();
+    assert_eq!(names, ["same (1).txt", "same.txt"]);
+
+    let a = std::fs::read(t.path("same.txt")).unwrap();
+    let b = std::fs::read(t.path("same (1).txt")).unwrap();
+    assert_ne!(a, b);
+    let mut bodies = [a, b];
+    bodies.sort();
+    assert_eq!(bodies, [b"one-first".to_vec(), b"two-second".to_vec()]);
+    // Each response names the file that holds its own body.
+    let body_for = |v: &Value| std::fs::read(t.path(v["name"].as_str().unwrap())).unwrap();
+    assert!(body_for(&v1) == b"one-first");
+    assert!(body_for(&v2) == b"two-second");
+    wait_until(|| part_files(t.root_path()).is_empty()).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rename_steps_around_an_in_root_symlink() {
+    let t = writable().await;
+    t.write("real.txt", b"real");
+    std::os::unix::fs::symlink(t.path("real.txt"), t.path("link")).unwrap();
+    let (s, v) = upload_json(&t, "path=/&name=link&onConflict=rename", b"new").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["name"], "link (1)");
+    assert_eq!(v["isSymlink"], false);
+    assert!(
+        std::fs::symlink_metadata(t.path("link"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(std::fs::read(t.path("real.txt")).unwrap(), b"real");
+    assert_eq!(std::fs::read(t.path("link (1)")).unwrap(), b"new");
+    assert!(part_files(t.root_path()).is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rename_through_external_symlink_is_refused_even_with_follow() {
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("victim.txt"), b"v").unwrap();
+    let t = spawn(|c| {
+        c.write = true;
+        c.follow_external_symlinks = true;
+    })
+    .await;
+    std::os::unix::fs::symlink(outside.path(), t.path("out")).unwrap();
+    std::os::unix::fs::symlink(outside.path().join("victim.txt"), t.path("vlink")).unwrap();
+    std::os::unix::fs::symlink(outside.path().join("missing.txt"), t.path("dangling")).unwrap();
+
+    for q in [
+        "path=/out/&name=x.txt&onConflict=rename",
+        "path=/&name=out/x.txt&onConflict=rename",
+        "path=/out/&name=victim.txt&onConflict=rename",
+        "path=/&name=vlink&onConflict=rename",
+        "path=/&name=dangling&onConflict=rename",
+    ] {
+        let r = upload(&t, q, b"x").await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "{q}");
+    }
+    assert_eq!(
+        std::fs::read(outside.path().join("victim.txt")).unwrap(),
+        b"v"
+    );
+    let names: Vec<_> = std::fs::read_dir(outside.path())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert_eq!(names.len(), 1, "{names:?}");
+    assert!(!t.path("vlink (1)").exists());
+    assert!(!t.path("dangling (1)").exists());
+    assert!(part_files(t.root_path()).is_empty());
+}

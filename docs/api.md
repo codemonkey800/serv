@@ -100,7 +100,7 @@ GET  /__serv/zip/entry?path=&entry=  raw decompressed entry bytes
 GET  /__serv/thumb?path=&size=128|256|512   image/jpeg or image/png; 404 = no thumbnail
 GET  /__serv/vtt?path=               text/vtt (converts .srt)
 GET  /__serv/download?path=&format=zip|tar|tar.gz   a folder as a streamed zip, tar or tar.gz
-PUT  /__serv/api/fs/upload?path=<dir>&name=<rel name>&overwrite=1   raw body -> Entry
+PUT  /__serv/api/fs/upload?path=<dir>&name=<rel name>&onConflict=fail|overwrite|rename   raw body -> Entry
 POST /__serv/api/fs/mkdir   {path, name}         -> Entry
 POST /__serv/api/fs/rename  {path, newName}      -> Entry
 POST /__serv/api/fs/delete  {path, recursive}    -> {ok: true}
@@ -245,11 +245,36 @@ At startup, `--write` or any `--allow-*` flag on a non-loopback address refuses 
 
 - **upload**: `path` defaults to `/` and must be a folder. `name` is required and may hold
   `/`, which creates the missing folders. The body streams to a temp file that is moved into
-  place when complete. An existing file gives 409 unless `overwrite=1`; a folder with the
-  name always gives 409. New folders in `name` need `mkdir` too: without it the answer is 403
-  `forbidden` and nothing is created. `overwrite=1` is ignored without `delete`, so an existing
-  file gives 409. A `Content-Length` over `--max-upload` gives 413 before the body is
-  read.
+  place when complete. A `Content-Length` over `--max-upload` gives 413 before the body is
+  read. New folders in `name` need `mkdir` too: without it the answer is 403 `forbidden` and
+  nothing is created.
+  - **`onConflict`** says what happens when the name is taken. `fail` is the default: an
+    existing file gives 409. `overwrite` replaces an existing file. `rename` keeps both and saves
+    the new file under a numbered name.
+  - **Numbering.** Only the last segment of `name` is numbered, never the folders in it. The
+    segment splits at its last `.` unless that dot is its first character, and ` (n)` goes
+    before the extension, using the first free `n` from 1 up (gaps are filled):
+    `photo.jpg` -> `photo (1).jpg`, `a.tar.gz` -> `a.tar (1).gz`, `.env` -> `.env (1)`,
+    `Makefile` -> `Makefile (1)`, `trip/IMG.HEIC` -> `trip/IMG (1).HEIC`. A free name is saved
+    unchanged.
+  - **The `Entry`** has the final `name` and `path`. Compare `name` with the one you sent to see
+    whether it was numbered.
+  - **`rename` needs only `upload`** (plus `mkdir` for new folders, as always). It never replaces
+    or removes anything, and it steps around whatever holds the name: a file, a folder or a
+    symlink. With `fail` or `overwrite`, a folder with the name always gives 409. A symlink at the
+    name that leaves the root, or points nowhere, still gives 403 in every mode.
+  - **Concurrent uploads** of one name are safe. The name is chosen atomically when the temp file
+    moves into place, so each upload gets its own file and none replaces another.
+  - **`overwrite=1`** is the older spelling of `onConflict=overwrite`. When both are sent,
+    `onConflict` wins and `overwrite` is ignored. Without `delete`, `overwrite` in either
+    spelling is treated as `fail`, so an existing file gives 409.
+  - **Errors.** An `onConflict` other than `fail`, `overwrite` or `rename` (including an empty or
+    differently cased value) gives 400 `bad_request` (`onConflict must be fail, overwrite or
+    rename`) before the body is read, and nothing is created. A numbered name over 255 bytes gives
+    400 `bad_request` (`the numbered name is too long`); when the name is taken and even ` (1)`
+    doesn't fit, this arrives before the body is read, while a longer number can still give it
+    after the body is read. If `name` and its first 9999 numbered names are all taken,
+    the answer is 409 `conflict` (`too many copies of that name`).
 - **mkdir**: `name` is a single segment. An existing name gives 409.
 - **rename**: within the same folder, never replacing anything: an existing `newName` gives
   409. A case-only rename works on case-insensitive filesystems.

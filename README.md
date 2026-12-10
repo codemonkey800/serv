@@ -250,7 +250,7 @@ To allow only some of that, use `--allow-upload`, `--allow-mkdir`, `--allow-rena
 serv -a 127.0.0.1 --allow-upload ~/inbox
 ```
 
-The browser hides the actions that aren't allowed, and the server refuses them with 403. Uploading into folders that don't exist yet also needs `--allow-mkdir`, and replacing an existing file also needs `--allow-delete`. Every safety check below applies to each switch.
+The browser hides the actions that aren't allowed, and the server refuses them with 403. Uploading into folders that don't exist yet also needs `--allow-mkdir`, and replacing an existing file also needs `--allow-delete`. Keeping both files when a name is taken needs only `--allow-upload`. Every safety check below applies to each switch.
 
 Write mode is built to be safe by default:
 
@@ -259,7 +259,7 @@ Write mode is built to be safe by default:
 - **Cross-site protection.** Write requests need an `X-Serv-Write: 1` header, which a form or link on another site can't send. When the browser sends `Origin`, it must match the host.
 - **DNS rebinding protection.** Without auth, writes only work through an IP address, `localhost` or `*.localhost`.
 - **Auth on the network.** `--write` or any `--allow-*` flag on a non-loopback address won't start without a login: `--auth`, or `--username` and `--password`. The default address is `0.0.0.0`, so either add auth or bind with `-a 127.0.0.1`. `--unsafe-open-write` skips this check. Use it only on a network you trust.
-- **No silent overwrites.** Rename never replaces an existing name. Uploads ask before they overwrite.
+- **No silent overwrites.** Rename never replaces an existing name. Uploads ask before they overwrite, and can keep both files under a numbered name such as `photo (1).jpg`.
 - **Size limits.** `--max-upload` caps the size of each upload.
 
 > [!WARNING]

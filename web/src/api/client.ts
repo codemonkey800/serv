@@ -6,6 +6,7 @@ import type {
   Info,
   Listing,
   MetaResponse,
+  OnConflict,
   SearchResponse,
   SizeResponse,
   SubtitlesResponse,
@@ -141,11 +142,11 @@ export async function upload(
   dir: string,
   name: string,
   body: Blob,
-  opts: { overwrite?: boolean } = {},
+  opts: { onConflict?: OnConflict } = {},
   signal?: AbortSignal,
 ): Promise<Entry> {
   const res = await send(
-    servUrl('/api/fs/upload') + query({ path: dir, name, overwrite: opts.overwrite }),
+    servUrl('/api/fs/upload') + query({ path: dir, name, onConflict: opts.onConflict === 'fail' ? undefined : opts.onConflict }),
     { method: 'PUT', signal, headers: { ...WRITE, Accept: 'application/json' }, body },
   );
   return (await res.json()) as Entry;
