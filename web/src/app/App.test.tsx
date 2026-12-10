@@ -6,6 +6,7 @@ import { resetInfo } from '../api/info';
 import { resetSearch } from '../search';
 import { App, crumbs } from './App';
 import { syncRoute } from './router';
+import { setSingleForTest } from './single';
 
 const info = {
   version: '1',
@@ -19,6 +20,7 @@ const info = {
   ffmpeg: false,
   lanUrls: [],
   maxUpload: null,
+  file: null,
 };
 
 function stub(writable: boolean) {
@@ -33,7 +35,10 @@ beforeEach(() => {
   history.replaceState(null, '', '/');
   syncRoute();
 });
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  setSingleForTest(false);
+  vi.unstubAllGlobals();
+});
 
 describe('crumbs', () => {
   it('links folders, and the viewed file for the last crumb', () => {
@@ -118,5 +123,58 @@ describe('header search trigger', () => {
     btn.click();
     flush();
     expect(screen.getByRole('dialog', { name: 'Search' })).toBeInTheDocument();
+  });
+});
+
+describe('single-file mode', () => {
+  const file = {
+    name: 'r.txt',
+    path: '/r.txt',
+    kind: 'text',
+    mime: 'text/plain',
+    size: 10,
+    mtime: 0,
+    isDir: false,
+    isSymlink: false,
+    hidden: false,
+  };
+
+  function stubSingle() {
+    const fn = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ ...info, rootName: 'r.txt', can: ['read'], file }), { status: 200 }),
+    );
+    vi.stubGlobal('fetch', fn);
+    return fn;
+  }
+
+  it('renders only the viewer: no browser, search, write layer, home link or brand link', async () => {
+    setSingleForTest(true);
+    const fn = stubSingle();
+    history.replaceState(null, '', '/r.txt?view');
+    syncRoute();
+    flush();
+    const { container } = render(() => <App />);
+    await new Promise((r) => setTimeout(r, 0));
+    flush();
+    expect(container.querySelector('[data-viewer-frame]')).not.toBeNull();
+    expect(container.querySelector('[data-browser]')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Search this folder' })).toBeNull();
+    expect(container.querySelector('[data-write]')).toBeNull();
+    expect(screen.queryByLabelText('Root')).toBeNull();
+    expect(container.querySelector('a.brand')).toBeNull();
+    expect(container.querySelector('.brand')).not.toBeNull();
+    const nav = screen.getByRole('navigation', { name: 'Breadcrumb' });
+    expect(nav.textContent).toBe('r.txt');
+    expect(screen.getByLabelText('Share')).toBeInTheDocument();
+    const urls = fn.mock.calls.map((c) => String((c as unknown[])[0]));
+    expect(urls.some((u) => u.includes('/__serv/api/list'))).toBe(false);
+  });
+
+  it('folder mode still links home and the brand', () => {
+    stub(false);
+    const { container } = render(() => <App />);
+    expect(screen.getByLabelText('Root')).toBeInTheDocument();
+    expect(container.querySelector('a.brand')).not.toBeNull();
   });
 });

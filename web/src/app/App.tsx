@@ -9,6 +9,7 @@ import { ShareMenu } from '../share';
 import { ViewerFrame } from '../viewer';
 import { WriteLayer } from '../write';
 import { browseUrl, mode, path, startRouter, viewUrl } from './router';
+import { single } from './single';
 import { theme } from './theme';
 
 interface Crumb {
@@ -31,16 +32,21 @@ export function crumbs(p: string): Crumb[] {
 const THEME_ICON: Record<string, IconName> = { system: 'monitor', light: 'sun', dark: 'moon' };
 
 function Breadcrumbs() {
-  const parts = () => crumbs(path());
+  // One file: just its name. `/` is the raw file, so there is no root to link back to.
+  const parts = () => (single() ? crumbs(path()).slice(-1) : crumbs(path()));
   return (
     <nav class="crumbs" aria-label="Breadcrumb">
-      <a href={browseUrl('/')} aria-label="Root" aria-current={parts().length ? undefined : 'page'}>
-        <Icon name="home" />
-      </a>
+      <Show when={!single()}>
+        <a href={browseUrl('/')} aria-label="Root" aria-current={parts().length ? undefined : 'page'}>
+          <Icon name="home" />
+        </a>
+      </Show>
       <For each={parts()}>
         {(c, i) => (
           <>
-            <Icon name="chr" />
+            <Show when={!single()}>
+              <Icon name="chr" />
+            </Show>
             <a
               href={c.href}
               class={i() === parts().length - 1 ? 'cur' : undefined}
@@ -52,6 +58,20 @@ function Breadcrumbs() {
         )}
       </For>
     </nav>
+  );
+}
+
+function BrandMark() {
+  return (
+    <>
+      <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true">
+        <rect width="24" height="24" rx="6" fill="#7c3aed" />
+        <path d="M5 16a7 7 0 0 1 14 0z" fill="#fff" />
+        <rect x="4" y="16.5" width="16" height="2" rx="1" fill="#fff" />
+        <circle cx="12" cy="7.6" r="1.3" fill="#fff" />
+      </svg>
+      <span>serv</span>
+    </>
   );
 }
 
@@ -96,17 +116,22 @@ export function App() {
     <div class="app">
       <header class="hdr">
         <div class="hdr-top">
-          <a class="brand" href={browseUrl('/')}>
-            <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true">
-              <rect width="24" height="24" rx="6" fill="#7c3aed" />
-              <path d="M5 16a7 7 0 0 1 14 0z" fill="#fff" />
-              <rect x="4" y="16.5" width="16" height="2" rx="1" fill="#fff" />
-              <circle cx="12" cy="7.6" r="1.3" fill="#fff" />
-            </svg>
-            <span>serv</span>
-          </a>
+          <Show
+            when={!single()}
+            fallback={
+              <span class="brand">
+                <BrandMark />
+              </span>
+            }
+          >
+            <a class="brand" href={browseUrl('/')}>
+              <BrandMark />
+            </a>
+          </Show>
           <Breadcrumbs />
-          <SearchTrigger />
+          <Show when={!single()}>
+            <SearchTrigger />
+          </Show>
           <div class="actions">
             <span class="sep hide-sm" />
             <ThemeToggle />
@@ -115,13 +140,17 @@ export function App() {
         </div>
       </header>
       <main class="main">
-        <Browser />
+        <Show when={!single()}>
+          <Browser />
+        </Show>
         <Show when={mode() === 'view'}>
           <ViewerFrame />
         </Show>
       </main>
-      <SearchPalette />
-      <WriteLayer />
+      <Show when={!single()}>
+        <SearchPalette />
+        <WriteLayer />
+      </Show>
       <ToastHost />
     </div>
   );

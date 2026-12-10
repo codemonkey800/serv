@@ -61,6 +61,8 @@ export interface Info {
   ffmpeg: boolean;
   lanUrls: string[];
   maxUpload: number | null;
+  /** The served file in single-file mode (path `/<name>`), `null` when serving a folder. */
+  file: Entry | null;
 }
 
 export interface SearchResult {

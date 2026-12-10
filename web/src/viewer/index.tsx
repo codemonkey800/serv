@@ -3,8 +3,10 @@ import { createEffect, createMemo, createSignal, onCleanup, runWithOwner, untrac
 import { list, listings } from '../api/cache';
 import { zipEntryUrl, zipList } from '../api/client';
 import { isAbort } from '../api/error';
+import { currentInfo, info } from '../api/info';
 import type { Entry, ZipEntry } from '../api/types';
 import { browseUrl, dir, entry as zipEntryParam, navigate, path, rawUrl, viewUrl } from '../app/router';
+import { single } from '../app/single';
 import { browserOrder, kindLabel, showHidden, sortEntries } from '../browser/order';
 import { formatRelativeTime, formatSize } from '../lib/format';
 import { Icon, KindIcon } from '../lib/icons';
@@ -117,6 +119,9 @@ export function ViewerFrame() {
     };
     if (a != null) {
       loadZip(a, zipPrefix(p), ctrl.signal).then((z) => done(z.map(zipToEntry)), failed);
+    } else if (single()) {
+      // One file: the folder beside it is off limits, so there is no listing to ask for.
+      // `current` comes from `info.file`.
     } else {
       const hit = listings.get(d, hidden);
       if (hit && hit.entries.some((e) => e.path === p)) done(hit.entries);
@@ -130,10 +135,15 @@ export function ViewerFrame() {
     return l && l.scope === scope() ? l.entries : null;
   });
 
+  // The file's size and mtime come from `info.file`, since there is no listing to read them from.
+  if (single()) info().catch(() => {});
+
   const current = createMemo<Entry>(() => {
     const p = currentPath();
     const found = entries()?.find((e) => e.path === p);
     if (found) return found;
+    const f = single() && archive() == null ? currentInfo()?.file : null;
+    if (f && f.path === p) return f;
     return synthEntry(p);
   });
 
@@ -170,7 +180,11 @@ export function ViewerFrame() {
     if (wrapped) toast(delta > 0 ? 'Back to the first file' : 'Back to the last file', { timeout: 1500 });
     navigate(urlFor(sibs[j]));
   };
+  // Chrome that moves between files or back to the folder. A single file has no folder and no
+  // siblings, but an archive entry still steps and closes inside its zip.
+  const nav = () => !single() || archive() != null;
   const close = () => {
+    if (!nav()) return;
     const a = archive();
     // A zip entry closes to its archive; a file closes to its folder with the file selected.
     if (a != null) navigate(viewUrl(a));
@@ -283,9 +297,11 @@ export function ViewerFrame() {
   return (
     <div class="vframe vw" role="dialog" aria-label={`Viewer: ${current().name}`} data-viewer-frame>
       <div class="vtop">
-        <button class="ibtn" aria-label="Close viewer (Esc)" title="Close (Esc)" onClick={close}>
-          <Icon name="close" />
-        </button>
+        <Show when={nav()}>
+          <button class="ibtn" aria-label="Close viewer (Esc)" title="Close (Esc)" onClick={close}>
+            <Icon name="close" />
+          </button>
+        </Show>
         <div class="vname">
           <KindIcon kind={current().kind} />
           <div style={{ 'min-width': '0' }}>
@@ -293,28 +309,32 @@ export function ViewerFrame() {
             <small>{metaLine()}</small>
           </div>
         </div>
-        <div class="vpos" role="group" aria-label="Position">
-          <button class="ibtn" aria-label="Previous file (←)" title="Previous (←)" onClick={() => step(-1)}>
-            <Icon name="chl" />
-          </button>
-          <span aria-live="polite" data-pos>
-            {position()}
-          </span>
-          <button class="ibtn" aria-label="Next file (→)" title="Next (→)" onClick={() => step(1)}>
-            <Icon name="chr" />
-          </button>
-        </div>
+        <Show when={nav()}>
+          <div class="vpos" role="group" aria-label="Position">
+            <button class="ibtn" aria-label="Previous file (←)" title="Previous (←)" onClick={() => step(-1)}>
+              <Icon name="chl" />
+            </button>
+            <span aria-live="polite" data-pos>
+              {position()}
+            </span>
+            <button class="ibtn" aria-label="Next file (→)" title="Next (→)" onClick={() => step(1)}>
+              <Icon name="chr" />
+            </button>
+          </div>
+        </Show>
         <div class="vacts">
-          <button
-            class="sw"
-            role="switch"
-            aria-checked={sameType() ? 'true' : 'false'}
-            title="Only step through files of this type"
-            onClick={() => setSameType(!sameType())}
-          >
-            <i />
-            <span>Same type only</span>
-          </button>
+          <Show when={nav()}>
+            <button
+              class="sw"
+              role="switch"
+              aria-checked={sameType() ? 'true' : 'false'}
+              title="Only step through files of this type"
+              onClick={() => setSameType(!sameType())}
+            >
+              <i />
+              <span>Same type only</span>
+            </button>
+          </Show>
           <For each={actions()}>
             {(a) => (
               <button
