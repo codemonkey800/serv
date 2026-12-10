@@ -209,6 +209,37 @@ fn bad_addresses_fail() {
 }
 
 #[test]
+fn hide_is_empty_by_default() {
+    assert!(parse(&[]).hide.is_empty());
+}
+
+#[test]
+fn hide_is_repeatable_and_comma_separated() {
+    let names = |c: Config| c.hide.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        names(parse(&["--hide", "*.log,node_modules"])),
+        ["*.log", "node_modules"]
+    );
+    assert_eq!(names(parse(&["--hide", "a", "--hide", "b"])), ["a", "b"]);
+    let env = try_parse_env(&[], &[("SERV_HIDE", "a,b")]).unwrap();
+    assert_eq!(names(env), ["a", "b"]);
+}
+
+#[test]
+fn hide_flag_beats_the_variable() {
+    let c = try_parse_env(&["--hide", "x"], &[("SERV_HIDE", "a,b")]).unwrap();
+    let got: Vec<String> = c.hide.iter().map(|p| p.to_string()).collect();
+    assert_eq!(got, ["x"]);
+}
+
+#[test]
+fn bad_hide_patterns_fail() {
+    parse_err(&["--hide", "a/b"]);
+    parse_err(&["--hide", "{a,b}"]);
+    parse_err(&["--hide", "a,,b"]);
+}
+
+#[test]
 fn bool_flags_take_values() {
     assert!(!parse(&["-d", "false"]).show_dir);
     assert!(parse(&["-d", "true"]).show_dir);
