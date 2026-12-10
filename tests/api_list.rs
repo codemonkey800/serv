@@ -766,3 +766,25 @@ async fn listing_can_checks_a_link_at_both_ends() {
     let (_, body) = list(&srv, "?path=/inbox/").await;
     assert_eq!(body["can"], serde_json::json!(["read", "upload"]));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn listing_can_is_read_only_in_an_external_folder() {
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("f.txt"), b"x").unwrap();
+    let srv = common::spawn(|c| {
+        c.follow_external_symlinks = true;
+        c.write = true;
+    })
+    .await;
+    std::os::unix::fs::symlink(outside.path(), srv.path("outdir")).unwrap();
+    let (_, body) = list(&srv, "").await;
+    assert_eq!(
+        body["can"],
+        serde_json::json!(["read", "upload", "mkdir", "rename", "delete"])
+    );
+    let (status, body) = list(&srv, "?path=/outdir/").await;
+    assert_eq!(status, 200);
+    assert_eq!(body["can"], serde_json::json!(["read"]));
+    assert_eq!(body["writable"], false);
+}

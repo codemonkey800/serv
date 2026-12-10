@@ -174,7 +174,11 @@ fn render_names_the_folders_the_write_switches_cover() {
         out.contains("  ! Write mode is ON: visitors can delete.\n"),
         "{out}"
     );
-    assert!(out.contains("Write mode is ON in /inbox"), "{out}");
+    // The folder line counts the bare flags too.
+    assert!(
+        out.contains("  ! Write mode is ON in /inbox: visitors can upload and delete.\n"),
+        "{out}"
+    );
 
     // Two operations on one folder share a line; two folders get a line each.
     c.allow_delete = false;
@@ -192,6 +196,35 @@ fn render_names_the_folders_the_write_switches_cover() {
         .expect(&out);
     assert!(a < b, "{out}");
     assert_eq!(out.matches("Write mode is ON in").count(), 2, "{out}");
+
+    // A folder inside another one also has the rule above it.
+    c.allow_dirs = vec![(Op::Upload, "a".into()), (Op::Delete, "a/b".into())];
+    let out = banner(&c);
+    assert!(out.contains("ON in /a: visitors can upload.\n"), "{out}");
+    assert!(
+        out.contains("ON in /a/b: visitors can upload and delete.\n"),
+        "{out}"
+    );
+
+    // A rule for the whole share (`.` or `/`) is the plain line, not a folder line.
+    for dir in [".", "/", "./"] {
+        let mut c = cfg();
+        c.allow_dirs = vec![(Op::Upload, dir.into())];
+        let out = banner(&c);
+        assert!(
+            out.contains("  ! Write mode is ON: visitors can upload.\n"),
+            "{dir}: {out}"
+        );
+        assert!(!out.contains("Write mode is ON in"), "{dir}: {out}");
+        assert!(out.contains("No auth is set"), "{dir}: {out}");
+    }
+
+    // A folder rule the bare flags already cover adds no line.
+    let mut covered = cfg();
+    covered.write = true;
+    covered.allow_dirs = vec![(Op::Upload, "inbox".into())];
+    let out = banner(&covered);
+    assert!(!out.contains("Write mode is ON in"), "{out}");
 
     // A login removes the no-auth line and keeps the folder line.
     c.username = Some("u".into());

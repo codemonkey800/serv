@@ -133,7 +133,13 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
 fn folder_ops(s: &AppState, caller: &Caller, dir: &Resolved) -> Ops {
     let asked = dir.rel.trim_matches('/');
     let real = s.root.rel_of(&dir.fs_path);
-    s.access.ops_at(caller, Path::new(asked), real)
+    let ops = s.access.ops_at(caller, Path::new(asked), real);
+    // A folder outside the root (an external link followed) has no rule of its own, and writes
+    // there are refused, so only `read` is on offer.
+    match real {
+        Some(_) => ops,
+        None => ops.intersect(Ops::READ),
+    }
 }
 
 /// The folder listing JSON for `dir`, shared with `GET /<dir>/` + `Accept: application/json`.

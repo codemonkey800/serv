@@ -171,15 +171,37 @@ pub fn render(config: &Config, root: &Path, urls: &Urls, qr: bool) -> String {
             );
         }
     }
-    let write = config.write_ops();
+    let mut write = config.write_ops();
     let mut folders: BTreeMap<std::path::PathBuf, Ops> = BTreeMap::new();
     for (op, dir) in &config.allow_dirs {
         // `validate` has already stopped serv for a value `parse_dir` refuses.
         if let Ok(path) = parse_dir(dir) {
-            let ops = folders.entry(path).or_insert(Ops::NONE);
-            *ops = ops.with(*op);
+            if path.as_os_str().is_empty() {
+                // `.` and `/` are the whole share, the same as the bare flag.
+                write = write.with(*op);
+            } else {
+                let ops = folders.entry(path).or_insert(Ops::NONE);
+                *ops = ops.with(*op);
+            }
         }
     }
+    // What each folder really allows: the bare flags plus its own rule and those above it.
+    let lines: Vec<(String, Ops)> = folders
+        .keys()
+        .map(|path| {
+            let ops = folders
+                .iter()
+                .filter(|(other, _)| path.starts_with(other))
+                .fold(write, |all, (_, ops)| all.union(*ops));
+            let name = path
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            (name, ops)
+        })
+        .filter(|(_, ops)| *ops != write)
+        .collect();
     if write.any_write() {
         let _ = writeln!(
             out,
@@ -187,19 +209,14 @@ pub fn render(config: &Config, root: &Path, urls: &Urls, qr: bool) -> String {
             write_actions(write)
         );
     }
-    for (path, ops) in &folders {
-        let name = path
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join("/");
+    for (name, ops) in &lines {
         let _ = writeln!(
             out,
             "  ! Write mode is ON in /{name}: visitors can {}.",
             write_actions(*ops)
         );
     }
-    if (write.any_write() || !folders.is_empty()) && !config.has_auth() {
+    if (write.any_write() || !lines.is_empty()) && !config.has_auth() {
         let _ = writeln!(
             out,
             "  ! No auth is set: anyone who can reach this server can change files."
