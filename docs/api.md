@@ -104,6 +104,7 @@ GET  /__serv/download?path=&format=zip|tar|tar.gz   a folder as a streamed zip, 
 PUT  /__serv/api/fs/upload?path=<dir>&name=<rel name>&onConflict=fail|overwrite|rename   raw body -> Entry
 POST /__serv/api/fs/mkdir   {path, name}         -> Entry
 POST /__serv/api/fs/rename  {path, newName}      -> Entry
+POST /__serv/api/fs/move    {path, dest}         -> Entry
 POST /__serv/api/fs/delete  {path, recursive}    -> {ok: true}
 GET  /__serv/livereload      text/event-stream (event: reload | css, data: root-relative path, no leading /)
 GET  /__serv/livereload.js
@@ -230,8 +231,8 @@ The `/__serv/api/fs/*` routes check these guards in order. Each failure is 403
 `write_disabled`, except step 2:
 
 1. A write operation must be on: `--write` or an `--allow-*` flag.
-2. The route's own operation must be allowed (`upload`, `mkdir`, `rename` or `delete`), else
-   403 `forbidden`. The check runs before the body is read.
+2. The route's own operation must be allowed (`upload`, `mkdir`, `rename` or `delete`; `move`
+   needs `rename`), else 403 `forbidden`. The check runs before the body is read.
 3. The header `X-Serv-Write: 1` must be present.
 4. An `Origin` header, when sent, must match the request's host: scheme defaults aside,
    the same host and port as `Host` (or the URI authority on HTTP/2). No `Origin` passes.
@@ -280,10 +281,25 @@ At startup, `--write` or any `--allow-*` flag on a non-loopback address (a Unix 
 - **mkdir**: `name` is a single segment. An existing name gives 409.
 - **rename**: within the same folder, never replacing anything: an existing `newName` gives
   409. A case-only rename works on case-insensitive filesystems.
+- **move**: `path` goes into the folder `dest`, which is a folder, not the new full path. The
+  entry keeps its name, and `dest` works with or without a trailing `/`. Both are percent-encoded
+  root-relative paths, and `/` is the root. The `Entry` is the moved one: its `path` is the decoded
+  path in `dest`, as requested (`/dest/doc one.txt`), so a `dest` that is a symlink to a folder in
+  the root is reported as asked, though the entry lands in the real folder. A move never replaces
+  anything:
+  - A name already taken in `dest` (a file, folder, symlink or broken link) gives 409
+    `conflict`, and so does a `dest` that is the folder the entry is already in.
+  - A folder moved into itself or its own subtree gives 400 `bad_request`. A missing `path` or
+    `dest` gives 404, and a `dest` that is a file gives 400.
+  - A move to another filesystem, such as a mount point inside the root, gives 400
+    `bad_request` (`can't move between filesystems`). There is no copy-and-delete fallback.
+  - A symlink moves as the link itself, and its target is untouched. A `dest` that leads out of
+    the root through a link is 403, even with `--follow-external-symlinks`.
+  - `move` needs `rename`. `can` has no `move`: it follows `rename`.
 - **delete**: permanent; there is no trash. `recursive` defaults to false, and a non-empty
   folder without it gives 409. A symlink loses only the link. A recursive delete of a visible folder also removes the hidden names inside it, while a plain delete of a folder that holds only hidden names gives 409 (`the folder isn't empty; pass recursive`).
-- The root can't be renamed or deleted (400). With `--no-dotfiles`, new dotfile names give
-  403 `forbidden`, and with `--hide`, so do new names that match a pattern (`the name matches a --hide pattern`). Renaming or deleting an existing hidden entry, or writing under a hidden folder, gives 404. JSON bodies are limited to 64 KiB; a bigger or malformed one gives 400.
+- The root can't be renamed, moved or deleted (400). With `--no-dotfiles`, new dotfile names give
+  403 `forbidden`, and with `--hide`, so do new names that match a pattern (`the name matches a --hide pattern`). Renaming, moving or deleting an existing hidden entry, or writing under a hidden folder, gives 404. JSON bodies are limited to 64 KiB; a bigger or malformed one gives 400.
 
 ## WebDAV
 

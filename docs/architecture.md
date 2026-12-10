@@ -66,7 +66,7 @@ src/
   dav/              read-only WebDAV: OPTIONS, PROPFIND, GET
   archive/          zip browsing and streamed folder downloads
   media/            EXIF, video probing and subtitles
-  write/            upload, mkdir, rename and delete
+  write/            upload, mkdir, rename, move and delete
   livereload/       file watcher, SSE and HTML injection
   ui.rs             embedded web UI assets
 web/src/

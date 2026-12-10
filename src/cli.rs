@@ -203,7 +203,7 @@ pub struct Cli {
     #[arg(long, env = "SERV_ALLOW_MKDIR")]
     pub allow_mkdir: bool,
 
-    /// Allow renaming files and folders.
+    /// Allow renaming and moving files and folders.
     #[arg(long, env = "SERV_ALLOW_RENAME")]
     pub allow_rename: bool,
 
