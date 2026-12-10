@@ -191,7 +191,7 @@ pub struct Cli {
     #[arg(long, env = "SERV_LIVE_RELOAD")]
     pub live_reload: bool,
 
-    /// Enable write mode: all of upload, mkdir, rename and delete.
+    /// Enable write mode: all of upload, mkdir, rename, move and delete.
     #[arg(long, env = "SERV_WRITE")]
     pub write: bool,
 

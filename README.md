@@ -423,7 +423,7 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `--hide <GLOBS>`                  | Hide and refuse names matching these patterns, like `*.log,node_modules`. Repeat it, or separate patterns with commas | `SERV_HIDE` |
 | `--mimetypes <FILE>`              | Extra MIME mappings in Apache `.types` format | `SERV_MIMETYPES` |
 | `--live-reload`                   | Reload open pages when files change | `SERV_LIVE_RELOAD` |
-| `--write`                         | Write mode: all of upload, new folder, rename, delete | `SERV_WRITE` |
+| `--write`                         | Write mode: all of upload, new folder, rename, move, delete | `SERV_WRITE` |
 | `--allow-upload`                  | Allow uploading new files. Replacing one also needs `--allow-delete` | `SERV_ALLOW_UPLOAD` |
 | `--allow-mkdir`                   | Allow new folders, including the ones an upload creates | `SERV_ALLOW_MKDIR` |
 | `--allow-rename`                  | Allow renaming and moving files and folders | `SERV_ALLOW_RENAME` |
