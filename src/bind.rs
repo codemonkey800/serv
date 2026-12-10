@@ -1,12 +1,12 @@
 //! Addresses serv listens on.
 //!
 //! [`BindAddr`] is the one type the flag, the environment variable and the config file all
-//! produce. It only holds an IP address today; a `Unix` variant (and a `unix:` prefix in
-//! [`FromStr`]) comes with Unix socket support (#28), without changing its users again.
+//! produce. It holds an IP address, or a Unix socket path written `unix:<path>`.
 
 use std::{
     fmt,
     net::{AddrParseError, IpAddr, Ipv4Addr, Ipv6Addr},
+    path::PathBuf,
     str::FromStr,
 };
 
@@ -15,13 +15,29 @@ use serde::{
     de::{self, Visitor},
 };
 
-/// One address to listen on.
+/// One address to listen on: an IP address, or the path of a Unix socket.
 ///
-/// `#[non_exhaustive]`: a `Unix` variant comes with #28.
+/// `Unix` exists on every OS so that a `match` needs no `cfg`, but parsing one fails off Unix.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum BindAddr {
     Ip(IpAddr),
+    /// A Unix domain socket, as written (a relative path resolves against the working directory).
+    Unix(PathBuf),
+}
+
+/// Why a string is not a [`BindAddr`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ParseBindAddrError {
+    /// Not an IP address. Prints the std text.
+    #[error(transparent)]
+    Ip(#[from] AddrParseError),
+    /// `unix:` with nothing after it.
+    #[error("unix: needs a socket path, like unix:/run/serv.sock")]
+    EmptyPath,
+    /// A `unix:` address on a platform without Unix sockets.
+    #[error("Unix sockets are not supported on this platform")]
+    Unsupported,
 }
 
 impl BindAddr {
@@ -35,13 +51,16 @@ impl BindAddr {
     pub fn ip(&self) -> Option<IpAddr> {
         match self {
             BindAddr::Ip(ip) => Some(*ip),
+            BindAddr::Unix(_) => None,
         }
     }
 
-    /// Whether only this machine can reach the address. The open-write check uses this.
+    /// Whether only this machine can reach the address. The open-write check uses this. A Unix
+    /// socket counts: it is limited by file permissions, which is tighter than loopback.
     pub fn is_loopback(&self) -> bool {
         match self {
             BindAddr::Ip(ip) => ip.is_loopback(),
+            BindAddr::Unix(_) => true,
         }
     }
 
@@ -49,23 +68,36 @@ impl BindAddr {
     pub fn is_unspecified(&self) -> bool {
         match self {
             BindAddr::Ip(ip) => ip.is_unspecified(),
+            BindAddr::Unix(_) => false,
         }
     }
 }
 
 impl FromStr for BindAddr {
-    type Err = AddrParseError;
+    type Err = ParseBindAddrError;
 
-    fn from_str(s: &str) -> Result<BindAddr, AddrParseError> {
-        s.trim().parse::<IpAddr>().map(BindAddr::Ip)
+    fn from_str(s: &str) -> Result<BindAddr, ParseBindAddrError> {
+        let s = s.trim();
+        let Some(path) = s.strip_prefix("unix:") else {
+            return Ok(BindAddr::Ip(s.parse::<IpAddr>()?));
+        };
+        if path.is_empty() {
+            return Err(ParseBindAddrError::EmptyPath);
+        }
+        if cfg!(unix) {
+            Ok(BindAddr::Unix(PathBuf::from(path)))
+        } else {
+            Err(ParseBindAddrError::Unsupported)
+        }
     }
 }
 
 impl fmt::Display for BindAddr {
-    /// The bare address, without brackets.
+    /// The bare IP address, without brackets, or `unix:<path>`.
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             BindAddr::Ip(ip) => ip.fmt(f),
+            BindAddr::Unix(path) => write!(f, "unix:{}", path.display()),
         }
     }
 }
@@ -107,7 +139,8 @@ impl<'de> Deserialize<'de> for BindAddr {
 }
 
 /// Drops exact repeats (the first one stays) and every specific address whose family's wildcard
-/// is also listed: `0.0.0.0` covers every IPv4 address, `::` every IPv6 one. Order is kept.
+/// is also listed: `0.0.0.0` covers every IPv4 address, `::` every IPv6 one. Order is kept. A
+/// socket is never covered; only its exact repeats are dropped.
 ///
 /// Without this `-a 127.0.0.1 -a 127.0.0.1` would fail as "address in use", and
 /// `-a 0.0.0.0 -a 127.0.0.1` would fail on Linux but work on macOS.
@@ -224,6 +257,84 @@ mod tests {
     fn error_is_the_std_text() {
         let want = "nope".parse::<IpAddr>().unwrap_err().to_string();
         assert_eq!("nope".parse::<BindAddr>().unwrap_err().to_string(), want);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_addresses_round_trip() {
+        for s in [
+            "unix:/run/serv.sock",
+            "unix:rel/s.sock",
+            "unix:/tmp/a b/s.sock",
+        ] {
+            let a = addr(s);
+            assert_eq!(a.to_string(), s);
+            assert_eq!(a.to_string().parse::<BindAddr>().unwrap(), a);
+        }
+        assert_eq!(
+            addr("unix:/run/serv.sock"),
+            BindAddr::Unix(PathBuf::from("/run/serv.sock"))
+        );
+        assert_eq!(addr(" unix:/s.sock "), addr("unix:/s.sock"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_address_needs_a_path() {
+        let err = "unix:".parse::<BindAddr>().unwrap_err();
+        assert_eq!(err, ParseBindAddrError::EmptyPath);
+        assert!(err.to_string().contains("unix:/run/serv.sock"), "{err}");
+        // The prefix is lower-case only; anything else is an IP parse error.
+        assert!("UNIX:/s.sock".parse::<BindAddr>().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_counts_as_local() {
+        let a = addr("unix:/run/serv.sock");
+        assert_eq!(a.ip(), None);
+        assert!(a.is_loopback());
+        assert!(!a.is_unspecified());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn normalize_keeps_a_socket_next_to_wildcards_and_drops_its_repeat() {
+        let got = normalize(list(&[
+            "unix:/a.sock",
+            "0.0.0.0",
+            "::",
+            "unix:/b.sock",
+            "unix:/a.sock",
+            "127.0.0.1",
+        ]));
+        assert_eq!(
+            got,
+            list(&["unix:/a.sock", "0.0.0.0", "::", "unix:/b.sock"])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn addresses_from_toml_with_a_socket() {
+        assert_eq!(
+            file("address = \"unix:/run/serv.sock\"").unwrap(),
+            list(&["unix:/run/serv.sock"])
+        );
+        assert_eq!(
+            file("address = [\"127.0.0.1\", \"unix:/run/serv.sock\"]").unwrap(),
+            list(&["127.0.0.1", "unix:/run/serv.sock"])
+        );
+        let err = file("address = \"unix:\"").unwrap_err();
+        assert!(err.contains("needs a socket path"), "{err}");
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn unix_address_is_not_supported_here() {
+        let err = "unix:/run/serv.sock".parse::<BindAddr>().unwrap_err();
+        assert_eq!(err, ParseBindAddrError::Unsupported);
+        assert!(err.to_string().contains("not supported"), "{err}");
     }
 
     #[test]

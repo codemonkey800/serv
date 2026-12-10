@@ -43,6 +43,7 @@ pub struct Cli {
     pub port: Option<u16>,
 
     /// Address to bind. Repeat it, or separate addresses with commas, to listen on several.
+    /// `unix:PATH` listens on a Unix socket (not on Windows).
     /// Default: 0.0.0.0 and ::, every interface over IPv4 and IPv6.
     #[arg(
         short = 'a',
