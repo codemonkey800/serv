@@ -365,3 +365,50 @@ async fn single_file_html_change_sends_reload() {
         .expect("an SSE event within 2 s");
     assert_eq!(event, "reload");
 }
+
+#[tokio::test]
+async fn single_file_reload_is_not_delayed_by_sibling_activity() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut file = std::path::PathBuf::new();
+    let s = common::spawn(|c| {
+        c.live_reload = true;
+        file = c.root.join("doc.html");
+        std::fs::write(&file, "<p>one").unwrap();
+        c.root = file.clone();
+    })
+    .await;
+    let mut sse = Sse::open(&s).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // A sibling written every 50 ms, faster than the 100 ms debounce, must not hold the
+    // reload back: those events are dropped before they reach the quiet timer.
+    let stop = Arc::new(AtomicBool::new(false));
+    let churn = {
+        let (stop, sibling) = (stop.clone(), s.path("busy.log"));
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let _ = std::fs::write(&sibling, "x");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    std::fs::write(&file, "<p>two").unwrap();
+    let read = async {
+        loop {
+            let (e, d) = sse.next().await;
+            if d == "doc.html" {
+                return e;
+            }
+        }
+    };
+    let got = tokio::time::timeout(Duration::from_millis(1000), read).await;
+    stop.store(true, Ordering::Relaxed);
+    churn.join().unwrap();
+    assert_eq!(
+        got.expect("a reload within 1 s despite sibling writes"),
+        "reload"
+    );
+}

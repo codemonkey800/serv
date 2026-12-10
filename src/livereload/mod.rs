@@ -97,12 +97,19 @@ fn start_watcher(
     tx: broadcast::Sender<Change>,
 ) -> notify::Result<RecommendedWatcher> {
     let (raw_tx, raw_rx) = mpsc::channel::<PathBuf>();
+    let roots = vec![canon.to_path_buf(), given.to_path_buf()];
+    // A file root is watched through its parent folder, so drop siblings here: they must not
+    // reach the debounce loop, where each one would restart the quiet timer.
+    let only_file = canon.is_file().then(|| roots.clone());
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         let Ok(ev) = res else { return };
         if matches!(ev.kind, EventKind::Access(_)) {
             return;
         }
         for p in ev.paths {
+            if only_file.as_deref().is_some_and(|f| !is_one_of(&p, f)) {
+                continue;
+            }
             let _ = raw_tx.send(p);
         }
     })?;
@@ -110,12 +117,16 @@ fn start_watcher(
         Some(parent) => watcher.watch(parent, RecursiveMode::NonRecursive)?,
         None => watcher.watch(canon, RecursiveMode::Recursive)?,
     }
-    let roots = vec![canon.to_path_buf(), given.to_path_buf()];
     std::thread::Builder::new()
         .name("serv-livereload".into())
         .spawn(move || debounce_loop(raw_rx, &roots, &tx))
         .map_err(|e| notify::Error::generic(&e.to_string()))?;
     Ok(watcher)
+}
+
+/// Whether `p` is exactly one of `files`.
+fn is_one_of(p: &Path, files: &[PathBuf]) -> bool {
+    files.iter().any(|f| f == p)
 }
 
 /// Collects paths until [`DEBOUNCE`] passes with nothing new, then publishes one change.
@@ -242,6 +253,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.event, "css");
+    }
+
+    #[test]
+    fn only_the_served_file_passes_the_watcher_filter() {
+        let files = vec![
+            PathBuf::from("/d/report.html"),
+            PathBuf::from("rel/report.html"),
+        ];
+        assert!(is_one_of(Path::new("/d/report.html"), &files));
+        assert!(is_one_of(Path::new("rel/report.html"), &files));
+        assert!(!is_one_of(Path::new("/d/other.html"), &files));
+        assert!(!is_one_of(Path::new("/d/report.html.swp"), &files));
+        assert!(!is_one_of(Path::new("/d"), &files));
     }
 
     #[test]
