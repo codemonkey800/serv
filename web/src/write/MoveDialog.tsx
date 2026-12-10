@@ -84,7 +84,9 @@ export function MoveDialog(props: {
   };
   const shown = () => (serverErr() ? { text: serverErr()!, err: true } : blocked());
 
-  const open = (d: string) => setDir(d);
+  const open = (d: string) => {
+    if (!busy()) setDir(d);
+  };
   const go = () => {
     if (busy() || blocked()) return;
     const d = dir();
@@ -125,7 +127,7 @@ export function MoveDialog(props: {
         <div>
           <div class="dl-list mv-list" role="group" aria-label="Folders" aria-busy={ab(load().status === 'loading')} ref={(el: HTMLDivElement) => (box = el)} onKeyDown={onKey}>
             <Show when={dir() !== '/'}>
-              <button type="button" class="mv-up" onClick={() => open(parentDir(dir()))}>
+              <button type="button" class="mv-up" disabled={busy()} onClick={() => open(parentDir(dir()))}>
                 <Icon name="chl" />
                 <span class="dl-nm">Up to {parentDir(dir())}</span>
               </button>
@@ -143,7 +145,7 @@ export function MoveDialog(props: {
                 <button
                   type="button"
                   data-path={f.path}
-                  disabled={props.entry.isDir && f.path === props.entry.path}
+                  disabled={busy() || (props.entry.isDir && f.path === props.entry.path)}
                   onClick={() => open(f.path)}
                 >
                   <KindIcon kind="directory" />

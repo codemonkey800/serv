@@ -9,7 +9,9 @@ import { errorText } from './Dialogs';
 
 export const MOVE_TYPE = 'application/x-serv-move';
 
-const [target, setTarget] = createSignal<string | null>(null, { ownedWrite: true });
+const [target, setTarget] = createSignal<string | null>(null, {
+  ownedWrite: true,
+});
 
 /** The path of the folder row or tile a drag is over right now, or null. Reactive. */
 export const dragTarget = target;
@@ -39,6 +41,13 @@ export function MoveDrag(props: {
 
     const start = (e: DragEvent) => {
       reset();
+      // Only a row that is draggable right now starts a move, and not a drag that began in a
+      // field inside it: selecting text in the inline rename input is not a move.
+      const t = e.target as Node | null;
+      const el = t instanceof Element ? t : (t?.parentElement ?? null);
+      const row = el?.closest('[data-path]');
+      if (row?.getAttribute('draggable') !== 'true') return;
+      if (el?.closest('input, textarea, [contenteditable]:not([contenteditable=false])')) return;
       const entry = entryAt(e.target);
       if (!entry || !props.enabled() || !e.dataTransfer) return;
       e.dataTransfer.setData(MOVE_TYPE, entry.path);

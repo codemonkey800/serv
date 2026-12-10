@@ -5,7 +5,8 @@ import { listings } from '../api/cache';
 import type { Entry, Op } from '../api/types';
 import { Browser } from '../browser';
 import { setView } from '../browser/order';
-import { selection } from '../browser/selection';
+import { select, selection } from '../browser/selection';
+import { sizes } from '../browser/sizes';
 import { entry, fakeLayout, go, INFO, listing, press, resetAll, settle, stubServer } from '../browser/testutil';
 import { ToastHost } from '../lib/toast';
 import { WriteLayer } from '.';
@@ -36,7 +37,11 @@ function world(
   opts: { can?: Record<string, Op[]>; defaultCan?: Op[] } = {},
 ) {
   const dirs: Record<string, Entry[]> = Object.fromEntries(Object.entries(init).map(([k, v]) => [k, [...v]]));
-  const state = { fail: null as null | { status: number; error: string; message: string } };
+  const state = {
+    fail: null as null | { status: number; error: string; message: string },
+    /** While set, a move waits for it before it answers. */
+    gate: null as null | Promise<void>,
+  };
   const lists: Parameters<typeof stubServer>[0]['lists'] = {};
   const sync = () => {
     for (const d of Object.keys(dirs)) lists[d] = listing(d, dirs[d], opts.can?.[d] ?? opts.defaultCan ?? ALL);
@@ -60,6 +65,7 @@ function world(
       return json({ error: f.error, message: f.message }, f.status);
     }
     if (url.endsWith('/move')) {
+      await state.gate;
       const path = decodeURIComponent(String(body.path));
       const dest = decodeURIComponent(String(body.dest));
       const src = Object.keys(dirs).find((d) => dirs[d].some((e) => e.path === path))!;
@@ -280,6 +286,38 @@ describe('move dialog', () => {
     expect(hint().classList.contains('err')).toBe(false);
   });
 
+  it('ignores navigation and disables the rows while a move is in flight', async () => {
+    const { container, state, writes } = await mount();
+    openFromRow(container, '/d/a.txt');
+    await enter('sub');
+    let release!: () => void;
+    state.gate = new Promise<void>((r) => (release = r));
+    fireEvent.click(moveHere());
+    flush();
+    expect(writes).toHaveLength(1);
+    expect(folderRow('inner')).toBeDisabled();
+    expect(dlg().querySelector<HTMLButtonElement>('.mv-up')).toBeDisabled();
+    fireEvent.click(folderRow('inner'));
+    fireEvent.click(dlg().querySelector('.mv-up')!);
+    await settle();
+    expect(dlg().querySelector('.path')!.textContent).toBe('/d/sub/');
+    release();
+    await settle();
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(writes).toHaveLength(1);
+  });
+
+  it('re-enables the rows when the move is refused', async () => {
+    const { container, state } = await mount();
+    openFromRow(container, '/d/a.txt');
+    await enter('sub');
+    state.fail = { status: 409, error: 'conflict', message: 'the destination already has that name' };
+    fireEvent.click(moveHere());
+    await settle();
+    expect(folderRow('inner')).not.toBeDisabled();
+    expect(dlg().querySelector<HTMLButtonElement>('.mv-up')).not.toBeDisabled();
+  });
+
   it('closes with Escape and Cancel without moving', async () => {
     const { container, writes } = await mount();
     openFromRow(container, '/d/a.txt');
@@ -331,6 +369,18 @@ describe('move and the listing cache', () => {
     expect(listings.get('/top/')).toBeUndefined();
     expect(listings.get('/d/sub/')).toBeDefined();
     expect(listings.get('/')).toBeDefined();
+  });
+
+  it("forgets the folder sizes of both sides and their ancestors", async () => {
+    const forget = vi.spyOn(sizes, 'forget');
+    const { container } = await mount();
+    openFromRow(container, '/d/a.txt');
+    await enter('sub');
+    fireEvent.click(moveHere());
+    await settle();
+    expect(forget).toHaveBeenCalledTimes(1);
+    const paths = [...forget.mock.calls[0][0]].sort();
+    expect(paths).toEqual(['/', '/d/', '/d/sub/']);
   });
 
   it('drops every listing when a folder moves', async () => {
@@ -402,6 +452,49 @@ describe('drag a row or tile onto a folder', () => {
     expect(container.querySelector('[aria-label="Rename a.txt"]')).not.toBeNull();
     expect(at(container, '/d/a.txt').getAttribute('draggable')).toBeNull();
     expect(at(container, '/d/b.txt').getAttribute('draggable')).toBe('true');
+  });
+
+  it('does not start a move from a drag inside the inline rename input', async () => {
+    const { container } = await mount();
+    fireEvent.click(at(container, '/d/a.txt').querySelector('[aria-label=Rename]')!);
+    flush();
+    const input = container.querySelector<HTMLInputElement>('[aria-label="Rename a.txt"]')!;
+    const ev = drag('dragstart', []);
+    input.dispatchEvent(ev);
+    flush();
+    expect(ev.dt.setData).not.toHaveBeenCalled();
+    // Even if the row were draggable, a drag that begins in the field never moves it.
+    at(container, '/d/a.txt').setAttribute('draggable', 'true');
+    const again = drag('dragstart', []);
+    input.dispatchEvent(again);
+    flush();
+    expect(again.dt.setData).not.toHaveBeenCalled();
+    hover(container, '/d/sub/');
+    expect(container.querySelector('.drop-to')).toBeNull();
+  });
+
+  it('keeps the selection when another entry is dragged away', async () => {
+    const { container, writes } = await mount();
+    select(D, '/d/c.txt');
+    flush();
+    start(container, '/d/a.txt');
+    hover(container, '/d/sub/');
+    at(container, '/d/sub/').dispatchEvent(drag('drop'));
+    await settle();
+    expect(writes).toHaveLength(1);
+    expect(container.querySelector('[data-path="/d/a.txt"]')).toBeNull();
+    expect(selection()).toBe('/d/c.txt');
+  });
+
+  it('moves the selection to the neighbour when the selected entry is dragged away', async () => {
+    const { container } = await mount();
+    select(D, '/d/a.txt');
+    flush();
+    start(container, '/d/a.txt');
+    hover(container, '/d/sub/');
+    at(container, '/d/sub/').dispatchEvent(drag('drop'));
+    await settle();
+    expect(selection()).toBe('/d/b.txt');
   });
 
   it('sets the payload on dragstart', async () => {
