@@ -16,6 +16,7 @@ use std::{
     path::Path,
 };
 
+#[cfg(unix)]
 use axum::Router;
 use serde::{
     Deserialize, Deserializer,
@@ -257,15 +258,23 @@ impl UnixSocket {
     pub fn bind(path: &Path) -> io::Result<UnixSocket> {
         remove_if_stale(path)?;
 
+        let abs_path = std::path::absolute(path)?;
         let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
         socket.bind(&SockAddr::unix(path)?)?;
 
         // From here on, dropping the guard removes the new file on any failure. The file is
         // created with the umask's permissions and nobody can connect before `listen`, so the
         // mode is set in between.
-        let meta = fs::symlink_metadata(path)?;
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(e) => {
+                // No guard yet, so unlink the file `bind` just made.
+                let _ = fs::remove_file(path);
+                return Err(e);
+            }
+        };
         let guard = SocketGuard {
-            path: std::path::absolute(path)?,
+            path: abs_path,
             dev: meta.dev(),
             ino: meta.ino(),
         };
@@ -324,10 +333,7 @@ fn remove_if_stale(path: &Path) -> io::Result<()> {
         Err(e) => return Err(e),
     };
     if !meta.file_type().is_socket() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "the path exists and is not a socket, so serv won't replace it",
-        ));
+        return Err(not_a_socket());
     }
     // A non-blocking probe, so a server with a full backlog can't hang startup.
     let probe = Socket::new(Domain::UNIX, Type::STREAM, None)?;
@@ -335,13 +341,34 @@ fn remove_if_stale(path: &Path) -> io::Result<()> {
     match probe.connect(&SockAddr::unix(path)?) {
         Ok(()) => Err(in_use()),
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(in_use()),
-        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => match fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e),
-        },
+        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+            // The path was probed by name, so make sure it is still the same socket before
+            // unlinking it: something else may have been put there in the meantime.
+            match fs::symlink_metadata(path) {
+                Ok(now)
+                    if now.file_type().is_socket()
+                        && now.dev() == meta.dev()
+                        && now.ino() == meta.ino() => {}
+                Ok(_) => return Err(not_a_socket()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(e),
+            }
+            match fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            }
+        }
         Err(e) => Err(e),
     }
+}
+
+#[cfg(unix)]
+fn not_a_socket() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "the path exists and is not a socket, so serv won't replace it",
+    )
 }
 
 #[cfg(unix)]
