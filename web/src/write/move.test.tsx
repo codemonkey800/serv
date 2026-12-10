@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { listings } from '../api/cache';
 import type { Entry, Op } from '../api/types';
 import { Browser } from '../browser';
+import { setView } from '../browser/order';
 import { selection } from '../browser/selection';
 import { entry, fakeLayout, go, INFO, listing, press, resetAll, settle, stubServer } from '../browser/testutil';
 import { ToastHost } from '../lib/toast';
@@ -343,5 +344,221 @@ describe('move and the listing cache', () => {
     await settle();
     expect(listings.get('/')).toBeUndefined();
     expect(listings.get('/top/')).toBeUndefined();
+  });
+});
+
+describe('drag a row or tile onto a folder', () => {
+  const MOVE = 'application/x-serv-move';
+  /** A drag event with a fake `dataTransfer`: `types` lists what the drag carries. */
+  function drag(type: string, types: string[] = [MOVE]) {
+    const ev = new Event(type, { bubbles: true, cancelable: true }) as DragEvent;
+    const store: Record<string, string> = {};
+    const dt = {
+      types,
+      items: [],
+      files: [],
+      dropEffect: 'none',
+      effectAllowed: 'uninitialized',
+      setData: vi.fn((t: string, v: string) => {
+        store[t] = v;
+      }),
+      getData: (t: string) => store[t] ?? '',
+    };
+    Object.defineProperty(ev, 'dataTransfer', { value: dt });
+    return Object.assign(ev, { dt });
+  }
+  const at = (c: HTMLElement, p: string) => c.querySelector<HTMLElement>(`[data-path="${p}"]`)!;
+  const start = (c: HTMLElement, p: string) => {
+    const ev = drag('dragstart', []);
+    at(c, p).dispatchEvent(ev);
+    flush();
+    return ev;
+  };
+  const hover = (c: HTMLElement, p: string, type = 'dragover') => {
+    const ev = drag(type);
+    at(c, p).dispatchEvent(ev);
+    flush();
+    return ev;
+  };
+
+  it('makes rows draggable only with rename', async () => {
+    const a = await mount();
+    expect(at(a.container, '/d/a.txt').getAttribute('draggable')).toBe('true');
+    expect(at(a.container, '/d/sub/').getAttribute('draggable')).toBe('true');
+    a.unmount();
+    resetAll();
+    const b = await mount({ defaultCan: ['read', 'delete'] });
+    expect(at(b.container, '/d/a.txt').getAttribute('draggable')).toBeNull();
+    const ev = start(b.container, '/d/a.txt');
+    expect(ev.dt.setData).not.toHaveBeenCalled();
+    const over = hover(b.container, '/d/sub/');
+    expect(over.defaultPrevented).toBe(false);
+  });
+
+  it('is not draggable while its name is edited inline', async () => {
+    const { container } = await mount();
+    fireEvent.click(at(container, '/d/a.txt').querySelector('[aria-label=Rename]')!);
+    flush();
+    expect(container.querySelector('[aria-label="Rename a.txt"]')).not.toBeNull();
+    expect(at(container, '/d/a.txt').getAttribute('draggable')).toBeNull();
+    expect(at(container, '/d/b.txt').getAttribute('draggable')).toBe('true');
+  });
+
+  it('sets the payload on dragstart', async () => {
+    const { container } = await mount();
+    const ev = start(container, '/d/a.txt');
+    expect(ev.dt.setData).toHaveBeenCalledWith(MOVE, '/d/a.txt');
+    expect(ev.dt.effectAllowed).toBe('move');
+  });
+
+  it('marks a folder row as the target, and nothing else', async () => {
+    const { container } = await mount();
+    start(container, '/d/a.txt');
+    const ev = hover(container, '/d/sub/', 'dragenter');
+    expect(ev.defaultPrevented).toBe(true);
+    expect(ev.dt.dropEffect).toBe('move');
+    expect(at(container, '/d/sub/').classList.contains('drop-to')).toBe(true);
+    // A file row: no target, and the event is not cancelled.
+    const file = hover(container, '/d/b.txt');
+    expect(file.defaultPrevented).toBe(false);
+    expect(container.querySelector('.drop-to')).toBeNull();
+    hover(container, '/d/sub/');
+    expect(container.querySelectorAll('.drop-to')).toHaveLength(1);
+    // Leaving the row clears it.
+    at(container, '/d/sub/').dispatchEvent(drag('dragleave'));
+    flush();
+    expect(container.querySelector('.drop-to')).toBeNull();
+  });
+
+  it("doesn't accept a folder on its own row", async () => {
+    const { container } = await mount();
+    start(container, '/d/sub/');
+    const ev = hover(container, '/d/sub/');
+    expect(ev.defaultPrevented).toBe(false);
+    expect(container.querySelector('.drop-to')).toBeNull();
+  });
+
+  it('ignores an over event when nothing of ours is dragged', async () => {
+    const { container } = await mount();
+    const ev = hover(container, '/d/sub/');
+    expect(ev.defaultPrevented).toBe(false);
+    expect(container.querySelector('.drop-to')).toBeNull();
+  });
+
+  it('moves the entry on drop and the row leaves', async () => {
+    const { container, writes } = await mount();
+    start(container, '/d/a.txt');
+    hover(container, '/d/sub/');
+    const drop = drag('drop');
+    at(container, '/d/sub/').dispatchEvent(drop);
+    expect(drop.defaultPrevented).toBe(true);
+    await settle();
+    expect(writes).toHaveLength(1);
+    expect(writes[0].url).toBe('/__serv/api/fs/move');
+    expect(writes[0].method).toBe('POST');
+    expect(writes[0].headers['X-Serv-Write']).toBeDefined();
+    expect(writes[0].body).toEqual({ path: '/d/a.txt', dest: '/d/sub/' });
+    expect(container.querySelector('[data-path="/d/a.txt"]')).toBeNull();
+    expect(container.querySelector('.drop-to')).toBeNull();
+    expect(toasts()).toContain('Moved “a.txt” to /d/sub/');
+  });
+
+  it('moves a folder onto another folder', async () => {
+    const { container, writes } = await mount({}, {
+      ...tree(),
+      '/d/': [entry(D, 'one', 'directory'), entry(D, 'two', 'directory')],
+    });
+    start(container, '/d/one/');
+    hover(container, '/d/two/');
+    at(container, '/d/two/').dispatchEvent(drag('drop'));
+    await settle();
+    expect(writes[0].body).toEqual({ path: '/d/one/', dest: '/d/two/' });
+  });
+
+  it("doesn't move on a drop over a file or the entry itself", async () => {
+    const { container, writes } = await mount();
+    start(container, '/d/a.txt');
+    const drop = drag('drop');
+    at(container, '/d/b.txt').dispatchEvent(drop);
+    await settle();
+    expect(drop.defaultPrevented).toBe(false);
+    expect(writes).toHaveLength(0);
+  });
+
+  it('toasts the server message when the move fails', async () => {
+    const { container, state, dirs } = await mount();
+    state.fail = { status: 409, error: 'conflict', message: 'the destination already has that name' };
+    start(container, '/d/a.txt');
+    hover(container, '/d/sub/');
+    at(container, '/d/sub/').dispatchEvent(drag('drop'));
+    await settle();
+    expect(toasts().join('\n')).toContain('the destination already has that name');
+    expect(container.querySelector('[data-path="/d/a.txt"]')).not.toBeNull();
+    expect(dirs['/d/'].some((e) => e.name === 'a.txt')).toBe(true);
+  });
+
+  it('clears the state on dragend', async () => {
+    const { container, writes } = await mount();
+    start(container, '/d/a.txt');
+    hover(container, '/d/sub/');
+    at(container, '/d/a.txt').dispatchEvent(drag('dragend'));
+    flush();
+    expect(container.querySelector('.drop-to')).toBeNull();
+    // Nothing is remembered any more, so a later drop does nothing.
+    at(container, '/d/sub/').dispatchEvent(drag('drop'));
+    await settle();
+    expect(writes).toHaveLength(0);
+  });
+
+  it('shows no upload overlay and queues no upload for an internal drag', async () => {
+    const { container } = await mount();
+    start(container, '/d/a.txt');
+    const root = container.querySelector('.browser')!;
+    root.dispatchEvent(drag('dragenter'));
+    flush();
+    expect(container.querySelector('[data-drop]')).toBeNull();
+    hover(container, '/d/sub/');
+    const drop = drag('drop');
+    at(container, '/d/sub/').dispatchEvent(drop);
+    await settle();
+    expect(container.querySelector('[data-drop]')).toBeNull();
+    expect(document.querySelector('.queue')).toBeNull();
+  });
+
+  it('never moves on a drag of files from outside', async () => {
+    const { container, writes } = await mount();
+    const files = (type: string) => drag(type, ['Files']);
+    const root = container.querySelector('.browser')!;
+    root.dispatchEvent(files('dragenter'));
+    flush();
+    // The upload overlay still shows for files.
+    expect(container.querySelector('[data-drop]')).not.toBeNull();
+    const over = files('dragover');
+    at(container, '/d/sub/').dispatchEvent(over);
+    flush();
+    expect(container.querySelector('.drop-to')).toBeNull();
+    const drop = files('drop');
+    Object.defineProperty(drop.dt, 'items', { value: [] });
+    at(container, '/d/sub/').dispatchEvent(drop);
+    await settle();
+    expect(writes.filter((w) => w.url.endsWith('/move'))).toHaveLength(0);
+  });
+
+  it('works on tiles in the grid view', async () => {
+    setView('grid');
+    const { container, writes } = await mount();
+    expect(container.querySelector('[data-view=grid]')).not.toBeNull();
+    expect(at(container, '/d/a.txt').getAttribute('draggable')).toBe('true');
+    const ev = start(container, '/d/a.txt');
+    expect(ev.dt.setData).toHaveBeenCalledWith(MOVE, '/d/a.txt');
+    const over = hover(container, '/d/sub/');
+    expect(over.defaultPrevented).toBe(true);
+    expect(at(container, '/d/sub/').classList.contains('drop-to')).toBe(true);
+    expect(hover(container, '/d/b.txt').defaultPrevented).toBe(false);
+    hover(container, '/d/sub/');
+    at(container, '/d/sub/').dispatchEvent(drag('drop'));
+    await settle();
+    expect(writes[0].body).toEqual({ path: '/d/a.txt', dest: '/d/sub/' });
+    expect(container.querySelector('[data-path="/d/a.txt"]')).toBeNull();
   });
 });

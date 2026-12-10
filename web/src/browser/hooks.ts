@@ -38,6 +38,10 @@ export interface RowSlot {
   editing?: (path: string) => boolean;
   /** Replaces the name link while `editing` is true. */
   editor?: (entry: Entry) => JSX.Element;
+  /** True when this entry's row or tile can be dragged. */
+  draggable?: (entry: Entry) => boolean;
+  /** True while a drag is over the entry at this path and a drop would land in it. */
+  dropTarget?: (path: string) => boolean;
 }
 
 const [handle, setHandle] = createSignal<BrowserHandle | null>(null, { ownedWrite: true });

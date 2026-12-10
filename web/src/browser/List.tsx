@@ -142,8 +142,13 @@ function Row(p: { entry: Entry; index: number; top: number; selected: boolean; p
   return (
     <div
       class={
-        'row' + (p.selected ? ' sel' : '') + (p.entry.isDir ? ' fold' : '') + (p.entry.hidden ? ' dim' : '')
+        'row' +
+        (p.selected ? ' sel' : '') +
+        (p.entry.isDir ? ' fold' : '') +
+        (p.entry.hidden ? ' dim' : '') +
+        (slot()?.dropTarget?.(p.entry.path) ? ' drop-to' : '')
       }
+      draggable={slot()?.draggable?.(p.entry) ? 'true' : undefined}
       role="option"
       aria-selected={ab(p.selected)}
       data-index={p.index}

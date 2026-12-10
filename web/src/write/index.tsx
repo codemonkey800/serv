@@ -13,6 +13,7 @@ import { useShortcut } from '../lib/keys';
 import { toast } from '../lib/toast';
 import { ConflictDialog, DeleteDialog, errorText, NewFolderDialog, RenameDialog } from './Dialogs';
 import { MoveDialog } from './MoveDialog';
+import { dragTarget, MoveDrag } from './MoveDrag';
 import { filesFromDrop, filesFromInput, type PickedFile } from './drop';
 import { nameError, stemLength, touchedDirs } from './names';
 import { createFolder, deleteEntry, moveEntry, renameEntry } from './ops';
@@ -170,6 +171,9 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
           </>
         ),
         contextMenu: (entry, x, y) => setMenu({ entry, x, y }),
+        // An inline rename field inside a draggable row can't select text in Firefox.
+        draggable: (e) => canRename() && renaming() !== e.path,
+        dropTarget: (p) => dragTarget() === p,
         editing: (p) => canRename() && renaming() === p,
         editor: (e) => (
           <InlineRename
@@ -318,6 +322,9 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
             </div>
           </Portal>
         )}
+      </Show>
+      <Show when={browsing()}>
+        <MoveDrag handle={h} enabled={() => browsing() && canRename()} onMove={(e, d) => moveEntry(h, e, d)} />
       </Show>
       <Show when={showQueue() && queue.items.length > 0 && (queue.version(), true)}>
         <QueuePanel
