@@ -68,7 +68,6 @@ fn find_tracks(
     let Ok(dir) = safe_path::resolve(root, &parent_url, opts) else {
         return Vec::new();
     };
-    let dotfiles = opts.names.dotfiles();
     let Ok(read) = std::fs::read_dir(&dir.fs_path) else {
         return Vec::new();
     };
@@ -76,7 +75,7 @@ fn find_tracks(
         .filter_map(Result::ok)
         .filter_map(|e| {
             let name = e.file_name().into_string().ok()?;
-            if name == video_name || (!dotfiles && name.starts_with('.')) {
+            if name == video_name || opts.names.excludes(&name) {
                 return None;
             }
             let side = media::match_sidecar(video_name, &name)?;

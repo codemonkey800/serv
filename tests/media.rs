@@ -295,6 +295,19 @@ async fn subtitles_skip_dotfiles_when_disabled() {
 }
 
 #[tokio::test]
+async fn subtitles_skip_hidden_names() {
+    let s = spawn(|c| c.hide = vec!["*.srt".parse().unwrap()]).await;
+    s.write("movie.mp4", b"video");
+    s.write("movie.srt", b"1\n");
+    s.write("movie.en.SRT", b"1\n");
+    s.write("movie.vtt", b"WEBVTT\n");
+    let (_, body) = json_of(&s, "/__serv/api/subtitles?path=/movie.mp4").await;
+    let tracks = body["tracks"].as_array().expect("tracks");
+    assert_eq!(tracks.len(), 1, "{body}");
+    assert_eq!(tracks[0]["path"], "/movie.vtt");
+}
+
+#[tokio::test]
 async fn subtitle_src_carries_the_path_prefix() {
     let prefix = serv::prefix::PathPrefix::parse("/files").unwrap();
     let s = spawn(move |c| c.path_prefix = prefix).await;

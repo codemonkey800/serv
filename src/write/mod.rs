@@ -119,7 +119,7 @@ impl Ctx {
         // A broken link, or one that can't be shown, gets no target.
         let target = canon
             .filter(|_| self.show_dir)
-            .and_then(|c| link_target(&self.root, &c, meta.is_dir(), self.names.dotfiles()));
+            .and_then(|c| link_target(&self.root, &c, meta.is_dir(), &self.names));
         let overrides = self.mimetypes.as_deref().map(mime::load_overrides);
         Ok(Entry::new(
             dir_rel,

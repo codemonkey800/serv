@@ -11,6 +11,7 @@
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use async_zip::tokio::write::ZipFileWriter;
@@ -23,6 +24,7 @@ use tokio_util::compat::FuturesAsyncWriteCompatExt;
 use tokio_util::io::ReaderStream;
 
 use crate::kind::{self, Kind};
+use crate::names::NameFilter;
 
 const PIPE_BYTES: usize = 64 * 1024;
 const READ_CHUNK: usize = 64 * 1024;
@@ -33,8 +35,8 @@ const WALK_QUEUE: usize = 64;
 pub struct WalkOpts {
     /// The canonical served root; symlinks resolving outside it are skipped.
     pub root: PathBuf,
-    /// Include dotfiles and dot-folders.
-    pub dotfiles: bool,
+    /// Names left out of the archive: dotfiles with `--no-dotfiles`, and `--hide` matches.
+    pub names: Arc<NameFilter>,
     /// Follow symlinks that leave the root (`--follow-external-symlinks`).
     pub follow_external_symlinks: bool,
 }
@@ -246,7 +248,7 @@ pub(super) fn walk(dir: &Path, opts: &WalkOpts, mut sink: impl FnMut(Item) -> bo
         .sort_by_file_name()
         .into_iter()
         .filter_entry(|e| {
-            if !opts.dotfiles && e.file_name().to_string_lossy().starts_with('.') {
+            if opts.names.excludes(&e.file_name().to_string_lossy()) {
                 return false;
             }
             if e.path_is_symlink() && !opts.follow_external_symlinks {

@@ -459,3 +459,53 @@ async fn search_and_size_answer_200_by_default() {
     let body: Value = r.json().await.expect("json");
     assert_eq!(body["files"], 1);
 }
+
+fn hide_logs_and_modules(c: &mut Config) {
+    c.hide = vec!["*.log".parse().unwrap(), "node_modules".parse().unwrap()];
+}
+
+#[tokio::test]
+async fn hidden_names_are_not_searchable() {
+    let s = spawn(hide_logs_and_modules).await;
+    s.write("a.log", b"");
+    s.write("node_modules/pkg/index.js", b"");
+    s.write("docs/deep/b.LOG", b"");
+    s.write("docs/deep/c.txt", b"");
+    s.write(".env", b"");
+    s.write("visible.txt", b"");
+    for q in [
+        "q=log",
+        "q=pkg",
+        "q=index",
+        "q=b.log",
+        "q=log&hidden=1",
+        "q=index&hidden=1",
+    ] {
+        let body = search(&s, q).await;
+        assert!(paths(&body).is_empty(), "{q}: {:?}", paths(&body));
+    }
+    let body = search(&s, "q=txt&hidden=1").await;
+    let mut found = paths(&body);
+    found.sort();
+    assert_eq!(found, ["/docs/deep/c.txt", "/visible.txt"]);
+    let body = search(&s, "q=env&hidden=1").await;
+    assert_eq!(paths(&body), ["/.env"]);
+}
+
+#[tokio::test]
+async fn folder_size_does_not_count_hidden_names() {
+    let s = spawn(hide_logs_and_modules).await;
+    s.write("tree/a.bin", &[0; 100]);
+    s.write("tree/b.log", &[0; 500]);
+    s.write("tree/node_modules/x.bin", &[0; 900]);
+    s.write("tree/sub/c.LOG", &[0; 70]);
+    s.write("tree/sub/d.bin", &[0; 7]);
+    let body: Value = s
+        .get("/__serv/api/size?path=/tree/")
+        .await
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(body["bytes"], 107);
+    assert_eq!(body["files"], 2);
+}

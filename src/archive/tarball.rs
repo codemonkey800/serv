@@ -282,18 +282,23 @@ mod tests {
     use tar::Archive;
 
     use super::*;
+    use crate::names::NameFilter;
 
-    fn opts(dir: &Path, dotfiles: bool) -> WalkOpts {
+    fn opts(dir: &Path, names: NameFilter) -> WalkOpts {
         WalkOpts {
             root: dir.canonicalize().unwrap(),
-            dotfiles,
+            names: Arc::new(names),
             follow_external_symlinks: false,
         }
     }
 
-    async fn collect(dir: &Path, dotfiles: bool, gzip: bool) -> Vec<u8> {
+    fn dot_names(dotfiles: bool) -> NameFilter {
+        NameFilter::new(dotfiles, &[]).unwrap()
+    }
+
+    async fn collect(dir: &Path, names: NameFilter, gzip: bool) -> Vec<u8> {
         let dir = dir.canonicalize().unwrap();
-        let stream = stream_folder(dir.clone(), opts(&dir, dotfiles), "top".into(), gzip);
+        let stream = stream_folder(dir.clone(), opts(&dir, names), "top".into(), gzip);
         let mut stream = std::pin::pin!(stream);
         let mut out = Vec::new();
         while let Some(chunk) = stream.next().await {
@@ -340,7 +345,7 @@ mod tests {
     #[tokio::test]
     async fn tar_round_trips() {
         let (tmp, big) = fixture();
-        let tar = collect(tmp.path(), true, false).await;
+        let tar = collect(tmp.path(), dot_names(true), false).await;
         let got = entries(&tar);
         let names: Vec<_> = got.iter().map(|e| e.0.as_str()).collect();
         assert_eq!(
@@ -365,8 +370,8 @@ mod tests {
     #[tokio::test]
     async fn gzip_decodes_to_the_same_entries() {
         let (tmp, _) = fixture();
-        let plain = collect(tmp.path(), true, false).await;
-        let gz = collect(tmp.path(), true, true).await;
+        let plain = collect(tmp.path(), dot_names(true), false).await;
+        let gz = collect(tmp.path(), dot_names(true), true).await;
         assert_eq!(gz[..2], [0x1f, 0x8b]);
         let mut decoded = Vec::new();
         flate2::read::GzDecoder::new(&gz[..])
@@ -404,7 +409,7 @@ mod tests {
             .set_modified(when)
             .unwrap();
 
-        let tar = collect(p, true, false).await;
+        let tar = collect(p, dot_names(true), false).await;
         let mut seen = BTreeMap::new();
         for e in Archive::new(&tar[..]).entries().unwrap() {
             let e = e.unwrap();
@@ -437,7 +442,7 @@ mod tests {
         fs::create_dir_all(&nested).unwrap();
         fs::write(nested.join(&name), "deep").unwrap();
 
-        let tar = collect(tmp.path(), true, false).await;
+        let tar = collect(tmp.path(), dot_names(true), false).await;
         let want = format!("top/{d1}/{d2}/{name}");
         assert!(want.len() > 255);
         let got = entries(&tar);
@@ -453,10 +458,27 @@ mod tests {
         fs::write(tmp.path().join("shown"), "s").unwrap();
         let names = |tar: &[u8]| -> Vec<String> { entries(tar).into_iter().map(|e| e.0).collect() };
 
-        let without = collect(tmp.path(), false, false).await;
+        let without = collect(tmp.path(), dot_names(false), false).await;
         assert_eq!(names(&without), ["top/", "top/shown"]);
-        let with = collect(tmp.path(), true, false).await;
+        let with = collect(tmp.path(), dot_names(true), false).await;
         assert_eq!(names(&with), ["top/", "top/.hidden", "top/shown"]);
+    }
+
+    #[tokio::test]
+    async fn hidden_names_are_left_out_at_any_depth() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join("node_modules/pkg")).unwrap();
+        fs::write(tmp.path().join("node_modules/pkg/a.txt"), "x").unwrap();
+        fs::create_dir(tmp.path().join("sub")).unwrap();
+        fs::write(tmp.path().join("sub/b.LOG"), "x").unwrap();
+        fs::write(tmp.path().join("sub/b.txt"), "x").unwrap();
+        fs::write(tmp.path().join("a.log"), "x").unwrap();
+        let hide = ["*.log".parse().unwrap(), "node_modules".parse().unwrap()];
+        let names = NameFilter::new(true, &hide).unwrap();
+
+        let tar = collect(tmp.path(), names, false).await;
+        let got: Vec<String> = entries(&tar).into_iter().map(|e| e.0).collect();
+        assert_eq!(got, ["top/", "top/sub/", "top/sub/b.txt"]);
     }
 
     #[test]
@@ -502,7 +524,12 @@ mod tests {
     async fn a_failed_walk_ends_with_one_error_and_no_data() {
         let tmp = tempfile::tempdir().unwrap();
         let missing = tmp.path().canonicalize().unwrap().join("gone");
-        let stream = stream_folder(missing.clone(), opts(tmp.path(), true), "top".into(), false);
+        let stream = stream_folder(
+            missing.clone(),
+            opts(tmp.path(), dot_names(true)),
+            "top".into(),
+            false,
+        );
         let items: Vec<_> = stream.collect().await;
         assert_eq!(items.len(), 1, "exactly one item");
         assert_eq!(
