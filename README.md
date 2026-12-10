@@ -40,13 +40,13 @@ serv is a Rust alternative to NPM's [`http-server`](https://github.com/http-part
 ## Highlights
 
 - **One binary, no runtime.** The web UI is compiled into the executable. There is nothing else to install or ship.
-- **A real file browser.** List and grid views with thumbnails, sorting and filters, the folder's README underneath, and folder downloads as zip, tar or tar.gz. It stays smooth past 10,000 entries. curl, lynx and `wget -r` get plain listings.
+- **A real file browser.** List and grid views with thumbnails, sorting and filters, the folder's README underneath, and folder downloads as zip, tar or tar.gz, or as a `curl` or `wget` command to copy. It stays smooth past 10,000 entries. curl, lynx and `wget -r` get plain listings.
 - **Viewers for most file types.** Images, video, audio, PDF, Markdown, code, CSV, JSON, fonts, zip archives and HTML, each with a SHA-256 checksum button.
 - **Fuzzy search.** Press `/` to search the folder you're in, or everything under the root.
-- **Write mode.** Uploads, new folders, rename and delete with one flag, or one switch each, guarded by safety checks.
+- **Write mode.** Uploads, new folders, rename and delete with one flag, or one switch each, guarded by safety checks. An upload whose name is taken can keep both files.
 - **Read-only WebDAV.** `--webdav` mounts the folder in Finder, Windows, rclone or davfs2.
 - **Ready for a server.** A TOML config file, a hardened systemd unit in the Linux packages, a health check endpoint, and `--path-prefix /files` to run behind a reverse proxy.
-- **Still a full static server.** SPA mode, proxy fallback, live reload, compression, CORS, HTTPS and multiple logins.
+- **Still a full static server.** IPv4 and IPv6 out of the box, SPA mode, proxy fallback, live reload, compression, CORS, HTTPS and multiple logins with hashed passwords.
 
 ## Why serv
 
@@ -67,6 +67,7 @@ There are plenty of good static file servers. serv is for when you want to *look
 | QR code for your phone | ✅ | — | ✅ | — | — |
 | WebDAV | Read-only | — | Read-only | ✅ | — |
 | Multiple users or per-path permissions | Multiple users | — | Multiple users | ✅ | — |
+| Hashed passwords | SHA-256 or SHA-512 | — | SHA-256 or SHA-512 | SHA-512 crypt | — |
 
 Need read-write WebDAV or per-user permissions? dufs is a better fit. Need only a quick listing with nothing to install? `python -m http.server` is already on most machines. Comparison checked against http-server 14.1.1, miniserve 0.35.0, dufs 0.47.0 and Python 3.15, in December 2026.
 
