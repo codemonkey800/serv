@@ -182,7 +182,7 @@ A folder's README (`README.md`, `README.markdown`, `README.mdx`, `README.txt` or
 
 Clients without JavaScript get a plain listing. `?raw` on a folder URL gives a server-rendered page with ordinary links that lynx, w3m and `wget -r` can walk. A symlink's row ends in ` -> /target`, or ` (link)` when there is no target to show. `?simple` gives the names alone, one per line. Both follow the same rules as the browser: logins, `--no-dotfiles`, `--hide`, symlinks and `-d false`.
 
-`--hide` keeps names out of sight: a name that matches is left out of listings, search, folder sizes and zip and tar downloads, and gives 404 when someone asks for it. Each pattern is matched against one file or folder name, never a path, at any depth, so `--hide node_modules` covers every `node_modules` folder in the tree. Patterns use `*`, `?` and `[...]`. Commas separate patterns, so a pattern can't contain one, and a pattern with a `/` or braces stops serv with an error. Case is ignored, so `*.key` also hides `SERVER.KEY`. `?` counts one byte, so it doesn't match a single non-ASCII character. As with `--no-dotfiles`, a symlink with a visible name that points into a hidden folder still works, and only its target is withheld from listings.
+`--hide` keeps names out of sight: a name that matches is left out of listings, search, folder sizes and zip and tar downloads, and gives 404 when someone asks for it. Each pattern is matched against one file or folder name, never a path, at any depth, so `--hide node_modules` covers every `node_modules` folder in the tree. Patterns use `*`, `?` and `[...]`. Commas separate patterns, so a pattern can't contain one, and a pattern with a `/` or braces stops serv with an error. Case is ignored, so `*.key` also hides `SERVER.KEY`. Case folding follows Unicode, so `ärger*` also hides `Ärger.txt`. `?` and `[...]` count one byte, so `?` doesn't match a single non-ASCII character, and `caf[éè].txt` won't match `café.txt`. As with `--no-dotfiles`, a symlink with a visible name that points into a hidden folder still works, and only its target is withheld from listings.
 
 ```sh
 lynx 'http://127.0.0.1:8080/?raw'
@@ -326,7 +326,7 @@ See [`docs/api.md`](docs/api.md#webdav) for the protocol details.
 
 ### Live reload
 
-`--live-reload` watches the served folder and tells open pages about changes over Server-Sent Events. serv adds a small script to every HTML page it serves. When only `.css` files change, stylesheets reload in place. Any other change reloads the page. Changes are batched for 100 ms, so a build that writes many files causes one reload.
+`--live-reload` watches the served folder and tells open pages about changes over Server-Sent Events. serv adds a small script to every HTML page it serves. When only `.css` files change, stylesheets reload in place. Any other change reloads the page. Changes are batched for 100 ms, so a build that writes many files causes one reload. Changes to names hidden by `--hide`, or to dotfiles with `--no-dotfiles`, cause no reload.
 
 ### Health check
 

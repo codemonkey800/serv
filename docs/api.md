@@ -181,7 +181,7 @@ method returns 405 with code `bad_request`.
     header. A read error mid-file ends the stream early, so the client sees a failed download.
 - **livereload**: both routes return 404 `not_found` without `--live-reload`. Changes are
   debounced for 100 ms into one event. The event is `css` when every changed file is a
-  `.css`, else `reload`. Upload temp files are ignored. With `--live-reload`, served HTML
+  `.css`, else `reload`. Upload temp files are ignored, and so is a path with a name that `--hide` matches or that `--no-dotfiles` excludes, so its name is never sent. With `--live-reload`, served HTML
   gets `<script src="/__serv/livereload.js">` before `</body>`; under a path prefix the
   `src` starts with it (`/files/__serv/livereload.js`). The script finds the event stream
   next to itself, so it works under any prefix.
@@ -281,7 +281,7 @@ At startup, `--write` or any `--allow-*` flag on a non-loopback address (a Unix 
 - **rename**: within the same folder, never replacing anything: an existing `newName` gives
   409. A case-only rename works on case-insensitive filesystems.
 - **delete**: permanent; there is no trash. `recursive` defaults to false, and a non-empty
-  folder without it gives 409. A symlink loses only the link.
+  folder without it gives 409. A symlink loses only the link. A recursive delete of a visible folder also removes the hidden names inside it, while a plain delete of a folder that holds only hidden names gives 409 (`the folder isn't empty; pass recursive`).
 - The root can't be renamed or deleted (400). With `--no-dotfiles`, new dotfile names give
   403 `forbidden`, and with `--hide`, so do new names that match a pattern (`the name matches a --hide pattern`). Renaming or deleting an existing hidden entry, or writing under a hidden folder, gives 404. JSON bodies are limited to 64 KiB; a bigger or malformed one gives 400.
 
