@@ -1,7 +1,10 @@
 //! Write-mode routes under `/__serv/api/fs/`. The filesystem work lives in [`crate::write`].
 //!
 //! Each route checks its own operation ([`Op`]) for the caller before anything else, then the
-//! header, origin and host guards that every write route shares. See [`guard`].
+//! header, origin and host guards that every write route shares. See [`guard`]. Move lives in
+//! its own child module, [`mv`].
+
+pub mod mv;
 
 use axum::body::Body;
 use axum::extract::{Request, State};
