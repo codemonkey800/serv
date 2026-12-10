@@ -88,6 +88,12 @@ a{color:inherit}
 .fb p{color:var(--c-text-2);max-width:48ch}
 .fb .row{display:flex;gap:var(--s-2);flex-wrap:wrap;justify-content:center}
 .fb a.btn{text-decoration:none}
+/* single-file mode, on a route outside the shared file */
+.stray{display:flex;flex-direction:column;align-items:flex-start;gap:var(--s-3);padding:var(--s-9) var(--s-8) var(--s-6);max-width:640px}
+.stray h2{font-size:var(--fs-xl);font-weight:var(--fw-medium);letter-spacing:var(--ls-display);line-height:var(--lh-tight)}
+.stray .stray-name{overflow-wrap:anywhere}
+.stray p{color:var(--c-text-2)}
+.stray a.btn{text-decoration:none;margin-top:var(--s-2)}
 /* toasts */
 .toasts{position:fixed;left:50%;bottom:var(--s-5);transform:translateX(-50%);z-index:90;display:flex;flex-direction:column;gap:var(--s-2);align-items:center;pointer-events:none}
 .toast{pointer-events:auto;display:flex;align-items:center;gap:var(--s-3);padding:10px 14px;background:var(--c-text);color:var(--c-bg);border-radius:var(--r-md);box-shadow:var(--sh-pop);font-size:var(--fs-sm)}

@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { listings } from '../api/cache';
 import { resetInfo } from '../api/info';
 import { resetSearch } from '../search';
-import { App, crumbs } from './App';
+import { App, crumbs, stray } from './App';
 import { syncRoute } from './router';
 import { setSingleForTest } from './single';
 
@@ -169,6 +169,67 @@ describe('single-file mode', () => {
     expect(screen.getByLabelText('Share')).toBeInTheDocument();
     const urls = fn.mock.calls.map((c) => String((c as unknown[])[0]));
     expect(urls.some((u) => u.includes('/__serv/api/list'))).toBe(false);
+  });
+
+  async function renderAt(url: string) {
+    setSingleForTest(true);
+    stubSingle();
+    history.replaceState(null, '', url);
+    syncRoute();
+    flush();
+    const r = render(() => <App />);
+    await vi.waitFor(() => expect(r.container.querySelector('[data-stray], [data-viewer-frame]')).not.toBeNull());
+    await new Promise((res) => setTimeout(res, 0));
+    flush();
+    return r;
+  }
+
+  it.each(['/docs/', '/other.md?view', '/docs/?view', '/nope'])(
+    'a route outside the file (%s) says serv shares only that file, with a way back',
+    async (url) => {
+      const { container } = await renderAt(url);
+      expect(container.querySelector('[data-stray]')).not.toBeNull();
+      expect(screen.getByRole('heading', { name: 'serv is sharing only r.txt' })).toBeInTheDocument();
+      expect(screen.getByRole('link', { name: 'Back to r.txt' })).toHaveAttribute('href', '/r.txt?view');
+      expect(container.querySelector('[data-viewer-frame]')).toBeNull();
+      expect(container.querySelector('[data-browser]')).toBeNull();
+      expect(screen.queryByLabelText('Download folder')).toBeNull();
+      expect(screen.queryByLabelText('Share')).toBeNull();
+      expect(screen.queryByRole('navigation', { name: 'Breadcrumb' })).toBeNull();
+    },
+  );
+
+  it('the way back returns to the file viewer', async () => {
+    const { container } = await renderAt('/docs/');
+    screen.getByRole('link', { name: 'Back to r.txt' }).click();
+    await vi.waitFor(() => expect(container.querySelector('[data-viewer-frame]')).not.toBeNull());
+    expect(container.querySelector('[data-stray]')).toBeNull();
+    expect(screen.getByLabelText('Share')).toBeInTheDocument();
+    expect(screen.getByRole('navigation', { name: 'Breadcrumb' }).textContent).toBe('r.txt');
+  });
+
+  it('the file itself is not a stray route', async () => {
+    const { container } = await renderAt('/r.txt?view');
+    expect(container.querySelector('[data-stray]')).toBeNull();
+    expect(container.querySelector('[data-viewer-frame]')).not.toBeNull();
+  });
+
+  it('shows no stray page before info says which file is served', () => {
+    setSingleForTest(true);
+    history.replaceState(null, '', '/docs/');
+    syncRoute();
+    expect(stray()).toBeNull();
+  });
+
+  it('folder mode never shows the stray page', async () => {
+    stub(false);
+    history.replaceState(null, '', '/docs/');
+    syncRoute();
+    const { container } = render(() => <App />);
+    await new Promise((r) => setTimeout(r, 0));
+    flush();
+    expect(container.querySelector('[data-stray]')).toBeNull();
+    expect(container.querySelector('[data-browser]')).not.toBeNull();
   });
 
   it('folder mode still links home and the brand', () => {
