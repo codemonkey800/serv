@@ -389,7 +389,7 @@ serv report.pdf
 
 The banner shows `File:` with the path in place of `Root:`, and a `Viewer:` line with the viewer URL. `Local:`, `Network:` and the QR code stay the root URL, which is the file, so scanning the code downloads or opens it. The name in the URL is the last part of the path you typed, so a symlink is served under the link's name. Names are matched exactly, with the same case.
 
-Everything else in the folder is a 404, whichever way it's asked for: raw paths, listings, search, folder downloads, thumbnails, metadata, subtitles, `?hash`, the `404.html` and `.gz` or `.br` siblings, and `/dav/`. A zip file still opens in its viewer, and you can browse its entries.
+Everything else in the folder is a 404, whichever way it's asked for: raw paths, listings, search, folder downloads, thumbnails, metadata, subtitles, `?hash`, the `404.html` and `.gz` or `.br` siblings, and `/dav/`. A zip file still opens in its viewer, and you can browse its entries. If the file is replaced by a symlink while serv runs, it answers 404 too, so a swap can't lead out of the share. A link in a Markdown file that points at another file or folder opens a page saying serv shares only this file, with a link back to it.
 
 | Flag | With a file |
 | ---- | ----------- |
