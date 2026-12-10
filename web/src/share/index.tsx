@@ -2,11 +2,13 @@ import { For, Show } from '@solidjs/web';
 import { createSignal, onCleanup } from 'solid-js';
 import { create as createQr } from 'qrcode';
 import { downloadUrl } from '../api/client';
-import { currentInfo } from '../api/info';
-import type { ArchiveFormat } from '../api/types';
+import { currentInfo, info } from '../api/info';
+import type { ArchiveFormat, Info } from '../api/types';
 import { mode, path, rawUrl } from '../app/router';
+import { showHidden } from '../browser/order';
 import { Icon } from '../lib/icons';
 import { toast } from '../lib/toast';
+import { downloadCommand, type CommandKind } from './command';
 import './share.css';
 
 // ---- helpers (exported for tests) ----
@@ -104,6 +106,13 @@ const FORMATS: { label: string; ext: string; format?: ArchiveFormat }[] = [
   { label: 'Gzipped tar', ext: '.tar.gz', format: 'tar.gz' },
 ];
 
+const COMMANDS: { kind: CommandKind; label: string; hint: string }[] = [
+  { kind: 'curl-zip', label: 'curl', hint: '.zip' },
+  { kind: 'curl-tar', label: 'curl', hint: '.tar' },
+  { kind: 'curl-tar.gz', label: 'curl', hint: '.tar.gz' },
+  { kind: 'wget', label: 'wget', hint: 'recursive' },
+];
+
 /** The header's folder download: a button opening a menu of archive formats. */
 function FolderDownload() {
   const [open, setOpen] = createSignal(false);
@@ -123,6 +132,33 @@ function FolderDownload() {
       e.stopPropagation();
       close(true);
     }
+  };
+  const copyCommand = async (kind: CommandKind) => {
+    const build = (i: Info | undefined) =>
+      downloadCommand(kind, {
+        origin: location.origin,
+        path: path(),
+        rootName: i?.rootName,
+        auth: i?.auth ?? false,
+        hidden: showHidden(),
+      });
+    const loaded = currentInfo();
+    close(true);
+    let cmd: string;
+    if (loaded) {
+      // No await before the clipboard write, so it keeps the user gesture (Safari).
+      cmd = build(loaded);
+    } else {
+      // Without info the command would miss the login prompt and the root's name.
+      try {
+        cmd = build(await info());
+      } catch {
+        toast('Could not copy the command', { kind: 'error' });
+        return;
+      }
+    }
+    if (await copyText(cmd)) toast('Command copied');
+    else toast('Could not copy the command', { kind: 'error' });
   };
   document.addEventListener('pointerdown', onDocPointer);
   document.addEventListener('keydown', onDocKey, true);
@@ -162,6 +198,23 @@ function FolderDownload() {
               </a>
             )}
           </For>
+          <div class="msep" />
+          <div role="group" aria-label="Copy command">
+            <div class="mhead">Copy command</div>
+            <For each={COMMANDS}>
+              {(c) => (
+                <button
+                  class="mi"
+                  role="menuitem"
+                  data-copy={c.kind}
+                  onClick={() => copyCommand(c.kind)}
+                >
+                  {c.label}
+                  <small>{c.hint}</small>
+                </button>
+              )}
+            </For>
+          </div>
         </div>
       </Show>
     </div>

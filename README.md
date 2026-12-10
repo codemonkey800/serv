@@ -173,7 +173,7 @@ When you don't give a port, serv tries 8080 and then each port up to 8100. If yo
 
 ### File browser
 
-Folders open in a browser with list and grid views. Grid view shows thumbnails for images, and for videos when ffmpeg is available. You can sort by name, size, date or kind, filter by kind, show hidden files, and download any folder as a zip, a tar or a gzipped tar. Rows are virtualized, so folders with tens of thousands of entries scroll smoothly.
+Folders open in a browser with list and grid views. Grid view shows thumbnails for images, and for videos when ffmpeg is available. You can sort by name, size, date or kind, filter by kind, show hidden files, and download any folder as a zip, a tar or a gzipped tar. The same menu copies a ready-to-run `curl` or `wget` command for the folder, written for POSIX shells (sh, bash, zsh and fish), with a `USER` placeholder when logins are on, so the password is asked for and never lands in your shell history. Rows are virtualized, so folders with tens of thousands of entries scroll smoothly.
 
 A folder's README (`README.md`, `README.markdown`, `README.mdx`, `README.txt` or `README`) shows below the listing. Markdown is rendered and sanitized like the Markdown viewer, relative links and images resolve against the folder, and the panel collapses (serv remembers the choice). Use `--no-readme` to turn it off.
 
@@ -183,9 +183,11 @@ Clients without JavaScript get a plain listing. `?raw` on a folder URL gives a s
 
 ```sh
 lynx 'http://127.0.0.1:8080/?raw'
-wget -r -np -R 'index.html?raw*' 'http://127.0.0.1:8080/photos/?raw'
+wget -r -l inf -np -nH --cut-dirs=1 -e robots=off -R 'index.html?raw*' --accept-regex '^[^?]*[^/?]$|/[?]raw(&hidden=1)?$' -P 'photos' 'http://127.0.0.1:8080/photos/?raw'
 curl 'http://127.0.0.1:8080/photos/?simple'
 ```
+
+The `wget` line is what the **Copy command** menu item produces. `-l inf` lifts wget's default depth limit of 5, `-e robots=off` keeps it going when you run serv with `--robots`, and `-nH --cut-dirs=1 -P 'photos'` puts the mirror in one `photos` folder instead of `127.0.0.1:8080/photos/`. `--accept-regex` keeps wget to real files and the folders' `?raw` listings, so a link like `style.css?v=2` in an HTML file doesn't save a junk copy. Raise `--cut-dirs` by one for each segment of a `--path-prefix`. The command is written for POSIX shells (sh, bash, zsh and fish) and GNU Wget 1.x. wget2 mirrors nothing when the folder's path needs percent-encoding, such as a space. Wget 1.x also turns `%25XX` back into `%XX`, so it fails or skips a file whose name holds a literal `%` followed by two hex digits (such as `100%25.txt`); the `curl` archive items copy those names correctly. With `--live-reload` on, wget's copies of `.html` files carry the script serv injects, while the `curl` archives hold the original bytes.
 
 <p align="center">
   <img src="docs/images/plain-listing.png" alt="lynx showing serv's plain listing of a Documents folder, with file names, sizes and modified times" width="600">
