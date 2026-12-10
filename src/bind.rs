@@ -4,16 +4,25 @@
 //! produce. It holds an IP address, or a Unix socket path written `unix:<path>`.
 
 use std::{
-    fmt,
-    net::{AddrParseError, IpAddr, Ipv4Addr, Ipv6Addr},
+    fmt, io,
+    net::{AddrParseError, IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::PathBuf,
     str::FromStr,
+};
+#[cfg(unix)]
+use std::{
+    fs::{self, Permissions},
+    os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
+    path::Path,
 };
 
 use serde::{
     Deserialize, Deserializer,
     de::{self, Visitor},
 };
+#[cfg(unix)]
+use socket2::{Domain, SockAddr, Socket, Type};
+use tokio::net::TcpListener;
 
 /// One address to listen on: an IP address, or the path of a Unix socket.
 ///
@@ -198,6 +207,218 @@ impl<'de> Deserialize<'de> for Addresses {
         }
         d.deserialize_any(V)
     }
+}
+
+/// The mode of a Unix socket serv creates: read and write for its owner and group, nothing for
+/// anyone else. A reverse proxy that runs as another user can connect when that user is in the
+/// socket's group.
+pub const SOCKET_MODE: u32 = 0o660;
+
+/// A Unix socket serv listens on. Dropping it removes the socket file, if the path still holds
+/// the socket serv made.
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct UnixSocket {
+    listener: tokio::net::UnixListener,
+    path: PathBuf,
+    _guard: SocketGuard,
+}
+
+/// Unlinks the socket file on drop, but only the very socket it was made for.
+#[cfg(unix)]
+#[derive(Debug)]
+struct SocketGuard {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(unix)]
+impl Drop for SocketGuard {
+    fn drop(&mut self) {
+        let Ok(meta) = fs::symlink_metadata(&self.path) else {
+            return;
+        };
+        if meta.file_type().is_socket() && meta.dev() == self.dev && meta.ino() == self.ino {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[cfg(unix)]
+impl UnixSocket {
+    /// Creates the socket at `path` with mode [`SOCKET_MODE`]. Must be called inside a tokio
+    /// runtime.
+    ///
+    /// A leftover socket that refuses connections is replaced. A path that holds anything else
+    /// (a file, a folder, a symlink, a socket another process listens on) is an error and is
+    /// left alone.
+    pub fn bind(path: &Path) -> io::Result<UnixSocket> {
+        remove_if_stale(path)?;
+
+        let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+        socket.bind(&SockAddr::unix(path)?)?;
+
+        // From here on, dropping the guard removes the new file on any failure. The file is
+        // created with the umask's permissions and nobody can connect before `listen`, so the
+        // mode is set in between.
+        let meta = fs::symlink_metadata(path)?;
+        let guard = SocketGuard {
+            path: std::path::absolute(path)?,
+            dev: meta.dev(),
+            ino: meta.ino(),
+        };
+        fs::set_permissions(path, Permissions::from_mode(SOCKET_MODE))?;
+        socket.listen(1024)?;
+        socket.set_nonblocking(true)?;
+        let listener =
+            tokio::net::UnixListener::from_std(std::os::unix::net::UnixListener::from(socket))?;
+        Ok(UnixSocket {
+            listener,
+            path: path.to_path_buf(),
+            _guard: guard,
+        })
+    }
+
+    /// The path as it was given.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The tokio listener, for accepting connections.
+    pub fn listener(&self) -> &tokio::net::UnixListener {
+        &self.listener
+    }
+}
+
+/// Removes the socket at `path` when it is a leftover: a socket that refuses connections.
+/// Nothing else is ever removed. Symlinks are not followed.
+#[cfg(unix)]
+fn remove_if_stale(path: &Path) -> io::Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        // Nothing there. A missing parent folder is for `bind` to report.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if !meta.file_type().is_socket() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "the path exists and is not a socket, so serv won't replace it",
+        ));
+    }
+    // A non-blocking probe, so a server with a full backlog can't hang startup.
+    let probe = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+    probe.set_nonblocking(true)?;
+    match probe.connect(&SockAddr::unix(path)?) {
+        Ok(()) => Err(in_use()),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(in_use()),
+        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        },
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(unix)]
+fn in_use() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AddrInUse,
+        "another process is listening on it",
+    )
+}
+
+/// A bound listener: a TCP one, or a Unix socket.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Listener {
+    Tcp(TcpListener),
+    #[cfg(unix)]
+    Unix(UnixSocket),
+}
+
+impl From<TcpListener> for Listener {
+    fn from(l: TcpListener) -> Listener {
+        Listener::Tcp(l)
+    }
+}
+
+#[cfg(unix)]
+impl From<UnixSocket> for Listener {
+    fn from(s: UnixSocket) -> Listener {
+        Listener::Unix(s)
+    }
+}
+
+impl Listener {
+    /// The address this listener is bound to: the IP address of a TCP listener, or the socket
+    /// path as given.
+    pub fn addr(&self) -> io::Result<BindAddr> {
+        match self {
+            Listener::Tcp(l) => Ok(BindAddr::Ip(l.local_addr()?.ip())),
+            #[cfg(unix)]
+            Listener::Unix(s) => Ok(BindAddr::Unix(s.path().to_path_buf())),
+        }
+    }
+
+    /// The socket address of a TCP listener, `None` for a Unix socket.
+    pub fn tcp_addr(&self) -> io::Result<Option<SocketAddr>> {
+        match self {
+            Listener::Tcp(l) => l.local_addr().map(Some),
+            #[cfg(unix)]
+            Listener::Unix(_) => Ok(None),
+        }
+    }
+}
+
+/// Why a Unix socket could not be bound.
+#[derive(Debug, thiserror::Error)]
+#[error("cannot listen on {addr}")]
+pub struct SocketBindError {
+    pub addr: BindAddr,
+    #[source]
+    pub source: io::Error,
+}
+
+impl SocketBindError {
+    /// The underlying I/O error kind.
+    pub fn kind(&self) -> io::ErrorKind {
+        self.source.kind()
+    }
+}
+
+/// Binds every [`BindAddr::Unix`] in `addrs`, in order, and skips the IP addresses. If one
+/// fails, the sockets made before it are dropped, which removes them again. Must be called
+/// inside a tokio runtime.
+pub fn bind_sockets(addrs: &[BindAddr]) -> Result<Vec<Listener>, SocketBindError> {
+    let mut listeners = Vec::new();
+    for addr in addrs {
+        let BindAddr::Unix(path) = addr else {
+            continue;
+        };
+        #[cfg(unix)]
+        let bound = UnixSocket::bind(path).map(Listener::Unix);
+        #[cfg(not(unix))]
+        let bound: io::Result<Listener> = {
+            let _ = path;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                ParseBindAddrError::Unsupported,
+            ))
+        };
+        match bound {
+            Ok(l) => listeners.push(l),
+            Err(source) => {
+                return Err(SocketBindError {
+                    addr: addr.clone(),
+                    source,
+                });
+            }
+        }
+    }
+    Ok(listeners)
 }
 
 #[cfg(test)]
