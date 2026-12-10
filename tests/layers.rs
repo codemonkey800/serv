@@ -7,7 +7,7 @@ use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Extension, Router};
 use base64::Engine;
-use serv::access::Caller;
+use serv::access::{Caller, Scheme};
 use serv::config::Config;
 use serv::state::AppState;
 use tower::ServiceExt;
@@ -390,6 +390,42 @@ async fn every_user_can_sign_in() {
         let res = get(auth.clone()).await;
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{auth:?}");
         assert_eq!(res.headers()["www-authenticate"], "Basic realm=\"serv\"");
+    }
+}
+
+#[tokio::test]
+async fn hashed_and_plain_users_sign_in() {
+    let sha256 = Scheme::Sha256.hash(b"pw1");
+    let sha512 = Scheme::Sha512.hash(b"pw2");
+    let s = common::spawn(|c| {
+        c.auth = vec![
+            format!("alice:{sha256}"),
+            format!("bob:{sha512}"),
+            "carol:pw3".into(),
+        ];
+        c.robots = Some("x".into());
+    })
+    .await;
+    let status = |user: &str, pass: &str| {
+        let req = s
+            .client
+            .get(s.at("/robots.txt"))
+            .header("authorization", basic(user, pass));
+        async move { req.send().await.unwrap().status() }
+    };
+
+    for (user, pass) in [("alice", "pw1"), ("bob", "pw2"), ("carol", "pw3")] {
+        assert_eq!(status(user, pass).await, StatusCode::OK, "{user}");
+    }
+    // The hash string is not the password.
+    assert_eq!(status("alice", &sha256).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(status("bob", &sha512).await, StatusCode::UNAUTHORIZED);
+    for user in ["alice", "bob", "carol"] {
+        assert_eq!(
+            status(user, "wrong").await,
+            StatusCode::UNAUTHORIZED,
+            "{user}"
+        );
     }
 }
 

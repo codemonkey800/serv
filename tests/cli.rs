@@ -2,6 +2,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
+use serv::access::Scheme;
 use serv::cli::Cli;
 use serv::config::{Config, DEFAULT_ROBOTS, default_root_in, parse_size};
 
@@ -351,56 +352,268 @@ fn serv_bin() -> std::process::Command {
     cmd
 }
 
+/// Kills the child when the test ends, however it ends.
+struct KillOnDrop(std::process::Child);
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// What a finished child printed and how it ended.
+struct Finished {
+    status: std::process::ExitStatus,
+    stdout: String,
+    stderr: String,
+}
+
+/// Runs `cmd` with `stdin` piped in and waits for it to exit. A run that doesn't exit within the
+/// deadline fails the test and is killed, so a regression that starts the server can't hang it.
+fn run_with_deadline(mut cmd: std::process::Command, stdin: &[u8]) -> Finished {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut child = KillOnDrop(child);
+    // The helper reads all of stdin before it prints, and these inputs are tiny, so writing
+    // before waiting can't block. A child that exited early closes the pipe: ignore that.
+    let mut pipe = child.0.stdin.take().unwrap();
+    let _ = pipe.write_all(stdin);
+    drop(pipe);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{cmd:?}: serv kept running instead of exiting"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let mut stdout = String::new();
+    child
+        .0
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_to_string(&mut stdout)
+        .unwrap();
+    let mut stderr = String::new();
+    child
+        .0
+        .stderr
+        .as_mut()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    Finished {
+        status,
+        stdout,
+        stderr,
+    }
+}
+
 /// `anyone` and `users` used to be ordinary usernames. They are reserved now, so serv refuses to
 /// start rather than silently giving them a meaning they never had.
 ///
 /// If the check regressed, serv would start and serve forever, so each run has a deadline.
 #[test]
 fn binary_refuses_reserved_user_names() {
-    use std::process::Stdio;
-    use std::time::{Duration, Instant};
-
-    /// Kills the child when the test ends, however it ends.
-    struct KillOnDrop(std::process::Child);
-    impl Drop for KillOnDrop {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
     let root = tempfile::tempdir().unwrap();
     let cases: [(&[&str], &str); 2] = [
         (&["--auth", "anyone:pw"], "anyone"),
         (&["--username", "users", "--password", "p"], "users"),
     ];
     for (args, name) in cases {
-        let child = serv_bin()
-            .args(["-a", "127.0.0.1", "-p", "0", "--no-qr"])
+        let mut cmd = serv_bin();
+        cmd.args(["-a", "127.0.0.1", "-p", "0", "--no-qr"])
             .args(args)
-            .arg(root.path())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut child = KillOnDrop(child);
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let status = loop {
-            if let Some(status) = child.0.try_wait().unwrap() {
-                break status;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "{args:?}: serv kept running instead of refusing to start"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        };
-        assert!(!status.success(), "{args:?} should not start");
-        let mut stderr = String::new();
-        std::io::Read::read_to_string(child.0.stderr.as_mut().unwrap(), &mut stderr).unwrap();
-        assert!(stderr.contains(name), "{args:?}: {stderr}");
+            .arg(root.path());
+        let out = run_with_deadline(cmd, b"");
+        assert!(!out.status.success(), "{args:?} should not start");
+        assert!(out.stderr.contains(name), "{args:?}: {}", out.stderr);
     }
+}
+
+fn hash_password_bin(args: &[&str], stdin: &[u8]) -> Finished {
+    let mut cmd = serv_bin();
+    cmd.args(args);
+    run_with_deadline(cmd, stdin)
+}
+
+#[test]
+fn hash_password_prints_the_hash_of_piped_input() {
+    let out = hash_password_bin(&["--hash-password"], b"hunter2\n");
+    assert!(out.status.success(), "{}", out.stderr);
+    assert_eq!(out.stdout, format!("{}\n", Scheme::Sha256.hash(b"hunter2")));
+    assert_eq!(out.stderr, "");
+
+    let out = hash_password_bin(&["--hash-password=sha512"], b"hunter2\n");
+    assert!(out.status.success(), "{}", out.stderr);
+    assert_eq!(out.stdout, format!("{}\n", Scheme::Sha512.hash(b"hunter2")));
+    assert_eq!(out.stderr, "");
+}
+
+#[test]
+fn hash_password_ignores_one_trailing_line_ending() {
+    let want = format!("{}\n", Scheme::Sha256.hash(b"hunter2"));
+    for input in [&b"hunter2"[..], b"hunter2\n", b"hunter2\r\n"] {
+        let out = hash_password_bin(&["--hash-password"], input);
+        assert!(out.status.success(), "{input:?}: {}", out.stderr);
+        assert_eq!(out.stdout, want, "{input:?}");
+    }
+}
+
+#[test]
+fn hash_password_refuses_empty_and_multi_line_input() {
+    for input in [&b""[..], b"\n", b"one\ntwo\n"] {
+        let out = hash_password_bin(&["--hash-password"], input);
+        assert!(!out.status.success(), "{input:?} should fail");
+        assert!(
+            out.stderr.starts_with("serv: "),
+            "{input:?}: {}",
+            out.stderr
+        );
+        assert_eq!(out.stdout, "", "{input:?}");
+    }
+}
+
+#[test]
+fn hash_password_output_works_as_a_password() {
+    let out = hash_password_bin(&["--hash-password"], b"hunter2\n");
+    let hash = out.stdout.trim_end();
+    let users = serv::access::Users::new(vec![
+        serv::access::User::parse(&format!("me:{hash}")).unwrap(),
+    ])
+    .unwrap();
+    assert!(users.verify(b"me", b"hunter2").is_some());
+    assert!(users.verify(b"me", hash.as_bytes()).is_none());
+}
+
+#[test]
+fn hash_password_skips_the_config_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("nope.toml");
+    let mut cmd = serv_bin();
+    cmd.env("SERV_CONFIG", &missing).arg("--hash-password");
+    let out = run_with_deadline(cmd, b"hunter2\n");
+    assert!(out.status.success(), "{}", out.stderr);
+    assert_eq!(out.stdout, format!("{}\n", Scheme::Sha256.hash(b"hunter2")));
+}
+
+/// The helper ignores the environment: an empty credential or a bad value in an unrelated
+/// variable must not stop it.
+#[test]
+fn hash_password_ignores_the_environment() {
+    for (var, value) in [
+        ("SERV_PASSWORD", ""),
+        ("SERV_USERNAME", ""),
+        ("SERV_AUTH", ""),
+        ("SERV_PORT", "abc"),
+    ] {
+        for arg in ["--hash-password", "--hash-password=sha512"] {
+            let mut cmd = serv_bin();
+            cmd.env(var, value).arg(arg);
+            let out = run_with_deadline(cmd, b"hunter2\n");
+            assert!(
+                out.status.success(),
+                "{var}={value:?} {arg}: {}",
+                out.stderr
+            );
+            assert!(out.stdout.starts_with("sha"), "{var}: {}", out.stdout);
+        }
+    }
+}
+
+#[test]
+fn hash_password_scheme_is_case_insensitive() {
+    let out = hash_password_bin(&["--hash-password=SHA512"], b"hunter2\n");
+    assert!(out.status.success(), "{}", out.stderr);
+    assert_eq!(out.stdout, format!("{}\n", Scheme::Sha512.hash(b"hunter2")));
+}
+
+#[test]
+fn hash_password_refuses_control_characters() {
+    let out = hash_password_bin(&["--hash-password"], b"a\tb\n");
+    assert!(!out.status.success());
+    assert!(out.stderr.contains("control"), "{}", out.stderr);
+    assert_eq!(out.stdout, "");
+}
+
+/// A closed or full stdout is an error message and exit 1, not a panic.
+#[cfg(target_os = "linux")]
+#[test]
+fn hash_password_reports_a_write_error() {
+    use std::process::Stdio;
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let mut cmd = serv_bin();
+    cmd.arg("--hash-password")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(full))
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    {
+        use std::io::Write;
+        child.stdin.take().unwrap().write_all(b"hunter2\n").unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.starts_with("serv: ") && stderr.contains("cannot write the hash"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn help_lists_hash_password() {
+    let out = serv_bin().arg("--help").output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("--hash-password"), "{stdout}");
+}
+
+/// Parses with the `ENV` lock held and the SERV_* variables cleared, like `try_parse_env`, but
+/// returns the `Cli` so the fields that `Config` doesn't carry can be read.
+fn parse_cli(args: &[&str]) -> Result<Cli, clap::Error> {
+    let _g = lock();
+    // SAFETY: every env access in this test binary happens while holding `ENV`.
+    unsafe {
+        for k in env_vars() {
+            std::env::remove_var(k);
+        }
+    }
+    Cli::try_parse_from(std::iter::once("serv").chain(args.iter().copied()))
+}
+
+#[test]
+fn hash_password_parses_a_scheme_only_after_equals() {
+    assert_eq!(
+        parse_cli(&["--hash-password"]).unwrap().hash_password,
+        Some(Scheme::Sha256)
+    );
+    assert_eq!(
+        parse_cli(&["--hash-password=sha512"])
+            .unwrap()
+            .hash_password,
+        Some(Scheme::Sha512)
+    );
+    parse_cli(&["--hash-password=md5"]).unwrap_err();
+    // Without `=`, the next word is the folder to serve, not the scheme.
+    let cli = parse_cli(&["--hash-password", "sha512"]).unwrap();
+    assert_eq!(cli.hash_password, Some(Scheme::Sha256));
+    assert_eq!(cli.path, Some(PathBuf::from("sha512")));
+    assert_eq!(parse_cli(&[]).unwrap().hash_password, None);
 }
 
 #[test]
@@ -648,6 +861,20 @@ fn validate_auth_rejects_bad_users() {
         });
         assert!(e.contains("--username") && e.contains("reserved"), "{e}");
     }
+    // `--auth sha256:<hex>` is a hash with the `USER:` part missing, not the user `sha256`.
+    for name in ["sha256", "sha512", "SHA256", "Sha512"] {
+        let e = fail(&|c| c.auth = vec![format!("{name}:{HASH_A}")]);
+        assert!(
+            e.contains("--auth value 1") && e.contains("USER:") && e.contains("missing"),
+            "{e}"
+        );
+        assert!(!e.contains(HASH_A), "{e}");
+        let e = fail(&|c| {
+            c.username = Some(name.into());
+            c.password = Some("p".into());
+        });
+        assert!(e.contains("--username") && e.contains("missing"), "{e}");
+    }
     let e = fail(&|c| {
         c.username = Some(String::new());
         c.password = Some("p".into());
@@ -661,6 +888,69 @@ fn validate_auth_rejects_bad_users() {
     assert!(!e.contains("\"p\""), "{e}");
     // The value may come from the environment, so the error names both ways to set it.
     assert!(e.contains("SERV_USERNAME"), "{e}");
+}
+
+const HASH_A: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+#[test]
+fn validate_hashed_passwords() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = valid(&root);
+    c.auth = vec![format!("a:sha256:{HASH_A}")];
+    c.validate().unwrap();
+    assert!(c.users().unwrap().verify(b"a", b"abc").is_some());
+
+    c.auth.clear();
+    c.username = Some("u".into());
+    c.password = Some(Scheme::Sha512.hash(b"abc"));
+    c.validate().unwrap();
+    assert!(c.users().unwrap().verify(b"u", b"abc").is_some());
+
+    let c = try_parse_env(
+        &[],
+        &[(
+            "SERV_AUTH",
+            &format!("a:sha256:{HASH_A}\nb:{}\n", Scheme::Sha512.hash(b"xyz")),
+        )],
+    )
+    .unwrap();
+    let users = c.users().unwrap();
+    assert!(users.verify(b"a", b"abc").is_some());
+    assert!(users.verify(b"b", b"xyz").is_some());
+}
+
+#[test]
+fn validate_rejects_malformed_hashes_naming_the_source() {
+    let root = tempfile::tempdir().unwrap();
+    let bad = "sha256:deadbeef";
+    let secret = "deadbeef";
+
+    let mut c = valid(&root);
+    c.auth = vec!["ok:1".into(), format!("b:{bad}")];
+    let e = err_of(&c);
+    assert!(e.contains("--auth value 2") && e.contains("sha256"), "{e}");
+    assert!(!e.contains(secret), "{e}");
+
+    let mut c = valid(&root);
+    c.username = Some("u".into());
+    c.password = Some(bad.into());
+    let e = err_of(&c);
+    assert!(e.contains("--password") && e.contains("64"), "{e}");
+    assert!(!e.contains(secret), "{e}");
+
+    let c = try_parse_env(
+        &[],
+        &[("SERV_USERNAME", "u"), ("SERV_PASSWORD", "sha512:abcd")],
+    )
+    .unwrap();
+    let e = c.users().unwrap_err().to_string();
+    assert!(e.contains("SERV_PASSWORD") && e.contains("128"), "{e}");
+    assert!(!e.contains("abcd"), "{e}");
+
+    let c = try_parse_env(&[], &[("SERV_AUTH", &format!("a:1\nb:{bad}"))]).unwrap();
+    let e = c.users().unwrap_err().to_string();
+    assert!(e.contains("--auth value 2"), "{e}");
+    assert!(!e.contains(secret), "{e}");
 }
 
 /// `--username alice:s3cret` is a password typed in the wrong flag, so the error must not
@@ -858,6 +1148,14 @@ fn every_arg_has_its_env_var() {
     for arg in raw_command().get_arguments() {
         let id = arg.get_id().as_str();
         if id == "version" || id == "help" {
+            continue;
+        }
+        if id == "hash_password" {
+            // A one-shot action: a variable would make every start print a hash and exit.
+            assert!(
+                arg.get_env().is_none(),
+                "--hash-password must have no env var"
+            );
             continue;
         }
         let want = format!("SERV_{}", id.to_uppercase());

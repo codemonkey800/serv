@@ -7,6 +7,9 @@
 //! Every flag also has a key in the config file (`--config FILE`). Give each new flag one line in
 //! the `keys!` list in `src/config_file.rs`, named after its field; a test fails when it is
 //! missing. Precedence is flags, then env vars, then the file, then the defaults.
+//!
+//! `-v`, `-h` and `--hash-password` are actions, not settings: they have no variable and no config
+//! key. `--hash-password` returns before the config file is loaded.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -18,7 +21,7 @@ use clap::error::ErrorKind;
 use clap::parser::ValueSource;
 use clap::{Arg, ArgAction, ArgMatches, Command, CommandFactory, FromArgMatches, Parser};
 
-use crate::access::User;
+use crate::access::{Scheme, User};
 use crate::config_file::{self, LoadError};
 use crate::prefix::PathPrefix;
 
@@ -118,16 +121,25 @@ pub struct Cli {
     #[arg(long, env = "SERV_USERNAME")]
     pub username: Option<String>,
 
-    /// Basic auth password.
+    /// Basic auth password, or its hash as `sha256:<hex>` or `sha512:<hex>`.
     #[arg(long, env = "SERV_PASSWORD", hide_env_values = true)]
     pub password: Option<String>,
 
     /// Add a basic auth user as `USER:PASS`. Repeat it for more users.
     ///
-    /// `--username` and `--password` are shorthand for one more. `SERV_AUTH` takes one
-    /// `USER:PASS` per line.
+    /// `PASS` may be a hash, `sha256:<hex>` or `sha512:<hex>`. `--username` and `--password` are
+    /// shorthand for one more. `SERV_AUTH` takes one `USER:PASS` per line.
     #[arg(long, value_name = "USER:PASS", env = "SERV_AUTH")]
     pub auth: Vec<String>,
+
+    /// Print the hash of a password and exit, for use as `PASS` in `--auth` or as `--password`.
+    ///
+    /// Asks for the password twice without showing it. When stdin is not a terminal it reads
+    /// stdin to its end instead (not hidden): one line, with one trailing newline allowed.
+    /// Control characters are refused. `--hash-password=sha512` uses SHA-512. The `SERV_*`
+    /// variables are ignored.
+    #[arg(long, value_name = "SCHEME", num_args = 0..=1, require_equals = true, default_missing_value = "sha256")]
+    pub hash_password: Option<Scheme>,
 
     /// Serve HTTPS.
     #[arg(short = 'S', long = "tls", visible_alias = "ssl", env = "SERV_TLS")]
@@ -276,14 +288,26 @@ impl Cli {
         T: Into<OsString> + Clone,
     {
         let args = join_open_path(args.into_iter().map(Into::into).collect());
-        let mut matches = Cli::command().try_get_matches_from(args)?;
-        reject_empty_credentials(&matches)?;
+        // `--hash-password` is an action that never reads the environment, so a bad or empty
+        // `SERV_*` variable can't get in its way.
+        let hash_mode = asks_for_hash_password(&args);
+        let mut command = Cli::command();
+        if hash_mode {
+            command = command.mut_args(|arg| arg.env(Resettable::Reset));
+        }
+        let mut matches = command.try_get_matches_from(args)?;
+        if !hash_mode {
+            reject_empty_credentials(&matches)?;
+        }
         let explicit = explicit_ids(&matches);
         let auth_from_env = matches.value_source("auth") == Some(ValueSource::EnvVariable);
         let mut cli = <Cli as FromArgMatches>::from_arg_matches_mut(&mut matches)
             .map_err(|e| e.format(&mut Cli::command()))?;
         if auth_from_env {
             cli.auth = split_env_auth(&cli.auth);
+        }
+        if cli.hash_password.is_some() {
+            return Ok(cli);
         }
         if let Some(path) = cli.config.clone() {
             let file = config_file::load(&path).map_err(|e| {
@@ -297,6 +321,16 @@ impl Cli {
         }
         Ok(cli)
     }
+}
+
+/// Whether `args` (program name first) hold `--hash-password` or `--hash-password=SCHEME` before
+/// any `--`.
+fn asks_for_hash_password(args: &[OsString]) -> bool {
+    args.iter()
+        .skip(1)
+        .take_while(|a| *a != "--")
+        .filter_map(|a| a.to_str())
+        .any(|a| a == "--hash-password" || a.starts_with("--hash-password="))
 }
 
 /// The ids of the args given as a flag or through their env var. The config file only fills in

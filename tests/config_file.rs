@@ -91,7 +91,7 @@ fn every_arg_has_its_config_key() {
     let args: BTreeSet<String> = raw_command()
         .get_arguments()
         .map(|a| a.get_id().to_string())
-        .filter(|id| !["version", "help", "config"].contains(&id.as_str()))
+        .filter(|id| !["version", "help", "config", "hash_password"].contains(&id.as_str()))
         .collect();
     let keys: BTreeSet<String> = FLAG_KEYS.iter().map(|k| k.to_string()).collect();
     let missing: Vec<_> = args.difference(&keys).collect();
@@ -487,6 +487,59 @@ fn a_name_defined_twice_in_the_file_is_an_error() {
     let c = load_ok(&format!("{ALICE}{ALICE}"), &[], &[]);
     let msg = c.users().expect_err("duplicate name").to_string();
     assert!(msg.contains("entry 1") && msg.contains("entry 2"), "{msg}");
+}
+
+const HASH_A: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+#[test]
+fn file_users_may_have_hashed_passwords() {
+    let text = format!("[[user]]\nname = \"alice\"\npassword = \"sha256:{HASH_A}\"\n{BOB}");
+    let c = load_ok(&text, &[], &[]);
+    assert_eq!(names(&c), ["alice", "bob"]);
+    let users = c.users().unwrap();
+    assert!(users.verify(b"alice", b"abc").is_some());
+    assert!(
+        users
+            .verify(b"alice", format!("sha256:{HASH_A}").as_bytes())
+            .is_none()
+    );
+    assert!(users.verify(b"bob", b"b-pw").is_some());
+
+    let text = format!(
+        "username = \"u\"\npassword = \"sha256:{HASH_A}\"\nauth = [\"a:SHA256:{HASH_A}\"]\n"
+    );
+    let users = load_ok(&text, &[], &[]).users().unwrap();
+    assert!(users.verify(b"u", b"abc").is_some());
+    assert!(users.verify(b"a", b"abc").is_some());
+}
+
+#[test]
+fn malformed_hashes_in_the_file_name_their_source_without_echoing_the_value() {
+    let bad = "sha256:cafe0123";
+    for (text, source) in [
+        (
+            format!("{ALICE}[[user]]\nname = \"x\"\npassword = \"{bad}\"\n"),
+            "[[user]] entry 2 in serv.toml",
+        ),
+        (
+            format!("[[user]]\nname = \"x\"\npassword = \"{bad}\"\n"),
+            "[[user]] entry 1 in serv.toml",
+        ),
+        (
+            format!("username = \"u\"\npassword = \"{bad}\"\n"),
+            "`password` in serv.toml",
+        ),
+        (
+            format!("auth = [\"a:{bad}\"]\n"),
+            "`auth` value 1 in serv.toml",
+        ),
+    ] {
+        let c = load_ok(&text, &[], &[]);
+        let msg = c.users().expect_err(source).to_string();
+        assert!(msg.contains(source), "{msg}");
+        assert!(msg.contains("sha256") && msg.contains("64"), "{msg}");
+        assert!(!msg.contains("cafe0123"), "{msg}");
+    }
 }
 
 #[test]

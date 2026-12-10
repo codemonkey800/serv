@@ -1,6 +1,6 @@
 # Design: access control
 
-Status: partly built. [#11](https://github.com/codemonkey800/serv/issues/11) and [#33](https://github.com/codemonkey800/serv/issues/33) are done: `--auth`, `Caller`, the all-users check, the name in the request log, and the config file with its `[[user]]` list. [#14](https://github.com/codemonkey800/serv/issues/14) is done: `Op`, the four `--allow-*` switches, a check per operation on each write route, and `can` in the listing and `info`. The `=DIR` form is [#15](https://github.com/codemonkey800/serv/issues/15). The rest is still proposed. This is the design asked for in [#4](https://github.com/codemonkey800/serv/issues/4). The access-control issues ([#11](https://github.com/codemonkey800/serv/issues/11) to [#16](https://github.com/codemonkey800/serv/issues/16)) implement it.
+Status: partly built. [#11](https://github.com/codemonkey800/serv/issues/11) and [#33](https://github.com/codemonkey800/serv/issues/33) are done: `--auth`, `Caller`, the all-users check, the name in the request log, and the config file with its `[[user]]` list. [#12](https://github.com/codemonkey800/serv/issues/12) is done: `sha256:` and `sha512:` hashed passwords, compared as fixed-length digests, and `--hash-password`. [#14](https://github.com/codemonkey800/serv/issues/14) is done: `Op`, the four `--allow-*` switches, a check per operation on each write route, and `can` in the listing and `info`. The `=DIR` form is [#15](https://github.com/codemonkey800/serv/issues/15). The rest is still proposed. This is the design asked for in [#4](https://github.com/codemonkey800/serv/issues/4). The access-control issues ([#11](https://github.com/codemonkey800/serv/issues/11) to [#16](https://github.com/codemonkey800/serv/issues/16)) implement it.
 
 serv has several logins, all with the same rights, and one `--write` switch today. This design replaces both with a single model: **rules** that say **who** may do **which operations** under **which folder**. Existing commands keep their current behavior, with two small exceptions listed under [Existing commands](#existing-commands).
 
@@ -59,7 +59,7 @@ serv has several logins, all with the same rights, and one `--write` switch toda
 | `<name>` | That one user. |
 
 - **No groups.** `users` is the only group. See [open question 5](#open-questions).
-- **Usernames** can't be empty, can't contain `:` (basic auth can't carry it), can't contain control characters (a newline would forge a line in the request log), and can't be `anyone` or `users`. Spaces are allowed. The reserved names used to be valid, so this is one of the two [compatibility exceptions](#existing-commands).
+- **Usernames** can't be empty, can't contain `:` (basic auth can't carry it), can't contain control characters (a newline would forge a line in the request log), can't be `anyone` or `users`, and can't be `sha256` or `sha512` in any case (that is a hash with its `USER:` part missing). Spaces are allowed. The reserved names used to be valid, so this is one of the two [compatibility exceptions](#existing-commands).
 
 ## Rules
 
@@ -113,7 +113,7 @@ serv keeps HTTP basic auth. curl, rclone and WebDAV clients all speak it, and it
 | Valid credentials | That user. |
 | Invalid credentials | Refused with 401, on every route except `/__serv/health`. A typo never falls back to anonymous access. |
 
-Every stored user is compared, in constant time, so timing doesn't reveal which names exist. One leak remains: `ct_eq` on slices of different lengths returns early, so the timing shows whether a guessed name or password has the length of a stored one. Hashed passwords have a fixed length, so [#12](https://github.com/codemonkey800/serv/issues/12) closes this for passwords; names stay as they are.
+Every stored user is compared, in constant time, so timing doesn't reveal which names exist. `ct_eq` on slices of different lengths returns early, so a password is never compared as written. serv hashes every password with SHA-256 when it builds the user list (or keeps the hash it was given), hashes the presented password once per scheme, and compares digests of one fixed length. The timing doesn't show the length of a password. One leak remains: a name is compared as written, so the timing shows whether a guessed name has the length of a stored one.
 
 ### The gate
 
@@ -266,8 +266,9 @@ Flags cover one shape: every user has the same rights, visitors may get read acc
 
 | Flag | Meaning | Issue |
 | --- | --- | --- |
-| `--auth <USER:PASS>` | Adds a user. Repeatable. `SERV_AUTH` takes one per line. | [#11](https://github.com/codemonkey800/serv/issues/11) |
-| `--username`, `--password` | Unchanged. Shorthand for one `--auth`. | |
+| `--auth <USER:PASS>` | Adds a user. Repeatable. `SERV_AUTH` takes one per line. `PASS` may be `sha256:<hex>` or `sha512:<hex>`. | [#11](https://github.com/codemonkey800/serv/issues/11), [#12](https://github.com/codemonkey800/serv/issues/12) |
+| `--username`, `--password` | Shorthand for one `--auth`. `--password` may be a hash too. | [#12](https://github.com/codemonkey800/serv/issues/12) |
+| `--hash-password[=SCHEME]` | Prints the hash of a password, `sha256` by default or `sha512`, and exits. Asks twice without echo on a terminal. When stdin is not a terminal it reads stdin to its end (not hidden), one line with one trailing newline allowed. Control characters are refused in both. The `SERV_*` variables are ignored. An action like `-v`: no variable, no config key. | [#12](https://github.com/codemonkey800/serv/issues/12) |
 | `--auth-file <FILE>` | Adds users from a file. | [#13](https://github.com/codemonkey800/serv/issues/13) |
 | `--allow-upload[=DIR]`, `--allow-mkdir[=DIR]`, `--allow-rename[=DIR]`, `--allow-delete[=DIR]` | Grants one write operation, everywhere or only under `DIR`. | [#14](https://github.com/codemonkey800/serv/issues/14), [#15](https://github.com/codemonkey800/serv/issues/15) |
 | `--write` | Unchanged. All four write operations everywhere. | |
@@ -318,7 +319,7 @@ The two commands without users grant `anyone` a write operation, so off loopback
 
 ## Config file
 
-The config file ([#33](https://github.com/codemonkey800/serv/issues/33)) can write any rule. It is a TOML file, loaded with `--config FILE` or `SERV_CONFIG`. It is built so far as keys for every flag and the `[[user]]` list. The `[[access]]` rules below are the design for [#16](https://github.com/codemonkey800/serv/issues/16): until it ships, `access` is an unknown key and stops serv, so a rule is never ignored silently. Passwords in the file are plain text until [#12](https://github.com/codemonkey800/serv/issues/12) adds hashes, so the `sha256:...` values below are the planned form. The README's [Config file](../README.md#config-file) section covers what works today.
+The config file ([#33](https://github.com/codemonkey800/serv/issues/33)) can write any rule. It is a TOML file, loaded with `--config FILE` or `SERV_CONFIG`. It is built so far as keys for every flag and the `[[user]]` list. The `[[access]]` rules below are the design for [#16](https://github.com/codemonkey800/serv/issues/16): until it ships, `access` is an unknown key and stops serv, so a rule is never ignored silently. Passwords in the file can be plain text or `sha256:` and `sha512:` hashes ([#12](https://github.com/codemonkey800/serv/issues/12)), so the `sha256:...` values below, where `...` stands for the hex digits, are a form that works today (the `[[access]]` rules around them don't). The README's [Config file](../README.md#config-file) section covers what works today.
 
 ```toml
 [[user]]
@@ -448,7 +449,7 @@ Rule lookup is a scan over a handful of rules, longest first. No trie is needed.
 | Issue | Builds | Can skip for now |
 | --- | --- | --- |
 | [#11](https://github.com/codemonkey800/serv/issues/11) Multiple users | `--auth`, `Caller`, the all-users check, the name in the log. | Rules. Every user is in `users` and the `/` rule is the only one. |
-| [#12](https://github.com/codemonkey800/serv/issues/12) Hashed passwords | How a password is verified. | The model doesn't care. |
+| [#12](https://github.com/codemonkey800/serv/issues/12) Hashed passwords | How a password is verified, and `--hash-password`. Done. | The model doesn't care. |
 | [#13](https://github.com/codemonkey800/serv/issues/13) Auth file | One more source of users. | |
 | [#14](https://github.com/codemonkey800/serv/issues/14) Write switches | `Op`, `--allow-*`, per-operation checks, `can` in the listing. | More than one rule. |
 | [#15](https://github.com/codemonkey800/serv/issues/15) Subfolder limit | `=DIR`, rule lookup, both path checks for writes, and pinned folders. | Read filters. Flags alone can't make `read` differ between folders until `--anonymous=DIR`. |
@@ -487,7 +488,7 @@ Read from each project's README in December 2026, not from running them. The duf
 | Operations | Read-only or read-write per path, capped by global `--allow-upload`, `--allow-delete`, `--allow-search`, `--allow-archive`. | Global `-u [DIR]` upload, `-U` mkdir, `-R [DIR]` delete. | Five operations in every rule. `--allow-*[=DIR]` is the flag form. |
 | Stricter subtrees | Deleting or moving a folder is refused when its subtree holds stricter paths. | Not applicable. | Deleting, renaming or moving a folder with a rule at or below it is always refused. |
 | Symlinks | Checks the path and the link target, confirmed in its `src/auth.rs`. | Not applicable. | Both checks. Delete and rename act on the link itself. |
-| Hashed passwords | sha-512 crypt (`$6$`). | `user:sha256:hex`, `user:sha512:hex`. | Left to [#12](https://github.com/codemonkey800/serv/issues/12). |
+| Hashed passwords | sha-512 crypt (`$6$`). | `user:sha256:hex`, `user:sha512:hex`. | Same format: `sha256:<hex>` and `sha512:<hex>`, in `--auth`, `--password`, `SERV_AUTH`, `SERV_PASSWORD` and the config file. `serv --hash-password` makes one. No salt and no slow hash yet ([#12](https://github.com/codemonkey800/serv/issues/12)). |
 
 - [dufs](https://github.com/sigoden/dufs)
 - [miniserve](https://github.com/svenstaro/miniserve)
