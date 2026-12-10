@@ -1,6 +1,9 @@
 //! Live reload: file watcher, SSE events and HTML injection.
 //!
 //! With `--live-reload`, a recursive notify watcher on the root feeds a debounce thread.
+//! When the root is one file, the watcher is on its parent folder instead (non-recursive, so
+//! an atomic save that renames over the file is still seen) and events for anything but the
+//! file itself are dropped.
 //! Each quiet batch becomes one [`Change`] on a broadcast channel: `css` when every changed
 //! file is a `.css`, else `reload`. Upload temp files (`.serv-upload-*.part`) are ignored.
 
@@ -103,7 +106,10 @@ fn start_watcher(
             let _ = raw_tx.send(p);
         }
     })?;
-    watcher.watch(canon, RecursiveMode::Recursive)?;
+    match canon.parent().filter(|_| canon.is_file()) {
+        Some(parent) => watcher.watch(parent, RecursiveMode::NonRecursive)?,
+        None => watcher.watch(canon, RecursiveMode::Recursive)?,
+    }
     let roots = vec![canon.to_path_buf(), given.to_path_buf()];
     std::thread::Builder::new()
         .name("serv-livereload".into())
@@ -152,11 +158,17 @@ pub fn classify(batch: &[PathBuf], roots: &[PathBuf]) -> Option<Change> {
 }
 
 fn relative(p: &Path, roots: &[PathBuf]) -> Option<String> {
-    let rel = roots.iter().find_map(|r| p.strip_prefix(r).ok())?;
+    let (root, rel) = roots
+        .iter()
+        .find_map(|r| p.strip_prefix(r).ok().map(|rel| (r, rel)))?;
     let parts: Vec<String> = rel
         .components()
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
         .collect();
+    if parts.is_empty() && root.is_file() {
+        // The root is the one served file: its path is its name.
+        return Some(root.file_name()?.to_string_lossy().into_owned());
+    }
     Some(parts.join("/"))
 }
 
@@ -230,5 +242,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.event, "css");
+    }
+
+    #[test]
+    fn classify_with_a_file_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("report.html");
+        std::fs::write(&file, "x").unwrap();
+        let roots = vec![file.clone()];
+        let c = classify(std::slice::from_ref(&file), &roots).unwrap();
+        assert_eq!((c.event, c.path.as_str()), ("reload", "report.html"));
+        assert!(classify(&[dir.path().join("other.html")], &roots).is_none());
+        assert!(classify(&[dir.path().join("report.html.bak")], &roots).is_none());
+        assert!(classify(&[dir.path().to_path_buf()], &roots).is_none());
+
+        let css = dir.path().join("site.css");
+        std::fs::write(&css, "a{}").unwrap();
+        let c = classify(std::slice::from_ref(&css), std::slice::from_ref(&css)).unwrap();
+        assert_eq!((c.event, c.path.as_str()), ("css", "site.css"));
     }
 }
