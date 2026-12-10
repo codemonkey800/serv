@@ -122,7 +122,7 @@ method returns 405 with code `bad_request`.
   `thumbs` is false with `--no-thumbs`. `readme` is false with `--no-readme`. `ffmpeg` is true when ffmpeg was found on PATH.
   `writable` is true when the caller holds any write operation. `can` lists the caller's operations at the root, in the same
   order as a Listing's `can`; each Listing's `can` gives them per folder.
-  `lanUrls` is the list the banner prints. `maxUpload` is in bytes, or `null` when unlimited.
+  `lanUrls` is the list the banner prints: IPv4 URLs first, then IPv6 ones when serv listens on IPv6. `maxUpload` is in bytes, or `null` when unlimited.
   There is no README route. The UI picks the README from the `Listing` entries (so hidden-file and symlink rules apply) and fetches it as a raw file.
 - **list**: `path` defaults to `/` and must be a folder; a file gives 400 `bad_request`.
   Dotfiles are listed only with `hidden=1`, and never with `--no-dotfiles`. Folders sort

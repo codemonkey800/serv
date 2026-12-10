@@ -1,13 +1,14 @@
 //! Runtime configuration, built from the CLI with [`Config::from_args`] or for tests with
 //! [`Config::for_root`].
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 
 use crate::access::{Access, Op, Ops, Password, User, Users, check_name};
+use crate::bind::{self, BindAddr};
 use crate::cli::Cli;
 use crate::prefix::PathPrefix;
 use crate::safe_path::ResolveOpts;
@@ -43,7 +44,10 @@ pub struct Config {
     pub root: PathBuf,
     /// `None` walks 8080..=8100 for a free port. `Some(0)` is ephemeral.
     pub port: Option<u16>,
-    pub address: IpAddr,
+    pub address: Vec<BindAddr>,
+    /// No address was given, so `address` is the default list. Only then is a failing
+    /// IPv6 listener skipped instead of fatal.
+    pub address_is_default: bool,
     /// `-d`: directory listings.
     pub show_dir: bool,
     /// `-i`: serve index.html for folders.
@@ -139,10 +143,17 @@ impl Config {
                 .collect()
         });
         let ext = cli.ext.trim_start_matches('.').to_string();
+        let address_is_default = cli.address.is_empty();
+        let address = if address_is_default {
+            BindAddr::defaults()
+        } else {
+            bind::normalize(cli.address)
+        };
         Config {
             root,
             port: cli.port,
-            address: cli.address,
+            address,
+            address_is_default,
             show_dir: cli.show_dir,
             index: cli.index,
             gzip: cli.gzip,
@@ -195,7 +206,8 @@ impl Config {
         Config {
             root: path.as_ref().to_path_buf(),
             port: Some(0),
-            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            address: vec![Ipv4Addr::LOCALHOST.into()],
+            address_is_default: false,
             show_dir: true,
             index: true,
             gzip: false,
@@ -280,14 +292,20 @@ impl Config {
                  remove -d false or drop --webdav"
             );
         }
-        if self.access().open_write() && !self.address.is_loopback() && !self.unsafe_open_write {
+        let open_addrs: Vec<String> = self
+            .address
+            .iter()
+            .filter(|a| !a.is_loopback())
+            .map(|a| a.to_string())
+            .collect();
+        if self.access().open_write() && !open_addrs.is_empty() && !self.unsafe_open_write {
             bail!(
                 "{} on {} would let anyone on the network change files. \
                  Add a login with --auth USER:PASS (or --username and --password), \
                  or pass --unsafe-open-write \
                  (or bind to loopback with -a 127.0.0.1)",
                 self.write_flags(),
-                self.address
+                open_addrs.join(" and ")
             );
         }
         Ok(())

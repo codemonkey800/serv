@@ -1,4 +1,4 @@
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
@@ -65,7 +65,8 @@ fn parse_err(args: &[&str]) -> clap::Error {
 fn defaults() {
     let c = parse(&[]);
     assert_eq!(c.port, None);
-    assert_eq!(c.address, IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    assert_eq!(c.address, vec![v4("0.0.0.0"), v6("::")]);
+    assert!(c.address_is_default);
     assert!(c.show_dir);
     assert!(c.index);
     assert!(!c.gzip && !c.brotli);
@@ -118,13 +119,68 @@ fn port_and_address() {
     parse_err(&["-p", "70000"]);
     assert_eq!(
         parse(&["-a", "127.0.0.1"]).address,
-        IpAddr::V4(Ipv4Addr::LOCALHOST)
+        vec![Ipv4Addr::LOCALHOST.into()]
     );
     assert_eq!(
         parse(&["--address", "::1"]).address,
-        "::1".parse::<IpAddr>().unwrap()
+        vec![Ipv6Addr::LOCALHOST.into()]
     );
     parse_err(&["-a", "localhost"]);
+}
+
+fn v4(s: &str) -> serv::bind::BindAddr {
+    s.parse::<Ipv4Addr>().unwrap().into()
+}
+
+fn v6(s: &str) -> serv::bind::BindAddr {
+    s.parse::<Ipv6Addr>().unwrap().into()
+}
+
+#[test]
+fn address_is_repeatable_and_comma_separated() {
+    let want = vec![v4("127.0.0.1"), v6("::1")];
+    assert_eq!(parse(&["-a", "127.0.0.1", "-a", "::1"]).address, want);
+    assert_eq!(parse(&["-a", "127.0.0.1,::1"]).address, want);
+    assert_eq!(parse(&["--address", "127.0.0.1,::1"]).address, want);
+    let env = try_parse_env(&[], &[("SERV_ADDRESS", "127.0.0.1,::1")]).unwrap();
+    assert_eq!(env.address, want);
+}
+
+#[test]
+fn a_flag_or_a_variable_clears_address_is_default() {
+    assert!(parse(&[]).address_is_default);
+    assert!(!parse(&["-a", "0.0.0.0"]).address_is_default);
+    let env = try_parse_env(&[], &[("SERV_ADDRESS", "::1")]).unwrap();
+    assert!(!env.address_is_default);
+}
+
+#[test]
+fn address_flag_replaces_the_variables_list() {
+    let c = try_parse_env(&["-a", "::1"], &[("SERV_ADDRESS", "127.0.0.1,192.168.1.5")]).unwrap();
+    assert_eq!(c.address, vec![v6("::1")]);
+}
+
+#[test]
+fn address_repeats_and_covered_addresses_are_dropped() {
+    assert_eq!(
+        parse(&["-a", "127.0.0.1", "-a", "127.0.0.1"]).address,
+        vec![v4("127.0.0.1")]
+    );
+    assert_eq!(
+        parse(&["-a", "127.0.0.1,0.0.0.0,::1,::"]).address,
+        vec![v4("0.0.0.0"), v6("::")]
+    );
+    assert_eq!(
+        parse(&["-a", "0.0.0.0,::1"]).address,
+        vec![v4("0.0.0.0"), v6("::1")]
+    );
+}
+
+#[test]
+fn bad_addresses_fail() {
+    parse_err(&["-a", "localhost"]);
+    parse_err(&["-a", "127.0.0.1,nope"]);
+    parse_err(&["-a", "[::1]"]);
 }
 
 #[test]
@@ -775,7 +831,7 @@ fn for_root_validates() {
     let c = valid(&root);
     c.validate().unwrap();
     assert_eq!(c.port, Some(0));
-    assert!(c.address.is_loopback());
+    assert!(c.address.iter().all(|a| a.is_loopback()));
     assert!(c.silent && !c.qr);
 }
 
@@ -1046,7 +1102,7 @@ fn validate_open_write_with_auth_values() {
     let root = tempfile::tempdir().unwrap();
     let mut c = valid(&root);
     c.write = true;
-    c.address = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    c.address = vec![Ipv4Addr::UNSPECIFIED.into()];
     let e = err_of(&c);
     assert!(e.contains("--auth"), "{e}");
     c.auth = vec!["a:1".into()];
@@ -1060,7 +1116,7 @@ fn validate_open_write() {
     c.write = true;
     c.validate().unwrap(); // loopback is fine
 
-    c.address = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    c.address = vec![Ipv4Addr::UNSPECIFIED.into()];
     let e = err_of(&c);
     assert!(e.contains("--username") && e.contains("--password"), "{e}");
     assert!(
@@ -1082,15 +1138,40 @@ fn validate_open_write() {
     c.validate().unwrap(); // read-only on the LAN is fine
 }
 
+#[test]
+fn validate_open_write_checks_every_address() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = valid(&root);
+    c.write = true;
+    c.address = vec![v4("127.0.0.1"), v6("::1")];
+    c.validate().unwrap();
+
+    c.address = vec![v4("127.0.0.1"), v4("192.168.1.5")];
+    let e = err_of(&c);
+    assert!(e.contains("--write on 192.168.1.5 would"), "{e}");
+
+    c.address = vec![v4("0.0.0.0"), v6("::")];
+    assert!(err_of(&c).contains("0.0.0.0 and ::"));
+}
+
 // ---- binding ----
+
+/// Whether this host can bind `[::1]`; IPv6 tests return early when it can't.
+fn ipv6_available() -> bool {
+    let ok = std::net::TcpListener::bind("[::1]:0").is_ok();
+    if !ok {
+        eprintln!("skipping: [::1] can't be bound on this host");
+    }
+    ok
+}
 
 #[tokio::test]
 async fn port_zero_is_ephemeral() {
     let root = tempfile::tempdir().unwrap();
     let mut c = valid(&root);
     c.port = Some(0);
-    let l = serv::server::bind(&c).await.unwrap();
-    assert_ne!(l.local_addr().unwrap().port(), 0);
+    let ls = serv::server::bind(&c).await.unwrap();
+    assert_ne!(ls[0].local_addr().unwrap().port(), 0);
 }
 
 #[tokio::test]
@@ -1110,8 +1191,8 @@ async fn auto_port_walks_to_next_free() {
     let start = busy.local_addr().unwrap().port();
     let end = start.saturating_add(20);
     let c = valid(&root);
-    let l = serv::server::bind_first_free(&c, start, end).await.unwrap();
-    let got = l.local_addr().unwrap().port();
+    let ls = serv::server::bind_first_free(&c, start, end).await.unwrap();
+    let got = ls[0].local_addr().unwrap().port();
     assert!(got > start && got <= end, "{got} not in ({start}, {end}]");
 
     // A fully busy range fails.
@@ -1119,6 +1200,63 @@ async fn auto_port_walks_to_next_free() {
         .await
         .unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+}
+
+#[tokio::test]
+async fn auto_port_skips_a_port_busy_on_one_of_two_addresses() {
+    if !ipv6_available() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    // Busy on `::1` only: `127.0.0.1` is free on the same port.
+    let busy = std::net::TcpListener::bind("[::1]:0").unwrap();
+    let start = busy.local_addr().unwrap().port();
+    let mut c = valid(&root);
+    c.address = vec![v4("127.0.0.1"), v6("::1")];
+    let ls = serv::server::bind_first_free(&c, start, start.saturating_add(20))
+        .await
+        .unwrap();
+    assert_eq!(ls.len(), 2);
+    let port = ls[0].local_addr().unwrap().port();
+    assert!(port > start, "{port} should be past {start}");
+    assert_eq!(ls[1].local_addr().unwrap().port(), port);
+}
+
+#[tokio::test]
+async fn binding_the_default_gives_the_ipv4_listener_on_one_port() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = valid(&root);
+    c.address = serv::bind::BindAddr::defaults();
+    c.address_is_default = true;
+    let ls = serv::server::bind(&c).await.unwrap();
+    assert!(matches!(ls.len(), 1 | 2), "{} listeners", ls.len());
+    let first = ls[0].local_addr().unwrap();
+    assert!(first.is_ipv4());
+    for l in &ls {
+        assert_eq!(l.local_addr().unwrap().port(), first.port());
+    }
+}
+
+#[tokio::test]
+async fn one_server_answers_on_two_addresses() {
+    if !ipv6_available() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let mut c = valid(&root);
+    c.cache_dir = root.path().join("cache");
+    c.address = vec![v4("127.0.0.1"), v6("::1")];
+    let ls = serv::server::bind(&c).await.unwrap();
+    assert_eq!(ls.len(), 2);
+    let port = ls[0].local_addr().unwrap().port();
+    let task = tokio::spawn(serv::serve_all(ls, c));
+    let client = reqwest::Client::new();
+    for host in ["127.0.0.1", "[::1]"] {
+        let url = format!("http://{host}:{port}/__serv/health");
+        let res = client.get(&url).send().await.unwrap();
+        assert!(res.status().is_success(), "{url}: {}", res.status());
+    }
+    task.abort();
 }
 
 #[test]
@@ -1182,7 +1320,7 @@ fn env_vars_set_every_kind_of_value() {
     ]);
     assert_eq!(c.root, PathBuf::from("/srv/www"));
     assert_eq!(c.port, Some(3000));
-    assert_eq!(c.address, IpAddr::V4(Ipv4Addr::LOCALHOST));
+    assert_eq!(c.address, vec![Ipv4Addr::LOCALHOST.into()]);
     assert_eq!(c.ext, "htm");
     assert_eq!(c.cache, Some(-1));
     assert_eq!(c.proxy.as_deref(), Some("http://upstream.test"));
@@ -1567,10 +1705,10 @@ mod allow_switches {
         for (flag, _) in FLAGS {
             let mut c = parse(&[flag]);
             c.root = root.path().to_path_buf();
-            c.address = IpAddr::V4(Ipv4Addr::LOCALHOST);
+            c.address = vec![Ipv4Addr::LOCALHOST.into()];
             c.validate().unwrap();
 
-            c.address = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+            c.address = vec![Ipv4Addr::UNSPECIFIED.into()];
             let e = err_of(&c);
             assert!(e.contains(flag), "{flag}: {e}");
             assert!(e.contains("--unsafe-open-write"), "{flag}: {e}");
@@ -1590,7 +1728,7 @@ mod allow_switches {
         let root = tempfile::tempdir().unwrap();
         let mut c = valid(&root);
         c.write = true;
-        c.address = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        c.address = vec![Ipv4Addr::UNSPECIFIED.into()];
         assert!(err_of(&c).starts_with("--write on"));
     }
 }

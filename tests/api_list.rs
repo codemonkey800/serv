@@ -515,7 +515,7 @@ async fn info_tls() {
 
 #[tokio::test]
 async fn info_lan_urls_match_banner() {
-    let srv = common::spawn(|c| c.address = "0.0.0.0".parse().unwrap()).await;
+    let srv = common::spawn(|c| c.address = vec!["0.0.0.0".parse().unwrap()]).await;
     let port: u16 = srv.url.rsplit(':').next().unwrap().parse().unwrap();
     // Connect over loopback; the server listens on every interface.
     let res = srv
@@ -526,7 +526,7 @@ async fn info_lan_urls_match_banner() {
         .unwrap();
     let body: Value = res.json().await.unwrap();
     let mut cfg = serv::config::Config::for_root(srv.root_path());
-    cfg.address = "0.0.0.0".parse().unwrap();
+    cfg.address = vec!["0.0.0.0".parse().unwrap()];
     let expected = serv::banner::lan_urls(&cfg, port);
     assert_eq!(body["lanUrls"], serde_json::json!(expected));
     for u in body["lanUrls"].as_array().unwrap() {

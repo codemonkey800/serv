@@ -1,22 +1,25 @@
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 
-use serv::banner::{Urls, qr_code, render, urls_for};
+use serv::banner::{Urls, qr_code, render, urls, urls_for};
 use serv::config::Config;
 use serv::prefix::PathPrefix;
 
 fn cfg() -> Config {
     let mut c = Config::for_root(".");
-    c.address = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    c.address = vec![Ipv4Addr::UNSPECIFIED.into()];
     c
 }
 
-const LAN: [Ipv4Addr; 2] = [Ipv4Addr::new(192, 168, 1, 5), Ipv4Addr::new(10, 0, 0, 2)];
+const LAN: [IpAddr; 2] = [
+    IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5)),
+    IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+];
 
 #[test]
 fn urls_for_unspecified_lists_loopback_and_lan() {
     let u = urls_for(&cfg(), 8080, &LAN);
-    assert_eq!(u.local.as_deref(), Some("http://127.0.0.1:8080"));
+    assert_eq!(u.local, vec!["http://127.0.0.1:8080"]);
     assert_eq!(
         u.lan,
         vec!["http://192.168.1.5:8080", "http://10.0.0.2:8080"]
@@ -26,32 +29,37 @@ fn urls_for_unspecified_lists_loopback_and_lan() {
 #[test]
 fn urls_for_loopback_has_no_lan() {
     let mut c = cfg();
-    c.address = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    c.address = vec![Ipv4Addr::LOCALHOST.into()];
     let u = urls_for(&c, 9000, &LAN);
-    assert_eq!(u.local.as_deref(), Some("http://127.0.0.1:9000"));
+    assert_eq!(u.local, vec!["http://127.0.0.1:9000"]);
     assert!(u.lan.is_empty());
 }
 
 #[test]
 fn urls_for_specific_address_and_tls() {
     let mut c = cfg();
-    c.address = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5));
+    c.address = vec![Ipv4Addr::new(192, 168, 1, 5).into()];
     c.tls = true;
     let u = urls_for(&c, 443, &LAN);
-    assert_eq!(u.local, None);
+    assert!(u.local.is_empty());
     assert_eq!(u.lan, vec!["https://192.168.1.5:443"]);
-    c.address = "::1".parse().unwrap();
-    assert_eq!(
-        urls_for(&c, 8443, &[]).local.as_deref(),
-        Some("https://[::1]:8443")
-    );
+    c.address = vec!["::1".parse().unwrap()];
+    assert_eq!(urls_for(&c, 8443, &[]).local, vec!["https://[::1]:8443"]);
 }
 
 #[test]
 fn interface_ips_skip_loopback_and_link_local() {
-    for ip in serv::banner::interface_ipv4s() {
-        assert!(!ip.is_loopback() && !ip.is_link_local(), "{ip}");
+    let ips = serv::banner::interface_ips();
+    for ip in &ips {
+        match ip {
+            IpAddr::V4(v4) => assert!(!v4.is_loopback() && !v4.is_link_local(), "{ip}"),
+            IpAddr::V6(v6) => assert!(!v6.is_loopback() && !v6.is_unicast_link_local(), "{ip}"),
+        }
     }
+    let mut sorted = ips.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(ips, sorted, "sorted, IPv4 first, no repeats");
 }
 
 #[test]
@@ -162,7 +170,7 @@ fn render_webdav_line_and_warning() {
     );
 
     // Loopback only: the local URL stands in for the missing LAN one.
-    c.address = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    c.address = vec![Ipv4Addr::LOCALHOST.into()];
     let urls = urls_for(&c, 8080, &LAN);
     let out = render(&c, root.path(), &urls, false);
     assert!(
@@ -189,7 +197,7 @@ fn render_qr_of_first_lan_url() {
 
     // No LAN URL, no QR.
     let local_only = Urls {
-        local: Some("http://127.0.0.1:8080".into()),
+        local: vec!["http://127.0.0.1:8080".into()],
         lan: vec![],
     };
     let out = render(&c, Path::new("/r"), &local_only, true);
@@ -215,7 +223,7 @@ fn prefixed() -> Config {
 #[test]
 fn urls_for_stays_origins_under_a_prefix() {
     let u = urls_for(&prefixed(), 8080, &LAN);
-    assert_eq!(u.local.as_deref(), Some("http://127.0.0.1:8080"));
+    assert_eq!(u.local, vec!["http://127.0.0.1:8080"]);
     assert_eq!(
         u.lan,
         vec!["http://192.168.1.5:8080", "http://10.0.0.2:8080"]
@@ -265,7 +273,7 @@ fn render_under_a_prefix_puts_webdav_under_it() {
     assert!(!out.contains('!'), "{out}");
 
     // Loopback only: the local URL stands in.
-    c.address = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    c.address = vec![Ipv4Addr::LOCALHOST.into()];
     let urls = urls_for(&c, 8080, &LAN);
     let out = render(&c, root.path(), &urls, false);
     assert!(
@@ -290,4 +298,102 @@ fn render_under_a_prefix_encodes_the_prefixed_url_in_the_qr() {
     let origin_qr = qr_code("http://192.168.1.5:8080").unwrap();
     assert!(out.contains(&prefixed_qr), "{out}");
     assert!(!out.contains(&origin_qr), "{out}");
+}
+
+const V4_ANY: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+const V6_ANY: IpAddr = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+const V4_LOOP: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+const V6_LOOP: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
+
+fn v6(s: &str) -> IpAddr {
+    s.parse().unwrap()
+}
+
+/// Interface addresses as `interface_ips` returns them: IPv4 first, then IPv6.
+fn lan_v4_v6() -> [IpAddr; 3] {
+    [LAN[0], LAN[1], v6("2001:db8::7")]
+}
+
+#[test]
+fn urls_for_both_wildcards_lists_both_families_ipv4_first() {
+    let u = urls("http", &[V4_ANY, V6_ANY], 8080, &lan_v4_v6());
+    assert_eq!(u.local, vec!["http://127.0.0.1:8080", "http://[::1]:8080"]);
+    assert_eq!(
+        u.lan,
+        vec![
+            "http://192.168.1.5:8080",
+            "http://10.0.0.2:8080",
+            "http://[2001:db8::7]:8080"
+        ]
+    );
+}
+
+#[test]
+fn urls_for_ipv6_wildcard_alone_has_only_ipv6_urls() {
+    let u = urls("http", &[V6_ANY], 8080, &lan_v4_v6());
+    assert_eq!(u.local, vec!["http://[::1]:8080"]);
+    assert_eq!(u.lan, vec!["http://[2001:db8::7]:8080"]);
+}
+
+#[test]
+fn urls_for_two_loopbacks_has_two_local_and_no_network() {
+    let u = urls("http", &[V6_LOOP, V4_LOOP], 9000, &lan_v4_v6());
+    assert_eq!(u.local, vec!["http://127.0.0.1:9000", "http://[::1]:9000"]);
+    assert!(u.lan.is_empty());
+}
+
+#[test]
+fn urls_for_a_wildcard_plus_a_specific_address_of_the_other_family() {
+    let u = urls("http", &[V4_ANY, v6("2001:db8::9")], 8080, &lan_v4_v6());
+    assert_eq!(u.local, vec!["http://127.0.0.1:8080"]);
+    assert_eq!(
+        u.lan,
+        vec![
+            "http://192.168.1.5:8080",
+            "http://10.0.0.2:8080",
+            "http://[2001:db8::9]:8080"
+        ]
+    );
+}
+
+#[test]
+fn urls_for_a_repeated_interface_address_lists_it_once() {
+    let u = urls("http", &[V4_ANY, LAN[0]], 8080, &LAN);
+    assert_eq!(
+        u.lan,
+        vec!["http://192.168.1.5:8080", "http://10.0.0.2:8080"]
+    );
+    let u = urls("http", &[V4_LOOP, V4_LOOP], 8080, &[]);
+    assert_eq!(u.local, vec!["http://127.0.0.1:8080"]);
+}
+
+#[test]
+fn urls_for_skips_link_local_ipv6_interface_addresses() {
+    let ips = [v6("fe80::1"), v6("2001:db8::7")];
+    let u = urls("https", &[V6_ANY], 443, &ips);
+    assert_eq!(u.lan, vec!["https://[2001:db8::7]:443"]);
+}
+
+#[test]
+fn render_qr_is_the_ipv4_lan_url_when_there_is_one() {
+    let c = cfg();
+    let u = urls("http", &[V6_ANY, V4_ANY], 8080, &lan_v4_v6());
+    let out = render(&c, Path::new("/r"), &u, true);
+    let qr = qr_code("http://192.168.1.5:8080").unwrap();
+    assert!(out.contains(&qr), "{out}");
+    assert!(out.contains("  Local:    http://127.0.0.1:8080\n"), "{out}");
+    assert!(out.contains("  Local:    http://[::1]:8080\n"), "{out}");
+    assert!(
+        out.contains("  Network:  http://[2001:db8::7]:8080\n"),
+        "{out}"
+    );
+}
+
+#[test]
+fn render_qr_is_an_ipv6_url_when_that_is_all_there_is() {
+    let c = cfg();
+    let u = urls("http", &[V6_ANY], 8080, &lan_v4_v6());
+    let out = render(&c, Path::new("/r"), &u, true);
+    let qr = qr_code("http://[2001:db8::7]:8080").unwrap();
+    assert!(out.contains(&qr), "{out}");
 }

@@ -41,7 +41,7 @@ One instance serves one folder. To serve another folder, enable another instance
 
 | Setting | Default |
 | --- | --- |
-| Address | `0.0.0.0`, all interfaces |
+| Address | `0.0.0.0` and `::`, all interfaces over IPv4 and IPv6 (IPv4 alone on a host without IPv6) |
 | Port | 8080, or the next free one up to 8100. Set `SERV_PORT` per instance for a fixed port |
 | Mode | Read-only |
 | Thumbnail cache | `/var/cache/serv/<instance>` |
@@ -160,7 +160,7 @@ AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 ```
 
-If you can, bind serv to loopback (`SERV_ADDRESS=127.0.0.1`) and put a reverse proxy in front. See [Behind a reverse proxy](../README.md#behind-a-reverse-proxy).
+If you can, bind serv to loopback (`SERV_ADDRESS=127.0.0.1`, or `SERV_ADDRESS=127.0.0.1,::1` for IPv4 and IPv6) and put a reverse proxy in front. See [Behind a reverse proxy](../README.md#behind-a-reverse-proxy).
 
 ## Write mode
 

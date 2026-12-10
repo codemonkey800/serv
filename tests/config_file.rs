@@ -1,7 +1,7 @@
 //! `--config FILE` / `SERV_CONFIG`: the config file's keys and where it sits in the precedence.
 
 use std::collections::BTreeSet;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
@@ -163,7 +163,7 @@ fn every_key_works_under_its_kebab_case_name() {
 
     assert_eq!(c.root, d.join("site"));
     assert_eq!(c.port, Some(9000));
-    assert_eq!(c.address, IpAddr::V4(Ipv4Addr::LOCALHOST));
+    assert_eq!(c.address, vec![Ipv4Addr::LOCALHOST.into()]);
     assert!(!c.show_dir && !c.index);
     assert!(c.gzip && c.brotli && !c.compress);
     assert_eq!(c.ext, "htm");
@@ -612,7 +612,7 @@ fn write_on_all_interfaces_passes_validate_with_only_file_users() {
     let root = tempfile::tempdir().unwrap();
     let text = format!("write = true\naddress = \"0.0.0.0\"\n{ALICE}");
     let c = load_ok(&text, &[s(root.path())], &[]);
-    assert!(c.write && !c.address.is_loopback());
+    assert!(c.write && c.address.iter().any(|a| !a.is_loopback()));
     c.validate().unwrap();
 
     // Without the user the same file is refused.
@@ -824,4 +824,45 @@ fn file_users_are_added_even_when_auth_is_given() {
     let cli = try_parse_cli(&["--config", s(&file), "--auth", "bob:pw"], &[]).unwrap();
     assert_eq!(cli.file_users.len(), 1);
     assert_eq!(cli.file_users[0].name, "alice");
+}
+
+#[test]
+fn address_takes_a_string_or_a_list() {
+    let c = load_ok("address = \"::1\"\n", &[], &[]);
+    assert_eq!(c.address, vec![Ipv6Addr::LOCALHOST.into()]);
+    let c = load_ok("address = [\"127.0.0.1\", \"::1\"]\n", &[], &[]);
+    assert_eq!(
+        c.address,
+        vec![Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()]
+    );
+}
+
+#[test]
+fn a_bad_address_list_is_an_error_with_the_file_location() {
+    for text in ["address = []\n", "address = [1]\n"] {
+        let (_d, res) = with_config(&format!("port = 1\n{text}"), &[], &[]);
+        let msg = res.expect_err(text).to_string();
+        assert!(msg.contains("serv.toml:2:"), "{text}: {msg}");
+    }
+    let (_d, res) = with_config("address = []\n", &[], &[]);
+    let msg = res.unwrap_err().to_string();
+    assert!(msg.contains("at least one address"), "{msg}");
+}
+
+#[test]
+fn a_flag_and_a_variable_each_replace_the_files_address_list() {
+    let text = "address = [\"127.0.0.1\", \"::1\"]\n";
+    let c = load_ok(text, &["-a", "192.168.1.5"], &[]);
+    assert_eq!(c.address, vec!["192.168.1.5".parse().unwrap()]);
+    let c = load_ok(text, &[], &[("SERV_ADDRESS", "0.0.0.0")]);
+    assert_eq!(c.address, vec![Ipv4Addr::UNSPECIFIED.into()]);
+    assert!(!c.address_is_default);
+}
+
+#[test]
+fn an_address_key_clears_address_is_default() {
+    let c = load_ok("address = \"::1\"\n", &[], &[]);
+    assert!(!c.address_is_default);
+    let c = load_ok("port = 9000\n", &[], &[]);
+    assert!(c.address_is_default);
 }

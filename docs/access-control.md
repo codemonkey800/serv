@@ -356,7 +356,7 @@ allow = { anyone = "upload", alice = "all" }
 ### The drop box
 
 - **It works through the API only, for now.** Uploads go through `fs/upload`, and later `curl -T` ([#22](https://github.com/codemonkey800/serv/issues/22)). The browser UI can't use it: the folder page and `list` need `read`, so a visitor who opens `/drop/` gets a 401 and a login prompt. See [open question 11](#open-questions).
-- **It needs `--unsafe-open-write` on the default `0.0.0.0`.** It grants `anyone` a write operation ([startup checks](#startup-checks)).
+- **It needs `--unsafe-open-write` on the default addresses (`0.0.0.0` and `::`).** It grants `anyone` a write operation ([startup checks](#startup-checks)).
 - **It needs an IP address or `localhost` in the URL.** Write guard 4 applies to every anonymous write, so a drop box reached by hostname always fails ([write guards](#write-guards)).
 - **It still answers 409** when a name is taken, so an uploader without `read` can learn that a name exists. With `onConflict=rename` the answer is a numbered name instead, which tells the uploader the same thing.
 
