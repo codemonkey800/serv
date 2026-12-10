@@ -34,12 +34,13 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
         .await
         .unwrap_or_default();
     let c = &s.config;
-    let can = s.access.ops(&Caller::of(req.extensions()), Path::new(""));
+    let caller = Caller::of(req.extensions());
+    let can = s.access.ops(&caller, Path::new(""));
     let info = Info {
         version: env!("CARGO_PKG_VERSION"),
         root_name: root_name(&s.root.canon),
         can,
-        writable: can.any_write(),
+        writable: s.access.ops_anywhere(&caller).any_write(),
         auth: c.has_auth(),
         tls: c.tls,
         live_reload: c.live_reload,

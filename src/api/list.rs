@@ -129,6 +129,13 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
     }
 }
 
+/// The operations `caller` holds in `dir`, both as asked and at its real location.
+fn folder_ops(s: &AppState, caller: &Caller, dir: &Resolved) -> Ops {
+    let asked = dir.rel.trim_matches('/');
+    let real = s.root.rel_of(&dir.fs_path);
+    s.access.ops_at(caller, Path::new(asked), real)
+}
+
 /// The folder listing JSON for `dir`, shared with `GET /<dir>/` + `Accept: application/json`.
 pub async fn listing_json(
     s: &AppState,
@@ -143,7 +150,7 @@ pub async fn listing_json(
         hidden: include_hidden && s.config.dotfiles,
         follow_external_symlinks: s.config.follow_external_symlinks,
         dotfiles: s.config.dotfiles,
-        can: s.access.ops(caller, Path::new("")),
+        can: folder_ops(s, caller, dir),
         mimetypes: s.config.mimetypes.clone(),
     };
     // Serializing a big listing is real work too, so it stays on the blocking thread.
@@ -431,7 +438,7 @@ where
         hidden: include_hidden && s.config.dotfiles,
         follow_external_symlinks: s.config.follow_external_symlinks,
         dotfiles: s.config.dotfiles,
-        can: s.access.ops(caller, Path::new("")),
+        can: folder_ops(s, caller, dir),
         mimetypes: s.config.mimetypes.clone(),
     };
     let res = tokio::task::spawn_blocking(move || {

@@ -651,3 +651,118 @@ async fn signed_in_listing_shows_the_switches() {
     assert_eq!(body["can"], serde_json::json!(["read", "rename"]));
     assert_eq!(body["writable"], true);
 }
+
+// ---------- can: per-folder rules ----------
+
+use serv::access::Op;
+
+/// A server whose uploads are allowed only in `inbox` (with `inbox/sub`, `other` beside it).
+async fn inbox_only(f: impl FnOnce(&mut serv::config::Config)) -> common::TestServer {
+    common::spawn(|c| {
+        for d in ["inbox/sub", "other", "trash"] {
+            std::fs::create_dir_all(c.root.join(d)).unwrap();
+        }
+        c.allow_dirs.push((Op::Upload, "inbox".into()));
+        f(c);
+    })
+    .await
+}
+
+async fn assert_inbox_values(srv: &common::TestServer, auth: Option<(&str, &str)>) {
+    let get = |path: String| {
+        let mut req = srv.client.get(srv.at(&path));
+        if let Some((u, p)) = auth {
+            req = req.basic_auth(u, Some(p));
+        }
+        req
+    };
+    let read = serde_json::json!(["read"]);
+    let up = serde_json::json!(["read", "upload"]);
+    for (q, can) in [
+        ("", &read),
+        ("?path=/other/", &read),
+        ("?path=/inbox/", &up),
+        ("?path=/inbox/sub/", &up),
+    ] {
+        let body: Value = get(format!("/__serv/api/list{q}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(&body["can"], can, "{q}");
+        assert_eq!(body["writable"], *can != read, "{q}");
+    }
+    for (p, can) in [
+        ("/", &read),
+        ("/other/", &read),
+        ("/inbox/", &up),
+        ("/inbox/sub/", &up),
+    ] {
+        let body: Value = get(p.to_string())
+            .header("accept", "application/json")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(&body["can"], can, "{p}");
+        assert_eq!(body["writable"], *can != read, "{p}");
+    }
+    let info: Value = get("/__serv/api/info".into())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(info["can"], read);
+    assert_eq!(info["writable"], true);
+}
+
+#[tokio::test]
+async fn listing_can_is_per_folder() {
+    let srv = inbox_only(|_| {}).await;
+    assert_inbox_values(&srv, None).await;
+}
+
+#[tokio::test]
+async fn listing_can_is_per_folder_when_signed_in() {
+    let srv = inbox_only(|c| {
+        c.username = Some("u".into());
+        c.password = Some("p".into());
+    })
+    .await;
+    assert_inbox_values(&srv, Some(("u", "p"))).await;
+}
+
+#[tokio::test]
+async fn listing_can_stacks_a_bare_switch_and_a_folder() {
+    let srv = common::spawn(|c| {
+        std::fs::create_dir_all(c.root.join("trash")).unwrap();
+        c.allow_upload = true;
+        c.allow_dirs.push((Op::Delete, "trash".into()));
+    })
+    .await;
+    let (_, body) = list(&srv, "?path=/trash/").await;
+    assert_eq!(body["can"], serde_json::json!(["read", "upload", "delete"]));
+    let (_, body) = list(&srv, "").await;
+    assert_eq!(body["can"], serde_json::json!(["read", "upload"]));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn listing_can_checks_a_link_at_both_ends() {
+    let srv = inbox_only(|_| {}).await;
+    std::os::unix::fs::symlink(srv.path("other"), srv.path("inbox/out")).unwrap();
+    std::os::unix::fs::symlink(srv.path("inbox"), srv.path("other/in")).unwrap();
+    let read = serde_json::json!(["read"]);
+    let (_, body) = list(&srv, "?path=/inbox/out/").await;
+    assert_eq!(body["can"], read);
+    let (_, body) = list(&srv, "?path=/other/in/").await;
+    assert_eq!(body["can"], read);
+    let (_, body) = list(&srv, "?path=/inbox/").await;
+    assert_eq!(body["can"], serde_json::json!(["read", "upload"]));
+}
