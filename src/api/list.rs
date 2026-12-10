@@ -298,7 +298,8 @@ pub(crate) fn visible(
 }
 
 /// The root-relative form of a symlink's canonical target `canon`, or `None` when it must
-/// not be shown: it is outside the root, a part isn't valid UTF-8, or `names` excludes a part. Folders end in `/`; a link to the root itself is `/`.
+/// not be shown: it is outside the root, a part isn't valid UTF-8, or `names` excludes a
+/// part. Folders end in `/`; a link to the root itself is `/`.
 pub(crate) fn link_target(
     root: &Root,
     canon: &Path,

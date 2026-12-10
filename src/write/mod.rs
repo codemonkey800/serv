@@ -64,7 +64,7 @@ pub struct Ctx {
 }
 
 impl Ctx {
-    /// Parents resolve with the dotfile policy applied and the follow flag always off.
+    /// Parents resolve with the name filter applied and the follow flag always off.
     fn opts(&self) -> ResolveOpts {
         ResolveOpts {
             names: self.names.clone(),
