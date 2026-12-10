@@ -173,7 +173,7 @@ A request is checked twice: once against the path as asked, and once against whe
 | Path as asked | The decoded segments, checked before the filesystem is touched. |
 | Real location | The canonical path from `safe_path::resolve`, relative to the canonical root. This also covers case-insensitive filesystems, where `/PRIVATE` and `/private` are one folder. |
 | Symlink inside the root | The link's path and its target must both allow the operation. A link from a public folder into a private one doesn't open it. Delete and rename are the exception: they act on the link itself, so they are checked against the folder holding the link, not its target. |
-| Symlink leaving the root | With `--follow-external-symlinks`, only the link's path is checked. The target has no path inside the root. |
+| Symlink leaving the root | With `--follow-external-symlinks`, only the link's path is checked. The target has no path inside the root. A listing of such a folder reports only `read` in `can`, since writes there are refused. |
 | Missing path | Checked through its deepest existing ancestor, so a 404 never reveals what exists inside a folder the caller can't read. |
 | New entry | Checked against the canonical parent folder plus the new name. Writes never follow links out of the root, as today. |
 | Files opened in place of the one asked | `index.html`, the `-e` extension, a `.br` or `.gz` sibling, sidecar subtitles, the `--spa` file and `404.html` are each checked at their own real location. If that check fails, serv acts as if the file weren't there. |
@@ -279,10 +279,10 @@ Optional values need `=`, like `--cors`, so `serv --allow-upload inbox` serves `
 
 - **Empty `DIR`.** `--allow-upload=` (or `allow-upload = ""` in the file) stops serv, so an unset shell variable in `--allow-upload=$DIR` can't open uploads everywhere by accident.
 - **`DIR` of `/`.** `/`, `.` and `./` are the root, the same as the bare flag.
-- **Boolean words.** `=true`, `=1` and `=yes` are the bare flag, `=false` is off, as for every optional-value flag. A folder with such a name is written `./true`.
+- **Boolean words.** `=true`, `=1` and `=yes` are the bare flag, `=false` is off, as for every optional-value flag. A folder with such a name is written `./true`. The words are `true`, `t`, `yes`, `y`, `on` and `1` (on), and `false`, `f`, `no`, `n`, `off` and `0` (off), in any case. If an on word also names a folder in the served folder (`--allow-upload=yes` with a `yes` folder), serv stops at startup and points at `./yes`, rather than quietly allowing uploads everywhere.
 - **Two flags on one folder.** `--allow-upload=inbox --allow-delete=inbox` merge into one rule for `/inbox`.
 - **Plain text.** `DIR` isn't URL-encoded. `..`, and a Windows drive or `:` segment, stop serv.
-- **The folder must exist** and be a folder inside the root, and no component of `DIR` below the root can be a symlink. The rule is stored under the folder's canonical path.
+- **The folder must exist** and be a folder inside the root, read from the served folder: `/tmp/site/inbox` means `<root>/tmp/site/inbox`, and the error for a missing folder names the path it looked up, and no component of `DIR` below the root can be a symlink. The rule is stored under the folder's canonical path.
 
 ### How flags become rules
 
@@ -431,7 +431,7 @@ The four guards in [`api.md`](api.md) stay, in the same order, with two changes.
 
 | File | Change |
 | --- | --- |
-| `src/access/mod.rs` (new) | `Op` as a bit set, `Caller` (anonymous or a user), `Rule`, `Access`. `Access::rule_for(rel)` finds the closest rule, and `ops(caller, rel)` and `can(caller, rel, op)` read it. `ops_at(caller, asked, real)` is what both path checks allow, `ops_anywhere(caller)` is what the caller holds in any rule, and `has_rule_within(rel)` backs the pinned-folder check. `Access::from_flags` builds the rules from the flags, and `parse_dir` reads a `DIR`. Config rules come with #16. Unit tests for every row of the flag tables above. |
+| `src/access/mod.rs` (new) | `Op` as a bit set, `Caller` (anonymous or a user), `Rule`, `Access`. `Access::rule_for(rel)` finds the closest rule, and `ops(caller, rel)` and `can(caller, rel, op)` read it. `ops_at(caller, asked, real)` is what both path checks allow, `ops_anywhere(caller)` is what the caller holds in any rule, and `has_rule_within(rel)` backs the pinned-folder check, which also compares the entry with each rule folder and its ancestors by file identity, so a wrong-case name on a case-insensitive filesystem can't slip past it. `Access::from_flags` builds the rules from the flags, and `parse_dir` reads a `DIR`. Config rules come with #16. Unit tests for every row of the flag tables above. |
 | `src/config.rs` | Users, the new flags, and the startup checks. `has_auth()` becomes "any user is defined". |
 | `src/layers/mod.rs` | The auth layer checks every user, applies the gate, and puts the `Caller` in the request extensions. The log layer is outermost and prints before the auth layer runs, so it can't read those. The auth layer also records the caller in a response extension, and the log line is written after the inner layers return. |
 | `src/state.rs` | `AppState` holds `Arc<Access>`, built once the root is canonical. |
@@ -442,7 +442,7 @@ The four guards in [`api.md`](api.md) stay, in the same order, with two changes.
 | `src/search/mod.rs` | The search and size filters. `build_index` records each link's real location, so the filter can run at query time. |
 | `src/livereload/mod.rs` | The per-subscriber filter. `classify` keeps only the last path of a debounced batch, so the change must carry the whole batch. |
 | `src/write/mod.rs`, `src/api/fs.rs` | Per-operation checks, the pinned-folder rule, and `overwrite=1` falling back to no-replace without `delete`. Done in #14 and #15. `Ctx` in `src/write/mod.rs` holds the `Access` and the `Caller` and runs both path checks for each route. |
-| `src/banner.rs` | Its write and auth warnings assume one `--write` switch and one login. It prints the effective rule table at startup instead. #15 adds one write line per folder named by a flag, as written (it doesn't touch the disk), and the "No auth is set" line shows when any write flag is on. The full rule table is #16. |
+| `src/banner.rs` | Its write and auth warnings assume one `--write` switch and one login. It prints the effective rule table at startup instead. #15 adds one write line per folder named by a flag, as written (it doesn't touch the disk), listing what the folder allows with the bare switches and the folders above it added in; a `DIR` of `.` or `/` is the plain line, and the "No auth is set" line shows when any write flag is on. The full rule table is #16. |
 | `web/src` | `can` drives the write buttons. A "Sign in" link and the signed-in name in the header. |
 | `web/src/api/types.ts` | `user` and `signIn` on `info`, `can` on the listing, and a `parent` that can be `null` below the root. |
 | `docs/api.md` | The new fields, the wider meaning of the error codes, guards 1 and 4, the listing and search filters, and `overwrite=1` without `delete`. |

@@ -32,8 +32,11 @@ impl Root {
 /// Why a folder named by `--allow-*=DIR` can't hold a rule.
 #[derive(Debug, thiserror::Error)]
 pub enum RuleFolderError {
-    #[error("the folder {0} does not exist")]
-    Missing(String),
+    #[error(
+        "the folder {0} does not exist: a folder is relative to the served folder, so \
+         {1} was looked up"
+    )]
+    Missing(String, String),
     #[error("{0} is not a folder")]
     NotFolder(String),
     #[error("the folder {0} goes through a symlink; name the real folder instead")]
@@ -61,7 +64,10 @@ pub fn rule_folder(root: &Root, rel: &Path) -> Result<PathBuf, RuleFolderError> 
         let meta = match fs::symlink_metadata(&cur) {
             Ok(m) => m,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Err(RuleFolderError::Missing(shown));
+                return Err(RuleFolderError::Missing(
+                    shown,
+                    root.canon.join(rel).display().to_string(),
+                ));
             }
             Err(e) => return Err(RuleFolderError::Io(shown, e)),
         };

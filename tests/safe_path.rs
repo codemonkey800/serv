@@ -420,11 +420,11 @@ fn rule_folder_outcomes() {
     );
     assert!(matches!(
         rule_folder(&root, Path::new("nope")),
-        Err(RuleFolderError::Missing(_))
+        Err(RuleFolderError::Missing(..))
     ));
     assert!(matches!(
         rule_folder(&root, Path::new("a/nope/b")),
-        Err(RuleFolderError::Missing(_))
+        Err(RuleFolderError::Missing(..))
     ));
     assert!(matches!(
         rule_folder(&root, Path::new("f.txt")),

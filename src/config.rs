@@ -108,6 +108,9 @@ pub struct Config {
     /// The `--allow-*=DIR` forms, as written: the operation and the folder, relative to the
     /// served root. `access` checks them against the disk.
     pub allow_dirs: Vec<(Op, String)>,
+    /// The `--allow-*=WORD` values that read as the bare flag (`true`, `yes`, `1`, ...), as
+    /// written. `access` refuses one that also names a folder in the root.
+    pub allow_words: Vec<(Op, String)>,
     /// `--webdav`: serve the root read-only over WebDAV at `/dav/`.
     pub webdav: bool,
     pub unsafe_open_write: bool,
@@ -154,6 +157,7 @@ impl Config {
         };
         let mut allow_bools = [false; 4];
         let mut allow_dirs = Vec::new();
+        let mut allow_words = Vec::new();
         for (i, (value, op)) in [
             (cli.allow_upload, Op::Upload),
             (cli.allow_mkdir, Op::Mkdir),
@@ -166,7 +170,12 @@ impl Config {
             match value {
                 None => {}
                 Some(v) => match boolish(&v) {
-                    Some(on) => allow_bools[i] = on,
+                    Some(on) => {
+                        allow_bools[i] = on;
+                        if on {
+                            allow_words.push((op, v));
+                        }
+                    }
                     None => allow_dirs.push((op, v)),
                 },
             }
@@ -211,6 +220,7 @@ impl Config {
             allow_rename: allow_bools[2],
             allow_delete: allow_bools[3],
             allow_dirs,
+            allow_words,
             webdav: cli.webdav,
             unsafe_open_write: cli.unsafe_open_write,
             max_upload: cli.max_upload,
@@ -266,6 +276,7 @@ impl Config {
             allow_rename: false,
             allow_delete: false,
             allow_dirs: Vec::new(),
+            allow_words: Vec::new(),
             webdav: false,
             unsafe_open_write: false,
             max_upload: None,
@@ -465,6 +476,7 @@ impl Config {
     /// folder that is missing, not a folder, behind a symlink or outside the root is an error
     /// that names the flag (or the config file's key) it came from.
     pub fn access(&self) -> Result<Access> {
+        self.check_boolean_words()?;
         let mut folders: Vec<(PathBuf, Ops)> = Vec::new();
         if !self.allow_dirs.is_empty() {
             let root = Root::new(&self.root)
@@ -488,6 +500,27 @@ impl Config {
             &folders,
             self.has_auth(),
         ))
+    }
+
+    /// Refuses a `--allow-*=WORD` that reads as the bare flag (`true`, `yes`, `1`, ...) while a
+    /// folder of that name exists in the root: it would silently turn the operation on
+    /// everywhere. The message points at `./WORD`, which names the folder.
+    fn check_boolean_words(&self) -> Result<()> {
+        for (op, word) in &self.allow_words {
+            if !self.root.join(word).is_dir() {
+                continue;
+            }
+            let flag = format!("--allow-{op}");
+            let source = self.named(
+                &format!("allow_{op}"),
+                &format!("{flag} (or SERV_ALLOW_{})", op.to_string().to_uppercase()),
+            );
+            bail!(
+                "{source}: {word:?} reads as the bare {flag} (the whole share), but the served \
+                 folder has a folder named {word:?}; write {flag}=./{word} to limit {op} to that folder"
+            );
+        }
+        Ok(())
     }
 
     /// The write flags that were given, for messages: `--write`, or the `--allow-*` flags joined.

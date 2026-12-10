@@ -251,7 +251,7 @@ To allow only some of that, use `--allow-upload`, `--allow-mkdir`, `--allow-rena
 serv -a 127.0.0.1 --allow-upload ~/inbox
 ```
 
-To limit a switch to one folder, give it the folder with `=`: `--allow-upload=inbox` lets callers upload under `/inbox` and nowhere else. The rest of the share stays read-only, and a write outside the folder gets 403 `forbidden`, with a message like `upload is not allowed in /`. The folder is relative to the served folder, and the switch must be written with `=`, because `--allow-upload inbox` serves `inbox` with uploads allowed everywhere. Switches can differ by folder:
+To limit a switch to one folder, give it the folder with `=`: `--allow-upload=inbox` lets callers upload under `/inbox` and nowhere else. The rest of the share stays read-only, and a write outside the folder gets 403 `forbidden`, with a message like `upload is not allowed in /`. The folder is relative to the served folder (an absolute path is not read from the disk's root), and the switch must be written with `=`, because `--allow-upload inbox` serves `inbox` with uploads allowed everywhere. Switches can differ by folder:
 
 ```sh
 serv -a 127.0.0.1 --allow-upload --allow-delete=trash ~/share   # upload anywhere, delete only under /trash
@@ -458,7 +458,7 @@ Every flag except `-v`, `-h` and `--hash-password` also reads a variable. The na
 | `--auth` | One `USER:PASS` per line | `SERV_AUTH=$'alice:pw1\nbob:pw2'` |
 | `--address` | Comma-separated | `SERV_ADDRESS=127.0.0.1,::1` |
 
-- **Booleans.** `true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off`, `y`, `n`, `t` and `f`, in any case. Anything else stops serv with an error.
+- **Booleans.** `true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off`, `y`, `n`, `t` and `f`, in any case. Anything else stops serv with an error. For an `--allow-*` switch, a value like `yes` or `1` is the boolean, so a folder with such a name is written `./yes`; serv stops at startup if the folder exists and the plain word was used.
 - **Empty is unset.** `SERV_PORT=` is the same as no variable at all. The one exception is `SERV_USERNAME`, `SERV_PASSWORD` and `SERV_AUTH`: when one is set but empty (and its flag isn't given), serv stops with an error instead of starting without auth. Unset it or give it a value.
 - **Precedence.** A flag beats its variable, a variable beats the [config file](#config-file), and the file beats the default. The exception is a switch: one turned on by its variable can't be turned off from the command line, because `--write=false` is rejected. Unset the variable instead. Optional-value flags (which now include the four `--allow-*` switches), `-d` and `-i` can be turned off with `=false`, so `--allow-upload=false` turns off a variable's `SERV_ALLOW_UPLOAD=inbox`.
 - **Kubernetes and Docker links.** `SERV_PORT` collides with the variables Kubernetes and Docker links inject for a service. A Service named `serv` sets `SERV_PORT=tcp://10.0.0.1:80`, which isn't a port. Name the Service something other than `serv`, or set `enableServiceLinks: false` on the pod.

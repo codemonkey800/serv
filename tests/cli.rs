@@ -1743,6 +1743,35 @@ mod allow_switches {
     }
 
     #[test]
+    fn a_boolean_word_that_names_a_folder_stops_serv() {
+        let root = site();
+        for word in ["true", "t", "y", "yes", "on", "1"] {
+            std::fs::create_dir(root.path().join(word)).unwrap();
+            let c = with_root(&root, &[&format!("--allow-upload={word}")]);
+            let msg = c.validate().unwrap_err().to_string();
+            assert!(
+                msg.contains(&format!("--allow-upload=./{word}")),
+                "{word}: {msg}"
+            );
+            assert!(msg.contains("--allow-upload"), "{word}: {msg}");
+            // The dot form names the folder, and goes through.
+            let c = with_root(&root, &[&format!("--allow-upload=./{word}")]);
+            c.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_boolean_word_without_such_a_folder_is_the_bare_flag() {
+        let root = site();
+        // `off` and `false` read as off, even with a folder of that name.
+        std::fs::create_dir(root.path().join("false")).unwrap();
+        for word in ["true", "yes", "1", "false"] {
+            let c = with_root(&root, &[&format!("--allow-delete={word}")]);
+            c.validate().unwrap();
+        }
+    }
+
+    #[test]
     fn access_gives_a_folder_its_own_rule() {
         let root = site();
         let anon = Caller::Anonymous;
@@ -1833,6 +1862,21 @@ mod allow_switches {
                 assert!(e.contains(why), "{flag}={dir}: {e}");
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_absolute_folder_is_read_from_the_served_folder() {
+        let root = site();
+        let inbox = root.path().join("inbox");
+        // The absolute path of an existing folder isn't found below the root, and the message
+        // says what was looked up and that a folder is relative to the served folder.
+        let c = with_root(&root, &[&format!("--allow-upload={}", inbox.display())]);
+        let e = err_of(&c);
+        assert!(e.contains("does not exist"), "{e}");
+        assert!(e.contains("relative to the served folder"), "{e}");
+        let looked_up = root.path().join(inbox.strip_prefix("/").unwrap());
+        assert!(e.contains(&looked_up.display().to_string()), "{e}");
     }
 
     #[cfg(unix)]
