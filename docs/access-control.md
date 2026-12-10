@@ -1,6 +1,6 @@
 # Design: access control
 
-Status: partly built. [#11](https://github.com/codemonkey800/serv/issues/11) and [#33](https://github.com/codemonkey800/serv/issues/33) are done: `--auth`, `Caller`, the all-users check, the name in the request log, and the config file with its `[[user]]` list. [#12](https://github.com/codemonkey800/serv/issues/12) is done: `sha256:` and `sha512:` hashed passwords, compared as fixed-length digests, and `--hash-password`. [#14](https://github.com/codemonkey800/serv/issues/14) is done: `Op`, the four `--allow-*` switches, a check per operation on each write route, and `can` in the listing and `info`. The `=DIR` form is [#15](https://github.com/codemonkey800/serv/issues/15). The rest is still proposed. This is the design asked for in [#4](https://github.com/codemonkey800/serv/issues/4). The access-control issues ([#11](https://github.com/codemonkey800/serv/issues/11) to [#16](https://github.com/codemonkey800/serv/issues/16)) implement it.
+Status: partly built. [#11](https://github.com/codemonkey800/serv/issues/11) and [#33](https://github.com/codemonkey800/serv/issues/33) are done: `--auth`, `Caller`, the all-users check, the name in the request log, and the config file with its `[[user]]` list. [#12](https://github.com/codemonkey800/serv/issues/12) is done: `sha256:` and `sha512:` hashed passwords, compared as fixed-length digests, and `--hash-password`. [#14](https://github.com/codemonkey800/serv/issues/14) is done: `Op`, the four `--allow-*` switches, a check per operation on each write route, and `can` in the listing and `info`. [#15](https://github.com/codemonkey800/serv/issues/15) is done: the `=DIR` form of the four switches, rule lookup (the closest rule wins), both path checks for writes, and pinned folders. The rest is still proposed. This is the design asked for in [#4](https://github.com/codemonkey800/serv/issues/4). The access-control issues ([#11](https://github.com/codemonkey800/serv/issues/11) to [#16](https://github.com/codemonkey800/serv/issues/16)) implement it.
 
 serv has several logins, all with the same rights, and one `--write` switch today. This design replaces both with a single model: **rules** that say **who** may do **which operations** under **which folder**. Existing commands keep their current behavior, with two small exceptions listed under [Existing commands](#existing-commands).
 
@@ -277,6 +277,13 @@ Flags cover one shape: every user has the same rights, visitors may get read acc
 
 Optional values need `=`, like `--cors`, so `serv --allow-upload inbox` serves `inbox`. `DIR` is relative to the served root.
 
+- **Empty `DIR`.** `--allow-upload=` (or `allow-upload = ""` in the file) stops serv, so an unset shell variable in `--allow-upload=$DIR` can't open uploads everywhere by accident.
+- **`DIR` of `/`.** `/`, `.` and `./` are the root, the same as the bare flag.
+- **Boolean words.** `=true`, `=1` and `=yes` are the bare flag, `=false` is off, as for every optional-value flag. A folder with such a name is written `./true`.
+- **Two flags on one folder.** `--allow-upload=inbox --allow-delete=inbox` merge into one rule for `/inbox`.
+- **Plain text.** `DIR` isn't URL-encoded. `..`, and a Windows drive or `:` segment, stop serv.
+- **The folder must exist** and be a folder inside the root, and no component of `DIR` below the root can be a symlink. The rule is stored under the folder's canonical path.
+
 ### How flags become rules
 
 The flags grant to a **default group**: `anyone` when no users are defined, `users` when at least one is.
@@ -424,18 +431,18 @@ The four guards in [`api.md`](api.md) stay, in the same order, with two changes.
 
 | File | Change |
 | --- | --- |
-| `src/access/mod.rs` (new) | `Op` as a bit set, `Caller` (anonymous or a user), `Rule`, `Access`. `Access::can(caller, rel, op)` and `Access::rules_under(rel)`. Building rules from flags and config. Unit tests for every row of the flag tables above. |
+| `src/access/mod.rs` (new) | `Op` as a bit set, `Caller` (anonymous or a user), `Rule`, `Access`. `Access::rule_for(rel)` finds the closest rule, and `ops(caller, rel)` and `can(caller, rel, op)` read it. `ops_at(caller, asked, real)` is what both path checks allow, `ops_anywhere(caller)` is what the caller holds in any rule, and `has_rule_within(rel)` backs the pinned-folder check. `Access::from_flags` builds the rules from the flags, and `parse_dir` reads a `DIR`. Config rules come with #16. Unit tests for every row of the flag tables above. |
 | `src/config.rs` | Users, the new flags, and the startup checks. `has_auth()` becomes "any user is defined". |
 | `src/layers/mod.rs` | The auth layer checks every user, applies the gate, and puts the `Caller` in the request extensions. The log layer is outermost and prints before the auth layer runs, so it can't read those. The auth layer also records the caller in a response extension, and the log line is written after the inner layers return. |
 | `src/state.rs` | `AppState` holds `Arc<Access>`, built once the root is canonical. |
-| `src/safe_path.rs` | `Resolved` gains the canonical root-relative path, `None` when the target is outside the root. The not-found result carries the deepest existing ancestor's canonical root-relative path. |
-| `src/api/mod.rs` | One `authorize(state, caller, target, op)` helper that runs both path checks and builds the 401 or 403. `target` is a `Resolved` or a not-found result, so a missing path is checked through its ancestor. The `/__serv?login` route. |
+| `src/safe_path.rs` | #15 added `rule_folder` (the startup check for a `DIR`), `Root::rel_of` (a canonical path made root-relative), `asked` (a request path as root-relative segments, with no disk access) and `real_of_new` (the real location of a path that may not exist yet, through its deepest existing ancestor). `Resolved` itself is unchanged: #16 gives it the canonical root-relative path, `None` when the target is outside the root, and the not-found result the deepest existing ancestor's. |
+| `src/api/mod.rs` | `denied(op, folder)` builds the 403 `forbidden` of a write refused by a folder rule (#15). #16 replaces it with one `authorize(state, caller, target, op)` helper that runs both path checks and builds the 401 or 403. `target` is a `Resolved` or a not-found result, so a missing path is checked through its ancestor. The `/__serv?login` route. |
 | `src/api/*.rs`, `src/files/mod.rs`, `src/fallback.rs` | Each handler calls `authorize` with its row from the table above. Every file opened in place of the one asked gets its own check. `pick_sibling` canonicalizes a `.br` or `.gz` sibling itself, without `safe_path::resolve`, so it needs one too. |
 | `src/api/list.rs`, `src/archive/download.rs` | The read filters, at the real location. The download walker tracks the canonical base of each link it follows. |
 | `src/search/mod.rs` | The search and size filters. `build_index` records each link's real location, so the filter can run at query time. |
 | `src/livereload/mod.rs` | The per-subscriber filter. `classify` keeps only the last path of a debounced batch, so the change must carry the whole batch. |
-| `src/write/mod.rs`, `src/api/fs.rs` | Per-operation checks, the pinned-folder rule, and `overwrite=1` falling back to no-replace without `delete`. |
-| `src/banner.rs` | Its write and auth warnings assume one `--write` switch and one login. It prints the effective rule table at startup instead. |
+| `src/write/mod.rs`, `src/api/fs.rs` | Per-operation checks, the pinned-folder rule, and `overwrite=1` falling back to no-replace without `delete`. Done in #14 and #15. `Ctx` in `src/write/mod.rs` holds the `Access` and the `Caller` and runs both path checks for each route. |
+| `src/banner.rs` | Its write and auth warnings assume one `--write` switch and one login. It prints the effective rule table at startup instead. #15 adds one write line per folder named by a flag, as written (it doesn't touch the disk), and the "No auth is set" line shows when any write flag is on. The full rule table is #16. |
 | `web/src` | `can` drives the write buttons. A "Sign in" link and the signed-in name in the header. |
 | `web/src/api/types.ts` | `user` and `signIn` on `info`, `can` on the listing, and a `parent` that can be `null` below the root. |
 | `docs/api.md` | The new fields, the wider meaning of the error codes, guards 1 and 4, the listing and search filters, and `overwrite=1` without `delete`. |
@@ -452,7 +459,7 @@ Rule lookup is a scan over a handful of rules, longest first. No trie is needed.
 | [#12](https://github.com/codemonkey800/serv/issues/12) Hashed passwords | How a password is verified, and `--hash-password`. Done. | The model doesn't care. |
 | [#13](https://github.com/codemonkey800/serv/issues/13) Auth file | One more source of users. | |
 | [#14](https://github.com/codemonkey800/serv/issues/14) Write switches | `Op`, `--allow-*`, per-operation checks, `can` in the listing. | More than one rule. |
-| [#15](https://github.com/codemonkey800/serv/issues/15) Subfolder limit | `=DIR`, rule lookup, both path checks for writes, and pinned folders. | Read filters. Flags alone can't make `read` differ between folders until `--anonymous=DIR`. |
+| [#15](https://github.com/codemonkey800/serv/issues/15) Subfolder limit | `=DIR`, rule lookup, both path checks for writes, and pinned folders. Done. | Read filters. Flags alone can't make `read` differ between folders until `--anonymous=DIR`. |
 | [#16](https://github.com/codemonkey800/serv/issues/16) Per-folder rules | `--anonymous`, the gate, the sign-in URL and UI, every read filter, the config `access` key and its startup checks. [Open question 12](#open-questions) is decided before it ships. | |
 | [#33](https://github.com/codemonkey800/serv/issues/33) Config file | Loading the file, and the `user` key. Done. | |
 

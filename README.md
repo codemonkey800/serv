@@ -43,7 +43,7 @@ serv is a Rust alternative to NPM's [`http-server`](https://github.com/http-part
 - **A real file browser.** List and grid views with thumbnails, sorting and filters, the folder's README underneath, and folder downloads as zip, tar or tar.gz, or as a `curl` or `wget` command to copy. It stays smooth past 10,000 entries. curl, lynx and `wget -r` get plain listings.
 - **Viewers for most file types.** Images, video, audio, PDF, Markdown, code, CSV, JSON, fonts, zip archives and HTML, each with a SHA-256 checksum button.
 - **Fuzzy search.** Press `/` to search the folder you're in, or everything under the root.
-- **Write mode.** Uploads, new folders, rename and delete with one flag, or one switch each, guarded by safety checks. An upload whose name is taken can keep both files.
+- **Write mode.** Uploads, new folders, rename and delete with one flag, or one switch each, which can be limited to one folder. Guarded by safety checks. An upload whose name is taken can keep both files.
 - **Read-only WebDAV.** `--webdav` mounts the folder in Finder, Windows, rclone or davfs2.
 - **Ready for a server.** A TOML config file, a hardened systemd unit in the Linux packages, a health check endpoint, and `--path-prefix /files` to run behind a reverse proxy.
 - **Still a full static server.** IPv4 and IPv6 out of the box, SPA mode, proxy fallback, live reload, compression, CORS, HTTPS and multiple logins with hashed passwords.
@@ -251,6 +251,14 @@ To allow only some of that, use `--allow-upload`, `--allow-mkdir`, `--allow-rena
 serv -a 127.0.0.1 --allow-upload ~/inbox
 ```
 
+To limit a switch to one folder, give it the folder with `=`: `--allow-upload=inbox` lets callers upload under `/inbox` and nowhere else. The rest of the share stays read-only, and a write outside the folder gets 403 `forbidden`, with a message like `upload is not allowed in /`. The folder is relative to the served folder, and the switch must be written with `=`, because `--allow-upload inbox` serves `inbox` with uploads allowed everywhere. Switches can differ by folder:
+
+```sh
+serv -a 127.0.0.1 --allow-upload --allow-delete=trash ~/share   # upload anywhere, delete only under /trash
+```
+
+The folder must exist when serv starts, and neither it nor any folder on the way to it can be a symlink. A folder named by a switch, and every folder above it, can't be renamed or deleted through serv by anyone, because that would change which folder the rule covers. A switch with a folder never lets a write through a symlink that leads out of the folder. Rename and delete of a symlink itself are judged by the folder that holds it. `--write` has no folder form.
+
 The browser hides the actions that aren't allowed, and the server refuses them with 403. Uploading into folders that don't exist yet also needs `--allow-mkdir`, and replacing an existing file also needs `--allow-delete`. Keeping both files when a name is taken needs only `--allow-upload`. Every safety check below applies to each switch.
 
 Write mode is built to be safe by default:
@@ -287,7 +295,7 @@ serv --auth alice:sha256:<hex> ~/share
 - **`[[user]]` entries** in a [config file](#config-file) add more users. They combine with the flags.
 - **Hashed passwords.** Anywhere a password is accepted, you can give its SHA-256 or SHA-512 hash instead, as `sha256:<hex>` or `sha512:<hex>`, so the password itself stays out of the shell history, the process list and the config file. It works in `--auth`, `SERV_AUTH`, `--password`, `SERV_PASSWORD`, the `auth` and `password` config keys and `[[user]]` entries. The hex can be upper or lower case, and so can the scheme name. `serv --hash-password` makes one: it asks for the password twice without showing it, then prints `sha256:<hex>`. `--hash-password=sha512` prints a SHA-512 hash. The scheme name is case-insensitive. When stdin is not a terminal, serv reads it to its end instead, which is how you script it. Nothing is hidden then, and the input is one line (one trailing newline is allowed). An empty password, a second line or input that isn't UTF-8 is an error. So is a control character, such as a tab, in either mode. `--hash-password` ignores the `SERV_*` variables. To hash by hand, use `printf %s 'pw' | sha256sum | cut -d' ' -f1` (or `sha512sum`) and put `sha256:` (or `sha512:`) in front. Use `printf`, not `echo`: `echo` adds a newline, and the hash of `pw\n` is a different hash.
 - **A password that starts with `sha256:` or `sha512:` is always a hash.** If what follows isn't exactly 64 (or 128) hex characters, serv refuses to start rather than treat the text as a password. This is a change: such a password used to work as plain text. If your real password starts that way, give its hash instead. A hash can stand for any password.
-- **Same rights for everyone.** Every user can do what any other can. There are no per-user or per-folder permissions yet.
+- **Same rights for everyone.** Every user can do what any other can. There are no per-user permissions yet. A write switch can be limited to a folder with `--allow-upload=DIR`, and the limit holds for every user.
 - **Username rules.** A name can't be empty, can't contain `:` or control characters (a newline, say), can't be `anyone` or `users`, can't be `sha256` or `sha512` in any case (so `--auth sha256:<hex>` with the `USER:` part left out is refused, not read as the user `sha256`), and can only be defined once. Reserved names are case-sensitive, so `Anyone` is allowed. serv checks them at startup and exits with an error that names the user, never the password.
 - **Reserved names.** `--username anyone` and `--username users` used to work. They now stop serv, because later releases use those names for groups of callers.
 - **Without a login.** When no user is defined, serv ignores the `Authorization` header.
@@ -418,10 +426,10 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `--mimetypes <FILE>`              | Extra MIME mappings in Apache `.types` format | `SERV_MIMETYPES` |
 | `--live-reload`                   | Reload open pages when files change | `SERV_LIVE_RELOAD` |
 | `--write`                         | Write mode: all of upload, new folder, rename, delete | `SERV_WRITE` |
-| `--allow-upload`                  | Allow uploading new files. Replacing one also needs `--allow-delete` | `SERV_ALLOW_UPLOAD` |
-| `--allow-mkdir`                   | Allow new folders, including the ones an upload creates | `SERV_ALLOW_MKDIR` |
-| `--allow-rename`                  | Allow renaming files and folders | `SERV_ALLOW_RENAME` |
-| `--allow-delete`                  | Allow deleting files and folders | `SERV_ALLOW_DELETE` |
+| `--allow-upload[=DIR]`            | Allow uploading new files, everywhere or only under `DIR`. Replacing one also needs `--allow-delete` | `SERV_ALLOW_UPLOAD` |
+| `--allow-mkdir[=DIR]`             | Allow new folders, including the ones an upload creates, everywhere or only under `DIR` | `SERV_ALLOW_MKDIR` |
+| `--allow-rename[=DIR]`            | Allow renaming files and folders, everywhere or only under `DIR` | `SERV_ALLOW_RENAME` |
+| `--allow-delete[=DIR]`            | Allow deleting files and folders, everywhere or only under `DIR` | `SERV_ALLOW_DELETE` |
 | `--webdav`                        | Serve the folder over read-only WebDAV at `/dav/` | `SERV_WEBDAV` |
 | `--path-prefix <PREFIX>`          | Serve everything under this URL prefix, like `/files` | `SERV_PATH_PREFIX` |
 | `--unsafe-open-write`             | Allow `--write` or any `--allow-*` flag on a non-loopback address without auth | `SERV_UNSAFE_OPEN_WRITE` |
@@ -446,13 +454,13 @@ Every flag except `-v`, `-h` and `--hash-password` also reads a variable. The na
 | Value flag | The value, as written after the flag | `SERV_PORT=3000` |
 | Switch | A boolean. `true` turns it on, `false` is the same as unset | `SERV_WRITE=1` |
 | `-d` and `-i` | A boolean | `SERV_SHOW_DIR=false` |
-| Optional value | A boolean, or the value. `true` is the bare flag | `SERV_SPA=true`, `SERV_SPA=app.html` |
+| Optional value | A boolean, or the value. `true` is the bare flag | `SERV_SPA=true`, `SERV_SPA=app.html`, `SERV_ALLOW_UPLOAD=inbox` |
 | `--auth` | One `USER:PASS` per line | `SERV_AUTH=$'alice:pw1\nbob:pw2'` |
 | `--address` | Comma-separated | `SERV_ADDRESS=127.0.0.1,::1` |
 
 - **Booleans.** `true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off`, `y`, `n`, `t` and `f`, in any case. Anything else stops serv with an error.
 - **Empty is unset.** `SERV_PORT=` is the same as no variable at all. The one exception is `SERV_USERNAME`, `SERV_PASSWORD` and `SERV_AUTH`: when one is set but empty (and its flag isn't given), serv stops with an error instead of starting without auth. Unset it or give it a value.
-- **Precedence.** A flag beats its variable, a variable beats the [config file](#config-file), and the file beats the default. The exception is a switch: one turned on by its variable can't be turned off from the command line, because `--write=false` is rejected. Unset the variable instead. Optional-value flags, `-d` and `-i` can be turned off with `=false`.
+- **Precedence.** A flag beats its variable, a variable beats the [config file](#config-file), and the file beats the default. The exception is a switch: one turned on by its variable can't be turned off from the command line, because `--write=false` is rejected. Unset the variable instead. Optional-value flags (which now include the four `--allow-*` switches), `-d` and `-i` can be turned off with `=false`, so `--allow-upload=false` turns off a variable's `SERV_ALLOW_UPLOAD=inbox`.
 - **Kubernetes and Docker links.** `SERV_PORT` collides with the variables Kubernetes and Docker links inject for a service. A Service named `serv` sets `SERV_PORT=tcp://10.0.0.1:80`, which isn't a port. Name the Service something other than `serv`, or set `enableServiceLinks: false` on the pod.
 - **Optional values and `=`.** The boolean rule holds on the command line too, so `--spa=true` is the same as a bare `--spa`.
 - **Help.** `serv --help` lists the variable of every flag as `[env: SERV_…]`. It never prints their values.
@@ -486,9 +494,9 @@ The key is the flag's name without the dashes in front, so `--no-dotfiles` is `n
 
 | Kind | TOML value | Example |
 | ---- | ---------- | ------- |
-| Switch, `show-dir`, `index` | A boolean | `write = true`, `allow-upload = true` |
+| Switch, `show-dir`, `index` | A boolean | `write = true` |
 | `port`, `cache` | An integer | `port = 3000` |
-| Optional value (`cors`, `open`, `spa`, `robots`) | A boolean, or a string. `true` is the bare flag | `spa = "app.html"` |
+| Optional value (`cors`, `open`, `spa`, `robots`, `allow-upload`, `allow-mkdir`, `allow-rename`, `allow-delete`) | A boolean, or a string. `true` is the bare flag | `spa = "app.html"`, `allow-upload = "inbox"` |
 | `max-upload` | An integer (bytes), or a string | `max-upload = "500M"` |
 | Everything else | A string | `path-prefix = "/files"` |
 | `address` | A string, or a list of strings | `address = ["127.0.0.1", "::1"]` |
@@ -496,7 +504,7 @@ The key is the flag's name without the dashes in front, so `--no-dotfiles` is `n
 
 - **Precedence.** A flag beats its variable, a variable beats the file, and the file beats the default. A switch the file turns on can be turned off with its variable (`SERV_WRITE=false`), but not from the command line.
 - **Only `--config` or `SERV_CONFIG` loads a file.** serv never looks for `serv.toml` on its own.
-- **Relative paths** in the file (`path`, `cert`, `key`, `mimetypes`, `cache-dir`) are relative to the file's folder, not to where you start serv. `~` isn't expanded.
+- **Relative paths** in the file (`path`, `cert`, `key`, `mimetypes`, `cache-dir`) are relative to the file's folder, not to where you start serv. `~` isn't expanded. The folder in `allow-upload = "inbox"` and its three siblings is the exception: it is relative to the served folder, as `--allow-upload=inbox` is.
 - **Mistakes stop serv.** An unknown key, a wrong type or a syntax error is an error with the file, line and column. It never prints the line itself or a password.
 - **Put top-level keys before the first `[[user]]`.** TOML reads a key after a `[[user]]` header as part of that user, so serv refuses it.
 - **Passwords can be hashes.** A `password` or `auth` value can be a `sha256:` or `sha512:` [hash](#logins), as `bob` is above. Hashed or not, treat the file as a secret: keep it out of version control and out of the served folder. serv refuses to start when a file with `[[user]]`, `auth` or `password` is inside the folder it serves, even if a flag overrides those keys. Move the file out, or give the passwords with `SERV_AUTH`. A file without passwords can sit in the folder, but it is served like any other file, so `/serv.toml` is downloadable.
@@ -629,7 +637,7 @@ serv is built for your own machine and your local network. Keep these in mind be
 
 - **It listens on every interface by default.** The default addresses are `0.0.0.0` and `::`, every interface over IPv4 and IPv6, so anyone on your network can browse the folder. A machine with a global IPv6 address and no inbound IPv6 firewall may also be reachable from the internet. `-a 0.0.0.0` gives IPv4 only; `-a 127.0.0.1` keeps it local.
 - **It isn't hardened for the public internet.** If you expose it, put it behind a reverse proxy with TLS and turn on basic auth. To serve it at a subpath, see [Behind a reverse proxy](#behind-a-reverse-proxy).
-- **Every login has the same rights.** You can add several users, but there are no per-user or per-folder permissions yet.
+- **Every login has the same rights.** You can add several users, but there are no per-user permissions yet. A write switch can be limited to a folder (`--allow-upload=inbox`), and that limit applies to every login.
 - **A password given as a flag is visible in the process list.** `--auth` and `--password` show up in `ps` for anyone on the machine. Prefer `SERV_AUTH` or `SERV_PASSWORD` where you can, or give a [hash](#logins) instead of the password.
 - **A hash keeps the password out of sight, not out of reach.** With `sha256:` or `sha512:` in place of a password, the password itself never lands in `ps`, the shell history or a config file, and the hash can't be used to sign in. But the hash is unsalted and fast, so someone who gets it can guess a short or common password from it offline. Use a long random password. Basic auth over plain HTTP still sends the password itself.
 - **Write mode can delete files for good.** There is no trash or undo. See [Write mode](#write-mode) for the safety checks.
