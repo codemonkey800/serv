@@ -359,10 +359,28 @@ async fn rename_symlink_renames_the_link() {
     assert_eq!(r.status(), StatusCode::OK);
     let v: Value = r.json().await.unwrap();
     assert_eq!(v["isSymlink"], true);
+    assert_eq!(v["linkTarget"], "/target.txt");
     assert!(t.path("target.txt").is_file());
     assert!(!t.path("link").exists());
     let m = std::fs::symlink_metadata(t.path("link2")).unwrap();
     assert!(m.file_type().is_symlink());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rename_symlink_has_no_target_with_listings_off() {
+    let t = spawn(|c| {
+        c.write = true;
+        c.show_dir = false;
+    })
+    .await;
+    t.write("target.txt", b"t");
+    std::os::unix::fs::symlink(t.path("target.txt"), t.path("link")).unwrap();
+    let r = post(&t, "rename", json!({"path": "/link", "newName": "link2"})).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["isSymlink"], true);
+    assert!(v.get("linkTarget").is_none(), "{v}");
 }
 
 // ---- delete ----
@@ -1248,6 +1266,22 @@ async fn rename_steps_around_an_in_root_symlink() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["name"], "link (1)");
     assert_eq!(v["isSymlink"], false);
+    // The renamed upload is a plain file: it gets no linkTarget, and the link keeps its own.
+    assert!(v.get("linkTarget").is_none(), "{v}");
+    let list: Value = req(&t, Method::GET, "/__serv/api/list?path=/")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let link = list["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "link")
+        .unwrap_or_else(|| panic!("link missing: {list}"));
+    assert_eq!(link["linkTarget"], "/real.txt");
     assert!(
         std::fs::symlink_metadata(t.path("link"))
             .unwrap()

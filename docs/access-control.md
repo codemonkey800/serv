@@ -177,7 +177,7 @@ A request is checked twice: once against the path as asked, and once against whe
 | Missing path | Checked through its deepest existing ancestor, so a 404 never reveals what exists inside a folder the caller can't read. |
 | New entry | Checked against the canonical parent folder plus the new name. Writes never follow links out of the root, as today. |
 | Files opened in place of the one asked | `index.html`, the `-e` extension, a `.br` or `.gz` sibling, sidecar subtitles, the `--spa` file and `404.html` are each checked at their own real location. If that check fails, serv acts as if the file weren't there. |
-| Names in listings and search | A name shows when the caller has `read` on the folder holding it. A symlink shows only when the caller can also read its target. Opening it then needs both checks. |
+| Names in listings and search | A name shows when the caller has `read` on the folder holding it. A symlink shows only when the caller can also read its target. Opening it then needs both checks. `linkTarget` follows the same rule, so a target is only ever shown to a caller who can read it. |
 | Read filters | Every read filter (child folders in `list`, search hits, the `size` and `download` subtrees) is evaluated at the real location. A walker tracks the canonical base of each link it follows. With `/pub/link` pointing at `/shared`, `/pub/link/private` is checked as `/shared/private`. |
 | Hard links | Can't be detected. A hard link in a public folder exposes the file. |
 | Rules on files | Not supported. Rules are per folder ([open question 7](#open-questions)). |

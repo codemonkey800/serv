@@ -551,6 +551,9 @@ async fn raw_follows_the_symlink_rules() {
     assert_eq!(status, 200);
     assert!(body.contains("href=\"/linkdir/?raw\""));
     assert!(body.contains("href=\"/link.txt\""));
+    assert!(body.contains(">link.txt</a> -&gt; /real/file.txt</td>"));
+    assert!(body.contains(">linkdir/</a> -&gt; /real/</td>"));
+    assert!(!body.contains("(link)"));
     for gone in ["out.txt", "outdir", "broken.txt"] {
         assert!(!body.contains(gone), "{gone}");
     }
@@ -562,7 +565,10 @@ async fn raw_follows_the_symlink_rules() {
 
     let srv = common::spawn(|c| c.follow_external_symlinks = true).await;
     std::os::unix::fs::symlink(outside.path().join("secret.txt"), srv.path("out.txt")).unwrap();
-    assert!(raw(&srv, "/?raw").await.1.contains(">out.txt</a>"));
+    let body = raw(&srv, "/?raw").await.1;
+    assert!(body.contains(">out.txt</a> (link)</td>"));
+    let outside = outside.path().to_str().unwrap();
+    assert!(!body.contains(outside));
 }
 
 #[tokio::test]

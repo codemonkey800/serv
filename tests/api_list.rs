@@ -197,6 +197,63 @@ async fn symlink_inside_root_is_listed() {
     assert_eq!(linkdir["isDir"], true);
     assert_eq!(linkdir["path"], "/linkdir/");
     assert_eq!(entry(&body, "real")["isSymlink"], false);
+    assert_eq!(link["linkTarget"], "/real/file.txt");
+    assert_eq!(linkdir["linkTarget"], "/real/");
+    assert!(entry(&body, "real").get("linkTarget").is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn link_target_is_the_final_root_relative_path() {
+    use std::os::unix::fs::symlink;
+    let srv = common::spawn(|_| {}).await;
+    srv.write("real/file.txt", b"hello");
+    srv.mkdir("a");
+    symlink("real/file.txt", srv.path("rel")).unwrap();
+    symlink("../real/file.txt", srv.path("a/l")).unwrap();
+    symlink("b", srv.path("a_link")).unwrap();
+    symlink("real/file.txt", srv.path("b")).unwrap();
+    let (_, body) = list(&srv, "").await;
+    assert_eq!(entry(&body, "rel")["linkTarget"], "/real/file.txt");
+    assert_eq!(entry(&body, "a_link")["linkTarget"], "/real/file.txt");
+    let (_, body) = list(&srv, "?path=/a/").await;
+    assert_eq!(entry(&body, "l")["linkTarget"], "/real/file.txt");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn link_target_is_carried_by_the_folder_json_route() {
+    let srv = common::spawn(|_| {}).await;
+    srv.write("real/file.txt", b"hello");
+    std::os::unix::fs::symlink(srv.path("real/file.txt"), srv.path("link.txt")).unwrap();
+    let res = srv
+        .client
+        .get(srv.at("/"))
+        .header("accept", "application/json")
+        .send()
+        .await
+        .unwrap();
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(entry(&body, "link.txt")["linkTarget"], "/real/file.txt");
+    assert!(entry(&body, "real").get("linkTarget").is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn link_target_is_withheld_for_dot_paths_without_dotfiles() {
+    let srv = common::spawn(|_| {}).await;
+    srv.write(".secret/key.txt", b"k");
+    std::os::unix::fs::symlink(srv.path(".secret/key.txt"), srv.path("to_dot")).unwrap();
+    let (_, body) = list(&srv, "").await;
+    assert_eq!(entry(&body, "to_dot")["linkTarget"], "/.secret/key.txt");
+
+    let srv = common::spawn(|c| c.dotfiles = false).await;
+    srv.write(".secret/key.txt", b"k");
+    std::os::unix::fs::symlink(srv.path(".secret/key.txt"), srv.path("to_dot")).unwrap();
+    let (_, body) = list(&srv, "").await;
+    let link = entry(&body, "to_dot");
+    assert_eq!(link["isSymlink"], true);
+    assert!(link.get("linkTarget").is_none());
 }
 
 #[cfg(unix)]
@@ -219,6 +276,7 @@ async fn escaping_symlink_is_omitted_unless_followed() {
     let (_, body) = list(&srv, "").await;
     assert_eq!(names(&body), ["out.txt"]);
     assert_eq!(entry(&body, "out.txt")["isSymlink"], true);
+    assert!(entry(&body, "out.txt").get("linkTarget").is_none());
 }
 
 #[tokio::test]

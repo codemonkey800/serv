@@ -562,6 +562,306 @@ async fn escaping_symlinks_are_hidden_from_listings_search_and_downloads() {
 }
 
 // ---------------------------------------------------------------------------------------
+// Link targets
+// ---------------------------------------------------------------------------------------
+
+/// Adds the links the `linkTarget` tests look at, on top of [`build`]'s fixture.
+#[cfg(unix)]
+fn add_target_links(fx: &Fx) {
+    let (root, outside) = (&fx.root, fx.outer.join("outside"));
+    symlink(Path::new("sub/inner.txt"), &root.join("in_rel"));
+    symlink(&root.join("sub"), &root.join("in_abs"));
+    // Leaves the root and comes back: the final target is inside.
+    symlink(&root.join("ok.txt"), &outside.join("back"));
+    symlink(&outside.join("back"), &root.join("round"));
+    write(&root.join(".secret/key.txt"), b"key");
+    symlink(Path::new(".secret/key.txt"), &root.join("to_dot"));
+    symlink(&outside.join("nope.txt"), &root.join("broken"));
+    write(&root.join("<img src=x onerror=alert(1)>.txt"), b"x");
+    symlink(
+        Path::new("<img src=x onerror=alert(1)>.txt"),
+        &root.join("xss"),
+    );
+}
+
+/// Strings no response may hold: the outer folder (which also covers the root's own absolute
+/// path), the sentinel file names, and the broken link's target.
+fn link_leak_markers(fx: &Fx) -> Vec<String> {
+    vec![
+        fx.outer.to_string_lossy().into_owned(),
+        "sentinel.txt".to_string(),
+        "outside".to_string(),
+        "nope.txt".to_string(),
+    ]
+}
+
+fn assert_no_link_leak(fx: &Fx, res: &Raw, what: &str) {
+    for m in link_leak_markers(fx) {
+        assert!(
+            !contains(&res.body, m.as_bytes()) && !contains(res.head.as_bytes(), m.as_bytes()),
+            "{what}: leaks {m:?}: {}",
+            String::from_utf8_lossy(&res.body)
+        );
+    }
+}
+
+/// Every read surface that can show a link, each checked for leak markers. Returns the JSON
+/// of the root listing and the `?raw` page.
+async fn link_surfaces(fx: &Fx) -> (Value, String) {
+    let mut root_json = Value::Null;
+    let mut raw_page = String::new();
+    for (what, target, accept) in [
+        ("list /", "/__serv/api/list?path=/", ""),
+        ("list / hidden", "/__serv/api/list?path=/&hidden=1", ""),
+        ("list /sub/", "/__serv/api/list?path=/sub/", ""),
+        ("GET / json", "/", "Accept: application/json\r\n"),
+        ("raw", "/?raw", ""),
+        ("raw hidden", "/?raw&hidden=1", ""),
+        ("simple", "/?simple", ""),
+    ] {
+        let res = raw(fx, "GET", target, accept, b"").await;
+        assert_eq!(res.status, 200, "{what}: {}", res.head);
+        assert_no_link_leak(fx, &res, what);
+        if what == "list /" {
+            root_json = serde_json::from_slice(&res.body).expect("listing json");
+        }
+        if what == "raw" {
+            raw_page = String::from_utf8_lossy(&res.body).into_owned();
+        }
+    }
+    let res = raw(fx, "PROPFIND", "/dav/", "Depth: 1\r\n", b"").await;
+    assert_eq!(res.status, 207, "{}", res.head);
+    assert_no_link_leak(fx, &res, "propfind");
+    (root_json, raw_page)
+}
+
+fn entry_of<'a>(listing: &'a Value, name: &str) -> Option<&'a Value> {
+    listing["entries"]
+        .as_array()?
+        .iter()
+        .find(|e| e["name"] == name)
+}
+
+#[tokio::test]
+#[cfg_attr(windows, ignore = "the fixture creates symlinks only on Unix")]
+async fn link_targets_never_name_a_path_outside_the_root() {
+    let fx = fixture(|_| {}).await;
+    #[cfg(unix)]
+    add_target_links(&fx);
+    let (list, page) = link_surfaces(&fx).await;
+
+    for (name, target) in [
+        ("in_rel", "/sub/inner.txt"),
+        ("in_abs", "/sub/"),
+        ("round", "/ok.txt"),
+    ] {
+        let e = entry_of(&list, name).unwrap_or_else(|| panic!("{name} missing: {list}"));
+        assert_eq!(e["isSymlink"], json!(true), "{name}");
+        assert_eq!(e["linkTarget"], json!(target), "{name}");
+    }
+    // Dotfiles are on by default, but the root listing hides them unless asked.
+    let hidden: Value =
+        serde_json::from_slice(&get(&fx, "/__serv/api/list?path=/&hidden=1").await.body)
+            .expect("hidden listing");
+    assert_eq!(
+        entry_of(&hidden, "to_dot").map(|e| &e["linkTarget"]),
+        Some(&json!("/.secret/key.txt")),
+        "{hidden}"
+    );
+    for gone in [
+        "broken",
+        "esc_file",
+        "esc_dir",
+        "esc.png",
+        "esc.zip",
+        "video.en.srt",
+    ] {
+        assert!(entry_of(&list, gone).is_none(), "{gone} listed: {list}");
+        assert!(!page.contains(gone), "{gone} in the raw page");
+    }
+    assert!(page.contains(" -&gt; /sub/inner.txt"), "{page}");
+
+    // Property: every target is root-relative, climbs nowhere and canonicalizes inside.
+    let canon_root = std::fs::canonicalize(&fx.root).unwrap();
+    let mut seen = 0;
+    for l in [&list, &hidden] {
+        for e in l["entries"].as_array().unwrap() {
+            let Some(t) = e.get("linkTarget") else {
+                continue;
+            };
+            let t = t.as_str().expect("linkTarget is a string");
+            assert!(t.starts_with('/'), "{t}");
+            assert!(t.split('/').all(|s| s != ".."), "{t}");
+            let abs = std::fs::canonicalize(canon_root.join(t.trim_start_matches('/')))
+                .unwrap_or_else(|e| panic!("{t} does not resolve: {e}"));
+            assert!(abs.starts_with(&canon_root), "{t} -> {abs:?}");
+            seen += 1;
+        }
+    }
+    assert!(seen >= 4, "the property saw only {seen} targets");
+}
+
+#[tokio::test]
+#[cfg_attr(windows, ignore = "the fixture creates symlinks only on Unix")]
+async fn escaping_links_have_no_target_even_when_followed() {
+    let fx = fixture(|c| c.follow_external_symlinks = true).await;
+    #[cfg(unix)]
+    add_target_links(&fx);
+    let (list, page) = link_surfaces(&fx).await;
+    for name in ["esc_file", "esc_dir", "esc.png", "esc.zip", "video.en.srt"] {
+        let e = entry_of(&list, name).unwrap_or_else(|| panic!("{name} missing: {list}"));
+        assert_eq!(e["isSymlink"], json!(true), "{name}");
+        assert!(e.get("linkTarget").is_none(), "{name}: {e}");
+    }
+    let sub: Value =
+        serde_json::from_slice(&get(&fx, "/__serv/api/list?path=/sub/").await.body).unwrap();
+    let up = entry_of(&sub, "up").unwrap_or_else(|| panic!("up missing: {sub}"));
+    assert_eq!(up["isSymlink"], json!(true));
+    assert!(up.get("linkTarget").is_none(), "{up}");
+
+    let row = page
+        .lines()
+        .find(|l| l.contains("esc_file"))
+        .unwrap_or_else(|| panic!("no esc_file row: {page}"));
+    assert!(row.contains("(link)"), "{row}");
+    assert!(!row.contains("-&gt;"), "{row}");
+    // A link that resolves inside still shows its target.
+    assert_eq!(
+        entry_of(&list, "in_rel").map(|e| &e["linkTarget"]),
+        Some(&json!("/sub/inner.txt"))
+    );
+}
+
+#[tokio::test]
+#[cfg_attr(windows, ignore = "the fixture creates symlinks only on Unix")]
+async fn link_targets_under_dotfiles_are_withheld_without_dotfiles() {
+    let fx = fixture(|c| c.dotfiles = false).await;
+    #[cfg(unix)]
+    add_target_links(&fx);
+    let mut bodies = Vec::new();
+    for target in [
+        "/__serv/api/list?path=/",
+        "/__serv/api/list?path=/&hidden=1",
+        "/?raw",
+        "/?raw&hidden=1",
+        "/?simple",
+    ] {
+        let res = get(&fx, target).await;
+        assert_eq!(res.status, 200, "{target}: {}", res.head);
+        assert_no_link_leak(&fx, &res, target);
+        bodies.push((target, res));
+    }
+    let res = raw(&fx, "GET", "/", "Accept: application/json\r\n", b"").await;
+    assert_no_link_leak(&fx, &res, "GET / json");
+    bodies.push(("GET / json", res));
+    for (what, res) in &bodies {
+        assert!(!contains(&res.body, b".secret"), "{what}: names .secret");
+    }
+    let list: Value = serde_json::from_slice(&bodies[0].1.body).unwrap();
+    let e = entry_of(&list, "to_dot").unwrap_or_else(|| panic!("to_dot missing: {list}"));
+    assert_eq!(e["isSymlink"], json!(true));
+    assert!(e.get("linkTarget").is_none(), "{e}");
+}
+
+#[tokio::test]
+#[cfg_attr(windows, ignore = "the fixture creates symlinks only on Unix")]
+async fn rename_response_withholds_a_dotfile_target_without_dotfiles() {
+    let fx = fixture(|c| {
+        c.write = true;
+        c.dotfiles = false;
+    })
+    .await;
+    #[cfg(unix)]
+    add_target_links(&fx);
+    let res = post_json(
+        &fx,
+        "rename",
+        &json!({"path": "/to_dot", "newName": "to_dot2"}),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.head);
+    let v: Value = serde_json::from_slice(&res.body).expect("rename json");
+    assert_eq!(v["isSymlink"], json!(true), "{v}");
+    assert!(v.get("linkTarget").is_none(), "{v}");
+    assert!(!contains(&res.body, b".secret"), "{v}");
+}
+
+#[tokio::test]
+#[cfg_attr(windows, ignore = "the fixture creates symlinks only on Unix")]
+async fn rename_responses_never_name_a_path_outside_the_root() {
+    for follow in [false, true] {
+        let fx = fixture(|c| {
+            c.write = true;
+            c.follow_external_symlinks = follow;
+        })
+        .await;
+        #[cfg(unix)]
+        add_target_links(&fx);
+        for (path, new_name) in [("/esc_file", "renamed_esc"), ("/broken", "renamed_broken")] {
+            let what = format!("rename {path} (follow={follow})");
+            let res = post_json(&fx, "rename", &json!({"path": path, "newName": new_name})).await;
+            assert_eq!(res.status, 200, "{what}: {}", res.head);
+            assert_no_link_leak(&fx, &res, &what);
+            assert!(
+                !contains(&res.body, b"linkTarget"),
+                "{what}: {}",
+                String::from_utf8_lossy(&res.body)
+            );
+            // Without the follow flag the response describes the link, not what it points
+            // at, so the outside file's size can't show.
+            if !follow {
+                let v: Value = serde_json::from_slice(&res.body).expect("rename json");
+                assert_ne!(v["size"], json!(SENTINEL.len()), "{what}: {v}");
+                assert_eq!(v["isDir"], json!(false), "{what}: {v}");
+            }
+        }
+        let res = post_json(
+            &fx,
+            "rename",
+            &json!({"path": "/in_rel", "newName": "in_rel2"}),
+        )
+        .await;
+        assert_eq!(res.status, 200, "{}", String::from_utf8_lossy(&res.body));
+        let v: Value = serde_json::from_slice(&res.body).unwrap();
+        let t = v["linkTarget"].clone();
+        assert_eq!(t, json!("/sub/inner.txt"), "follow={follow}: {v}");
+    }
+}
+
+#[tokio::test]
+#[cfg_attr(windows, ignore = "the fixture creates symlinks only on Unix")]
+async fn link_targets_with_markup_are_escaped() {
+    let fx = fixture(|_| {}).await;
+    #[cfg(unix)]
+    add_target_links(&fx);
+    let res = get(&fx, "/__serv/api/list?path=/").await;
+    assert_json_escaped(&res, "list with a markup link target");
+    let v: Value = serde_json::from_slice(&res.body).unwrap();
+    let e = entry_of(&v, "xss").unwrap_or_else(|| panic!("xss missing: {v}"));
+    assert_eq!(e["linkTarget"], json!("/<img src=x onerror=alert(1)>.txt"));
+    let res = raw(&fx, "GET", "/", "Accept: application/json\r\n", b"").await;
+    assert_json_escaped(&res, "folder as JSON");
+    let res = get(&fx, "/?raw").await;
+    assert!(!contains(&res.body, b"<img"), "?raw holds a raw <img");
+    assert!(
+        contains(&res.body, b"&lt;img"),
+        "?raw shows the target as text"
+    );
+    // `?simple` is plain text, so the name is safe there only because it can't be sniffed.
+    let res = get(&fx, "/?simple").await;
+    assert!(
+        res.header("content-type")
+            .is_some_and(|c| c.starts_with("text/plain")),
+        "{}",
+        res.head
+    );
+    assert_eq!(
+        res.header("x-content-type-options").as_deref(),
+        Some("nosniff")
+    );
+}
+
+// ---------------------------------------------------------------------------------------
 // Write routes
 // ---------------------------------------------------------------------------------------
 

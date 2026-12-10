@@ -27,6 +27,8 @@ export interface Entry {
   mtime: number;
   isDir: boolean;
   isSymlink: boolean;
+  /** Root-relative target of a symlink (leading `/`, trailing `/` for a folder). Omitted when unknown or withheld. */
+  linkTarget?: string;
   hidden: boolean;
 }
 

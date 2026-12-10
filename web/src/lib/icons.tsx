@@ -191,6 +191,14 @@ export function IconFolder(props: IconProps) {
   );
 }
 
+export function IconLink(props: IconProps) {
+  return (
+    <svg class={'i' + (props.class ? ' ' + props.class : '')} viewBox="0 0 24 24" aria-hidden="true">
+      <g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"><path d="m11 6l1.5-1.5a5 5 0 0 1 8.415 3.51A5 5 0 0 1 19.5 11.5L18 13"/><path d="m13 18l-1.5 1.5a5 5 0 0 1-8.415-3.51A5 5 0 0 1 4.5 12.5L6 11"/><path d="m9 15l6-6"/></g>
+    </svg>
+  );
+}
+
 export function IconLock(props: IconProps) {
   return (
     <svg class={'i' + (props.class ? ' ' + props.class : '')} viewBox="0 0 24 24" aria-hidden="true">
@@ -360,6 +368,7 @@ export const icons = {
   folderx: IconFolderx,
   folder: IconFolder,
   lock: IconLock,
+  link: IconLink,
   rename: IconRename,
   trash: IconTrash,
   close: IconClose,

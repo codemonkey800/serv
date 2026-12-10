@@ -9,6 +9,7 @@ import { formatRelativeTime, formatSize } from '../lib/format';
 import { KindIcon } from '../lib/icons';
 import { createVirtualizer } from '../lib/virtual';
 import { rowSlot } from './hooks';
+import { LinkTarget } from './LinkTarget';
 import { ab, INITIAL_RECT, NARROW, pointerHandlers, sizeText, thumbSrc, type ViewProps } from './shared';
 import { markThumbFailed, sizes, thumbFailed } from './sizes';
 
@@ -100,11 +101,14 @@ function Tile(p: { entry: Entry; index: number; selected: boolean; thumbH: numbe
           <b>{p.entry.name}</b>
         </a>
         <small>
-          <Show
-            when={p.entry.isDir}
-            fallback={`${formatSize(p.entry.size)} · ${formatRelativeTime(p.entry.mtime)}`}
-          >
-            <FolderMeta entry={p.entry} />
+          <LinkTarget entry={p.entry} />
+          <Show when={!p.entry.linkTarget}>
+            <Show
+              when={p.entry.isDir}
+              fallback={`${formatSize(p.entry.size)} · ${formatRelativeTime(p.entry.mtime)}`}
+            >
+              <FolderMeta entry={p.entry} />
+            </Show>
           </Show>
         </small>
       </div>
