@@ -1158,3 +1158,88 @@ mod banner {
         assert!(!out.contains("Viewer:"), "{out}");
     }
 }
+
+// ---------------------------------------------------------------------------------------
+// A symlink swapped in after startup
+// ---------------------------------------------------------------------------------------
+
+/// Replaces the served file with a symlink to `target`, then asks every route that could
+/// read it. None may return the target's bytes.
+#[cfg(unix)]
+async fn swapped_for(target: &std::path::Path, marker: &str) {
+    let s = single("report.pdf", |_| {}).await;
+    // The server starts on the first await: serve once so the root is fixed before the swap.
+    assert_eq!(s.get("/").await.status(), StatusCode::OK);
+    let file = s.root_path().join("report.pdf");
+    std::fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink(target, &file).unwrap();
+
+    for path in [
+        "/",
+        "/report.pdf",
+        "/?download",
+        "/report.pdf?download",
+        "/?hash",
+        "/report.pdf?hash",
+        "/__serv/api/meta?path=/report.pdf",
+        "/__serv/api/meta?path=",
+        "/__serv/api/meta?path=/",
+        "/__serv/api/info",
+    ] {
+        let res = s.get(path).await;
+        let status = res.status();
+        let body = String::from_utf8_lossy(&body_of(res).await).into_owned();
+        assert!(!body.contains(marker), "{path} leaked {marker}: {body}");
+        if path == "/__serv/api/info" {
+            assert_eq!(status, StatusCode::OK, "{path}");
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert!(v["file"].is_null(), "{path}: {body}");
+        } else if !path.contains("hash") {
+            assert!(
+                status == StatusCode::NOT_FOUND || status == StatusCode::FORBIDDEN,
+                "{path}: {status}"
+            );
+        } else {
+            assert!(!status.is_success(), "{path}: {status}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symlink_to_an_outside_file_swapped_in_later_is_not_served() {
+    let outside = tempfile::tempdir().unwrap();
+    let secret = outside.path().join("id_rsa");
+    std::fs::write(&secret, b"secret-outside-key").unwrap();
+    swapped_for(&secret, "secret-outside-key").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symlink_to_a_sibling_swapped_in_later_is_not_served() {
+    // `single` plants `decoy-sibling` bytes next to the file; point at one of them.
+    let (rel, bytes) = DECOYS
+        .iter()
+        .find(|(rel, _)| !rel.contains('/') && !rel.contains("{name}"))
+        .expect("a plain sibling decoy");
+    let s = single("report.pdf", |_| {}).await;
+    assert_eq!(s.get("/").await.status(), StatusCode::OK);
+    let sibling = s.root_path().join(rel);
+    let file = s.root_path().join("report.pdf");
+    std::fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink(&sibling, &file).unwrap();
+    let marker = String::from_utf8_lossy(bytes).into_owned();
+    for path in [
+        "/",
+        "/report.pdf",
+        "/?hash",
+        "/?download",
+        "/__serv/api/meta?path=",
+    ] {
+        let res = s.get(path).await;
+        let body = String::from_utf8_lossy(&body_of(res).await).into_owned();
+        assert!(!body.contains(&marker), "{path} leaked {marker}: {body}");
+    }
+    let v = info_of(&s, "").await;
+    assert!(v["file"].is_null(), "{v}");
+}

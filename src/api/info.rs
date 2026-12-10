@@ -69,7 +69,7 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
 /// metadata can't be read. Blocking.
 fn served_file(root: &Root, config: &Config) -> Option<Entry> {
     let name = root.file.as_deref()?;
-    let meta = std::fs::metadata(&root.canon).ok()?;
+    let meta = crate::safe_path::served_file_meta(root)?;
     let overrides = config.mimetypes.as_deref().map(mime::load_overrides);
     Some(Entry::new(
         "/",

@@ -165,16 +165,24 @@ fn resolve_file(root: &Root, name: &str, url_path: &str) -> Result<Resolved, Pat
     if !hit {
         return Err(PathError::NotFound);
     }
-    let meta = fs::metadata(&root.canon).map_err(|_| PathError::NotFound)?;
-    if !meta.is_file() {
-        return Err(PathError::NotFound);
-    }
+    let meta = served_file_meta(root).ok_or(PathError::NotFound)?;
     Ok(Resolved {
         fs_path: root.canon.clone(),
         rel: format!("/{name}"),
         meta,
         is_symlink: false,
     })
+}
+
+/// Metadata of the served file, or `None` when it is gone, is no longer a regular file, or
+/// its path now resolves somewhere else (a symlink swapped in after startup). The path was
+/// canonical when the server started, so anything else means it was replaced.
+pub fn served_file_meta(root: &Root) -> Option<fs::Metadata> {
+    if fs::canonicalize(&root.canon).ok()? != root.canon {
+        return None;
+    }
+    let meta = fs::metadata(&root.canon).ok()?;
+    meta.is_file().then_some(meta)
 }
 
 /// Checks a single file or folder name supplied by a client.
