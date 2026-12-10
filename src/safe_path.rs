@@ -21,6 +21,62 @@ impl Root {
             canon: fs::canonicalize(path)?,
         })
     }
+
+    /// `canon` as a path below the root (empty for the root itself), or `None` when it lies
+    /// outside. `canon` must already be canonical.
+    pub fn rel_of<'a>(&self, canon: &'a Path) -> Option<&'a Path> {
+        canon.strip_prefix(&self.canon).ok()
+    }
+}
+
+/// Why a folder named by `--allow-*=DIR` can't hold a rule.
+#[derive(Debug, thiserror::Error)]
+pub enum RuleFolderError {
+    #[error("the folder {0} does not exist")]
+    Missing(String),
+    #[error("{0} is not a folder")]
+    NotFolder(String),
+    #[error("the folder {0} goes through a symlink; name the real folder instead")]
+    Symlink(String),
+    #[error("the folder {0} is outside the served folder")]
+    Outside(String),
+    #[error("cannot read the folder {0}: {1}")]
+    Io(String, io::Error),
+}
+
+/// Checks a folder named for a rule and returns its canonical root-relative path (D8).
+///
+/// `rel` is already parsed (no `..`). Each component below the root is read with
+/// `symlink_metadata`: it must exist, must not be a symlink, and the last one must be a folder.
+/// Only the components below the root are checked, not the root's own path.
+pub fn rule_folder(root: &Root, rel: &Path) -> Result<PathBuf, RuleFolderError> {
+    let shown = if rel.as_os_str().is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", rel.display())
+    };
+    let mut cur = root.canon.clone();
+    for part in rel.components() {
+        cur.push(part);
+        let meta = match fs::symlink_metadata(&cur) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(RuleFolderError::Missing(shown));
+            }
+            Err(e) => return Err(RuleFolderError::Io(shown, e)),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(RuleFolderError::Symlink(shown));
+        }
+    }
+    let meta = fs::metadata(&cur).map_err(|e| RuleFolderError::Io(shown.clone(), e))?;
+    if !meta.is_dir() {
+        return Err(RuleFolderError::NotFolder(shown));
+    }
+    let canon = fs::canonicalize(&cur).map_err(|e| RuleFolderError::Io(shown.clone(), e))?;
+    root.rel_of(&canon)
+        .map(Path::to_path_buf)
+        .ok_or(RuleFolderError::Outside(shown))
 }
 
 /// A request path that exists and is allowed to be served.

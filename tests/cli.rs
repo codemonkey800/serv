@@ -1671,8 +1671,197 @@ mod allow_switches {
     }
 
     #[test]
-    fn a_value_with_equals_is_a_parse_error() {
-        parse_err(&["--allow-upload=inbox"]);
+    fn a_value_with_equals_is_a_folder() {
+        let c = parse(&["--allow-upload=inbox"]);
+        assert_eq!(c.root, default_root_in(std::path::Path::new(".")));
+        assert_eq!(fields(&c), [false; 4]);
+        assert_eq!(c.allow_dirs, vec![(Op::Upload, "inbox".to_string())]);
+        assert!(c.write_ops().is_empty());
+    }
+
+    #[test]
+    fn each_flag_and_variable_takes_a_folder() {
+        for (i, (flag, var)) in FLAGS.iter().enumerate() {
+            let op = Op::WRITE[i];
+            let c = parse(&[&format!("{flag}=inbox")]);
+            assert_eq!(c.allow_dirs, vec![(op, "inbox".to_string())], "{flag}");
+            assert_eq!(fields(&c), [false; 4], "{flag}");
+            let c = try_parse_env(&[], &[(var, "inbox")]).unwrap();
+            assert_eq!(c.allow_dirs, vec![(op, "inbox".to_string())], "{var}");
+            assert_eq!(fields(&c), [false; 4], "{var}");
+        }
+    }
+
+    #[test]
+    fn boolean_words_are_the_bare_flag_or_off() {
+        for (i, (flag, _)) in FLAGS.iter().enumerate() {
+            let mut want = [false; 4];
+            want[i] = true;
+            for word in ["true", "1", "yes"] {
+                let c = parse(&[&format!("{flag}={word}")]);
+                assert_eq!(fields(&c), want, "{flag}={word}");
+                assert!(c.allow_dirs.is_empty(), "{flag}={word}");
+            }
+            let c = parse(&[&format!("{flag}=false")]);
+            assert_eq!(fields(&c), [false; 4]);
+            assert!(c.allow_dirs.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_folder_named_like_a_boolean_is_written_with_a_dot() {
+        let c = parse(&["--allow-upload=./true"]);
+        assert_eq!(c.allow_dirs, vec![(Op::Upload, "./true".to_string())]);
+        assert!(!c.allow_upload);
+    }
+
+    #[test]
+    fn a_flag_given_twice_is_a_parse_error() {
+        parse_err(&["--allow-upload=a", "--allow-upload=b"]);
+        parse_err(&["--allow-upload", "--allow-upload=b"]);
+    }
+
+    /// A served folder holding `inbox`, `trash` and `a/b`, and a file.
+    fn site() -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        for d in ["inbox", "trash", "a/b"] {
+            std::fs::create_dir_all(root.path().join(d)).unwrap();
+        }
+        std::fs::write(root.path().join("file.txt"), "x").unwrap();
+        root
+    }
+
+    fn with_root(root: &tempfile::TempDir, flags: &[&str]) -> Config {
+        let mut c = parse(flags);
+        c.root = root.path().to_path_buf();
+        c.address = vec![Ipv4Addr::LOCALHOST.into()];
+        c
+    }
+
+    fn folder_ops(a: &serv::access::Access, caller: &Caller, dir: &str) -> Ops {
+        a.ops(caller, std::path::Path::new(dir))
+    }
+
+    #[test]
+    fn access_gives_a_folder_its_own_rule() {
+        let root = site();
+        let anon = Caller::Anonymous;
+        let c = with_root(&root, &["--allow-upload=inbox"]);
+        c.validate().unwrap();
+        let a = c.access().unwrap();
+        assert_eq!(folder_ops(&a, &anon, ""), Ops::READ);
+        assert_eq!(folder_ops(&a, &anon, "inbox"), Ops::READ.with(Op::Upload));
+        assert_eq!(
+            folder_ops(&a, &anon, "inbox/deeper"),
+            Ops::READ.with(Op::Upload)
+        );
+        assert_eq!(folder_ops(&a, &anon, "trash"), Ops::READ);
+    }
+
+    #[test]
+    fn a_folder_adds_to_the_bare_flags_above_it() {
+        let root = site();
+        let anon = Caller::Anonymous;
+        let c = with_root(&root, &["--allow-upload", "--allow-delete=trash"]);
+        let a = c.access().unwrap();
+        assert_eq!(folder_ops(&a, &anon, ""), Ops::READ.with(Op::Upload));
+        assert_eq!(
+            folder_ops(&a, &anon, "trash"),
+            Ops::READ.with(Op::Upload).with(Op::Delete)
+        );
+    }
+
+    #[test]
+    fn two_flags_on_one_folder_make_one_rule() {
+        let root = site();
+        let anon = Caller::Anonymous;
+        let c = with_root(&root, &["--allow-upload=inbox", "--allow-delete=inbox/"]);
+        let a = c.access().unwrap();
+        assert_eq!(a.rules().count(), 2);
+        assert_eq!(
+            folder_ops(&a, &anon, "inbox"),
+            Ops::READ.with(Op::Upload).with(Op::Delete)
+        );
+    }
+
+    #[test]
+    fn spellings_of_one_folder_are_the_same_rule() {
+        let root = site();
+        for dir in ["/inbox", "inbox/", "./inbox", "inbox"] {
+            let c = with_root(&root, &[&format!("--allow-upload={dir}")]);
+            let a = c.access().unwrap();
+            let folders: Vec<String> = a.rules().map(|r| r.to_string()).collect();
+            assert_eq!(folders, ["/", "/inbox"], "{dir}");
+        }
+    }
+
+    #[test]
+    fn a_root_folder_is_the_bare_flag() {
+        let root = site();
+        let anon = Caller::Anonymous;
+        let c = with_root(&root, &["--allow-upload=/"]);
+        let a = c.access().unwrap();
+        assert_eq!(a.rules().count(), 1);
+        assert_eq!(folder_ops(&a, &anon, "x"), Ops::READ.with(Op::Upload));
+    }
+
+    #[test]
+    fn with_users_a_folder_grants_go_to_users() {
+        let root = site();
+        let anon = Caller::Anonymous;
+        let alice = Caller::User("alice".into());
+        let c = with_root(&root, &["--allow-upload=inbox", "--auth", "alice:pw"]);
+        let a = c.access().unwrap();
+        assert!(folder_ops(&a, &anon, "inbox").is_empty());
+        assert_eq!(folder_ops(&a, &alice, "inbox"), Ops::READ.with(Op::Upload));
+        assert_eq!(folder_ops(&a, &alice, ""), Ops::READ);
+    }
+
+    #[test]
+    fn validate_refuses_a_bad_folder_and_names_the_flag() {
+        let root = site();
+        for (flag, _) in FLAGS {
+            for (dir, why) in [
+                ("missing", "does not exist"),
+                ("file.txt", "not a folder"),
+                ("a/../b", "'..'"),
+                ("", "empty"),
+            ] {
+                let c = with_root(&root, &[&format!("{flag}={dir}")]);
+                let e = err_of(&c);
+                assert!(e.contains(flag), "{flag}={dir}: {e}");
+                assert!(e.contains(why), "{flag}={dir}: {e}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_refuses_a_symlinked_folder_or_one_below_a_link() {
+        let root = site();
+        std::os::unix::fs::symlink("inbox", root.path().join("link")).unwrap();
+        std::os::unix::fs::symlink("a", root.path().join("alink")).unwrap();
+        for dir in ["link", "alink/b"] {
+            let c = with_root(&root, &[&format!("--allow-upload={dir}")]);
+            let e = err_of(&c);
+            assert!(e.contains("--allow-upload"), "{dir}: {e}");
+            assert!(e.contains("symlink"), "{dir}: {e}");
+        }
+    }
+
+    #[test]
+    fn open_write_check_names_a_folder_flag() {
+        let root = site();
+        let mut c = with_root(&root, &["--allow-upload=inbox"]);
+        c.validate().unwrap();
+        c.address = vec![Ipv4Addr::UNSPECIFIED.into()];
+        let e = err_of(&c);
+        assert!(e.contains("--allow-upload=inbox"), "{e}");
+        c.unsafe_open_write = true;
+        c.validate().unwrap();
+        c.unsafe_open_write = false;
+        c.auth = vec!["a:1".into()];
+        c.validate().unwrap();
     }
 
     #[test]
@@ -1687,13 +1876,13 @@ mod allow_switches {
     fn access_follows_the_flags_and_the_users() {
         let anon = Caller::Anonymous;
         let c = parse(&["--allow-upload"]);
-        let a = c.access();
+        let a = c.access().unwrap();
         let root = std::path::Path::new("");
         assert!(a.can(&anon, root, Op::Read) && a.can(&anon, root, Op::Upload));
         assert!(!a.can(&anon, root, Op::Delete));
 
         let c = parse(&["--allow-upload", "--auth", "alice:pw"]);
-        let a = c.access();
+        let a = c.access().unwrap();
         let alice = Caller::User("alice".into());
         assert!(a.can(&alice, root, Op::Read) && a.can(&alice, root, Op::Upload));
         assert!(!a.can(&alice, root, Op::Mkdir));

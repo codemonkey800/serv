@@ -40,7 +40,7 @@ impl AppState {
         let canon = std::fs::canonicalize(&config.root)
             .with_context(|| format!("cannot open root folder {}", config.root.display()))?;
         let users = Arc::new(config.users()?);
-        let access = Arc::new(config.access());
+        let access = Arc::new(config.access()?);
         Ok(AppState {
             users,
             access,

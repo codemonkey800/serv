@@ -188,21 +188,24 @@ pub struct Cli {
     #[arg(long, env = "SERV_WRITE")]
     pub write: bool,
 
-    /// Allow uploading new files. Replacing one also needs --allow-delete.
-    #[arg(long, env = "SERV_ALLOW_UPLOAD")]
-    pub allow_upload: bool,
+    /// Allow uploading new files, everywhere or only under `=DIR`. Replacing one also needs --allow-delete.
+    ///
+    /// `DIR` is relative to the served folder, as in `--allow-upload=inbox`. Like --cors, the
+    /// value needs `=`, so `serv --allow-upload inbox` serves `inbox` with uploads everywhere.
+    #[arg(long, value_name = "DIR", env = "SERV_ALLOW_UPLOAD", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    pub allow_upload: Option<String>,
 
-    /// Allow creating folders, including the ones an upload creates.
-    #[arg(long, env = "SERV_ALLOW_MKDIR")]
-    pub allow_mkdir: bool,
+    /// Allow creating folders, including the ones an upload creates, everywhere or only under `=DIR`.
+    #[arg(long, value_name = "DIR", env = "SERV_ALLOW_MKDIR", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    pub allow_mkdir: Option<String>,
 
-    /// Allow renaming files and folders.
-    #[arg(long, env = "SERV_ALLOW_RENAME")]
-    pub allow_rename: bool,
+    /// Allow renaming files and folders, everywhere or only under `=DIR`.
+    #[arg(long, value_name = "DIR", env = "SERV_ALLOW_RENAME", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    pub allow_rename: Option<String>,
 
-    /// Allow deleting files and folders.
-    #[arg(long, env = "SERV_ALLOW_DELETE")]
-    pub allow_delete: bool,
+    /// Allow deleting files and folders, everywhere or only under `=DIR`.
+    #[arg(long, value_name = "DIR", env = "SERV_ALLOW_DELETE", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    pub allow_delete: Option<String>,
 
     /// Serve the folder over read-only WebDAV at /dav/.
     #[arg(long, env = "SERV_WEBDAV")]

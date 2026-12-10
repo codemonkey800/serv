@@ -1,6 +1,8 @@
 use std::fs;
 
-use serv::safe_path::{PathError, ResolveOpts, Root, resolve, resolve_new, validate_name};
+use serv::safe_path::{
+    PathError, ResolveOpts, Root, RuleFolderError, resolve, resolve_new, rule_folder, validate_name,
+};
 use tempfile::TempDir;
 
 const DEFAULT: ResolveOpts = ResolveOpts {
@@ -389,6 +391,73 @@ mod symlinks {
         assert_eq!(
             resolve_new(&root, "/outdir", "x.txt"),
             Err(PathError::Forbidden)
+        );
+    }
+}
+
+#[test]
+fn rel_of_strips_the_root() {
+    let (dir, root) = fixture();
+    let inside = root.canon.join("sub");
+    assert_eq!(root.rel_of(&inside), Some(std::path::Path::new("sub")));
+    assert_eq!(root.rel_of(&root.canon), Some(std::path::Path::new("")));
+    let outside = std::fs::canonicalize(dir.path().parent().unwrap()).unwrap();
+    assert_eq!(root.rel_of(&outside), None);
+}
+
+#[test]
+fn rule_folder_outcomes() {
+    use std::path::Path;
+    let dir = TempDir::new().unwrap();
+    fs::create_dir_all(dir.path().join("a/b")).unwrap();
+    fs::write(dir.path().join("f.txt"), "x").unwrap();
+    let root = Root::new(dir.path()).unwrap();
+
+    assert_eq!(rule_folder(&root, Path::new("")).unwrap(), Path::new(""));
+    assert_eq!(
+        rule_folder(&root, Path::new("a/b")).unwrap(),
+        Path::new("a/b")
+    );
+    assert!(matches!(
+        rule_folder(&root, Path::new("nope")),
+        Err(RuleFolderError::Missing(_))
+    ));
+    assert!(matches!(
+        rule_folder(&root, Path::new("a/nope/b")),
+        Err(RuleFolderError::Missing(_))
+    ));
+    assert!(matches!(
+        rule_folder(&root, Path::new("f.txt")),
+        Err(RuleFolderError::NotFolder(_))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn rule_folder_refuses_symlinks_but_allows_a_root_behind_one() {
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+    let dir = TempDir::new().unwrap();
+    let real = dir.path().join("real");
+    fs::create_dir_all(real.join("a/b")).unwrap();
+    symlink(real.join("a"), real.join("link")).unwrap();
+    symlink("/", real.join("out")).unwrap();
+
+    // The root itself is reached through a link, which is fine.
+    let via = dir.path().join("rootlink");
+    symlink(&real, &via).unwrap();
+    let root = Root::new(&via).unwrap();
+    assert_eq!(
+        rule_folder(&root, Path::new("a/b")).unwrap(),
+        Path::new("a/b")
+    );
+    for p in ["link", "link/b", "out"] {
+        assert!(
+            matches!(
+                rule_folder(&root, Path::new(p)),
+                Err(RuleFolderError::Symlink(_))
+            ),
+            "{p}"
         );
     }
 }
