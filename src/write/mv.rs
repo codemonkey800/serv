@@ -3,13 +3,70 @@
 
 use std::fs;
 use std::io;
+use std::path::{Component, Path};
+
+use percent_encoding::percent_decode_str;
 
 use super::{Ctx, WriteError, WriteResult, locate, sync_dir};
 use crate::api::list::Entry;
-use crate::safe_path;
+use crate::safe_path::{self, PathError};
 
 const CLASH: &str = "the destination already has that name";
 const INTO_ITSELF: &str = "a folder can't be moved into itself";
+const THROUGH_ITSELF: &str = "dest can't be the entry being moved, or inside it";
+
+/// The request path as decoded, non-empty segments. `.` and `..` stay, so they never match.
+fn segments(url_path: &str) -> Option<Vec<String>> {
+    url_path
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            percent_decode_str(s)
+                .decode_utf8()
+                .ok()
+                .map(|c| c.into_owned())
+        })
+        .collect()
+}
+
+/// Whether the folder at `dest` is `path` itself or somewhere below it, going by the requested
+/// names alone. This catches a `dest` that reaches the source through the symlink being moved,
+/// which would name a path that no longer exists once the link has moved.
+fn dest_passes_through(path: &str, dest: &str) -> bool {
+    match (segments(path), segments(dest)) {
+        (Some(p), Some(d)) => !p.is_empty() && d.starts_with(&p),
+        _ => false,
+    }
+}
+
+/// Whether a relative link `target`, placed in the folder `dir` (a path below the canonical
+/// root), would leave the root. Purely lexical: it counts `..` against the depth of `dir`
+/// and ignores links met along the way. An absolute target isn't judged here.
+fn escapes_root(root: &Path, dir: &Path, target: &Path) -> bool {
+    let Ok(below) = dir.strip_prefix(root) else {
+        return true;
+    };
+    let mut depth = below.components().count();
+    for c in target.components() {
+        match c {
+            Component::ParentDir => match depth.checked_sub(1) {
+                Some(d) => depth = d,
+                None => return true,
+            },
+            Component::Normal(_) => depth += 1,
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+        }
+    }
+    false
+}
+
+/// Whether `dest` without its trailing slashes resolves to something that isn't a folder.
+fn names_a_file(ctx: &Ctx, dest: &str) -> bool {
+    let trimmed = dest.trim_end_matches('/');
+    dest.ends_with('/')
+        && !trimmed.is_empty()
+        && safe_path::resolve(&ctx.root, trimmed, &ctx.opts()).is_ok_and(|d| !d.is_dir())
+}
 
 /// Moves `path` into the folder `dest`. Like [`super::rename`] it checks that the name is free
 /// and then renames, so a clash is a conflict and nothing is overwritten. The source is found
@@ -17,9 +74,28 @@ const INTO_ITSELF: &str = "a folder can't be moved into itself";
 /// resolved with the follow flag off, so it can't lead out of the root.
 pub fn move_entry(ctx: &Ctx, path: &str, dest: &str) -> WriteResult<Entry> {
     let src = locate(ctx, path)?;
-    let dir = safe_path::resolve(&ctx.root, dest, &ctx.opts())?;
+    let dir = match safe_path::resolve(&ctx.root, dest, &ctx.opts()) {
+        Ok(d) => d,
+        // `/file.txt/` is a file named as a folder: the same 400 as `/file.txt`.
+        Err(PathError::NotFound) if names_a_file(ctx, dest) => {
+            return Err(WriteError::BadRequest("dest must be a folder"));
+        }
+        Err(e) => return Err(e.into()),
+    };
     if !dir.is_dir() {
         return Err(WriteError::BadRequest("dest must be a folder"));
+    }
+    if dest_passes_through(path, dest) {
+        return Err(WriteError::BadRequest(THROUGH_ITSELF));
+    }
+    // A relative link keeps its text when it moves, so it may now point somewhere else. Refuse a
+    // move that would aim it out of the root. Links inside a moved folder aren't checked.
+    if src.lmeta.file_type().is_symlink()
+        && let Ok(link) = fs::read_link(&src.path)
+        && link.is_relative()
+        && escapes_root(&ctx.root.canon, &dir.fs_path, &link)
+    {
+        return Err(WriteError::Path(PathError::Forbidden));
     }
     // A real folder only: a link to a folder moves as a link and holds nothing.
     if src.lmeta.is_dir() {
@@ -393,5 +469,74 @@ mod tests {
             assert!(!outside.path().join("a.txt").exists());
             assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 1);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_link_that_would_leave_the_root_is_forbidden() {
+        use std::os::unix::fs::symlink;
+        let (tmp, ctx) = setup();
+        mkdir(tmp.path(), "a/b");
+        mkdir(tmp.path(), "a/deep/er");
+        // `up` reaches the root from `a/b`, but would reach past it from `/`.
+        symlink("..", tmp.path().join("a/b/up")).unwrap();
+        symlink("../..", tmp.path().join("a/b/top")).unwrap();
+        let err = move_entry(&ctx, "/a/b/up", "/").unwrap_err();
+        assert!(
+            matches!(err, WriteError::Path(PathError::Forbidden)),
+            "{err:?}"
+        );
+        // Still in place, and still moving where it stays inside.
+        assert!(fs::symlink_metadata(tmp.path().join("a/b/up")).is_ok());
+        assert!(!tmp.path().join("up").exists());
+        let e = move_entry(&ctx, "/a/b/top", "/a/deep/er/").unwrap();
+        assert_eq!(e.path, "/a/deep/er/top/");
+        let e = move_entry(&ctx, "/a/b/up", "/a/deep/").unwrap();
+        assert!(e.is_symlink);
+    }
+
+    #[test]
+    fn escapes_root_counts_dots_against_the_depth() {
+        let root = Path::new("/r");
+        let at = |dir: &str, t: &str| escapes_root(root, Path::new(dir), Path::new(t));
+        assert!(at("/r", ".."));
+        assert!(at("/r/a", "../.."));
+        assert!(at("/r/a", "b/../../.."));
+        assert!(!at("/r/a", ".."));
+        assert!(!at("/r/a/b", "../../x"));
+        assert!(!at("/r", "x/../y"));
+        assert!(!at("/r", "./a"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dest_reached_through_the_moved_link_is_refused() {
+        use std::os::unix::fs::symlink;
+        let (tmp, ctx) = setup();
+        mkdir(tmp.path(), "real/inner");
+        symlink("real", tmp.path().join("link2")).unwrap();
+        for dest in ["/link2/", "/link2", "/link2/inner/", "/link2/./inner"] {
+            let err = move_entry(&ctx, "/link2", dest).unwrap_err();
+            assert!(matches!(err, WriteError::BadRequest(_)), "{dest}: {err:?}");
+        }
+        assert!(fs::symlink_metadata(tmp.path().join("link2")).is_ok());
+        assert!(!tmp.path().join("real/link2").exists());
+    }
+
+    #[test]
+    fn a_file_named_as_a_folder_is_a_bad_request() {
+        let (tmp, ctx) = setup();
+        write(tmp.path(), "a.txt", "a");
+        write(tmp.path(), "b.txt", "b");
+        for dest in ["/b.txt", "/b.txt/"] {
+            let err = move_entry(&ctx, "/a.txt", dest).unwrap_err();
+            assert!(matches!(err, WriteError::BadRequest(_)), "{dest}: {err:?}");
+        }
+        // A name that doesn't exist is still not found.
+        let err = move_entry(&ctx, "/a.txt", "/nope.txt/").unwrap_err();
+        assert!(
+            matches!(err, WriteError::Path(PathError::NotFound)),
+            "{err:?}"
+        );
     }
 }

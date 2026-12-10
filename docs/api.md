@@ -286,15 +286,25 @@ At startup, `--write` or any `--allow-*` flag on a non-loopback address (a Unix 
   root-relative paths, and `/` is the root. The `Entry` is the moved one: its `path` is the decoded
   path in `dest`, as requested (`/dest/doc one.txt`), so a `dest` that is a symlink to a folder in
   the root is reported as asked, though the entry lands in the real folder. A move never replaces
-  anything:
+  anything: the name is checked just before the move, like `rename`, so a request that takes the
+  same name in that instant can still win the race:
   - A name already taken in `dest` (a file, folder, symlink or broken link) gives 409
     `conflict`, and so does a `dest` that is the folder the entry is already in.
-  - A folder moved into itself or its own subtree gives 400 `bad_request`. A missing `path` or
-    `dest` gives 404, and a `dest` that is a file gives 400.
+  - A folder moved into itself or its own subtree gives 400 `bad_request`, and so does a `dest`
+    whose requested path is the entry or goes through it (`{"path": "/link", "dest": "/link/"}`
+    with a link to a folder), because that path stops existing once the entry has moved. A
+    missing `path` or `dest` gives 404, and a `dest` that is a file gives 400, with or without a
+    trailing `/`.
   - A move to another filesystem, such as a mount point inside the root, gives 400
     `bad_request` (`can't move between filesystems`). There is no copy-and-delete fallback.
   - A symlink moves as the link itself, and its target is untouched. A `dest` that leads out of
     the root through a link is 403, even with `--follow-external-symlinks`.
+  - A relative link keeps its text when it moves, so it can end up pointing somewhere else. When
+    the moved entry is itself a symlink with a relative target, the target is resolved lexically
+    from `dest`, and a move that would aim it out of the root gives 403 (`../..` moved from
+    `/a/b` to `/`). Links inside a moved folder aren't checked, and neither are links met along
+    the target's path, so a link that now reaches outside is still only followed with
+    `--follow-external-symlinks`.
   - `move` needs `rename`. `can` has no `move`: it follows `rename`.
 - **delete**: permanent; there is no trash. `recursive` defaults to false, and a non-empty
   folder without it gives 409. A symlink loses only the link. A recursive delete of a visible folder also removes the hidden names inside it, while a plain delete of a folder that holds only hidden names gives 409 (`the folder isn't empty; pass recursive`).

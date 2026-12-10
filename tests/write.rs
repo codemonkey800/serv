@@ -547,6 +547,11 @@ async fn move_conflict_same_folder_root_and_missing() {
     assert_eq!(r.status(), StatusCode::BAD_REQUEST);
     assert_eq!(error_code(r).await, "bad_request");
     assert_eq!(std::fs::read(t.path("plain.txt")).unwrap(), b"p");
+    // So is a file named like a folder, with a trailing slash.
+    let r = post(&t, "move", json!({"path": "/a.txt", "dest": "/plain.txt/"})).await;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(error_code(r).await, "bad_request");
+    assert_eq!(std::fs::read(t.path("plain.txt")).unwrap(), b"p");
 
     for (path, dest) in [("/../a.txt", "/dest/"), ("/a.txt", "/../")] {
         let r = post(&t, "move", json!({"path": path, "dest": dest})).await;
@@ -591,6 +596,20 @@ async fn move_symlink_moves_the_link() {
     assert!(std::fs::symlink_metadata(t.path("link")).is_err());
     let m = std::fs::symlink_metadata(t.path("dest/link")).unwrap();
     assert!(m.file_type().is_symlink());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn move_dest_through_the_moved_link_is_refused() {
+    let t = writable().await;
+    t.mkdir("real");
+    std::os::unix::fs::symlink("real", t.path("link2")).unwrap();
+    for dest in ["/link2/", "/link2"] {
+        let r = post(&t, "move", json!({"path": "/link2", "dest": dest})).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{dest}");
+        assert_eq!(error_code(r).await, "bad_request");
+    }
+    assert!(std::fs::symlink_metadata(t.path("link2")).is_ok());
 }
 
 #[cfg(unix)]

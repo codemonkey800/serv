@@ -892,6 +892,44 @@ async fn move_responses_never_name_a_path_outside_the_root() {
     }
 }
 
+/// A move keeps a link's relative text, so `a/b/up -> ..` moved to `/` would point at the folder
+/// above the root, and `--follow-external-symlinks` would serve files from there.
+#[tokio::test]
+#[cfg_attr(windows, ignore = "the fixture creates symlinks only on Unix")]
+async fn moving_a_relative_link_cannot_aim_it_out_of_the_root() {
+    for follow in [false, true] {
+        let fx = fixture(|c| {
+            c.write = true;
+            c.follow_external_symlinks = follow;
+        })
+        .await;
+        #[cfg(unix)]
+        {
+            std::fs::create_dir_all(fx.root.join("a/b")).expect("mkdir");
+            symlink(Path::new(".."), &fx.root.join("a/b/up"));
+        }
+        let before = snapshot_outside(&fx.outer);
+        let res = post_json(&fx, "move", &json!({"path": "/a/b/up", "dest": "/"})).await;
+        assert_eq!(res.status, 403, "follow={follow}: {}", res.head);
+        assert!(!res.leaks(), "follow={follow}");
+        assert!(
+            fx.root.join("a/b/up").symlink_metadata().is_ok(),
+            "follow={follow}: the link left its folder"
+        );
+        assert!(
+            fx.root.join("up").symlink_metadata().is_err(),
+            "follow={follow}: the link arrived at the root"
+        );
+        let res = get(&fx, "/up/outside/secret.txt").await;
+        assert!(!res.leaks(), "follow={follow}: {}", res.head);
+        assert_eq!(res.status, 404, "follow={follow}: {}", res.head);
+        assert_eq!(snapshot_outside(&fx.outer), before, "follow={follow}");
+        // Where it still stays inside the root, the link moves.
+        let res = post_json(&fx, "move", &json!({"path": "/a/b/up", "dest": "/a/"})).await;
+        assert_eq!(res.status, 200, "follow={follow}: {}", res.head);
+    }
+}
+
 #[tokio::test]
 #[cfg_attr(windows, ignore = "the fixture creates symlinks only on Unix")]
 async fn link_targets_with_markup_are_escaped() {
