@@ -5,6 +5,10 @@ use axum::response::Response;
 use serde::Serialize;
 
 use crate::access::{Caller, Ops};
+use crate::api::list::Entry;
+use crate::config::Config;
+use crate::files::mime;
+use crate::safe_path::Root;
 use crate::state::AppState;
 
 #[derive(Debug, Clone, Serialize)]
@@ -22,20 +26,30 @@ pub struct Info {
     pub ffmpeg: bool,
     pub lan_urls: Vec<String>,
     pub max_upload: Option<u64>,
+    /// The served file (path `/<name>`) in single-file mode, `null` when serving a folder.
+    pub file: Option<Entry>,
 }
 
 pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
     let config = s.config.clone();
     let port = s.local_addr.port();
-    // Interface enumeration is a syscall; keep it off the async runtime.
-    let lan_urls = tokio::task::spawn_blocking(move || crate::banner::lan_urls(&config, port))
-        .await
-        .unwrap_or_default();
+    let root = s.root.clone();
+    // Interface enumeration and the file's metadata are syscalls; keep them off the async runtime.
+    let (lan_urls, file) = tokio::task::spawn_blocking(move || {
+        let lan_urls = crate::banner::lan_urls(&config, port);
+        (lan_urls, served_file(&root, &config))
+    })
+    .await
+    .unwrap_or_default();
     let c = &s.config;
     let can = s.access.ops(&Caller::of(req.extensions()));
     let info = Info {
         version: env!("CARGO_PKG_VERSION"),
-        root_name: root_name(&s.root.canon),
+        root_name: s
+            .root
+            .file
+            .clone()
+            .unwrap_or_else(|| root_name(&s.root.canon)),
         can,
         writable: can.any_write(),
         auth: c.has_auth(),
@@ -46,8 +60,25 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
         ffmpeg: s.ffmpeg.is_some(),
         lan_urls,
         max_upload: c.max_upload_bytes(),
+        file,
     };
     super::json_ok(&info)
+}
+
+/// The served file as an `Entry` in single-file mode. `None` for a folder, or when the file's
+/// metadata can't be read. Blocking.
+fn served_file(root: &Root, config: &Config) -> Option<Entry> {
+    let name = root.file.as_deref()?;
+    let meta = std::fs::metadata(&root.canon).ok()?;
+    let overrides = config.mimetypes.as_deref().map(mime::load_overrides);
+    Some(Entry::new(
+        "/",
+        name,
+        &meta,
+        false,
+        None,
+        overrides.as_deref(),
+    ))
 }
 
 /// The root folder's last path component, or its full path when it has none (like `/`).

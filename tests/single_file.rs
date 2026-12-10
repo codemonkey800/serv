@@ -951,3 +951,126 @@ async fn the_internal_routes_stay_inside_the_file_under_a_path_prefix() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------
+// Telling the UI: `info.file`, `info.rootName` and the shell's meta tag
+// ---------------------------------------------------------------------------------------
+
+const SINGLE_META: &str = "name=\"serv-single-file\"";
+
+async fn info_of(s: &TestServer, prefix: &str) -> serde_json::Value {
+    s.get(&format!("{prefix}/__serv/api/info"))
+        .await
+        .json()
+        .await
+        .unwrap()
+}
+
+async fn shell_at(s: &TestServer, path: &str) -> String {
+    let res = s
+        .client
+        .get(s.at(path))
+        .header("accept", "text/html")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK, "{path}");
+    String::from_utf8(body_of(res).await).unwrap()
+}
+
+#[tokio::test]
+async fn info_describes_the_file() {
+    let s = single("report.pdf", |_| {}).await;
+    let v = info_of(&s, "").await;
+    assert_eq!(v["rootName"], "report.pdf");
+    let f = &v["file"];
+    assert_eq!(f["name"], "report.pdf");
+    assert_eq!(f["path"], "/report.pdf");
+    assert_eq!(f["isDir"], false);
+    assert_eq!(f["isSymlink"], false);
+    assert_eq!(f["size"], BODY.len());
+    assert_eq!(f["kind"], "pdf");
+    assert_eq!(f["mime"], "application/pdf");
+    assert!(f["mtime"].as_u64().unwrap() > 0);
+    assert!(f.get("linkTarget").is_none_or(|t| t.is_null()));
+}
+
+#[tokio::test]
+async fn info_applies_the_mimetypes_overrides() {
+    let types = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(types.path(), "application/x-report pdf\n").unwrap();
+    let path = types.path().to_path_buf();
+    let s = single("report.pdf", move |c| c.mimetypes = Some(path)).await;
+    assert_eq!(
+        info_of(&s, "").await["file"]["mime"],
+        "application/x-report"
+    );
+}
+
+#[tokio::test]
+async fn info_file_is_null_for_a_folder() {
+    let s = common::spawn(|_| {}).await;
+    s.write("a.txt", b"a");
+    let v = info_of(&s, "").await;
+    assert!(v["file"].is_null(), "{v}");
+    assert!(v.as_object().unwrap().contains_key("file"));
+    assert_eq!(
+        v["rootName"],
+        s.root_path().file_name().unwrap().to_str().unwrap()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symlink_root_reports_the_links_name() {
+    let s = common::spawn(|c| {
+        let target = c.root.join("target-report.pdf");
+        std::fs::write(&target, BODY).unwrap();
+        let link = c.root.join("link.pdf");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        c.root = link;
+    })
+    .await;
+    let v = info_of(&s, "").await;
+    assert_eq!(v["rootName"], "link.pdf");
+    assert_eq!(v["file"]["name"], "link.pdf");
+    assert_eq!(v["file"]["path"], "/link.pdf");
+    assert_eq!(v["file"]["size"], BODY.len());
+    assert_eq!(v["file"]["isSymlink"], false);
+}
+
+#[tokio::test]
+async fn the_shell_carries_one_single_file_tag() {
+    let s = single("report.pdf", |_| {}).await;
+    let html = shell_at(&s, "/report.pdf?view").await;
+    assert_eq!(html.matches(SINGLE_META).count(), 1, "{html}");
+    assert!(html.contains("<meta name=\"serv-single-file\" content=\"1\" />"));
+    // Next to the prefix tag, and before the first script, so it is read before the app runs.
+    let tag = html.find(SINGLE_META).unwrap();
+    assert!(html.find("serv-path-prefix").unwrap() < tag);
+    if let Some(script) = html.find("<script") {
+        assert!(tag < script);
+    }
+}
+
+#[tokio::test]
+async fn the_shell_carries_the_tag_under_a_path_prefix() {
+    let s = single("report.pdf", |c| {
+        c.path_prefix = PathPrefix::parse("/files").unwrap();
+    })
+    .await;
+    let html = shell_at(&s, "/files/report.pdf?view").await;
+    assert_eq!(html.matches(SINGLE_META).count(), 1, "{html}");
+    assert!(html.contains("name=\"serv-path-prefix\" content=\"/files\""));
+    let v = info_of(&s, "/files").await;
+    assert_eq!(v["file"]["path"], "/report.pdf");
+}
+
+#[tokio::test]
+async fn a_folder_shell_has_no_single_file_tag() {
+    let s = common::spawn(|_| {}).await;
+    s.write("a.txt", b"a");
+    let html = shell_at(&s, "/?browse").await;
+    assert!(!html.contains("serv-single-file"), "{html}");
+    assert!(html.contains("serv-path-prefix"));
+}

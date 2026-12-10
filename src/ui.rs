@@ -47,7 +47,10 @@ pub fn shell(s: &AppState) -> Response {
             "the UI shell is missing from this build",
         );
     };
-    let html = render_shell(&String::from_utf8_lossy(&file.data), &s.config.path_prefix);
+    let mut html = render_shell(&String::from_utf8_lossy(&file.data), &s.config.path_prefix);
+    if s.root.file.is_some() {
+        mark_single_file(&mut html);
+    }
     (
         [
             (
@@ -101,6 +104,27 @@ pub fn render_shell(html: &str, prefix: &PathPrefix) -> String {
         out.insert_str(at, NOSCRIPT);
     }
     out
+}
+
+/// The `name` of the meta tag that tells the UI it is serving one file.
+const SINGLE_FILE_META: &str = "serv-single-file";
+
+/// Adds `<meta name="serv-single-file" content="1" />` right after the path-prefix tag that
+/// `render_shell` wrote, so the UI knows synchronously that it is a viewer for one file. The
+/// value is a constant, so nothing needs escaping. A page without the prefix tag is left alone.
+fn mark_single_file(html: &mut String) {
+    let anchor = format!("<meta name=\"{PREFIX_META}\"");
+    let Some(start) = html.find(&anchor) else {
+        return;
+    };
+    let Some(end) = html[start..].find("/>") else {
+        return;
+    };
+    let at = start + end + "/>".len();
+    html.insert_str(
+        at,
+        &format!("\n    <meta name=\"{SINGLE_FILE_META}\" content=\"1\" />"),
+    );
 }
 
 /// What a client without JavaScript sees in place of the UI.
