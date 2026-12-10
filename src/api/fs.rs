@@ -3,6 +3,8 @@
 //! Each route checks its own operation ([`Op`]) for the caller before anything else, then the
 //! header, origin and host guards that every write route shares. See [`guard`].
 
+use std::path::Path;
+
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode, Uri, header};
@@ -27,7 +29,7 @@ pub async fn upload(State(s): State<AppState>, req: Request) -> Response {
     if let Err(r) = guard(&s, &caller, Op::Upload, req.headers(), req.uri()) {
         return r;
     }
-    let can = s.access.ops(&caller);
+    let can = s.access.ops(&caller, Path::new(""));
     let mut path = String::from("/");
     let mut name = None;
     let mut overwrite = false;
@@ -198,7 +200,7 @@ fn guard(
     if !s.access.any_write() {
         return deny("write mode is off; start serv with --write or an --allow-* flag");
     }
-    if !s.access.can(caller, op) {
+    if !s.access.ops_anywhere(caller).contains(op) {
         return Err(super::error(
             StatusCode::FORBIDDEN,
             "forbidden",

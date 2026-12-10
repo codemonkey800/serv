@@ -143,7 +143,7 @@ pub async fn listing_json(
         hidden: include_hidden && s.config.dotfiles,
         follow_external_symlinks: s.config.follow_external_symlinks,
         dotfiles: s.config.dotfiles,
-        can: s.access.ops(caller),
+        can: s.access.ops(caller, Path::new("")),
         mimetypes: s.config.mimetypes.clone(),
     };
     // Serializing a big listing is real work too, so it stays on the blocking thread.
@@ -431,7 +431,7 @@ where
         hidden: include_hidden && s.config.dotfiles,
         follow_external_symlinks: s.config.follow_external_symlinks,
         dotfiles: s.config.dotfiles,
-        can: s.access.ops(caller),
+        can: s.access.ops(caller, Path::new("")),
         mimetypes: s.config.mimetypes.clone(),
     };
     let res = tokio::task::spawn_blocking(move || {

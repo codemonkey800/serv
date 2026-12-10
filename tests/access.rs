@@ -1,6 +1,10 @@
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use serv::access::{Access, Caller, Op, Ops, Password, Scheme, User, UserError, Users, check_name};
+use serv::access::{
+    Access, Caller, DirError, Op, Ops, Password, Scheme, User, UserError, Users, check_name,
+    parse_dir,
+};
 
 fn user(name: &str, password: &str) -> User {
     User {
@@ -209,53 +213,265 @@ fn alice() -> Caller {
     Caller::User("alice".into())
 }
 
+fn p(s: &str) -> PathBuf {
+    PathBuf::from(s)
+}
+
+fn root() -> &'static Path {
+    Path::new("")
+}
+
+fn table(a: &Access) -> Vec<(String, Ops, Ops)> {
+    a.rules()
+        .map(|r| (r.to_string(), r.grants.anyone, r.grants.users))
+        .collect()
+}
+
 #[test]
 fn access_no_flags_no_users() {
-    let a = Access::from_flags(Ops::NONE, false);
-    assert_eq!(a.ops(&Caller::Anonymous), Ops::READ);
+    let a = Access::from_flags(Ops::NONE, &[], false);
+    assert_eq!(table(&a), [("/".into(), Ops::READ, Ops::NONE)]);
+    assert_eq!(a.ops(&Caller::Anonymous, root()), Ops::READ);
     assert!(!a.any_write());
     assert!(!a.open_write());
 }
 
 #[test]
 fn access_all_flags_no_users() {
-    let a = Access::from_flags(Ops::WRITE, false);
-    assert_eq!(a.ops(&Caller::Anonymous), Ops::ALL);
-    assert_eq!(a.ops(&alice()), Ops::ALL);
+    let a = Access::from_flags(Ops::WRITE, &[], false);
+    assert_eq!(a.ops(&Caller::Anonymous, root()), Ops::ALL);
+    assert_eq!(a.ops(&alice(), root()), Ops::ALL);
+    assert_eq!(a.ops(&Caller::Anonymous, Path::new("x/y")), Ops::ALL);
     assert!(a.any_write());
     assert!(a.open_write());
 }
 
 #[test]
 fn access_no_flags_with_users() {
-    let a = Access::from_flags(Ops::NONE, true);
-    assert_eq!(a.ops(&alice()), Ops::READ);
-    assert_eq!(a.ops(&Caller::Anonymous), Ops::NONE);
-    assert!(!a.can(&Caller::Anonymous, Op::Read));
+    let a = Access::from_flags(Ops::NONE, &[], true);
+    assert_eq!(table(&a), [("/".into(), Ops::NONE, Ops::READ)]);
+    assert_eq!(a.ops(&alice(), root()), Ops::READ);
+    assert_eq!(a.ops(&Caller::Anonymous, root()), Ops::NONE);
+    assert!(!a.can(&Caller::Anonymous, root(), Op::Read));
     assert!(!a.any_write());
     assert!(!a.open_write());
 }
 
 #[test]
 fn access_all_flags_with_users() {
-    let a = Access::from_flags(Ops::WRITE, true);
-    assert_eq!(a.ops(&alice()), Ops::ALL);
-    assert_eq!(a.ops(&Caller::Anonymous), Ops::NONE);
+    let a = Access::from_flags(Ops::WRITE, &[], true);
+    assert_eq!(a.ops(&alice(), root()), Ops::ALL);
+    assert_eq!(a.ops(&Caller::Anonymous, root()), Ops::NONE);
     assert!(a.any_write());
     assert!(!a.open_write());
 }
 
 #[test]
 fn access_upload_only() {
-    let a = Access::from_flags(Ops::of(Op::Upload), false);
+    let a = Access::from_flags(Ops::of(Op::Upload), &[], false);
     let c = Caller::Anonymous;
-    assert!(a.can(&c, Op::Read));
-    assert!(a.can(&c, Op::Upload));
-    assert!(!a.can(&c, Op::Mkdir));
-    assert!(!a.can(&c, Op::Rename));
-    assert!(!a.can(&c, Op::Delete));
+    assert!(a.can(&c, root(), Op::Read));
+    assert!(a.can(&c, root(), Op::Upload));
+    assert!(!a.can(&c, root(), Op::Mkdir));
+    assert!(!a.can(&c, root(), Op::Rename));
+    assert!(!a.can(&c, root(), Op::Delete));
     assert!(a.any_write());
     assert!(a.open_write());
+}
+
+#[test]
+fn access_one_folder() {
+    let up = Ops::READ.with(Op::Upload);
+    let a = Access::from_flags(Ops::NONE, &[(p("inbox"), Ops::of(Op::Upload))], false);
+    assert_eq!(
+        table(&a),
+        [
+            ("/".into(), Ops::READ, Ops::NONE),
+            ("/inbox".into(), up, Ops::NONE)
+        ]
+    );
+    let anon = Caller::Anonymous;
+    assert_eq!(a.ops(&anon, root()), Ops::READ);
+    assert_eq!(a.ops(&anon, Path::new("inbox")), up);
+    assert_eq!(a.ops(&anon, Path::new("inbox/sub")), up);
+    assert_eq!(a.ops(&anon, Path::new("other")), Ops::READ);
+    assert!(a.any_write() && a.open_write());
+}
+
+#[test]
+fn access_everywhere_plus_a_folder() {
+    let a = Access::from_flags(
+        Ops::of(Op::Upload),
+        &[(p("trash"), Ops::of(Op::Delete))],
+        false,
+    );
+    assert_eq!(
+        a.ops(&Caller::Anonymous, root()),
+        Ops::READ.with(Op::Upload)
+    );
+    assert_eq!(
+        a.ops(&Caller::Anonymous, Path::new("trash")),
+        Ops::READ.with(Op::Upload).with(Op::Delete)
+    );
+}
+
+#[test]
+fn access_folders_with_users_grant_to_users() {
+    let a = Access::from_flags(Ops::NONE, &[(p("inbox"), Ops::of(Op::Upload))], true);
+    assert_eq!(a.ops(&Caller::Anonymous, Path::new("inbox")), Ops::NONE);
+    assert_eq!(
+        a.ops(&alice(), Path::new("inbox")),
+        Ops::READ.with(Op::Upload)
+    );
+    assert_eq!(a.ops(&alice(), root()), Ops::READ);
+    assert!(a.any_write());
+    assert!(!a.open_write());
+}
+
+#[test]
+fn nested_folders_build_shallowest_first_in_any_order() {
+    let folders = [
+        (p("a"), Ops::of(Op::Upload)),
+        (p("a/b"), Ops::of(Op::Delete)),
+    ];
+    let reversed = [folders[1].clone(), folders[0].clone()];
+    for given in [&folders[..], &reversed[..]] {
+        let a = Access::from_flags(Ops::NONE, given, false);
+        let up = Ops::READ.with(Op::Upload);
+        assert_eq!(
+            table(&a),
+            [
+                ("/".into(), Ops::READ, Ops::NONE),
+                ("/a".into(), up, Ops::NONE),
+                ("/a/b".into(), up.with(Op::Delete), Ops::NONE),
+            ]
+        );
+    }
+}
+
+#[test]
+fn the_same_folder_twice_merges() {
+    let a = Access::from_flags(
+        Ops::NONE,
+        &[
+            (p("in"), Ops::of(Op::Upload)),
+            (p("in"), Ops::of(Op::Delete)),
+        ],
+        false,
+    );
+    assert_eq!(
+        table(&a),
+        [
+            ("/".into(), Ops::READ, Ops::NONE),
+            (
+                "/in".into(),
+                Ops::READ.with(Op::Upload).with(Op::Delete),
+                Ops::NONE
+            )
+        ]
+    );
+}
+
+#[test]
+fn an_empty_folder_path_merges_into_the_root() {
+    let a = Access::from_flags(Ops::NONE, &[(p(""), Ops::of(Op::Upload))], false);
+    assert_eq!(
+        table(&a),
+        [("/".into(), Ops::READ.with(Op::Upload), Ops::NONE)]
+    );
+}
+
+#[test]
+fn a_rule_covers_its_folder_and_below_but_not_look_alikes() {
+    let a = Access::from_flags(Ops::NONE, &[(p("a"), Ops::of(Op::Upload))], false);
+    let up = Ops::READ.with(Op::Upload);
+    let anon = Caller::Anonymous;
+    assert_eq!(a.ops(&anon, Path::new("a")), up);
+    assert_eq!(a.ops(&anon, Path::new("a/b")), up);
+    assert_eq!(a.ops(&anon, Path::new("ab")), Ops::READ);
+    assert_eq!(a.ops(&anon, Path::new("b/a")), Ops::READ);
+    assert_eq!(a.rule_for(Path::new("a/b")).to_string(), "/a");
+    assert_eq!(a.rule_for(Path::new("ab")).to_string(), "/");
+}
+
+#[test]
+fn ops_at_intersects_and_falls_back_to_the_asked_path() {
+    let a = Access::from_flags(Ops::NONE, &[(p("inbox"), Ops::of(Op::Upload))], false);
+    let anon = Caller::Anonymous;
+    let inbox = Path::new("inbox");
+    let other = Path::new("other");
+    assert_eq!(
+        a.ops_at(&anon, inbox, Some(inbox)),
+        Ops::READ.with(Op::Upload)
+    );
+    assert_eq!(a.ops_at(&anon, inbox, Some(other)), Ops::READ);
+    assert_eq!(a.ops_at(&anon, other, Some(inbox)), Ops::READ);
+    assert_eq!(a.ops_at(&anon, inbox, None), Ops::READ.with(Op::Upload));
+    assert_eq!(a.ops_at(&anon, other, None), Ops::READ);
+}
+
+#[test]
+fn anywhere_questions_see_a_folder_only_grant() {
+    let a = Access::from_flags(Ops::NONE, &[(p("inbox"), Ops::of(Op::Upload))], false);
+    assert_eq!(
+        a.ops_anywhere(&Caller::Anonymous),
+        Ops::READ.with(Op::Upload)
+    );
+    assert!(a.any_write() && a.open_write());
+
+    let a = Access::from_flags(Ops::NONE, &[(p("inbox"), Ops::of(Op::Upload))], true);
+    assert_eq!(a.ops_anywhere(&Caller::Anonymous), Ops::NONE);
+    assert_eq!(a.ops_anywhere(&alice()), Ops::READ.with(Op::Upload));
+    assert!(a.any_write());
+    assert!(!a.open_write());
+}
+
+#[test]
+fn has_rule_within_sees_the_folder_and_its_ancestors() {
+    let a = Access::from_flags(Ops::NONE, &[(p("a/b"), Ops::of(Op::Upload))], false);
+    for yes in ["", "a", "a/b"] {
+        assert!(a.has_rule_within(Path::new(yes)), "{yes:?}");
+    }
+    for no in ["c", "a/c", "a/b/c", "ab"] {
+        assert!(!a.has_rule_within(Path::new(no)), "{no:?}");
+    }
+}
+
+#[test]
+fn parse_dir_normalizes() {
+    for same in [
+        "inbox",
+        "/inbox",
+        "inbox/",
+        "./inbox",
+        "/inbox/",
+        "./inbox/.",
+    ] {
+        assert_eq!(parse_dir(same), Ok(p("inbox")), "{same}");
+    }
+    for same in ["a/b", "a//b", "a/./b", "/a/b/"] {
+        assert_eq!(parse_dir(same), Ok(p("a/b")), "{same}");
+    }
+    for root in ["/", ".", "./", "//"] {
+        assert_eq!(parse_dir(root), Ok(p("")), "{root}");
+    }
+}
+
+#[test]
+fn parse_dir_refuses() {
+    assert_eq!(parse_dir(""), Err(DirError::Empty));
+    assert_eq!(parse_dir("a/../b"), Err(DirError::ParentSegment));
+    assert_eq!(parse_dir(".."), Err(DirError::ParentSegment));
+    assert!(!DirError::Empty.to_string().is_empty());
+}
+
+#[test]
+fn ops_intersect() {
+    let a = Ops::READ.with(Op::Upload).with(Op::Delete);
+    let b = Ops::READ.with(Op::Delete).with(Op::Mkdir);
+    assert_eq!(a.intersect(b), Ops::READ.with(Op::Delete));
+    assert_eq!(a.intersect(Ops::NONE), Ops::NONE);
+    assert_eq!(a.intersect(a), a);
 }
 
 #[test]

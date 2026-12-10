@@ -436,7 +436,7 @@ impl Config {
 
     /// Who may do what, from the flags: one rule for `/`.
     pub fn access(&self) -> Access {
-        Access::from_flags(self.write_ops(), self.has_auth())
+        Access::from_flags(self.write_ops(), &[], self.has_auth())
     }
 
     /// The write flags that were given, for messages: `--write`, or the `--allow-*` flags joined.

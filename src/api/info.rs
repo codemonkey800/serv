@@ -1,5 +1,7 @@
 //! `GET /__serv/api/info`.
 
+use std::path::Path;
+
 use axum::extract::{Request, State};
 use axum::response::Response;
 use serde::Serialize;
@@ -32,7 +34,7 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
         .await
         .unwrap_or_default();
     let c = &s.config;
-    let can = s.access.ops(&Caller::of(req.extensions()));
+    let can = s.access.ops(&Caller::of(req.extensions()), Path::new(""));
     let info = Info {
         version: env!("CARGO_PKG_VERSION"),
         root_name: root_name(&s.root.canon),

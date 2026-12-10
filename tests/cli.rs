@@ -1688,15 +1688,16 @@ mod allow_switches {
         let anon = Caller::Anonymous;
         let c = parse(&["--allow-upload"]);
         let a = c.access();
-        assert!(a.can(&anon, Op::Read) && a.can(&anon, Op::Upload));
-        assert!(!a.can(&anon, Op::Delete));
+        let root = std::path::Path::new("");
+        assert!(a.can(&anon, root, Op::Read) && a.can(&anon, root, Op::Upload));
+        assert!(!a.can(&anon, root, Op::Delete));
 
         let c = parse(&["--allow-upload", "--auth", "alice:pw"]);
         let a = c.access();
         let alice = Caller::User("alice".into());
-        assert!(a.can(&alice, Op::Read) && a.can(&alice, Op::Upload));
-        assert!(!a.can(&alice, Op::Mkdir));
-        assert!(a.ops(&anon).is_empty());
+        assert!(a.can(&alice, root, Op::Read) && a.can(&alice, root, Op::Upload));
+        assert!(!a.can(&alice, root, Op::Mkdir));
+        assert!(a.ops(&anon, root).is_empty());
     }
 
     #[test]

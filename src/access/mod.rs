@@ -6,13 +6,14 @@
 //! `sha256:<hex>` / `sha512:<hex>` hash (see [`Password`]), and every check compares digests.
 //!
 //! An [`Op`] is one thing a caller can do, and [`Ops`] is a set of them. [`Access`] says which
-//! operations a caller holds. It has one rule, for `/`, built from the `--write` and
-//! `--allow-*` flags: path rules come with #15 and per-user rules with #16. Until then every
-//! user has the same rights.
+//! operations a caller holds. It has a rule per folder, built from the `--write` and
+//! `--allow-*` flags, and the closest rule wins whole. Per-user rules come with #16: until then
+//! every user has the same rights.
 
 mod password;
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Serialize, Serializer};
@@ -128,6 +129,11 @@ impl Ops {
         self.0 == 0
     }
 
+    /// Only what both sets hold.
+    pub const fn intersect(self, other: Ops) -> Ops {
+        Ops(self.0 & other.0)
+    }
+
     /// Whether the set holds any write operation (`read` alone does not count).
     pub const fn any_write(self) -> bool {
         self.0 & Ops::WRITE.0 != 0
@@ -151,50 +157,209 @@ impl Serialize for Ops {
     }
 }
 
-/// What each caller may do.
+/// What the callers of one rule may do: a set of operations for each group.
 ///
-/// There is one rule, for `/`: it holds `read` plus the write operations the flags turn on.
-/// It applies to everyone when no user is defined, and to signed-in users only when there are
-/// users (the default group). #15 adds path rules and #16 per-user rules, and both will add a
-/// path argument to the checks here.
+/// `anyone` applies to every caller and `users` only to signed-in ones. #16 adds per-name
+/// grants here, so `rule_for` and `ops` need no change when it lands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Grants {
+    pub anyone: Ops,
+    pub users: Ops,
+}
+
+impl Grants {
+    /// The operations `caller` holds under these grants.
+    pub fn for_caller(&self, caller: &Caller) -> Ops {
+        match caller {
+            Caller::Anonymous => self.anyone,
+            Caller::User(_) => self.anyone.union(self.users),
+        }
+    }
+}
+
+/// The grants for one folder, which cover everything below it unless a deeper rule exists.
+///
+/// `folder` is relative to the served root with no leading `/`: the root is the empty path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rule {
+    pub folder: PathBuf,
+    pub grants: Grants,
+}
+
+impl fmt::Display for Rule {
+    /// `/` for the root, `/inbox` and `/a/b` for folders.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.folder.as_os_str().is_empty() {
+            return f.write_str("/");
+        }
+        for part in self.folder.components() {
+            write!(f, "/{}", part.as_os_str().to_string_lossy())?;
+        }
+        Ok(())
+    }
+}
+
+/// Why a `DIR` value was refused. Messages fit after a `--allow-upload=...: ` prefix.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum DirError {
+    #[error("the folder is empty; leave out the = for the whole share, or name a folder")]
+    Empty,
+    #[error("a folder cannot hold a '..' segment")]
+    ParentSegment,
+    #[error("a folder cannot hold a drive or ':' segment")]
+    BadSegment,
+}
+
+/// Reads a `DIR` value: plain text relative to the served root, with no disk access.
+///
+/// Splits on `/` (and `\` on Windows) and drops empty and `.` segments, so `inbox`, `/inbox`,
+/// `inbox/` and `./inbox` are the same folder, and `/`, `.` and `./` are the root (the empty
+/// path). An empty value, a `..` segment and, on Windows, a segment with `:` are errors.
+pub fn parse_dir(dir: &str) -> Result<PathBuf, DirError> {
+    if dir.is_empty() {
+        return Err(DirError::Empty);
+    }
+    let is_sep = |c: char| c == '/' || (cfg!(windows) && c == '\\');
+    let mut out = PathBuf::new();
+    for seg in dir.split(is_sep) {
+        match seg {
+            "" | "." => {}
+            ".." => return Err(DirError::ParentSegment),
+            _ if cfg!(windows) && seg.contains(':') => return Err(DirError::BadSegment),
+            _ => out.push(seg),
+        }
+    }
+    Ok(out)
+}
+
+/// What each caller may do, by folder.
+///
+/// A rule per folder, always with one for the root. The closest rule above a path (or at it)
+/// wins whole: rules do not stack. Every check takes a root-relative path. Per-user rules
+/// come with #16.
 #[derive(Debug, Clone)]
 pub struct Access {
-    root: Ops,
-    users: bool,
+    /// Deepest folder first, so the first prefix match is the closest rule.
+    rules: Vec<Rule>,
 }
 
 impl Access {
-    /// Builds the rule. `write` is the write operations the flags turn on, and `read` is always
-    /// added. `users` is true when any user is defined, which makes the default group `users`.
-    pub fn from_flags(write: Ops, users: bool) -> Access {
-        Access {
-            root: Ops::READ.union(write),
-            users,
+    /// Builds the rules from the flags.
+    ///
+    /// `everywhere` is the write operations the bare flags turn on. `folders` holds the
+    /// operations each `=DIR` flag turns on, with canonical root-relative paths; the same
+    /// folder twice merges, and the empty path merges into the root rule. `users` is true when
+    /// any user is defined, which makes the default group `users` instead of `anyone`.
+    ///
+    /// The root rule gets `read` plus `everywhere`. Each folder then gets a rule, shallowest
+    /// first, that starts as a copy of the closest rule above it and adds its own operations.
+    pub fn from_flags(everywhere: Ops, folders: &[(PathBuf, Ops)], users: bool) -> Access {
+        let group = |ops: Ops| {
+            if users {
+                Grants {
+                    anyone: Ops::NONE,
+                    users: ops,
+                }
+            } else {
+                Grants {
+                    anyone: ops,
+                    users: Ops::NONE,
+                }
+            }
+        };
+        let add = |g: Grants, ops: Ops| Grants {
+            anyone: g.anyone.union(group(ops).anyone),
+            users: g.users.union(group(ops).users),
+        };
+
+        let mut root_ops = Ops::READ.union(everywhere);
+        let mut merged: Vec<(PathBuf, Ops)> = Vec::new();
+        for (folder, ops) in folders {
+            if folder.as_os_str().is_empty() {
+                root_ops = root_ops.union(*ops);
+            } else if let Some(entry) = merged.iter_mut().find(|(f, _)| f == folder) {
+                entry.1 = entry.1.union(*ops);
+            } else {
+                merged.push((folder.clone(), *ops));
+            }
+        }
+        merged.sort_by_key(|(f, _)| f.components().count());
+
+        let mut rules = vec![Rule {
+            folder: PathBuf::new(),
+            grants: group(root_ops),
+        }];
+        for (folder, ops) in merged {
+            let parent = rules
+                .iter()
+                .filter(|r| folder.starts_with(&r.folder))
+                .max_by_key(|r| r.folder.components().count())
+                .map(|r| r.grants)
+                .unwrap_or_default();
+            rules.push(Rule {
+                grants: add(parent, ops),
+                folder,
+            });
+        }
+        rules.sort_by_key(|r| std::cmp::Reverse(r.folder.components().count()));
+        Access { rules }
+    }
+
+    /// The closest rule at or above `path` (root-relative).
+    pub fn rule_for(&self, path: &Path) -> &Rule {
+        self.rules
+            .iter()
+            .find(|r| path.starts_with(&r.folder))
+            .expect("the root rule covers every path")
+    }
+
+    /// The operations `caller` holds at `path`. An anonymous caller holds none when users exist.
+    pub fn ops(&self, caller: &Caller, path: &Path) -> Ops {
+        self.rule_for(path).grants.for_caller(caller)
+    }
+
+    /// Whether `caller` may do `op` at `path`.
+    pub fn can(&self, caller: &Caller, path: &Path, op: Op) -> bool {
+        self.ops(caller, path).contains(op)
+    }
+
+    /// The operations that hold both at the folder as asked and at its real location. With no
+    /// real location (it is outside the root), only the folder as asked counts.
+    pub fn ops_at(&self, caller: &Caller, asked: &Path, real: Option<&Path>) -> Ops {
+        let at_asked = self.ops(caller, asked);
+        match real {
+            Some(real) => at_asked.intersect(self.ops(caller, real)),
+            None => at_asked,
         }
     }
 
-    /// The operations `caller` holds. An anonymous caller holds none when users exist.
-    pub fn ops(&self, caller: &Caller) -> Ops {
-        if self.users && matches!(caller, Caller::Anonymous) {
-            Ops::NONE
-        } else {
-            self.root
-        }
+    /// Every operation `caller` holds in some rule.
+    pub fn ops_anywhere(&self, caller: &Caller) -> Ops {
+        self.rules
+            .iter()
+            .fold(Ops::NONE, |all, r| all.union(r.grants.for_caller(caller)))
     }
 
-    /// Whether `caller` may do `op`.
-    pub fn can(&self, caller: &Caller, op: Op) -> bool {
-        self.ops(caller).contains(op)
+    /// Whether some rule's folder is `path` or below it.
+    pub fn has_rule_within(&self, path: &Path) -> bool {
+        self.rules.iter().any(|r| r.folder.starts_with(path))
     }
 
-    /// Whether some rule grants a write operation to anyone (guard 1).
+    /// Whether some rule grants a write operation to anyone (guard 1 counts any group).
     pub fn any_write(&self) -> bool {
-        self.root.any_write()
+        self.rules
+            .iter()
+            .any(|r| r.grants.anyone.union(r.grants.users).any_write())
     }
 
-    /// Whether a caller who isn't signed in holds a write operation.
+    /// Whether a caller who isn't signed in holds a write operation in some rule.
     pub fn open_write(&self) -> bool {
-        !self.users && self.root.any_write()
+        self.rules.iter().any(|r| r.grants.anyone.any_write())
+    }
+
+    /// The rules, shallowest first.
+    pub fn rules(&self) -> impl Iterator<Item = &Rule> {
+        self.rules.iter().rev()
     }
 }
 
