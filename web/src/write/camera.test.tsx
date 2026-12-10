@@ -92,10 +92,12 @@ describe('camera upload', () => {
     const menu = screen.getByRole('menu', { name: 'Upload' });
     expect([...menu.querySelectorAll('[role=menuitem]')].map((i) => i.textContent)).toEqual([
       'Choose files',
-      'Take photo or video',
+      'Take photo',
+      'Record video',
     ]);
     expect(b).toHaveAttribute('aria-expanded', 'true');
     expect(click).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(item('Choose files'));
   });
 
   it('Choose files clicks the picker and closes the menu', async () => {
@@ -112,24 +114,44 @@ describe('camera upload', () => {
     expect(screen.queryByRole('menu')).toBeNull();
   });
 
-  it('Take photo or video clicks the camera input and closes the menu', async () => {
+  it('Take photo opens the camera input for images and closes the menu', async () => {
     touch();
     const { container, picker, camera } = await mount();
     const click = vi.spyOn(camera!, 'click');
     const other = vi.spyOn(picker!, 'click');
     fireEvent.click(bar(container));
     flush();
-    fireEvent.click(item('Take photo or video'));
+    fireEvent.click(item('Take photo'));
     flush();
+    expect(camera).toHaveAttribute('accept', 'image/*');
     expect(click).toHaveBeenCalledTimes(1);
     expect(other).not.toHaveBeenCalled();
     expect(screen.queryByRole('menu')).toBeNull();
   });
 
-  it('the camera input asks for an image or video capture, one file', async () => {
+  it('Record video opens the camera input for video and closes the menu', async () => {
+    touch();
+    const { container, camera } = await mount();
+    const click = vi.spyOn(camera!, 'click');
+    fireEvent.click(bar(container));
+    flush();
+    fireEvent.click(item('Record video'));
+    flush();
+    expect(camera).toHaveAttribute('accept', 'video/*');
+    expect(click).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('menu')).toBeNull();
+    // Back to photo: the accept value follows the entry chosen last.
+    fireEvent.click(bar(container));
+    flush();
+    fireEvent.click(item('Take photo'));
+    flush();
+    expect(camera).toHaveAttribute('accept', 'image/*');
+  });
+
+  it('the camera input captures a single file and accepts one media type', async () => {
     const { camera } = await mount();
     expect(camera).not.toBeNull();
-    expect(camera).toHaveAttribute('accept', 'image/*,video/*');
+    expect(camera).toHaveAttribute('accept', 'image/*');
     expect(camera!.hasAttribute('capture')).toBe(true);
     expect(camera!.hasAttribute('multiple')).toBe(false);
     expect(camera!.hidden).toBe(true);
@@ -179,6 +201,17 @@ describe('camera upload', () => {
     expect(screen.queryByRole('menu')).toBeNull();
   });
 
+  it('changing folder closes the menu', async () => {
+    touch();
+    const { container } = await mount();
+    fireEvent.click(bar(container));
+    flush();
+    expect(screen.getByRole('menu')).toBeTruthy();
+    go('/d/sub/');
+    await settle();
+    expect(screen.queryByRole('menu')).toBeNull();
+  });
+
   it('without upload permission there is no button and no camera input', async () => {
     touch();
     const { container, camera, picker } = await mount(['read', 'mkdir']);
@@ -197,7 +230,7 @@ describe('camera upload', () => {
     flush();
     const menu = screen.getByRole('menu', { name: 'Upload' });
     expect(menu.closest('.upfab')).not.toBeNull();
-    expect(menu.querySelectorAll('[role=menuitem]')).toHaveLength(2);
+    expect(menu.querySelectorAll('[role=menuitem]')).toHaveLength(3);
     expect(f).toHaveAttribute('aria-expanded', 'true');
   });
 });

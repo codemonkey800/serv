@@ -105,6 +105,12 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
 
   // ---- actions ----
   const siblings = () => h.entries().map((e) => e.name);
+  // One hidden input serves both capture entries: set what it accepts just before opening it.
+  const takeCapture = (accept: string) => {
+    if (!camera) return;
+    camera.accept = accept;
+    camera.click();
+  };
   const openMkdir = () => browsing() && canMkdir() && setDialog({ type: 'mkdir' });
   const startRename = (e: Entry | undefined) => {
     if (!e || !browsing() || !canRename()) return;
@@ -231,7 +237,7 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
         </button>
       </Show>
       <Show when={canUpload()}>
-        <UploadButton variant="bar" onFiles={() => picker?.click()} onCamera={() => camera?.click()} />
+        <UploadButton variant="bar" dir={h.dir()} onFiles={() => picker?.click()} onCamera={takeCapture} />
       </Show>
     </span>
   );
@@ -253,7 +259,7 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
         />
         <input
           type="file"
-          accept="image/*,video/*"
+          accept="image/*"
           capture="environment"
           hidden
           data-camera-input
@@ -273,7 +279,7 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
       </Show>
       <Show when={browsing() && canUpload()}>
         <Portal mount={h.root}>
-          <UploadButton variant="fab" onFiles={() => picker?.click()} onCamera={() => camera?.click()} />
+          <UploadButton variant="fab" dir={h.dir()} onFiles={() => picker?.click()} onCamera={takeCapture} />
         </Portal>
       </Show>
       <Show when={drag()}>
