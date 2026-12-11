@@ -300,6 +300,21 @@ impl Config {
         }
     }
 
+    /// Refuses `--random-route` with `--silent`: the banner is the only place the route is shown.
+    /// [`run`](crate::run) calls this before it adds the random segment; `serve` and `serve_all`
+    /// ignore `random_route`, so they don't need it.
+    pub fn check_random_route(&self) -> Result<()> {
+        if self.random_route && self.silent {
+            let route = self.named("random_route", "--random-route");
+            let silent = self.named("silent", "--silent");
+            bail!(
+                "{route} can't be used with {silent}: the banner is the only place the route \
+                 is shown, so nobody could reach the server. Drop one of them"
+            );
+        }
+        Ok(())
+    }
+
     /// Checks flag combinations that can't work or aren't safe.
     pub fn validate(&self) -> Result<()> {
         if self.root.is_dir() {
@@ -348,14 +363,6 @@ impl Config {
             bail!(
                 "--webdav needs directory listings, because PROPFIND is a folder listing; \
                  remove -d false or drop --webdav"
-            );
-        }
-        if self.random_route && self.silent {
-            let route = self.named("random_route", "--random-route");
-            let silent = self.named("silent", "--silent");
-            bail!(
-                "{route} can't be used with {silent}: the banner is the only place the route \
-                 is shown, so nobody could reach the server. Drop one of them"
             );
         }
         self.names()?;

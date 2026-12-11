@@ -22,7 +22,7 @@ async fn spawn_routed(
         .with_random_segment()
         .unwrap();
     let route = prefix.as_str().to_string();
-    // `random_route` stays off: test configs are silent, and `validate` refuses the pair.
+    // `random_route` stays off: test configs are silent, and `check_random_route` refuses the pair.
     let s = common::spawn(move |c| {
         c.path_prefix = prefix;
         f(c);
@@ -155,19 +155,16 @@ struct Started {
     route: String,
 }
 
-fn start(root: &std::path::Path) -> Started {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_serv"));
-    for k in [
-        "SERV_RANDOM_ROUTE",
-        "SERV_PATH_PREFIX",
-        "SERV_SILENT",
-        "SERV_USERNAME",
-        "SERV_PASSWORD",
-        "SERV_AUTH",
-        "SERV_CONFIG",
-    ] {
+/// Drops every `SERV_*` variable, so neither a developer's settings nor another test's leak in.
+fn remove_serv_env(cmd: &mut Command) {
+    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("SERV_")) {
         cmd.env_remove(k);
     }
+}
+
+fn start(root: &std::path::Path) -> Started {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_serv"));
+    remove_serv_env(&mut cmd);
     let child = cmd
         .args(["-a", "127.0.0.1", "-p", "0", "--no-qr", "--random-route"])
         .arg(root)
@@ -255,10 +252,9 @@ async fn the_binary_prints_a_fresh_route_on_every_start() {
 #[test]
 fn the_binary_refuses_random_route_with_silent() {
     let root = tempfile::tempdir().unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_serv"))
-        .env_remove("SERV_RANDOM_ROUTE")
-        .env_remove("SERV_SILENT")
-        .env_remove("SERV_CONFIG")
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_serv"));
+    remove_serv_env(&mut cmd);
+    let out = cmd
         .args(["--random-route", "-s"])
         .arg(root.path())
         .stdin(Stdio::null())

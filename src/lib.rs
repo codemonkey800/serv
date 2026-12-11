@@ -45,6 +45,7 @@ pub fn app(state: AppState) -> Router {
 /// Validates, binds, prints the banner, opens the browser for `-o`, and serves until Ctrl-C.
 pub async fn run(mut config: Config) -> Result<()> {
     config.validate()?;
+    config.check_random_route()?;
     if config.random_route {
         config.path_prefix = config
             .path_prefix

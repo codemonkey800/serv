@@ -666,8 +666,9 @@ fn random_route_key_and_its_overrides() {
         &[s(root.path())],
         &[],
     );
+    c.validate().unwrap();
     let msg = c
-        .validate()
+        .check_random_route()
         .expect_err("random-route with silent")
         .to_string();
     assert!(msg.contains("`random-route` in serv.toml"), "{msg}");

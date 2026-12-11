@@ -857,14 +857,18 @@ fn random_route_with_silent_is_refused() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().to_str().unwrap();
     let e = parse(&["--random-route", "-s", dir])
-        .validate()
+        .check_random_route()
         .expect_err("--random-route with --silent")
         .to_string();
     assert!(
         e.contains("--random-route") && e.contains("--silent"),
         "{e}"
     );
-    parse(&["--random-route", dir]).validate().unwrap();
+    parse(&["--random-route", dir])
+        .check_random_route()
+        .unwrap();
+    // `validate` doesn't refuse it: `serve` and `serve_all` ignore `random_route`.
+    parse(&["--random-route", "-s", dir]).validate().unwrap();
 }
 
 #[test]
