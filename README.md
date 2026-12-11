@@ -309,11 +309,24 @@ serv --hash-password                 # asks for the password, prints sha256:<hex
 serv --auth alice:sha256:<hex> ~/share
 ```
 
+To keep the logins in a file, which also keeps them out of the process list:
+
+```sh
+serv --auth-file ~/.config/serv/users ~/share
+```
+
+```text
+# the team's logins
+alice:pw1
+bob:sha256:<hex>
+```
+
 - **`--auth USER:PASS`** adds a user. Repeat it for more. The name ends at the first `:`, so a password may hold more colons. `PASS` can be a hash, as below.
 - **`SERV_AUTH`** holds the same `USER:PASS` values, one per line, and keeps the passwords out of the process list. `--auth` on the command line replaces it.
+- **`--auth-file FILE`** (or `SERV_AUTH_FILE`, or the `auth-file` config key) adds the users in a file, one `USER:PASS` per line, taken as `--auth` takes it. Blank lines and lines that start with `#` are skipped. There are no inline comments and nothing is trimmed, so a `#` or a space later in a line is part of the password. A name that starts with `#` has to be given with `--auth`. The file adds to `--auth`, the shorthand and `[[user]]` entries, and a name defined twice is an error. A bad line is reported with the file and line number, never the password. serv reads the file once at startup, so restart it after you edit the file. A file with no users stops serv, and so does a file inside the served folder, where `/users` would be downloadable. On Unix, serv warns when group or others can access the file: run `chmod 600` on it.
 - **`--username` and `--password`** are the shorthand for one user. They combine with `--auth`, and the shorthand user comes first.
 - **`[[user]]` entries** in a [config file](#config-file) add more users. They combine with the flags.
-- **Hashed passwords.** Anywhere a password is accepted, you can give its SHA-256 or SHA-512 hash instead, as `sha256:<hex>` or `sha512:<hex>`, so the password itself stays out of the shell history, the process list and the config file. It works in `--auth`, `SERV_AUTH`, `--password`, `SERV_PASSWORD`, the `auth` and `password` config keys and `[[user]]` entries. The hex can be upper or lower case, and so can the scheme name. `serv --hash-password` makes one: it asks for the password twice without showing it, then prints `sha256:<hex>`. `--hash-password=sha512` prints a SHA-512 hash. The scheme name is case-insensitive. When stdin is not a terminal, serv reads it to its end instead, which is how you script it. Nothing is hidden then, and the input is one line (one trailing newline is allowed). An empty password, a second line or input that isn't UTF-8 is an error. So is a control character, such as a tab, in either mode. `--hash-password` ignores the `SERV_*` variables. To hash by hand, use `printf %s 'pw' | sha256sum | cut -d' ' -f1` (or `sha512sum`) and put `sha256:` (or `sha512:`) in front. Use `printf`, not `echo`: `echo` adds a newline, and the hash of `pw\n` is a different hash.
+- **Hashed passwords.** Anywhere a password is accepted, you can give its SHA-256 or SHA-512 hash instead, as `sha256:<hex>` or `sha512:<hex>`, so the password itself stays out of the shell history, the process list and the config file. It works in `--auth`, `SERV_AUTH`, the auth file, `--password`, `SERV_PASSWORD`, the `auth` and `password` config keys and `[[user]]` entries. The hex can be upper or lower case, and so can the scheme name. `serv --hash-password` makes one: it asks for the password twice without showing it, then prints `sha256:<hex>`. `--hash-password=sha512` prints a SHA-512 hash. The scheme name is case-insensitive. When stdin is not a terminal, serv reads it to its end instead, which is how you script it. Nothing is hidden then, and the input is one line (one trailing newline is allowed). An empty password, a second line or input that isn't UTF-8 is an error. So is a control character, such as a tab, in either mode. `--hash-password` ignores the `SERV_*` variables. To hash by hand, use `printf %s 'pw' | sha256sum | cut -d' ' -f1` (or `sha512sum`) and put `sha256:` (or `sha512:`) in front. Use `printf`, not `echo`: `echo` adds a newline, and the hash of `pw\n` is a different hash.
 - **A password that starts with `sha256:` or `sha512:` is always a hash.** If what follows isn't exactly 64 (or 128) hex characters, serv refuses to start rather than treat the text as a password. This is a change: such a password used to work as plain text. If your real password starts that way, give its hash instead. A hash can stand for any password.
 - **Same rights for everyone, unless you set rules.** By default every user can do what any other can, and a write switch limited to a folder with `--allow-upload=DIR` holds for every user. To give people different rights, see [Permissions](#permissions).
 - **Username rules.** A name can't be empty, can't contain `:` or control characters (a newline, say), can't be `anyone` or `users`, can't be `sha256` or `sha512` in any case (so `--auth sha256:<hex>` with the `USER:` part left out is refused, not read as the user `sha256`), and can only be defined once. Reserved names are case-sensitive, so `Anyone` is allowed. serv checks them at startup and exits with an error that names the user, never the password.
@@ -570,7 +583,7 @@ serv --write --username me --password secret ~/share  # write mode on the LAN, w
 serv -S -C cert.pem -K key.pem .                      # HTTPS
 ```
 
-Set `SERV_PASSWORD` instead of `--password`, or `SERV_AUTH` instead of `--auth`, to keep the password out of the process list. Either one can hold a `sha256:` or `sha512:` [hash](#logins) instead of the password.
+Set `SERV_PASSWORD` instead of `--password`, `SERV_AUTH` instead of `--auth`, or put the logins in a file with `--auth-file`, to keep the password out of the process list. Each of them can hold a `sha256:` or `sha512:` [hash](#logins) instead of the password.
 
 ### Flags
 
@@ -600,6 +613,7 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `-P`, `--proxy <URL>`             | Proxy requests that resolve to nothing | `SERV_PROXY` |
 | `--spa[=FILE]`                    | Serve this root file, default `index.html`, for unknown extension-less HTML requests | `SERV_SPA` |
 | `--auth <USER:PASS>`              | Add a basic auth user. `PASS` can be a `sha256:` or `sha512:` hash. Repeat it for more users | `SERV_AUTH` |
+| `--auth-file <FILE>`              | Add basic auth users from a file, one `USER:PASS` per line | `SERV_AUTH_FILE` |
 | `--username <USER>`               | Basic auth user | `SERV_USERNAME` |
 | `--password <PASS>`               | Basic auth password, or its `sha256:` or `sha512:` hash | `SERV_PASSWORD` |
 | `--hash-password[=SCHEME]`        | Print the hash of a password, and exit. Asked for without echo on a terminal, else read from stdin (not hidden, one line). `SCHEME` is `sha256` (default) or `sha512` |  |
@@ -654,7 +668,7 @@ Every flag except `-v`, `-h`, `--hash-password`, `--completions` and `--manpage`
 | `--address`, `--hide` | Comma-separated | `SERV_ADDRESS=127.0.0.1,::1`, `SERV_HIDE='*.log,node_modules'` |
 
 - **Booleans.** `true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off`, `y`, `n`, `t` and `f`, in any case. Anything else stops serv with an error. For an `--allow-*` switch, a value like `yes` or `1` is the boolean, so a folder with such a name is written `./yes`; serv stops at startup if the folder exists and the plain word was used.
-- **Empty is unset.** `SERV_PORT=` is the same as no variable at all. The one exception is `SERV_USERNAME`, `SERV_PASSWORD` and `SERV_AUTH`: when one is set but empty (and its flag isn't given), serv stops with an error instead of starting without auth. Unset it or give it a value.
+- **Empty is unset.** `SERV_PORT=` is the same as no variable at all. The one exception is `SERV_USERNAME`, `SERV_PASSWORD`, `SERV_AUTH` and `SERV_AUTH_FILE`: when one is set but empty (and its flag isn't given), serv stops with an error instead of starting without auth. Unset it or give it a value.
 - **Precedence.** A flag beats its variable, a variable beats the [config file](#config-file), and the file beats the default. The exception is a switch: one turned on by its variable can't be turned off from the command line, because `--write=false` is rejected. Unset the variable instead. Optional-value flags (which now include the four `--allow-*` switches and `--anonymous`), `-d` and `-i` can be turned off with `=false`, so `--allow-upload=false` turns off a variable's `SERV_ALLOW_UPLOAD=inbox`.
 - **Kubernetes and Docker links.** `SERV_PORT` collides with the variables Kubernetes and Docker links inject for a service. A Service named `serv` sets `SERV_PORT=tcp://10.0.0.1:80`, which isn't a port. Name the Service something other than `serv`, or set `enableServiceLinks: false` on the pod.
 - **Optional values and `=`.** The boolean rule holds on the command line too, so `--spa=true` is the same as a bare `--spa`.
@@ -700,11 +714,11 @@ The key is the flag's name without the dashes in front, so `--no-dotfiles` is `n
 
 - **Precedence.** A flag beats its variable, a variable beats the file, and the file beats the default. A switch the file turns on can be turned off with its variable (`SERV_WRITE=false`), but not from the command line.
 - **Only `--config` or `SERV_CONFIG` loads a file.** serv never looks for `serv.toml` on its own.
-- **Relative paths** in the file (`path`, `cert`, `key`, `mimetypes`, `cache-dir`) are relative to the file's folder, not to where you start serv. `~` isn't expanded. The folder in `allow-upload = "inbox"` and its three siblings is the exception: it is relative to the served folder, as `--allow-upload=inbox` is.
+- **Relative paths** in the file (`path`, `cert`, `key`, `mimetypes`, `cache-dir`, `auth-file`) are relative to the file's folder, not to where you start serv. `~` isn't expanded. The folder in `allow-upload = "inbox"` and its three siblings is the exception: it is relative to the served folder, as `--allow-upload=inbox` is.
 - **Mistakes stop serv.** An unknown key, a wrong type or a syntax error is an error with the file, line and column. It never prints the line itself or a password.
 - **`upload-mode` is a string.** Write `upload-mode = "644"`. A bare number is refused, because TOML reads it as decimal.
 - **Put top-level keys before the first `[[user]]` or `[[access]]`.** TOML reads a key after either header as part of that table, so serv refuses it.
-- **Passwords can be hashes.** A `password` or `auth` value can be a `sha256:` or `sha512:` [hash](#logins), as `bob` is above. Hashed or not, treat the file as a secret: keep it out of version control and out of the served folder. serv refuses to start when a file with `[[user]]`, `auth` or `password` is inside the folder it serves, even if a flag overrides those keys. Move the file out, or give the passwords with `SERV_AUTH`. A file without passwords can sit in the folder, but it is served like any other file, so `/serv.toml` is downloadable.
+- **Passwords can be hashes.** A `password` or `auth` value can be a `sha256:` or `sha512:` [hash](#logins), as `bob` is above. Hashed or not, treat the file as a secret: keep it out of version control and out of the served folder. serv refuses to start when a file with `[[user]]`, `auth` or `password` is inside the folder it serves, even if a flag overrides those keys. Move the file out, give the passwords with `SERV_AUTH`, or move them to an `auth-file` outside the folder. A file without passwords can sit in the folder, but it is served like any other file, so `/serv.toml` is downloadable.
 - **Access rules** go in `[[access]]` tables: a `path` and an `allow` table of grants, such as `allow = { anyone = "read", alice = "all" }`. `path` is relative to the served folder, like the `DIR` in `--allow-upload=DIR`. They only work in a config file, and the flags `--allow-*=DIR` and `--anonymous=DIR` can't be combined with them. See [Permissions](#permissions).
 
 </details>
@@ -916,7 +930,7 @@ serv is built for your own machine and your local network. Keep these in mind be
 - **It isn't hardened for the public internet.** If you expose it, put it behind a reverse proxy with TLS and turn on basic auth. To serve it at a subpath, see [Behind a reverse proxy](#behind-a-reverse-proxy).
 - **Logins have the same rights unless you set rules.** By default every login can do what any other can. [`[[access]]` rules](#permissions) give each user, or `anyone`, their own rights per folder.
 - **Rules cover serv, not the disk.** They decide who may do what through serv. Hard links, and the targets of symlinks that `--follow-external-symlinks` lets out of the root, are not checked.
-- **A password given as a flag is visible in the process list.** `--auth` and `--password` show up in `ps` for anyone on the machine. Prefer `SERV_AUTH` or `SERV_PASSWORD` where you can, or give a [hash](#logins) instead of the password.
+- **A password given as a flag is visible in the process list.** `--auth` and `--password` show up in `ps` for anyone on the machine. Prefer `SERV_AUTH`, `SERV_PASSWORD` or `--auth-file` where you can, or give a [hash](#logins) instead of the password.
 - **A hash keeps the password out of sight, not out of reach.** With `sha256:` or `sha512:` in place of a password, the password itself never lands in `ps`, the shell history or a config file, and the hash can't be used to sign in. But the hash is unsalted and fast, so someone who gets it can guess a short or common password from it offline. Use a long random password. Basic auth over plain HTTP still sends the password itself.
 - **Write mode can delete files for good.** There is no trash or undo. See [Write mode](#write-mode) for the safety checks.
 - **Basic auth over plain HTTP is clear text.** The password travels unencrypted, which matters most when you mount WebDAV over a network you don't trust. Use `--tls` or a [TLS reverse proxy](#behind-a-reverse-proxy) there.
