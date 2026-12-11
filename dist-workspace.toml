@@ -27,7 +27,7 @@ github-build-setup = "../build-setup.yml"
 # publish-crates needs contents (checkout) and id-token (crates.io Trusted Publishing)
 github-custom-job-permissions = { "publish-crates" = { contents = "read", id-token = "write" } }
 # Which actions to run on pull requests
-pr-run-mode = "plan"
+pr-run-mode = "upload"
 # Path that installers should place binaries in
 install-path = ["$XDG_BIN_HOME/", "$XDG_DATA_HOME/../bin", "~/.local/bin"]
 # Whether to install an updater program
