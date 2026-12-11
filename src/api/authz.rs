@@ -149,7 +149,12 @@ fn check(
 /// A missing path under a link into a folder the caller can't read must answer as a refusal,
 /// not a 404: a 404 would show which names exist there. Only with more than one rule, and never
 /// for a root that is one file.
-fn denied_when_missing(access: &Access, caller: &Caller, root: &Root, asked: &Path) -> bool {
+pub(crate) fn denied_when_missing(
+    access: &Access,
+    caller: &Caller,
+    root: &Root,
+    asked: &Path,
+) -> bool {
     if access.rule_count() < 2 || root.file.is_some() {
         return false;
     }

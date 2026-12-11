@@ -184,3 +184,33 @@ async fn the_size_of_a_closed_folder_is_refused() {
     let res = size(&srv, "/private/nope/", None).await;
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn a_missing_scope_below_a_link_into_a_closed_folder_is_not_a_404() {
+    let srv = standard(|_| {}).await;
+    symlink("../private", srv.path("pub/dlink")).unwrap();
+    srv.write("private/sub/deep.txt", b"x");
+    for who in [None, Some(BOB)] {
+        let existing = search(&srv, "q=txt&path=/pub/dlink/sub/", who).await;
+        let missing = search(&srv, "q=txt&path=/pub/dlink/nope/", who).await;
+        assert_eq!(existing["results"], serde_json::json!([]), "{who:?}");
+        assert_eq!(
+            existing, missing,
+            "{who:?}: nothing is learned from the answer"
+        );
+    }
+    // Alice reads there, and a missing scope is still a 404 for her. (The index never
+    // descends into links, so a scope through one has no hits of its own.)
+    let alice = search(&srv, "q=txt&path=/pub/dlink/sub/", Some(ALICE)).await;
+    assert_eq!(alice["results"], serde_json::json!([]));
+    let res = get_as(
+        &srv,
+        "/__serv/api/search?q=txt&path=/pub/dlink/nope/",
+        Some(ALICE),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    // A missing scope in a readable folder is a 404 for everyone.
+    let res = get_as(&srv, "/__serv/api/search?q=txt&path=/pub/nope/", None).await;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+}

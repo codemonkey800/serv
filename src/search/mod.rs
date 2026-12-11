@@ -380,20 +380,36 @@ impl Search {
                     asked_prefix()
                 } else {
                     let (root2, p2, opts) = (root.clone(), p.to_owned(), self.resolve_opts.clone());
-                    let resolved =
-                        tokio::task::spawn_blocking(move || safe_path::resolve(&root2, &p2, &opts))
-                            .await
-                            .map_err(|_| QueryError::Internal)??;
-                    if !resolved.is_dir() {
-                        return Err(QueryError::NotAFolder);
-                    }
-                    let readable = root
-                        .rel_of(&resolved.fs_path)
-                        .is_none_or(|real| access.can(caller, real, Op::Read));
-                    if readable {
-                        (resolved.rel != "/").then_some(resolved.rel)
-                    } else {
-                        asked_prefix()
+                    let (access2, caller2, asked2) =
+                        (access.clone(), caller.clone(), asked.clone());
+                    let resolved = tokio::task::spawn_blocking(move || {
+                        let found = safe_path::resolve(&root2, &p2, &opts);
+                        // A missing name under a link into a folder the caller can't read
+                        // answers like an existing one there (an empty result), never 404.
+                        let hide = matches!(found, Err(PathError::NotFound))
+                            && crate::api::authz::denied_when_missing(
+                                &access2, &caller2, &root2, &asked2,
+                            );
+                        (!hide).then_some(found)
+                    })
+                    .await
+                    .map_err(|_| QueryError::Internal)?;
+                    match resolved {
+                        None => asked_prefix(),
+                        Some(found) => {
+                            let resolved = found?;
+                            if !resolved.is_dir() {
+                                return Err(QueryError::NotAFolder);
+                            }
+                            let readable = root
+                                .rel_of(&resolved.fs_path)
+                                .is_none_or(|real| access.can(caller, real, Op::Read));
+                            if readable {
+                                (resolved.rel != "/").then_some(resolved.rel)
+                            } else {
+                                asked_prefix()
+                            }
+                        }
                     }
                 }
             }
