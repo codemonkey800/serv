@@ -42,6 +42,24 @@ impl UploadMode {
     pub fn bits(self) -> u32 {
         self.0
     }
+
+    /// Sets this mode on `file` through its open handle (`fchmod`), never by path, so a link
+    /// swapped in for the file is not followed. The file is synced so the mode is on disk
+    /// before the file moves into place. Off Unix there are no file modes, and `validate`
+    /// refuses the flag, so this does nothing.
+    pub fn apply(self, file: &std::fs::File) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(self.0))?;
+            file.sync_all()
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = file;
+            Ok(())
+        }
+    }
 }
 
 impl fmt::Display for UploadMode {
@@ -118,6 +136,18 @@ mod tests {
             assert_eq!(e, ModeError::SpecialBits(s.to_owned()), "{s:?}");
             assert!(e.to_string().contains("setuid"), "{e}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_sets_the_mode_on_the_open_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("f");
+        let file = std::fs::File::create(&path).unwrap();
+        UploadMode::parse("640").unwrap().apply(&file).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, 0o640);
     }
 
     #[test]

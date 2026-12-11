@@ -79,6 +79,8 @@ pub struct Ctx {
     /// as a listing does. The target is still never named.
     pub follow_external: bool,
     pub mimetypes: Option<PathBuf>,
+    /// `--upload-mode`: the mode every uploaded file gets. `None` leaves it to the umask.
+    pub upload_mode: Option<UploadMode>,
 }
 
 impl Ctx {
@@ -590,7 +592,16 @@ fn place_numbered(part: &Path, dir: &Path, name: &str, max: u32) -> WriteResult<
 /// `Fail` and `Rename` are atomic no-replace, so of two concurrent uploads of one name exactly
 /// one wins (`Fail`) or each gets its own name (`Rename`). The returned entry has the final
 /// name.
-pub fn finish_upload(ctx: &Ctx, up: &UploadTarget) -> WriteResult<Entry> {
+///
+/// `part` is the handle the part file was created with, not a reopened path. This is the one
+/// place `--upload-mode` is set, on that handle before the move, so a `PUT` or a resumable
+/// upload gets the mode by calling this function. A mode that can't be set fails the upload.
+pub fn finish_upload(ctx: &Ctx, up: &UploadTarget, part: fs::File) -> WriteResult<Entry> {
+    if let Some(mode) = ctx.upload_mode {
+        mode.apply(&part).map_err(WriteError::Io)?;
+    }
+    // Closed before the move, as before.
+    drop(part);
     let mut name = up.file_name.clone();
     let mut target = up.target.clone();
     match up.on_conflict {

@@ -111,8 +111,8 @@ async fn do_upload(
     }
     file.flush().await?;
     file.sync_all().await?;
-    drop(file);
-    blocking(move || write::finish_upload(&ctx, &up)).await
+    let file = file.into_std().await;
+    blocking(move || write::finish_upload(&ctx, &up, file)).await
 }
 
 #[derive(Deserialize)]
@@ -183,6 +183,7 @@ fn ctx(s: &AppState, caller: Caller) -> Ctx {
         show_dir: s.config.show_dir,
         follow_external: s.config.follow_external_symlinks,
         mimetypes: s.config.mimetypes.clone(),
+        upload_mode: s.config.upload_mode,
     }
 }
 

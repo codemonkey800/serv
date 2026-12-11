@@ -1671,6 +1671,90 @@ async fn rename_through_external_symlink_is_refused_even_with_follow() {
     assert!(part_files(t.root_path()).is_empty());
 }
 
+// ---- upload mode ----
+
+#[cfg(unix)]
+fn mode_of(p: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).unwrap().permissions().mode() & 0o7777
+}
+
+#[cfg(unix)]
+async fn with_upload_mode(mode: &str) -> TestServer {
+    let mode = serv::write::UploadMode::parse(mode).unwrap();
+    spawn(move |c| {
+        c.write = true;
+        c.upload_mode = Some(mode);
+    })
+    .await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn upload_mode_sets_the_mode_of_every_uploaded_file() {
+    use std::os::unix::fs::PermissionsExt;
+    for (text, want) in [("666", 0o666), ("600", 0o600)] {
+        let t = with_upload_mode(text).await;
+
+        // A new file.
+        let r = upload(&t, "path=/&name=new.txt&onConflict=fail", b"new").await;
+        assert_eq!(r.status(), StatusCode::OK, "{text}");
+        assert_eq!(mode_of(&t.path("new.txt")), want, "{text}: new file");
+
+        // A file that replaces another gets the new mode, not the old file's.
+        t.write("old.txt", b"old");
+        let other = if want == 0o600 { 0o644 } else { 0o640 };
+        std::fs::set_permissions(t.path("old.txt"), std::fs::Permissions::from_mode(other))
+            .unwrap();
+        let r = upload(&t, "path=/&name=old.txt&onConflict=overwrite", b"newer").await;
+        assert_eq!(r.status(), StatusCode::OK, "{text}");
+        assert_eq!(std::fs::read(t.path("old.txt")).unwrap(), b"newer");
+        assert_eq!(mode_of(&t.path("old.txt")), want, "{text}: overwritten");
+
+        // Keep both: the numbered copy has the mode, the original keeps its own.
+        t.write("keep.txt", b"orig");
+        std::fs::set_permissions(t.path("keep.txt"), std::fs::Permissions::from_mode(other))
+            .unwrap();
+        let (s, v) = upload_json(&t, "path=/&name=keep.txt&onConflict=rename", b"copy").await;
+        assert_eq!(s, StatusCode::OK, "{text}");
+        assert_eq!(v["name"], "keep (1).txt");
+        assert_eq!(mode_of(&t.path("keep (1).txt")), want, "{text}: numbered");
+        assert_eq!(mode_of(&t.path("keep.txt")), other, "{text}: original");
+        assert_eq!(std::fs::read(t.path("keep.txt")).unwrap(), b"orig");
+        assert_eq!(std::fs::read(t.path("keep (1).txt")).unwrap(), b"copy");
+
+        assert!(part_files(t.root_path()).is_empty(), "{text}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn upload_mode_leaves_folders_to_the_umask() {
+    let t = with_upload_mode("600").await;
+    let control = t.path("control");
+    std::fs::create_dir(&control).unwrap();
+
+    let r = upload(&t, "path=/&name=a/b/f.txt", b"x").await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let r = post(&t, "mkdir", json!({ "path": "/", "name": "made" })).await;
+    assert_eq!(r.status(), StatusCode::OK);
+
+    assert_eq!(mode_of(&t.path("a/b/f.txt")), 0o600);
+    for dir in ["a", "a/b", "made"] {
+        assert_eq!(mode_of(&t.path(dir)), mode_of(&control), "{dir}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn without_upload_mode_the_umask_decides() {
+    let t = writable().await;
+    let r = upload(&t, "path=/&name=up.txt", b"x").await;
+    assert_eq!(r.status(), StatusCode::OK);
+    t.write("control.txt", b"x");
+    assert_eq!(mode_of(&t.path("up.txt")), mode_of(&t.path("control.txt")));
+}
+
 // ---- folder limits ----
 
 /// A server whose write switches are limited to folders. `dirs` are created under the root
