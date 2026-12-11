@@ -8,6 +8,7 @@ use crate::api::list::{Entry, Listing};
 use crate::fallback::escape_html;
 use crate::prefix::PathPrefix;
 use crate::safe_path::Resolved;
+use crate::sort::Sort;
 use crate::state::AppState;
 
 /// Which plain listing a folder URL asked for.
@@ -30,9 +31,10 @@ pub(super) async fn respond(
     let hidden = hidden && s.config.dotfiles;
     let prefix = s.config.path_prefix.clone();
     let title = s.config.title.clone();
+    let sort = s.config.sort;
     crate::api::list::listing_with(s, dir, hidden, caller, move |l| match kind {
-        Plain::Text => text_response(text(l)),
-        Plain::Html => html_response(html(l, &prefix, hidden, title.as_deref())),
+        Plain::Text => text_response(text(l, sort)),
+        Plain::Html => html_response(html(l, &prefix, hidden, title.as_deref(), sort)),
     })
     .await
 }
@@ -80,7 +82,13 @@ fn modified(mtime_ms: u64) -> String {
         )
 }
 
-fn html(listing: &Listing, prefix: &PathPrefix, hidden: bool, title: Option<&str>) -> String {
+fn html(
+    listing: &Listing,
+    prefix: &PathPrefix,
+    hidden: bool,
+    title: Option<&str>,
+    sort: Sort,
+) -> String {
     let query = if hidden { "?raw&hidden=1" } else { "?raw" };
     let index = format!("Index of {}", shown(&prefix.join(&listing.path)));
     let heading = match title {
@@ -102,7 +110,7 @@ fn html(listing: &Listing, prefix: &PathPrefix, hidden: bool, title: Option<&str
             href(prefix, parent, query)
         ));
     }
-    for e in &listing.entries {
+    for e in sort.apply(&listing.entries) {
         let when = modified(e.mtime);
         if e.is_dir {
             out.push_str(&format!(
@@ -162,10 +170,9 @@ fn line(name: &str, is_dir: bool) -> Option<String> {
     Some(line)
 }
 
-fn text(listing: &Listing) -> String {
-    listing
-        .entries
-        .iter()
+fn text(listing: &Listing, sort: Sort) -> String {
+    sort.apply(&listing.entries)
+        .into_iter()
         .filter_map(|e| line(&e.name, e.is_dir))
         .collect()
 }

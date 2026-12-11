@@ -1,9 +1,13 @@
 //! The order the file browser starts in: `--sort` and `--order`.
 
+use std::cmp::Ordering;
 use std::fmt;
 
 use clap::ValueEnum;
 use serde::Deserialize;
+
+use crate::api::list::{Entry, natural_cmp};
+use crate::kind;
 
 /// What `--sort` orders by. `Date` is the modified time; the web UI calls it `mtime`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Deserialize)]
@@ -85,6 +89,55 @@ impl Sort {
     pub fn is_default(&self) -> bool {
         *self == Sort::default()
     }
+
+    /// `entries` in this sort, for the plain listings.
+    ///
+    /// `entries` must be in listing order: folders first, then natural name order. The sort is
+    /// stable, so ties keep that name order, as in the web UI (`sortEntries` in
+    /// `web/src/browser/order.ts`). Folders stay first. With the default sort the entries are
+    /// returned as they are.
+    pub fn apply<'a>(&self, entries: &'a [Entry]) -> Vec<&'a Entry> {
+        if self.is_default() {
+            return entries.iter().collect();
+        }
+        let directed = |o: Ordering| match self.order {
+            SortOrder::Asc => o,
+            SortOrder::Desc => o.reverse(),
+        };
+        let folders_first = |a: &Entry, b: &Entry| b.is_dir.cmp(&a.is_dir);
+        match self.key {
+            SortKey::Name => {
+                let mut out: Vec<&Entry> = entries.iter().collect();
+                out.sort_by(|a, b| {
+                    folders_first(a, b).then_with(|| directed(natural_cmp(&a.name, &b.name)))
+                });
+                out
+            }
+            SortKey::Size | SortKey::Date => {
+                let num = |e: &Entry| {
+                    if self.key == SortKey::Size {
+                        e.size
+                    } else {
+                        e.mtime
+                    }
+                };
+                let mut out: Vec<&Entry> = entries.iter().collect();
+                out.sort_by(|a, b| folders_first(a, b).then_with(|| directed(num(a).cmp(&num(b)))));
+                out
+            }
+            SortKey::Kind => {
+                // The labels are built once per entry, not once per comparison.
+                let mut out: Vec<(String, &Entry)> = entries
+                    .iter()
+                    .map(|e| (kind::label(&e.name, e.kind), e))
+                    .collect();
+                out.sort_by(|(la, a), (lb, b)| {
+                    folders_first(a, b).then_with(|| directed(natural_cmp(la, lb)))
+                });
+                out.into_iter().map(|(_, e)| e).collect()
+            }
+        }
+    }
 }
 
 impl fmt::Display for Sort {
@@ -162,5 +215,182 @@ mod tests {
             "size asc"
         );
         assert_eq!(Sort::new(Some(SortKey::Kind), None).to_string(), "kind asc");
+    }
+
+    fn entry(name: &str, is_dir: bool, kind: kind::Kind, size: u64, mtime: u64) -> Entry {
+        Entry {
+            name: name.into(),
+            path: format!("/{name}"),
+            kind,
+            mime: std::borrow::Cow::Borrowed("application/octet-stream"),
+            size,
+            mtime,
+            is_dir,
+            is_symlink: false,
+            link_target: None,
+            hidden: false,
+        }
+    }
+
+    /// The fixture of `order.test.ts`, in listing order: folders first, natural name order.
+    fn listing() -> Vec<Entry> {
+        use kind::Kind::*;
+        vec![
+            entry("a-dir", true, Directory, 0, 7),
+            entry("z-dir", true, Directory, 0, 1),
+            entry("b.mp3", false, Audio, 50, 9),
+            entry("Img1.png", false, Image, 200, 2),
+            entry("img2.png", false, Image, 100, 1),
+            entry("img10.png", false, Image, 300, 3),
+            entry("notes.md", false, Markdown, 400, 5),
+        ]
+    }
+
+    fn order_of(key: SortKey, order: SortOrder) -> Vec<String> {
+        let entries = listing();
+        Sort { key, order }
+            .apply(&entries)
+            .iter()
+            .map(|e| e.name.clone())
+            .collect()
+    }
+
+    #[test]
+    fn the_default_sort_leaves_the_order_alone() {
+        assert_eq!(
+            order_of(SortKey::Name, SortOrder::Asc),
+            [
+                "a-dir",
+                "z-dir",
+                "b.mp3",
+                "Img1.png",
+                "img2.png",
+                "img10.png",
+                "notes.md"
+            ]
+        );
+    }
+
+    #[test]
+    fn name_runs_both_ways_with_folders_first() {
+        assert_eq!(
+            order_of(SortKey::Name, SortOrder::Desc),
+            [
+                "z-dir",
+                "a-dir",
+                "notes.md",
+                "img10.png",
+                "img2.png",
+                "Img1.png",
+                "b.mp3"
+            ]
+        );
+    }
+
+    #[test]
+    fn size_runs_both_ways_with_folders_first() {
+        assert_eq!(
+            order_of(SortKey::Size, SortOrder::Asc),
+            [
+                "a-dir",
+                "z-dir",
+                "b.mp3",
+                "img2.png",
+                "Img1.png",
+                "img10.png",
+                "notes.md"
+            ]
+        );
+        assert_eq!(
+            order_of(SortKey::Size, SortOrder::Desc),
+            [
+                "a-dir",
+                "z-dir",
+                "notes.md",
+                "img10.png",
+                "Img1.png",
+                "img2.png",
+                "b.mp3"
+            ]
+        );
+    }
+
+    #[test]
+    fn date_runs_both_ways_with_folders_first() {
+        assert_eq!(
+            order_of(SortKey::Date, SortOrder::Asc),
+            [
+                "z-dir",
+                "a-dir",
+                "img2.png",
+                "Img1.png",
+                "img10.png",
+                "notes.md",
+                "b.mp3"
+            ]
+        );
+        assert_eq!(
+            order_of(SortKey::Date, SortOrder::Desc),
+            [
+                "a-dir",
+                "z-dir",
+                "b.mp3",
+                "notes.md",
+                "img10.png",
+                "Img1.png",
+                "img2.png"
+            ]
+        );
+    }
+
+    #[test]
+    fn kind_orders_by_the_label_with_ties_in_name_order() {
+        // Labels: `Folder`, `Markdown`, `MP3 audio`, and `PNG image` for the three images.
+        assert_eq!(
+            order_of(SortKey::Kind, SortOrder::Asc),
+            [
+                "a-dir",
+                "z-dir",
+                "notes.md",
+                "b.mp3",
+                "Img1.png",
+                "img2.png",
+                "img10.png"
+            ]
+        );
+        assert_eq!(
+            order_of(SortKey::Kind, SortOrder::Desc),
+            [
+                "a-dir",
+                "z-dir",
+                "Img1.png",
+                "img2.png",
+                "img10.png",
+                "b.mp3",
+                "notes.md"
+            ]
+        );
+    }
+
+    #[test]
+    fn ties_stay_in_name_order_in_both_directions() {
+        // Equal sizes and equal dates: the ties do not flip with the direction (the UI's rule).
+        let entries = vec![
+            entry("b", false, kind::Kind::Other, 5, 5),
+            entry("a2", false, kind::Kind::Other, 5, 5),
+            entry("a10", false, kind::Kind::Other, 5, 5),
+        ];
+        let mut sorted = entries.clone();
+        sorted.sort_by(|a, b| natural_cmp(&a.name, &b.name));
+        for key in [SortKey::Size, SortKey::Date, SortKey::Kind] {
+            for order in [SortOrder::Asc, SortOrder::Desc] {
+                let names: Vec<&str> = Sort { key, order }
+                    .apply(&sorted)
+                    .iter()
+                    .map(|e| e.name.as_str())
+                    .collect();
+                assert_eq!(names, ["a2", "a10", "b"], "{key:?} {order:?}");
+            }
+        }
     }
 }

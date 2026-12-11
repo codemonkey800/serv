@@ -93,6 +93,52 @@ pub fn classify(name: &str, is_dir: bool) -> Kind {
     }
 }
 
+/// The text of the browser's Kind column: `JPEG image`, `MP3 audio`, `PDF document`, `Folder`.
+/// A port of `kindLabel` in `web/src/browser/order.ts`, so `--sort kind` orders the plain
+/// listings the way the browser orders the Kind column. Keep the two in step.
+pub fn label(name: &str, kind: Kind) -> String {
+    let fixed = match kind {
+        Kind::Directory => Some("Folder"),
+        Kind::Pdf => Some("PDF document"),
+        Kind::Markdown => Some("Markdown"),
+        Kind::Text => Some("Plain text"),
+        Kind::Csv => Some("CSV"),
+        Kind::Json => Some("JSON"),
+        Kind::Html => Some("HTML"),
+        _ => None,
+    };
+    if let Some(fixed) = fixed {
+        return fixed.to_string();
+    }
+    let noun = match kind {
+        Kind::Image => Some("image"),
+        Kind::Video => Some("video"),
+        Kind::Audio => Some("audio"),
+        Kind::Font => Some("font"),
+        Kind::Archive => Some("archive"),
+        Kind::Code => Some("source"),
+        _ => None,
+    };
+    // The UI's rule: the text after the last `.`, unless that `.` starts the name.
+    let ext = match name.rfind('.') {
+        Some(i) if i > 0 => name[i + 1..].to_uppercase(),
+        _ => String::new(),
+    };
+    match (noun, ext.is_empty()) {
+        (Some(noun), false) => {
+            let ext = if ext == "JPG" { "JPEG" } else { &ext };
+            format!("{ext} {noun}")
+        }
+        (Some(noun), true) => {
+            let mut chars = noun.chars();
+            let first = chars.next().map(|c| c.to_ascii_uppercase());
+            first.into_iter().chain(chars).collect()
+        }
+        (None, false) => format!("{ext} file"),
+        (None, true) => "File".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,5 +157,38 @@ mod tests {
         assert_eq!(classify("a.", false), Kind::Other);
         assert_eq!(classify("", false), Kind::Other);
         assert_eq!(classify("photos.png", true), Kind::Directory);
+    }
+
+    #[test]
+    fn label_cases() {
+        // The cases of `kindLabel` in `web/src/browser/order.test.ts`.
+        assert_eq!(label("a.jpg", Kind::Image), "JPEG image");
+        assert_eq!(label("a.mp3", Kind::Audio), "MP3 audio");
+        assert_eq!(label("a.pdf", Kind::Pdf), "PDF document");
+        assert_eq!(label("x", Kind::Directory), "Folder");
+        assert_eq!(label("Makefile", Kind::Other), "File");
+        // Fixed labels ignore the extension.
+        assert_eq!(label("a.markdown", Kind::Markdown), "Markdown");
+        assert_eq!(label("a.log", Kind::Text), "Plain text");
+        assert_eq!(label("a.tsv", Kind::Csv), "CSV");
+        assert_eq!(label("a.jsonc", Kind::Json), "JSON");
+        assert_eq!(label("a.htm", Kind::Html), "HTML");
+        assert_eq!(label("photos.png", Kind::Directory), "Folder");
+        // Nouns, with and without an extension.
+        assert_eq!(label("a.JPG", Kind::Image), "JPEG image");
+        assert_eq!(label("a.png", Kind::Image), "PNG image");
+        assert_eq!(label("a.mkv", Kind::Video), "MKV video");
+        assert_eq!(label("a.woff2", Kind::Font), "WOFF2 font");
+        assert_eq!(label("a.zip", Kind::Archive), "ZIP archive");
+        assert_eq!(label("main.rs", Kind::Code), "RS source");
+        assert_eq!(label("Dockerfile", Kind::Code), "Source");
+        assert_eq!(label("pic", Kind::Image), "Image");
+        // The extension rule: after the last `.`, unless that `.` is the first character.
+        assert_eq!(label(".bashrc", Kind::Other), "File");
+        assert_eq!(label(".png", Kind::Image), "Image");
+        assert_eq!(label("a.", Kind::Other), "File");
+        assert_eq!(label("a.", Kind::Image), "Image");
+        assert_eq!(label("x.tar.gz", Kind::Other), "GZ file");
+        assert_eq!(label("a.xyz", Kind::Other), "XYZ file");
     }
 }

@@ -1,11 +1,12 @@
-//! `--sort` and `--order`: the shell tells the web UI the order to start in. The JSON `list` and
-//! the info API are not affected.
+//! `--sort` and `--order`: the shell tells the web UI the order to start in, and `?raw` and
+//! `?simple` list in it. The JSON `list` and the info API are not affected.
 
 mod common;
 
 use common::TestServer;
 use serde_json::Value;
 use serv::sort::{Sort, SortKey, SortOrder};
+use std::time::{Duration, UNIX_EPOCH};
 
 async fn sorted(key: Option<SortKey>, order: Option<SortOrder>) -> TestServer {
     common::spawn(|c| c.sort = Sort::new(key, order)).await
@@ -141,4 +142,210 @@ async fn info_and_list_ignore_the_flags() {
         k
     };
     assert_eq!(keys(&info), keys(&base));
+}
+
+// ---------- ?simple and ?raw ----------
+
+/// Sets the modified time of `rel` to `n` thousand seconds after a fixed point, so the order
+/// does not depend on when the files were written.
+fn touch(s: &TestServer, rel: &str, n: u64) {
+    let when = UNIX_EPOCH + Duration::from_secs(1_700_000_000 + n * 1000);
+    std::fs::File::open(s.path(rel))
+        .unwrap()
+        .set_modified(when)
+        .unwrap();
+}
+
+/// Two folders and four files that order differently under every key. Sizes, dates and kinds:
+///
+/// | name    | size | date | kind label  |
+/// |---------|------|------|-------------|
+/// | x-dir   | -    | 0    | Folder      |
+/// | y-dir   | -    | 6    | Folder      |
+/// | a.txt   | 30   | 1    | Plain text  |
+/// | b.png   | 10   | 3    | PNG image   |
+/// | c.mp3   | 20   | 2    | MP3 audio   |
+/// | d.md    | 5    | 4    | Markdown    |
+///
+/// Files are written first and every time is set last, since writing into a folder moves its own.
+async fn filled(key: Option<SortKey>, order: Option<SortOrder>) -> TestServer {
+    let s = sorted(key, order).await;
+    s.mkdir("x-dir");
+    s.mkdir("y-dir");
+    s.write("a.txt", &[b'a'; 30]);
+    s.write("b.png", &[b'b'; 10]);
+    s.write("c.mp3", &[b'c'; 20]);
+    s.write("d.md", &[b'd'; 5]);
+    s.write(".hidden", &[b'h'; 99]);
+    for (rel, n) in [
+        ("x-dir", 0),
+        ("y-dir", 6),
+        ("a.txt", 1),
+        ("b.png", 3),
+        ("c.mp3", 2),
+        ("d.md", 4),
+        (".hidden", 7),
+    ] {
+        touch(&s, rel, n);
+    }
+    s
+}
+
+/// The names of a `?simple` listing, in order, folders with their `/`.
+async fn simple(s: &TestServer, path: &str) -> Vec<String> {
+    let res = s.get(path).await;
+    assert_eq!(res.status(), 200);
+    res.text()
+        .await
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// The names of a `?raw` listing, in row order, folders with their `/`. The `../` row is left out.
+async fn raw(s: &TestServer, path: &str) -> Vec<String> {
+    let res = s.get(path).await;
+    assert_eq!(res.status(), 200);
+    let html = res.text().await.unwrap();
+    html.lines()
+        .filter_map(|l| l.strip_prefix("<tr><td><a href=\""))
+        .filter_map(|l| {
+            let (_, rest) = l.split_once("\">")?;
+            Some(rest.split_once("</a>")?.0.to_string())
+        })
+        .filter(|n| n != "../")
+        .collect()
+}
+
+/// Checks `?simple` and `?raw` list `want`, for a server started with `key` and `order`.
+async fn assert_listed(key: Option<SortKey>, order: Option<SortOrder>, want: &[&str]) {
+    let s = filled(key, order).await;
+    assert_eq!(simple(&s, "/?simple").await, want, "?simple");
+    assert_eq!(raw(&s, "/?raw").await, want, "?raw");
+}
+
+#[tokio::test]
+async fn plain_listings_are_in_name_order_without_the_flags() {
+    assert_listed(
+        None,
+        None,
+        &["x-dir/", "y-dir/", "a.txt", "b.png", "c.mp3", "d.md"],
+    )
+    .await;
+    assert_listed(
+        Some(SortKey::Name),
+        Some(SortOrder::Asc),
+        &["x-dir/", "y-dir/", "a.txt", "b.png", "c.mp3", "d.md"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn date_alone_lists_newest_first() {
+    assert_listed(
+        Some(SortKey::Date),
+        None,
+        &["y-dir/", "x-dir/", "d.md", "b.png", "c.mp3", "a.txt"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn date_ascending_lists_oldest_first() {
+    assert_listed(
+        Some(SortKey::Date),
+        Some(SortOrder::Asc),
+        &["x-dir/", "y-dir/", "a.txt", "c.mp3", "b.png", "d.md"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn size_alone_lists_largest_first_and_ties_keep_name_order() {
+    // The folders are the same size, so they stay in name order.
+    assert_listed(
+        Some(SortKey::Size),
+        None,
+        &["x-dir/", "y-dir/", "a.txt", "c.mp3", "b.png", "d.md"],
+    )
+    .await;
+    assert_listed(
+        Some(SortKey::Size),
+        Some(SortOrder::Asc),
+        &["x-dir/", "y-dir/", "d.md", "b.png", "c.mp3", "a.txt"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn name_descending_lists_folders_first_then_backwards() {
+    assert_listed(
+        Some(SortKey::Name),
+        Some(SortOrder::Desc),
+        &["y-dir/", "x-dir/", "d.md", "c.mp3", "b.png", "a.txt"],
+    )
+    .await;
+    // `--order` alone applies to name.
+    assert_listed(
+        None,
+        Some(SortOrder::Desc),
+        &["y-dir/", "x-dir/", "d.md", "c.mp3", "b.png", "a.txt"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn kind_orders_by_the_browsers_kind_label() {
+    // Markdown, MP3 audio, Plain text, PNG image: folders first.
+    assert_listed(
+        Some(SortKey::Kind),
+        None,
+        &["x-dir/", "y-dir/", "d.md", "c.mp3", "a.txt", "b.png"],
+    )
+    .await;
+    assert_listed(
+        Some(SortKey::Kind),
+        Some(SortOrder::Desc),
+        &["x-dir/", "y-dir/", "b.png", "a.txt", "c.mp3", "d.md"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn hidden_entries_are_sorted_in_when_asked_for() {
+    let s = filled(Some(SortKey::Date), None).await;
+    let shown = ["y-dir/", "x-dir/", "d.md", "b.png", "c.mp3", "a.txt"];
+    assert_eq!(simple(&s, "/?simple").await, shown);
+    assert_eq!(raw(&s, "/?raw").await, shown);
+
+    // `.hidden` is the newest and the largest file.
+    let all = [
+        "y-dir/", "x-dir/", ".hidden", "d.md", "b.png", "c.mp3", "a.txt",
+    ];
+    assert_eq!(simple(&s, "/?simple&hidden=1").await, all);
+    assert_eq!(raw(&s, "/?raw&hidden=1").await, all);
+
+    let s = filled(Some(SortKey::Size), None).await;
+    let all = [
+        "x-dir/", "y-dir/", ".hidden", "a.txt", "c.mp3", "b.png", "d.md",
+    ];
+    assert_eq!(simple(&s, "/?simple&hidden=1").await, all);
+    assert_eq!(raw(&s, "/?raw&hidden=1").await, all);
+}
+
+#[tokio::test]
+async fn the_default_applies_inside_subfolders() {
+    let s = sorted(Some(SortKey::Size), None).await;
+    s.write("sub/small.txt", b"x");
+    s.write("sub/big.txt", &[b'x'; 50]);
+    s.write("sub/mid.txt", &[b'x'; 5]);
+    assert_eq!(
+        simple(&s, "/sub/?simple").await,
+        ["big.txt", "mid.txt", "small.txt"]
+    );
+    assert_eq!(
+        raw(&s, "/sub/?raw").await,
+        ["big.txt", "mid.txt", "small.txt"]
+    );
 }
