@@ -413,3 +413,152 @@ fn binary_refuses_a_bad_line_and_names_the_file_and_line() {
     assert!(!out.stderr.contains("secret-pw"), "{}", out.stderr);
     assert!(!out.stderr.contains("fine-pw"), "{}", out.stderr);
 }
+
+/// A folder to serve, and `users.txt` in `dir` with `text`, given `mode`.
+#[cfg(unix)]
+fn users_file_with_mode(text: &str, mode: u32) -> (tempfile::TempDir, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, file) = users_file(text);
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+    (dir, file)
+}
+
+fn validate_in(root: &Path, file: &Path, extra: &[&str]) -> anyhow::Result<()> {
+    let mut args = vec!["--auth-file", s(file)];
+    args.extend_from_slice(extra);
+    args.push(s(root));
+    try_parse_env(&args, &[]).unwrap().validate()
+}
+
+#[test]
+fn an_auth_file_inside_the_served_folder_is_refused() {
+    let (dir, file) = users_file("alice:a-pw\n");
+    let msg = validate_in(dir.path(), &file, &[])
+        .expect_err("served passwords")
+        .to_string();
+    assert!(msg.contains("users.txt"), "{msg}");
+    assert!(msg.contains("inside the served folder"), "{msg}");
+    assert!(!msg.contains("a-pw"), "{msg}");
+}
+
+#[test]
+fn a_hashed_auth_file_inside_the_served_folder_is_refused_too() {
+    let hex = "a".repeat(64);
+    let (dir, file) = users_file(&format!("alice:sha256:{hex}\n"));
+    assert!(validate_in(dir.path(), &file, &[]).is_err());
+}
+
+#[test]
+fn an_auth_file_in_a_subfolder_of_the_root_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let sub = root.path().join("conf").join("deep");
+    std::fs::create_dir_all(&sub).unwrap();
+    let file = sub.join("users.txt");
+    std::fs::write(&file, "alice:a-pw\n").unwrap();
+    let msg = validate_in(root.path(), &file, &[])
+        .expect_err("served passwords")
+        .to_string();
+    assert!(msg.contains("inside the served folder"), "{msg}");
+    assert!(!msg.contains("a-pw"), "{msg}");
+}
+
+#[test]
+fn an_auth_file_outside_the_served_folder_starts() {
+    let (_d, file) = users_file("alice:a-pw\n");
+    let root = tempfile::tempdir().unwrap();
+    validate_in(root.path(), &file, &[]).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_root_or_dotdot_path_does_not_hide_the_auth_file() {
+    let (dir, file) = users_file("alice:a-pw\n");
+    let link_parent = tempfile::tempdir().unwrap();
+    let link = link_parent.path().join("link");
+    std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+    // Root reached through a symlink, file through its real path.
+    assert!(validate_in(&link, &file, &[]).is_err());
+    // File reached through `..`.
+    let sub = dir.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let dotdot = sub.join("..").join("users.txt");
+    assert!(validate_in(dir.path(), &dotdot, &[]).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_auth_file_is_refused_when_symlinks_are_followed() {
+    let root = tempfile::tempdir().unwrap();
+    let (_outside, real) = users_file("alice:a-pw\n");
+    let link = root.path().join("users.txt");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+
+    // By default `/users.txt` is a 404 because the link leaves the folder.
+    validate_in(root.path(), &link, &[]).unwrap();
+
+    let msg = validate_in(root.path(), &link, &["--follow-external-symlinks"])
+        .expect_err("the link would be served")
+        .to_string();
+    assert!(msg.contains("inside the served folder"), "{msg}");
+    assert!(!msg.contains("a-pw"), "{msg}");
+
+    // The real file outside the folder is still fine.
+    validate_in(root.path(), &real, &["--follow-external-symlinks"]).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn loose_permissions_warn_and_do_not_refuse() {
+    let root = tempfile::tempdir().unwrap();
+    for mode in [0o644, 0o640] {
+        let (_d, file) = users_file_with_mode("alice:a-pw\n", mode);
+        let c = try_parse_env(&["--auth-file", s(&file), s(root.path())], &[]).unwrap();
+        c.validate().unwrap();
+        let w = c.auth_file_warning().expect("a warning");
+        assert!(w.contains(s(&file)), "{w}");
+        assert!(w.contains(&format!("{mode:04o}")), "{w}");
+        assert!(w.contains("chmod 600"), "{w}");
+        assert!(!w.contains("a-pw"), "{w}");
+        assert!(!w.contains('\n'), "{w}");
+    }
+    let (_d, file) = users_file_with_mode("alice:a-pw\n", 0o600);
+    let c = try_parse_env(&["--auth-file", s(&file), s(root.path())], &[]).unwrap();
+    c.validate().unwrap();
+    assert_eq!(c.auth_file_warning(), None);
+}
+
+/// Starts serv on a port that is already taken, so it exits after the startup warning.
+#[cfg(unix)]
+fn busy_port_run(file: &Path) -> Finished {
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = held.local_addr().unwrap().port().to_string();
+    let root = tempfile::tempdir().unwrap();
+    let mut cmd = serv_bin();
+    cmd.args(["-a", "127.0.0.1", "-p", &port, "--no-qr"])
+        .args(["--auth-file", s(file)])
+        .arg(root.path());
+    let out = run_with_deadline(cmd);
+    drop(held);
+    out
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_warns_once_about_a_loose_auth_file() {
+    let (_d, file) = users_file_with_mode("alice:secret-pw\n", 0o644);
+    let out = busy_port_run(&file);
+    assert!(!out.status.success(), "the port is busy: {}", out.stderr);
+    assert_eq!(out.stderr.matches("chmod 600").count(), 1, "{}", out.stderr);
+    assert!(out.stderr.contains(s(&file)), "{}", out.stderr);
+    assert!(out.stderr.contains("0644"), "{}", out.stderr);
+    assert!(!out.stderr.contains("secret-pw"), "{}", out.stderr);
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_does_not_warn_about_a_private_auth_file() {
+    let (_d, file) = users_file_with_mode("alice:secret-pw\n", 0o600);
+    let out = busy_port_run(&file);
+    assert!(!out.status.success(), "the port is busy: {}", out.stderr);
+    assert!(!out.stderr.contains("chmod"), "{}", out.stderr);
+}

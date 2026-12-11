@@ -407,6 +407,7 @@ impl Config {
             bail!("{} is not a folder or a regular file", self.root.display());
         }
         self.check_config_file_is_not_served()?;
+        self.check_auth_file_is_not_served()?;
         let username = self.named("username", "--username");
         let password = self.named("password", "--password");
         match (&self.username, &self.password) {
@@ -586,12 +587,8 @@ impl Config {
     }
 
     /// Refuses a config file that holds passwords and sits inside the served folder, because
-    /// `/serv.toml` would hand every password to any client. Paths are compared canonical, so
-    /// symlinks and `..` can't hide the file.
-    ///
-    /// With `--follow-external-symlinks` a symlink inside the folder that points at the file is
-    /// served too, so the file's own name is checked as well: only its folder is resolved, since
-    /// resolving the file itself would follow the link out of the folder.
+    /// `/serv.toml` would hand every password to any client. See `served_path` for how the path
+    /// is compared.
     fn check_config_file_is_not_served(&self) -> Result<()> {
         let Some(file) = self.config_file.as_deref() else {
             return Ok(());
@@ -599,23 +596,7 @@ impl Config {
         if !self.config_file_has_passwords {
             return Ok(());
         }
-        let Ok(root_abs) = self.root.canonicalize() else {
-            return Ok(());
-        };
-        let real = file.canonicalize().ok();
-        let link = self
-            .follow_external_symlinks
-            .then(|| {
-                let dir = file.parent().filter(|d| !d.as_os_str().is_empty());
-                let dir = dir.unwrap_or(Path::new(".")).canonicalize().ok()?;
-                Some(dir.join(file.file_name()?))
-            })
-            .flatten();
-        let Some(served_as) = [real, link]
-            .into_iter()
-            .flatten()
-            .find(|p| p.starts_with(&root_abs))
-        else {
+        let Some((root_abs, served_as)) = self.served_path(file) else {
             return Ok(());
         };
         bail!(
@@ -625,6 +606,62 @@ impl Config {
             served_as.display(),
             root_abs.display()
         );
+    }
+
+    /// Refuses an auth file inside the served folder, because `/users.txt` would hand every
+    /// password to any client. Same path rules as the config file check, whether or not the
+    /// passwords are hashed.
+    fn check_auth_file_is_not_served(&self) -> Result<()> {
+        let Some(auth_file) = &self.auth_file else {
+            return Ok(());
+        };
+        let Some((root_abs, served_as)) = self.served_path(&auth_file.path) else {
+            return Ok(());
+        };
+        bail!(
+            "auth file {} is inside the served folder {}, so anyone could download it. \
+             Move the file outside the folder",
+            served_as.display(),
+            root_abs.display()
+        );
+    }
+
+    /// The warning for an auth file that group or others can access (Unix only), or `None`.
+    /// [`run`](crate::run) logs it once; it never stops serv.
+    pub fn auth_file_warning(&self) -> Option<String> {
+        let auth_file = self.auth_file.as_ref()?;
+        let mode = auth_file.open_mode?;
+        Some(format!(
+            "auth file {} has mode {mode:04o}: other users on this machine can read or change \
+             it. Run `chmod 600 {}`",
+            auth_file.path.display(),
+            auth_file.path.display()
+        ))
+    }
+
+    /// Where `file` would be served from the root: the canonical root and the canonical path of
+    /// the file, or `None` when it is outside the root. Paths are compared canonical, so
+    /// symlinks and `..` can't hide the file.
+    ///
+    /// With `--follow-external-symlinks` a symlink inside the folder that points at the file is
+    /// served too, so the file's own name is checked as well: only its folder is resolved, since
+    /// resolving the file itself would follow the link out of the folder.
+    fn served_path(&self, file: &Path) -> Option<(PathBuf, PathBuf)> {
+        let root_abs = self.root.canonicalize().ok()?;
+        let real = file.canonicalize().ok();
+        let link = self
+            .follow_external_symlinks
+            .then(|| {
+                let dir = file.parent().filter(|d| !d.as_os_str().is_empty());
+                let dir = dir.unwrap_or(Path::new(".")).canonicalize().ok()?;
+                Some(dir.join(file.file_name()?))
+            })
+            .flatten();
+        let served_as = [real, link]
+            .into_iter()
+            .flatten()
+            .find(|p| p.starts_with(&root_abs))?;
+        Some((root_abs, served_as))
     }
 
     /// The config file's name, for errors.
