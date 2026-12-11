@@ -319,6 +319,29 @@ serv --auth alice:sha256:<hex> ~/share
 [Tue Dec 01 2026 18:00:01 GMT+0000] 10.0.0.2 "GET /a.txt" "curl/8"
 ```
 
+### Random route
+
+`--random-route` serves everything under a random URL path that is new on every start, so you can share a link that nobody can guess:
+
+```sh
+serv --random-route ~/share
+```
+
+```text
+serv v0.1.0
+  Root:     /home/me/share
+  Local:    http://127.0.0.1:8080/3f9a1c0e5b7d48a2c6e1f0b9d8a7c6e5/
+  Network:  http://192.168.1.5:8080/3f9a1c0e5b7d48a2c6e1f0b9d8a7c6e5/
+  Route:    /3f9a1c0e5b7d48a2c6e1f0b9d8a7c6e5/ (random, new on every start)
+```
+
+The banner URLs, the QR code and `-o` carry the route. Every other path is a 404, the same one a path outside `--path-prefix` gets, with nothing that points to the route.
+
+- **How the route is made.** It is 128 bits from the operating system's random source, written as 32 hex digits. It is new on every start and never saved, so restarting serv ends the old link.
+- **With `--path-prefix`.** The route goes under the prefix: with `--path-prefix /files` the files are at `/files/<route>/`, and `/files` and `/files/` are 404s. See [Behind a reverse proxy](#behind-a-reverse-proxy).
+- **It is not a login.** The secret is part of the URL, so it ends up in browser history and bookmarks, in the request log (serv's own, and any proxy's), in the `Referer` header when a page links elsewhere, and with anyone the link is forwarded to. Over plain HTTP, anyone on the network can read it; use `--tls` or an HTTPS proxy. For anything that matters use `--auth`; the two work together. Write mode on the network still needs a login or `--unsafe-open-write`.
+- **Things to know.** The [health check](#health-check) moves under the route. A `-P` upstream gets the whole mount, route included, in `X-Forwarded-Prefix`. `--silent` is refused, because the banner is the only place the route is shown. With only Unix sockets the banner has no URL, so read the `Route:` line. `random-route = true` works in the config file, and the file never holds the route itself.
+
 ### WebDAV
 
 `serv --webdav` mounts the folder read-only at `http://host:port/dav/`, so `/dav/a.txt` is `<root>/a.txt`. Add the flag, then mount it from your OS or rclone:
@@ -349,6 +372,7 @@ See [`docs/api.md`](docs/api.md#webdav) for the protocol details.
 `GET /__serv/health` answers 200 `ok`. It is always on and has no flag. It needs no login, even with `--auth`, and it reveals nothing else. Only that exact path is open.
 
 - With `--path-prefix /files` it is `/files/__serv/health`. With `--tls`, probe `https://` and tell the probe to accept a self-signed certificate.
+- With `--random-route` the check is under the random route too, so a fixed probe URL can't reach it, and `/__serv/health` is a 404. Don't combine the flag with a health probe.
 - Probes show up in the request log like any other request. `-s` turns the log off.
 - Pin the port in Docker, because without `-p` serv moves to the next free port. `wget -qO- …` works the same in images without curl.
 
@@ -419,7 +443,7 @@ Everything else in the folder is a 404, whichever way it's asked for: raw paths,
 | `--no-dotfiles`, `--hide` | serv refuses to start if they would hide the file's name (a dotfile with `--no-dotfiles`, or a name a `--hide` pattern matches). Otherwise no effect, since there is nothing else to hide |
 | `--follow-external-symlinks` | No effect. You named the file, so it is served even when it is a symlink |
 | `-a unix:<path>` | Works as usual. With only Unix sockets the banner shows `File:` and `Socket:`, and no `Viewer:` line, since there is no URL to build it from |
-| `-e`, `-P`, `--live-reload`, `--path-prefix`, `--auth`, `-S` | Work as usual. `--live-reload` watches only that file, `-e` maps `/page` to `page.html`, and with `--path-prefix /files` the file is at `/files/` and `/files/report.pdf` |
+| `-e`, `-P`, `--live-reload`, `--path-prefix`, `--random-route`, `--auth`, `-S` | Work as usual. `--live-reload` watches only that file, `-e` maps `/page` to `page.html`, and with `--path-prefix /files` the file is at `/files/` and `/files/report.pdf` |
 
 ### More examples
 
@@ -479,6 +503,7 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `--allow-delete[=DIR]`            | Allow deleting files and folders, everywhere or only under `DIR` | `SERV_ALLOW_DELETE` |
 | `--webdav`                        | Serve the folder over read-only WebDAV at `/dav/` | `SERV_WEBDAV` |
 | `--path-prefix <PREFIX>`          | Serve everything under this URL prefix, like `/files` | `SERV_PATH_PREFIX` |
+| `--random-route`                  | Serve everything under a [random URL path](#random-route) that is new on every start | `SERV_RANDOM_ROUTE` |
 | `--unsafe-open-write`             | Allow `--write` or any `--allow-*` flag on a non-loopback address without auth | `SERV_UNSAFE_OPEN_WRITE` |
 | `--max-upload <SIZE>`             | Upload size limit, like `500M` or `2G`. Default unlimited | `SERV_MAX_UPLOAD` |
 | `--follow-external-symlinks`      | Serve symlinks that point outside the root | `SERV_FOLLOW_EXTERNAL_SYMLINKS` |
