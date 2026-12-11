@@ -287,6 +287,9 @@ fn header_is_repeatable_and_a_comma_is_not_a_separator() {
 fn header_variable_takes_one_header_per_line() {
     let c = try_parse_env(&[], &[("SERV_HEADER", "X-A: 1\r\n\nX-B: a, b\n")]).unwrap();
     assert_eq!(c.header, ["X-A: 1", "X-B: a, b"]);
+    // A whitespace-only line (a docker-compose `|` block can leave one) is dropped too.
+    let c = try_parse_env(&[], &[("SERV_HEADER", "X-A: 1\n  \nX-B: 2")]).unwrap();
+    assert_eq!(c.header, ["X-A: 1", "X-B: 2"]);
     // The flag replaces the whole variable, and its value isn't split.
     let c = try_parse_env(
         &["--header", "X-C: 1\nX-D: 2"],
@@ -322,10 +325,15 @@ fn validate_header_rejects_bad_headers() {
     );
     let e = fail(&["X-A: a\u{7}b"]);
     assert!(e.contains("--header value 1") && e.contains("ASCII"), "{e}");
-    for name in ["Content-Length", "transfer-encoding", "Date"] {
+    for (name, why) in [
+        ("Content-Length", "serv writes it"),
+        ("Date", "serv writes it"),
+        ("transfer-encoding", "describes one connection"),
+        ("Upgrade", "describes one connection"),
+    ] {
         let e = fail(&[&format!("{name}: 1")]);
         assert!(
-            e.contains("--header value 1") && e.contains("can't be set"),
+            e.contains("--header value 1") && e.contains("can't be set") && e.contains(why),
             "{e}"
         );
     }

@@ -398,7 +398,7 @@ fn split_env_lines(values: &[String]) -> Vec<String> {
     values
         .iter()
         .flat_map(|v| v.lines())
-        .filter(|l| !l.is_empty())
+        .filter(|l| !l.trim().is_empty())
         .map(str::to_owned)
         .collect()
 }
