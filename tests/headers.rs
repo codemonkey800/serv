@@ -203,6 +203,40 @@ async fn a_path_prefix_404_and_301_carry_the_header() {
 }
 
 #[tokio::test]
+async fn a_random_route_and_its_404s_carry_the_header() {
+    // What `serv::run` does for `--random-route`: one random segment under the prefix.
+    let prefix = serv::prefix::PathPrefix::parse("/files")
+        .unwrap()
+        .with_random_segment()
+        .unwrap();
+    let route = prefix.as_str().to_string();
+    let s = spawn(move |c| {
+        headers(c, &["X-Test: 1"]);
+        c.path_prefix = prefix;
+    })
+    .await;
+    s.write("a.txt", b"hello");
+
+    let res = s.get(&format!("{route}/a.txt")).await;
+    assert_eq!(res.status(), 200);
+    has_test_header(&res, "a file under the route");
+
+    let res = s.get(&format!("{route}/missing.txt")).await;
+    assert_eq!(res.status(), 404);
+    has_test_header(&res, "a missing file under the route");
+
+    for path in ["/files/a.txt", "/elsewhere"] {
+        let res = s.get(path).await;
+        assert_eq!(res.status(), 404, "{path}");
+        has_test_header(&res, path);
+    }
+
+    let res = s.get(&route).await;
+    assert_eq!(res.status(), 301);
+    has_test_header(&res, "bare route");
+}
+
+#[tokio::test]
 async fn a_custom_header_never_replaces_one_serv_sets() {
     let s = spawn(|c| {
         headers(
