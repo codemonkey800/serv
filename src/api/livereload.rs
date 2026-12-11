@@ -40,8 +40,8 @@ fn disabled() -> Response {
 }
 
 /// The event stream. Each subscriber gets only the changes under folders its caller can read,
-/// so a private file's name never reaches someone who can't read it. Watcher paths are under
-/// the canonical root, so they are real locations: the rules apply to them directly.
+/// so a private file's name never reaches someone who can't read it. The watcher follows links,
+/// so a path must be readable as given and at its real location (see [`crate::livereload::Batch`]).
 pub async fn events(State(s): State<AppState>, req: Request) -> Response {
     let Some(rx) = s.reload.subscribe() else {
         return disabled();
@@ -57,10 +57,13 @@ pub async fn events(State(s): State<AppState>, req: Request) -> Response {
         loop {
             match rx.recv().await {
                 Ok(batch) => {
-                    let change = change_for(&batch.paths, |p| match &filter {
-                        Some(f) => f.allows(&format!("/{p}")),
-                        None => true,
-                    });
+                    let change = match &filter {
+                        Some(f) => {
+                            let kept = batch.readable(|p| f.allows(&format!("/{p}")));
+                            change_for(&kept, |_| true)
+                        }
+                        None => change_for(&batch.paths, |_| true),
+                    };
                     let Some(c) = change else { continue };
                     let ev = Event::default().event(c.event).data(c.path);
                     return Some((Ok::<_, Infallible>(ev), (rx, filter)));

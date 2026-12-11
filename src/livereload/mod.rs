@@ -45,9 +45,27 @@ pub struct Change {
 
 /// One published batch: every changed path that survived [`classify_paths`], root-relative with
 /// `/` separators and no leading slash. Each subscriber narrows it with [`change_for`].
+///
+/// The watcher follows links, so an event can arrive under a link (`pub/link/name`) for a
+/// change in the folder it points at (`private/name`). `reals` holds each path's real location,
+/// in the same order: `None` when it is outside the root. A subscriber needs to be able to
+/// read a path both as given and at its real location.
 #[derive(Debug, Clone)]
 pub struct Batch {
     pub paths: Arc<[String]>,
+    pub reals: Arc<[Option<String>]>,
+}
+
+impl Batch {
+    /// The paths `allow` accepts, as given and at their real location.
+    pub fn readable(&self, allow: impl Fn(&str) -> bool) -> Vec<String> {
+        self.paths
+            .iter()
+            .zip(self.reals.iter())
+            .filter(|(p, real)| allow(p) && real.as_deref().is_none_or(&allow))
+            .map(|(p, _)| p.clone())
+            .collect()
+    }
 }
 
 /// Live reload state. Inert (no watcher, no channel) without `--live-reload`.
@@ -171,12 +189,43 @@ fn publish(
     names: &NameFilter,
     tx: &broadcast::Sender<Batch>,
 ) {
-    let paths = classify_paths(batch, roots, names);
-    if !paths.is_empty() {
+    let entries = classify_entries(batch, roots, names);
+    if !entries.is_empty() {
+        let canon = roots.first().map(PathBuf::as_path);
+        let reals = entries
+            .iter()
+            .map(|(_, abs)| canon.and_then(|c| real_rel(abs, c)))
+            .collect::<Vec<_>>();
+        let paths = entries.into_iter().map(|(rel, _)| rel).collect::<Vec<_>>();
         let _ = tx.send(Batch {
             paths: paths.into(),
+            reals: reals.into(),
         });
     }
+}
+
+/// The real location of `abs` relative to the canonical root, with `/` separators. `abs` may
+/// be gone, so the deepest existing ancestor is resolved and the missing names are put back.
+/// `None` when it is outside the root, or when nothing on the way resolves.
+fn real_rel(abs: &Path, canon_root: &Path) -> Option<String> {
+    let mut missing = Vec::new();
+    let mut cur = abs;
+    let mut real = loop {
+        match std::fs::canonicalize(cur) {
+            Ok(c) => break c,
+            Err(_) => {
+                missing.push(cur.file_name()?);
+                cur = cur.parent()?;
+            }
+        }
+    };
+    real.extend(missing.iter().rev());
+    let rel = real.strip_prefix(canon_root).ok()?;
+    let parts: Vec<_> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    Some(parts.join("/"))
 }
 
 /// Turns a batch of absolute paths into one change, or `None` when every path is ignored.
@@ -191,13 +240,25 @@ pub fn classify(batch: &[PathBuf], roots: &[PathBuf], names: &NameFilter) -> Opt
 /// served file is never filtered: the operator named it, and startup refuses a served name the
 /// filter excludes.
 pub fn classify_paths(batch: &[PathBuf], roots: &[PathBuf], names: &NameFilter) -> Vec<String> {
+    classify_entries(batch, roots, names)
+        .into_iter()
+        .map(|(rel, _)| rel)
+        .collect()
+}
+
+/// [`classify_paths`], each kept path with the absolute one it came from.
+fn classify_entries<'a>(
+    batch: &'a [PathBuf],
+    roots: &[PathBuf],
+    names: &NameFilter,
+) -> Vec<(String, &'a Path)> {
     batch
         .iter()
         .filter_map(|p| {
             let rel = relative(p, roots)?;
             let file_root = roots.iter().any(|r| r == p && r.is_file());
             let hidden = !file_root && rel.split('/').any(|seg| names.excludes(seg));
-            (!ignored(&rel) && !hidden).then_some(rel)
+            (!ignored(&rel) && !hidden).then_some((rel, p.as_path()))
         })
         .collect()
 }

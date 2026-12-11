@@ -135,3 +135,24 @@ async fn a_batch_of_private_and_public_changes_is_narrowed_per_stream() {
     assert_eq!((event.as_str(), data.as_str()), ("css", "pub/site.css"));
     alice.until("pub/site.css", &[]).await;
 }
+
+#[tokio::test]
+async fn a_change_in_a_closed_folder_does_not_leak_through_a_link() {
+    let srv = standard(|c| c.live_reload = true).await;
+    // `/pub` is readable by anyone, and the link points at `/private`, which isn't.
+    std::os::unix::fs::symlink("../private", srv.path("pub/link")).unwrap();
+    let mut streams = open_settled(&srv, &[None, Some(BOB), Some(ALICE)]).await;
+    let mut alice = streams.pop().unwrap();
+    let mut bob = streams.pop().unwrap();
+    let mut anon = streams.pop().unwrap();
+
+    srv.write("private/topsecret-name.txt", b"x");
+    // Alice can read it, as given or at its real location.
+    let (_, data) = alice.next().await;
+    assert!(data.ends_with("topsecret-name.txt"), "{data}");
+
+    // The next public change reaches everyone else, and no stream saw the private name first.
+    srv.write("pub/x.css", b"a{}");
+    anon.until("pub/x.css", &["private", "pub/link"]).await;
+    bob.until("pub/x.css", &["private", "pub/link"]).await;
+}
