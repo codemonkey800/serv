@@ -113,6 +113,7 @@ keys! {
     username: String,
     password: Secret,
     auth: Secrets,
+    auth_file: FilePath,
     tls: bool,
     cert: FilePath,
     key: FilePath,

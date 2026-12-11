@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::access::{
-    Access, FileRule, Grants, Op, Ops, Password, Rule, User, Users, check_name, parse_dir,
+    Access, AuthFile, FileRule, Grants, Op, Ops, Password, Rule, User, Users, check_name, parse_dir,
 };
 use crate::bind::{self, BindAddr};
 use crate::cli::Cli;
@@ -89,6 +89,8 @@ pub struct Config {
     pub password: Option<String>,
     /// Raw `--auth USER:PASS` values, in order. Use [`Config::users`].
     pub auth: Vec<String>,
+    /// `--auth-file`, read once by the CLI. Use [`Config::users`].
+    pub auth_file: Option<AuthFile>,
     /// The config file's `[[user]]` entries, in order. Use [`Config::users`].
     pub file_users: Vec<User>,
     /// The config file's `[[access]]` rules, in order. Use [`Config::access`].
@@ -157,10 +159,6 @@ pub struct Config {
     pub size_deadline: Duration,
 }
 
-/// Checks one user's name and password, naming where each came from in the error. Every source of
-/// users calls it, so a future `--auth-file` ([#13]) should too.
-///
-/// [#13]: https://github.com/codemonkey800/serv/issues/13
 /// A character a reader can see in a title: not whitespace, and not a zero-width or other
 /// invisible format character (`Cf`, such as U+200B, U+2060 or U+FEFF).
 fn is_visible_title_char(c: char) -> bool {
@@ -186,6 +184,8 @@ fn is_forbidden_title_char(c: char) -> bool {
         )
 }
 
+/// Checks one user's name and password, naming where each came from in the error. Every source of
+/// users calls it.
 fn check_user(name_source: &str, password_source: &str, user: &User) -> Result<()> {
     check_name(&user.name).map_err(|e| anyhow!("{name_source}: {e}"))?;
     Password::parse(&user.password).map_err(|e| anyhow!("{password_source}: {e}"))?;
@@ -273,6 +273,7 @@ impl Config {
             username: cli.username,
             password: cli.password,
             auth: cli.auth,
+            auth_file: cli.auth_file_loaded,
             file_users: cli.file_users,
             file_access: cli.file_access,
             config_file: cli.config,
@@ -339,6 +340,7 @@ impl Config {
             username: None,
             password: None,
             auth: Vec::new(),
+            auth_file: None,
             file_users: Vec::new(),
             file_access: Vec::new(),
             config_file: None,
@@ -645,8 +647,8 @@ impl Config {
     }
 
     /// Every user: the `--username`/`--password` pair first (when both are set), then each
-    /// `--auth` value in order, then the config file's `[[user]]` entries. Names are checked, and
-    /// a name may be defined once, across all of them.
+    /// `--auth` value in order, then each entry of the `--auth-file`, then the config file's
+    /// `[[user]]` entries. Names are checked, and a name may be defined once, across all of them.
     ///
     /// Errors say where the user came from and never show a password.
     pub fn users(&self) -> Result<Users> {
@@ -671,6 +673,21 @@ impl Config {
             let user = User::parse(spec).map_err(|e| anyhow!("{source}: {e}"))?;
             check_user(&source, &source, &user)?;
             users.push((source, user));
+        }
+        if let Some(auth_file) = &self.auth_file {
+            if auth_file.entries.is_empty() {
+                bail!(
+                    "auth file {} defines no users: add a USER:PASS line, or drop {}",
+                    auth_file.path.display(),
+                    self.named("auth_file", "--auth-file (or SERV_AUTH_FILE)")
+                );
+            }
+            for (line, spec) in &auth_file.entries {
+                let source = auth_file.source(*line);
+                let user = User::parse(spec).map_err(|e| anyhow!("{source}: {e}"))?;
+                check_user(&source, &source, &user)?;
+                users.push((source, user));
+            }
         }
         let file = self.config_file_name();
         for (i, user) in self.file_users.iter().enumerate() {
@@ -927,6 +944,10 @@ impl Config {
     pub fn has_auth(&self) -> bool {
         (self.username.is_some() && self.password.is_some())
             || !self.auth.is_empty()
+            || self
+                .auth_file
+                .as_ref()
+                .is_some_and(|f| !f.entries.is_empty())
             || !self.file_users.is_empty()
     }
 
