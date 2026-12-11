@@ -539,15 +539,26 @@ fn cache_control(cache: Option<i64>, signed_in: bool) -> String {
     }
 }
 
+/// Whether an `If-Match` / `If-None-Match` list holds `etag` (or `*`). `strong` is the
+/// comparison of `If-Match`: a weak (`W/`) tag in the list never matches. Otherwise (weak, for
+/// `If-None-Match`) the `W/` prefix is ignored on both sides.
+pub(crate) fn etag_in_list(list: &str, etag: &str, strong: bool) -> bool {
+    let ours = etag.trim_start_matches("W/");
+    list.split(',').map(str::trim).any(|t| {
+        t == "*"
+            || if strong {
+                !t.starts_with("W/") && t == etag
+            } else {
+                t.trim_start_matches("W/") == ours
+            }
+    })
+}
+
 /// `If-None-Match` wins over `If-Modified-Since`.
 fn not_modified(headers: &HeaderMap, etag: &str, mtime: SystemTime) -> bool {
     if let Some(inm) = headers.get(header::IF_NONE_MATCH) {
         let Ok(inm) = inm.to_str() else { return false };
-        let ours = etag.trim_start_matches("W/");
-        return inm
-            .split(',')
-            .map(str::trim)
-            .any(|t| t == "*" || t.trim_start_matches("W/") == ours);
+        return etag_in_list(inm, etag, false);
     }
     if let Some(ims) = headers
         .get(header::IF_MODIFIED_SINCE)

@@ -2267,3 +2267,109 @@ async fn a_folder_with_a_rule_at_or_below_it_cannot_be_moved() {
     }
     assert_eq!(tree(&t), before);
 }
+
+// ---- preconditions (the API route shares them with the raw PUT) ----
+
+/// The `ETag` a `GET` of `path` sends.
+async fn get_etag(t: &TestServer, path: &str) -> String {
+    let r = t.get(path).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    r.headers()["etag"].to_str().unwrap().to_string()
+}
+
+async fn upload_if(
+    t: &TestServer,
+    query: &str,
+    header: (&str, &str),
+    body: &'static [u8],
+) -> reqwest::Response {
+    req(t, Method::PUT, &format!("/__serv/api/fs/upload?{query}"))
+        .header(header.0, header.1)
+        .body(body)
+        .send()
+        .await
+        .expect("PUT")
+}
+
+#[tokio::test]
+async fn upload_sends_the_etag_a_get_sends() {
+    let t = writable().await;
+    let r = upload(&t, "path=/&name=a.txt", b"hello").await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let tag = r.headers()["etag"].to_str().unwrap().to_string();
+    assert_eq!(tag, get_etag(&t, "/a.txt").await);
+}
+
+#[tokio::test]
+async fn upload_if_none_match_star() {
+    let t = writable().await;
+    let q = "path=/&name=a.txt&onConflict=overwrite";
+    let r = upload_if(&t, q, ("If-None-Match", "*"), b"first").await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let r = upload_if(&t, q, ("If-None-Match", "*"), b"second").await;
+    assert_eq!(r.status(), StatusCode::PRECONDITION_FAILED);
+    assert_eq!(error_code(r).await, "conflict");
+    assert_eq!(std::fs::read(t.path("a.txt")).unwrap(), b"first");
+    assert!(part_files(t.root_path()).is_empty());
+}
+
+#[tokio::test]
+async fn upload_if_match() {
+    let t = writable().await;
+    t.write("a.txt", b"v1");
+    let q = "path=/&name=a.txt&onConflict=overwrite";
+    let tag = get_etag(&t, "/a.txt").await;
+
+    let r = upload_if(&t, q, ("If-Match", &tag), b"version two").await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let next = r.headers()["etag"].to_str().unwrap().to_string();
+    assert_ne!(next, tag);
+    assert_eq!(std::fs::read(t.path("a.txt")).unwrap(), b"version two");
+
+    // The first tag is stale now.
+    let r = upload_if(&t, q, ("If-Match", &tag), b"lost update").await;
+    assert_eq!(r.status(), StatusCode::PRECONDITION_FAILED);
+    assert_eq!(error_code(r).await, "conflict");
+    assert_eq!(std::fs::read(t.path("a.txt")).unwrap(), b"version two");
+
+    // The tag the upload returned works for the next one.
+    let r = upload_if(&t, q, ("If-Match", &next), b"version three").await;
+    assert_eq!(r.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn upload_if_match_on_a_missing_file_is_412() {
+    let t = writable().await;
+    let q = "path=/&name=new.txt&onConflict=overwrite";
+    for v in ["*", "\"anything\""] {
+        let r = upload_if(&t, q, ("If-Match", v), b"x").await;
+        assert_eq!(r.status(), StatusCode::PRECONDITION_FAILED, "{v}");
+    }
+    assert!(!t.path("new.txt").exists());
+    assert!(part_files(t.root_path()).is_empty());
+}
+
+#[tokio::test]
+async fn upload_if_unmodified_since_in_the_past_is_412() {
+    let t = writable().await;
+    t.write("a.txt", b"old");
+    let q = "path=/&name=a.txt&onConflict=overwrite";
+    let r = upload_if(
+        &t,
+        q,
+        ("If-Unmodified-Since", "Sun, 06 Nov 1994 08:49:37 GMT"),
+        b"new",
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::PRECONDITION_FAILED);
+    assert_eq!(std::fs::read(t.path("a.txt")).unwrap(), b"old");
+}
+
+/// The default `onConflict` is `fail`, so an existing name is a 409 before any precondition.
+#[tokio::test]
+async fn upload_conflict_is_409_before_a_precondition() {
+    let t = writable().await;
+    t.write("a.txt", b"old");
+    let r = upload_if(&t, "path=/&name=a.txt", ("If-None-Match", "*"), b"new").await;
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+}

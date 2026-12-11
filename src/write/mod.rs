@@ -25,9 +25,11 @@ use crate::safe_path::{self, PathError, ResolveOpts, Resolved, Root};
 
 mod mode;
 mod mv;
+pub mod precond;
 
 pub use mode::{ModeError, UploadMode};
 pub use mv::move_entry;
+pub use precond::{Current, Preconditions};
 
 /// Why a write failed. [`crate::api::fs`] maps each variant to the JSON error shape.
 #[derive(Debug)]
@@ -41,6 +43,8 @@ pub enum WriteError {
         folder: String,
     },
     Conflict(&'static str),
+    /// An `If-Match`, `If-None-Match` or `If-Unmodified-Since` of an upload doesn't hold: 412.
+    Precondition,
     TooLarge,
     Io(io::Error),
 }
@@ -412,6 +416,8 @@ pub struct UploadTarget {
     /// The `.serv-upload-<random>.part` file the body streams into.
     pub part: PathBuf,
     pub on_conflict: OnConflict,
+    /// Checked again by [`finish_upload`], just before the move.
+    pub preconditions: Preconditions,
 }
 
 /// Checks an upload against the folder rules, before the body is read.
@@ -421,11 +427,16 @@ pub struct UploadTarget {
 /// refused (creating nothing) without it. `Overwrite` is treated as `Fail` unless `delete`
 /// holds on the target folder, so an existing file is a conflict and keeps its content.
 /// `Rename` needs nothing beyond `upload`.
+///
+/// `preconditions` are evaluated against the target after the conflict checks, so a request that
+/// is a 409 anyway stays a 409 (RFC 9110 section 13.2.1), and before any folder is created or
+/// the body is read.
 pub fn prepare_upload(
     ctx: &Ctx,
     path: &str,
     rel_name: &str,
     on_conflict: OnConflict,
+    preconditions: Preconditions,
 ) -> WriteResult<UploadTarget> {
     // The names are checked first, so a `..` never reaches the rule lookup.
     safe_path::validate_rel_name(rel_name)?;
@@ -479,6 +490,9 @@ pub fn prepare_upload(
         }
         _ => {}
     }
+    if !preconditions.holds(Current::at(&target).as_ref()) {
+        return Err(WriteError::Precondition);
+    }
     if creating {
         fs::create_dir_all(target_dir)?;
     }
@@ -504,6 +518,7 @@ pub fn prepare_upload(
         part: target_dir.join(format!(".serv-upload-{:016x}.part", rand::random::<u64>())),
         file_name,
         on_conflict,
+        preconditions,
     })
 }
 
@@ -614,6 +629,11 @@ pub struct Placed {
 /// `part` is the handle the part file was created with, not a reopened path. This is the one
 /// place `--upload-mode` is set, on that handle before the move, so a `PUT` or a resumable
 /// upload gets the mode by calling this function. A mode that can't be set fails the upload.
+///
+/// The preconditions are checked again here, just before the move. `If-None-Match: *` is then
+/// decided by the atomic no-replace move itself, whatever `on_conflict` is, so of two racing
+/// uploads exactly one wins and the other is a [`WriteError::Precondition`]. `If-Match` and the
+/// date can only be re-checked by a stat, so a small window remains between that and the rename.
 pub fn finish_upload(ctx: &Ctx, up: &UploadTarget, part: fs::File) -> WriteResult<Placed> {
     if let Some(mode) = ctx.upload_mode {
         mode.apply(&part).map_err(WriteError::Io)?;
@@ -623,29 +643,38 @@ pub fn finish_upload(ctx: &Ctx, up: &UploadTarget, part: fs::File) -> WriteResul
     let mut name = up.file_name.clone();
     let mut target = up.target.clone();
     let mut replaced = false;
-    match up.on_conflict {
-        OnConflict::Overwrite => {
-            // The folder check already looked at the target, so this is the same stat.
-            match fs::symlink_metadata(&up.target) {
-                Ok(m) if m.is_dir() => {
-                    return Err(WriteError::Conflict("a folder has that name"));
+    if !up.preconditions.holds(Current::at(&up.target).as_ref()) {
+        return Err(WriteError::Precondition);
+    }
+    if up.preconditions.requires_absent() {
+        if !place_no_replace(&up.part, &up.target)? {
+            return Err(WriteError::Precondition);
+        }
+    } else {
+        match up.on_conflict {
+            OnConflict::Overwrite => {
+                // The folder check already looked at the target, so this is the same stat.
+                match fs::symlink_metadata(&up.target) {
+                    Ok(m) if m.is_dir() => {
+                        return Err(WriteError::Conflict("a folder has that name"));
+                    }
+                    Ok(_) => replaced = true,
+                    Err(_) => {}
                 }
-                Ok(_) => replaced = true,
-                Err(_) => {}
+                fs::rename(&up.part, &up.target)?;
             }
-            fs::rename(&up.part, &up.target)?;
-        }
-        OnConflict::Fail => {
-            if !place_no_replace(&up.part, &up.target)? {
-                return Err(WriteError::Conflict("the file already exists"));
+            OnConflict::Fail => {
+                if !place_no_replace(&up.part, &up.target)? {
+                    return Err(WriteError::Conflict("the file already exists"));
+                }
             }
-        }
-        OnConflict::Rename => {
-            let Some(dir) = up.target.parent() else {
-                return Err(WriteError::BadRequest("invalid name"));
-            };
-            name = place_numbered(&up.part, dir, &up.file_name, MAX_COPIES)?;
-            target = dir.join(&name);
+            OnConflict::Rename => {
+                let Some(dir) = up.target.parent() else {
+                    return Err(WriteError::BadRequest("invalid name"));
+                };
+                name = place_numbered(&up.part, dir, &up.file_name, MAX_COPIES)?;
+                target = dir.join(&name);
+            }
         }
     }
     sync_dir(&target);
@@ -854,6 +883,7 @@ mod tests {
             target: dir.join(name),
             part: part_path.clone(),
             on_conflict,
+            preconditions: Preconditions::default(),
         };
         finish_upload(ctx, &up, fs::File::open(&part_path).unwrap()).unwrap()
     }
@@ -914,5 +944,78 @@ mod tests {
                 "{on_conflict:?}"
             );
         }
+    }
+
+    /// `finish_upload` with preconditions, for a file called `name` that may already exist.
+    fn finish_if(
+        ctx: &Ctx,
+        name: &str,
+        on_conflict: OnConflict,
+        preconditions: Preconditions,
+    ) -> WriteResult<Placed> {
+        let dir = &ctx.root.canon;
+        let part_path = part(dir, "new");
+        let up = UploadTarget {
+            dir_rel: "/".into(),
+            file_name: name.into(),
+            target: dir.join(name),
+            part: part_path.clone(),
+            on_conflict,
+            preconditions,
+        };
+        finish_upload(ctx, &up, fs::File::open(&part_path).unwrap())
+    }
+
+    #[test]
+    fn finish_upload_star_loses_a_race_for_the_name_for_any_on_conflict() {
+        for on_conflict in [OnConflict::Overwrite, OnConflict::Fail, OnConflict::Rename] {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = upload_ctx(dir.path());
+            // The name was free when the request was checked, and taken since.
+            fs::write(dir.path().join("f.txt"), "theirs").unwrap();
+            let star = Preconditions {
+                if_none_match: Some("*".into()),
+                ..Default::default()
+            };
+            let err = finish_if(&ctx, "f.txt", on_conflict, star).unwrap_err();
+            assert!(matches!(err, WriteError::Precondition), "{on_conflict:?}");
+            assert_eq!(
+                fs::read_to_string(dir.path().join("f.txt")).unwrap(),
+                "theirs"
+            );
+        }
+    }
+
+    #[test]
+    fn finish_upload_star_on_a_free_name_places_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = upload_ctx(dir.path());
+        let star = Preconditions {
+            if_none_match: Some("*".into()),
+            ..Default::default()
+        };
+        let placed = finish_if(&ctx, "f.txt", OnConflict::Overwrite, star).unwrap();
+        assert!(!placed.replaced);
+        assert_eq!(fs::read_to_string(dir.path().join("f.txt")).unwrap(), "new");
+    }
+
+    #[test]
+    fn finish_upload_rechecks_if_match_before_replacing() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = upload_ctx(dir.path());
+        fs::write(dir.path().join("f.txt"), "old").unwrap();
+        let tag = Current::at(&dir.path().join("f.txt")).unwrap().etag;
+        // The file changed after the request was checked.
+        fs::write(dir.path().join("f.txt"), "changed under us").unwrap();
+        let stale = Preconditions {
+            if_match: Some(tag),
+            ..Default::default()
+        };
+        let err = finish_if(&ctx, "f.txt", OnConflict::Overwrite, stale).unwrap_err();
+        assert!(matches!(err, WriteError::Precondition));
+        assert_eq!(
+            fs::read_to_string(dir.path().join("f.txt")).unwrap(),
+            "changed under us"
+        );
     }
 }

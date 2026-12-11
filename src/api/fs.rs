@@ -29,7 +29,7 @@ use super::search::{raw_params, raw_path};
 use crate::access::{Caller, Op};
 use crate::safe_path;
 use crate::state::AppState;
-use crate::write::{self, Ctx, OnConflict, PartGuard, WriteError, WriteResult};
+use crate::write::{self, Ctx, OnConflict, PartGuard, Preconditions, WriteError, WriteResult};
 
 /// The largest JSON body the mkdir, rename and delete routes accept.
 const MAX_JSON_BODY: usize = 64 * 1024;
@@ -63,9 +63,43 @@ pub async fn upload(State(s): State<AppState>, req: Request) -> Response {
     let Some(name) = name else {
         return bad_request("name is required and must be UTF-8");
     };
-    match place_upload(&s, &asker, path, name, on_conflict, req).await {
-        Ok(placed) => super::json_ok(&placed.entry),
+    let preconditions = preconditions(req.headers());
+    match place_upload(&s, &asker, path, name, on_conflict, preconditions, req).await {
+        Ok(placed) => {
+            let mut res = super::json_ok(&placed.entry);
+            set_etag(&mut res, &placed.etag);
+            res
+        }
         Err(r) => r,
+    }
+}
+
+/// The request's `If-Match`, `If-None-Match` and `If-Unmodified-Since`. Repeated lists are
+/// joined, and a date that doesn't parse is ignored (RFC 9110 section 13.1.4).
+fn preconditions(headers: &HeaderMap) -> Preconditions {
+    let list = |name| {
+        let mut values = headers.get_all(name).iter();
+        let first = values.next()?;
+        let mut out = String::from_utf8_lossy(first.as_bytes()).into_owned();
+        for v in values {
+            out.push(',');
+            out.push_str(&String::from_utf8_lossy(v.as_bytes()));
+        }
+        Some(out)
+    };
+    Preconditions {
+        if_match: list(header::IF_MATCH),
+        if_none_match: list(header::IF_NONE_MATCH),
+        if_unmodified_since: headers
+            .get(header::IF_UNMODIFIED_SINCE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| httpdate::parse_http_date(v.trim()).ok()),
+    }
+}
+
+fn set_etag(res: &mut Response, etag: &str) {
+    if let Ok(v) = header::HeaderValue::from_str(etag) {
+        res.headers_mut().insert(header::ETAG, v);
     }
 }
 
@@ -107,10 +141,12 @@ pub async fn put(s: &AppState, req: Request) -> Response {
         Ok(c) => c,
         Err(r) => return r,
     };
-    let placed = match place_upload(s, &asker, "/".into(), name, on_conflict, req).await {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
+    let preconditions = preconditions(req.headers());
+    let placed =
+        match place_upload(s, &asker, "/".into(), name, on_conflict, preconditions, req).await {
+            Ok(p) => p,
+            Err(r) => return r,
+        };
     let mut res = if placed.replaced {
         let mut res = Response::new(Body::empty());
         *res.status_mut() = StatusCode::NO_CONTENT;
@@ -128,9 +164,7 @@ pub async fn put(s: &AppState, req: Request) -> Response {
         }
         res
     };
-    if let Ok(v) = header::HeaderValue::from_str(&placed.etag) {
-        res.headers_mut().insert(header::ETAG, v);
-    }
+    set_etag(&mut res, &placed.etag);
     res
 }
 
@@ -159,13 +193,15 @@ fn on_conflict_param(query: Option<&str>, default: OnConflict) -> Result<OnConfl
 /// declared length over `--max-upload`, then checks the target, streams `req`'s body to a part
 /// file and moves it into place. Nothing reads the body before the checks pass. `path` and
 /// `name` are as the API takes them (`name` may hold `/` to reach into subfolders). A failure is
-/// already the response to send.
+/// already the response to send. `preconditions` are checked with the target, before the body is
+/// read, and again just before the move (412 `conflict`).
 async fn place_upload(
     s: &AppState,
     asker: &Asker,
     path: String,
     name: String,
     on_conflict: OnConflict,
+    preconditions: Preconditions,
     req: Request,
 ) -> Result<write::Placed, Response> {
     let max = s.config.max_upload_bytes();
@@ -180,9 +216,17 @@ async fn place_upload(
         return Err(write_error(s, asker, WriteError::TooLarge));
     }
     let ctx = ctx(s, asker.caller.clone());
-    do_upload(ctx, path, name, on_conflict, max, req.into_body())
-        .await
-        .map_err(|e| write_error(s, asker, e))
+    do_upload(
+        ctx,
+        path,
+        name,
+        on_conflict,
+        preconditions,
+        max,
+        req.into_body(),
+    )
+    .await
+    .map_err(|e| write_error(s, asker, e))
 }
 
 /// Creates the temp part file. With `private` set (an upload mode is configured), it starts at
@@ -205,11 +249,13 @@ async fn do_upload(
     path: String,
     name: String,
     on_conflict: OnConflict,
+    preconditions: Preconditions,
     max: Option<u64>,
     body: Body,
 ) -> WriteResult<write::Placed> {
     let c = ctx.clone();
-    let up = blocking(move || write::prepare_upload(&c, &path, &name, on_conflict)).await?;
+    let up = blocking(move || write::prepare_upload(&c, &path, &name, on_conflict, preconditions))
+        .await?;
     let mut file = open_part(&up.part, ctx.upload_mode.is_some()).await?;
     let _guard = PartGuard(up.part.clone());
     let mut stream = body.into_data_stream();
@@ -503,6 +549,11 @@ fn write_error(s: &AppState, asker: &Asker, e: WriteError) -> Response {
             authz::refuse(s, asker, format!("{op} is not allowed in {folder}"))
         }
         WriteError::Conflict(m) => super::error(StatusCode::CONFLICT, "conflict", m),
+        WriteError::Precondition => super::error(
+            StatusCode::PRECONDITION_FAILED,
+            "conflict",
+            "the file changed, or the precondition doesn't hold",
+        ),
         WriteError::TooLarge => super::error(
             StatusCode::PAYLOAD_TOO_LARGE,
             "too_large",

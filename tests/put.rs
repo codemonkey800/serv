@@ -423,3 +423,333 @@ async fn the_api_prefix_is_never_an_upload() {
     assert!(!t.path("__serv").exists());
     assert!(names_in(&t).is_empty());
 }
+
+// ---- preconditions ----
+
+const PAST: &str = "Sun, 06 Nov 1994 08:49:37 GMT";
+const FUTURE: &str = "Fri, 31 Dec 2100 23:59:59 GMT";
+
+/// The `ETag` a `GET` of `path` sends.
+async fn etag_of(t: &TestServer, path: &str) -> String {
+    let r = t
+        .client
+        .get(t.at(path))
+        .basic_auth(USER, Some(PASS))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    header(&r, "etag")
+}
+
+fn assert_precondition_failed(code_and_message: (String, String)) {
+    assert_eq!(code_and_message.0, "conflict");
+    assert!(
+        code_and_message.1.contains("precondition"),
+        "{}",
+        code_and_message.1
+    );
+}
+
+#[tokio::test]
+async fn if_none_match_star_creates_but_never_replaces() {
+    let t = server(|_| {}).await;
+    let r = put(&t, "/a.txt")
+        .header("If-None-Match", "*")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    assert_eq!(std::fs::read(t.path("a.txt")).unwrap(), b"hello");
+
+    let r = put(&t, "/a.txt")
+        .header("If-None-Match", "*")
+        .body("clobbered")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::PRECONDITION_FAILED);
+    assert_precondition_failed(error_of(r).await);
+    assert_eq!(std::fs::read(t.path("a.txt")).unwrap(), b"hello");
+    assert!(part_files(t.root_path()).is_empty());
+}
+
+#[tokio::test]
+async fn if_none_match_star_also_protects_a_name_with_onconflict_rename() {
+    let t = server(|_| {}).await;
+    t.write("a.txt", b"mine");
+    let r = put(&t, "/a.txt?onConflict=rename")
+        .header("If-None-Match", "*")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::PRECONDITION_FAILED);
+    assert_eq!(names_in(&t), ["a.txt"]);
+}
+
+#[tokio::test]
+async fn if_none_match_with_the_current_tag_fails_and_another_tag_passes() {
+    let t = server(|_| {}).await;
+    t.write("a.txt", b"old");
+    let tag = etag_of(&t, "/a.txt").await;
+    let r = put(&t, "/a.txt")
+        .header("If-None-Match", &tag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::PRECONDITION_FAILED);
+    assert_eq!(std::fs::read(t.path("a.txt")).unwrap(), b"old");
+    let r = put(&t, "/a.txt")
+        .header("If-None-Match", "\"some-other-tag\"")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn if_match_with_the_get_etag_replaces_and_the_new_etag_works_next() {
+    let t = server(|_| {}).await;
+    t.write("a.txt", b"v1");
+    let tag = etag_of(&t, "/a.txt").await;
+
+    let r = put(&t, "/a.txt")
+        .header("If-Match", &tag)
+        .body("version two")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    let next = header(&r, "etag");
+    assert_ne!(next, tag);
+    assert_eq!(next, etag_of(&t, "/a.txt").await);
+
+    // The tag the PUT returned is good for the next save.
+    let r = put(&t, "/a.txt")
+        .header("If-Match", &next)
+        .body("version three")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    assert_eq!(std::fs::read(t.path("a.txt")).unwrap(), b"version three");
+
+    // The first tag is stale now: a lost update is refused and nothing changes.
+    let r = put(&t, "/a.txt")
+        .header("If-Match", &tag)
+        .body("lost update")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::PRECONDITION_FAILED);
+    assert_precondition_failed(error_of(r).await);
+    assert_eq!(std::fs::read(t.path("a.txt")).unwrap(), b"version three");
+    assert!(part_files(t.root_path()).is_empty());
+}
+
+#[tokio::test]
+async fn if_match_takes_a_list_star_and_refuses_a_weak_tag() {
+    let t = server(|_| {}).await;
+    t.write("a.txt", b"v1");
+    let tag = etag_of(&t, "/a.txt").await;
+    let weak = format!("W/{tag}");
+    let r = put(&t, "/a.txt")
+        .header("If-Match", &weak)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r.status(),
+        StatusCode::PRECONDITION_FAILED,
+        "strong compare"
+    );
+    let list = format!("\"a\", {tag}");
+    let r = put(&t, "/a.txt")
+        .header("If-Match", &list)
+        .body("v2")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    let r = put(&t, "/a.txt")
+        .header("If-Match", "*")
+        .body("v3")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    assert_eq!(std::fs::read(t.path("a.txt")).unwrap(), b"v3");
+}
+
+#[tokio::test]
+async fn if_match_on_a_missing_file_is_412_and_creates_nothing() {
+    let t = server(|_| {}).await;
+    for v in ["*", "\"anything\""] {
+        let r = put(&t, "/new.txt")
+            .header("If-Match", v)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::PRECONDITION_FAILED, "{v}");
+    }
+    assert!(names_in(&t).is_empty());
+}
+
+#[tokio::test]
+async fn if_unmodified_since() {
+    let t = server(|_| {}).await;
+    t.write("a.txt", b"old");
+    let r = put(&t, "/a.txt")
+        .header("If-Unmodified-Since", PAST)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::PRECONDITION_FAILED);
+    assert_precondition_failed(error_of(r).await);
+    assert_eq!(std::fs::read(t.path("a.txt")).unwrap(), b"old");
+
+    // An unparsable date is ignored.
+    let r = put(&t, "/a.txt")
+        .header("If-Unmodified-Since", "yesterday-ish")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+
+    let r = put(&t, "/a.txt")
+        .header("If-Unmodified-Since", FUTURE)
+        .body("newer")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    assert_eq!(std::fs::read(t.path("a.txt")).unwrap(), b"newer");
+
+    // No file, no modification date: the header is ignored and the file is created.
+    let r = put(&t, "/b.txt")
+        .header("If-Unmodified-Since", PAST)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+}
+
+/// A 409 that would be a 409 anyway stays a 409 (RFC 9110 section 13.2.1): the conflict checks
+/// come before the preconditions.
+#[tokio::test]
+async fn a_conflict_is_still_409_with_a_precondition() {
+    let t = spawn(|c| {
+        c.auth = vec![format!("{USER}:{PASS}")];
+        c.allow_upload = true;
+    })
+    .await;
+    t.write("a.txt", b"mine");
+    let r = put(&t, "/a.txt")
+        .header("If-None-Match", "*")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+    assert_eq!(std::fs::read(t.path("a.txt")).unwrap(), b"mine");
+
+    t.mkdir("d");
+    let r = put(&t, "/d")
+        .header("If-None-Match", "*")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+}
+
+/// A refused precondition comes before the body is read: no `100 Continue`, no part file, no
+/// folders created for it.
+#[tokio::test]
+async fn a_412_comes_without_100_continue_and_leaves_nothing() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let t = server(|_| {}).await;
+    t.write("a.txt", b"mine");
+    let addr = t.url.trim_start_matches("http://").to_string();
+    let cases = [
+        ("/a.txt", "If-None-Match: *"),
+        ("/a.txt", "If-Match: \"stale\""),
+        ("/new/dir/b.txt", "If-Match: *"),
+        (
+            "/a.txt",
+            "If-Unmodified-Since: Sun, 06 Nov 1994 08:49:37 GMT",
+        ),
+    ];
+    for (target, cond) in cases {
+        let mut sock = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        let head = format!(
+            "PUT {target} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\
+             Authorization: Basic bWU6cHctbWU=\r\n{cond}\r\n\
+             Expect: 100-continue\r\nContent-Length: 5\r\n\r\n"
+        );
+        // The head only: the body is never sent.
+        sock.write_all(head.as_bytes()).await.unwrap();
+        let mut got = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            sock.read_to_end(&mut got),
+        )
+        .await
+        .expect("the server answers without waiting for the body")
+        .unwrap();
+        let got = String::from_utf8_lossy(&got);
+        assert!(got.starts_with("HTTP/1.1 412"), "{cond}: {got}");
+        assert!(!got.contains("100 Continue"), "{cond}: {got}");
+    }
+    assert_eq!(std::fs::read(t.path("a.txt")).unwrap(), b"mine");
+    assert_eq!(names_in(&t), ["a.txt"]);
+    assert!(part_files(t.root_path()).is_empty());
+}
+
+/// Of two uploads of one free name, both told `If-None-Match: *`, exactly one is created.
+#[tokio::test]
+async fn concurrent_if_none_match_star_one_creates_and_one_is_412() {
+    type Chunk = Result<Vec<u8>, std::io::Error>;
+    let t = server(|_| {}).await;
+    let (tx1, rx1) = tokio::sync::mpsc::channel::<Chunk>(4);
+    let (tx2, rx2) = tokio::sync::mpsc::channel::<Chunk>(4);
+    let send = |rx: tokio::sync::mpsc::Receiver<Chunk>| {
+        let mut rx = rx;
+        let stream = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx));
+        put(&t, "/same.txt")
+            .header("If-None-Match", "*")
+            .body(reqwest::Body::wrap_stream(stream))
+            .send()
+    };
+    let f1 = tokio::spawn(send(rx1));
+    let f2 = tokio::spawn(send(rx2));
+    tx1.send(Ok(b"one-".to_vec())).await.unwrap();
+    tx2.send(Ok(b"two-".to_vec())).await.unwrap();
+    // Both passed the check on a free name and are mid-stream before either finishes.
+    for _ in 0..200 {
+        if part_files(t.root_path()).len() == 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(part_files(t.root_path()).len(), 2);
+    tx1.send(Ok(b"first".to_vec())).await.unwrap();
+    tx2.send(Ok(b"second".to_vec())).await.unwrap();
+    drop(tx1);
+    drop(tx2);
+    let r1 = f1.await.unwrap().unwrap();
+    let r2 = f2.await.unwrap().unwrap();
+    let mut statuses = [r1.status(), r2.status()];
+    statuses.sort();
+    assert_eq!(
+        statuses,
+        [StatusCode::CREATED, StatusCode::PRECONDITION_FAILED]
+    );
+    let body = std::fs::read(t.path("same.txt")).unwrap();
+    assert!(body == b"one-first" || body == b"two-second", "{body:?}");
+    for _ in 0..100 {
+        if part_files(t.root_path()).is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(part_files(t.root_path()).is_empty());
+}
