@@ -23,8 +23,10 @@ use crate::files::mime;
 use crate::names::{Excluded, NameFilter};
 use crate::safe_path::{self, PathError, ResolveOpts, Resolved, Root};
 
+mod mode;
 mod mv;
 
+pub use mode::{ModeError, UploadMode};
 pub use mv::move_entry;
 
 /// Why a write failed. [`crate::api::fs`] maps each variant to the JSON error shape.

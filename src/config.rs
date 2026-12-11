@@ -13,6 +13,7 @@ use crate::cli::Cli;
 use crate::names::{Excluded, NameFilter, Pattern};
 use crate::prefix::PathPrefix;
 use crate::safe_path::{Root, rule_folder};
+use crate::write::UploadMode;
 
 pub const DEFAULT_ROBOTS: &str = "User-agent: *\nDisallow: /";
 
@@ -122,6 +123,8 @@ pub struct Config {
     pub unsafe_open_write: bool,
     /// Raw `--max-upload` value. Use [`Config::max_upload_bytes`].
     pub max_upload: Option<String>,
+    /// `--upload-mode`: the mode every uploaded file gets. `None` leaves it to the umask.
+    pub upload_mode: Option<UploadMode>,
     pub follow_external_symlinks: bool,
     pub cache_dir: PathBuf,
     pub thumbs: bool,
@@ -232,6 +235,7 @@ impl Config {
             webdav: cli.webdav,
             unsafe_open_write: cli.unsafe_open_write,
             max_upload: cli.max_upload,
+            upload_mode: cli.upload_mode,
             follow_external_symlinks: cli.follow_external_symlinks,
             cache_dir: cli.cache_dir.unwrap_or_else(default_cache_dir),
             thumbs: !cli.no_thumbs,
@@ -290,6 +294,7 @@ impl Config {
             webdav: false,
             unsafe_open_write: false,
             max_upload: None,
+            upload_mode: None,
             follow_external_symlinks: false,
             cache_dir: std::env::temp_dir().join("serv-test-cache"),
             thumbs: true,
@@ -357,6 +362,12 @@ impl Config {
         {
             bail!(
                 "--max-upload {raw:?} is not a size; use a number with an optional K, M, G or T suffix, like 500M"
+            );
+        }
+        if self.upload_mode.is_some() && !cfg!(unix) {
+            let flag = self.named("upload_mode", "--upload-mode");
+            bail!(
+                "{flag} works only on Unix (Linux, macOS, BSD), because this system has no file modes; remove it"
             );
         }
         if self.webdav && !self.show_dir {
