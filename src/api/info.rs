@@ -21,6 +21,10 @@ pub struct Info {
     pub can: Ops,
     pub writable: bool,
     pub auth: bool,
+    /// The caller's name, `null` when nobody is signed in.
+    pub user: Option<String>,
+    /// Where to sign in (`<prefix>/__serv?login`) for an anonymous caller when a user is defined.
+    pub sign_in: Option<String>,
     pub tls: bool,
     pub live_reload: bool,
     pub thumbs: bool,
@@ -59,6 +63,9 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
         can,
         writable: s.access.ops_anywhere(&caller).any_write(),
         auth: c.has_auth(),
+        user: caller.name().map(str::to_owned),
+        sign_in: (c.has_auth() && caller.name().is_none())
+            .then(|| c.path_prefix.join("/__serv?login")),
         tls: c.tls,
         live_reload: c.live_reload,
         thumbs: c.thumbs,
