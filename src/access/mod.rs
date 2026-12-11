@@ -10,6 +10,7 @@
 //! `--allow-*` flags or the config file's `[[access]]` rules, and the closest rule wins whole.
 //! A rule grants operations to `anyone`, to every signed-in user (`users`), and to users by name.
 
+mod filter;
 mod password;
 
 use std::fmt;
@@ -20,6 +21,7 @@ use serde::{Serialize, Serializer};
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 use thiserror::Error;
 
+pub use filter::ReadFilter;
 pub use password::{Password, PasswordError, Presented, Scheme};
 
 /// Names that stand for a group of callers in rules, so no user may take them.
@@ -438,6 +440,42 @@ impl Access {
     /// Whether some rule grants anyone (a caller who isn't signed in) something.
     pub fn open_to_anyone(&self) -> bool {
         self.rules.iter().any(|r| !r.grants.anyone.is_empty())
+    }
+
+    /// What `caller` may read, as a value that answers per path without allocating.
+    pub fn read_filter(&self, caller: &Caller) -> ReadFilter {
+        ReadFilter::new(self.rules.iter().map(|r| {
+            (
+                r.folder.clone(),
+                r.grants.for_caller(caller).contains(Op::Read),
+            )
+        }))
+    }
+
+    /// Whether every caller holds the same operations in every rule: no rule names a user, and
+    /// in each rule `anyone` and `users` are equal or one of them is empty.
+    pub fn uniform_rights(&self) -> bool {
+        self.rules.iter().all(|r| {
+            let g = &r.grants;
+            g.names.is_empty() && (g.anyone.is_empty() || g.users.is_empty() || g.anyone == g.users)
+        })
+    }
+
+    /// Whether raw files at `path` (root-relative) are sent with `Content-Security-Policy:
+    /// sandbox`: some caller there holds `upload` without holding everything. With uniform
+    /// rights nobody could gain by planting a page, so it is false.
+    pub fn sandboxed(&self, path: &Path) -> bool {
+        if self.uniform_rights() {
+            return false;
+        }
+        let g = &self.rule_for(path).grants;
+        let limited = |ops: Ops| ops.contains(Op::Upload) && ops != Ops::ALL;
+        let signed_in = g.anyone.union(g.users);
+        limited(g.anyone)
+            || limited(signed_in)
+            || g.names
+                .iter()
+                .any(|(_, ops)| limited(signed_in.union(*ops)))
     }
 
     /// How many rules there are, the root's included.
