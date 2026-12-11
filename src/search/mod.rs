@@ -523,9 +523,11 @@ pub fn dir_size(
             if filter.uniform() == Some(true) || !e.file_type().is_dir() {
                 return true;
             }
+            // A location outside the root (an external link's target) has no rule: it counts as
+            // readable, as it does everywhere else.
             e.path()
                 .strip_prefix(root)
-                .is_ok_and(|rel| filter.allows_path(rel))
+                .map_or(true, |rel| filter.allows_path(rel))
         });
     for entry in walk {
         if Instant::now() >= end {

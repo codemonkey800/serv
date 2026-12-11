@@ -214,3 +214,22 @@ async fn a_missing_scope_below_a_link_into_a_closed_folder_is_not_a_404() {
     let res = get_as(&srv, "/__serv/api/search?q=txt&path=/pub/nope/", None).await;
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn the_size_of_a_folder_outside_the_root_counts_its_subfolders() {
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(outside.path().join("dir/sub")).unwrap();
+    std::fs::write(outside.path().join("dir/y.txt"), b"yy").unwrap();
+    std::fs::write(outside.path().join("dir/sub/z.txt"), b"zzz").unwrap();
+    let target = outside.path().to_path_buf();
+    let srv = standard(move |c| c.follow_external_symlinks = true).await;
+    symlink(target.join("dir"), srv.path("pub/extdir")).unwrap();
+    // Anonymous holds `read` at `/pub` but not everywhere, so the walk filters its folders.
+    let res = size(&srv, "/pub/extdir/", None).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(
+        (body["bytes"].as_u64(), body["files"].as_u64()),
+        (Some(5), Some(2))
+    );
+}
