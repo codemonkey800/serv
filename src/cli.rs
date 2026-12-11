@@ -23,6 +23,7 @@ use clap::{Arg, ArgAction, ArgMatches, Command, CommandFactory, FromArgMatches, 
 use crate::access::{Scheme, User};
 use crate::bind::BindAddr;
 use crate::config_file::{self, LoadError};
+use crate::names::Pattern;
 use crate::prefix::PathPrefix;
 
 #[derive(Debug, Clone, Parser)]
@@ -176,6 +177,11 @@ pub struct Cli {
     /// Hide and refuse dotfiles.
     #[arg(long, env = "SERV_NO_DOTFILES")]
     pub no_dotfiles: bool,
+
+    /// Hide and refuse names matching these glob patterns, like `*.log,node_modules`. Repeat it,
+    /// or separate patterns with commas. Patterns match a file or folder name, not a path.
+    #[arg(long, value_name = "GLOBS", value_delimiter = ',', env = "SERV_HIDE")]
+    pub hide: Vec<Pattern>,
 
     /// Extra MIME mappings in Apache .types format.
     #[arg(long, value_name = "FILE", env = "SERV_MIMETYPES")]

@@ -180,7 +180,9 @@ A folder's README (`README.md`, `README.markdown`, `README.mdx`, `README.txt` or
 
 ![serv's file browser in list view with the dark theme, with the folder's README below the listing](docs/images/browser-list-dark.png)
 
-Clients without JavaScript get a plain listing. `?raw` on a folder URL gives a server-rendered page with ordinary links that lynx, w3m and `wget -r` can walk. A symlink's row ends in ` -> /target`, or ` (link)` when there is no target to show. `?simple` gives the names alone, one per line. Both follow the same rules as the browser: logins, `--no-dotfiles`, symlinks and `-d false`.
+Clients without JavaScript get a plain listing. `?raw` on a folder URL gives a server-rendered page with ordinary links that lynx, w3m and `wget -r` can walk. A symlink's row ends in ` -> /target`, or ` (link)` when there is no target to show. `?simple` gives the names alone, one per line. Both follow the same rules as the browser: logins, `--no-dotfiles`, `--hide`, symlinks and `-d false`.
+
+`--hide` keeps names out of sight: a name that matches is left out of listings, search, folder sizes and zip and tar downloads, and gives 404 when someone asks for it. Each pattern is matched against one file or folder name, never a path, at any depth, so `--hide node_modules` covers every `node_modules` folder in the tree. Patterns use `*`, `?` and `[...]`. Commas separate patterns, so a pattern can't contain one, and a pattern with a `/` or braces stops serv with an error. Case is ignored, so `*.key` also hides `SERVER.KEY`. Case folding follows Unicode, so `ärger*` also hides `Ärger.txt`. `?` and `[...]` count one byte, so `?` doesn't match a single non-ASCII character, and `caf[éè].txt` won't match `café.txt`. As with `--no-dotfiles`, a symlink with a visible name that points into a hidden folder still works, and only its target is withheld from listings.
 
 ```sh
 lynx 'http://127.0.0.1:8080/?raw'
@@ -324,7 +326,7 @@ See [`docs/api.md`](docs/api.md#webdav) for the protocol details.
 
 ### Live reload
 
-`--live-reload` watches the served folder and tells open pages about changes over Server-Sent Events. serv adds a small script to every HTML page it serves. When only `.css` files change, stylesheets reload in place. Any other change reloads the page. Changes are batched for 100 ms, so a build that writes many files causes one reload.
+`--live-reload` watches the served folder and tells open pages about changes over Server-Sent Events. serv adds a small script to every HTML page it serves. When only `.css` files change, stylesheets reload in place. Any other change reloads the page. Changes are batched for 100 ms, so a build that writes many files causes one reload. Changes to names hidden by `--hide`, or to dotfiles with `--no-dotfiles`, cause no reload.
 
 ### Health check
 
@@ -418,6 +420,7 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `-K`, `--key <FILE>`              | TLS private key. Default `key.pem` | `SERV_KEY` |
 | `-r`, `--robots[=TXT]`            | Serve `/robots.txt`, optionally with custom content | `SERV_ROBOTS` |
 | `--no-dotfiles`                   | Hide and refuse dotfiles | `SERV_NO_DOTFILES` |
+| `--hide <GLOBS>`                  | Hide and refuse names matching these patterns, like `*.log,node_modules`. Repeat it, or separate patterns with commas | `SERV_HIDE` |
 | `--mimetypes <FILE>`              | Extra MIME mappings in Apache `.types` format | `SERV_MIMETYPES` |
 | `--live-reload`                   | Reload open pages when files change | `SERV_LIVE_RELOAD` |
 | `--write`                         | Write mode: all of upload, new folder, rename, delete | `SERV_WRITE` |
@@ -451,7 +454,7 @@ Every flag except `-v`, `-h` and `--hash-password` also reads a variable. The na
 | `-d` and `-i` | A boolean | `SERV_SHOW_DIR=false` |
 | Optional value | A boolean, or the value. `true` is the bare flag | `SERV_SPA=true`, `SERV_SPA=app.html` |
 | `--auth` | One `USER:PASS` per line | `SERV_AUTH=$'alice:pw1\nbob:pw2'` |
-| `--address` | Comma-separated | `SERV_ADDRESS=127.0.0.1,::1` |
+| `--address`, `--hide` | Comma-separated | `SERV_ADDRESS=127.0.0.1,::1`, `SERV_HIDE='*.log,node_modules'` |
 
 - **Booleans.** `true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off`, `y`, `n`, `t` and `f`, in any case. Anything else stops serv with an error.
 - **Empty is unset.** `SERV_PORT=` is the same as no variable at all. The one exception is `SERV_USERNAME`, `SERV_PASSWORD` and `SERV_AUTH`: when one is set but empty (and its flag isn't given), serv stops with an error instead of starting without auth. Unset it or give it a value.
@@ -494,7 +497,7 @@ The key is the flag's name without the dashes in front, so `--no-dotfiles` is `n
 | Optional value (`cors`, `open`, `spa`, `robots`) | A boolean, or a string. `true` is the bare flag | `spa = "app.html"` |
 | `max-upload` | An integer (bytes), or a string | `max-upload = "500M"` |
 | Everything else | A string | `path-prefix = "/files"` |
-| `address` | A string, or a list of strings | `address = ["127.0.0.1", "::1"]` |
+| `address`, `hide` | A string, or a list of strings | `address = ["127.0.0.1", "::1"]`, `hide = ["*.log", "node_modules"]` |
 | `auth` | A list of strings | `auth = ["alice:pw1"]` |
 
 - **Precedence.** A flag beats its variable, a variable beats the file, and the file beats the default. A switch the file turns on can be turned off with its variable (`SERV_WRITE=false`), but not from the command line.

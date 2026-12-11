@@ -5,6 +5,7 @@ use std::cmp::Ordering;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Request, State};
@@ -16,6 +17,7 @@ use super::search::{raw_params, raw_path};
 use crate::access::{Caller, Ops};
 use crate::files::mime;
 use crate::kind;
+use crate::names::NameFilter;
 use crate::safe_path::{self, PathError, Resolved, Root};
 use crate::state::AppState;
 
@@ -112,7 +114,7 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
         }
     }
     let root = s.root.clone();
-    let opts = s.config.resolve_opts();
+    let opts = s.resolve_opts();
     let resolved = tokio::task::spawn_blocking(move || safe_path::resolve(&root, &path, &opts))
         .await
         .unwrap_or(Err(PathError::NotFound));
@@ -142,7 +144,7 @@ pub async fn listing_json(
     let opts = ListOpts {
         hidden: include_hidden && s.config.dotfiles,
         follow_external_symlinks: s.config.follow_external_symlinks,
-        dotfiles: s.config.dotfiles,
+        names: s.names.clone(),
         can: s.access.ops(caller),
         mimetypes: s.config.mimetypes.clone(),
     };
@@ -237,8 +239,8 @@ fn listing_body(listing: &Listing) -> serde_json::Result<Vec<u8>> {
 struct ListOpts {
     hidden: bool,
     follow_external_symlinks: bool,
-    /// False with `--no-dotfiles`: link targets under a dotfile are withheld.
-    dotfiles: bool,
+    /// Names left out of the listing, and withheld from link targets.
+    names: Arc<NameFilter>,
     can: Ops,
     mimetypes: Option<std::path::PathBuf>,
 }
@@ -248,11 +250,16 @@ const PARALLEL_STAT_MIN: usize = 2048;
 /// Most threads used to stat one folder.
 const MAX_STAT_THREADS: usize = 4;
 
-/// The entry's name when it may be listed: valid UTF-8, and not a dotfile unless
-/// `hidden` is true. Names that aren't UTF-8 can't round-trip through a URL path.
-pub(crate) fn visible_name(name: std::ffi::OsString, hidden: bool) -> Option<String> {
+/// The entry's name when it may be listed: valid UTF-8, not excluded by `names`, and not a
+/// dotfile unless `show_dotfiles` is true. Names that aren't UTF-8 can't round-trip through a
+/// URL path.
+pub(crate) fn visible_name(
+    name: std::ffi::OsString,
+    names: &NameFilter,
+    show_dotfiles: bool,
+) -> Option<String> {
     let name = name.into_string().ok()?;
-    if name.starts_with('.') && !hidden {
+    if names.excludes(&name) || (name.starts_with('.') && !show_dotfiles) {
         return None;
     }
     Some(name)
@@ -291,13 +298,13 @@ pub(crate) fn visible(
 }
 
 /// The root-relative form of a symlink's canonical target `canon`, or `None` when it must
-/// not be shown: it is outside the root, a part isn't valid UTF-8, or `dotfiles` is false
-/// and a part starts with `.`. Folders end in `/`; a link to the root itself is `/`.
+/// not be shown: it is outside the root, a part isn't valid UTF-8, or `names` excludes a
+/// part. Folders end in `/`; a link to the root itself is `/`.
 pub(crate) fn link_target(
     root: &Root,
     canon: &Path,
     is_dir: bool,
-    dotfiles: bool,
+    names: &NameFilter,
 ) -> Option<String> {
     let rel = canon.strip_prefix(&root.canon).ok()?;
     let mut out = String::new();
@@ -306,7 +313,7 @@ pub(crate) fn link_target(
             return None;
         };
         let seg = seg.to_str()?;
-        if !dotfiles && seg.starts_with('.') {
+        if names.excludes(seg) {
             return None;
         }
         out.push('/');
@@ -326,7 +333,7 @@ fn read_listing(root: &Root, fs_path: &Path, rel: &str, opts: &ListOpts) -> io::
     let mut items: Vec<(String, bool)> = Vec::new();
     for item in fs::read_dir(fs_path)? {
         let Ok(item) = item else { continue };
-        let Some(name) = visible_name(item.file_name(), opts.hidden) else {
+        let Some(name) = visible_name(item.file_name(), &opts.names, opts.hidden) else {
             continue;
         };
         let Ok(ftype) = item.file_type() else {
@@ -343,8 +350,7 @@ fn read_listing(root: &Root, fs_path: &Path, rel: &str, opts: &ListOpts) -> io::
                 let full = fs_path.join(name);
                 let (meta, canon) =
                     visible(root, &full, *is_symlink, opts.follow_external_symlinks)?;
-                let target =
-                    canon.and_then(|c| link_target(root, &c, meta.is_dir(), opts.dotfiles));
+                let target = canon.and_then(|c| link_target(root, &c, meta.is_dir(), &opts.names));
                 Some(Entry::new(rel, name, &meta, *is_symlink, target, overrides))
             })
             .collect();
@@ -430,7 +436,7 @@ where
     let opts = ListOpts {
         hidden: include_hidden && s.config.dotfiles,
         follow_external_symlinks: s.config.follow_external_symlinks,
-        dotfiles: s.config.dotfiles,
+        names: s.names.clone(),
         can: s.access.ops(caller),
         mimetypes: s.config.mimetypes.clone(),
     };
@@ -664,9 +670,37 @@ mod tests {
     #[test]
     fn visible_name_filters_dotfiles() {
         let name = |s: &str| std::ffi::OsString::from(s);
-        assert_eq!(visible_name(name("a.txt"), false), Some("a.txt".into()));
-        assert_eq!(visible_name(name(".env"), false), None);
-        assert_eq!(visible_name(name(".env"), true), Some(".env".into()));
+        let names = NameFilter::default();
+        assert_eq!(
+            visible_name(name("a.txt"), &names, false),
+            Some("a.txt".into())
+        );
+        assert_eq!(visible_name(name(".env"), &names, false), None);
+        assert_eq!(
+            visible_name(name(".env"), &names, true),
+            Some(".env".into())
+        );
+    }
+
+    #[test]
+    fn visible_name_filters_hidden_names() {
+        let name = |s: &str| std::ffi::OsString::from(s);
+        let hide = ["*.log".parse().unwrap(), "node_modules".parse().unwrap()];
+        let names = NameFilter::new(true, &hide).unwrap();
+        assert_eq!(
+            visible_name(name("a.txt"), &names, false),
+            Some("a.txt".into())
+        );
+        for show in [false, true] {
+            assert_eq!(visible_name(name("a.log"), &names, show), None);
+            assert_eq!(visible_name(name("Node_Modules"), &names, show), None);
+        }
+        // `hidden=1` shows dotfiles, never a `--hide` name.
+        assert_eq!(visible_name(name(".x.log"), &names, true), None);
+        assert_eq!(
+            visible_name(name(".env"), &names, true),
+            Some(".env".into())
+        );
     }
 
     #[cfg(unix)]
@@ -674,8 +708,9 @@ mod tests {
     fn visible_name_skips_non_utf8() {
         use std::os::unix::ffi::OsStringExt;
         let bad = std::ffi::OsString::from_vec(vec![b'a', 0xff, b'b']);
-        assert_eq!(visible_name(bad.clone(), false), None);
-        assert_eq!(visible_name(bad, true), None);
+        let names = NameFilter::default();
+        assert_eq!(visible_name(bad.clone(), &names, false), None);
+        assert_eq!(visible_name(bad, &names, true), None);
     }
 
     #[cfg(unix)]
@@ -704,13 +739,14 @@ mod tests {
         let root = Root {
             canon: PathBuf::from("/tmp/root"),
         };
-        let t = |p: &str, dir, dot| link_target(&root, Path::new(p), dir, dot);
-        assert_eq!(t("/tmp/root/a/b.txt", false, true), Some("/a/b.txt".into()));
-        assert_eq!(t("/tmp/root/a", true, true), Some("/a/".into()));
-        assert_eq!(t("/tmp/root", true, true), Some("/".into()));
-        assert_eq!(t("/tmp/other/a.txt", false, true), None);
-        assert_eq!(t("/tmp/root2/a.txt", false, true), None);
-        assert_eq!(t("/tmp", true, true), None);
+        let names = NameFilter::default();
+        let t = |p: &str, dir| link_target(&root, Path::new(p), dir, &names);
+        assert_eq!(t("/tmp/root/a/b.txt", false), Some("/a/b.txt".into()));
+        assert_eq!(t("/tmp/root/a", true), Some("/a/".into()));
+        assert_eq!(t("/tmp/root", true), Some("/".into()));
+        assert_eq!(t("/tmp/other/a.txt", false), None);
+        assert_eq!(t("/tmp/root2/a.txt", false), None);
+        assert_eq!(t("/tmp", true), None);
     }
 
     #[test]
@@ -718,14 +754,34 @@ mod tests {
         let root = Root {
             canon: PathBuf::from("/tmp/root"),
         };
+        let off = NameFilter::new(false, &[]).unwrap();
+        let on = NameFilter::default();
         let p = Path::new("/tmp/root/.secret/key.txt");
-        assert_eq!(link_target(&root, p, false, false), None);
+        assert_eq!(link_target(&root, p, false, &off), None);
         assert_eq!(
-            link_target(&root, p, false, true),
+            link_target(&root, p, false, &on),
             Some("/.secret/key.txt".into())
         );
         let p = Path::new("/tmp/root/a/.hidden");
-        assert_eq!(link_target(&root, p, true, false), None);
+        assert_eq!(link_target(&root, p, true, &off), None);
+    }
+
+    #[test]
+    fn link_target_withholds_hidden_names() {
+        let root = Root {
+            canon: PathBuf::from("/tmp/root"),
+        };
+        let names = NameFilter::new(
+            true,
+            &["*.log".parse().unwrap(), "private".parse().unwrap()],
+        )
+        .unwrap();
+        let t = |p: &str| link_target(&root, Path::new(p), false, &names);
+        assert_eq!(t("/tmp/root/a/b.txt"), Some("/a/b.txt".into()));
+        assert_eq!(t("/tmp/root/a/b.log"), None);
+        assert_eq!(t("/tmp/root/Private/b.txt"), None);
+        // Dotfiles are still shown while `--no-dotfiles` is off.
+        assert_eq!(t("/tmp/root/.cfg/b.txt"), Some("/.cfg/b.txt".into()));
     }
 
     #[cfg(unix)]

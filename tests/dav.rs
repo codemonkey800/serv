@@ -345,6 +345,50 @@ async fn dotfiles_off_hides_dotfiles() {
 }
 
 #[tokio::test]
+async fn hidden_names_are_404() {
+    let srv = spawn(|c| {
+        c.webdav = true;
+        c.hide = vec!["*.log".parse().unwrap(), "node_modules".parse().unwrap()];
+    })
+    .await;
+    srv.write("a.log", b"SECRET=1");
+    srv.write("node_modules/x.js", b"SECRET=2");
+    srv.write("a.txt", b"real");
+    for path in ["/dav/a.log", "/dav/node_modules/x.js", "/dav/node_modules/"] {
+        let res = send(&srv, "GET", path).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "GET {path}");
+        assert!(!res.text().await.unwrap().contains("SECRET"), "GET {path}");
+        let res = propfind_raw(&srv, path, Some("0"), "").await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "PROPFIND {path}");
+    }
+    assert_eq!(srv.get("/dav/a.txt").await.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn propfind_depth_one_leaves_out_hidden_names() {
+    let srv = spawn(|c| {
+        c.webdav = true;
+        c.hide = vec!["*.log".parse().unwrap(), "node_modules".parse().unwrap()];
+    })
+    .await;
+    srv.write("a.log", b"x");
+    srv.write("node_modules/pkg/index.js", b"x");
+    srv.write("docs/deep/b.LOG", b"x");
+    srv.write("docs/deep/c.txt", b"x");
+    srv.write("visible.txt", b"x");
+    let root = propfind(&srv, "/dav/", Some("1"), "").await;
+    assert_eq!(
+        sorted(hrefs(&root)),
+        ["/dav/", "/dav/docs/", "/dav/visible.txt"]
+    );
+    let deep = propfind(&srv, "/dav/docs/deep/", Some("1"), "").await;
+    assert_eq!(
+        sorted(hrefs(&deep)),
+        ["/dav/docs/deep/", "/dav/docs/deep/c.txt"]
+    );
+}
+
+#[tokio::test]
 async fn probe_names_are_404() {
     let srv = spawn(|c| c.webdav = true).await;
     srv.write(".DS_Store", b"junk");

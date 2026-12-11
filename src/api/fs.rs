@@ -172,7 +172,7 @@ pub async fn delete(State(s): State<AppState>, req: Request) -> Response {
 fn ctx(s: &AppState) -> Ctx {
     Ctx {
         root: s.root.clone(),
-        dotfiles: s.config.dotfiles,
+        names: s.names.clone(),
         show_dir: s.config.show_dir,
         follow_external: s.config.follow_external_symlinks,
         mimetypes: s.config.mimetypes.clone(),

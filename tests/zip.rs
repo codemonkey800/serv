@@ -440,6 +440,33 @@ async fn dotfiles_are_included_when_allowed() {
 }
 
 #[tokio::test]
+async fn hidden_names_are_left_out_of_a_zip() {
+    let s = spawn(|c| {
+        c.hide = vec!["*.log".parse().unwrap(), "node_modules".parse().unwrap()];
+    })
+    .await;
+    s.write("d/a.log", b"x");
+    s.write("d/node_modules/pkg/index.js", b"x");
+    s.write("d/sub/deep/b.LOG", b"x");
+    s.write("d/sub/deep/c.txt", b"x");
+    s.write("d/.env", b"x");
+    s.write("d/v.txt", b"v");
+    let res = s.get("/__serv/download?path=/d").await;
+    assert_eq!(res.status(), 200);
+    let (files, _) = unzip(&res.bytes().await.expect("body"));
+    let got: Vec<&str> = files
+        .keys()
+        .map(String::as_str)
+        .filter(|n| !n.ends_with('/'))
+        .collect();
+    assert_eq!(got, [".env", "sub/deep/c.txt", "v.txt"]);
+    assert!(
+        files.keys().all(|n| !n.contains("node_modules")),
+        "{files:?}"
+    );
+}
+
+#[tokio::test]
 async fn aborting_a_large_download_leaves_the_server_healthy() {
     let s = spawn(|_| {}).await;
     // Stored (an mp4 name), so the stream is as large as the files.

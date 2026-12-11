@@ -29,7 +29,7 @@ A request goes through these steps:
 1. **Middleware.** The request log, the path prefix, basic auth, CORS and compression wrap the router, in that order. The log prints the path as received. The prefix step comes before auth, so a request outside the prefix gets its 404 without being asked for credentials. Auth lets `/__serv/health` through without credentials, by exact path.
 2. **Path prefix.** With `--path-prefix`, `prefix::mount` is the only place that strips it. It rewrites the request's path and query, so everything after it, including auth, CORS and the handlers, sees paths without the prefix. A request outside the prefix gets a 404 (a 301 for the bare prefix). Without the flag, the router is used as is.
 3. **Routing.** Paths under `/__serv/` go to internal routes: the JSON API, thumbnails, zip entries, folder downloads, live reload and the UI's own assets. With `--webdav`, paths under `/dav/` go to the WebDAV handler. Every other path is a file request.
-4. **Path safety.** Every path from a URL, query string or request body goes through `safe_path`. It decodes the path once, rejects anything that escapes the root, and handles symlinks and dotfiles according to your flags.
+4. **Path safety.** Every path from a URL, query string or request body goes through `safe_path`. It decodes the path once, rejects anything that escapes the root, and handles symlinks according to your flags. Dotfiles (with `--no-dotfiles`) and names matching `--hide` are refused there too.
 5. **Response.** A file is streamed with Range, ETag and compression support, except that `?hash` answers with the file's SHA-256 instead of its bytes. A folder serves its `index.html` if it has one. Otherwise, and for any `?view` URL, serv returns the embedded UI shell. `?raw` and `?simple` on a folder return a listing rendered on the server (`files/plain.rs`) from the same `Listing` the JSON API returns.
 6. **Client side.** The UI reads the URL, then calls the JSON API for listings, search results, metadata and thumbnails. Navigation after that happens in the browser.
 
@@ -58,6 +58,7 @@ src/
   access/           users, the caller of a request, and the operations a caller may do
   prefix.rs         path prefix: parsing, stripping, URL building, mounting
   safe_path.rs      path decoding and root containment
+  names.rs          the name filter: `--no-dotfiles` and `--hide` patterns
   fallback.rs       SPA, proxy and 404 handling
   layers/           middleware: log, auth, CORS, compression, robots
   search/           fuzzy search index and folder sizes

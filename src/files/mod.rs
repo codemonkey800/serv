@@ -174,7 +174,7 @@ pub async fn serve_raw(s: &AppState, head: bool, headers: &HeaderMap, file: Reso
 /// `safe_path::resolve` off the async runtime.
 async fn resolve(s: &AppState, path: String) -> Result<Resolved, PathError> {
     let root = s.root.clone();
-    let opts = s.config.resolve_opts();
+    let opts = s.resolve_opts();
     tokio::task::spawn_blocking(move || safe_path::resolve(&root, &path, &opts))
         .await
         .unwrap_or(Err(PathError::NotFound))

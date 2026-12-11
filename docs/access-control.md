@@ -97,6 +97,7 @@ A rule can't grant what a global flag turns off.
 | Flag | Effect on every rule |
 | --- | --- |
 | `--no-dotfiles` | Dotfiles stay refused and unlisted. |
+| `--hide` | Hidden names stay refused and unlisted. |
 | `-d false` | Listing, search, size and folder download stay off. `read` still serves files. |
 | `--max-upload` | Applies to every upload. |
 | `--follow-external-symlinks` | Still decides whether links leaving the root are served at all. |

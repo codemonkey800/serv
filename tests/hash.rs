@@ -285,6 +285,17 @@ async fn dotfile_without_dotfiles_is_404() {
 }
 
 #[tokio::test]
+async fn hidden_name_is_404() {
+    let srv = common::spawn(|c| c.hide = vec!["*.key".parse().unwrap()]).await;
+    srv.write("a.key", b"SECRET=1");
+    srv.write("a.txt", b"abc");
+    let res = srv.get("/a.key?hash").await;
+    assert_eq!(res.status(), 404);
+    assert!(!is_digest(&text(res).await));
+    assert_eq!(text(srv.get("/a.txt?hash").await).await, hex_of(b"abc"));
+}
+
+#[tokio::test]
 async fn dot_dot_is_400() {
     let srv = common::spawn(|_| {}).await;
     srv.write("x", b"x");

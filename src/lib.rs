@@ -16,6 +16,7 @@ pub mod kind;
 pub mod layers;
 pub mod livereload;
 pub mod media;
+pub mod names;
 pub mod prefix;
 pub mod safe_path;
 pub mod search;

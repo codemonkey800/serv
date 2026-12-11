@@ -157,6 +157,42 @@ async fn tar_gz_download_round_trips() {
     check_proj(&untar(&gunzip(&body)), &random);
 }
 
+#[tokio::test]
+async fn hidden_names_are_left_out_of_tar_and_tar_gz() {
+    let s = spawn(|c| {
+        c.hide = vec!["*.log".parse().unwrap(), "node_modules".parse().unwrap()];
+    })
+    .await;
+    s.write("d/a.log", b"x");
+    s.write("d/node_modules/pkg/index.js", b"x");
+    s.write("d/sub/deep/b.LOG", b"x");
+    s.write("d/sub/deep/c.txt", b"x");
+    s.write("d/v.txt", b"v");
+    for format in ["tar", "tar.gz"] {
+        let res = s
+            .get(&format!("/__serv/download?path=/d&format={format}"))
+            .await;
+        assert_eq!(res.status(), 200, "{format}");
+        let body = res.bytes().await.expect("body");
+        let tar = if format == "tar" {
+            body.to_vec()
+        } else {
+            gunzip(&body)
+        };
+        let files = untar(&tar);
+        let got: Vec<&str> = names(&files)
+            .into_iter()
+            .filter(|n| !n.ends_with('/'))
+            .collect();
+        assert_eq!(got, ["d/sub/deep/c.txt", "d/v.txt"], "{format}");
+        assert!(
+            names(&files).iter().all(|n| !n.contains("node_modules")),
+            "{format}: {:?}",
+            names(&files)
+        );
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn tar_keeps_unix_modes() {

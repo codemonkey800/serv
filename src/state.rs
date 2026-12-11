@@ -11,7 +11,8 @@ use crate::archive::ZipCache;
 use crate::config::Config;
 use crate::files::hash::Hashes;
 use crate::livereload::Reload;
-use crate::safe_path::Root;
+use crate::names::NameFilter;
+use crate::safe_path::{ResolveOpts, Root};
 use crate::search::Search;
 use crate::thumbs::Thumbs;
 
@@ -20,6 +21,8 @@ pub struct AppState {
     pub config: Arc<Config>,
     /// The canonical root folder.
     pub root: Arc<Root>,
+    /// Dotfiles and `--hide` names: never listed, never served.
+    pub names: Arc<NameFilter>,
     /// The first IP address the server is bound to (the real port when `-p 0`). `None` when it
     /// listens only on Unix sockets.
     pub local_addr: Option<SocketAddr>,
@@ -42,19 +45,29 @@ impl AppState {
             .with_context(|| format!("cannot open root folder {}", config.root.display()))?;
         let users = Arc::new(config.users()?);
         let access = Arc::new(config.access());
+        let names = Arc::new(config.names()?);
         Ok(AppState {
             users,
             access,
             root: Arc::new(Root { canon }),
+            names: names.clone(),
             local_addr: local_addr.into(),
             ffmpeg: which::which("ffmpeg").ok(),
             ffprobe: which::which("ffprobe").ok(),
             thumbs: Arc::new(Thumbs::new(&config)),
-            search: Arc::new(Search::new(&config)),
+            search: Arc::new(Search::new(&config, names.clone())),
             zip: Arc::new(ZipCache::new(&config)),
             hashes: Arc::new(Hashes::new()),
-            reload: Arc::new(Reload::new(&config)),
+            reload: Arc::new(Reload::new(&config, names.clone())),
             config: Arc::new(config),
         })
+    }
+
+    /// Path-resolution options for reads.
+    pub fn resolve_opts(&self) -> ResolveOpts {
+        ResolveOpts {
+            names: self.names.clone(),
+            follow_external_symlinks: self.config.follow_external_symlinks,
+        }
     }
 }
