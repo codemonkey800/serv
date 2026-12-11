@@ -57,6 +57,7 @@ src/
   main.rs, lib.rs   entry point and app assembly
   cli.rs, config.rs CLI flags, their env vars and validated config
   config_file.rs    the TOML config file: a key per flag, [[user]] and [[access]]
+  generate.rs       `--completions` and `--manpage`: shell completion scripts and the man page
   api/              /__serv/ route table and JSON handlers, the read check (authz.rs) and the sign-in URL (login.rs)
   files/            raw file responses: Range, ETag, MIME, precompressed siblings, plain listings
   access/           users, the caller of a request, the folder rules (flags and `[[access]]`), the read filter, and the operations a caller may do in each folder

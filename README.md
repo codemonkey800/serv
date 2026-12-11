@@ -152,6 +152,8 @@ The Linux packages and archives are static builds for x86_64 and aarch64.
 
 The `.deb`, `.rpm` and AUR packages also install a `serv@.service` systemd unit. See [`docs/systemd.md`](docs/systemd.md).
 
+Homebrew and the Linux packages (`.deb`, `.rpm` and AUR) also install shell completions and the man page. For other installs, see [Shell completions and man page](#shell-completions-and-man-page).
+
 </details>
 
 `ffmpeg` is optional. When it's on your `PATH`, serv adds video thumbnails and video metadata.
@@ -626,6 +628,8 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `--title <TEXT>`                  | Label for the share, shown as the page title, in the browser's header and in the banner | `SERV_TITLE` |
 | `--no-qr`                         | Don't print a QR code in the banner | `SERV_NO_QR` |
 | `--config <FILE>`                 | Load settings from a [config file](#config-file) | `SERV_CONFIG` |
+| `--completions <SHELL>`           | Print a [completion script](#shell-completions-and-man-page) and exit. `SHELL` is `bash`, `zsh`, `fish`, `elvish` or `powershell` |  |
+| `--manpage`                       | Print the [man page](#shell-completions-and-man-page) (roff) and exit |  |
 | `-v`, `--version`                 | Print the version |  |
 | `-h`, `--help`                    | Print help |  |
 
@@ -633,7 +637,7 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 
 #### Environment variables
 
-Every flag except `-v`, `-h` and `--hash-password` also reads a variable. The name is `SERV_` plus the flag name in capitals, with `-` as `_`. `--follow-external-symlinks` is `SERV_FOLLOW_EXTERNAL_SYMLINKS`. A short-only flag uses its field name, as the table shows.
+Every flag except `-v`, `-h`, `--hash-password`, `--completions` and `--manpage` also reads a variable. The name is `SERV_` plus the flag name in capitals, with `-` as `_`. `--follow-external-symlinks` is `SERV_FOLLOW_EXTERNAL_SYMLINKS`. A short-only flag uses its field name, as the table shows.
 
 | Kind | Variable value | Example |
 | ---- | -------------- | ------- |
@@ -677,7 +681,7 @@ name = "bob"
 password = "sha256:93915a0a4bf8f634cb1856494dd4304472ad46b9827f541f76b6761c49cc55b0"
 ```
 
-The key is the flag's name without the dashes in front, so `--no-dotfiles` is `no-dotfiles`. As with variables, a short-only flag uses its field name, as the flag table shows: `show-dir`, `index`, `open` and `cache`. The folder is `path`. There is no key for `--config`, `-v`, `-h` or `--hash-password`.
+The key is the flag's name without the dashes in front, so `--no-dotfiles` is `no-dotfiles`. As with variables, a short-only flag uses its field name, as the flag table shows: `show-dir`, `index`, `open` and `cache`. The folder is `path`. There is no key for `--config`, `-v`, `-h`, `--hash-password`, `--completions` or `--manpage`.
 
 | Kind | TOML value | Example |
 | ---- | ---------- | ------- |
@@ -700,6 +704,35 @@ The key is the flag's name without the dashes in front, so `--no-dotfiles` is `n
 - **Access rules** go in `[[access]]` tables: a `path` and an `allow` table of grants, such as `allow = { anyone = "read", alice = "all" }`. `path` is relative to the served folder, like the `DIR` in `--allow-upload=DIR`. They only work in a config file, and the flags `--allow-*=DIR` and `--anonymous=DIR` can't be combined with them. See [Permissions](#permissions).
 
 </details>
+
+### Shell completions and man page
+
+The Homebrew formula, the `.deb`, the `.rpm` and both AUR packages install completions for bash, zsh and fish, and the `serv(1)` man page. Nothing to do after those installs.
+
+For any other install, serv prints them. Both flags print on stdout and exit without starting the server, and they ignore the `SERV_*` variables.
+
+```sh
+# bash
+mkdir -p ~/.local/share/bash-completion/completions
+serv --completions bash > ~/.local/share/bash-completion/completions/serv
+
+# zsh: any folder on your fpath, then run compinit
+mkdir -p ~/.zfunc
+serv --completions zsh > ~/.zfunc/_serv
+
+# fish
+mkdir -p ~/.config/fish/completions
+serv --completions fish > ~/.config/fish/completions/serv.fish
+
+# PowerShell: add this to your $PROFILE
+serv --completions powershell | Out-String | Invoke-Expression
+
+# man page
+mkdir -p ~/.local/share/man/man1
+serv --manpage > ~/.local/share/man/man1/serv.1
+```
+
+For zsh, add `fpath+=~/.zfunc` before `compinit` in `~/.zshrc`. `--completions elvish` is also available. To read the man page without installing it, run `serv --manpage | man -l -`.
 
 ### Behind a reverse proxy
 
