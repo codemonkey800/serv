@@ -73,6 +73,9 @@ pub struct Config {
     pub proxy: Option<String>,
     /// `--path-prefix`: the URL prefix serv is mounted under; empty means none.
     pub path_prefix: PathPrefix,
+    /// `--random-route`: [`run`](crate::run) adds a random segment under `path_prefix` at
+    /// startup. `serve` and `serve_all` serve `path_prefix` as it is.
+    pub random_route: bool,
     /// `--spa`: root-relative fallback file.
     pub spa: Option<String>,
     pub username: Option<String>,
@@ -202,6 +205,7 @@ impl Config {
             log_ip: cli.log_ip,
             proxy: cli.proxy,
             path_prefix: cli.path_prefix.unwrap_or_default(),
+            random_route: cli.random_route,
             spa: optional_value(cli.spa, "index.html"),
             username: cli.username,
             password: cli.password,
@@ -259,6 +263,7 @@ impl Config {
             log_ip: false,
             proxy: None,
             path_prefix: PathPrefix::default(),
+            random_route: false,
             spa: None,
             username: None,
             password: None,
@@ -343,6 +348,14 @@ impl Config {
             bail!(
                 "--webdav needs directory listings, because PROPFIND is a folder listing; \
                  remove -d false or drop --webdav"
+            );
+        }
+        if self.random_route && self.silent {
+            let route = self.named("random_route", "--random-route");
+            let silent = self.named("silent", "--silent");
+            bail!(
+                "{route} can't be used with {silent}: the banner is the only place the route \
+                 is shown, so nobody could reach the server. Drop one of them"
             );
         }
         self.names()?;

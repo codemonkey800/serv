@@ -97,6 +97,7 @@ fn defaults() {
     assert!(c.cache_dir.ends_with("serv") || c.cache_dir.ends_with("serv-cache"));
     assert!(c.thumbs && c.qr && c.readme);
     assert!(c.path_prefix.is_empty());
+    assert!(!c.random_route);
 }
 
 #[test]
@@ -826,6 +827,57 @@ fn help_lists_path_prefix() {
 }
 
 #[test]
+fn random_route_flag_and_env() {
+    // Parsing never makes the segment: `serv::run` does.
+    let c = parse(&["--random-route"]);
+    assert!(c.random_route);
+    assert!(c.path_prefix.is_empty());
+    let c = parse(&["--random-route", "--path-prefix", "/files"]);
+    assert!(c.random_route);
+    assert_eq!(c.path_prefix.as_str(), "/files");
+    assert!(!parse(&[]).random_route);
+
+    let env_on = try_parse_env(&[], &[("SERV_RANDOM_ROUTE", "1")]).unwrap();
+    assert!(env_on.random_route);
+    let env_off = try_parse_env(&[], &[("SERV_RANDOM_ROUTE", "false")]).unwrap();
+    assert!(!env_off.random_route);
+    // The flag wins over the env.
+    let c = try_parse_env(&["--random-route"], &[("SERV_RANDOM_ROUTE", "false")]).unwrap();
+    assert!(c.random_route);
+}
+
+#[test]
+fn help_lists_random_route() {
+    let help = parse_err(&["--help"]).to_string();
+    assert!(help.contains("--random-route"), "{help}");
+}
+
+#[test]
+fn random_route_with_silent_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().to_str().unwrap();
+    let e = parse(&["--random-route", "-s", dir])
+        .validate()
+        .expect_err("--random-route with --silent")
+        .to_string();
+    assert!(
+        e.contains("--random-route") && e.contains("--silent"),
+        "{e}"
+    );
+    parse(&["--random-route", dir]).validate().unwrap();
+}
+
+#[test]
+fn random_route_is_not_a_login() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().to_str().unwrap();
+    let c = parse(&["--random-route", "--write", "-a", "0.0.0.0", dir]);
+    assert!(!c.has_auth());
+    let e = c.validate().expect_err("open write").to_string();
+    assert!(e.contains("--unsafe-open-write"), "{e}");
+}
+
+#[test]
 fn help_and_version() {
     assert_eq!(
         parse_err(&["-v"]).kind(),
@@ -1442,7 +1494,9 @@ fn env_vars_turn_every_switch_on() {
         ("SERV_NO_THUMBS", "true"),
         ("SERV_NO_README", "true"),
         ("SERV_NO_QR", "true"),
+        ("SERV_RANDOM_ROUTE", "true"),
     ]);
+    assert!(c.random_route);
     assert!(c.gzip && c.brotli && !c.compress && c.silent && c.utc && c.log_ip && c.tls);
     assert!(!c.dotfiles && c.live_reload && c.write && c.webdav && c.unsafe_open_write);
     assert!(c.follow_external_symlinks && !c.thumbs && !c.readme && !c.qr);

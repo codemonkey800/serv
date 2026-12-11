@@ -28,7 +28,7 @@ pub mod write;
 
 use std::net::SocketAddr;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use axum::Router;
 use tokio::net::TcpListener;
 
@@ -45,6 +45,12 @@ pub fn app(state: AppState) -> Router {
 /// Validates, binds, prints the banner, opens the browser for `-o`, and serves until Ctrl-C.
 pub async fn run(mut config: Config) -> Result<()> {
     config.validate()?;
+    if config.random_route {
+        config.path_prefix = config
+            .path_prefix
+            .with_random_segment()
+            .context("--random-route could not get random bytes from the operating system")?;
+    }
     let mut listeners: Vec<Listener> = server::bind(&config)
         .await?
         .into_iter()

@@ -125,6 +125,7 @@ fn every_key_works_under_its_kebab_case_name() {
         ("proxy", "\"http://upstream.test\""),
         ("spa", "\"app.html\""),
         ("path_prefix", "\"/files\""),
+        ("random_route", "true"),
         ("username", "\"alice\""),
         ("password", "\"pw\""),
         ("auth", "[\"bob:pw\", \"carol:pw\"]"),
@@ -176,6 +177,7 @@ fn every_key_works_under_its_kebab_case_name() {
     assert_eq!(c.proxy.as_deref(), Some("http://upstream.test"));
     assert_eq!(c.spa.as_deref(), Some("app.html"));
     assert_eq!(c.path_prefix.as_str(), "/files");
+    assert!(c.random_route);
     assert_eq!(c.username.as_deref(), Some("alice"));
     assert_eq!(c.password.as_deref(), Some("pw"));
     assert_eq!(c.auth, ["bob:pw", "carol:pw"]);
@@ -641,6 +643,35 @@ fn write_on_all_interfaces_passes_validate_with_only_file_users() {
         &[],
     );
     assert!(c.validate().is_err());
+}
+
+#[test]
+fn random_route_key_and_its_overrides() {
+    let c = load_ok("random-route = true\n", &[], &[]);
+    assert!(c.random_route);
+    assert!(
+        c.path_prefix.is_empty(),
+        "the file holds the wish, not the route"
+    );
+    let c = load_ok(
+        "random-route = true\n",
+        &[],
+        &[("SERV_RANDOM_ROUTE", "false")],
+    );
+    assert!(!c.random_route);
+
+    let root = tempfile::tempdir().unwrap();
+    let c = load_ok(
+        "random-route = true\nsilent = true\n",
+        &[s(root.path())],
+        &[],
+    );
+    let msg = c
+        .validate()
+        .expect_err("random-route with silent")
+        .to_string();
+    assert!(msg.contains("`random-route` in serv.toml"), "{msg}");
+    assert!(msg.contains("`silent` in serv.toml"), "{msg}");
 }
 
 fn validate_config_in(root: &Path, file: &Path) -> anyhow::Result<()> {

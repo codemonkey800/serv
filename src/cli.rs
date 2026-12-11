@@ -126,6 +126,12 @@ pub struct Cli {
     #[arg(long, env = "SERV_PATH_PREFIX", value_name = "PREFIX", value_parser = PathPrefix::parse)]
     pub path_prefix: Option<PathPrefix>,
 
+    /// Serve everything under a random URL path that is new on every start, to share a link
+    /// that can't be guessed. The banner and QR code show it. It goes under --path-prefix.
+    /// It is not a login: use --auth for that.
+    #[arg(long, env = "SERV_RANDOM_ROUTE")]
+    pub random_route: bool,
+
     /// Basic auth username.
     #[arg(long, env = "SERV_USERNAME")]
     pub username: Option<String>,
