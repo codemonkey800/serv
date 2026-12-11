@@ -125,10 +125,20 @@ pub fn apply(router: Router, s: &AppState) -> Router {
     // check is answered without a login, for its exact path only. See [`gate`].
     let users = s.users.clone();
     let access = s.access.clone();
+    let webdav = config.webdav;
     router = router.layer(middleware::from_fn(move |mut req: Request, next: Next| {
         let users = users.clone();
         let access = access.clone();
         async move {
+            // WebDAV clients don't send credentials unasked, so under `/dav` an anonymous
+            // request is always challenged once a user is defined, even at an open gate.
+            if webdav
+                && !users.is_empty()
+                && !req.headers().contains_key(header::AUTHORIZATION)
+                && crate::dav::is_dav_path(req.uri().path())
+            {
+                return authz::unauthorized(true);
+            }
             let caller = match gate(&users, access.open_to_anyone(), &req) {
                 Ok(caller) => caller,
                 Err(res) => return res,
