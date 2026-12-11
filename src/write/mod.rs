@@ -594,6 +594,18 @@ fn place_numbered(part: &Path, dir: &Path, name: &str, max: u32) -> WriteResult<
     Err(WriteError::Conflict("too many copies of that name"))
 }
 
+/// What [`finish_upload`] placed.
+#[derive(Debug)]
+pub struct Placed {
+    /// The new file, under its final name (which differs from the asked one after `Rename`).
+    pub entry: Entry,
+    /// An existing file was replaced. Only `Overwrite` can set this: `Fail` and `Rename` never
+    /// touch what is already there.
+    pub replaced: bool,
+    /// `files::etag` of the placed file, so it equals what a `GET` of it sends.
+    pub etag: String,
+}
+
 /// Moves a fully written, fsynced part file into place. `Overwrite` replaces an existing file.
 /// `Fail` and `Rename` are atomic no-replace, so of two concurrent uploads of one name exactly
 /// one wins (`Fail`) or each gets its own name (`Rename`). The returned entry has the final
@@ -602,7 +614,7 @@ fn place_numbered(part: &Path, dir: &Path, name: &str, max: u32) -> WriteResult<
 /// `part` is the handle the part file was created with, not a reopened path. This is the one
 /// place `--upload-mode` is set, on that handle before the move, so a `PUT` or a resumable
 /// upload gets the mode by calling this function. A mode that can't be set fails the upload.
-pub fn finish_upload(ctx: &Ctx, up: &UploadTarget, part: fs::File) -> WriteResult<Entry> {
+pub fn finish_upload(ctx: &Ctx, up: &UploadTarget, part: fs::File) -> WriteResult<Placed> {
     if let Some(mode) = ctx.upload_mode {
         mode.apply(&part).map_err(WriteError::Io)?;
     }
@@ -610,10 +622,16 @@ pub fn finish_upload(ctx: &Ctx, up: &UploadTarget, part: fs::File) -> WriteResul
     drop(part);
     let mut name = up.file_name.clone();
     let mut target = up.target.clone();
+    let mut replaced = false;
     match up.on_conflict {
         OnConflict::Overwrite => {
-            if fs::symlink_metadata(&up.target).is_ok_and(|m| m.is_dir()) {
-                return Err(WriteError::Conflict("a folder has that name"));
+            // The folder check already looked at the target, so this is the same stat.
+            match fs::symlink_metadata(&up.target) {
+                Ok(m) if m.is_dir() => {
+                    return Err(WriteError::Conflict("a folder has that name"));
+                }
+                Ok(_) => replaced = true,
+                Err(_) => {}
             }
             fs::rename(&up.part, &up.target)?;
         }
@@ -631,7 +649,14 @@ pub fn finish_upload(ctx: &Ctx, up: &UploadTarget, part: fs::File) -> WriteResul
         }
     }
     sync_dir(&target);
-    ctx.entry(&up.dir_rel, &name, &target)
+    let meta = fs::metadata(&target)?;
+    let etag = crate::files::etag(meta.len(), meta.modified()?);
+    let entry = ctx.entry(&up.dir_rel, &name, &target)?;
+    Ok(Placed {
+        entry,
+        replaced,
+        etag,
+    })
 }
 
 /// Best-effort fsync of the folder holding `path`, so the rename is durable.
@@ -805,5 +830,89 @@ mod tests {
             err,
             WriteError::BadRequest("the numbered name is too long")
         ));
+    }
+
+    fn upload_ctx(root: &Path) -> Ctx {
+        Ctx {
+            root: Arc::new(Root::new(root).unwrap()),
+            access: Arc::new(Access::from_flags(crate::access::Ops::NONE, &[], false)),
+            caller: Caller::Anonymous,
+            names: Arc::new(NameFilter::default()),
+            show_dir: true,
+            follow_external: false,
+            mimetypes: None,
+            upload_mode: None,
+        }
+    }
+
+    /// Runs `finish_upload` for a file called `name` in `dir`, with `body` as the new bytes.
+    fn finish(ctx: &Ctx, dir: &Path, name: &str, body: &str, on_conflict: OnConflict) -> Placed {
+        let part_path = part(dir, body);
+        let up = UploadTarget {
+            dir_rel: "/".into(),
+            file_name: name.into(),
+            target: dir.join(name),
+            part: part_path.clone(),
+            on_conflict,
+        };
+        finish_upload(ctx, &up, fs::File::open(&part_path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn placed_overwrite_on_a_free_name_is_not_a_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = upload_ctx(dir.path());
+        let placed = finish(&ctx, &ctx.root.canon, "f.txt", "new", OnConflict::Overwrite);
+        assert!(!placed.replaced);
+        assert_eq!(placed.entry.name, "f.txt");
+        assert_eq!(fs::read_to_string(dir.path().join("f.txt")).unwrap(), "new");
+    }
+
+    #[test]
+    fn placed_overwrite_on_a_taken_name_is_a_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = upload_ctx(dir.path());
+        fs::write(dir.path().join("f.txt"), "old").unwrap();
+        let placed = finish(
+            &ctx,
+            &ctx.root.canon,
+            "f.txt",
+            "newer",
+            OnConflict::Overwrite,
+        );
+        assert!(placed.replaced);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("f.txt")).unwrap(),
+            "newer"
+        );
+    }
+
+    #[test]
+    fn placed_fail_and_rename_never_report_a_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = upload_ctx(dir.path());
+        let fail = finish(&ctx, &ctx.root.canon, "f.txt", "one", OnConflict::Fail);
+        assert!(!fail.replaced);
+        // The name is taken now, so `Rename` numbers the copy and leaves `f.txt` alone.
+        let renamed = finish(&ctx, &ctx.root.canon, "f.txt", "two", OnConflict::Rename);
+        assert!(!renamed.replaced);
+        assert_eq!(renamed.entry.name, "f (1).txt");
+        assert_eq!(fs::read_to_string(dir.path().join("f.txt")).unwrap(), "one");
+    }
+
+    #[test]
+    fn placed_etag_is_the_one_a_get_sends() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = upload_ctx(dir.path());
+        for on_conflict in [OnConflict::Overwrite, OnConflict::Fail, OnConflict::Rename] {
+            let name = format!("{on_conflict:?}.txt");
+            let placed = finish(&ctx, &ctx.root.canon, &name, "etag body", on_conflict);
+            let meta = fs::metadata(dir.path().join(&placed.entry.name)).unwrap();
+            assert_eq!(
+                placed.etag,
+                crate::files::etag(meta.len(), meta.modified().unwrap()),
+                "{on_conflict:?}"
+            );
+        }
     }
 }

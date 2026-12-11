@@ -35,37 +35,67 @@ pub async fn upload(State(s): State<AppState>, req: Request) -> Response {
     let mut path = String::from("/");
     let mut name = None;
     let mut overwrite = false;
-    let mut on_conflict = None;
-    let mut bad_on_conflict = false;
     for (key, raw) in raw_params(req.uri().query()) {
         match key.as_str() {
             "path" => path = raw_path(raw),
             "name" => name = decode_value(raw),
             "overwrite" => overwrite = raw == "1",
-            "onConflict" => {
-                on_conflict = match raw {
-                    "fail" => Some(OnConflict::Fail),
-                    "overwrite" => Some(OnConflict::Overwrite),
-                    "rename" => Some(OnConflict::Rename),
-                    _ => None,
-                };
-                bad_on_conflict = on_conflict.is_none();
-            }
             _ => {}
         }
     }
-    if bad_on_conflict {
-        return bad_request("onConflict must be fail, overwrite or rename");
-    }
-    let Some(name) = name else {
-        return bad_request("name is required and must be UTF-8");
-    };
     // `onConflict` wins over the older `overwrite=1`.
-    let on_conflict = on_conflict.unwrap_or(if overwrite {
+    let default = if overwrite {
         OnConflict::Overwrite
     } else {
         OnConflict::Fail
-    });
+    };
+    let on_conflict = match on_conflict_param(req.uri().query(), default) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let Some(name) = name else {
+        return bad_request("name is required and must be UTF-8");
+    };
+    match place_upload(&s, &asker, path, name, on_conflict, req).await {
+        Ok(placed) => super::json_ok(&placed.entry),
+        Err(r) => r,
+    }
+}
+
+/// The `onConflict` query value: `default` when it isn't given, a 400 when it isn't `fail`,
+/// `overwrite` or `rename`. The last one given counts.
+fn on_conflict_param(query: Option<&str>, default: OnConflict) -> Result<OnConflict, Response> {
+    let mut found = None;
+    for (key, raw) in raw_params(query) {
+        if key == "onConflict" {
+            found = Some(match raw {
+                "fail" => Some(OnConflict::Fail),
+                "overwrite" => Some(OnConflict::Overwrite),
+                "rename" => Some(OnConflict::Rename),
+                _ => None,
+            });
+        }
+    }
+    match found {
+        None => Ok(default),
+        Some(Some(c)) => Ok(c),
+        Some(None) => Err(bad_request("onConflict must be fail, overwrite or rename")),
+    }
+}
+
+/// The shared tail of every upload route, once the guards and the query are done: refuses a
+/// declared length over `--max-upload`, then checks the target, streams `req`'s body to a part
+/// file and moves it into place. Nothing reads the body before the checks pass. `path` and
+/// `name` are as the API takes them (`name` may hold `/` to reach into subfolders). A failure is
+/// already the response to send.
+async fn place_upload(
+    s: &AppState,
+    asker: &Asker,
+    path: String,
+    name: String,
+    on_conflict: OnConflict,
+    req: Request,
+) -> Result<write::Placed, Response> {
     let max = s.config.max_upload_bytes();
     let declared = req
         .headers()
@@ -75,13 +105,12 @@ pub async fn upload(State(s): State<AppState>, req: Request) -> Response {
     if let (Some(max), Some(len)) = (max, declared)
         && len > max
     {
-        return write_error(&s, &asker, WriteError::TooLarge);
+        return Err(write_error(s, asker, WriteError::TooLarge));
     }
-    let ctx = ctx(&s, asker.caller.clone());
-    match do_upload(ctx, path, name, on_conflict, max, req.into_body()).await {
-        Ok(entry) => super::json_ok(&entry),
-        Err(e) => write_error(&s, &asker, e),
-    }
+    let ctx = ctx(s, asker.caller.clone());
+    do_upload(ctx, path, name, on_conflict, max, req.into_body())
+        .await
+        .map_err(|e| write_error(s, asker, e))
 }
 
 /// Creates the temp part file. With `private` set (an upload mode is configured), it starts at
@@ -106,7 +135,7 @@ async fn do_upload(
     on_conflict: OnConflict,
     max: Option<u64>,
     body: Body,
-) -> WriteResult<crate::api::list::Entry> {
+) -> WriteResult<write::Placed> {
     let c = ctx.clone();
     let up = blocking(move || write::prepare_upload(&c, &path, &name, on_conflict)).await?;
     let mut file = open_part(&up.part, ctx.upload_mode.is_some()).await?;
