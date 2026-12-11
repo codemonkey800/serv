@@ -1,6 +1,7 @@
 import { For, Show } from '@solidjs/web';
 import { onSettled } from 'solid-js';
 import { currentInfo, info } from '../api/info';
+import { currentNext, signInHref } from '../api/signin';
 import type { Entry } from '../api/types';
 import { Browser } from '../browser';
 import { Icon, type IconName } from '../lib/icons';
@@ -72,6 +73,33 @@ function BrandMark() {
         <circle cx="12" cy="7.6" r="1.3" fill="#fff" />
       </svg>
       <span>serv</span>
+    </>
+  );
+}
+
+/**
+ * "Sign in" for a caller who could sign in, the signed-in name for one who has. Neither when serv
+ * has no users. A real navigation: `/__serv` URLs are left to the browser, and `next` follows the route.
+ */
+function Account() {
+  return (
+    <>
+      <Show when={currentInfo()?.signIn}>
+        {(signIn) => (
+          <a class="btn" href={signInHref(signIn(), currentNext())} aria-label="Sign in">
+            <Icon name="log-in" />
+            <span class="hide-sm">Sign in</span>
+          </a>
+        )}
+      </Show>
+      <Show when={currentInfo()?.user}>
+        {(user) => (
+          <span class="who" title={`Signed in as ${user()}`} aria-label={`Signed in as ${user()}`}>
+            <Icon name="user" />
+            <span class="who-n">{user()}</span>
+          </span>
+        )}
+      </Show>
     </>
   );
 }
@@ -164,6 +192,7 @@ export function App() {
           </Show>
           <div class="actions">
             <span class="sep hide-sm" />
+            <Account />
             <ThemeToggle />
             {/* Off the file's viewer there is nothing to share or download. */}
             <Show when={!stray()}>
