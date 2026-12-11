@@ -9,7 +9,7 @@ use std::path::Path;
 use qrcode::QrCode;
 use qrcode::render::unicode::Dense1x2;
 
-use crate::access::{Op, Ops, parse_dir};
+use crate::access::{Access, Op, Ops, parse_dir};
 use crate::bind::BindAddr;
 use crate::config::Config;
 use crate::prefix::PathPrefix;
@@ -145,6 +145,47 @@ fn write_actions(ops: Ops) -> String {
     }
 }
 
+/// One grant list as the banner shows it: `read`, or `read, upload`; all five is `all`.
+fn ops_words(ops: Ops) -> String {
+    if ops == Ops::ALL {
+        return "all".to_string();
+    }
+    ops.iter().map(Op::name).collect::<Vec<_>>().join(", ")
+}
+
+/// The `Access:` block: one line per rule, shallowest first, as `folder  who: ops · who: ops`.
+fn access_table(access: &Access) -> String {
+    let rows: Vec<(String, String)> = access
+        .rules()
+        .map(|rule| {
+            let g = &rule.grants;
+            let mut parts: Vec<String> = Vec::new();
+            for (who, ops) in [("anyone", g.anyone), ("users", g.users)] {
+                if !ops.is_empty() {
+                    parts.push(format!("{who}: {}", ops_words(ops)));
+                }
+            }
+            for (name, ops) in &g.names {
+                if !ops.is_empty() {
+                    parts.push(format!("{name}: {}", ops_words(*ops)));
+                }
+            }
+            let grants = if parts.is_empty() {
+                "nobody".to_string()
+            } else {
+                parts.join(" · ")
+            };
+            (rule.to_string(), grants)
+        })
+        .collect();
+    let width = rows.iter().map(|(folder, _)| folder.chars().count()).max();
+    let mut out = String::from("  Access:\n");
+    for (folder, grants) in &rows {
+        let _ = writeln!(out, "    {folder:<w$}  {grants}", w = width.unwrap_or(0));
+    }
+    out
+}
+
 /// Renders the banner. `urls` holds origins; `config.path_prefix` is added to each one. `qr`
 /// draws a QR code of the first LAN URL when there is one.
 pub fn render(config: &Config, root: &Path, urls: &Urls, qr: bool) -> String {
@@ -214,21 +255,35 @@ pub fn render(config: &Config, root: &Path, urls: &Urls, qr: bool) -> String {
         })
         .filter(|(_, ops)| *ops != write)
         .collect();
-    if write.any_write() {
+    // With `--anonymous` or `[[access]]` rules, the rule table takes the place of the write lines.
+    let table =
+        (config.anonymous || config.anonymous_dir.is_some() || !config.file_access.is_empty())
+            .then(|| config.access().ok())
+            .flatten();
+    if let Some(access) = &table {
+        out.push_str(&access_table(access));
+        if access.open_write() {
+            let _ = writeln!(
+                out,
+                "  ! Anyone who can reach this server can change files where a rule grants anyone a write operation."
+            );
+        }
+    }
+    if table.is_none() && write.any_write() {
         let _ = writeln!(
             out,
             "  ! Write mode is ON: visitors can {}.",
             write_actions(write)
         );
     }
-    for (name, ops) in &lines {
+    for (name, ops) in lines.iter().filter(|_| table.is_none()) {
         let _ = writeln!(
             out,
             "  ! Write mode is ON in /{name}: visitors can {}.",
             write_actions(*ops)
         );
     }
-    if (write.any_write() || !lines.is_empty()) && !config.has_auth() {
+    if table.is_none() && (write.any_write() || !lines.is_empty()) && !config.has_auth() {
         let _ = writeln!(
             out,
             "  ! No auth is set: anyone who can reach this server can change files."
