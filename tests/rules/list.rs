@@ -193,7 +193,13 @@ async fn with_one_rule_the_listing_is_what_it_was() {
     let without = spawn_with(&[], vec![], |_| {}).await;
     build(&with_rule);
     build(&without);
-    for path in ["/", "/sub/", "/sub/deep/", "/link/"] {
+    // `/link/` only exists where the test could make the link.
+    let paths: &[&str] = if cfg!(unix) {
+        &["/", "/sub/", "/sub/deep/", "/link/"]
+    } else {
+        &["/", "/sub/", "/sub/deep/"]
+    };
+    for path in paths {
         let a = without_times(list(&with_rule, path, Some(ALICE)).await);
         let b = without_times(list(&without, path, Some(ALICE)).await);
         assert_eq!(a, b, "{path}");

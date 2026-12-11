@@ -14,6 +14,7 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use bytes::Bytes;
+use notify::event::ModifyKind;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::broadcast;
 
@@ -136,6 +137,9 @@ fn start_watcher(
             return;
         }
         for p in ev.paths {
+            if is_folder_touch(&ev.kind, || p.is_dir()) {
+                continue;
+            }
             if only_file.as_deref().is_some_and(|f| !is_one_of(&p, f)) {
                 continue;
             }
@@ -151,6 +155,16 @@ fn start_watcher(
         .spawn(move || debounce_loop(raw_rx, &roots, &names, &tx))
         .map_err(|e| notify::Error::generic(&e.to_string()))?;
     Ok(watcher)
+}
+
+/// Whether an event only says that a folder's contents changed: a modify of a folder itself.
+/// Windows reports one for the parent folder (or the root) next to every file written inside
+/// it. The changed file has its own event, so this one carries nothing, and kept it would turn a
+/// batch of only `.css` into a `reload`. A rename (`Modify(Name)`) is not dropped: it moves
+/// every path below the folder. `is_dir` is only asked for a modify, so other kinds cost no
+/// file system call.
+fn is_folder_touch(kind: &EventKind, is_dir: impl FnOnce() -> bool) -> bool {
+    matches!(kind, EventKind::Modify(k) if !matches!(k, ModifyKind::Name(_))) && is_dir()
 }
 
 /// Whether `p` is exactly one of `files`.
@@ -387,6 +401,38 @@ mod tests {
         // Everyone allowed: the last path, and `reload` as soon as one isn't css.
         let c = change_for(&mixed, |_| true).unwrap();
         assert_eq!((c.event, c.path.as_str()), ("reload", "private/x.html"));
+    }
+
+    #[test]
+    fn a_modify_of_a_folder_is_not_a_change() {
+        use notify::event::{CreateKind, DataChange, MetadataKind, RenameMode};
+        let modify = |k| EventKind::Modify(k);
+        for kind in [
+            modify(ModifyKind::Any),
+            modify(ModifyKind::Data(DataChange::Any)),
+            modify(ModifyKind::Metadata(MetadataKind::Any)),
+        ] {
+            assert!(is_folder_touch(&kind, || true), "{kind:?}");
+            assert!(!is_folder_touch(&kind, || false), "{kind:?}");
+        }
+        // A renamed folder moves its contents, and a created or removed one is a real change.
+        assert!(!is_folder_touch(
+            &modify(ModifyKind::Name(RenameMode::To)),
+            || true
+        ));
+        assert!(!is_folder_touch(
+            &EventKind::Create(CreateKind::Folder),
+            || true
+        ));
+        assert!(!is_folder_touch(
+            &EventKind::Remove(notify::event::RemoveKind::Folder),
+            || true
+        ));
+        // Only a modify asks the file system.
+        assert!(!is_folder_touch(
+            &EventKind::Create(CreateKind::File),
+            || unreachable!()
+        ));
     }
 
     #[test]
