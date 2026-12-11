@@ -321,7 +321,7 @@ Two things do change for existing setups:
 
 One more change is visible but isn't an access change:
 
-- **Request log.** A signed-in request's log line gains the user's name after the IP: `[date] 10.0.0.2 alice "GET /a" "ua"`. Lines appear when serv answers, not when the request arrives. A request that isn't signed in is unchanged.
+- **Request log.** A signed-in request's log line gains the user's name after the IP: `[date] 10.0.0.2 alice "GET /a" "ua"`. Lines appear when serv answers, not when the request arrives. A request that isn't signed in is unchanged. Other formats (`--log-format`) name the user in `$remote_user`; see [logging](logging.md).
 
 ### New commands
 
@@ -449,7 +449,7 @@ The four guards in [`api.md`](api.md) stay, in the same order, with two changes.
 | `src/access/rules.rs` (new) | `FileRule`, the `[[access]]` entry as the config file writes it, and how a grant (one word or a list) is read. |
 | `src/access/filter.rs` (new) | `ReadFilter`, built by `Access::read_filter(caller)`: which folders one caller can read, asked per entry without allocating. Search, size, downloads and live reload use it. |
 | `src/config.rs`, `src/config_file.rs`, `src/cli.rs` | Users, the new flags (`--anonymous`), the `[[access]]` key, and the startup checks. `has_auth()` becomes "any user is defined". |
-| `src/layers/mod.rs` | The auth layer checks every user, applies the gate (and the `/dav` challenge), and puts the `Caller` in the request extensions. The log layer is outermost and prints before the auth layer runs, so it can't read those. The auth layer also records the caller in a response extension, and the log line is written after the inner layers return. |
+| `src/layers/mod.rs`, `src/layers/log.rs` | The auth layer checks every user, applies the gate (and the `/dav` challenge), and puts the `Caller` in the request extensions. The log layer is outermost and prints before the auth layer runs, so it can't read those. The auth layer also records the caller in a response extension, and the log line is written after the inner layers return. The log layer now lives in `log.rs`; see [logging](logging.md). |
 | `src/state.rs` | `AppState` holds `Arc<Access>`, built once the root is canonical. |
 | `src/safe_path.rs` | #15 added `rule_folder` (the startup check for a `DIR`), `Root::rel_of` (a canonical path made root-relative), `asked` (a request path as root-relative segments, with no disk access) and `real_of_new` (the real location of a path that may not exist yet, through its deepest existing ancestor). `Resolved` and the not-found error are unchanged: `PathError` is `Copy` and matched in dozens of places, so the real location is computed where it is needed, as `root.rel_of(&resolved.fs_path)` (`None` when the target is outside the root), and for a missing path through `real_of_new`. |
 | `src/api/authz.rs` (new) | The one read check and the 401/403 answer. `Asker` is who is asking and whether a 401 carries the challenge. `resolve_read` checks the path as asked, then resolves it and checks the real location, and a missing path through its deepest ancestor. `resolve_quiet` is the same check for a file opened in place of the one asked. `child_readable` is the listing filter. `sandbox_for` decides the sandbox header. `src/api/mod.rs` lost `denied`: a refused write now goes through `authz::refuse` too. |

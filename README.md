@@ -316,7 +316,7 @@ serv --auth alice:sha256:<hex> ~/share
 - **Reserved names.** `--username anyone` and `--username users` used to work. They now stop serv, because later releases use those names for groups of callers.
 - **Without a login.** When no user is defined, serv ignores the `Authorization` header.
 - **The login isn't forwarded.** With a login defined, serv removes the `Authorization` header from a signed-in request before `-P` sends it upstream, so your users' passwords never reach the proxied app. With no login defined, the header goes through untouched, so an upstream's own bearer tokens still work.
-- **The request log shows who signed in.** The name comes after the IP, when `--log-ip` is on. A request that isn't signed in, including a failed login, gets no name. Lines are written when serv answers, not when the request arrives.
+- **The request log shows who signed in.** The name comes after the IP, when `--log-ip` is on. A request that isn't signed in, including a failed login, gets no name. Lines are written when serv answers, not when the request arrives. Other [log formats](docs/logging.md) name the user in `$remote_user`, and are written when the response ends.
 
 ```text
 [Tue Dec 01 2026 18:00:00 GMT+0000] 10.0.0.2 alice "GET /a.txt" "curl/8"
@@ -426,7 +426,7 @@ The banner URLs, the QR code and `-o` carry the route. Every other path is a 404
 
 - **How the route is made.** It is 128 bits from the operating system's random source, written as 32 hex digits. It is new on every start and never saved, so restarting serv ends the old link.
 - **With `--path-prefix`.** The route goes under the prefix: with `--path-prefix /files` the files are at `/files/<route>/`, and `/files` and `/files/` are 404s. See [Behind a reverse proxy](#behind-a-reverse-proxy).
-- **It is not a login.** The secret is part of the URL, so it ends up in browser history and bookmarks, in the request log (serv's own, and any proxy's), in the `Referer` header when a page links elsewhere, and with anyone the link is forwarded to. Over plain HTTP, anyone on the network can read it; use `--tls` or an HTTPS proxy. For anything that matters use `--auth`; the two work together. Write mode on the network still needs a login or `--unsafe-open-write`.
+- **It is not a login.** The secret is part of the URL, so it ends up in browser history and bookmarks, in a proxy's request log (serv's own log writes the route as `***`), in the `Referer` header when a page links elsewhere, and with anyone the link is forwarded to. Over plain HTTP, anyone on the network can read it; use `--tls` or an HTTPS proxy. For anything that matters use `--auth`; the two work together. Write mode on the network still needs a login or `--unsafe-open-write`.
 - **Things to know.** The [health check](#health-check) moves under the route. `--robots` has no effect, since `/robots.txt` ends up under the route (as with `--path-prefix`). A `-P` upstream gets the whole mount, route included, in `X-Forwarded-Prefix`. `--silent` is refused, because the banner is the only place the route is shown. With only Unix sockets the banner has no URL, so read the `Route:` line. `random-route = true` works in the config file, and the file never holds the route itself.
 
 ### WebDAV
@@ -482,7 +482,7 @@ The headers go on every response serv sends: files, the file browser and its ass
 
 - With `--path-prefix /files` it is `/files/__serv/health`. With `--tls`, probe `https://` and tell the probe to accept a self-signed certificate.
 - With `--random-route` the check is under the random route too, so a fixed probe URL can't reach it, and `/__serv/health` is a 404. Don't combine the flag with a health probe.
-- Probes show up in the request log like any other request. `-s` turns the log off.
+- Probes show up in the request log like any other request. `-s` turns the log off on the terminal, and `--log-format off` turns it off everywhere.
 - Pin the port in Docker, because without `-p` serv moves to the next free port. `wget -qO- …` works the same in images without curl.
 
 ```dockerfile
@@ -586,13 +586,15 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `-b`, `--brotli`                  | Serve a `.br` sibling when the client accepts brotli | `SERV_BROTLI` |
 | `--no-compress`                   | Turn off on-the-fly brotli and gzip compression | `SERV_NO_COMPRESS` |
 | `-e`, `--ext <EXT>`               | Extension tried for extension-less paths. Default `html` | `SERV_EXT` |
-| `-s`, `--silent`                  | No request log and no banner | `SERV_SILENT` |
+| `-s`, `--silent`                  | No banner and no request log on the terminal. A `--log-file` is still written | `SERV_SILENT` |
 | `--cors[=HEADERS]`                | Enable CORS, optionally with extra allowed headers | `SERV_CORS` |
 | `--header <NAME: VALUE>`          | Add a header to every response, like `--header 'X-Frame-Options: DENY'`. Repeat it for more. It never replaces a header serv sets | `SERV_HEADER` |
 | `-o[=PATH]`                       | Open the browser after starting | `SERV_OPEN` |
 | `-c <SECS>`                       | Cache-Control max-age. `-1` sends `no-store`. Unset sends `no-cache` with an ETag | `SERV_CACHE` |
 | `-U`, `--utc`                     | Log dates in UTC | `SERV_UTC` |
-| `--log-ip`                        | Log the client IP address | `SERV_LOG_IP` |
+| `--log-ip`                        | Log the client IP address in the default format. The other formats log it wherever they name `$remote_addr` | `SERV_LOG_IP` |
+| `--log-format <FORMAT>`           | Request log format: `default`, `common`, `combined`, `json`, `off`, or a template like `'$remote_addr $uri $status'`. An empty value is `off`. See [logging](docs/logging.md) | `SERV_LOG_FORMAT` |
+| `--log-file <FILE>`               | Write the request log to this file instead of the terminal. Append only, no colour, no rotation. See [logging](docs/logging.md) | `SERV_LOG_FILE` |
 | `-P`, `--proxy <URL>`             | Proxy requests that resolve to nothing | `SERV_PROXY` |
 | `--spa[=FILE]`                    | Serve this root file, default `index.html`, for unknown extension-less HTML requests | `SERV_SPA` |
 | `--auth <USER:PASS>`              | Add a basic auth user. `PASS` can be a `sha256:` or `sha512:` hash. Repeat it for more users | `SERV_AUTH` |
@@ -646,7 +648,7 @@ Every flag except `-v`, `-h` and `--hash-password` also reads a variable. The na
 | `--address`, `--hide` | Comma-separated | `SERV_ADDRESS=127.0.0.1,::1`, `SERV_HIDE='*.log,node_modules'` |
 
 - **Booleans.** `true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off`, `y`, `n`, `t` and `f`, in any case. Anything else stops serv with an error. For an `--allow-*` switch, a value like `yes` or `1` is the boolean, so a folder with such a name is written `./yes`; serv stops at startup if the folder exists and the plain word was used.
-- **Empty is unset.** `SERV_PORT=` is the same as no variable at all. The one exception is `SERV_USERNAME`, `SERV_PASSWORD` and `SERV_AUTH`: when one is set but empty (and its flag isn't given), serv stops with an error instead of starting without auth. Unset it or give it a value.
+- **Empty is unset.** `SERV_PORT=` is the same as no variable at all, so `SERV_LOG_FORMAT=off` is how the environment turns the request log off. The one exception is `SERV_USERNAME`, `SERV_PASSWORD` and `SERV_AUTH`: when one is set but empty (and its flag isn't given), serv stops with an error instead of starting without auth. Unset it or give it a value.
 - **Precedence.** A flag beats its variable, a variable beats the [config file](#config-file), and the file beats the default. The exception is a switch: one turned on by its variable can't be turned off from the command line, because `--write=false` is rejected. Unset the variable instead. Optional-value flags (which now include the four `--allow-*` switches and `--anonymous`), `-d` and `-i` can be turned off with `=false`, so `--allow-upload=false` turns off a variable's `SERV_ALLOW_UPLOAD=inbox`.
 - **Kubernetes and Docker links.** `SERV_PORT` collides with the variables Kubernetes and Docker links inject for a service. A Service named `serv` sets `SERV_PORT=tcp://10.0.0.1:80`, which isn't a port. Name the Service something other than `serv`, or set `enableServiceLinks: false` on the pod.
 - **Optional values and `=`.** The boolean rule holds on the command line too, so `--spa=true` is the same as a bare `--spa`.
@@ -692,7 +694,7 @@ The key is the flag's name without the dashes in front, so `--no-dotfiles` is `n
 
 - **Precedence.** A flag beats its variable, a variable beats the file, and the file beats the default. A switch the file turns on can be turned off with its variable (`SERV_WRITE=false`), but not from the command line.
 - **Only `--config` or `SERV_CONFIG` loads a file.** serv never looks for `serv.toml` on its own.
-- **Relative paths** in the file (`path`, `cert`, `key`, `mimetypes`, `cache-dir`) are relative to the file's folder, not to where you start serv. `~` isn't expanded. The folder in `allow-upload = "inbox"` and its three siblings is the exception: it is relative to the served folder, as `--allow-upload=inbox` is.
+- **Relative paths** in the file (`path`, `cert`, `key`, `mimetypes`, `cache-dir`, `log-file`) are relative to the file's folder, not to where you start serv. `~` isn't expanded. The folder in `allow-upload = "inbox"` and its three siblings is the exception: it is relative to the served folder, as `--allow-upload=inbox` is.
 - **Mistakes stop serv.** An unknown key, a wrong type or a syntax error is an error with the file, line and column. It never prints the line itself or a password.
 - **`upload-mode` is a string.** Write `upload-mode = "644"`. A bare number is refused, because TOML reads it as decimal.
 - **Put top-level keys before the first `[[user]]` or `[[access]]`.** TOML reads a key after either header as part of that table, so serv refuses it.
