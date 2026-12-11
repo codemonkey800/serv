@@ -23,9 +23,11 @@ use axum::middleware::{self, Next};
 
 use crate::fallback::HOP_BY_HOP;
 
-/// Names refused on top of [`HOP_BY_HOP`].
-const RESERVED: [&str; 5] = [
-    "proxy-connection",
+/// Connection-level names refused on top of [`HOP_BY_HOP`].
+const CONNECTION_LEVEL: [&str; 1] = ["proxy-connection"];
+
+/// Names serv or hyper write for each response.
+const RESERVED: [&str; 4] = [
     "content-length",
     "content-encoding",
     "content-range",
@@ -45,6 +47,8 @@ pub enum HeaderError {
     EmptyValue(String),
     #[error("the value of {0:?} has a character that isn't allowed; use printable ASCII")]
     BadValue(String),
+    #[error("{0:?} describes one connection and can't be set")]
+    ConnectionLevel(String),
     #[error("{0:?} can't be set; serv writes it for each response")]
     Reserved(String),
 }
@@ -58,7 +62,12 @@ pub fn parse(spec: &str) -> Result<(HeaderName, HeaderValue), HeaderError> {
     }
     let header_name = HeaderName::from_bytes(name.as_bytes())
         .map_err(|_| HeaderError::BadName(name.to_owned()))?;
-    if HOP_BY_HOP.contains(&header_name.as_str()) || RESERVED.contains(&header_name.as_str()) {
+    if HOP_BY_HOP.contains(&header_name.as_str())
+        || CONNECTION_LEVEL.contains(&header_name.as_str())
+    {
+        return Err(HeaderError::ConnectionLevel(name.to_owned()));
+    }
+    if RESERVED.contains(&header_name.as_str()) {
         return Err(HeaderError::Reserved(name.to_owned()));
     }
     if value.is_empty() {
@@ -188,7 +197,7 @@ mod tests {
 
     #[test]
     fn reserved_names_are_refused_in_any_case() {
-        let names = [
+        let connection_level = [
             "Connection",
             "Keep-Alive",
             "Proxy-Connection",
@@ -198,24 +207,43 @@ mod tests {
             "Trailer",
             "Transfer-Encoding",
             "Upgrade",
+        ];
+        let reserved = [
             "Content-Length",
             "Content-Encoding",
             "Content-Range",
             "Date",
         ];
-        for name in names {
-            for variant in [
-                name.to_owned(),
-                name.to_ascii_uppercase(),
-                name.to_ascii_lowercase(),
-            ] {
-                assert_eq!(
-                    parse(&format!("{variant}: x")),
-                    Err(HeaderError::Reserved(variant.clone())),
-                    "{variant}"
-                );
+        for (names, make) in [
+            (
+                &connection_level[..],
+                HeaderError::ConnectionLevel as fn(String) -> HeaderError,
+            ),
+            (&reserved[..], HeaderError::Reserved),
+        ] {
+            for name in names {
+                for variant in [
+                    name.to_string(),
+                    name.to_ascii_uppercase(),
+                    name.to_ascii_lowercase(),
+                ] {
+                    assert_eq!(
+                        parse(&format!("{variant}: x")),
+                        Err(make(variant.clone())),
+                        "{variant}"
+                    );
+                }
             }
         }
+    }
+
+    #[test]
+    fn the_two_refusals_say_different_things() {
+        let hop = parse("Upgrade: x").unwrap_err().to_string();
+        assert!(hop.contains("describes one connection"), "{hop}");
+        assert!(!hop.contains("serv writes"), "{hop}");
+        let own = parse("Date: x").unwrap_err().to_string();
+        assert!(own.contains("serv writes it for each response"), "{own}");
     }
 
     #[test]
