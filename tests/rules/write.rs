@@ -284,6 +284,37 @@ async fn raw_put_follows_the_folder_rules() {
     }
 }
 
+/// The door is on once any rule grants `upload`, so a user who holds it nowhere gets the 403 of
+/// the operation and not the 405 of a path with no door. With no rule granting it, there is no
+/// door at all.
+#[tokio::test]
+async fn raw_put_door_follows_whether_a_rule_grants_upload() {
+    let srv = spawn_with(
+        &[],
+        vec![rule(
+            "/",
+            &[("anyone", "read"), ("alice", "all"), ("bob", "read")],
+        )],
+        |_| {},
+    )
+    .await;
+    let r = raw_put(&srv, "/n.txt", Some(BOB)).await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert_eq!(error_of(r).await.0, "forbidden");
+    assert!(!srv.path("n.txt").exists());
+
+    let srv = spawn_with(
+        &[],
+        vec![rule("/", &[("anyone", "read"), ("alice", "mkdir")])],
+        |_| {},
+    )
+    .await;
+    let r = raw_put(&srv, "/n.txt", Some(ALICE)).await;
+    assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(r.headers()["allow"], "GET, HEAD");
+    assert!(!srv.path("n.txt").exists());
+}
+
 #[tokio::test]
 async fn raw_put_is_never_for_a_visitor_who_is_not_signed_in() {
     let srv = standard(|_| {}).await;

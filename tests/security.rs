@@ -2502,6 +2502,56 @@ async fn raw_put_never_writes_under_the_internal_prefix() {
         );
         assert!(!fx.root.join("__serv").exists(), "{target}");
     }
+    // An encoded name slips past the router and decodes to the same folder, which would hold
+    // files the internal routes shadow. It is refused (403) the way the API refuses the name.
+    for target in [
+        "/%5F%5Fserv/x.txt",
+        "/%5f%5fserv/assets/x.txt",
+        "/__%73erv/x.txt",
+        "/./%5F%5Fserv/x.txt",
+        "/a/../%5F%5Fserv/x.txt",
+        "//%5F%5Fserv/x.txt",
+    ] {
+        let res = raw_put(&fx, target, "", b"PWNED").await;
+        assert!(
+            res.status == 403 || (target.contains("..") && res.status == 400),
+            "{target}: {}",
+            res.head
+        );
+        assert!(!fx.root.join("__serv").exists(), "{target}");
+    }
+    // The mount's name is reserved the same way while WebDAV is on.
+    for target in ["/%64av/x.txt", "/dav%2Fx.txt", "/d%61v/sub/x.txt"] {
+        let res = raw_put(&fx, target, "", b"PWNED").await;
+        assert!(res.status == 403, "{target}: {}", res.head);
+    }
+    assert!(!fx.root.join("dav").exists());
+}
+
+/// The API door refuses the same names: `name` and `path` reach the same code.
+#[tokio::test]
+async fn api_upload_never_writes_under_the_internal_prefix() {
+    let fx = put_fixture(|_| {}).await;
+    for q in [
+        "path=/&name=__serv/x.txt",
+        "path=/&name=__serv/sub/x.txt",
+        "path=/__serv&name=x.txt",
+        "path=/__serv/&name=x.txt",
+        "path=/&name=dav/x.txt",
+    ] {
+        let res = raw(
+            &fx,
+            "PUT",
+            &format!("/__serv/api/fs/upload?{q}"),
+            &format!("{}{WRITE_HDR}", auth_line()),
+            b"PWNED",
+        )
+        .await;
+        assert_eq!(res.status, 403, "{q}: {}", res.head);
+        assert_eq!(error_code(&res), "forbidden", "{q}");
+    }
+    assert!(!fx.root.join("__serv").exists());
+    assert!(!fx.root.join("dav").exists());
 }
 
 // ---------------------------------------------------------------------------------------

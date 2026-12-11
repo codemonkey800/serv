@@ -104,11 +104,15 @@ fn set_etag(res: &mut Response, etag: &str) {
 }
 
 /// Whether a raw `PUT` on a file's own path is an upload. All four must hold: a user is
-/// defined, some rule grants a write operation, there is no `-P` proxy (a `PUT` on a missing
+/// defined, some rule grants `upload` (to anyone, to users or to a named user; another write
+/// operation alone would make every `PUT` a 403), there is no `-P` proxy (a `PUT` on a missing
 /// path belongs to the upstream) and the root is a folder. Fixed for the life of the server.
 /// When it is off, a `PUT` there is the usual 405 (or the proxy), as before.
 pub fn raw_put_on(s: &AppState) -> bool {
-    !s.users.is_empty() && s.access.any_write() && s.config.proxy.is_none() && s.root.file.is_none()
+    !s.users.is_empty()
+        && s.access.any_upload()
+        && s.config.proxy.is_none()
+        && s.root.file.is_none()
 }
 
 /// `PUT <path>`: saves the body as the file the URL names, like `PUT /__serv/api/fs/upload`
@@ -128,10 +132,6 @@ pub async fn put(s: &AppState, req: Request) -> Response {
         req.uri(),
     ) {
         return r;
-    }
-    // A range upload would save a fragment as the whole file (RFC 9110 section 14.4).
-    if req.headers().contains_key(header::CONTENT_RANGE) {
-        return bad_request("partial uploads are not supported");
     }
     let name = match safe_path::asked_file(req.uri().path()) {
         Ok(n) => n,
@@ -204,6 +204,10 @@ async fn place_upload(
     preconditions: Preconditions,
     req: Request,
 ) -> Result<write::Placed, Response> {
+    // A range upload would save a fragment as the whole file (RFC 9110 section 14.4).
+    if req.headers().contains_key(header::CONTENT_RANGE) {
+        return Err(bad_request("partial uploads are not supported"));
+    }
     let max = s.config.max_upload_bytes();
     let declared = req
         .headers()
@@ -346,6 +350,11 @@ fn ctx(s: &AppState, caller: Caller) -> Ctx {
         follow_external: s.config.follow_external_symlinks,
         mimetypes: s.config.mimetypes.clone(),
         upload_mode: s.config.upload_mode,
+        sibling_exts: [(s.config.brotli, "br"), (s.config.gzip, "gz")]
+            .into_iter()
+            .filter_map(|(on, ext)| on.then_some(ext))
+            .collect(),
+        webdav: s.config.webdav,
     }
 }
 

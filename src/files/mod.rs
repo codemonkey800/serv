@@ -20,10 +20,10 @@ use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_enco
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
-use crate::access::{Caller, Op};
+use crate::access::{Access, Caller, Op};
 use crate::api::authz::{self, Asker, ReadError};
 use crate::prefix::PathPrefix;
-use crate::safe_path::{PathError, Resolved};
+use crate::safe_path::{PathError, Resolved, Root};
 use crate::state::AppState;
 
 use self::range::RangeOutcome;
@@ -611,6 +611,48 @@ fn content_disposition(disposition: &str, name: &str) -> String {
     format!("{disposition}; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
 }
 
+/// The `<base>.<ext>` sibling (`ext` is `br` or `gz`) when it is a file inside the root that
+/// `caller` may read at its real location (a link into a closed folder is skipped). The one
+/// lookup behind both [`pick_sibling`] and [`sibling_etags`].
+fn sibling_file(
+    root: &Root,
+    access: &Access,
+    caller: &Caller,
+    follow: bool,
+    base: &std::path::Path,
+    ext: &str,
+) -> Option<(PathBuf, Metadata)> {
+    let mut p = base.to_path_buf().into_os_string();
+    p.push(".");
+    p.push(ext);
+    let canon = std::fs::canonicalize(PathBuf::from(p)).ok()?;
+    match root.rel_of(&canon) {
+        Some(real) if !access.can(caller, real, Op::Read) => return None,
+        Some(_) => {}
+        None if !follow => return None,
+        None => {}
+    }
+    let meta = std::fs::metadata(&canon).ok()?;
+    meta.is_file().then_some((canon, meta))
+}
+
+/// The `ETag` of every precompressed sibling (`exts`: `br`, `gz`) of `base` that a `GET` of it
+/// could serve to `caller`, whatever its `Accept-Encoding` says. A conditional upload accepts
+/// these next to the file's own tag, because `GET` sends a sibling's tag when it serves one.
+pub fn sibling_etags(
+    root: &Root,
+    access: &Access,
+    caller: &Caller,
+    follow: bool,
+    base: &std::path::Path,
+    exts: &[&str],
+) -> Vec<String> {
+    exts.iter()
+        .filter_map(|ext| sibling_file(root, access, caller, follow, base, ext))
+        .map(|(_, meta)| etag(meta.len(), meta.modified().unwrap_or(UNIX_EPOCH)))
+        .collect()
+}
+
 /// Finds an allowed `.br` (preferred) or `.gz` sibling that is a file inside the root. A sibling
 /// the caller may not read at its real location (a link into a closed folder) is skipped.
 async fn pick_sibling(
@@ -641,19 +683,9 @@ async fn pick_sibling(
     let follow = s.config.follow_external_symlinks;
     tokio::task::spawn_blocking(move || {
         wanted.into_iter().find_map(|(enc, ext)| {
-            let mut p = base.clone().into_os_string();
-            p.push(".");
-            p.push(ext);
-            let canon = std::fs::canonicalize(PathBuf::from(p)).ok()?;
-            match root.rel_of(&canon) {
-                Some(real) if !access.can(&caller, real, Op::Read) => return None,
-                Some(_) => {}
-                None if !follow => return None,
-                None => {}
-            }
-            let meta = std::fs::metadata(&canon).ok()?;
-            meta.is_file().then_some(Variant {
-                path: canon,
+            let (path, meta) = sibling_file(&root, &access, &caller, follow, &base, ext)?;
+            Some(Variant {
+                path,
                 meta,
                 encoding: Some(enc),
             })

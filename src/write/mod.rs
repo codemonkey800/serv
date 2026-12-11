@@ -85,9 +85,29 @@ pub struct Ctx {
     pub mimetypes: Option<PathBuf>,
     /// `--upload-mode`: the mode every uploaded file gets. `None` leaves it to the umask.
     pub upload_mode: Option<UploadMode>,
+    /// The sibling extensions `GET` may serve in place of a file (`br` with `--brotli`, `gz`
+    /// with `--gzip`). A conditional upload accepts those files' tags as well as the file's own.
+    pub sibling_exts: Vec<&'static str>,
+    /// `--webdav`: `dav` is a route too, so no upload may land under it.
+    pub webdav: bool,
 }
 
 impl Ctx {
+    /// What is at `target` now, as `GET` would describe it, with the tags of the precompressed
+    /// siblings `GET` could send instead (see [`crate::files::sibling_etags`]).
+    fn current(&self, target: &Path) -> Option<Current> {
+        let mut cur = Current::at(target)?;
+        cur.alt_etags = crate::files::sibling_etags(
+            &self.root,
+            &self.access,
+            &self.caller,
+            self.follow_external,
+            target,
+            &self.sibling_exts,
+        );
+        Some(cur)
+    }
+
     /// Parents resolve with the name filter applied and the follow flag always off.
     fn opts(&self) -> ResolveOpts {
         ResolveOpts {
@@ -166,6 +186,21 @@ impl Ctx {
             return Err(WriteError::BadRequest("path must be a folder"));
         }
         Ok(dir)
+    }
+
+    /// Refuses a path whose first segment is one serv answers itself: `__serv`, and `dav` with
+    /// `--webdav`. The router shadows those, so a file saved there could never be read back. An
+    /// encoded `%5F%5Fserv` slips past the router and decodes to the same name, so this looks at
+    /// the decoded path. `path` is the folder as asked, `rel_name` the new name under it.
+    fn check_reserved(&self, asked_base: &Path, rel_name: &str) -> WriteResult<()> {
+        let first = match asked_base.components().next() {
+            Some(c) => c.as_os_str().to_string_lossy().into_owned(),
+            None => rel_name.split('/').next().unwrap_or_default().to_owned(),
+        };
+        if first == "__serv" || (self.webdav && first == "dav") {
+            return Err(WriteError::Forbidden("that name is reserved for serv"));
+        }
+        Ok(())
     }
 
     /// Refuses new names with a segment that is a dotfile under `--no-dotfiles`, or matches
@@ -445,6 +480,7 @@ pub fn prepare_upload(
     let subdirs: Vec<&str> = subdirs.split('/').filter(|n| !n.is_empty()).collect();
 
     let asked_base = safe_path::asked(path, &ctx.names)?;
+    ctx.check_reserved(&asked_base, rel_name)?;
     let mut asked_dir = asked_base.clone();
     asked_dir.extend(&subdirs);
     ctx.check_asked(Op::Upload, &asked_dir)?;
@@ -490,7 +526,7 @@ pub fn prepare_upload(
         }
         _ => {}
     }
-    if !preconditions.holds(Current::at(&target).as_ref()) {
+    if !preconditions.holds(ctx.current(&target).as_ref()) {
         return Err(WriteError::Precondition);
     }
     if creating {
@@ -643,7 +679,7 @@ pub fn finish_upload(ctx: &Ctx, up: &UploadTarget, part: fs::File) -> WriteResul
     let mut name = up.file_name.clone();
     let mut target = up.target.clone();
     let mut replaced = false;
-    if !up.preconditions.holds(Current::at(&up.target).as_ref()) {
+    if !up.preconditions.holds(ctx.current(&up.target).as_ref()) {
         return Err(WriteError::Precondition);
     }
     if up.preconditions.requires_absent() {
@@ -871,6 +907,8 @@ mod tests {
             follow_external: false,
             mimetypes: None,
             upload_mode: None,
+            sibling_exts: Vec::new(),
+            webdav: false,
         }
     }
 

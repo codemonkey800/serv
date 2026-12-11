@@ -361,6 +361,10 @@ At startup, `--write` or any `--allow-*` flag, with or without a folder, on a no
     name that leaves the root, or points nowhere, still gives 403 in every mode.
   - **Concurrent uploads** of one name are safe. The name is chosen atomically when the temp file
     moves into place, so each upload gets its own file and none replaces another.
+  - **Refused names.** A first segment of `__serv` (or `dav` with `--webdav`), in `path` or at the
+    start of `name`, gives 403 `forbidden` (`that name is reserved for serv`), because those
+    routes shadow the folder. A request with a `Content-Range` header gives 400 `bad_request`
+    (`partial uploads are not supported`), because it would save a fragment as the whole file.
   - **`overwrite=1`** is the older spelling of `onConflict=overwrite`. When both are sent,
     `onConflict` wins and `overwrite` is ignored. Without `delete`, `overwrite` in either
     spelling is treated as `fail`, so an existing file gives 409.
@@ -435,7 +439,8 @@ curl -u me -T notes.txt 'http://192.168.1.20:8080/inbox/notes.txt?onConflict=ren
 **When it is on.** There is no flag. All four must hold, and they are fixed while serv runs:
 
 - A user is defined (`--auth`, `--username` and `--password`, or `[[user]]`).
-- Some rule grants a write operation (`--write`, an `--allow-*` flag, or an `[[access]]` rule).
+- Some rule grants `upload` to someone (`--write`, `--allow-upload`, or an `[[access]]` rule). Another
+  write operation alone, such as `--allow-mkdir`, doesn't turn it on: every `PUT` would be a 403.
 - There is no `-P` proxy. A `PUT` on a missing path belongs to the upstream, and the upstream's
   CORS answers are never turned into a write here.
 - The root is a folder, not a single file.
@@ -443,6 +448,13 @@ curl -u me -T notes.txt 'http://192.168.1.20:8080/inbox/notes.txt?onConflict=ren
 When any of them fails, nothing changes: the answer is the 405 `bad_request` with
 `Allow: GET, HEAD`, or the proxy with `-P`. The `--path-prefix` and `--random-route` are stripped
 first, as for every route, so a `PUT` outside them is the usual 404 before auth.
+
+**Read, edit, save back.** Fetch the bytes the file really holds. With `--live-reload`, a `GET` of
+an HTML file carries the injected `<script src=".../livereload.js">` tag (`?download`, `?raw` and
+`Range` don't turn it off), so saving that response back with `PUT` would write the script into
+the file. Read the file for editing from `/dav/<path>` with `--webdav` (`curl
+http://host/dav/page.html`), which serves the bytes on disk. `If-Match` still takes the `ETag` of the plain
+`GET`: it only names the file, whatever the body.
 
 **Guards, in order.** Each failure is before the body is read, so a client that sent
 `Expect: 100-continue` never gets `100 Continue` and never sends the file.
@@ -461,8 +473,9 @@ first, as for every route, so a `PUT` outside them is the usual 404 before auth.
 
 A refusal in 4 or 5 is 403 `write_disabled` (`cross-origin writes are refused`). There is no
 `X-Serv-Write` header to send: a form can't make a `PUT`, and a cross-origin `PUT` from a script
-needs a CORS preflight, which serv never approves. A raw `PUT` and its `OPTIONS` preflight never get CORS headers, even with `--cors`
-or a CORS header from `--header`, and the preflight is a 405. curl sends neither `Origin` nor
+needs a CORS preflight, which serv never approves. serv itself never sends CORS headers on a raw `PUT` or its `OPTIONS` preflight, even with `--cors`,
+and the preflight is a 405, so a browser fails it. (A CORS header you add with `--header` goes on
+every response, this one included, but it can't turn the 405 preflight into an approval.) curl sends neither `Origin` nor
 `Sec-Fetch-Site`, so it passes. Because serv has no session and no cookie, a browser could
 replay a cached login on its own for another site, which is why 4 and 5 are there. A browser
 request from the same origin is allowed. For a request with no login there is nothing for DNS
@@ -481,9 +494,10 @@ rebinding to use: it is a 401 whatever the host.
 | Holds `upload` nowhere, or the folder or `mkdir` refuses | 403 | `forbidden` | |
 | Foreign or `null` `Origin`, or `Sec-Fetch-Site` that isn't `same-origin` or `none` | 403 | `write_disabled` | |
 | `..`, bad percent-encoding, a path ending in `/`, a bad `onConflict` | 400 | `bad_request` | |
-| `Content-Range` sent | 400 | `bad_request` | `partial uploads are not supported`: a range would save a fragment as the whole file, so `curl -C -` is refused |
+| `Content-Range` sent | 400 | `bad_request` | `partial uploads are not supported`: a range would save a fragment as the whole file, so `curl -C -` is refused. `upload` refuses it the same way |
 | Over `--max-upload` | 413 | `too_large` | From `Content-Length` before the body, or while it streams |
 | A precondition fails | 412 | `conflict` | See [Preconditions](#preconditions) |
+| The first segment, once decoded, is `__serv` (or `dav` with `--webdav`) | 403 | `forbidden` | `that name is reserved for serv`. The router shadows those folders, so a file saved there could never be read back; `/%5F%5Fserv/x.txt` is the same name. `upload` refuses them in `path` and `name` the same way |
 | `PUT /dav/...` with `--webdav` | 405 | `bad_request` | The WebDAV `Allow`. [WebDAV](#webdav) stays read-only |
 | The door is off | 405 | `bad_request` | `Allow: GET, HEAD` |
 
@@ -502,6 +516,10 @@ So a client can read a file, edit it and save it with `If-Match`, and use the re
 the next save.
 
 - `If-Match` uses strong comparison, so a `W/` tag never matches, and `*` means "the file exists".
+- With `--gzip` or `--brotli`, a `GET` may send the tag of a precompressed sibling (`a.txt.gz`) in
+  place of the file's own. Either tag counts as the file's: the precondition accepts the file's
+  tag or the tag of any `.br` or `.gz` sibling a `GET` could serve to that caller, whatever the
+  `Accept-Encoding` of the `PUT`. A sibling the caller can't read isn't counted.
 - `If-None-Match` uses weak comparison, and `*` means "nothing is there": `-H 'If-None-Match: *'`
   creates a file and never replaces one.
 - `If-Unmodified-Since` compares whole seconds. An unparsable date is ignored.

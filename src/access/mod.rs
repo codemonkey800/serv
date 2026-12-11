@@ -234,6 +234,13 @@ impl Grants {
             || self.names.iter().any(|(_, ops)| ops.any_write())
     }
 
+    /// Whether any of the three kinds of grant holds `op`.
+    pub fn any_holds(&self, op: Op) -> bool {
+        self.anyone.contains(op)
+            || self.users.contains(op)
+            || self.names.iter().any(|(_, ops)| ops.contains(op))
+    }
+
     /// The operations `caller` holds under these grants.
     pub fn for_caller(&self, caller: &Caller) -> Ops {
         match caller {
@@ -435,6 +442,11 @@ impl Access {
     /// (guard 1 counts every kind of grant).
     pub fn any_write(&self) -> bool {
         self.rules.iter().any(|r| r.grants.any_write())
+    }
+
+    /// Whether some rule grants `upload` to anyone, to users or to a named user.
+    pub fn any_upload(&self) -> bool {
+        self.rules.iter().any(|r| r.grants.any_holds(Op::Upload))
     }
 
     /// Whether a caller who isn't signed in holds a write operation in some rule.

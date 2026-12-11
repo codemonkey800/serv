@@ -3,7 +3,9 @@
 //! [`crate::api::fs`]; [`Preconditions::holds`] is the pure check against what is on disk.
 //!
 //! The tag compared is [`crate::files::etag`], the one a `GET` of the file sends, so a client
-//! can read a file and save it back with `If-Match`.
+//! can read a file and save it back with `If-Match`. With `--gzip` or `--brotli` a `GET` may send
+//! the tag of a precompressed sibling instead, so [`Current::alt_etags`] holds those and they match
+//! too.
 
 use std::fs;
 use std::path::Path;
@@ -27,9 +29,19 @@ pub struct Preconditions {
 pub struct Current {
     pub etag: String,
     pub mtime: SystemTime,
+    /// The tags of the precompressed siblings (`a.txt.gz`) `GET` may send in place of the file.
+    /// A tag read from such a response still names this file, so it matches too.
+    pub alt_etags: Vec<String>,
 }
 
 impl Current {
+    /// Whether `list` (an `If-Match` or `If-None-Match` list) holds the file's tag or a sibling's.
+    fn listed(&self, list: &str, strong: bool) -> bool {
+        std::iter::once(&self.etag)
+            .chain(&self.alt_etags)
+            .any(|t| etag_in_list(list, t, strong))
+    }
+
     /// The file at `path`, following a link as `GET` does. `None` when nothing is there (or it
     /// can't be read), which is "no current representation".
     pub fn at(path: &Path) -> Option<Current> {
@@ -38,6 +50,7 @@ impl Current {
         Some(Current {
             etag: etag(meta.len(), mtime),
             mtime,
+            alt_etags: Vec::new(),
         })
     }
 }
@@ -69,7 +82,7 @@ impl Preconditions {
     pub fn holds(&self, current: Option<&Current>) -> bool {
         if let Some(list) = &self.if_match {
             match current {
-                Some(c) if etag_in_list(list, &c.etag, true) => {}
+                Some(c) if c.listed(list, true) => {}
                 _ => return false,
             }
         } else if let (Some(date), Some(c)) = (self.if_unmodified_since, current)
@@ -78,7 +91,7 @@ impl Preconditions {
             return false;
         }
         if let (Some(list), Some(c)) = (&self.if_none_match, current)
-            && etag_in_list(list, &c.etag, false)
+            && c.listed(list, false)
         {
             return false;
         }
@@ -101,6 +114,7 @@ mod tests {
         Current {
             etag: etag(5, at(T)),
             mtime: at(T),
+            alt_etags: Vec::new(),
         }
     }
 
@@ -152,6 +166,18 @@ mod tests {
     }
 
     #[test]
+    fn a_sibling_tag_matches_like_the_files_own() {
+        let mut c = cur();
+        let sibling = etag(3, at(T + 5));
+        c.alt_etags = vec![sibling.clone()];
+        assert!(im(&sibling).holds(Some(&c)));
+        assert!(!im(&format!("W/{sibling}")).holds(Some(&c)));
+        assert!(!im(&etag(4, at(T))).holds(Some(&c)));
+        assert!(!inm(&sibling).holds(Some(&c)));
+        assert!(!inm(&format!("W/{sibling}")).holds(Some(&c)));
+    }
+
+    #[test]
     fn if_none_match() {
         let c = cur();
         let tag = c.etag.clone();
@@ -180,6 +206,7 @@ mod tests {
         let sub = Current {
             etag: c.etag.clone(),
             mtime: at(T) + Duration::from_millis(900),
+            alt_etags: Vec::new(),
         };
         assert!(ius(T).holds(Some(&sub)));
     }

@@ -340,6 +340,42 @@ async fn off_without_a_write_switch() {
     assert!(names_in(&t).is_empty());
 }
 
+/// Only an `upload` grant turns the door on: `--allow-mkdir` alone would make every `PUT` a 403,
+/// so the answer stays the old 405 and `Allow` doesn't promise a `PUT`.
+#[tokio::test]
+async fn off_when_no_rule_can_grant_upload() {
+    for f in [
+        (|c: &mut serv::config::Config| c.allow_mkdir = true) as fn(&mut _),
+        |c| c.allow_rename = true,
+        |c| c.allow_delete = true,
+    ] {
+        let t = spawn(|c| {
+            c.auth = vec![format!("{USER}:{PASS}")];
+            f(c);
+        })
+        .await;
+        let r = put(&t, "/a.txt").send().await.unwrap();
+        assert_405_get_head(&r);
+        let r = t
+            .client
+            .post(t.at("/a.txt"))
+            .basic_auth(USER, Some(PASS))
+            .send()
+            .await
+            .unwrap();
+        assert_405_get_head(&r);
+        assert!(names_in(&t).is_empty());
+    }
+    // `--allow-upload` alone is enough.
+    let t = spawn(|c| {
+        c.auth = vec![format!("{USER}:{PASS}")];
+        c.allow_upload = true;
+    })
+    .await;
+    let r = put(&t, "/a.txt").send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+}
+
 // ---- refusals ----
 
 #[tokio::test]
@@ -357,19 +393,6 @@ async fn credentials_are_required() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
-    assert!(names_in(&t).is_empty());
-}
-
-#[tokio::test]
-async fn a_user_who_holds_upload_nowhere_is_403() {
-    let t = spawn(|c| {
-        c.auth = vec![format!("{USER}:{PASS}")];
-        c.allow_delete = true; // a write is on, but upload is not
-    })
-    .await;
-    let r = put(&t, "/a.txt").send().await.unwrap();
-    assert_eq!(r.status(), StatusCode::FORBIDDEN);
-    assert_eq!(error_of(r).await.0, "forbidden");
     assert!(names_in(&t).is_empty());
 }
 
@@ -545,6 +568,72 @@ async fn if_match_with_the_get_etag_replaces_and_the_new_etag_works_next() {
     assert_precondition_failed(error_of(r).await);
     assert_eq!(std::fs::read(t.path("a.txt")).unwrap(), b"version three");
     assert!(part_files(t.root_path()).is_empty());
+}
+
+/// With `--gzip`, a `GET` that accepts gzip gets `a.txt.gz`'s tag, and that tag names `a.txt`
+/// for a conditional save. A bogus tag is still a 412.
+#[tokio::test]
+async fn if_match_accepts_the_tag_of_a_precompressed_sibling_get_sent() {
+    let t = server(|c| c.gzip = true).await;
+    t.write("a.txt", b"v1");
+    t.write("a.txt.gz", b"not really gzip");
+    let plain = etag_of(&t, "/a.txt").await;
+    let r = t
+        .client
+        .get(t.at("/a.txt"))
+        .basic_auth(USER, Some(PASS))
+        .header("Accept-Encoding", "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(header(&r, "content-encoding"), "gzip");
+    let tag = header(&r, "etag");
+    assert_ne!(tag, plain, "the sibling has a tag of its own");
+
+    let r = put(&t, "/a.txt")
+        .header("If-Match", "\"bogus\"")
+        .body("lost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::PRECONDITION_FAILED);
+    assert_eq!(std::fs::read(t.path("a.txt")).unwrap(), b"v1");
+
+    let r = put(&t, "/a.txt")
+        .header("If-Match", &tag)
+        .body("v2")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    assert_eq!(std::fs::read(t.path("a.txt")).unwrap(), b"v2");
+
+    // The file's own tag still works, and a weak copy of the sibling's tag does not.
+    let own = etag_of(&t, "/a.txt").await;
+    let r = put(&t, "/a.txt")
+        .header("If-Match", format!("W/{tag}"))
+        .body("v3")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::PRECONDITION_FAILED);
+    let r = put(&t, "/a.txt")
+        .header("If-Match", &own)
+        .body("v3")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+
+    // If-None-Match compares weakly: the sibling's tag, weak or strong, means "unchanged".
+    let r = put(&t, "/a.txt")
+        .header("If-None-Match", format!("W/{tag}"))
+        .body("v4")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::PRECONDITION_FAILED);
+    assert_eq!(std::fs::read(t.path("a.txt")).unwrap(), b"v3");
 }
 
 #[tokio::test]
