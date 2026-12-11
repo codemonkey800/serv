@@ -26,6 +26,12 @@ version="$("$bin" --version)" || fail "--version exited non-zero"
 [[ -n "$version" ]] || fail "--version printed nothing"
 echo "smoke: $version"
 
+completions="$("$bin" --completions bash)" || fail "--completions bash exited non-zero"
+[[ -n "$completions" ]] || fail "--completions bash printed nothing"
+manpage="$("$bin" --manpage)" || fail "--manpage exited non-zero"
+[[ -n "$manpage" ]] || fail "--manpage printed nothing"
+echo "smoke: completions and man page OK"
+
 mkdir "$tmp/root"
 "$bin" -a 127.0.0.1 -p 0 "$tmp/root" >"$tmp/out.log" 2>&1 </dev/null &
 pid=$!

@@ -201,8 +201,8 @@ back to `"plan"` before merging.
 | --- | --- |
 | `packaging/crate.sh check` | Packs the crate, builds it without pnpm and checks its contents and size. Needs a clean tree, or `SERV_CRATE_ALLOW_DIRTY=1` |
 | `packaging/build-musl.sh [outdir]` | Builds the static x86_64 musl binary in Docker (default `target/musl-local/serv`) |
-| `packaging/smoke.sh <path-to-serv>` | Runs the binary, then checks that it serves the real web UI |
-| `packaging/linux/build-packages.sh <target> <serv-binary> <outdir>` | Builds the `.deb` and `.rpm`. Needs `cargo-deb` and `cargo-generate-rpm` on `PATH` |
+| `packaging/smoke.sh <path-to-serv>` | Runs the binary, then checks that it prints completions and a man page and serves the real web UI |
+| `packaging/linux/build-packages.sh <target> <serv-binary> <outdir> [host-serv]` | Builds the `.deb` and `.rpm`, which hold the bash, zsh and fish completions and the man page, printed by `host-serv` (default `<serv-binary>`; pass a runnable serv when the binary is for another CPU). Needs `cargo-deb` and `cargo-generate-rpm` on `PATH` |
 
 For example:
 
