@@ -1,0 +1,97 @@
+name: Publish Homebrew
+on:
+  workflow_call:
+    inputs:
+      plan:
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, e.g. v0.1.0"
+        required: true
+        type: string
+# No repository permissions are needed: the repo is public and the tap push uses HOMEBREW_TAP_TOKEN.
+permissions: {}
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+      TAG: ${{ inputs.tag || fromJson(inputs.plan).announcement_tag }}
+    steps:
+      - name: Check for tap token
+        id: gate
+        run: |
+          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
+            echo "::notice::HOMEBREW_TAP_TOKEN is not set; skipping the Homebrew tap update."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out serv
+        if: steps.gate.outputs.enabled == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out homebrew tap
+        if: steps.gate.outputs.enabled == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: codemonkey800/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap-repo
+
+      # dist builds serv-cli.rb and attaches it to the release, but it has no setting for the
+      # completions and man page install lines, so they are added here before the push.
+      # The formula attached to the release stays as dist made it.
+      - name: Fetch and patch formula
+        if: steps.gate.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${TAG#v}"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+.][0-9A-Za-z.+-]+)?$ ]]; then
+            echo "::error::Unexpected release tag: $TAG"
+            exit 1
+          fi
+          mkdir -p tap-repo/Formula
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern serv-cli.rb \
+            --output tap-repo/Formula/serv-cli.rb --clobber
+          if ! grep -q "version \"$version\"" tap-repo/Formula/serv-cli.rb; then
+            echo "::error::serv-cli.rb from $TAG doesn't have version $version"
+            exit 1
+          fi
+          packaging/homebrew/add-completions.sh tap-repo/Formula/serv-cli.rb
+          ruby -c tap-repo/Formula/serv-cli.rb
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      # The same best-effort style fix dist's own job ran. It must not drop the added lines.
+      - name: Style formula
+        if: steps.gate.outputs.enabled == 'true'
+        run: |
+          export PATH="/home/linuxbrew/.linuxbrew/bin:$PATH"
+          brew update
+          # We avoid reformatting user-provided data such as the app description and homepage.
+          brew style --except-cops FormulaAudit/Homepage,FormulaAudit/Desc,FormulaAuditStrict --fix tap-repo/Formula/serv-cli.rb || true
+          grep -qF 'generate_completions_from_executable(bin/"serv", "--completions"' tap-repo/Formula/serv-cli.rb \
+            || { echo "::error::brew style removed the completions line"; exit 1; }
+          grep -qF '(man1/"serv.1").write' tap-repo/Formula/serv-cli.rb \
+            || { echo "::error::brew style removed the man page line"; exit 1; }
+          ruby -c tap-repo/Formula/serv-cli.rb
+
+      - name: Commit and push
+        if: steps.gate.outputs.enabled == 'true'
+        working-directory: tap-repo
+        run: |
+          git add Formula/serv-cli.rb
+          if git diff --cached --quiet; then
+            echo "Formula unchanged; nothing to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "serv-cli $VERSION"
+          git push
