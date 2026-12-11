@@ -151,7 +151,9 @@ pub fn render(config: &Config, root: &Path, urls: &Urls, qr: bool) -> String {
     let prefix = &config.path_prefix;
     let mut out = String::new();
     let _ = writeln!(out, "serv v{}", env!("CARGO_PKG_VERSION"));
-    let _ = writeln!(out, "  Root:     {}", root.display());
+    let single = root.is_file();
+    let label = if single { "File:" } else { "Root:" };
+    let _ = writeln!(out, "  {label:<9} {}", root.display());
     for local in &urls.local {
         let _ = writeln!(out, "  Local:    {}", root_url(prefix, local));
     }
@@ -162,6 +164,11 @@ pub fn render(config: &Config, root: &Path, urls: &Urls, qr: bool) -> String {
         if let BindAddr::Unix(path) = addr {
             let _ = writeln!(out, "  Socket:   {}", path.display());
         }
+    }
+    if single && let Some(base) = urls.lan.first().or(urls.local.first()) {
+        let name = crate::safe_path::served_name(&config.root, root);
+        let path = format!("/{}?view", crate::media::encode_path(&name));
+        let _ = writeln!(out, "  Viewer:   {}", prefix.url(base, &path));
     }
     if config.webdav {
         if let Some(base) = urls.lan.first().or(urls.local.first()) {

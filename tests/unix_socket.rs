@@ -259,6 +259,49 @@ async fn info_over_a_socket_only_server_has_no_lan_urls() {
 }
 
 #[tokio::test]
+async fn a_single_file_is_served_over_a_socket() {
+    let (root, cache, dir) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    fs::write(root.path().join("report.txt"), "just this file").unwrap();
+    fs::write(root.path().join("secret.txt"), "decoy").unwrap();
+    let path = sock_in(&dir, "s.sock");
+    let mut config = config_in(&root, &cache);
+    config.root = root.path().join("report.txt");
+    config.validate().unwrap();
+    let listeners = bind_sockets(&[BindAddr::Unix(path.clone())]).unwrap();
+    let server = tokio::spawn(serv::serve_all(listeners, config));
+
+    let client = socket_client(&path);
+    for url in ["http://localhost/", "http://localhost/report.txt"] {
+        let res = client.get(url).send().await.unwrap();
+        assert_eq!(res.status(), 200, "{url}");
+        assert_eq!(res.text().await.unwrap(), "just this file", "{url}");
+    }
+    let res = client
+        .get("http://localhost/secret.txt")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 404);
+
+    let info: serde_json::Value = client
+        .get("http://localhost/__serv/api/info")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(info["lanUrls"], serde_json::json!([]));
+    assert_eq!(info["rootName"], "report.txt");
+    assert_eq!(info["file"]["path"], "/report.txt");
+    server.abort();
+}
+
+#[tokio::test]
 async fn one_server_answers_on_tcp_and_on_a_socket() {
     let (root, cache, dir) = (
         tempfile::tempdir().unwrap(),

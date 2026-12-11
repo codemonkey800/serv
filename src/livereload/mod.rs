@@ -1,6 +1,9 @@
 //! Live reload: file watcher, SSE events and HTML injection.
 //!
 //! With `--live-reload`, a recursive notify watcher on the root feeds a debounce thread.
+//! When the root is one file, the watcher is on its parent folder instead (non-recursive, so
+//! an atomic save that renames over the file is still seen) and events for anything but the
+//! file itself are dropped.
 //! Each quiet batch becomes one [`Change`] on a broadcast channel: `css` when every changed
 //! file is a `.css`, else `reload`. Upload temp files (`.serv-upload-*.part`) and paths with a
 //! name the [`NameFilter`] excludes are ignored.
@@ -97,22 +100,36 @@ fn start_watcher(
     tx: broadcast::Sender<Change>,
 ) -> notify::Result<RecommendedWatcher> {
     let (raw_tx, raw_rx) = mpsc::channel::<PathBuf>();
+    let roots = vec![canon.to_path_buf(), given.to_path_buf()];
+    // A file root is watched through its parent folder, so drop siblings here: they must not
+    // reach the debounce loop, where each one would restart the quiet timer.
+    let only_file = canon.is_file().then(|| roots.clone());
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         let Ok(ev) = res else { return };
         if matches!(ev.kind, EventKind::Access(_)) {
             return;
         }
         for p in ev.paths {
+            if only_file.as_deref().is_some_and(|f| !is_one_of(&p, f)) {
+                continue;
+            }
             let _ = raw_tx.send(p);
         }
     })?;
-    watcher.watch(canon, RecursiveMode::Recursive)?;
-    let roots = vec![canon.to_path_buf(), given.to_path_buf()];
+    match canon.parent().filter(|_| canon.is_file()) {
+        Some(parent) => watcher.watch(parent, RecursiveMode::NonRecursive)?,
+        None => watcher.watch(canon, RecursiveMode::Recursive)?,
+    }
     std::thread::Builder::new()
         .name("serv-livereload".into())
         .spawn(move || debounce_loop(raw_rx, &roots, &names, &tx))
         .map_err(|e| notify::Error::generic(&e.to_string()))?;
     Ok(watcher)
+}
+
+/// Whether `p` is exactly one of `files`.
+fn is_one_of(p: &Path, files: &[PathBuf]) -> bool {
+    files.iter().any(|f| f == p)
 }
 
 /// Collects paths until [`DEBOUNCE`] passes with nothing new, then publishes one change.
@@ -146,12 +163,18 @@ fn debounce_loop(
 
 /// Turns a batch of absolute paths into one change, or `None` when every path is ignored.
 /// A path with a segment `names` excludes (a `--hide` match, or a dotfile with
-/// `--no-dotfiles`) is ignored, so its name never reaches a client.
+/// `--no-dotfiles`) is ignored, so its name never reaches a client. A root that is the one
+/// served file is never filtered: the operator named it, and startup refuses a served name the
+/// filter excludes.
 pub fn classify(batch: &[PathBuf], roots: &[PathBuf], names: &NameFilter) -> Option<Change> {
     let rels: Vec<String> = batch
         .iter()
-        .filter_map(|p| relative(p, roots))
-        .filter(|rel| !ignored(rel) && !rel.split('/').any(|seg| names.excludes(seg)))
+        .filter_map(|p| {
+            let rel = relative(p, roots)?;
+            let file_root = roots.iter().any(|r| r == p && r.is_file());
+            let hidden = !file_root && rel.split('/').any(|seg| names.excludes(seg));
+            (!ignored(&rel) && !hidden).then_some(rel)
+        })
         .collect();
     let last = rels.last()?.clone();
     let all_css = rels.iter().all(|r| is_css(r));
@@ -162,11 +185,17 @@ pub fn classify(batch: &[PathBuf], roots: &[PathBuf], names: &NameFilter) -> Opt
 }
 
 fn relative(p: &Path, roots: &[PathBuf]) -> Option<String> {
-    let rel = roots.iter().find_map(|r| p.strip_prefix(r).ok())?;
+    let (root, rel) = roots
+        .iter()
+        .find_map(|r| p.strip_prefix(r).ok().map(|rel| (r, rel)))?;
     let parts: Vec<String> = rel
         .components()
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
         .collect();
+    if parts.is_empty() && root.is_file() {
+        // The root is the one served file: its path is its name.
+        return Some(root.file_name()?.to_string_lossy().into_owned());
+    }
     Some(parts.join("/"))
 }
 
@@ -243,6 +272,58 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.event, "css");
+    }
+
+    #[test]
+    fn only_the_served_file_passes_the_watcher_filter() {
+        let files = vec![
+            PathBuf::from("/d/report.html"),
+            PathBuf::from("rel/report.html"),
+        ];
+        assert!(is_one_of(Path::new("/d/report.html"), &files));
+        assert!(is_one_of(Path::new("rel/report.html"), &files));
+        assert!(!is_one_of(Path::new("/d/other.html"), &files));
+        assert!(!is_one_of(Path::new("/d/report.html.swp"), &files));
+        assert!(!is_one_of(Path::new("/d"), &files));
+    }
+
+    #[test]
+    fn classify_with_a_file_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("report.html");
+        std::fs::write(&file, "x").unwrap();
+        let roots = vec![file.clone()];
+        let names = NameFilter::default();
+        let c = classify(std::slice::from_ref(&file), &roots, &names).unwrap();
+        assert_eq!((c.event, c.path.as_str()), ("reload", "report.html"));
+        assert!(classify(&[dir.path().join("other.html")], &roots, &names).is_none());
+        assert!(classify(&[dir.path().join("report.html.bak")], &roots, &names).is_none());
+        assert!(classify(&[dir.path().to_path_buf()], &roots, &names).is_none());
+
+        let css = dir.path().join("site.css");
+        std::fs::write(&css, "a{}").unwrap();
+        let c = classify(
+            std::slice::from_ref(&css),
+            std::slice::from_ref(&css),
+            &names,
+        )
+        .unwrap();
+        assert_eq!((c.event, c.path.as_str()), ("css", "site.css"));
+    }
+
+    #[test]
+    fn classify_never_filters_the_served_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(".secret.html");
+        std::fs::write(&file, "x").unwrap();
+        let names = NameFilter::new(false, &[]).unwrap();
+        let c = classify(
+            std::slice::from_ref(&file),
+            std::slice::from_ref(&file),
+            &names,
+        )
+        .unwrap();
+        assert_eq!(c.path, ".secret.html");
     }
 
     #[test]

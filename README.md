@@ -43,6 +43,7 @@ serv is a Rust alternative to NPM's [`http-server`](https://github.com/http-part
 - **A real file browser.** List and grid views with thumbnails, sorting and filters, the folder's README underneath, and folder downloads as zip, tar or tar.gz, or as a `curl` or `wget` command to copy. It stays smooth past 10,000 entries. curl, lynx and `wget -r` get plain listings.
 - **Viewers for most file types.** Images, video, audio, PDF, Markdown, code, CSV, JSON, fonts, zip archives and HTML, each with a SHA-256 checksum button.
 - **Fuzzy search.** Press `/` to search the folder you're in, or everything under the root.
+- **Share one file.** `serv report.pdf` serves that file, with its viewer one `?view` away, and nothing else in its folder.
 - **Write mode.** Uploads, new folders, rename, move and delete with one flag, or one switch each, guarded by safety checks. An upload whose name is taken can keep both files.
 - **Read-only WebDAV.** `--webdav` mounts the folder in Finder, Windows, rclone or davfs2.
 - **Ready for a server.** A TOML config file, a hardened systemd unit in the Linux packages, a health check endpoint, and `--path-prefix /files` to run behind a reverse proxy.
@@ -155,6 +156,7 @@ The `.deb`, `.rpm` and AUR packages also install a `serv@.service` systemd unit.
 ```sh
 serv                                         # serve ./public if it exists, else the current folder, on :8080
 serv ~/Pictures                              # serve a folder
+serv report.pdf                              # share one file, and nothing else in its folder
 serv -p 0 .                                  # pick any free port; the banner prints it
 serv dist --spa                              # single-page app: unknown routes get index.html
 serv --live-reload site                      # reload open pages when files change
@@ -326,7 +328,7 @@ See [`docs/api.md`](docs/api.md#webdav) for the protocol details.
 
 ### Live reload
 
-`--live-reload` watches the served folder and tells open pages about changes over Server-Sent Events. serv adds a small script to every HTML page it serves. When only `.css` files change, stylesheets reload in place. Any other change reloads the page. Changes are batched for 100 ms, so a build that writes many files causes one reload. Changes to names hidden by `--hide`, or to dotfiles with `--no-dotfiles`, cause no reload.
+`--live-reload` watches the served folder, or the served file, and tells open pages about changes over Server-Sent Events. serv adds a small script to every HTML page it serves. When only `.css` files change, stylesheets reload in place. Any other change reloads the page. Changes are batched for 100 ms, so a build that writes many files causes one reload. Changes to names hidden by `--hide`, or to dotfiles with `--no-dotfiles`, cause no reload.
 
 ### Health check
 
@@ -372,6 +374,39 @@ When a path matches nothing, serv tries these in order: the `--spa` file, the `-
 
 With `--path-prefix /files`, every URL above lives under that prefix (`/files/a/photo.jpg`, `/files/dav/`) and anything outside it is a 404. See [Behind a reverse proxy](#behind-a-reverse-proxy).
 
+### Serve one file
+
+Give serv a file instead of a folder to share just that file. Nothing else in its folder can be reached.
+
+```sh
+serv report.pdf
+```
+
+| URL                    | Response |
+| ---------------------- | -------- |
+| `/`                    | The file's raw bytes, with Range, ETag and compression |
+| `/report.pdf`          | The same response |
+| `/report.pdf?view`     | The file's viewer, with no file browser or search |
+| `/?view`               | A redirect to `/report.pdf?view` for a browser |
+| `/report.pdf?download` | The file as an attachment |
+| `/report.pdf?hash`     | The file's SHA-256, as hex |
+
+The banner shows `File:` with the path in place of `Root:`, and a `Viewer:` line with the viewer URL. `Local:`, `Network:` and the QR code stay the root URL, which is the file, so scanning the code downloads or opens it. The name in the URL is the last part of the path you typed, so a symlink is served under the link's name. Names are matched exactly, with the same case.
+
+Everything else in the folder is a 404, whichever way it's asked for: raw paths, listings, search, folder downloads, thumbnails, metadata, subtitles, `?hash`, the `404.html` and `.gz` or `.br` siblings, and `/dav/`. A zip file still opens in its viewer, and you can browse its entries. If the file is replaced by a symlink while serv runs, it answers 404 too, so a swap can't lead out of the share. A link in a Markdown file that points at another file or folder opens a page saying serv shares only this file, with a link back to it.
+
+| Flag | With a file |
+| ---- | ----------- |
+| `--write`, `--allow-upload`, `--allow-mkdir`, `--allow-rename`, `--allow-delete` | serv refuses to start. An upload would add files to the folder, and renaming, moving or deleting the file would end the share |
+| `--webdav` | serv refuses to start, because a WebDAV mount is a folder |
+| `--spa` | serv refuses to start, because there is no other file to fall back to |
+| `-d`, `-i` | No effect. There are no listings or folders |
+| `-g`, `-b` | The `.gz` and `.br` siblings are never used, because they are other files. Compression on the fly still applies |
+| `--no-dotfiles`, `--hide` | serv refuses to start if they would hide the file's name (a dotfile with `--no-dotfiles`, or a name a `--hide` pattern matches). Otherwise no effect, since there is nothing else to hide |
+| `--follow-external-symlinks` | No effect. You named the file, so it is served even when it is a symlink |
+| `-a unix:<path>` | Works as usual. With only Unix sockets the banner shows `File:` and `Socket:`, and no `Viewer:` line, since there is no URL to build it from |
+| `-e`, `-P`, `--live-reload`, `--path-prefix`, `--auth`, `-S` | Work as usual. `--live-reload` watches only that file, `-e` maps `/page` to `page.html`, and with `--path-prefix /files` the file is at `/files/` and `/files/report.pdf` |
+
 ### More examples
 
 ```sh
@@ -394,7 +429,7 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 
 | Flag | What it does | Variable |
 | --------------------------------- | ------------ | -------- |
-| `[path]`                          | Folder to serve. Default `./public` if it exists, else `.` | `SERV_PATH` |
+| `[path]`                          | Folder or file to serve. A file is served alone, at `/` and at its name. Default `./public` if it exists, else `.` | `SERV_PATH` |
 | `-p`, `--port <PORT>`             | Port. `0` picks a free one | `SERV_PORT` |
 | `-a`, `--address <ADDR>`          | Address to bind. Repeat it, or separate addresses with commas, to listen on several. `unix:<path>` listens on a [Unix socket](#over-a-unix-socket) (not on Windows). Default `0.0.0.0` and `::`, every interface over IPv4 and IPv6 | `SERV_ADDRESS` |
 | `-d <BOOL>`                       | Show folder listings. Default `true` | `SERV_SHOW_DIR` |

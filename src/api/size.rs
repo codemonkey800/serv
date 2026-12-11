@@ -7,7 +7,7 @@ use super::search::{listings_disabled, query_error, raw_params, raw_path};
 use crate::state::AppState;
 
 pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
-    if !s.config.show_dir {
+    if !s.listings_on() {
         return listings_disabled();
     }
     let path = raw_params(req.uri().query())

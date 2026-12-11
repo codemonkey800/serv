@@ -5,9 +5,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ViewerFrame, resetViewer, sameType, setSameType } from '.';
 import type { ZipListing } from '../api/types';
 import { mode, startRouter, viewUrl } from '../app/router';
+import { setSingleForTest } from '../app/single';
 import { Browser } from '../browser';
 import { setFilter, setSort } from '../browser/order';
-import { entry, fakeLayout, go, listing, press, resetAll, settle, stubServer } from '../browser/testutil';
+import { INFO, entry, fakeLayout, go, listing, press, resetAll, settle, stubServer } from '../browser/testutil';
 import { dismissToast, toastItems } from '../lib/toast';
 import { clearPreloads } from './preload';
 import { folderSiblings, sameTypeFilter, stepIndex } from './siblings';
@@ -77,6 +78,7 @@ beforeEach(() => {
   for (const t of toastItems()) dismissToast(t.id);
 });
 afterEach(() => {
+  setSingleForTest(false);
   stopRouter();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -439,5 +441,77 @@ describe('zip entry mode', () => {
     await open(viewUrl('/arch/a.zip', 'pics/x.png'));
     press('Escape');
     expect(location.pathname + location.search).toBe('/arch/a.zip?view');
+  });
+});
+
+describe('single-file mode', () => {
+  const F = '/notes.txt';
+  const file = entry('/', 'notes.txt', 'text', { size: 2048, mtime: Math.floor(Date.now() / 1000) - 7200 });
+
+  /** Serves `info.file`, a zip for entries, and fails the test if a listing is asked for. */
+  async function openSingle(url: string) {
+    setSingleForTest(true);
+    const base = stubServer({ info: { ...INFO, rootName: 'notes.txt', file }, lists: {} });
+    const calls: string[] = [];
+    const fn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = new URL(String(input), 'http://x');
+      calls.push(u.pathname);
+      if (u.pathname === '/__serv/api/zip/list') {
+        return new Response(JSON.stringify(ZIP), { headers: { 'Content-Type': 'application/json' } });
+      }
+      if (!u.pathname.startsWith('/__serv/')) return new Response('body of ' + u.pathname);
+      return base(input, init);
+    });
+    vi.stubGlobal('fetch', fn);
+    go(url);
+    const r = render(() => <ViewerFrame />);
+    await settle();
+    return { ...r, calls };
+  }
+
+  it('shows the size and mtime from info.file, without asking for a listing', async () => {
+    const { container, calls } = await openSingle(viewUrl(F));
+    expect(shownName(container)).toBe('notes.txt');
+    const meta = container.querySelector('.vname small')?.textContent ?? '';
+    expect(meta).toContain('2.0 KB');
+    expect(meta).toContain('Modified');
+    expect(calls).not.toContain('/__serv/api/list');
+    expect(calls).toContain('/__serv/api/info');
+  });
+
+  it('has no close button, position group or same-type switch, and Escape does nothing', async () => {
+    const { container } = await openSingle(viewUrl(F));
+    expect(screen.queryByLabelText(/Close viewer/)).toBeNull();
+    expect(container.querySelector('.vpos')).toBeNull();
+    expect(screen.queryByText('Same type only')).toBeNull();
+    press('Escape');
+    await settle();
+    expect(location.pathname + location.search).toBe(viewUrl(F));
+  });
+
+  it('keeps download and open-raw', async () => {
+    await openSingle(viewUrl(F));
+    expect(screen.getByLabelText('Download')).toHaveAttribute('href', '/notes.txt?download');
+    expect(screen.getByLabelText('Open raw file')).toHaveAttribute('href', '/notes.txt');
+  });
+
+  it('falls back to the name alone when info.file does not match the path', async () => {
+    const { container } = await openSingle(viewUrl('/other.txt'));
+    expect(shownName(container)).toBe('other.txt');
+    expect(container.querySelector('.vname small')?.textContent).not.toContain('2.0 KB');
+  });
+
+  it('keeps close, position and the switch for a zip entry, and they stay inside the zip', async () => {
+    const { container } = await openSingle(viewUrl('/pics.zip', 'pics/x.png'));
+    expect(shownName(container)).toBe('x.png');
+    expect(screen.getByLabelText(/Close viewer/)).toBeInTheDocument();
+    expect(pos(container)).toBe('1 / 2');
+    expect(screen.getByText('Same type only')).toBeInTheDocument();
+    press('ArrowRight');
+    await settle();
+    expect(location.pathname + location.search).toBe(viewUrl('/pics.zip', 'pics/y.png'));
+    press('Escape');
+    await settle();
+    expect(location.pathname + location.search).toBe(viewUrl('/pics.zip'));
   });
 });

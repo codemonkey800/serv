@@ -10,7 +10,7 @@ use anyhow::{Result, anyhow, bail};
 use crate::access::{Access, Op, Ops, Password, User, Users, check_name};
 use crate::bind::{self, BindAddr};
 use crate::cli::Cli;
-use crate::names::{NameFilter, Pattern};
+use crate::names::{Excluded, NameFilter, Pattern};
 use crate::prefix::PathPrefix;
 
 pub const DEFAULT_ROBOTS: &str = "User-agent: *\nDisallow: /";
@@ -40,7 +40,7 @@ pub const AUTO_PORT_END: u16 = 8100;
 
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// Folder to serve, as given (not canonicalized).
+    /// Folder, or the one regular file, to serve, as given (not canonicalized).
     pub root: PathBuf,
     /// `None` walks 8080..=8100 for a free port. `Some(0)` is ephemeral.
     pub port: Option<u16>,
@@ -261,8 +261,14 @@ impl Config {
 
     /// Checks flag combinations that can't work or aren't safe.
     pub fn validate(&self) -> Result<()> {
-        if !self.root.is_dir() {
-            bail!("root folder {} does not exist", self.root.display());
+        if self.root.is_dir() {
+            // A folder: every flag below applies.
+        } else if self.root.is_file() {
+            self.check_flags_for_single_file()?;
+        } else if !self.root.exists() {
+            bail!("{} does not exist", self.root.display());
+        } else {
+            bail!("{} is not a folder or a regular file", self.root.display());
         }
         self.check_config_file_is_not_served()?;
         let username = self.named("username", "--username");
@@ -318,6 +324,54 @@ impl Config {
                 self.write_flags(),
                 open_addrs.join(" and ")
             );
+        }
+        Ok(())
+    }
+
+    /// Single-file mode (PATH is a regular file): refuses the flags that need a folder to work
+    /// on, in the order write flags, `--webdav`, `--spa`.
+    fn check_flags_for_single_file(&self) -> Result<()> {
+        let root = self.root.display();
+        if self.write
+            || self.allow_upload
+            || self.allow_mkdir
+            || self.allow_rename
+            || self.allow_delete
+        {
+            bail!(
+                "{} can't be used when PATH is a file ({root}): there is no folder to write to. \
+                 Serve the folder, or drop the flag",
+                self.write_flags()
+            );
+        }
+        if self.webdav {
+            let flag = self.named("webdav", "--webdav");
+            bail!("{flag} needs a folder to mount, but PATH is the file {root}");
+        }
+        if self.spa.is_some() {
+            let flag = self.named("spa", "--spa");
+            bail!("{flag} needs a folder, but PATH is the file {root}");
+        }
+        // A bad pattern is reported by `validate` itself.
+        if let (Ok(names), Ok(canon)) = (self.names(), self.root.canonicalize()) {
+            let name = crate::safe_path::served_name(&self.root, &canon);
+            match names.why(&name) {
+                Some(Excluded::Dotfile) => {
+                    let flag = self.named("no-dotfiles", "--no-dotfiles");
+                    bail!(
+                        "{flag} hides {name:?}, but PATH is that file ({root}): \
+                         drop {flag}, or serve its folder"
+                    );
+                }
+                Some(Excluded::Hidden) => {
+                    let flag = self.named("hide", "--hide");
+                    bail!(
+                        "{flag} hides {name:?}, but PATH is that file ({root}): \
+                         drop the pattern that matches it, or serve its folder"
+                    );
+                }
+                None => {}
+            }
         }
         Ok(())
     }

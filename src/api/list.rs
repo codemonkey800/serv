@@ -100,8 +100,8 @@ pub fn epoch_ms(t: SystemTime) -> u64 {
 }
 
 pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
-    // `-d false` hides folder contents; match the raw folder route's 404.
-    if !s.config.show_dir {
+    // `-d false` and a single served file hide folder contents; match the raw folder route's 404.
+    if !s.listings_on() {
         return super::path_error(PathError::NotFound);
     }
     let mut path = String::from("/");
@@ -738,6 +738,7 @@ mod tests {
     fn link_target_is_root_relative() {
         let root = Root {
             canon: PathBuf::from("/tmp/root"),
+            file: None,
         };
         let names = NameFilter::default();
         let t = |p: &str, dir| link_target(&root, Path::new(p), dir, &names);
@@ -753,6 +754,7 @@ mod tests {
     fn link_target_withholds_dot_parts_without_dotfiles() {
         let root = Root {
             canon: PathBuf::from("/tmp/root"),
+            file: None,
         };
         let off = NameFilter::new(false, &[]).unwrap();
         let on = NameFilter::default();
@@ -770,6 +772,7 @@ mod tests {
     fn link_target_withholds_hidden_names() {
         let root = Root {
             canon: PathBuf::from("/tmp/root"),
+            file: None,
         };
         let names = NameFilter::new(
             true,

@@ -23,6 +23,7 @@ export const INFO: Info = {
   ffmpeg: true,
   lanUrls: [],
   maxUpload: null,
+  file: null,
 };
 
 export function entry(dir: string, name: string, kind: EntryKind = 'text', over: Partial<Entry> = {}): Entry {

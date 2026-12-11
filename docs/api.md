@@ -32,6 +32,17 @@ field is listed here. All internal routes live under `/__serv/`; every other pat
   ignored.
 - **`-d false`** turns off listings. Then `list`, `search`, `size` and `download` return 404
   `not_found` before looking at their parameters. `--webdav` refuses to start with it.
+- **Single file**: when `PATH` is a file, the root is that one file. It answers at `/` and at
+  `/<name>`, the last part of the path as given (a symlink keeps the link's name; the match is
+  exact, so `/<name>/` and a different case are 404). Every other path is `not_found`, before
+  the filesystem is touched, whatever the route. `list`, `search`, `size` and `download` return
+  404 `not_found` as with `-d false`. `thumb`, `meta`, `zip/list`, `zip/entry`, `vtt` and `?hash`
+  answer only for the file (`path=/<name>` or `path=/`) and 404 for anything else. `subtitles`
+  always returns `{"tracks": []}`, because sidecar files are other files. The `fs/*` routes,
+  `fs/move` included, return 403 `write_disabled`, and `/dav/` is an ordinary missing path.
+  serv refuses to start with any write flag, `--webdav` or `--spa`, and when `--no-dotfiles` or
+  `--hide` would hide the file's name. Over a `unix:` socket it works the same, and `info` has
+  empty `lanUrls`.
 
 ## Shapes
 
@@ -90,7 +101,7 @@ operation.
 
 ```
 GET|HEAD /__serv/health      text/plain "ok"; no login needed
-GET  /__serv/api/info        {version, rootName, writable, can, auth, tls, liveReload, thumbs, readme, ffmpeg, lanUrls[], maxUpload|null}
+GET  /__serv/api/info        {version, rootName, file: Entry|null, writable, can, auth, tls, liveReload, thumbs, readme, ffmpeg, lanUrls[], maxUpload|null}
 GET  /__serv/api/list?path=&hidden=1   Listing  (also: GET /<dir>/ with Accept: application/json)
 GET  /__serv/api/search?q=&path=&limit=&hidden=1   {results:[{path,name,kind,isDir,score,indices[]}], truncated, indexing}
 GET  /__serv/api/size?path=          {bytes, files, partial}
@@ -120,6 +131,7 @@ method returns 405 with code `bad_request`.
 
 - **health**: 200 with the body `ok` and `Cache-Control: no-store`. `HEAD` works too. It never asks for credentials and ignores an `Authorization` header, so it also answers when the header is wrong. Only the exact path is exempt: `/__serv/health/` and every other route are checked as usual. Under a path prefix it is `/files/__serv/health`. Another method gets 405, except `OPTIONS` with `--cors`, which the CORS layer answers first. It says the process answers HTTP, not that the served folder is readable.
 - **info**: `rootName` is the root folder's name, or its full path when it has none. `auth` is true when at least one user is defined.
+  `file` is `null` when serving a folder. When serving a single file it is that file's Entry, with `path` set to `/<name>`, and `rootName` is the served name (the link's name for a symlink).
   `thumbs` is false with `--no-thumbs`. `readme` is false with `--no-readme`. `ffmpeg` is true when ffmpeg was found on PATH.
   `writable` is true when the caller holds any write operation. `can` lists the caller's operations at the root, in the same
   order as a Listing's `can`; each Listing's `can` gives them per folder.
@@ -202,6 +214,7 @@ method returns 405 with code `bad_request`.
   - **Rules.** The same entries and order as `list`. `hidden=1` adds dotfiles, and the links in `?raw` keep it. `--no-dotfiles`, `--hide`, symlinks and basic auth apply as for `list`. With `-d false` the request takes the fallback chain, so 404 by default. A folder serv can't read gives 403 `forbidden`, as a JSON error. Both send `Cache-Control: no-cache` and `X-Content-Type-Options: nosniff`.
   - **Shell.** The UI shell carries a `<noscript>` link to `?raw`. It is a relative link, so it works under any path prefix.
 - `?download` adds `Content-Disposition: attachment`.
+- **Single file.** The root file is the response at `/` and at `/<name>`, with the same bytes, `ETag` and `Content-Type`. At `/` the URL carries no name, so the response adds `Content-Disposition: inline; filename="<name>"` (`attachment` with `?download`), which makes `curl -OJ` and Save As use the right name. `/<name>` has none. `?view` with an `Accept` that includes `text/html` returns the UI viewer at `/<name>` only. At `/` it is a 302 to `{prefix}/<name>?view`, with the query kept. The `-g` and `-b` siblings, `404.html` and every other file in the folder are never opened, even with `--follow-external-symlinks`. A path that isn't the file takes the fallback chain, so `-P` still proxies, but `--spa` can't be on.
 - `?hash` on a file returns its SHA-256 instead of its bytes.
   - **Trigger.** Only the bare key counts, alone or next to other parameters (`?download&hash`). `?hash=` and `?hash=abc` are ordinary query strings, so the file is served as usual. That keeps cache-busters like `app.js?hash=3f2a1` working.
   - **Response.** 200 with exactly 64 lowercase hex characters and no trailing newline, so it compares directly with `sha256sum`. Headers: `Content-Type: text/plain; charset=utf-8`, `Content-Length: 64`, `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`. There is no JSON form.
