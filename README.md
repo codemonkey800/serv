@@ -253,6 +253,8 @@ Press `/` or `Cmd+K` anywhere to open fuzzy search. Search the current folder or
 
 On a phone or tablet, Upload also offers **Take photo** and **Record video**. Each opens the camera and uploads the shot into the folder you're in. It needs only `--allow-upload`, and a shot whose name is taken is kept under a numbered name instead of replacing the old one. Scan the QR code in the startup banner to open the server on your phone.
 
+**New paste** saves text as a file without making one first. Paste or type into the box, name it or let serv name it by the time, and it is saved as a `.txt` file in the folder you're in and opened in the viewer. It is in the header, in the Upload menu on a phone, and on `Shift+P`. It needs only `--allow-upload`, and it never replaces a file: a taken name gets a numbered copy.
+
 ![Upload queue showing four files in progress](docs/images/write-upload.png)
 
 To allow only some of that, use `--allow-upload`, `--allow-mkdir`, `--allow-rename` and `--allow-delete` instead. `--write` is all four. For an upload-only drop box:
@@ -669,6 +671,7 @@ Rules for sockets:
 | `Enter`, `o`           | Open the selected entry |
 | `Backspace`, `h`       | Go to the parent folder |
 | `Shift+N`              | New folder, in write mode |
+| `Shift+P`              | New paste, in write mode |
 | `F2`                   | Rename the selected entry, in write mode |
 | `Delete`, `mod+Backspace` | Delete the selected entry, in write mode |
 

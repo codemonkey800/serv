@@ -77,7 +77,7 @@ web/src/
   search/           search palette
   viewer/           shared viewer chrome and prev/next navigation
   viewers/          one folder per viewer: image, video, pdf, markdown...
-  write/            uploads, dialogs and the upload queue
+  write/            uploads, pastes, dialogs and the upload queue
 tests/              Rust integration tests, one file per area
 docs/               API reference, design mockups and README images
 ```
