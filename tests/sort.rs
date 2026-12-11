@@ -150,10 +150,28 @@ async fn info_and_list_ignore_the_flags() {
 /// does not depend on when the files were written.
 fn touch(s: &TestServer, rel: &str, n: u64) {
     let when = UNIX_EPOCH + Duration::from_secs(1_700_000_000 + n * 1000);
-    std::fs::File::open(s.path(rel))
-        .unwrap()
-        .set_modified(when)
-        .unwrap();
+    let path = s.path(rel);
+    let mut options = std::fs::File::options();
+    // Windows wants write access to set a time, and opens a folder only with the
+    // backup-semantics flag (`FILE_FLAG_BACKUP_SEMANTICS`). Elsewhere a folder opens
+    // read-only, and a file is opened for writing like the other tests do.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.write(true);
+        if path.is_dir() {
+            options.custom_flags(0x0200_0000);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if path.is_dir() {
+            options.read(true);
+        } else {
+            options.write(true);
+        }
+    }
+    options.open(path).unwrap().set_modified(when).unwrap();
 }
 
 /// Two folders and four files that order differently under every key. Sizes, dates and kinds:
