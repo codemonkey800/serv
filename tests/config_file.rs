@@ -978,3 +978,361 @@ fn an_anonymous_error_from_the_file_names_the_key_and_the_file() {
         "{e}"
     );
 }
+
+/// `[[access]]` rules. The config file sits in its own folder, so its passwords are not served.
+mod access_rules {
+    use super::*;
+    use serv::access::{Caller, Ops};
+
+    const USERS: &str = "[[user]]\nname = \"alice\"\npassword = \"pw-a\"\n\
+                         [[user]]\nname = \"bob\"\npassword = \"pw-b\"\n";
+
+    /// A config file and a served folder (made by `setup`), parsed with `args` after them.
+    fn parsed(
+        text: &str,
+        args: &[&str],
+        setup: impl FnOnce(&Path),
+    ) -> (tempfile::TempDir, tempfile::TempDir, Config) {
+        let (cfg, file) = config(text);
+        let root = tempfile::tempdir().unwrap();
+        setup(root.path());
+        let mut all = vec!["--config", s(&file)];
+        all.extend_from_slice(args);
+        all.push(s(root.path()));
+        let mut c = try_parse_env(&all, &[]).unwrap_or_else(|e| panic!("{e}"));
+        c.address = vec![Ipv4Addr::LOCALHOST.into()];
+        (cfg, root, c)
+    }
+
+    fn dirs(names: &'static [&str]) -> impl FnOnce(&Path) {
+        move |root| {
+            for n in names {
+                std::fs::create_dir_all(root.join(n)).unwrap();
+            }
+        }
+    }
+
+    /// The message `validate` refuses with.
+    fn refused(text: &str, args: &[&str], setup: impl FnOnce(&Path)) -> String {
+        let (_cfg, _root, c) = parsed(text, args, setup);
+        c.validate().expect_err("should be refused").to_string()
+    }
+
+    /// The rules as `(folder, anyone, users, names)` text, shallowest first.
+    type Row = (String, Ops, Ops, Vec<(String, Ops)>);
+
+    fn table(c: &Config) -> Vec<Row> {
+        let mut rows: Vec<_> = c
+            .access()
+            .unwrap()
+            .rules()
+            .map(|r| {
+                (
+                    r.to_string(),
+                    r.grants.anyone,
+                    r.grants.users,
+                    r.grants.names.clone(),
+                )
+            })
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows
+    }
+
+    fn with_users(access: &str) -> String {
+        format!("{access}\n{USERS}")
+    }
+
+    #[test]
+    fn the_specs_example_file_builds_its_table() {
+        let text = format!(
+            "{USERS}\n\
+             [[access]]\npath = \"/\"\nallow = {{ anyone = \"read\", alice = \"all\" }}\n\n\
+             [[access]]\npath = \"/people/bob\"\nallow = {{ bob = \"all\", alice = \"all\" }}\n\n\
+             [[access]]\npath = \"/drop\"\nallow = {{ anyone = \"upload\", alice = \"all\" }}\n"
+        );
+        let (_cfg, _root, c) = parsed(&text, &[], dirs(&["people/bob", "drop"]));
+        c.validate().unwrap();
+        assert_eq!(
+            table(&c),
+            [
+                (
+                    "/".to_string(),
+                    Ops::READ,
+                    Ops::NONE,
+                    vec![("alice".to_string(), Ops::ALL)]
+                ),
+                (
+                    "/drop".to_string(),
+                    Ops::of(serv::access::Op::Upload),
+                    Ops::NONE,
+                    vec![("alice".to_string(), Ops::ALL)]
+                ),
+                (
+                    "/people/bob".to_string(),
+                    Ops::NONE,
+                    Ops::NONE,
+                    vec![
+                        ("alice".to_string(), Ops::ALL),
+                        ("bob".to_string(), Ops::ALL)
+                    ]
+                ),
+            ]
+        );
+        // The closest rule replaces whole: nobody inherits `anyone = read` in `/people/bob`.
+        let access = c.access().unwrap();
+        let path = Path::new("people/bob/x");
+        assert_eq!(access.ops(&Caller::Anonymous, path), Ops::NONE);
+        assert_eq!(access.ops(&Caller::User("bob".into()), path), Ops::ALL);
+    }
+
+    #[test]
+    fn a_grant_is_a_word_a_list_write_all_or_empty() {
+        // Keys after a `[[user]]` header belong to it, so the rules go first.
+        let text = format!(
+            "[[access]]\npath = \"/\"\nallow = {{ anyone = \"read\", alice = [\"upload\", \"mkdir\"], bob = \"write\" }}\n\n\
+             [[access]]\npath = \"/a\"\nallow = {{ anyone = [], users = \"all\" }}\n\n{USERS}"
+        );
+        let (_cfg, _root, c) = parsed(&text, &[], dirs(&["a"]));
+        c.validate().unwrap();
+        let rows = table(&c);
+        assert_eq!(rows[0].0, "/");
+        assert_eq!(rows[0].1, Ops::READ);
+        assert_eq!(
+            rows[0].3,
+            [
+                (
+                    "alice".to_string(),
+                    Ops::of(serv::access::Op::Upload).with(serv::access::Op::Mkdir)
+                ),
+                ("bob".to_string(), Ops::WRITE)
+            ]
+        );
+        assert_eq!(rows[1].0, "/a");
+        assert_eq!((rows[1].1, rows[1].2), (Ops::NONE, Ops::ALL));
+    }
+
+    /// The load error for `text`.
+    fn parse_error(text: &str) -> String {
+        let (_d, res) = with_config(text, &[], &[]);
+        let e = res.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidValue);
+        e.to_string()
+    }
+
+    #[test]
+    fn parse_errors_carry_the_file_and_line() {
+        let m = parse_error("[[access]]\npath = \"/\"\nallow = { anyone = \"edit\" }\n");
+        assert!(m.contains("serv.toml:3:"), "{m}");
+        assert!(m.contains("unknown operation \"edit\""), "{m}");
+        assert!(
+            m.contains("read, upload, mkdir, rename, delete, write, all"),
+            "{m}"
+        );
+
+        let m = parse_error("[[access]]\npath = \"/\"\nallow = {}\nrole = \"x\"\n");
+        assert!(m.contains("serv.toml:4:"), "{m}");
+        assert!(m.contains("unknown field `role`"), "{m}");
+
+        let m = parse_error("[[access]]\nallow = {}\n");
+        assert!(m.contains("serv.toml:1:"), "{m}");
+        assert!(m.contains("missing field `path`"), "{m}");
+
+        let m = parse_error("[[access]]\npath = \"/\"\n");
+        assert!(m.contains("missing field `allow`"), "{m}");
+
+        let m = parse_error("access = [\"/\"]\n");
+        assert!(m.contains("serv.toml:1:"), "{m}");
+
+        // TOML reads a top-level key after an `[[access]]` header as part of the rule.
+        let m = parse_error("[[access]]\npath = \"/\"\nallow = {}\nport = 9000\n");
+        assert!(m.contains("unknown field `port`"), "{m}");
+    }
+
+    #[test]
+    fn a_missing_folder_names_the_entry_and_the_file() {
+        let text = with_users("");
+        let text = format!(
+            "[[access]]\npath = \"/\"\nallow = {{ anyone = \"read\" }}\n\n\
+             [[access]]\npath = \"/nope\"\nallow = {{ alice = \"all\" }}\n\n{text}"
+        );
+        let m = refused(&text, &[], |_| {});
+        assert!(m.contains("[[access]] entry 2 in serv.toml"), "{m}");
+        assert!(m.contains("/nope"), "{m}");
+        assert!(m.contains("does not exist"), "{m}");
+    }
+
+    fn one_rule(path: &str, allow: &str) -> String {
+        format!(
+            "[[access]]\npath = \"/\"\nallow = {{ anyone = \"read\" }}\n\n\
+             [[access]]\npath = \"{path}\"\nallow = {{ {allow} }}\n\n{USERS}"
+        )
+    }
+
+    #[test]
+    fn a_file_as_the_folder_is_refused() {
+        let m = refused(&one_rule("/f.txt", "alice = \"all\""), &[], |root| {
+            std::fs::write(root.join("f.txt"), "x").unwrap();
+        });
+        assert!(m.contains("[[access]] entry 2 in serv.toml"), "{m}");
+        assert!(m.contains("not a folder"), "{m}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_component_is_refused() {
+        let m = refused(&one_rule("/link/sub", "alice = \"all\""), &[], |root| {
+            std::fs::create_dir_all(root.join("real/sub")).unwrap();
+            std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+        });
+        assert!(m.contains("[[access]] entry 2 in serv.toml"), "{m}");
+        assert!(m.contains("symlink"), "{m}");
+    }
+
+    #[test]
+    fn a_dotdot_path_is_refused() {
+        let m = refused(
+            &one_rule("/a/../b", "alice = \"all\""),
+            &[],
+            dirs(&["a", "b"]),
+        );
+        assert!(m.contains("[[access]] entry 2 in serv.toml"), "{m}");
+        assert!(m.contains(".."), "{m}");
+    }
+
+    #[test]
+    fn an_undefined_user_is_refused() {
+        let m = refused(&one_rule("/a", "carol = \"all\""), &[], dirs(&["a"]));
+        assert!(
+            m.contains("[[access]] entry 2 in serv.toml: \"carol\" is not a defined user"),
+            "{m}"
+        );
+    }
+
+    #[test]
+    fn two_rules_on_one_folder_are_refused() {
+        let text = format!(
+            "[[access]]\npath = \"/\"\nallow = {{ anyone = \"read\" }}\n\n\
+             [[access]]\npath = \"/a\"\nallow = {{ alice = \"all\" }}\n\n\
+             [[access]]\npath = \"a/\"\nallow = {{ bob = \"all\" }}\n\n{USERS}"
+        );
+        let m = refused(&text, &[], dirs(&["a"]));
+        assert!(m.contains("[[access]] entry 3 in serv.toml"), "{m}");
+        assert!(m.contains("[[access]] entry 2 in serv.toml"), "{m}");
+        assert!(m.contains("one rule per folder"), "{m}");
+    }
+
+    #[test]
+    fn a_root_flag_with_a_root_rule_is_refused() {
+        let text = format!(
+            "[[access]]\npath = \"/\"\nallow = {{ anyone = \"read\", alice = \"all\" }}\n\n{USERS}"
+        );
+        for flag in ["--write", "--allow-upload", "--anonymous"] {
+            let m = refused(&text, &[flag], |_| {});
+            assert!(m.contains(flag), "{flag}: {m}");
+            assert!(m.contains("[[access]] entry 1 in serv.toml"), "{flag}: {m}");
+        }
+    }
+
+    #[test]
+    fn a_flag_with_a_folder_and_any_rule_is_refused() {
+        let text = one_rule("/a", "alice = \"all\"");
+        for flag in ["--allow-upload=x", "--anonymous=x", "--allow-delete=x"] {
+            let m = refused(&text, &[flag], dirs(&["a", "x"]));
+            assert!(m.contains(flag), "{flag}: {m}");
+            assert!(m.contains("[[access]] rules in serv.toml"), "{flag}: {m}");
+        }
+    }
+
+    #[test]
+    fn nobody_could_get_in_is_refused() {
+        let text = "[[access]]\npath = \"/\"\nallow = { users = \"read\" }\n";
+        let m = refused(text, &[], |_| {});
+        assert!(m.contains("nobody could get in"), "{m}");
+        assert!(m.contains("serv.toml"), "{m}");
+        // A rule that grants anyone something is enough, with no users.
+        let (_cfg, _root, c) = parsed(
+            "[[access]]\npath = \"/\"\nallow = { anyone = \"read\" }\n",
+            &[],
+            |_| {},
+        );
+        c.validate().unwrap();
+    }
+
+    #[test]
+    fn open_write_on_all_interfaces_needs_the_unsafe_flag() {
+        let text = one_rule("/drop", "anyone = \"upload\", alice = \"all\"");
+        let (_cfg, _root, mut c) = parsed(&text, &[], dirs(&["drop"]));
+        c.address = vec![Ipv4Addr::UNSPECIFIED.into()];
+        let m = c.validate().unwrap_err().to_string();
+        assert!(m.contains("[[access]] rule in serv.toml"), "{m}");
+        assert!(m.contains("grants anyone a write operation"), "{m}");
+        assert!(m.contains("--unsafe-open-write"), "{m}");
+        assert!(!m.contains("--write"), "{m}");
+
+        let (_cfg, _root, mut c) = parsed(&text, &["--unsafe-open-write"], dirs(&["drop"]));
+        c.address = vec![Ipv4Addr::UNSPECIFIED.into()];
+        c.validate().unwrap();
+    }
+
+    #[test]
+    fn bare_flags_build_the_root_rule_when_the_file_has_none() {
+        let text =
+            format!("[[access]]\npath = \"/drop\"\nallow = {{ alice = \"all\" }}\n\n{USERS}");
+        let (_cfg, _root, c) = parsed(&text, &["--write", "--anonymous"], dirs(&["drop"]));
+        c.validate().unwrap();
+        let rows = table(&c);
+        assert_eq!(rows[0], ("/".to_string(), Ops::READ, Ops::ALL, vec![]));
+        assert_eq!(rows[1].0, "/drop");
+        assert_eq!((rows[1].1, rows[1].2), (Ops::NONE, Ops::NONE));
+    }
+
+    #[test]
+    fn without_a_root_rule_or_flags_the_default_group_reads() {
+        let text =
+            format!("[[access]]\npath = \"/drop\"\nallow = {{ alice = \"all\" }}\n\n{USERS}");
+        let (_cfg, _root, c) = parsed(&text, &[], dirs(&["drop"]));
+        c.validate().unwrap();
+        // With users, the default group is `users`: a visitor reads nothing at `/`.
+        assert_eq!(
+            table(&c)[0],
+            ("/".to_string(), Ops::NONE, Ops::READ, vec![])
+        );
+    }
+
+    #[test]
+    fn single_file_mode_allows_only_a_read_rule_for_the_root() {
+        let file_root = |root: &Path| std::fs::write(root.join("f.txt"), "x").unwrap();
+        let (cfg, file) = config(&format!(
+            "[[access]]\npath = \"/\"\nallow = {{ anyone = \"read\" }}\n\n{USERS}"
+        ));
+        let root = tempfile::tempdir().unwrap();
+        file_root(root.path());
+        let target = root.path().join("f.txt");
+        let mut c = try_parse_env(&["--config", s(&file), s(&target)], &[]).unwrap();
+        c.address = vec![Ipv4Addr::LOCALHOST.into()];
+        c.validate().unwrap();
+        drop(cfg);
+
+        let rule = |path: &str, who: &str| {
+            format!(
+                "[[access]]\npath = \"/\"\nallow = {{ anyone = \"read\" }}\n\n\
+                 [[access]]\npath = \"{path}\"\nallow = {{ {who} }}\n\n{USERS}"
+            )
+        };
+        let check = |text: String| {
+            let (_cfg, file) = config(&text);
+            let mut c = try_parse_env(&["--config", s(&file), s(&target)], &[]).unwrap();
+            c.address = vec![Ipv4Addr::LOCALHOST.into()];
+            c.validate().expect_err("refused").to_string()
+        };
+        let m = check(rule("/x", "alice = \"read\""));
+        assert!(m.contains("[[access]] entry 2 in serv.toml"), "{m}");
+        assert!(m.contains("is the file"), "{m}");
+        let text = format!(
+            "[[access]]\npath = \"/\"\nallow = {{ anyone = \"read\", alice = \"upload\" }}\n\n{USERS}"
+        );
+        let m = check(text);
+        assert!(m.contains("grants a write operation"), "{m}");
+    }
+}

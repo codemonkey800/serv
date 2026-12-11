@@ -12,6 +12,7 @@
 
 mod filter;
 mod password;
+mod rules;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -23,6 +24,7 @@ use thiserror::Error;
 
 pub use filter::ReadFilter;
 pub use password::{Password, PasswordError, Presented, Scheme};
+pub use rules::FileRule;
 
 /// Names that stand for a group of callers in rules, so no user may take them.
 pub const RESERVED_NAMES: [&str; 2] = ["anyone", "users"];

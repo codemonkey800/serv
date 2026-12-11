@@ -20,7 +20,7 @@ use clap::error::ErrorKind;
 use clap::parser::ValueSource;
 use clap::{Arg, ArgAction, ArgMatches, Command, CommandFactory, FromArgMatches, Parser};
 
-use crate::access::{Scheme, User};
+use crate::access::{FileRule, Scheme, User};
 use crate::bind::BindAddr;
 use crate::config_file::{self, LoadError};
 use crate::names::Pattern;
@@ -260,6 +260,10 @@ pub struct Cli {
     /// The config file's `[[user]]` entries. Not a flag: [`config_file::File::apply`] fills it.
     #[arg(skip)]
     pub file_users: Vec<User>,
+
+    /// The config file's `[[access]]` rules. Not a flag: [`config_file::File::apply`] fills it.
+    #[arg(skip)]
+    pub file_access: Vec<FileRule>,
 
     /// True when the config file has `[[user]]`, `auth` or `password`, whether or not a flag
     /// overrode them. Not a flag: [`config_file::File::apply`] fills it.
