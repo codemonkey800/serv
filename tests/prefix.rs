@@ -281,6 +281,80 @@ async fn write_routes_work_under_the_prefix() {
     assert!(s.path("made").is_dir());
 }
 
+/// A raw `PUT` (`curl -T`) lives under the prefix like every other route: outside it the answer
+/// is the usual 404 before any login is looked at, and `Location` carries the prefix.
+#[tokio::test]
+async fn a_raw_put_works_under_the_prefix_and_404s_without_it() {
+    for prefix in ["/files", "/a/b"] {
+        let s = spawn_with(prefix, |c| {
+            c.auth = vec!["alice:s3cret".into()];
+            c.write = true;
+        })
+        .await;
+        s.write("old.txt", b"old");
+        let put = |path: String, login: bool| {
+            let mut req = s.client.put(s.at(&path)).body("hello");
+            if login {
+                req = req.basic_auth("alice", Some("s3cret"));
+            }
+            req.send()
+        };
+
+        for outside in [
+            "/new.txt".to_string(),
+            "/old.txt".to_string(),
+            format!("{prefix}x/new.txt"),
+            "/sub/new.txt".to_string(),
+        ] {
+            for login in [false, true] {
+                let res = put(outside.clone(), login).await.unwrap();
+                assert_eq!(res.status(), StatusCode::NOT_FOUND, "{outside} {login}");
+                assert!(res.headers().get("www-authenticate").is_none());
+            }
+        }
+        assert!(!s.path("new.txt").exists());
+        assert!(!s.path("sub").exists());
+        assert_eq!(std::fs::read(s.path("old.txt")).unwrap(), b"old");
+
+        // Inside the prefix the login is asked for as usual.
+        let res = put(format!("{prefix}/new.txt"), false).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{prefix}");
+        assert!(!s.path("new.txt").exists());
+
+        let res = put(format!("{prefix}/new.txt"), true).await.unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED, "{prefix}");
+        assert_eq!(
+            res.headers()["location"].to_str().unwrap(),
+            format!("{prefix}/new.txt")
+        );
+        assert_eq!(std::fs::read(s.path("new.txt")).unwrap(), b"hello");
+
+        let res = put(format!("{prefix}/old.txt"), true).await.unwrap();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT, "{prefix}");
+        assert_eq!(std::fs::read(s.path("old.txt")).unwrap(), b"hello");
+
+        // A new folder and an encoded name: `Location` is encoded and carries the prefix.
+        let res = put(format!("{prefix}/new%20dir/caf%C3%A9.txt"), true)
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED, "{prefix}");
+        assert_eq!(
+            res.headers()["location"].to_str().unwrap(),
+            format!("{prefix}/new%20dir/caf%C3%A9.txt")
+        );
+        assert!(s.path("new dir/café.txt").is_file());
+
+        // The prefix's own internal routes are not uploads.
+        let res = put(format!("{prefix}/__serv/x.txt"), true).await.unwrap();
+        assert!(
+            res.status() == StatusCode::NOT_FOUND || res.status() == StatusCode::METHOD_NOT_ALLOWED,
+            "{prefix}: {}",
+            res.status()
+        );
+        assert!(!s.path("__serv").exists());
+    }
+}
+
 #[tokio::test]
 async fn a_nested_prefix_works_the_same_way() {
     serves_under("/a/b").await;

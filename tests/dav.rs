@@ -330,6 +330,70 @@ async fn write_verbs_are_405() {
     }
 }
 
+/// Read-write WebDAV isn't planned, so a signed-in caller with the write switch still gets the
+/// WebDAV 405 on `/dav`, with the WebDAV `Allow`, while the plain path takes the upload.
+#[tokio::test]
+async fn a_raw_put_never_writes_through_the_mount() {
+    let srv = spawn(|c| {
+        c.webdav = true;
+        c.write = true;
+        c.auth = vec!["alice:pw1".into()];
+    })
+    .await;
+    srv.write("a.txt", b"keep me");
+    srv.write("sub/b.txt", b"and me");
+    let before = snapshot(srv.root_path());
+    for path in [
+        "/dav/a.txt",
+        "/dav/missing.txt",
+        "/dav/sub/new.txt",
+        "/dav/",
+    ] {
+        let res = srv
+            .client
+            .put(srv.at(path))
+            .basic_auth("alice", Some("pw1"))
+            .body("payload")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED, "{path}");
+        assert_eq!(res.headers()[header::ALLOW], ALLOW, "{path}");
+    }
+    assert_eq!(snapshot(srv.root_path()), before);
+
+    let res = srv
+        .client
+        .put(srv.at("/new.txt"))
+        .basic_auth("alice", Some("pw1"))
+        .body("payload")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+}
+
+/// Without `--webdav`, `/dav` is an ordinary folder name and takes a raw `PUT` like any other.
+#[tokio::test]
+async fn without_the_mount_a_raw_put_under_dav_is_an_ordinary_upload() {
+    let srv = spawn(|c| {
+        c.write = true;
+        c.auth = vec!["alice:pw1".into()];
+    })
+    .await;
+    let res = srv
+        .client
+        .put(srv.at("/dav/a.txt"))
+        .basic_auth("alice", Some("pw1"))
+        .body("payload")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    assert_eq!(res.headers()[header::LOCATION], "/dav/a.txt");
+    assert_eq!(std::fs::read(srv.path("dav/a.txt")).unwrap(), b"payload");
+}
+
 // ---- hidden files ----
 
 #[tokio::test]
