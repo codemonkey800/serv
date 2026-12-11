@@ -189,6 +189,8 @@ A folder's README (`README.md`, `README.markdown`, `README.mdx`, `README.txt` or
 
 `--title 'Family photos'` labels the share. The text replaces `serv` as the page title and in the browser's header, the banner prints it as a `Title:` line, and the plain listing (`?raw`) puts it before `Index of /path`. It is a label only, so download names and the WebDAV name stay the folder's name. An empty title (or one with nothing visible, like only zero-width characters), or one with a line break, another control character or a text-direction control, stops serv with an error. An empty `SERV_TITLE` is ignored, like every variable.
 
+`--sort date` opens every folder newest first. The values are `name` (the default), `size`, `date` and `kind`. `--order asc` or `--order desc` sets the direction. Without `--order`, `name` and `kind` run ascending and `size` and `date` run descending (largest and newest first), as when you pick that column in the browser; `--order` alone applies to `name`. This is only the starting order: a visitor who picks a sort has it remembered by their browser, and that choice wins. The plain listings (`?raw` and `?simple`) use the same order. Folders always stay first.
+
 ![serv's file browser in list view with the dark theme, with the folder's README below the listing](docs/images/browser-list-dark.png)
 
 Clients without JavaScript get a plain listing. `?raw` on a folder URL gives a server-rendered page with ordinary links that lynx, w3m and `wget -r` can walk. A symlink's row ends in ` -> /target`, or ` (link)` when there is no target to show. `?simple` gives the names alone, one per line. Both follow the same rules as the browser: logins, `--no-dotfiles`, `--hide`, symlinks and `-d false`.
@@ -626,6 +628,8 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `--no-thumbs`                     | Turn off thumbnails | `SERV_NO_THUMBS` |
 | `--no-readme`                     | Don't show a folder's README below its listing | `SERV_NO_README` |
 | `--title <TEXT>`                  | Label for the share, shown as the page title, in the browser's header and in the banner | `SERV_TITLE` |
+| `--sort <KEY>`                    | Order the file browser starts in: `name` (default), `size`, `date` or `kind` | `SERV_SORT` |
+| `--order <ORDER>`                 | Direction of that order: `asc` or `desc`. Default: `asc` for `name` and `kind`, `desc` for `size` and `date` | `SERV_ORDER` |
 | `--no-qr`                         | Don't print a QR code in the banner | `SERV_NO_QR` |
 | `--config <FILE>`                 | Load settings from a [config file](#config-file) | `SERV_CONFIG` |
 | `--completions <SHELL>`           | Print a [completion script](#shell-completions-and-man-page) and exit. `SHELL` is `bash`, `zsh`, `fish`, `elvish` or `powershell` |  |
