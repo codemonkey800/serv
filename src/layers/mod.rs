@@ -17,6 +17,8 @@
 //! never reach a `-P` proxy upstream. The one exception is `/__serv/health`, matched by exact
 //! path: it is answered without credentials and its `Authorization` header is ignored.
 
+pub mod headers;
+
 use std::io::Write;
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
