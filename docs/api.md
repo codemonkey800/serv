@@ -19,7 +19,10 @@ field is listed here. All internal routes live under `/__serv/`; every other pat
   with the query kept. Anything else outside the prefix gets a 404, with no `WWW-Authenticate`
   and without `--spa`, `-P` or `404.html` being tried. The body is a JSON `not_found` error
   when the client prefers JSON, else a built-in page with no link home. Neither names the
-  prefix. The proxy must pass the prefix through, not strip it.
+  prefix. The proxy must pass the prefix through, not strip it. `--random-route` adds one random
+  segment under the prefix (or at the root when there is none), new on every start; everything
+  in this bullet applies to the whole of it, so `info.lanUrls` and `X-Forwarded-Prefix` carry
+  the segment.
 - **Booleans** in query strings are `1` for true; absent means false (`hidden=1`).
 - **Times** are epoch milliseconds.
 - **JSON** responses use `Content-Type: application/json` and `X-Content-Type-Options:
@@ -133,7 +136,7 @@ method returns 405 with code `bad_request`.
 
 ### Notes per route
 
-- **health**: 200 with the body `ok` and `Cache-Control: no-store`. `HEAD` works too. It never asks for credentials and ignores an `Authorization` header, so it also answers when the header is wrong. Only the exact path is exempt: `/__serv/health/` and every other route are checked as usual. Under a path prefix it is `/files/__serv/health`. Another method gets 405, except `OPTIONS` with `--cors`, which the CORS layer answers first. It says the process answers HTTP, not that the served folder is readable.
+- **health**: 200 with the body `ok` and `Cache-Control: no-store`. `HEAD` works too. It never asks for credentials and ignores an `Authorization` header, so it also answers when the header is wrong. Only the exact path is exempt: `/__serv/health/` and every other route are checked as usual. Under a path prefix it is `/files/__serv/health`. With `--random-route` it is under the random route as well, and `/__serv/health` is a 404. Another method gets 405, except `OPTIONS` with `--cors`, which the CORS layer answers first. It says the process answers HTTP, not that the served folder is readable.
 - **info**: `rootName` is the root folder's name, or its full path when it has none. `auth` is true when at least one user is defined.
   `file` is `null` when serving a folder. When serving a single file it is that file's Entry, with `path` set to `/<name>`, and `rootName` is the served name (the link's name for a symlink).
   `thumbs` is false with `--no-thumbs`. `readme` is false with `--no-readme`. `ffmpeg` is true when ffmpeg was found on PATH.

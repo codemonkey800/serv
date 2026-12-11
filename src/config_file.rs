@@ -100,6 +100,7 @@ keys! {
     proxy: String,
     spa: Flexible,
     path_prefix: PathPrefix,
+    random_route: bool,
     username: String,
     password: Secret,
     auth: Secrets,

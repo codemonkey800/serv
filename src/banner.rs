@@ -165,6 +165,13 @@ pub fn render(config: &Config, root: &Path, urls: &Urls, qr: bool) -> String {
             let _ = writeln!(out, "  Socket:   {}", path.display());
         }
     }
+    if config.random_route {
+        let _ = writeln!(
+            out,
+            "  Route:    {} (random, new on every start)",
+            prefix.join("/")
+        );
+    }
     if single && let Some(base) = urls.lan.first().or(urls.local.first()) {
         let name = crate::safe_path::served_name(&config.root, root);
         let path = format!("/{}?view", crate::media::encode_path(&name));

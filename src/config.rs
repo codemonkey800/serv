@@ -73,6 +73,9 @@ pub struct Config {
     pub proxy: Option<String>,
     /// `--path-prefix`: the URL prefix serv is mounted under; empty means none.
     pub path_prefix: PathPrefix,
+    /// `--random-route`: [`run`](crate::run) adds a random segment under `path_prefix` at
+    /// startup. `serve` and `serve_all` serve `path_prefix` as it is.
+    pub random_route: bool,
     /// `--spa`: root-relative fallback file.
     pub spa: Option<String>,
     pub username: Option<String>,
@@ -202,6 +205,7 @@ impl Config {
             log_ip: cli.log_ip,
             proxy: cli.proxy,
             path_prefix: cli.path_prefix.unwrap_or_default(),
+            random_route: cli.random_route,
             spa: optional_value(cli.spa, "index.html"),
             username: cli.username,
             password: cli.password,
@@ -259,6 +263,7 @@ impl Config {
             log_ip: false,
             proxy: None,
             path_prefix: PathPrefix::default(),
+            random_route: false,
             spa: None,
             username: None,
             password: None,
@@ -293,6 +298,21 @@ impl Config {
             search_stale_after: Duration::from_secs(10),
             size_deadline: Duration::from_secs(2),
         }
+    }
+
+    /// Refuses `--random-route` with `--silent`: the banner is the only place the route is shown.
+    /// [`run`](crate::run) calls this before it adds the random segment; `serve` and `serve_all`
+    /// ignore `random_route`, so they don't need it.
+    pub fn check_random_route(&self) -> Result<()> {
+        if self.random_route && self.silent {
+            let route = self.named("random_route", "--random-route");
+            let silent = self.named("silent", "--silent");
+            bail!(
+                "{route} can't be used with {silent}: the banner is the only place the route \
+                 is shown, so nobody could reach the server. Drop one of them"
+            );
+        }
+        Ok(())
     }
 
     /// Checks flag combinations that can't work or aren't safe.

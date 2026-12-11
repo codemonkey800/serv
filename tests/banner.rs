@@ -483,6 +483,65 @@ fn render_qr_is_an_ipv6_url_when_that_is_all_there_is() {
     assert!(out.contains(&qr), "{out}");
 }
 
+const ROUTE: &str = "/files/0123456789abcdef0123456789abcdef";
+
+fn random_routed() -> Config {
+    let mut c = cfg();
+    c.path_prefix = PathPrefix::parse(ROUTE).unwrap();
+    c.random_route = true;
+    c
+}
+
+#[test]
+fn render_with_a_random_route_shows_it() {
+    let c = random_routed();
+    let urls = urls_for(&c, 8080, &LAN);
+    let out = render(&c, Path::new("/srv/site"), &urls, true);
+    assert!(
+        out.contains(&format!("Local:    http://127.0.0.1:8080{ROUTE}/\n")),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!("Network:  http://192.168.1.5:8080{ROUTE}/\n")),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!(
+            "  Route:    {ROUTE}/ (random, new on every start)\n"
+        )),
+        "{out}"
+    );
+    let qr = qr_code(&format!("http://192.168.1.5:8080{ROUTE}/")).unwrap();
+    assert!(out.contains(&qr), "{out}");
+}
+
+#[test]
+fn render_without_a_random_route_has_no_route_line() {
+    let c = prefixed();
+    let urls = urls_for(&c, 8080, &LAN);
+    let out = render(&c, Path::new("/srv/site"), &urls, false);
+    assert!(!out.contains("Route:"), "{out}");
+}
+
+#[test]
+fn render_socket_only_with_a_random_route_still_shows_it() {
+    let mut c = socket_cfg(vec![unix("/run/serv/serv.sock")]);
+    c.path_prefix = PathPrefix::parse(ROUTE).unwrap();
+    c.random_route = true;
+    let u = urls_for(&c, 8080, &LAN);
+    let out = render(&c, Path::new("/r"), &u, false);
+    assert!(
+        !out.contains("Local:") && !out.contains("Network:"),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!(
+            "  Route:    {ROUTE}/ (random, new on every start)\n"
+        )),
+        "{out}"
+    );
+}
+
 fn unix(path: &str) -> BindAddr {
     BindAddr::Unix(PathBuf::from(path))
 }
