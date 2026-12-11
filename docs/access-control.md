@@ -100,6 +100,7 @@ A rule can't grant what a global flag turns off.
 | `--hide` | Hidden names stay refused and unlisted. |
 | `-d false` | Listing, search, size and folder download stay off. `read` still serves files. |
 | `--max-upload` | Applies to every upload. |
+| `--upload-mode` | Applies to every uploaded file. There is no per-folder mode. |
 | `--follow-external-symlinks` | Still decides whether links leaving the root are served at all. |
 
 ## Signing in

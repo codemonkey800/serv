@@ -300,6 +300,11 @@ At startup, `--write` or any `--allow-*` flag, with or without a folder, on a no
     doesn't fit, this arrives before the body is read, while a longer number can still give it
     after the body is read. If `name` and its first 9999 numbered names are all taken,
     the answer is 409 `conflict` (`too many copies of that name`).
+  - **File mode.** With `--upload-mode`, the file gets that mode before it moves into place, so it
+    never appears under its final name with another mode. It applies to every `onConflict` value:
+    a numbered copy gets it, and so does a file that replaces another. Folders created from
+    `name`, and by `mkdir`, follow the umask. Without the flag the umask decides. If the mode
+    can't be set, the answer is 500 `internal` and nothing is created.
 - **mkdir**: `name` is a single segment. An existing name gives 409.
 - **rename**: within the same folder, never replacing anything: an existing `newName` gives
   409. A case-only rename works on case-insensitive filesystems.
