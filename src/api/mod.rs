@@ -87,7 +87,9 @@ pub(crate) fn denied(op: Op, folder: &str) -> Response {
 
 /// A 200 JSON response. Every serv JSON body goes through here: `<`, `>` and `&` inside
 /// strings are written as `\u003c`, `\u003e` and `\u0026`, and `nosniff` is set, so a file
-/// name like `<script>` can never be read as HTML.
+/// name like `<script>` can never be read as HTML. `Cache-Control: no-store` is set too, so a
+/// listing is never stale after a write and a custom `--header 'Cache-Control: ...'` (which
+/// only fills a gap) never reaches a JSON response.
 pub fn json_ok<T: Serialize + ?Sized>(value: &T) -> Response {
     match json_vec(value, 256) {
         Ok(buf) => json_bytes(buf),
@@ -135,6 +137,7 @@ pub(crate) fn json_bytes(buf: Vec<u8>) -> Response {
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     res
 }
 

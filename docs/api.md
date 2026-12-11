@@ -28,6 +28,8 @@ field is listed here. All internal routes live under `/__serv/`; every other pat
 - **JSON** responses use `Content-Type: application/json` and `X-Content-Type-Options:
   nosniff`. Inside strings, `<`, `>` and `&` are written as `\u003c`, `\u003e` and
   `\u0026`, so a file name can never be read as HTML. Any JSON parser reads them back.
+  They also carry `Cache-Control: no-store`, errors included, so a listing is never stale
+  after a write and a custom `--header 'Cache-Control: ...'` never reaches them.
 - **Basic auth**: with any user defined (`--auth`, or `--username` and `--password`), every
   route except `/__serv/health` needs the credentials of one of them. Every user has the
   same access. Without credentials, or with wrong ones, a request gets 401 `unauthorized`

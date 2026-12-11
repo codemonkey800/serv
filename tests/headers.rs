@@ -250,6 +250,42 @@ async fn a_custom_header_never_replaces_one_serv_sets() {
 }
 
 #[tokio::test]
+async fn the_json_api_keeps_no_store_with_a_custom_cache_control() {
+    let s = spawn_with(&["Cache-Control: public, max-age=3600"]).await;
+    s.write("a.txt", b"x");
+
+    for uri in [
+        "/__serv/api/list?path=/",
+        "/__serv/api/search?q=a",
+        "/__serv/api/info",
+        "/__serv/api/size?path=/",
+        // Errors: a missing folder, a bad request and an unknown API route.
+        "/__serv/api/list?path=/missing/",
+        "/__serv/api/list",
+        "/__serv/api/nope",
+    ] {
+        let res = s.get(uri).await;
+        assert_eq!(values(&res, "cache-control"), ["no-store"], "{uri}");
+    }
+    let res = s.get("/__serv/api/list?path=/missing/").await;
+    assert!(res.status().is_client_error());
+
+    // The JSON listing of a folder URL is the same response.
+    let res = s
+        .client
+        .get(s.at("/"))
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(values(&res, "cache-control"), ["no-store"]);
+
+    // Files still take the custom value where serv sets none, and keep serv's where it does.
+    let res = s.get("/a.txt").await;
+    assert_eq!(values(&res, "cache-control"), ["no-cache"]);
+}
+
+#[tokio::test]
 async fn the_same_name_twice_sends_both_values_in_order() {
     let s = spawn_with(&["X-Multi: a", "x-multi: b"]).await;
     s.write("a.txt", b"x");
