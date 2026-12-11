@@ -51,6 +51,9 @@ pub fn shell(s: &AppState) -> Response {
     if s.root.file.is_some() {
         mark_single_file(&mut html);
     }
+    if !s.config.sort.is_default() {
+        set_default_sort(&mut html, &s.config.sort.to_string());
+    }
     if let Some(title) = &s.config.title {
         set_title(&mut html, title);
     }
@@ -112,10 +115,28 @@ pub fn render_shell(html: &str, prefix: &PathPrefix) -> String {
 /// The `name` of the meta tag that tells the UI it is serving one file.
 const SINGLE_FILE_META: &str = "serv-single-file";
 
+/// The `name` of the meta tag that carries the default sort, such as `date desc`.
+const SORT_META: &str = "serv-sort";
+
 /// Adds `<meta name="serv-single-file" content="1" />` right after the path-prefix tag that
 /// `render_shell` wrote, so the UI knows synchronously that it is a viewer for one file. The
 /// value is a constant, so nothing needs escaping. A page without the prefix tag is left alone.
 fn mark_single_file(html: &mut String) {
+    insert_meta_after_prefix(html, SINGLE_FILE_META, "1");
+}
+
+/// Adds `<meta name="serv-sort" content="{sort}" />` right after the path-prefix tag, so the UI
+/// knows the default sort before first paint. `sort` is a `Sort`'s `Display` text (a key and an
+/// order from fixed word lists), so nothing needs escaping. A page without the prefix tag is
+/// left alone.
+fn set_default_sort(html: &mut String, sort: &str) {
+    insert_meta_after_prefix(html, SORT_META, sort);
+}
+
+/// Inserts `<meta name="{name}" content="{content}" />` on its own line right after the
+/// path-prefix tag. `content` must not need escaping. A page without the prefix tag is left
+/// alone.
+fn insert_meta_after_prefix(html: &mut String, name: &str, content: &str) {
     let anchor = format!("<meta name=\"{PREFIX_META}\"");
     let Some(start) = html.find(&anchor) else {
         return;
@@ -126,7 +147,7 @@ fn mark_single_file(html: &mut String) {
     let at = start + end + "/>".len();
     html.insert_str(
         at,
-        &format!("\n    <meta name=\"{SINGLE_FILE_META}\" content=\"1\" />"),
+        &format!("\n    <meta name=\"{name}\" content=\"{content}\" />"),
     );
 }
 
@@ -267,6 +288,41 @@ mod tests {
 
     fn prefix(s: &str) -> PathPrefix {
         PathPrefix::parse(s).unwrap()
+    }
+
+    #[test]
+    fn default_sort_tag_lands_after_the_prefix_tag_and_before_the_first_script() {
+        let mut out = render_shell(BUILT, &prefix("/files"));
+        set_default_sort(&mut out, "date desc");
+        let prefix_tag = out.find("<meta name=\"serv-path-prefix\"").unwrap();
+        let sort_tag = out
+            .find("<meta name=\"serv-sort\" content=\"date desc\" />")
+            .expect(&out);
+        assert!(prefix_tag < sort_tag, "{out}");
+        assert!(sort_tag < out.find("<script").unwrap(), "{out}");
+        assert_eq!(out.matches("serv-sort").count(), 1);
+    }
+
+    #[test]
+    fn default_sort_tag_skips_a_page_without_the_prefix_tag() {
+        let mut out = BUILT.to_string();
+        set_default_sort(&mut out, "size asc");
+        assert_eq!(out, BUILT);
+    }
+
+    #[test]
+    fn default_sort_tag_coexists_with_the_single_file_tag() {
+        let mut out = render_shell(BUILT, &PathPrefix::default());
+        mark_single_file(&mut out);
+        set_default_sort(&mut out, "kind desc");
+        for tag in [
+            "<meta name=\"serv-path-prefix\" content=\"\" />",
+            "<meta name=\"serv-single-file\" content=\"1\" />",
+            "<meta name=\"serv-sort\" content=\"kind desc\" />",
+        ] {
+            assert_eq!(out.matches(tag).count(), 1, "{tag} in {out}");
+        }
+        assert!(out.find("serv-sort").unwrap() < out.find("<script").unwrap());
     }
 
     #[test]
