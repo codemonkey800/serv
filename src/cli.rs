@@ -90,6 +90,13 @@ pub struct Cli {
     #[arg(long, value_name = "HEADERS", env = "SERV_CORS", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     pub cors: Option<String>,
 
+    /// Add a header to every response, like `--header 'X-Frame-Options: DENY'`. Repeat it for more.
+    ///
+    /// A header serv or a `-P` upstream already set on a response is never replaced. The same name
+    /// given twice sends both values. `SERV_HEADER` takes one `Name: value` per line.
+    #[arg(long, value_name = "NAME: VALUE", env = "SERV_HEADER")]
+    pub header: Vec<String>,
+
     /// Open the browser after starting, optionally at a path given as `-o=/path` or `-o /path`.
     ///
     /// A space-separated value counts only when it starts with `/`, so `serv -o dist` serves `dist`.
@@ -333,10 +340,14 @@ impl Cli {
         }
         let explicit = explicit_ids(&matches);
         let auth_from_env = matches.value_source("auth") == Some(ValueSource::EnvVariable);
+        let header_from_env = matches.value_source("header") == Some(ValueSource::EnvVariable);
         let mut cli = <Cli as FromArgMatches>::from_arg_matches_mut(&mut matches)
             .map_err(|e| e.format(&mut Cli::command()))?;
         if auth_from_env {
-            cli.auth = split_env_auth(&cli.auth);
+            cli.auth = split_env_lines(&cli.auth);
+        }
+        if header_from_env {
+            cli.header = split_env_lines(&cli.header);
         }
         if cli.hash_password.is_some() {
             return Ok(cli);
@@ -381,8 +392,9 @@ fn explicit_ids(matches: &ArgMatches) -> HashSet<String> {
 }
 
 /// `SERV_AUTH` holds one `USER:PASS` per line (`\n` or `\r\n`), so several users fit in one
-/// variable. Blank lines are dropped. A password can't hold a line break this way; use `--auth`.
-fn split_env_auth(values: &[String]) -> Vec<String> {
+/// variable, and `SERV_HEADER` holds one `Name: value` per line. Blank lines are dropped. A
+/// password can't hold a line break this way; use `--auth`.
+fn split_env_lines(values: &[String]) -> Vec<String> {
     values
         .iter()
         .flat_map(|v| v.lines())

@@ -1,0 +1,330 @@
+//! `--header`: every response carries the custom headers, and one never replaces a header the
+//! response already has.
+
+mod common;
+
+use axum::Router;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
+use reqwest::Method;
+use serv::config::Config;
+
+use common::{TestServer, spawn};
+
+fn headers(c: &mut Config, list: &[&str]) {
+    c.header = list.iter().map(|h| h.to_string()).collect();
+}
+
+async fn spawn_with(list: &'static [&'static str]) -> TestServer {
+    spawn(move |c| headers(c, list)).await
+}
+
+fn values(res: &reqwest::Response, name: &str) -> Vec<String> {
+    res.headers()
+        .get_all(name)
+        .iter()
+        .map(|v| v.to_str().unwrap().to_owned())
+        .collect()
+}
+
+#[track_caller]
+fn has_test_header(res: &reqwest::Response, what: &str) {
+    assert_eq!(values(res, "x-test"), ["1"], "{what}: {:?}", res.headers());
+}
+
+#[tokio::test]
+async fn files_and_their_variants_carry_the_header() {
+    let s = spawn_with(&["X-Test: 1"]).await;
+    s.write("a.txt", b"0123456789");
+
+    let res = s.get("/a.txt").await;
+    assert_eq!(res.status(), 200);
+    has_test_header(&res, "file");
+    let etag = res.headers()["etag"].to_str().unwrap().to_owned();
+
+    let res = s.client.head(s.at("/a.txt")).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    has_test_header(&res, "HEAD");
+
+    let res = s
+        .client
+        .get(s.at("/a.txt"))
+        .header("Range", "bytes=0-3")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 206);
+    has_test_header(&res, "range");
+
+    let res = s
+        .client
+        .get(s.at("/a.txt"))
+        .header("If-None-Match", etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 304);
+    has_test_header(&res, "304");
+}
+
+#[tokio::test]
+async fn the_ui_the_api_and_the_health_check_carry_the_header() {
+    let s = spawn_with(&["X-Test: 1"]).await;
+    s.mkdir("sub");
+
+    let res = s
+        .client
+        .get(s.at("/sub/"))
+        .header("Accept", "text/html")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    has_test_header(&res, "UI shell");
+
+    let res = s.get("/__serv/api/list?path=/").await;
+    assert_eq!(res.status(), 200);
+    has_test_header(&res, "JSON API");
+
+    let res = s.get("/__serv/assets/index.html").await;
+    assert_eq!(res.status(), 200);
+    has_test_header(&res, "UI asset");
+
+    let res = s.get("/__serv/health").await;
+    assert_eq!(res.status(), 200);
+    has_test_header(&res, "health");
+}
+
+#[tokio::test]
+async fn robots_txt_carries_the_header() {
+    let s = spawn(|c| {
+        headers(c, &["X-Test: 1"]);
+        c.robots = Some(serv::config::DEFAULT_ROBOTS.into());
+    })
+    .await;
+    let res = s.get("/robots.txt").await;
+    assert_eq!(res.status(), 200);
+    has_test_header(&res, "robots.txt");
+}
+
+#[tokio::test]
+async fn errors_and_redirects_carry_the_header() {
+    let s = spawn_with(&["X-Test: 1"]).await;
+    s.mkdir("sub");
+    s.write("a.txt", b"x");
+
+    let res = s.get("/missing.txt").await;
+    assert_eq!(res.status(), 404);
+    has_test_header(&res, "404");
+
+    let res = s.get("/__serv/assets/nope.js").await;
+    assert_eq!(res.status(), 404);
+    has_test_header(&res, "asset 404");
+
+    let res = s.get("/sub").await;
+    assert_eq!(res.status(), 301);
+    has_test_header(&res, "301");
+
+    let res = s.client.post(s.at("/a.txt")).send().await.unwrap();
+    assert_eq!(res.status(), 405);
+    has_test_header(&res, "405");
+
+    let res = s
+        .client
+        .post(s.at("/__serv/api/fs/mkdir"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 403);
+    has_test_header(&res, "403");
+}
+
+#[tokio::test]
+async fn the_401_carries_the_header_and_keeps_one_challenge() {
+    let s = spawn(|c| {
+        headers(c, &["X-Test: 1"]);
+        c.auth = vec!["u:p".into()];
+    })
+    .await;
+    let res = s.get("/").await;
+    assert_eq!(res.status(), 401);
+    has_test_header(&res, "401");
+    assert_eq!(values(&res, "www-authenticate").len(), 1);
+
+    let res = s
+        .client
+        .get(s.at("/"))
+        .basic_auth("u", Some("p"))
+        .send()
+        .await;
+    let res = res.unwrap();
+    assert_eq!(res.status(), 200);
+    has_test_header(&res, "signed in");
+}
+
+#[tokio::test]
+async fn a_custom_www_authenticate_leaves_the_401_alone() {
+    let s = spawn(|c| {
+        headers(c, &["WWW-Authenticate: Bearer"]);
+        c.auth = vec!["u:p".into()];
+    })
+    .await;
+    let res = s.get("/").await;
+    assert_eq!(res.status(), 401);
+    let challenge = values(&res, "www-authenticate");
+    assert_eq!(challenge.len(), 1, "{challenge:?}");
+    assert!(challenge[0].starts_with("Basic"), "{challenge:?}");
+
+    let res = s
+        .client
+        .get(s.at("/"))
+        .basic_auth("u", Some("p"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(values(&res, "www-authenticate"), ["Bearer"]);
+}
+
+#[tokio::test]
+async fn a_path_prefix_404_and_301_carry_the_header() {
+    let s = spawn(|c| {
+        headers(c, &["X-Test: 1"]);
+        c.path_prefix = serv::prefix::PathPrefix::parse("/files").unwrap();
+    })
+    .await;
+    let res = s.get("/elsewhere").await;
+    assert_eq!(res.status(), 404);
+    has_test_header(&res, "outside the prefix");
+
+    let res = s.get("/files").await;
+    assert_eq!(res.status(), 301);
+    has_test_header(&res, "bare prefix");
+}
+
+#[tokio::test]
+async fn a_custom_header_never_replaces_one_serv_sets() {
+    let s = spawn(|c| {
+        headers(
+            c,
+            &[
+                "Cache-Control: max-age=1",
+                "X-Content-Type-Options: other",
+                "Content-Security-Policy: default-src *",
+                "Access-Control-Allow-Origin: https://example.com",
+            ],
+        );
+        c.cors = Some(Vec::new());
+    })
+    .await;
+    s.write("a.txt", b"x");
+    s.mkdir("sub");
+
+    let res = s.get("/a.txt").await;
+    assert_eq!(values(&res, "cache-control"), ["no-cache"]);
+    assert_eq!(values(&res, "x-content-type-options"), ["nosniff"]);
+    assert_eq!(values(&res, "access-control-allow-origin"), ["*"]);
+    // serv sets no policy on a plain file, so the custom one lands.
+    assert_eq!(values(&res, "content-security-policy"), ["default-src *"]);
+
+    let res = s
+        .client
+        .get(s.at("/sub/"))
+        .header("Accept", "text/html")
+        .header("Origin", "https://other.example")
+        .send()
+        .await
+        .unwrap();
+    let csp = values(&res, "content-security-policy");
+    assert_eq!(csp.len(), 1, "{csp:?}");
+    assert_ne!(csp[0], "default-src *");
+    assert_eq!(values(&res, "cache-control"), ["no-cache"]);
+
+    let res = s.get("/__serv/api/list?path=/").await;
+    assert_eq!(values(&res, "x-content-type-options"), ["nosniff"]);
+
+    // A 301 comes from the router with no `Cache-Control`, so the custom one lands.
+    let res = s.get("/sub").await;
+    assert_eq!(res.status(), 301);
+    assert_eq!(values(&res, "cache-control"), ["max-age=1"]);
+}
+
+#[tokio::test]
+async fn the_same_name_twice_sends_both_values_in_order() {
+    let s = spawn_with(&["X-Multi: a", "x-multi: b"]).await;
+    s.write("a.txt", b"x");
+    for path in ["/a.txt", "/missing"] {
+        let res = s.get(path).await;
+        assert_eq!(values(&res, "x-multi"), ["a", "b"], "{path}");
+    }
+}
+
+#[tokio::test]
+async fn compression_still_works() {
+    let s = spawn_with(&["X-Test: 1"]).await;
+    s.write("big.txt", "hello hello hello ".repeat(500).as_bytes());
+    let res = s
+        .client
+        .get(s.at("/big.txt"))
+        .header("Accept-Encoding", "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(values(&res, "content-encoding"), ["gzip"]);
+    has_test_header(&res, "compressed");
+}
+
+async fn upstream() -> String {
+    async fn reply() -> impl IntoResponse {
+        let mut h = HeaderMap::new();
+        h.insert("x-upstream", "yes".parse().unwrap());
+        (StatusCode::OK, h, "from upstream")
+    }
+    let app = Router::new().fallback(reply);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn a_proxied_response_keeps_the_upstreams_headers() {
+    let url = upstream().await;
+    let s = spawn(move |c| {
+        headers(c, &["X-Upstream: custom", "X-Test: 1"]);
+        c.proxy = Some(url);
+    })
+    .await;
+    let res = s.get("/anything").await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(values(&res, "x-upstream"), ["yes"]);
+    has_test_header(&res, "proxied");
+}
+
+#[tokio::test]
+async fn webdav_options_keeps_its_dav_header() {
+    let s = spawn(|c| {
+        headers(c, &["X-Test: 1"]);
+        c.webdav = true;
+    })
+    .await;
+    let res = s
+        .client
+        .request(Method::OPTIONS, s.at("/dav/"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    has_test_header(&res, "OPTIONS /dav/");
+    assert_eq!(values(&res, "dav"), ["1"]);
+}
+
+#[tokio::test]
+async fn no_header_adds_nothing() {
+    let s = spawn(|_| {}).await;
+    let res = s.get("/__serv/health").await;
+    assert!(!res.headers().contains_key("x-test"));
+}

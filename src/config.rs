@@ -10,6 +10,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use crate::access::{Access, Op, Ops, Password, User, Users, check_name, parse_dir};
 use crate::bind::{self, BindAddr};
 use crate::cli::Cli;
+use crate::layers::headers::{self, ResponseHeaders};
 use crate::names::{Excluded, NameFilter, Pattern};
 use crate::prefix::PathPrefix;
 use crate::safe_path::{Root, rule_folder};
@@ -65,6 +66,8 @@ pub struct Config {
     pub silent: bool,
     /// `--cors`: `None` = off, `Some(extra allowed headers)` = on.
     pub cors: Option<Vec<String>>,
+    /// Raw `--header NAME: VALUE` values, in order. Use [`Config::headers`].
+    pub header: Vec<String>,
     /// `-o`: path to open in the browser after start.
     pub open: Option<String>,
     /// `-c`: `None` = no-cache + ETag, `Some(-1)` = no-store, `Some(n)` = max-age=n.
@@ -230,6 +233,7 @@ impl Config {
             ext,
             silent: cli.silent,
             cors,
+            header: cli.header,
             open: optional_value(cli.open, "/"),
             cache: cli.cache,
             utc: cli.utc,
@@ -290,6 +294,7 @@ impl Config {
             ext: "html".into(),
             silent: true,
             cors: None,
+            header: Vec::new(),
             open: None,
             cache: None,
             utc: false,
@@ -408,6 +413,7 @@ impl Config {
         }
         self.names()?;
         self.check_title()?;
+        self.headers()?;
         let open_addrs: Vec<String> = self
             .address
             .iter()
@@ -712,6 +718,20 @@ impl Config {
     pub fn names(&self) -> Result<NameFilter> {
         NameFilter::new(self.dotfiles, &self.hide)
             .map_err(|e| anyhow!("{}: {e}", self.named("hide", "--hide")))
+    }
+
+    /// The `--header` values, checked. Errors say which value is wrong and where it came from.
+    pub fn headers(&self) -> Result<ResponseHeaders> {
+        let mut pairs = Vec::with_capacity(self.header.len());
+        for (i, spec) in self.header.iter().enumerate() {
+            let source = if self.file_keys.contains(&"header") {
+                format!("`header` value {} in {}", i + 1, self.config_file_name())
+            } else {
+                format!("--header value {}", i + 1)
+            };
+            pairs.push(headers::parse(spec).map_err(|e| anyhow!("{source}: {e}"))?);
+        }
+        Ok(ResponseHeaders::new(pairs))
     }
 
     pub fn scheme(&self) -> &'static str {

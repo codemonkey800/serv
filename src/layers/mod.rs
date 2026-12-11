@@ -16,6 +16,9 @@
 //! `Authorization` header is removed before the request goes inward, so serv's credentials
 //! never reach a `-P` proxy upstream. The one exception is `/__serv/health`, matched by exact
 //! path: it is answered without credentials and its `Authorization` header is ignored.
+//!
+//! With `--header`, one more layer, [`headers`], sits outside all of the above, so the 401 and
+//! the prefix layer's 404 and 301 carry the custom headers too. It isn't installed without them.
 
 pub mod headers;
 
@@ -186,6 +189,9 @@ pub fn apply(router: Router, s: &AppState) -> Router {
             }
         }));
     }
+
+    // Outermost, so the auth layer's 401 and the prefix layer's 404 and 301 get the headers too.
+    router = headers::layer(router, &s.headers);
 
     router
 }

@@ -94,6 +94,7 @@ keys! {
     ext: String,
     silent: bool,
     cors: Flexible,
+    header: Vec<String>,
     open: Flexible,
     cache: i64,
     utc: bool,
@@ -316,6 +317,7 @@ impl Rebase for Secret {}
 impl Rebase for Secrets {}
 impl Rebase for Patterns {}
 impl Rebase for UploadMode {}
+impl Rebase for Vec<String> {}
 
 /// An optional-value flag's key: `true` (the bare flag), `false` or a string.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -118,6 +118,7 @@ fn every_key_works_under_its_kebab_case_name() {
         ("ext", "\"htm\""),
         ("silent", "true"),
         ("cors", "\"X-One,X-Two\""),
+        ("header", "[\"X-A: 1\", \"X-B: 2\"]"),
         ("open", "\"/docs\""),
         ("cache", "-1"),
         ("utc", "true"),
@@ -173,6 +174,7 @@ fn every_key_works_under_its_kebab_case_name() {
     assert_eq!(c.ext, "htm");
     assert!(c.silent);
     assert_eq!(c.cors, Some(vec!["X-One".to_string(), "X-Two".to_string()]));
+    assert_eq!(c.header, ["X-A: 1", "X-B: 2"]);
     assert_eq!(c.open.as_deref(), Some("/docs"));
     assert_eq!(c.cache, Some(-1));
     assert!(c.utc && c.log_ip);
@@ -241,6 +243,34 @@ fn upload_mode_takes_a_string_and_the_flag_overrides_it() {
     let (_dir, res) = with_config("upload-mode = \"999\"\n", &[], &[]);
     let msg = res.unwrap_err().to_string();
     assert!(msg.contains("serv.toml:1:"), "{msg}");
+}
+
+#[test]
+fn header_is_a_list_and_the_flag_or_the_variable_replaces_it() {
+    let text = "header = [\"X-A: 1\", \"X-B: 2\"]\n";
+    assert_eq!(load_ok(text, &[], &[]).header, ["X-A: 1", "X-B: 2"]);
+    let c = load_ok(text, &["--header", "X-C: 3"], &[]);
+    assert_eq!(c.header, ["X-C: 3"]);
+    let c = load_ok(text, &[], &[("SERV_HEADER", "X-D: 4\nX-E: 5")]);
+    assert_eq!(c.header, ["X-D: 4", "X-E: 5"]);
+
+    let (_dir, res) = with_config("header = \"X-A: 1\"\n", &[], &[]);
+    let e = res.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidValue);
+    let msg = e.to_string();
+    assert!(msg.contains("serv.toml:1:"), "{msg}");
+}
+
+#[test]
+fn a_file_header_error_names_the_key_and_the_file() {
+    let (_d, res) = with_config("header = [\"X-A: 1\", \"nocolon\"]\n", &[], &[]);
+    let msg = res.unwrap().validate().expect_err("bad header").to_string();
+    assert!(msg.contains("`header` value 2 in serv.toml"), "{msg}");
+    assert!(!msg.contains("--header"), "{msg}");
+
+    // A flag replaces the file's list, so the file's mistake is gone.
+    let (_d, res) = with_config("header = [\"nocolon\"]\n", &["--header", "X-A: 1"], &[]);
+    res.unwrap().validate().unwrap();
 }
 
 #[test]
