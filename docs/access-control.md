@@ -100,6 +100,7 @@ A rule can't grant what a global flag turns off.
 | `--hide` | Hidden names stay refused and unlisted. |
 | `-d false` | Listing, search, size and folder download stay off. `read` still serves files. |
 | `--max-upload` | Applies to every upload. |
+| `--upload-mode` | Applies to every uploaded file. There is no per-folder mode. |
 | `--follow-external-symlinks` | Still decides whether links leaving the root are served at all. |
 
 ## Signing in
@@ -221,7 +222,8 @@ A request is checked twice: once against the path as asked, and once against whe
 | Feature | Needs |
 | --- | --- |
 | Move between rules ([#17](https://github.com/codemonkey800/serv/issues/17)) | Built with `rename` at both ends: see `fs/move` under [today's routes](#todays-routes). The copy-and-delete rule [below](#operations-that-span-rules) is still proposed, for when rules can differ in `read`. |
-| `curl -T` ([#22](https://github.com/codemonkey800/serv/issues/22)), resumable uploads ([#23](https://github.com/codemonkey800/serv/issues/23)), pastebin ([#19](https://github.com/codemonkey800/serv/issues/19)) | `upload`, plus `delete` to replace a file. |
+| Pastebin ([#19](https://github.com/codemonkey800/serv/issues/19)) | Built in the browser on `fs/upload` with `onConflict=rename`, so it needs `upload` only. It never replaces a file, so `delete` doesn't come into it. |
+| `curl -T` ([#22](https://github.com/codemonkey800/serv/issues/22)), resumable uploads ([#23](https://github.com/codemonkey800/serv/issues/23)) | `upload`, plus `delete` to replace a file. |
 | Edit in the browser ([#24](https://github.com/codemonkey800/serv/issues/24)) | New file: `upload`. Existing file: `read`, `upload` and `delete`. |
 | Tar download ([#37](https://github.com/codemonkey800/serv/issues/37)) | `read`. |
 | Read-only WebDAV ([#46](https://github.com/codemonkey800/serv/issues/46)) | `PROPFIND`, `GET`, `HEAD`: `read`, with the same listing filter. |

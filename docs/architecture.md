@@ -26,8 +26,8 @@ flowchart LR
 
 A request goes through these steps:
 
-1. **Middleware.** The request log, the path prefix, basic auth, CORS and compression wrap the router, in that order. The log prints the path as received. The prefix step comes before auth, so a request outside the prefix gets its 404 without being asked for credentials. The auth step is a gate, and sets who is asking (`Caller`). `/__serv/health` passes without credentials, by exact path. With no user defined everyone is anonymous. A valid `Authorization` makes the caller that user, and an invalid one is a 401 with the challenge, never anonymous access. With no `Authorization` header, a request passes as anonymous only when some rule grants `anyone` something, else it is a 401. Each route then checks the path itself (step 4). Under `/dav` with `--webdav` and a user defined, an anonymous request is always challenged.
-2. **Path prefix.** With `--path-prefix`, `prefix::mount` is the only place that strips it. It rewrites the request's path and query, so everything after it, including auth, CORS and the handlers, sees paths without the prefix. A request outside the prefix gets a 404 (a 301 for the bare prefix). Without the flag, the router is used as is.
+1. **Middleware.** The request log, the path prefix, basic auth, CORS and compression wrap the router, in that order. The log prints the path as received, so with `--random-route` the route is in the log. The prefix step comes before auth, so a request outside the prefix gets its 404 without being asked for credentials. The auth step is a gate, and sets who is asking (`Caller`). `/__serv/health` passes without credentials, by exact path. With no user defined everyone is anonymous. A valid `Authorization` makes the caller that user, and an invalid one is a 401 with the challenge, never anonymous access. With no `Authorization` header, a request passes as anonymous only when some rule grants `anyone` something, else it is a 401. Each route then checks the path itself (step 4). Under `/dav` with `--webdav` and a user defined, an anonymous request is always challenged. `--header` adds one more layer outside all the others, so the 401 and the prefix 404 and 301 get the headers too.
+2. **Path prefix.** With `--path-prefix`, `prefix::mount` is the only place that strips it. It rewrites the request's path and query, so everything after it, including auth, CORS and the handlers, sees paths without the prefix. A request outside the prefix gets a 404 (a 301 for the bare prefix). `--random-route` is the same mechanism: `run` adds one random segment to the prefix before the banner is printed (`PathPrefix::with_random_segment`, 16 bytes from the OS), and `strip` compares in constant time because the prefix can hold that secret. Without either flag, the router is used as is.
 3. **Routing.** Paths under `/__serv/` go to internal routes: the JSON API, thumbnails, zip entries, folder downloads, live reload and the UI's own assets. With `--webdav`, paths under `/dav/` go to the WebDAV handler. Every other path is a file request.
 4. **Path safety.** Every path from a URL, query string or request body goes through `safe_path`. It decodes the path once, rejects anything that escapes the root, and handles symlinks according to your flags. Dotfiles (with `--no-dotfiles`) and names matching `--hide` are refused there too. `safe_path` only confines a path to the root. It doesn't say who may read it: every read route then goes through `api::authz`, which checks `read` for the caller on the path as asked (before touching the disk) and again at the real location, so a link from a public folder into a private one doesn't open it. A refusal is a 401 for an anonymous caller when users exist, else a 403, and a missing path below a folder the caller can't read is refused rather than 404. A file opened in place of the one asked (`index.html`, the `-e` file, a `.br` or `.gz` sibling, the `--spa` file, `404.html`, a subtitle sidecar) gets its own check and is treated as missing when refused. The listing, search, size, folder download, WebDAV depth-1 and live reload filters use the same rules (`access::filter`) at the real location. The root is usually a folder, but it can be one file (`Root.file` holds the served name). Then `safe_path` accepts only `/` and `/<name>` and returns not found for every other path before touching the filesystem, so this one choke point confines every route to that file. The name filter is not applied to that name, because startup refuses a file that `--no-dotfiles` or `--hide` would hide. Each request also checks that the file's path still canonicalizes to itself, so a symlink swapped in after startup is not found rather than followed. Code that walks the root, such as search or folder downloads, walks a file and fails instead of listing the folder around it.
 5. **Response.** A file is streamed with Range, ETag and compression support, except that `?hash` answers with the file's SHA-256 instead of its bytes. A folder serves its `index.html` if it has one. Otherwise, and for any `?view` URL, serv returns the embedded UI shell. `?raw` and `?simple` on a folder return a listing rendered on the server (`files/plain.rs`) from the same `Listing` the JSON API returns.
@@ -38,6 +38,8 @@ The prefix rule: paths stay root-relative, and a URL the server writes goes thro
 **How the UI learns the prefix.** One binary serves any prefix, so nothing is fixed at build time. The bundle is built with a relative Vite base. When `ui.rs` sends the shell, it turns the `./` asset references into `{prefix}/__serv/assets/…` and adds `<meta name="serv-path-prefix" content="/files">` to `<head>`. (An inline script would be refused by the shell's CSP.) `web/src/app/prefix.ts` reads the tag once, and a missing or malformed one means no prefix. The router strips the prefix from `location.pathname` once, and every URL helper adds it back.
 
 The same way, the shell carries `<meta name="serv-single-file" content="1" />` only when serving one file. `web/src/app/single.ts` reads it once, so the UI starts as a viewer, without a flash of browser chrome or a `list` request. It gets the file's size and modification time from `info.file`. A route that isn't that file's viewer, such as a Markdown link to `docs/` or another file, shows a "serv is sharing only <name>" page with a link back, and hides the share and download buttons.
+
+With `--title`, `ui.rs` writes the text into the shell's `<title>`, and the header reads `info.title`, falling back to the page's `<title>` until info loads, so there is no flash.
 
 The heavier features keep work off the request path:
 
@@ -58,11 +60,11 @@ src/
   api/              /__serv/ route table and JSON handlers, the read check (authz.rs) and the sign-in URL (login.rs)
   files/            raw file responses: Range, ETag, MIME, precompressed siblings, plain listings
   access/           users, the caller of a request, the folder rules (flags and `[[access]]`), the read filter, and the operations a caller may do in each folder
-  prefix.rs         path prefix: parsing, stripping, URL building, mounting
+  prefix.rs         path prefix: parsing, stripping, URL building, mounting, and the random route segment
   safe_path.rs      path decoding and root containment
   names.rs          the name filter: `--no-dotfiles` and `--hide` patterns
   fallback.rs       SPA, proxy and 404 handling
-  layers/           middleware: log, the auth gate, CORS, compression, robots
+  layers/           middleware: log, the auth gate, CORS, compression, robots, custom headers
   search/           fuzzy search index and folder sizes
   thumbs/           thumbnail generation and disk cache
   dav/              read-only WebDAV: OPTIONS, PROPFIND, GET
@@ -77,7 +79,7 @@ web/src/
   search/           search palette
   viewer/           shared viewer chrome and prev/next navigation
   viewers/          one folder per viewer: image, video, pdf, markdown...
-  write/            uploads, dialogs and the upload queue
+  write/            uploads, pastes, dialogs and the upload queue
 tests/              Rust integration tests, one file per area
 docs/               API reference, design mockups and README images
 ```

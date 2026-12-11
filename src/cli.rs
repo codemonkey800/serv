@@ -25,6 +25,7 @@ use crate::bind::BindAddr;
 use crate::config_file::{self, LoadError};
 use crate::names::Pattern;
 use crate::prefix::PathPrefix;
+use crate::write::UploadMode;
 
 #[derive(Debug, Clone, Parser)]
 #[command(
@@ -89,6 +90,13 @@ pub struct Cli {
     #[arg(long, value_name = "HEADERS", env = "SERV_CORS", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     pub cors: Option<String>,
 
+    /// Add a header to every response, like `--header 'X-Frame-Options: DENY'`. Repeat it for more.
+    ///
+    /// A header serv or a `-P` upstream already set on a response is never replaced. The same name
+    /// given twice sends both values. `SERV_HEADER` takes one `Name: value` per line.
+    #[arg(long, value_name = "NAME: VALUE", env = "SERV_HEADER")]
+    pub header: Vec<String>,
+
     /// Open the browser after starting, optionally at a path given as `-o=/path` or `-o /path`.
     ///
     /// A space-separated value counts only when it starts with `/`, so `serv -o dist` serves `dist`.
@@ -125,6 +133,12 @@ pub struct Cli {
     /// that does not strip it. Requests outside the prefix get 404.
     #[arg(long, env = "SERV_PATH_PREFIX", value_name = "PREFIX", value_parser = PathPrefix::parse)]
     pub path_prefix: Option<PathPrefix>,
+
+    /// Serve everything under a random URL path that is new on every start, to share a link
+    /// that can't be guessed. The banner and QR code show it. It goes under --path-prefix.
+    /// It is not a login: use --auth for that.
+    #[arg(long, env = "SERV_RANDOM_ROUTE")]
+    pub random_route: bool,
 
     /// Basic auth username.
     #[arg(long, env = "SERV_USERNAME")]
@@ -233,6 +247,10 @@ pub struct Cli {
     #[arg(long, value_name = "SIZE", env = "SERV_MAX_UPLOAD")]
     pub max_upload: Option<String>,
 
+    /// File mode for uploaded files, as octal digits like 644. Unix only. Default: the umask decides.
+    #[arg(long, value_name = "OCTAL", env = "SERV_UPLOAD_MODE", value_parser = UploadMode::parse)]
+    pub upload_mode: Option<UploadMode>,
+
     /// Serve symlinks that point outside the root.
     #[arg(long, env = "SERV_FOLLOW_EXTERNAL_SYMLINKS")]
     pub follow_external_symlinks: bool,
@@ -248,6 +266,10 @@ pub struct Cli {
     /// Don't show a folder's README below its listing.
     #[arg(long, env = "SERV_NO_README")]
     pub no_readme: bool,
+
+    /// Label for the share, shown as the page title, in the browser's header and in the banner.
+    #[arg(long, value_name = "TEXT", env = "SERV_TITLE")]
+    pub title: Option<String>,
 
     /// Don't print a QR code in the banner.
     #[arg(long, env = "SERV_NO_QR")]
@@ -329,10 +351,14 @@ impl Cli {
         }
         let explicit = explicit_ids(&matches);
         let auth_from_env = matches.value_source("auth") == Some(ValueSource::EnvVariable);
+        let header_from_env = matches.value_source("header") == Some(ValueSource::EnvVariable);
         let mut cli = <Cli as FromArgMatches>::from_arg_matches_mut(&mut matches)
             .map_err(|e| e.format(&mut Cli::command()))?;
         if auth_from_env {
-            cli.auth = split_env_auth(&cli.auth);
+            cli.auth = split_env_lines(&cli.auth);
+        }
+        if header_from_env {
+            cli.header = split_env_lines(&cli.header);
         }
         if cli.hash_password.is_some() {
             return Ok(cli);
@@ -377,12 +403,13 @@ fn explicit_ids(matches: &ArgMatches) -> HashSet<String> {
 }
 
 /// `SERV_AUTH` holds one `USER:PASS` per line (`\n` or `\r\n`), so several users fit in one
-/// variable. Blank lines are dropped. A password can't hold a line break this way; use `--auth`.
-fn split_env_auth(values: &[String]) -> Vec<String> {
+/// variable, and `SERV_HEADER` holds one `Name: value` per line. Blank lines are dropped. A
+/// password can't hold a line break this way; use `--auth`.
+fn split_env_lines(values: &[String]) -> Vec<String> {
     values
         .iter()
         .flat_map(|v| v.lines())
-        .filter(|l| !l.is_empty())
+        .filter(|l| !l.trim().is_empty())
         .map(str::to_owned)
         .collect()
 }

@@ -118,6 +118,7 @@ fn every_key_works_under_its_kebab_case_name() {
         ("ext", "\"htm\""),
         ("silent", "true"),
         ("cors", "\"X-One,X-Two\""),
+        ("header", "[\"X-A: 1\", \"X-B: 2\"]"),
         ("open", "\"/docs\""),
         ("cache", "-1"),
         ("utc", "true"),
@@ -125,6 +126,7 @@ fn every_key_works_under_its_kebab_case_name() {
         ("proxy", "\"http://upstream.test\""),
         ("spa", "\"app.html\""),
         ("path_prefix", "\"/files\""),
+        ("random_route", "true"),
         ("username", "\"alice\""),
         ("password", "\"pw\""),
         ("auth", "[\"bob:pw\", \"carol:pw\"]"),
@@ -145,10 +147,12 @@ fn every_key_works_under_its_kebab_case_name() {
         ("webdav", "true"),
         ("unsafe_open_write", "true"),
         ("max_upload", "\"2G\""),
+        ("upload_mode", "\"640\""),
         ("follow_external_symlinks", "true"),
         ("cache_dir", "\"cache\""),
         ("no_thumbs", "true"),
         ("no_readme", "true"),
+        ("title", "\"Family photos\""),
         ("no_qr", "true"),
     ];
     let named: BTreeSet<&str> = values.iter().map(|(k, _)| *k).collect();
@@ -171,12 +175,14 @@ fn every_key_works_under_its_kebab_case_name() {
     assert_eq!(c.ext, "htm");
     assert!(c.silent);
     assert_eq!(c.cors, Some(vec!["X-One".to_string(), "X-Two".to_string()]));
+    assert_eq!(c.header, ["X-A: 1", "X-B: 2"]);
     assert_eq!(c.open.as_deref(), Some("/docs"));
     assert_eq!(c.cache, Some(-1));
     assert!(c.utc && c.log_ip);
     assert_eq!(c.proxy.as_deref(), Some("http://upstream.test"));
     assert_eq!(c.spa.as_deref(), Some("app.html"));
     assert_eq!(c.path_prefix.as_str(), "/files");
+    assert!(c.random_route);
     assert_eq!(c.username.as_deref(), Some("alice"));
     assert_eq!(c.password.as_deref(), Some("pw"));
     assert_eq!(c.auth, ["bob:pw", "carol:pw"]);
@@ -191,9 +197,11 @@ fn every_key_works_under_its_kebab_case_name() {
     assert!(c.allow_upload && c.allow_mkdir && c.allow_rename && c.allow_delete);
     assert!(c.anonymous && c.anonymous_dir.is_none());
     assert_eq!(c.max_upload.as_deref(), Some("2G"));
+    assert_eq!(c.upload_mode.map(|m| m.bits()), Some(0o640));
     assert!(c.follow_external_symlinks);
     assert_eq!(c.cache_dir, d.join("cache"));
     assert!(!c.thumbs && !c.readme && !c.qr);
+    assert_eq!(c.title.as_deref(), Some("Family photos"));
 }
 
 fn patterns(c: &Config) -> Vec<String> {
@@ -211,6 +219,60 @@ fn hide_takes_a_string_and_the_flag_overrides_it() {
     assert_eq!(e.kind(), ErrorKind::InvalidValue);
     let msg = e.to_string();
     assert!(msg.contains("serv.toml:1:"), "{msg}");
+}
+
+#[test]
+fn upload_mode_takes_a_string_and_the_flag_overrides_it() {
+    let bits = |c: Config| c.upload_mode.map(|m| m.bits());
+    let c = load_ok("upload-mode = \"644\"\n", &[], &[]);
+    assert_eq!(bits(c), Some(0o644));
+    let c = load_ok("upload-mode = \"644\"\n", &["--upload-mode", "600"], &[]);
+    assert_eq!(bits(c), Some(0o600));
+    let c = load_ok(
+        "upload-mode = \"644\"\n",
+        &[],
+        &[("SERV_UPLOAD_MODE", "640")],
+    );
+    assert_eq!(bits(c), Some(0o640));
+
+    let (_dir, res) = with_config("upload-mode = 644\n", &[], &[]);
+    let e = res.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidValue);
+    let msg = e.to_string();
+    assert!(msg.contains("serv.toml:1:"), "{msg}");
+    assert!(msg.contains("write the mode as a string"), "{msg}");
+
+    let (_dir, res) = with_config("upload-mode = \"999\"\n", &[], &[]);
+    let msg = res.unwrap_err().to_string();
+    assert!(msg.contains("serv.toml:1:"), "{msg}");
+}
+
+#[test]
+fn header_is_a_list_and_the_flag_or_the_variable_replaces_it() {
+    let text = "header = [\"X-A: 1\", \"X-B: 2\"]\n";
+    assert_eq!(load_ok(text, &[], &[]).header, ["X-A: 1", "X-B: 2"]);
+    let c = load_ok(text, &["--header", "X-C: 3"], &[]);
+    assert_eq!(c.header, ["X-C: 3"]);
+    let c = load_ok(text, &[], &[("SERV_HEADER", "X-D: 4\nX-E: 5")]);
+    assert_eq!(c.header, ["X-D: 4", "X-E: 5"]);
+
+    let (_dir, res) = with_config("header = \"X-A: 1\"\n", &[], &[]);
+    let e = res.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidValue);
+    let msg = e.to_string();
+    assert!(msg.contains("serv.toml:1:"), "{msg}");
+}
+
+#[test]
+fn a_file_header_error_names_the_key_and_the_file() {
+    let (_d, res) = with_config("header = [\"X-A: 1\", \"nocolon\"]\n", &[], &[]);
+    let msg = res.unwrap().validate().expect_err("bad header").to_string();
+    assert!(msg.contains("`header` value 2 in serv.toml"), "{msg}");
+    assert!(!msg.contains("--header"), "{msg}");
+
+    // A flag replaces the file's list, so the file's mistake is gone.
+    let (_d, res) = with_config("header = [\"nocolon\"]\n", &["--header", "X-A: 1"], &[]);
+    res.unwrap().validate().unwrap();
 }
 
 #[test]
@@ -296,6 +358,29 @@ fn flag_beats_env_beats_file() {
 
     let c = load_ok(text, &["/srv/flag"], &[("SERV_PATH", "/srv/env")]);
     assert_eq!(c.root, PathBuf::from("/srv/flag"));
+}
+
+#[test]
+fn title_key_and_its_precedence() {
+    assert_eq!(
+        load_ok("title = \"A\"\n", &[], &[]).title.as_deref(),
+        Some("A")
+    );
+    let c = load_ok("title = \"A\"\n", &["--title", "B"], &[]);
+    assert_eq!(c.title.as_deref(), Some("B"));
+    let c = load_ok("title = \"A\"\n", &[], &[("SERV_TITLE", "C")]);
+    assert_eq!(c.title.as_deref(), Some("C"));
+
+    let c = load_ok("title = \"\"\n", &[], &[]);
+    let e = c
+        .validate()
+        .expect_err("an empty title should fail")
+        .to_string();
+    assert!(e.contains("`title` in serv.toml"), "{e}");
+
+    let (_dir, res) = with_config("title = 5\n", &[], &[]);
+    let msg = res.unwrap_err().to_string();
+    assert!(msg.contains("serv.toml:1:"), "{msg}");
 }
 
 #[test]
@@ -643,6 +728,36 @@ fn write_on_all_interfaces_passes_validate_with_only_file_users() {
         &[],
     );
     assert!(c.validate().is_err());
+}
+
+#[test]
+fn random_route_key_and_its_overrides() {
+    let c = load_ok("random-route = true\n", &[], &[]);
+    assert!(c.random_route);
+    assert!(
+        c.path_prefix.is_empty(),
+        "the file holds the wish, not the route"
+    );
+    let c = load_ok(
+        "random-route = true\n",
+        &[],
+        &[("SERV_RANDOM_ROUTE", "false")],
+    );
+    assert!(!c.random_route);
+
+    let root = tempfile::tempdir().unwrap();
+    let c = load_ok(
+        "random-route = true\nsilent = true\n",
+        &[s(root.path())],
+        &[],
+    );
+    c.validate().unwrap();
+    let msg = c
+        .check_random_route()
+        .expect_err("random-route with silent")
+        .to_string();
+    assert!(msg.contains("`random-route` in serv.toml"), "{msg}");
+    assert!(msg.contains("`silent` in serv.toml"), "{msg}");
 }
 
 fn validate_config_in(root: &Path, file: &Path) -> anyhow::Result<()> {

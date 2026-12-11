@@ -60,6 +60,7 @@ a{color:inherit}
 .hdr-top{display:flex;align-items:center;gap:var(--s-3);flex-wrap:wrap;min-height:56px;padding:0 var(--s-4);border-bottom:1px solid var(--c-border)}
 .brand{display:flex;align-items:center;gap:var(--s-2);font-weight:var(--fw-medium);letter-spacing:var(--ls-display);font-size:var(--fs-lg);color:var(--c-text);text-decoration:none;padding-right:var(--s-3);margin-right:var(--s-1);border-right:1px solid var(--c-border);height:28px}
 .brand svg{width:24px;height:24px}
+.brand span{max-width:28ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .crumbs{display:flex;align-items:center;min-width:120px;flex:1;overflow:hidden;white-space:nowrap}
 .crumbs a{padding:4px 6px;border-radius:var(--r-sm);color:var(--c-text-2);font-size:var(--fs-sm);display:inline-flex;align-items:center;gap:6px;text-decoration:none;transition:background var(--dur-fast),color var(--dur-fast)}
 .crumbs a:hover{background:var(--c-hover);color:var(--c-text)}

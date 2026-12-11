@@ -185,6 +185,8 @@ Folders open in a browser with list and grid views. Grid view shows thumbnails f
 
 A folder's README (`README.md`, `README.markdown`, `README.mdx`, `README.txt` or `README`) shows below the listing. Markdown is rendered and sanitized like the Markdown viewer, relative links and images resolve against the folder, and the panel collapses (serv remembers the choice). Use `--no-readme` to turn it off.
 
+`--title 'Family photos'` labels the share. The text replaces `serv` as the page title and in the browser's header, the banner prints it as a `Title:` line, and the plain listing (`?raw`) puts it before `Index of /path`. It is a label only, so download names and the WebDAV name stay the folder's name. An empty title (or one with nothing visible, like only zero-width characters), or one with a line break, another control character or a text-direction control, stops serv with an error. An empty `SERV_TITLE` is ignored, like every variable.
+
 ![serv's file browser in list view with the dark theme, with the folder's README below the listing](docs/images/browser-list-dark.png)
 
 Clients without JavaScript get a plain listing. `?raw` on a folder URL gives a server-rendered page with ordinary links that lynx, w3m and `wget -r` can walk. A symlink's row ends in ` -> /target`, or ` (link)` when there is no target to show. `?simple` gives the names alone, one per line. Both follow the same rules as the browser: logins, `--no-dotfiles`, `--hide`, symlinks and `-d false`.
@@ -254,6 +256,8 @@ Press `/` or `Cmd+K` anywhere to open fuzzy search. Search the current folder or
 
 On a phone or tablet, Upload also offers **Take photo** and **Record video**. Each opens the camera and uploads the shot into the folder you're in. It needs only `--allow-upload`, and a shot whose name is taken is kept under a numbered name instead of replacing the old one. Scan the QR code in the startup banner to open the server on your phone.
 
+**New paste** saves text as a file without making one first. Paste or type into the box, name it or let serv name it by the time, and it is saved as a `.txt` file in the folder you're in and opened in the viewer. It is in the header, in the Upload menu on a phone, and on `Shift+P`. It needs only `--allow-upload`, and it never replaces a file: a taken name gets a numbered copy.
+
 ![Upload queue showing four files in progress](docs/images/write-upload.png)
 
 To allow only some of that, use `--allow-upload`, `--allow-mkdir`, `--allow-rename` and `--allow-delete` instead. `--write` is all four. For an upload-only drop box:
@@ -281,6 +285,7 @@ Write mode is built to be safe by default:
 - **Auth on the network.** `--write` or any `--allow-*` flag on a non-loopback address won't start without a login: `--auth`, or `--username` and `--password`. The default addresses are every interface over IPv4 and IPv6 (`0.0.0.0` and `::`), so either add auth or bind with `-a 127.0.0.1`. A Unix socket counts as local, like loopback. `--unsafe-open-write` skips this check. Use it only on a network you trust.
 - **No silent overwrites.** Rename and move check that the name is free just before they rename, and never replace an existing name unless another request takes the name in that instant. Uploads ask before they overwrite, and can keep both files under a numbered name such as `photo (1).jpg`.
 - **Size limits.** `--max-upload` caps the size of each upload.
+- **File modes.** `--upload-mode 644` gives every uploaded file that mode, whatever the umask is, so another service can read it. Without the flag the umask decides. Folders always follow the umask. Unix only: on Windows serv stops with an error.
 
 > [!WARNING]
 > Delete is permanent. There is no trash and no undo. The browser asks before every delete, and deleting a folder removes everything in it.
@@ -401,6 +406,29 @@ A name that is taken answers 409, so a visitor can learn that a name exists. Wit
 
 The full design, with the reasons for each choice, is in [`docs/access-control.md`](docs/access-control.md). Routes and error codes are in [`docs/api.md`](docs/api.md).
 
+### Random route
+
+`--random-route` serves everything under a random URL path that is new on every start, so you can share a link that nobody can guess:
+
+```sh
+serv --random-route ~/share
+```
+
+```text
+serv v0.1.0
+  Root:     /home/me/share
+  Local:    http://127.0.0.1:8080/3f9a1c0e5b7d48a2c6e1f0b9d8a7c6e5/
+  Network:  http://192.168.1.5:8080/3f9a1c0e5b7d48a2c6e1f0b9d8a7c6e5/
+  Route:    /3f9a1c0e5b7d48a2c6e1f0b9d8a7c6e5/ (random, new on every start)
+```
+
+The banner URLs, the QR code and `-o` carry the route. Every other path is a 404, the same one a path outside `--path-prefix` gets, with nothing that points to the route.
+
+- **How the route is made.** It is 128 bits from the operating system's random source, written as 32 hex digits. It is new on every start and never saved, so restarting serv ends the old link.
+- **With `--path-prefix`.** The route goes under the prefix: with `--path-prefix /files` the files are at `/files/<route>/`, and `/files` and `/files/` are 404s. See [Behind a reverse proxy](#behind-a-reverse-proxy).
+- **It is not a login.** The secret is part of the URL, so it ends up in browser history and bookmarks, in the request log (serv's own, and any proxy's), in the `Referer` header when a page links elsewhere, and with anyone the link is forwarded to. Over plain HTTP, anyone on the network can read it; use `--tls` or an HTTPS proxy. For anything that matters use `--auth`; the two work together. Write mode on the network still needs a login or `--unsafe-open-write`.
+- **Things to know.** The [health check](#health-check) moves under the route. `--robots` has no effect, since `/robots.txt` ends up under the route (as with `--path-prefix`). A `-P` upstream gets the whole mount, route included, in `X-Forwarded-Prefix`. `--silent` is refused, because the banner is the only place the route is shown. With only Unix sockets the banner has no URL, so read the `Route:` line. `random-route = true` works in the config file, and the file never holds the route itself.
+
 ### WebDAV
 
 `serv --webdav` mounts the folder read-only at `http://host:port/dav/`, so `/dav/a.txt` is `<root>/a.txt`. Add the flag, then mount it from your OS or rclone:
@@ -426,11 +454,34 @@ See [`docs/api.md`](docs/api.md#webdav) for the protocol details.
 
 `--live-reload` watches the served folder, or the served file, and tells open pages about changes over Server-Sent Events. serv adds a small script to every HTML page it serves. When only `.css` files change, stylesheets reload in place. Any other change reloads the page. Changes are batched for 100 ms, so a build that writes many files causes one reload. Changes to names hidden by `--hide`, or to dotfiles with `--no-dotfiles`, cause no reload.
 
+### Custom headers
+
+`--header 'Name: value'` adds a header to every response. Repeat it for more:
+
+```sh
+serv --header 'X-Frame-Options: DENY' --header 'Referrer-Policy: no-referrer'
+```
+
+The headers go on every response serv sends: files, the file browser and its assets, the JSON API, WebDAV, and also errors (401, 403, 404, 405), redirects, `304 Not Modified` and responses from a `-P` upstream.
+
+- **A custom header never replaces one the response already has.** The check is per response and per name: if the response already carries a header of that name (in any case), serv adds none of your values for that name. So serv's own security headers, its CORS headers and its `Cache-Control` can't be weakened by accident. Two cases come up often:
+  - A custom `Content-Security-Policy` covers your files, but the file browser's own pages keep serv's policy.
+  - Set `Cache-Control` with `-c`. A custom one only lands on responses where serv sends none. The JSON API (and its errors) always sends `Cache-Control: no-store`, so a custom one never makes a folder listing stale.
+- **The same name twice sends both values**, as separate header lines in the order given, on every response where serv doesn't set that name. Use it for two `Content-Security-Policy` policies or two `Link` headers.
+- **Format.** Split at the first `:`, so a value keeps its own colons and commas (`--header 'Cache-Control: no-cache, no-store'`). Spaces around the name and the value are trimmed. The name must be a valid HTTP header name. The value can't be empty and must be printable ASCII.
+- **Some names are refused**: `Connection`, `Keep-Alive`, `Proxy-Connection`, `Proxy-Authenticate`, `Proxy-Authorization`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`, `Content-Length`, `Content-Encoding`, `Content-Range` and `Date`. The first nine describe one connection (serv says `describes one connection and can't be set`), and the rest say how the body is read or are written by the server for each response (`serv writes it for each response`), so no fixed value is right.
+- **A bad header stops serv at startup**, with an error that names the flag (or the config key and file) and which value it is. `--header` can add a header but can't remove one, so `--header 'X-A:'` is an error too.
+- **A `-P` upstream keeps its own headers.** A custom header with the same name as one the upstream sent is not added.
+- **`Strict-Transport-Security`** only means something over HTTPS, so use it with `--tls` or behind a proxy that terminates TLS.
+- **`SERV_HEADER`** takes one `Name: value` per line, because a value often holds commas. A `--header` on the command line replaces the whole variable, and the variable replaces the config file's `header` list. For more than a couple of headers, the config file is easier: `header = ["X-Frame-Options: DENY", "Referrer-Policy: no-referrer"]`.
+- **Known limit.** A request that hyper rejects before it reaches serv (a request line it can't parse, headers that are too large) gets a plain error response without the custom headers.
+
 ### Health check
 
 `GET /__serv/health` answers 200 `ok`. It is always on and has no flag. It needs no login, even with `--auth`, and it reveals nothing else. Only that exact path is open.
 
 - With `--path-prefix /files` it is `/files/__serv/health`. With `--tls`, probe `https://` and tell the probe to accept a self-signed certificate.
+- With `--random-route` the check is under the random route too, so a fixed probe URL can't reach it, and `/__serv/health` is a 404. Don't combine the flag with a health probe.
 - Probes show up in the request log like any other request. `-s` turns the log off.
 - Pin the port in Docker, because without `-p` serv moves to the next free port. `wget -qO- …` works the same in images without curl.
 
@@ -502,7 +553,7 @@ Everything else in the folder is a 404, whichever way it's asked for: raw paths,
 | `--no-dotfiles`, `--hide` | serv refuses to start if they would hide the file's name (a dotfile with `--no-dotfiles`, or a name a `--hide` pattern matches). Otherwise no effect, since there is nothing else to hide |
 | `--follow-external-symlinks` | No effect. You named the file, so it is served even when it is a symlink |
 | `-a unix:<path>` | Works as usual. With only Unix sockets the banner shows `File:` and `Socket:`, and no `Viewer:` line, since there is no URL to build it from |
-| `-e`, `-P`, `--live-reload`, `--path-prefix`, `--auth`, `-S` | Work as usual. `--live-reload` watches only that file, `-e` maps `/page` to `page.html`, and with `--path-prefix /files` the file is at `/files/` and `/files/report.pdf` |
+| `-e`, `-P`, `--live-reload`, `--path-prefix`, `--random-route`, `--auth`, `-S` | Work as usual. `--live-reload` watches only that file, `-e` maps `/page` to `page.html`, and with `--path-prefix /files` the file is at `/files/` and `/files/report.pdf` |
 
 ### More examples
 
@@ -537,6 +588,7 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `-e`, `--ext <EXT>`               | Extension tried for extension-less paths. Default `html` | `SERV_EXT` |
 | `-s`, `--silent`                  | No request log and no banner | `SERV_SILENT` |
 | `--cors[=HEADERS]`                | Enable CORS, optionally with extra allowed headers | `SERV_CORS` |
+| `--header <NAME: VALUE>`          | Add a header to every response, like `--header 'X-Frame-Options: DENY'`. Repeat it for more. It never replaces a header serv sets | `SERV_HEADER` |
 | `-o[=PATH]`                       | Open the browser after starting | `SERV_OPEN` |
 | `-c <SECS>`                       | Cache-Control max-age. `-1` sends `no-store`. Unset sends `no-cache` with an ETag | `SERV_CACHE` |
 | `-U`, `--utc`                     | Log dates in UTC | `SERV_UTC` |
@@ -563,12 +615,15 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `--anonymous[=DIR]`               | Let visitors who aren't signed in read, everywhere or only under `DIR`. Needs at least one user | `SERV_ANONYMOUS` |
 | `--webdav`                        | Serve the folder over read-only WebDAV at `/dav/` | `SERV_WEBDAV` |
 | `--path-prefix <PREFIX>`          | Serve everything under this URL prefix, like `/files` | `SERV_PATH_PREFIX` |
+| `--random-route`                  | Serve everything under a [random URL path](#random-route) that is new on every start | `SERV_RANDOM_ROUTE` |
 | `--unsafe-open-write`             | Allow `--write` or any `--allow-*` flag on a non-loopback address without auth | `SERV_UNSAFE_OPEN_WRITE` |
 | `--max-upload <SIZE>`             | Upload size limit, like `500M` or `2G`. Default unlimited | `SERV_MAX_UPLOAD` |
+| `--upload-mode <OCTAL>`           | File mode for uploaded files, like `644`. Unix only. Default: the umask decides | `SERV_UPLOAD_MODE` |
 | `--follow-external-symlinks`      | Serve symlinks that point outside the root | `SERV_FOLLOW_EXTERNAL_SYMLINKS` |
 | `--cache-dir <DIR>`               | Thumbnail cache. Default the OS cache folder plus `/serv` | `SERV_CACHE_DIR` |
 | `--no-thumbs`                     | Turn off thumbnails | `SERV_NO_THUMBS` |
 | `--no-readme`                     | Don't show a folder's README below its listing | `SERV_NO_README` |
+| `--title <TEXT>`                  | Label for the share, shown as the page title, in the browser's header and in the banner | `SERV_TITLE` |
 | `--no-qr`                         | Don't print a QR code in the banner | `SERV_NO_QR` |
 | `--config <FILE>`                 | Load settings from a [config file](#config-file) | `SERV_CONFIG` |
 | `-v`, `--version`                 | Print the version |  |
@@ -587,6 +642,7 @@ Every flag except `-v`, `-h` and `--hash-password` also reads a variable. The na
 | `-d` and `-i` | A boolean | `SERV_SHOW_DIR=false` |
 | Optional value | A boolean, or the value. `true` is the bare flag | `SERV_SPA=true`, `SERV_SPA=app.html`, `SERV_ALLOW_UPLOAD=inbox` |
 | `--auth` | One `USER:PASS` per line | `SERV_AUTH=$'alice:pw1\nbob:pw2'` |
+| `--header` | One `Name: value` per line | `SERV_HEADER=$'X-Frame-Options: DENY\nReferrer-Policy: no-referrer'` |
 | `--address`, `--hide` | Comma-separated | `SERV_ADDRESS=127.0.0.1,::1`, `SERV_HIDE='*.log,node_modules'` |
 
 - **Booleans.** `true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off`, `y`, `n`, `t` and `f`, in any case. Anything else stops serv with an error. For an `--allow-*` switch, a value like `yes` or `1` is the boolean, so a folder with such a name is written `./yes`; serv stops at startup if the folder exists and the plain word was used.
@@ -632,11 +688,13 @@ The key is the flag's name without the dashes in front, so `--no-dotfiles` is `n
 | Everything else | A string | `path-prefix = "/files"` |
 | `address`, `hide` | A string, or a list of strings | `address = ["127.0.0.1", "::1"]`, `hide = ["*.log", "node_modules"]` |
 | `auth` | A list of strings | `auth = ["alice:pw1"]` |
+| `header` | A list of strings | `header = ["X-Frame-Options: DENY"]` |
 
 - **Precedence.** A flag beats its variable, a variable beats the file, and the file beats the default. A switch the file turns on can be turned off with its variable (`SERV_WRITE=false`), but not from the command line.
 - **Only `--config` or `SERV_CONFIG` loads a file.** serv never looks for `serv.toml` on its own.
 - **Relative paths** in the file (`path`, `cert`, `key`, `mimetypes`, `cache-dir`) are relative to the file's folder, not to where you start serv. `~` isn't expanded. The folder in `allow-upload = "inbox"` and its three siblings is the exception: it is relative to the served folder, as `--allow-upload=inbox` is.
 - **Mistakes stop serv.** An unknown key, a wrong type or a syntax error is an error with the file, line and column. It never prints the line itself or a password.
+- **`upload-mode` is a string.** Write `upload-mode = "644"`. A bare number is refused, because TOML reads it as decimal.
 - **Put top-level keys before the first `[[user]]` or `[[access]]`.** TOML reads a key after either header as part of that table, so serv refuses it.
 - **Passwords can be hashes.** A `password` or `auth` value can be a `sha256:` or `sha512:` [hash](#logins), as `bob` is above. Hashed or not, treat the file as a secret: keep it out of version control and out of the served folder. serv refuses to start when a file with `[[user]]`, `auth` or `password` is inside the folder it serves, even if a flag overrides those keys. Move the file out, or give the passwords with `SERV_AUTH`. A file without passwords can sit in the folder, but it is served like any other file, so `/serv.toml` is downloadable.
 - **Access rules** go in `[[access]]` tables: a `path` and an `allow` table of grants, such as `allow = { anyone = "read", alice = "all" }`. `path` is relative to the served folder, like the `DIR` in `--allow-upload=DIR`. They only work in a config file, and the flags `--allow-*=DIR` and `--anonymous=DIR` can't be combined with them. See [Permissions](#permissions).
@@ -755,6 +813,7 @@ Rules for sockets:
 | `Enter`, `o`           | Open the selected entry |
 | `Backspace`, `h`       | Go to the parent folder |
 | `Shift+N`              | New folder, in write mode |
+| `Shift+P`              | New paste, in write mode |
 | `F2`                   | Rename the selected entry, in write mode |
 | `Delete`, `mod+Backspace` | Delete the selected entry, in write mode |
 

@@ -97,6 +97,7 @@ fn defaults() {
     assert!(c.cache_dir.ends_with("serv") || c.cache_dir.ends_with("serv-cache"));
     assert!(c.thumbs && c.qr && c.readme);
     assert!(c.path_prefix.is_empty());
+    assert!(!c.random_route);
 }
 
 #[test]
@@ -237,6 +238,127 @@ fn bad_hide_patterns_fail() {
     parse_err(&["--hide", "a/b"]);
     parse_err(&["--hide", "{a,b}"]);
     parse_err(&["--hide", "a,,b"]);
+}
+
+#[test]
+fn title_is_unset_by_default() {
+    assert_eq!(parse(&[]).title, None);
+}
+
+#[test]
+fn title_flag_and_env() {
+    let c = parse(&["--title", "Family photos"]);
+    assert_eq!(c.title.as_deref(), Some("Family photos"));
+    let c = try_parse_env(&[], &[("SERV_TITLE", "From env")]).unwrap();
+    assert_eq!(c.title.as_deref(), Some("From env"));
+    let c = try_parse_env(&["--title", "Flag"], &[("SERV_TITLE", "From env")]).unwrap();
+    assert_eq!(
+        c.title.as_deref(),
+        Some("Flag"),
+        "the flag beats the variable"
+    );
+    let c = parse(&["--title", "  Family photos  "]);
+    assert_eq!(c.title.as_deref(), Some("Family photos"), "trimmed");
+}
+
+#[test]
+fn empty_title_env_is_unset() {
+    let c = try_parse_env(&[], &[("SERV_TITLE", "")]).unwrap();
+    assert_eq!(c.title, None);
+}
+
+#[test]
+fn header_is_empty_by_default() {
+    assert!(parse(&[]).header.is_empty());
+}
+
+#[test]
+fn header_is_repeatable_and_a_comma_is_not_a_separator() {
+    let c = parse(&[
+        "--header",
+        "Cache-Control: no-cache, no-store",
+        "--header",
+        "X-A: 1",
+    ]);
+    assert_eq!(c.header, ["Cache-Control: no-cache, no-store", "X-A: 1"]);
+}
+
+#[test]
+fn header_variable_takes_one_header_per_line() {
+    let c = try_parse_env(&[], &[("SERV_HEADER", "X-A: 1\r\n\nX-B: a, b\n")]).unwrap();
+    assert_eq!(c.header, ["X-A: 1", "X-B: a, b"]);
+    // A whitespace-only line (a docker-compose `|` block can leave one) is dropped too.
+    let c = try_parse_env(&[], &[("SERV_HEADER", "X-A: 1\n  \nX-B: 2")]).unwrap();
+    assert_eq!(c.header, ["X-A: 1", "X-B: 2"]);
+    // The flag replaces the whole variable, and its value isn't split.
+    let c = try_parse_env(
+        &["--header", "X-C: 1\nX-D: 2"],
+        &[("SERV_HEADER", "X-A: 1")],
+    )
+    .unwrap();
+    assert_eq!(c.header, ["X-C: 1\nX-D: 2"]);
+}
+
+#[test]
+fn validate_header_rejects_bad_headers() {
+    let root = tempfile::tempdir().unwrap();
+    let fail = |list: &[&str]| {
+        let mut c = valid(&root);
+        c.header = list.iter().map(|h| h.to_string()).collect();
+        err_of(&c)
+    };
+
+    let e = fail(&["X-A: 1", "nocolon"]);
+    assert!(
+        e.contains("--header value 2") && e.contains("Name: value"),
+        "{e}"
+    );
+    let e = fail(&["X A: 1"]);
+    assert!(
+        e.contains("--header value 1") && e.contains("header name"),
+        "{e}"
+    );
+    let e = fail(&["X-A: ok", "X-B: ok", "X-C:   "]);
+    assert!(
+        e.contains("--header value 3") && e.contains("no value"),
+        "{e}"
+    );
+    let e = fail(&["X-A: a\u{7}b"]);
+    assert!(e.contains("--header value 1") && e.contains("ASCII"), "{e}");
+    for (name, why) in [
+        ("Content-Length", "serv writes it"),
+        ("Date", "serv writes it"),
+        ("transfer-encoding", "describes one connection"),
+        ("Upgrade", "describes one connection"),
+    ] {
+        let e = fail(&[&format!("{name}: 1")]);
+        assert!(
+            e.contains("--header value 1") && e.contains("can't be set") && e.contains(why),
+            "{e}"
+        );
+    }
+
+    let mut c = valid(&root);
+    c.header = vec![
+        "X-Frame-Options: DENY".into(),
+        "Content-Security-Policy: default-src 'self'; img-src https://x:8443".into(),
+        "x-frame-options: SAMEORIGIN".into(),
+    ];
+    c.validate().unwrap();
+    assert!(!c.headers().unwrap().is_empty());
+}
+
+#[test]
+fn binary_refuses_a_bad_header() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cmd = serv_bin();
+    cmd.args(["-a", "127.0.0.1", "-p", "0", "--no-qr"])
+        .args(["--header", "Content-Length: 1"])
+        .arg(root.path());
+    let out = run_with_deadline(cmd, b"");
+    assert!(!out.status.success(), "should not start");
+    assert!(out.stderr.contains("Content-Length"), "{}", out.stderr);
+    assert!(out.stderr.contains("--header"), "{}", out.stderr);
 }
 
 #[test]
@@ -742,6 +864,15 @@ fn help_lists_the_auth_flag() {
 }
 
 #[test]
+fn help_lists_the_header_flag() {
+    let out = serv_bin().arg("--help").output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("--header <NAME: VALUE>"), "{stdout}");
+    assert!(stdout.contains("SERV_HEADER"), "{stdout}");
+}
+
+#[test]
 fn tls_flags() {
     for flag in ["-S", "--tls", "--ssl"] {
         assert!(parse(&[flag]).tls, "{flag}");
@@ -828,6 +959,61 @@ fn path_prefix_bad_value_is_an_error() {
 fn help_lists_path_prefix() {
     let help = parse_err(&["--help"]).to_string();
     assert!(help.contains("--path-prefix <PREFIX>"), "{help}");
+}
+
+#[test]
+fn random_route_flag_and_env() {
+    // Parsing never makes the segment: `serv::run` does.
+    let c = parse(&["--random-route"]);
+    assert!(c.random_route);
+    assert!(c.path_prefix.is_empty());
+    let c = parse(&["--random-route", "--path-prefix", "/files"]);
+    assert!(c.random_route);
+    assert_eq!(c.path_prefix.as_str(), "/files");
+    assert!(!parse(&[]).random_route);
+
+    let env_on = try_parse_env(&[], &[("SERV_RANDOM_ROUTE", "1")]).unwrap();
+    assert!(env_on.random_route);
+    let env_off = try_parse_env(&[], &[("SERV_RANDOM_ROUTE", "false")]).unwrap();
+    assert!(!env_off.random_route);
+    // The flag wins over the env.
+    let c = try_parse_env(&["--random-route"], &[("SERV_RANDOM_ROUTE", "false")]).unwrap();
+    assert!(c.random_route);
+}
+
+#[test]
+fn help_lists_random_route() {
+    let help = parse_err(&["--help"]).to_string();
+    assert!(help.contains("--random-route"), "{help}");
+}
+
+#[test]
+fn random_route_with_silent_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().to_str().unwrap();
+    let e = parse(&["--random-route", "-s", dir])
+        .check_random_route()
+        .expect_err("--random-route with --silent")
+        .to_string();
+    assert!(
+        e.contains("--random-route") && e.contains("--silent"),
+        "{e}"
+    );
+    parse(&["--random-route", dir])
+        .check_random_route()
+        .unwrap();
+    // `validate` doesn't refuse it: `serve` and `serve_all` ignore `random_route`.
+    parse(&["--random-route", "-s", dir]).validate().unwrap();
+}
+
+#[test]
+fn random_route_is_not_a_login() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().to_str().unwrap();
+    let c = parse(&["--random-route", "--write", "-a", "0.0.0.0", dir]);
+    assert!(!c.has_auth());
+    let e = c.validate().expect_err("open write").to_string();
+    assert!(e.contains("--unsafe-open-write"), "{e}");
 }
 
 #[test]
@@ -1146,6 +1332,94 @@ fn validate_max_upload() {
 }
 
 #[test]
+fn upload_mode_flag_and_env() {
+    assert_eq!(parse(&[]).upload_mode, None);
+    let bits = |c: Config| c.upload_mode.map(|m| m.bits());
+    assert_eq!(bits(parse(&["--upload-mode", "644"])), Some(0o644));
+    assert_eq!(bits(parse(&["--upload-mode", "0644"])), Some(0o644));
+    let c = try_parse_env(&[], &[("SERV_UPLOAD_MODE", "600")]).unwrap();
+    assert_eq!(bits(c), Some(0o600));
+    let c = try_parse_env(&["--upload-mode", "640"], &[("SERV_UPLOAD_MODE", "600")]).unwrap();
+    assert_eq!(bits(c), Some(0o640));
+    let c = try_parse_env(&[], &[("SERV_UPLOAD_MODE", "")]).unwrap();
+    assert_eq!(c.upload_mode, None);
+}
+
+#[test]
+fn bad_upload_modes_fail() {
+    for bad in ["abc", "888", "64", "1777", "0o644"] {
+        let e = parse_err(&["--upload-mode", bad]).to_string();
+        assert!(e.contains("--upload-mode") && e.contains(bad), "{e}");
+    }
+    let e = parse_err(&["--upload-mode", "1777"]).to_string();
+    assert!(e.contains("setuid"), "{e}");
+    assert!(try_parse_env(&[], &[("SERV_UPLOAD_MODE", "999")]).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn validate_accepts_upload_mode_on_unix() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = valid(&root);
+    c.upload_mode = Some(serv::write::UploadMode::parse("644").unwrap());
+    c.validate().unwrap();
+}
+
+#[cfg(not(unix))]
+#[test]
+fn validate_refuses_upload_mode_off_unix() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = valid(&root);
+    c.upload_mode = Some(serv::write::UploadMode::parse("644").unwrap());
+    let e = err_of(&c);
+    assert!(e.contains("--upload-mode") && e.contains("Unix"), "{e}");
+}
+
+#[test]
+fn validate_title() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = valid(&root);
+    for empty in ["", "   ", "\u{200B}", " \u{200C}\u{200D}\u{2060}\u{FEFF} "] {
+        c.title = Some(empty.into());
+        let e = err_of(&c);
+        assert!(e.contains("--title") && e.contains("empty"), "{e}");
+    }
+    for bad in [
+        "a\nb",
+        "a\tb",
+        "a\x1b[31m",
+        "a\u{2028}b",
+        "a\u{2029}b",
+        "a\u{202E}b",
+        "a\u{202A}b",
+        "a\u{2066}b",
+        "a\u{2069}b",
+    ] {
+        c.title = Some(bad.into());
+        let e = err_of(&c);
+        assert!(
+            e.contains("--title") && e.contains("control characters"),
+            "{e}"
+        );
+    }
+    for good in ["Family photos", "日本語 <b>&", "a\u{200B}b", "\u{200B}x"] {
+        c.title = Some(good.into());
+        c.validate().unwrap();
+    }
+}
+
+#[test]
+fn an_empty_title_flag_fails_validation() {
+    let root = tempfile::tempdir().unwrap();
+    let c = parse(&["--title", "", root.path().to_str().unwrap()]);
+    let e = c
+        .validate()
+        .expect_err("an empty title should fail")
+        .to_string();
+    assert!(e.contains("--title") && e.contains("empty"), "{e}");
+}
+
+#[test]
 fn webdav_flag_parses() {
     assert!(parse(&["--webdav"]).webdav);
 }
@@ -1447,7 +1721,9 @@ fn env_vars_turn_every_switch_on() {
         ("SERV_NO_THUMBS", "true"),
         ("SERV_NO_README", "true"),
         ("SERV_NO_QR", "true"),
+        ("SERV_RANDOM_ROUTE", "true"),
     ]);
+    assert!(c.random_route);
     assert!(c.gzip && c.brotli && !c.compress && c.silent && c.utc && c.log_ip && c.tls);
     assert!(!c.dotfiles && c.live_reload && c.write && c.webdav && c.unsafe_open_write);
     assert!(c.follow_external_symlinks && !c.thumbs && !c.readme && !c.qr);

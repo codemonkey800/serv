@@ -32,7 +32,7 @@ use crate::state::AppState;
 type ProxyClient = Client<HttpsConnector<HttpConnector>, Body>;
 
 /// Headers that describe one connection and are never forwarded (RFC 9110 7.6.1).
-const HOP_BY_HOP: [&str; 8] = [
+pub(crate) const HOP_BY_HOP: [&str; 8] = [
     "connection",
     "keep-alive",
     "proxy-authenticate",

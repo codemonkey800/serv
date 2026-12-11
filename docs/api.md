@@ -19,12 +19,17 @@ field is listed here. All internal routes live under `/__serv/`; every other pat
   with the query kept. Anything else outside the prefix gets a 404, with no `WWW-Authenticate`
   and without `--spa`, `-P` or `404.html` being tried. The body is a JSON `not_found` error
   when the client prefers JSON, else a built-in page with no link home. Neither names the
-  prefix. The proxy must pass the prefix through, not strip it.
+  prefix. The proxy must pass the prefix through, not strip it. `--random-route` adds one random
+  segment under the prefix (or at the root when there is none), new on every start; everything
+  in this bullet applies to the whole of it, so `info.lanUrls` and `X-Forwarded-Prefix` carry
+  the segment.
 - **Booleans** in query strings are `1` for true; absent means false (`hidden=1`).
 - **Times** are epoch milliseconds.
 - **JSON** responses use `Content-Type: application/json` and `X-Content-Type-Options:
   nosniff`. Inside strings, `<`, `>` and `&` are written as `\u003c`, `\u003e` and
   `\u0026`, so a file name can never be read as HTML. Any JSON parser reads them back.
+  They also carry `Cache-Control: no-store`, errors included, so a listing is never stale
+  after a write and a custom `--header 'Cache-Control: ...'` never reaches them.
 - **Basic auth**: with any user defined (`--auth`, or `--username` and `--password`), every
   route except `/__serv/health` goes through the gate, which sorts a request by its
   `Authorization` header. With no user defined, `Authorization` is ignored and every caller
@@ -69,6 +74,11 @@ field is listed here. All internal routes live under `/__serv/`; every other pat
   - **Every read route** (`meta`, `thumb`, `subtitles`, `vtt`, `zip/list`, `zip/entry`, `download`, `size`, `list`, raw files, `?hash`, WebDAV) runs the same check, so a refused path gives the same 401 or 403 on each. The thumbnail and zip caches are shared, since the check runs before either is used.
   - **Sign in.** Browsers send credentials only after a challenge, so the UI links to
     [`/__serv?login`](#notes-per-route), and `info.signIn` says where.
+- **Custom headers**: with `--header`, every response on this page also carries those headers,
+  unless it already has a header of that name. That includes the write routes and `/dav`,
+  where serv itself sends no CORS headers, so a CORS header given with `--header` reaches
+  them. It doesn't open them: the write checks (`X-Serv-Write`, `Origin`, `Host` and auth)
+  apply whatever headers are added.
 - **`-d false`** turns off listings. Then `list`, `search`, `size` and `download` return 404
   `not_found` before looking at their parameters. `--webdav` refuses to start with it.
 - **Single file**: when `PATH` is a file, the root is that one file. It answers at `/` and at
@@ -145,7 +155,7 @@ when `can` holds any write operation. A folder outside the served folder, reache
 ```
 GET|HEAD /__serv/health      text/plain "ok"; no login needed
 GET|HEAD /__serv?login&next=<path>   401 until signed in, then 303 to next (see below)
-GET  /__serv/api/info        {version, rootName, file: Entry|null, writable, can, auth, user: string|null, signIn: string|null, tls, liveReload, thumbs, readme, ffmpeg, lanUrls[], maxUpload|null}
+GET  /__serv/api/info        {version, rootName, title?, file: Entry|null, writable, can, auth, user: string|null, signIn: string|null, tls, liveReload, thumbs, readme, ffmpeg, lanUrls[], maxUpload|null}
 GET  /__serv/api/list?path=&hidden=1   Listing  (also: GET /<dir>/ with Accept: application/json)
 GET  /__serv/api/search?q=&path=&limit=&hidden=1   {results:[{path,name,kind,isDir,score,indices[]}], truncated, indexing}
 GET  /__serv/api/size?path=          {bytes, files, partial}
@@ -173,16 +183,17 @@ method returns 405 with code `bad_request`.
 
 ### Notes per route
 
-- **health**: 200 with the body `ok` and `Cache-Control: no-store`. `HEAD` works too. It never asks for credentials and ignores an `Authorization` header, so it also answers when the header is wrong. Only the exact path is exempt: `/__serv/health/` and every other route are checked as usual. Under a path prefix it is `/files/__serv/health`. Another method gets 405, except `OPTIONS` with `--cors`, which the CORS layer answers first. It says the process answers HTTP, not that the served folder is readable.
+- **health**: 200 with the body `ok` and `Cache-Control: no-store`. `HEAD` works too. It never asks for credentials and ignores an `Authorization` header, so it also answers when the header is wrong. Only the exact path is exempt: `/__serv/health/` and every other route are checked as usual. Under a path prefix it is `/files/__serv/health`. With `--random-route` it is under the random route as well, and `/__serv/health` is a 404. Another method gets 405, except `OPTIONS` with `--cors`, which the CORS layer answers first. It says the process answers HTTP, not that the served folder is readable.
 - **sign-in** (`GET` or `HEAD /__serv?login&next=<path>`): the exact path `/__serv` with a `login` key. Browsers send credentials only after a 401 with a challenge, and an anonymous visitor never gets one, so the UI's "Sign in" link points here.
   - An anonymous caller gets 401 `unauthorized` with the challenge, always, even with `X-Serv-UI: 1`. A signed-in caller gets 303 to `next`, with `Cache-Control: no-store` and an empty body.
   - The URL is at the root of the origin on purpose: a browser reuses the credentials it sent for a challenge for every path at or below the challenged URL's folder, and this one covers the whole origin.
-  - With no user defined it is 404 `not_found`, like any unknown route. Without the `login` key, or with another method, it is 404 too. Under a path prefix it is `/files/__serv?login`, and the `Location` carries the prefix.
+  - With no user defined it is 404 `not_found`, like any unknown route. Without the `login` key, or with another method, it is 404 too. Under a path prefix it is `/files/__serv?login`, and the `Location` carries the prefix. With `--random-route` it is under the random route, and so is the `Location`.
   - `next` is a root-relative path with its query, without the path prefix, percent-encoded once more to travel in this query. It is decoded once, and must start with `/` and hold no `//`, no backslash and no control character. Anything else, and a missing or empty `next`, goes to `/`. That stops an open redirect: browsers drop tabs and newlines from URLs, so `/%09/evil.example` would otherwise turn into `//evil.example`. Characters a URL can't hold are encoded again in `Location`.
 - **info**: `rootName` is the root folder's name, or its full path when it has none. `auth` is true when at least one user is defined.
   `user` is the caller's name, or `null` for an anonymous caller. `signIn` is the URL that starts a sign-in, `/__serv?login` (`/files/__serv?login` under a path prefix), and is `null` unless the caller is anonymous and a user is defined. The UI adds `&next=` and links to it. `info` needs no permission beyond the gate.
   `file` is `null` when serving a folder. When serving a single file it is that file's Entry, with `path` set to `/<name>`, and `rootName` is the served name (the link's name for a symlink).
   `thumbs` is false with `--no-thumbs`. `readme` is false with `--no-readme`. `ffmpeg` is true when ffmpeg was found on PATH.
+  `title` is the `--title` text, trimmed and not escaped. It is left out when the flag isn't set. It is a label only: `rootName`, download names and the WebDAV display name don't change.
   `writable` is true when the caller holds a write operation in any folder, even when `can` has none, so the UI loads its write layer when only a subfolder is writable. `can` lists the caller's operations at the root, in the same
   order as a Listing's `can`; each Listing's `can` gives them per folder.
   `lanUrls` is the list the banner prints: IPv4 URLs first, then IPv6 ones when serv listens on IPv6. A Unix socket adds no URL, so the list is empty when serv listens only on sockets. `maxUpload` is in bytes, or `null` when unlimited.
@@ -262,10 +273,10 @@ method returns 405 with code `bad_request`.
   `text/html` returns a Listing; `hidden=1` works there too.
 - `?raw` and `?simple` on a folder return a listing rendered on the server, for clients without JavaScript.
   - **Trigger.** Only the bare key counts, as with `?hash`. `?raw=1` and `?simple=1` are ordinary query strings. On a file both are ignored and the file is served as usual. They win over `index.html`, `?browse` and `Accept: application/json`. With both, `?simple` wins. `?hash` on a folder is still a 400.
-  - **`?raw`.** `text/html; charset=utf-8`. A table with one row per entry: name, size in bytes and modification time in UTC. A symlink row ends its name cell with ` -> /root/relative/target` after the name link, or ` (link)` when it has no `linkTarget`. That text is plain, not a link, so `wget -r` has nothing extra to walk. Folder links keep `?raw`, file links are the raw file, and a `../` row links to the parent except at the root. Hrefs are absolute paths, percent-encoded, and start with the path prefix. Names are HTML-escaped, with control characters shown as U+FFFD. There is no script or style. It is sent with `Content-Security-Policy: default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'`.
+  - **`?raw`.** `text/html; charset=utf-8`. A table with one row per entry: name, size in bytes and modification time in UTC. A symlink row ends its name cell with ` -> /root/relative/target` after the name link, or ` (link)` when it has no `linkTarget`. That text is plain, not a link, so `wget -r` has nothing extra to walk. Folder links keep `?raw`, file links are the raw file, and a `../` row links to the parent except at the root. Hrefs are absolute paths, percent-encoded, and start with the path prefix. Names are HTML-escaped, with control characters shown as U+FFFD. With `--title`, `<title>` and the heading read `<title text> - Index of <path>`, escaped the same way. There is no script or style. It is sent with `Content-Security-Policy: default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'`.
   - **`?simple`.** `text/plain; charset=utf-8`. One name per line, each line ending in a line feed, folders with a trailing `/`. Names are as on disk, not URL-encoded. A name with a control character, such as a line break, is left out. An empty folder gives an empty body.
   - **Rules.** The same entries and order as `list`. `hidden=1` adds dotfiles, and the links in `?raw` keep it. `--no-dotfiles`, `--hide`, symlinks and basic auth apply as for `list`. With `-d false` the request takes the fallback chain, so 404 by default. A folder serv can't read gives 403 `forbidden`, as a JSON error. Both send `Cache-Control: no-cache` and `X-Content-Type-Options: nosniff`.
-  - **Shell.** The UI shell carries a `<noscript>` link to `?raw`. It is a relative link, so it works under any path prefix.
+  - **Shell.** The UI shell carries a `<noscript>` link to `?raw`. It is a relative link, so it works under any path prefix. With `--title` the shell's `<title>` is that text, HTML-escaped. Otherwise it is `serv`.
 - `?download` adds `Content-Disposition: attachment`.
 - **Permissions on raw files.** The **Permissions** convention above applies to the file, to a folder page and to `?raw` and `?simple`. A signed-in caller sees what its rules allow, so two callers can get different answers at one URL.
   - **`Cache-Control: private`.** With `-c N` (a non-negative number), a response to a signed-in request is `private, max-age=N`, and an anonymous one is `max-age=N`, so a shared cache can't hand one caller's file to another. `no-cache` and `no-store` are unchanged.
@@ -356,6 +367,12 @@ At startup, `--write` or any `--allow-*` flag, with or without a folder, on a no
     doesn't fit, this arrives before the body is read, while a longer number can still give it
     after the body is read. If `name` and its first 9999 numbered names are all taken,
     the answer is 409 `conflict` (`too many copies of that name`).
+  - **File mode.** With `--upload-mode`, the file gets that mode before it moves into place, so it
+    never appears under its final name with another mode. It applies to every `onConflict` value:
+    a numbered copy gets it, and so does a file that replaces another. Folders created from
+    `name`, and by `mkdir`, follow the umask. Without the flag the umask decides. If the mode
+    can't be set, the answer is 500 `internal` and the file is not created; folders created from
+    `name` stay.
 - **mkdir**: `name` is a single segment. An existing name gives 409.
 - **rename**: within the same folder, never replacing anything: an existing `newName` gives
   409. A case-only rename works on case-insensitive filesystems.

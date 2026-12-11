@@ -84,6 +84,21 @@ pub async fn upload(State(s): State<AppState>, req: Request) -> Response {
     }
 }
 
+/// Creates the temp part file. With `private` set (an upload mode is configured), it starts at
+/// 0600 on Unix so no other local user can open it before `finish_upload` sets the final mode.
+/// Off Unix there are no file modes, so `private` does nothing.
+async fn open_part(part: &std::path::Path, private: bool) -> std::io::Result<tokio::fs::File> {
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        opts.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    opts.open(part).await
+}
+
 async fn do_upload(
     ctx: Ctx,
     path: String,
@@ -94,11 +109,7 @@ async fn do_upload(
 ) -> WriteResult<crate::api::list::Entry> {
     let c = ctx.clone();
     let up = blocking(move || write::prepare_upload(&c, &path, &name, on_conflict)).await?;
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&up.part)
-        .await?;
+    let mut file = open_part(&up.part, ctx.upload_mode.is_some()).await?;
     let _guard = PartGuard(up.part.clone());
     let mut stream = body.into_data_stream();
     let mut written: u64 = 0;
@@ -111,9 +122,12 @@ async fn do_upload(
         file.write_all(&chunk).await?;
     }
     file.flush().await?;
-    file.sync_all().await?;
-    drop(file);
-    blocking(move || write::finish_upload(&ctx, &up)).await
+    // With an upload mode, `UploadMode::apply` syncs after setting the mode, so skip this one.
+    if ctx.upload_mode.is_none() {
+        file.sync_all().await?;
+    }
+    let file = file.into_std().await;
+    blocking(move || write::finish_upload(&ctx, &up, file)).await
 }
 
 #[derive(Deserialize)]
@@ -184,6 +198,7 @@ fn ctx(s: &AppState, caller: Caller) -> Ctx {
         show_dir: s.config.show_dir,
         follow_external: s.config.follow_external_symlinks,
         mimetypes: s.config.mimetypes.clone(),
+        upload_mode: s.config.upload_mode,
     }
 }
 
@@ -364,7 +379,18 @@ fn write_error(s: &AppState, asker: &Asker, e: WriteError) -> Response {
 mod tests {
     use axum::http::{HeaderMap, HeaderValue, Uri, header};
 
-    use super::{host_is_literal, origin_allowed, origin_matches};
+    use super::{host_is_literal, open_part, origin_allowed, origin_matches};
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn private_part_file_is_created_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let part = tmp.path().join(".serv-upload-test.part");
+        let file = open_part(&part, true).await.unwrap();
+        let mode = file.metadata().await.unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
 
     #[test]
     fn literal_hosts() {

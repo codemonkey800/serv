@@ -50,7 +50,7 @@ One instance serves one folder. To serve another folder, enable another instance
 
 The service starts after `network-online.target`. It also waits for the mount of the folder (`RequiresMountsFor=`), so a folder on a NAS or a USB disk works.
 
-For monitoring, probe the [health check](../README.md#health-check): `curl -fsS http://127.0.0.1:3000/__serv/health` answers `ok` without a login. Fix the port with `SERV_PORT` first, since the default moves to the next free port.
+For monitoring, probe the [health check](../README.md#health-check): `curl -fsS http://127.0.0.1:3000/__serv/health` answers `ok` without a login. Fix the port with `SERV_PORT` first, since the default moves to the next free port. With `--random-route` (`SERV_RANDOM_ROUTE`) the health check moves under the random route, so a fixed probe URL can't reach it; don't use the random route for a monitored unit.
 
 ## File permissions
 
@@ -184,6 +184,8 @@ Probe the [health check](../README.md#health-check) over the socket:
 ```sh
 curl -fsS --unix-socket /run/serv-files/serv.sock http://localhost/__serv/health
 ```
+
+With `--random-route` (`SERV_RANDOM_ROUTE`) the health check moves under the random route, so a fixed probe URL can't reach it; don't use the random route for a monitored unit.
 
 Point the proxy at `/run/serv-files/serv.sock`. The README shows the [nginx and Caddy settings](../README.md#over-a-unix-socket).
 

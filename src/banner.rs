@@ -192,6 +192,9 @@ pub fn render(config: &Config, root: &Path, urls: &Urls, qr: bool) -> String {
     let prefix = &config.path_prefix;
     let mut out = String::new();
     let _ = writeln!(out, "serv v{}", env!("CARGO_PKG_VERSION"));
+    if let Some(title) = &config.title {
+        let _ = writeln!(out, "  Title:    {title}");
+    }
     let single = root.is_file();
     let label = if single { "File:" } else { "Root:" };
     let _ = writeln!(out, "  {label:<9} {}", root.display());
@@ -205,6 +208,13 @@ pub fn render(config: &Config, root: &Path, urls: &Urls, qr: bool) -> String {
         if let BindAddr::Unix(path) = addr {
             let _ = writeln!(out, "  Socket:   {}", path.display());
         }
+    }
+    if config.random_route {
+        let _ = writeln!(
+            out,
+            "  Route:    {} (random, new on every start)",
+            prefix.join("/")
+        );
     }
     if single && let Some(base) = urls.lan.first().or(urls.local.first()) {
         let name = crate::safe_path::served_name(&config.root, root);

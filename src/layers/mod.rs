@@ -19,6 +19,11 @@
 //! something, and each route then checks its own path; otherwise it is a 401. The one
 //! exception is `/__serv/health`, matched by exact path: it is answered without credentials
 //! and its `Authorization` header is ignored.
+//!
+//! With `--header`, one more layer, [`headers`], sits outside all of the above, so the 401 and
+//! the prefix layer's 404 and 301 carry the custom headers too. It isn't installed without them.
+
+pub mod headers;
 
 use std::io::Write;
 use std::net::SocketAddr;
@@ -196,6 +201,9 @@ pub fn apply(router: Router, s: &AppState) -> Router {
             }
         }));
     }
+
+    // Outermost, so the auth layer's 401 and the prefix layer's 404 and 301 get the headers too.
+    router = headers::layer(router, &s.headers);
 
     router
 }

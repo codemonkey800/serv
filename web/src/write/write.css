@@ -1,5 +1,7 @@
 /* Write mode, from the approved browser.html mockup: drop overlay, upload queue, dialogs. */
 .wbtns{display:contents}
+/* Between the phone layout and a wide window the actions row has no room for every button. Let it wrap onto a second line instead of running past the edge. */
+@container (min-width:641px){.hdr-top .actions{flex-wrap:wrap;row-gap:var(--s-1)}}
 
 /* drop overlay, portalled into the browser */
 .drop{position:absolute;inset:var(--s-3);z-index:35;border:2px dashed var(--c-accent);border-radius:var(--r-lg);background:var(--c-accent-soft);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:var(--s-2);text-align:center;pointer-events:none}
@@ -46,6 +48,11 @@
 .dlg p{color:var(--c-text-2)}
 .dlg .acts{display:flex;justify-content:flex-end;gap:var(--s-2);margin-top:var(--s-2);flex-wrap:wrap}
 .dlg .ck{display:flex;align-items:center;gap:var(--s-2);font-size:var(--fs-sm);color:var(--c-text-2)}
+.dlg.txt{width:min(640px,calc(100% - 28px))}
+.ta{display:block;width:100%;resize:vertical;height:clamp(120px,34vh,320px);max-height:60vh;padding:10px 12px;border:1px solid var(--c-border-strong);border-radius:var(--r-sm);background:var(--c-bg);color:var(--c-text);font:var(--fw-regular) var(--fs-sm)/1.5 var(--font-mono);tab-size:4;transition:border-color var(--dur),box-shadow var(--dur)}
+.ta:focus{outline:0;border-color:var(--c-accent);box-shadow:0 0 0 3px var(--c-accent-soft)}
+.ta.err{border-color:var(--c-danger)}
+.ta.err:focus{box-shadow:0 0 0 3px var(--c-danger-soft)}
 .inp{height:40px;border:1px solid var(--c-border-strong);border-radius:var(--r-sm);padding:0 12px;background:var(--c-bg);color:var(--c-text);width:100%;font-size:var(--fs-md);transition:border-color var(--dur),box-shadow var(--dur)}
 .inp:focus{outline:0;border-color:var(--c-accent);box-shadow:0 0 0 3px var(--c-accent-soft)}
 .inp.err{border-color:var(--c-danger)}
@@ -97,4 +104,6 @@
   .drop{inset:var(--s-2)}
   .fab{display:grid}
   .upfab .menu{display:block}
+  .ta{font-size:16px;height:clamp(110px,28vh,220px)}
+  .scrim:has(.dlg.txt){place-items:start center;padding-top:var(--s-4)}
 }

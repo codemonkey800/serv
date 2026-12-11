@@ -152,6 +152,7 @@ mod tests {
             show_dir: true,
             follow_external,
             mimetypes: None,
+            upload_mode: None,
         }
     }
 

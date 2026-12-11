@@ -12,9 +12,11 @@ use crate::access::{
 };
 use crate::bind::{self, BindAddr};
 use crate::cli::Cli;
+use crate::layers::headers::{self, ResponseHeaders};
 use crate::names::{Excluded, NameFilter, Pattern};
 use crate::prefix::PathPrefix;
 use crate::safe_path::{Root, rule_folder};
+use crate::write::UploadMode;
 
 pub const DEFAULT_ROBOTS: &str = "User-agent: *\nDisallow: /";
 
@@ -66,6 +68,8 @@ pub struct Config {
     pub silent: bool,
     /// `--cors`: `None` = off, `Some(extra allowed headers)` = on.
     pub cors: Option<Vec<String>>,
+    /// Raw `--header NAME: VALUE` values, in order. Use [`Config::headers`].
+    pub header: Vec<String>,
     /// `-o`: path to open in the browser after start.
     pub open: Option<String>,
     /// `-c`: `None` = no-cache + ETag, `Some(-1)` = no-store, `Some(n)` = max-age=n.
@@ -75,6 +79,9 @@ pub struct Config {
     pub proxy: Option<String>,
     /// `--path-prefix`: the URL prefix serv is mounted under; empty means none.
     pub path_prefix: PathPrefix,
+    /// `--random-route`: [`run`](crate::run) adds a random segment under `path_prefix` at
+    /// startup. `serve` and `serve_all` serve `path_prefix` as it is.
+    pub random_route: bool,
     /// `--spa`: root-relative fallback file.
     pub spa: Option<String>,
     pub username: Option<String>,
@@ -130,11 +137,16 @@ pub struct Config {
     pub unsafe_open_write: bool,
     /// Raw `--max-upload` value. Use [`Config::max_upload_bytes`].
     pub max_upload: Option<String>,
+    /// `--upload-mode`: the mode every uploaded file gets. `None` leaves it to the umask.
+    pub upload_mode: Option<UploadMode>,
     pub follow_external_symlinks: bool,
     pub cache_dir: PathBuf,
     pub thumbs: bool,
     /// False with `--no-readme`. Only tells the UI whether to show a folder's README.
     pub readme: bool,
+    /// `--title`, a label for the page title, the UI header and the banner. Trimmed; `validate`
+    /// refuses an empty one.
+    pub title: Option<String>,
     pub qr: bool,
     /// Age after which a search query triggers an index rebuild. Tests shorten it.
     pub search_stale_after: Duration,
@@ -146,6 +158,31 @@ pub struct Config {
 /// users calls it, so a future `--auth-file` ([#13]) should too.
 ///
 /// [#13]: https://github.com/codemonkey800/serv/issues/13
+/// A character a reader can see in a title: not whitespace, and not a zero-width or other
+/// invisible format character (`Cf`, such as U+200B, U+2060 or U+FEFF).
+fn is_visible_title_char(c: char) -> bool {
+    !(c.is_whitespace()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{FEFF}'
+        ))
+}
+
+/// Characters a title can't hold: control characters, the line and paragraph separators, and
+/// the bidi embedding, override and isolate controls that can reorder the text around them.
+fn is_forbidden_title_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
 fn check_user(name_source: &str, password_source: &str, user: &User) -> Result<()> {
     check_name(&user.name).map_err(|e| anyhow!("{name_source}: {e}"))?;
     Password::parse(&user.password).map_err(|e| anyhow!("{password_source}: {e}"))?;
@@ -221,12 +258,14 @@ impl Config {
             ext,
             silent: cli.silent,
             cors,
+            header: cli.header,
             open: optional_value(cli.open, "/"),
             cache: cli.cache,
             utc: cli.utc,
             log_ip: cli.log_ip,
             proxy: cli.proxy,
             path_prefix: cli.path_prefix.unwrap_or_default(),
+            random_route: cli.random_route,
             spa: optional_value(cli.spa, "index.html"),
             username: cli.username,
             password: cli.password,
@@ -257,10 +296,12 @@ impl Config {
             webdav: cli.webdav,
             unsafe_open_write: cli.unsafe_open_write,
             max_upload: cli.max_upload,
+            upload_mode: cli.upload_mode,
             follow_external_symlinks: cli.follow_external_symlinks,
             cache_dir: cli.cache_dir.unwrap_or_else(default_cache_dir),
             thumbs: !cli.no_thumbs,
             readme: !cli.no_readme,
+            title: cli.title.map(|t| t.trim().to_string()),
             qr: !cli.no_qr,
             search_stale_after: Duration::from_secs(10),
             size_deadline: Duration::from_secs(2),
@@ -282,12 +323,14 @@ impl Config {
             ext: "html".into(),
             silent: true,
             cors: None,
+            header: Vec::new(),
             open: None,
             cache: None,
             utc: false,
             log_ip: false,
             proxy: None,
             path_prefix: PathPrefix::default(),
+            random_route: false,
             spa: None,
             username: None,
             password: None,
@@ -318,14 +361,31 @@ impl Config {
             webdav: false,
             unsafe_open_write: false,
             max_upload: None,
+            upload_mode: None,
             follow_external_symlinks: false,
             cache_dir: std::env::temp_dir().join("serv-test-cache"),
             thumbs: true,
             readme: true,
+            title: None,
             qr: false,
             search_stale_after: Duration::from_secs(10),
             size_deadline: Duration::from_secs(2),
         }
+    }
+
+    /// Refuses `--random-route` with `--silent`: the banner is the only place the route is shown.
+    /// [`run`](crate::run) calls this before it adds the random segment; `serve` and `serve_all`
+    /// ignore `random_route`, so they don't need it.
+    pub fn check_random_route(&self) -> Result<()> {
+        if self.random_route && self.silent {
+            let route = self.named("random_route", "--random-route");
+            let silent = self.named("silent", "--silent");
+            bail!(
+                "{route} can't be used with {silent}: the banner is the only place the route \
+                 is shown, so nobody could reach the server. Drop one of them"
+            );
+        }
+        Ok(())
     }
 
     /// Checks flag combinations that can't work or aren't safe.
@@ -394,6 +454,12 @@ impl Config {
                 "--max-upload {raw:?} is not a size; use a number with an optional K, M, G or T suffix, like 500M"
             );
         }
+        if self.upload_mode.is_some() && !cfg!(unix) {
+            let flag = self.named("upload_mode", "--upload-mode");
+            bail!(
+                "{flag} works only on Unix (Linux, macOS, BSD), because this system has no file modes; remove it"
+            );
+        }
         if self.webdav && !self.show_dir {
             bail!(
                 "--webdav needs directory listings, because PROPFIND is a folder listing; \
@@ -401,6 +467,8 @@ impl Config {
             );
         }
         self.names()?;
+        self.check_title()?;
+        self.headers()?;
         let open_addrs: Vec<String> = self
             .address
             .iter()
@@ -428,6 +496,27 @@ impl Config {
                  (or bind to loopback with -a 127.0.0.1)",
                 self.write_flags(),
                 open_addrs.join(" and ")
+            );
+        }
+        Ok(())
+    }
+
+    /// `--title` must be visible text on one line: it goes into the page title, the header and
+    /// the banner. A title with no visible character (blank, or only zero-width ones like
+    /// U+200B) counts as empty, and control characters, line and paragraph separators and
+    /// bidi controls are refused.
+    fn check_title(&self) -> Result<()> {
+        let Some(title) = &self.title else {
+            return Ok(());
+        };
+        let flag = self.named("title", "--title (or SERV_TITLE)");
+        if !title.chars().any(is_visible_title_char) {
+            bail!("{flag} is empty; give it some text, or drop it");
+        }
+        if title.chars().any(is_forbidden_title_char) {
+            bail!(
+                "{flag} can't hold control characters, line breaks or text-direction controls, \
+                 such as a line break or a tab"
             );
         }
         Ok(())
@@ -845,6 +934,20 @@ impl Config {
     pub fn names(&self) -> Result<NameFilter> {
         NameFilter::new(self.dotfiles, &self.hide)
             .map_err(|e| anyhow!("{}: {e}", self.named("hide", "--hide")))
+    }
+
+    /// The `--header` values, checked. Errors say which value is wrong and where it came from.
+    pub fn headers(&self) -> Result<ResponseHeaders> {
+        let mut pairs = Vec::with_capacity(self.header.len());
+        for (i, spec) in self.header.iter().enumerate() {
+            let source = if self.file_keys.contains(&"header") {
+                format!("`header` value {} in {}", i + 1, self.config_file_name())
+            } else {
+                format!("--header value {}", i + 1)
+            };
+            pairs.push(headers::parse(spec).map_err(|e| anyhow!("{source}: {e}"))?);
+        }
+        Ok(ResponseHeaders::new(pairs))
     }
 
     pub fn scheme(&self) -> &'static str {

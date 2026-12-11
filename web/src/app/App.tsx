@@ -63,6 +63,14 @@ function Breadcrumbs() {
   );
 }
 
+/**
+ * The header's label: `--title`, else `serv`. Until info loads it is the page's own `<title>`,
+ * which the server wrote from the same flag, so the label never changes after load.
+ */
+export function brandLabel(): string {
+  return currentInfo()?.title ?? (document.title || 'serv');
+}
+
 function BrandMark() {
   return (
     <>
@@ -72,7 +80,7 @@ function BrandMark() {
         <rect x="4" y="16.5" width="16" height="2" rx="1" fill="#fff" />
         <circle cx="12" cy="7.6" r="1.3" fill="#fff" />
       </svg>
-      <span>serv</span>
+      <span title={currentInfo()?.title}>{brandLabel()}</span>
     </>
   );
 }
