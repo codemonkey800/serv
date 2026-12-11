@@ -141,6 +141,7 @@ fn every_key_works_under_its_kebab_case_name() {
         ("allow_mkdir", "true"),
         ("allow_rename", "true"),
         ("allow_delete", "true"),
+        ("anonymous", "true"),
         ("webdav", "true"),
         ("unsafe_open_write", "true"),
         ("max_upload", "\"2G\""),
@@ -188,6 +189,7 @@ fn every_key_works_under_its_kebab_case_name() {
     assert_eq!(c.mimetypes, Some(d.join("m.types")));
     assert!(c.live_reload && c.write && c.webdav && c.unsafe_open_write);
     assert!(c.allow_upload && c.allow_mkdir && c.allow_rename && c.allow_delete);
+    assert!(c.anonymous && c.anonymous_dir.is_none());
     assert_eq!(c.max_upload.as_deref(), Some("2G"));
     assert!(c.follow_external_symlinks);
     assert_eq!(c.cache_dir, d.join("cache"));
@@ -930,4 +932,49 @@ fn a_bad_allow_folder_from_the_file_names_the_key_and_the_file() {
     let e = c.validate().unwrap_err().to_string();
     assert!(e.contains("`allow-upload`"), "{e}");
     assert!(e.contains("serv.toml"), "{e}");
+}
+
+#[test]
+fn the_anonymous_key_takes_a_folder_or_a_boolean() {
+    let c = load_ok("anonymous = \"pub\"\n", &[], &[]);
+    assert_eq!(c.anonymous_dir.as_deref(), Some("pub"));
+    assert!(!c.anonymous);
+    let c = load_ok("anonymous = true\n", &[], &[]);
+    assert!(c.anonymous && c.anonymous_dir.is_none());
+    let c = load_ok("anonymous = false\n", &[], &[]);
+    assert!(!c.anonymous && c.anonymous_dir.is_none());
+}
+
+#[test]
+fn a_flag_and_a_variable_each_beat_the_files_anonymous() {
+    let c = load_ok("anonymous = \"a\"\n", &["--anonymous=b"], &[]);
+    assert_eq!(c.anonymous_dir.as_deref(), Some("b"));
+    let c = load_ok("anonymous = \"a\"\n", &[], &[("SERV_ANONYMOUS", "c")]);
+    assert_eq!(c.anonymous_dir.as_deref(), Some("c"));
+    let c = load_ok("anonymous = \"a\"\n", &["--anonymous=false"], &[]);
+    assert!(!c.anonymous && c.anonymous_dir.is_none());
+}
+
+#[test]
+fn an_anonymous_error_from_the_file_names_the_key_and_the_file() {
+    let (dir, file) = config("anonymous = \"missing\"\n");
+    let mut c = try_parse_env(
+        &["--config", s(&file), "--auth", "me:pw", s(dir.path())],
+        &[],
+    )
+    .unwrap();
+    c.address = vec![Ipv4Addr::LOCALHOST.into()];
+    let e = c.validate().unwrap_err().to_string();
+    assert!(e.contains("`anonymous`"), "{e}");
+    assert!(e.contains("serv.toml"), "{e}");
+
+    // The same key without a user.
+    let (dir, file) = config("anonymous = true\n");
+    let mut c = try_parse_env(&["--config", s(&file), s(dir.path())], &[]).unwrap();
+    c.address = vec![Ipv4Addr::LOCALHOST.into()];
+    let e = c.validate().unwrap_err().to_string();
+    assert!(
+        e.contains("`anonymous` in serv.toml needs at least one user"),
+        "{e}"
+    );
 }

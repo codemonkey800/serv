@@ -116,6 +116,7 @@ keys! {
     allow_mkdir: Flexible,
     allow_rename: Flexible,
     allow_delete: Flexible,
+    anonymous: Flexible,
     webdav: bool,
     unsafe_open_write: bool,
     max_upload: Size,

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 
-use crate::access::{Access, Op, Ops, Password, User, Users, check_name, parse_dir};
+use crate::access::{Access, Grants, Op, Ops, Password, User, Users, check_name, parse_dir};
 use crate::bind::{self, BindAddr};
 use crate::cli::Cli;
 use crate::names::{Excluded, NameFilter, Pattern};
@@ -114,6 +114,13 @@ pub struct Config {
     /// The `--allow-*=WORD` values that read as the bare flag (`true`, `yes`, `1`, ...), as
     /// written. `access` refuses one that also names a folder in the root.
     pub allow_words: Vec<(Op, String)>,
+    /// `--anonymous` with no folder: let anyone read everywhere.
+    pub anonymous: bool,
+    /// `--anonymous=DIR`, as written, relative to the served root. `access` checks it on disk.
+    pub anonymous_dir: Option<String>,
+    /// The `--anonymous=WORD` value that reads as the bare flag, as written. `access` refuses
+    /// it when it also names a folder in the root.
+    pub anonymous_word: Option<String>,
     /// `--webdav`: serve the root read-only over WebDAV at `/dav/`.
     pub webdav: bool,
     pub unsafe_open_write: bool,
@@ -183,6 +190,20 @@ impl Config {
                 },
             }
         }
+        let mut anonymous = false;
+        let mut anonymous_dir = None;
+        let mut anonymous_word = None;
+        if let Some(v) = cli.anonymous {
+            match boolish(&v) {
+                Some(on) => {
+                    anonymous = on;
+                    if on {
+                        anonymous_word = Some(v);
+                    }
+                }
+                None => anonymous_dir = Some(v),
+            }
+        }
         Config {
             root,
             port: cli.port,
@@ -225,6 +246,9 @@ impl Config {
             allow_delete: allow_bools[3],
             allow_dirs,
             allow_words,
+            anonymous,
+            anonymous_dir,
+            anonymous_word,
             webdav: cli.webdav,
             unsafe_open_write: cli.unsafe_open_write,
             max_upload: cli.max_upload,
@@ -282,6 +306,9 @@ impl Config {
             allow_delete: false,
             allow_dirs: Vec::new(),
             allow_words: Vec::new(),
+            anonymous: false,
+            anonymous_dir: None,
+            anonymous_word: None,
             webdav: false,
             unsafe_open_write: false,
             max_upload: None,
@@ -316,6 +343,13 @@ impl Config {
         }
         self.users()?;
         self.access()?;
+        if (self.anonymous || self.anonymous_dir.is_some()) && !self.has_auth() {
+            bail!(
+                "{} needs at least one user: add --auth USER:PASS, or drop it \
+                 (without a login, everyone can already read)",
+                self.named("anonymous", "--anonymous")
+            );
+        }
         if self.tls {
             for (flag, path) in [("--cert", &self.cert), ("--key", &self.key)] {
                 if !path.is_file() {
@@ -380,6 +414,13 @@ impl Config {
                 "{} can't be used when PATH is a file ({root}): there is no folder to write to. \
                  Serve the folder, or drop the flag",
                 self.write_flags()
+            );
+        }
+        if self.anonymous_dir.is_some() {
+            let flag = self.named("anonymous", "--anonymous");
+            bail!(
+                "{flag} can't name a folder when PATH is a file ({root}): there is no folder to \
+                 scope it to. Use the bare {flag}, or serve the folder"
             );
         }
         if self.webdav {
@@ -544,8 +585,15 @@ impl Config {
     /// that names the flag (or the config file's key) it came from.
     pub fn access(&self) -> Result<Access> {
         self.check_boolean_words()?;
-        let mut folders: Vec<(PathBuf, Ops)> = Vec::new();
-        if !self.allow_dirs.is_empty() {
+        let group = |ops: Ops| {
+            if self.has_auth() {
+                Grants::users(ops)
+            } else {
+                Grants::anyone(ops)
+            }
+        };
+        let mut folders: Vec<(PathBuf, Grants)> = Vec::new();
+        if !self.allow_dirs.is_empty() || self.anonymous_dir.is_some() {
             let root = Root::new(&self.root)
                 .with_context(|| format!("cannot open root folder {}", self.root.display()))?;
             for (op, dir) in &self.allow_dirs {
@@ -559,14 +607,20 @@ impl Config {
                 let source = self.named(id, flag);
                 let rel = parse_dir(dir).map_err(|e| anyhow!("{source}: {e}"))?;
                 let folder = rule_folder(&root, &rel).map_err(|e| anyhow!("{source}: {e}"))?;
-                folders.push((folder, Ops::of(*op)));
+                folders.push((folder, group(Ops::of(*op))));
+            }
+            if let Some(dir) = &self.anonymous_dir {
+                let source = self.named("anonymous", "--anonymous (or SERV_ANONYMOUS)");
+                let rel = parse_dir(dir).map_err(|e| anyhow!("{source}: {e}"))?;
+                let folder = rule_folder(&root, &rel).map_err(|e| anyhow!("{source}: {e}"))?;
+                folders.push((folder, Grants::anyone(Ops::READ)));
             }
         }
-        Ok(Access::from_flags(
-            self.write_ops(),
-            &folders,
-            self.has_auth(),
-        ))
+        let mut everywhere = group(Ops::READ.union(self.write_ops()));
+        if self.anonymous {
+            everywhere.anyone = everywhere.anyone.with(Op::Read);
+        }
+        Ok(Access::from_flag_grants(everywhere, &folders))
     }
 
     /// Refuses a `--allow-*=WORD` that reads as the bare flag (`true`, `yes`, `1`, ...) while a
@@ -585,6 +639,16 @@ impl Config {
             bail!(
                 "{source}: {word:?} reads as the bare {flag} (the whole share), but the served \
                  folder has a folder named {word:?}; write {flag}=./{word} to limit {op} to that folder"
+            );
+        }
+        if let Some(word) = &self.anonymous_word
+            && self.root.join(word).is_dir()
+        {
+            let source = self.named("anonymous", "--anonymous (or SERV_ANONYMOUS)");
+            bail!(
+                "{source}: {word:?} reads as the bare --anonymous (read everywhere), but the \
+                 served folder has a folder named {word:?}; write --anonymous=./{word} to limit it \
+                 to that folder"
             );
         }
         Ok(())

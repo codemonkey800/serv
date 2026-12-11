@@ -315,6 +315,11 @@ fn optional_values_never_swallow_the_root() {
     assert_eq!(c.robots.as_deref(), Some(DEFAULT_ROBOTS));
     assert_eq!(c.root, PathBuf::from("dist"));
     assert_eq!(c.port, Some(0));
+
+    let c = parse(&["--anonymous", "dist"]);
+    assert!(c.anonymous);
+    assert_eq!(c.anonymous_dir, None);
+    assert_eq!(c.root, PathBuf::from("dist"));
 }
 
 #[test]
@@ -1455,7 +1460,9 @@ fn env_vars_set_optional_value_flags() {
         ("SERV_OPEN", "/docs"),
         ("SERV_SPA", "app.html"),
         ("SERV_ROBOTS", "User-agent: *"),
+        ("SERV_ANONYMOUS", "pub"),
     ]);
+    assert_eq!(c.anonymous_dir.as_deref(), Some("pub"));
     assert_eq!(c.cors, Some(vec!["X-Foo".to_string()]));
     assert_eq!(c.open.as_deref(), Some("/docs"));
     assert_eq!(c.spa.as_deref(), Some("app.html"));
@@ -1632,6 +1639,11 @@ fn optional_value_variables() {
         parse_env(&[("SERV_ROBOTS", "true")]).robots.as_deref(),
         Some(DEFAULT_ROBOTS)
     );
+    let c = parse_env(&[("SERV_ANONYMOUS", "true")]);
+    assert!(c.anonymous && c.anonymous_dir.is_none());
+    let c = parse_env(&[("SERV_ANONYMOUS", "inbox")]);
+    assert!(!c.anonymous);
+    assert_eq!(c.anonymous_dir.as_deref(), Some("inbox"));
     assert_eq!(
         parse_env(&[("SERV_ROBOTS", "User-agent: bot\nDisallow: /x")])
             .robots
@@ -1647,7 +1659,9 @@ fn false_turns_optional_value_flags_off() {
         ("SERV_OPEN", "false"),
         ("SERV_SPA", "false"),
         ("SERV_ROBOTS", "false"),
+        ("SERV_ANONYMOUS", "false"),
     ]);
+    assert!(!c.anonymous && c.anonymous_dir.is_none());
     assert_eq!(c.cors, None);
     assert_eq!(c.open, None);
     assert_eq!(c.spa, None);
@@ -1665,6 +1679,9 @@ fn optional_values_read_the_same_words_as_switches() {
             Some("index.html"),
             "SERV_SPA={word}"
         );
+        let c = parse_env(&[("SERV_ANONYMOUS", word)]);
+        assert!(c.anonymous, "SERV_ANONYMOUS={word}");
+        assert_eq!(c.anonymous_dir, None, "SERV_ANONYMOUS={word}");
     }
     for word in BOOL_WORDS_OFF {
         assert!(!parse_env(&[("SERV_GZIP", word)]).gzip, "SERV_GZIP={word}");
@@ -1673,6 +1690,9 @@ fn optional_values_read_the_same_words_as_switches() {
             None,
             "SERV_SPA={word}"
         );
+        let c = parse_env(&[("SERV_ANONYMOUS", word)]);
+        assert!(!c.anonymous, "SERV_ANONYMOUS={word}");
+        assert_eq!(c.anonymous_dir, None, "SERV_ANONYMOUS={word}");
     }
 }
 
@@ -2056,5 +2076,236 @@ mod allow_switches {
         c.write = true;
         c.address = vec![Ipv4Addr::UNSPECIFIED.into()];
         assert!(err_of(&c).starts_with("--write on"));
+    }
+}
+
+// ---- --anonymous[=DIR] ----
+
+mod anonymous {
+    use super::*;
+    use serv::access::{Access, Caller, Op, Ops};
+    use std::path::Path;
+
+    fn site() -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        for d in ["pub", "a/b", "yes"] {
+            std::fs::create_dir_all(root.path().join(d)).unwrap();
+        }
+        std::fs::write(root.path().join("file.txt"), "x").unwrap();
+        root
+    }
+
+    fn with_root(root: &tempfile::TempDir, flags: &[&str]) -> Config {
+        let mut c = parse(flags);
+        c.root = root.path().to_path_buf();
+        c.address = vec![Ipv4Addr::LOCALHOST.into()];
+        c
+    }
+
+    fn err_of(c: &Config) -> String {
+        c.validate().unwrap_err().to_string()
+    }
+
+    /// The table as `(folder, anyone, users)`, shallowest first.
+    fn table(a: &Access) -> Vec<(String, Ops, Ops)> {
+        a.rules()
+            .map(|r| (r.to_string(), r.grants.anyone, r.grants.users))
+            .collect()
+    }
+
+    fn row(folder: &str, anyone: Ops, users: Ops) -> (String, Ops, Ops) {
+        (folder.to_string(), anyone, users)
+    }
+
+    #[test]
+    fn off_by_default() {
+        let c = parse(&[]);
+        assert!(!c.anonymous);
+        assert_eq!(c.anonymous_dir, None);
+        assert_eq!(c.anonymous_word, None);
+    }
+
+    #[test]
+    fn the_bare_flag_and_the_folder_form() {
+        let c = parse(&["--anonymous"]);
+        assert!(c.anonymous);
+        assert_eq!(c.anonymous_dir, None);
+        let c = parse(&["--anonymous=pub"]);
+        assert!(!c.anonymous);
+        assert_eq!(c.anonymous_dir.as_deref(), Some("pub"));
+        assert_eq!(c.anonymous_word, None);
+    }
+
+    #[test]
+    fn the_variable_reads_true_a_folder_or_false() {
+        let c = try_parse_env(&[], &[("SERV_ANONYMOUS", "true")]).unwrap();
+        assert!(c.anonymous && c.anonymous_dir.is_none());
+        let c = try_parse_env(&[], &[("SERV_ANONYMOUS", "inbox")]).unwrap();
+        assert!(!c.anonymous);
+        assert_eq!(c.anonymous_dir.as_deref(), Some("inbox"));
+        let c = try_parse_env(&[], &[("SERV_ANONYMOUS", "false")]).unwrap();
+        assert!(!c.anonymous && c.anonymous_dir.is_none());
+    }
+
+    #[test]
+    fn every_boolean_word_is_the_bare_flag_or_off() {
+        for word in BOOL_WORDS_ON {
+            let c = parse(&[&format!("--anonymous={word}")]);
+            assert!(c.anonymous, "{word}");
+            assert_eq!(c.anonymous_dir, None, "{word}");
+            assert_eq!(c.anonymous_word.as_deref(), Some(word), "{word}");
+        }
+        for word in BOOL_WORDS_OFF {
+            let c = parse(&[&format!("--anonymous={word}")]);
+            assert!(!c.anonymous, "{word}");
+            assert_eq!(c.anonymous_dir, None, "{word}");
+            assert_eq!(c.anonymous_word, None, "{word}");
+        }
+    }
+
+    #[test]
+    fn a_flag_given_twice_is_a_parse_error() {
+        parse_err(&["--anonymous=a", "--anonymous=b"]);
+        parse_err(&["--anonymous", "--anonymous=b"]);
+    }
+
+    #[test]
+    fn a_value_after_a_space_is_the_root() {
+        let c = parse(&["--anonymous", "pub"]);
+        assert_eq!(c.root, PathBuf::from("pub"));
+        assert!(c.anonymous);
+        assert_eq!(c.anonymous_dir, None);
+    }
+
+    #[test]
+    fn an_empty_value_stops_validate() {
+        let root = site();
+        let c = with_root(&root, &["--auth", "me:pw", "--anonymous="]);
+        let e = err_of(&c);
+        assert!(e.contains("--anonymous"), "{e}");
+        assert!(e.contains("empty"), "{e}");
+    }
+
+    #[test]
+    fn the_bare_flag_opens_read_and_keeps_the_users_rights() {
+        let root = site();
+        let c = with_root(&root, &["--auth", "me:pw", "--write", "--anonymous"]);
+        c.validate().unwrap();
+        let a = c.access().unwrap();
+        assert_eq!(table(&a), [row("/", Ops::READ, Ops::ALL)]);
+    }
+
+    #[test]
+    fn a_folder_opens_read_there_and_keeps_the_rest_for_users() {
+        let root = site();
+        let c = with_root(&root, &["--auth", "me:pw", "--anonymous=pub"]);
+        c.validate().unwrap();
+        let a = c.access().unwrap();
+        assert_eq!(
+            table(&a),
+            [
+                row("/", Ops::NONE, Ops::READ),
+                row("/pub", Ops::READ, Ops::READ)
+            ]
+        );
+        assert!(!a.can(&Caller::Anonymous, Path::new(""), Op::Read));
+        assert!(a.can(&Caller::Anonymous, Path::new("pub/x"), Op::Read));
+    }
+
+    #[test]
+    fn a_folder_copies_the_allow_rule_above_it() {
+        let root = site();
+        let c = with_root(
+            &root,
+            &["--auth", "me:pw", "--allow-upload=a", "--anonymous=a/b"],
+        );
+        c.validate().unwrap();
+        let a = c.access().unwrap();
+        let upload = Ops::READ.with(Op::Upload);
+        assert_eq!(
+            table(&a),
+            [
+                row("/", Ops::NONE, Ops::READ),
+                row("/a", Ops::NONE, upload),
+                row("/a/b", Ops::READ, upload),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_flag_needs_a_user() {
+        let root = site();
+        for flags in [&["--anonymous"][..], &["--anonymous=pub"][..]] {
+            let c = with_root(&root, flags);
+            let e = err_of(&c);
+            assert!(e.contains("--anonymous needs at least one user"), "{e}");
+            assert!(e.contains("--auth USER:PASS"), "{e}");
+        }
+        // With a user it goes through, and `--anonymous=false` needs none.
+        with_root(&root, &["--anonymous", "--auth", "me:pw"])
+            .validate()
+            .unwrap();
+        with_root(&root, &["--anonymous=false"]).validate().unwrap();
+    }
+
+    #[test]
+    fn a_missing_folder_names_the_flag() {
+        let root = site();
+        let c = with_root(&root, &["--auth", "me:pw", "--anonymous=nope"]);
+        let e = err_of(&c);
+        assert!(e.contains("--anonymous"), "{e}");
+        assert!(e.contains("does not exist"), "{e}");
+        let c = with_root(&root, &["--auth", "me:pw", "--anonymous=file.txt"]);
+        let e = err_of(&c);
+        assert!(e.contains("not a folder"), "{e}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_folder_is_refused() {
+        let root = site();
+        std::os::unix::fs::symlink("pub", root.path().join("link")).unwrap();
+        for dir in ["link", "link/x"] {
+            let c = with_root(&root, &["--auth", "me:pw", &format!("--anonymous={dir}")]);
+            let e = err_of(&c);
+            assert!(e.contains("--anonymous"), "{dir}: {e}");
+        }
+        let c = with_root(&root, &["--auth", "me:pw", "--anonymous=link"]);
+        assert!(err_of(&c).contains("symlink"));
+    }
+
+    #[test]
+    fn a_boolean_word_that_names_a_folder_stops_serv() {
+        let root = site();
+        for word in ["true", "t", "y", "yes", "on", "1"] {
+            std::fs::create_dir_all(root.path().join(word)).unwrap();
+            let c = with_root(&root, &["--auth", "me:pw", &format!("--anonymous={word}")]);
+            let e = err_of(&c);
+            assert!(e.contains(&format!("--anonymous=./{word}")), "{word}: {e}");
+            // The dot form names the folder, and goes through.
+            let c = with_root(
+                &root,
+                &["--auth", "me:pw", &format!("--anonymous=./{word}")],
+            );
+            c.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn single_file_mode_allows_the_bare_flag_only() {
+        let root = site();
+        let file = root.path().join("file.txt");
+        let file = file.to_str().unwrap();
+        let mut c = parse(&["--auth", "me:pw", "--anonymous"]);
+        c.root = PathBuf::from(file);
+        c.address = vec![Ipv4Addr::LOCALHOST.into()];
+        c.validate().unwrap();
+
+        let mut c = parse(&["--auth", "me:pw", "--anonymous=pub"]);
+        c.root = PathBuf::from(file);
+        c.address = vec![Ipv4Addr::LOCALHOST.into()];
+        let e = err_of(&c);
+        assert!(e.contains("--anonymous"), "{e}");
+        assert!(e.contains("PATH is a file"), "{e}");
     }
 }
