@@ -2,7 +2,7 @@ import { render, screen } from '@solidjs/testing-library';
 import { flush } from 'solid-js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { listings } from '../api/cache';
-import { resetInfo } from '../api/info';
+import { currentInfo, resetInfo } from '../api/info';
 import { resetSearch } from '../search';
 import { App, crumbs, stray } from './App';
 import { syncRoute } from './router';
@@ -124,9 +124,12 @@ describe('App shell', () => {
     it('shows serv when info has no title and the document has none', async () => {
       stubTitle();
       const { container } = render(() => <App />);
+      // The label is `serv` before info loads too, so wait until info has really loaded.
+      await vi.waitFor(() => expect(currentInfo()?.rootName).toBe('r'));
       await new Promise((r) => setTimeout(r, 0));
       flush();
       expect(container.querySelector('.brand')?.textContent).toBe('serv');
+      expect(container.querySelector('.brand span')).not.toHaveAttribute('title');
     });
 
     it('shows the title once info has loaded, with the full text as a tooltip', async () => {
