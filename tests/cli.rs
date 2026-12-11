@@ -1,5 +1,5 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use serv::access::Scheme;
@@ -982,6 +982,61 @@ fn validate_log_file_inside_the_served_folder_is_refused() {
     let mut c = valid(&root);
     c.log_file = Some(root.path().join("new.log"));
     c.log_format = Some("off".into());
+    c.validate().unwrap();
+}
+
+/// `to` as a path relative to the folder `from` (both absolute): `../../x/y`.
+#[cfg(unix)]
+fn relative_from(from: &Path, to: &Path) -> PathBuf {
+    let mut rel = PathBuf::new();
+    for _ in from.components().skip(1) {
+        rel.push("..");
+    }
+    rel.join(to.strip_prefix("/").unwrap())
+}
+
+/// Opening a dangling symlink creates its target, so the target is what must be outside.
+#[cfg(unix)]
+#[test]
+fn validate_log_file_dangling_symlink_into_the_served_folder_is_refused() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let inside = root.path().join("new.log");
+
+    // A link outside the folder to a target inside it, directly and through a chain.
+    let direct = elsewhere.path().join("direct.log");
+    symlink(&inside, &direct).unwrap();
+    let hop = elsewhere.path().join("hop.log");
+    symlink(&direct, &hop).unwrap();
+    // A relative target, resolved from the link's own folder.
+    let relative = elsewhere.path().join("relative.log");
+    let up = relative_from(elsewhere.path(), &inside);
+    symlink(up, &relative).unwrap();
+
+    for link in [direct, hop, relative] {
+        let mut c = valid(&root);
+        c.log_file = Some(link.clone());
+        let e = err_of(&c);
+        assert!(e.contains("inside the served folder"), "{link:?}: {e}");
+    }
+    assert!(!inside.exists());
+
+    // A dangling link whose target is outside the folder is fine.
+    let ok = elsewhere.path().join("ok.log");
+    symlink(elsewhere.path().join("target.log"), &ok).unwrap();
+    let mut c = valid(&root);
+    c.log_file = Some(ok);
+    c.validate().unwrap();
+
+    // A loop can't be resolved, so the open reports it rather than the check hanging.
+    let a = elsewhere.path().join("a.log");
+    let b = elsewhere.path().join("b.log");
+    symlink(&b, &a).unwrap();
+    symlink(&a, &b).unwrap();
+    let mut c = valid(&root);
+    c.log_file = Some(a);
     c.validate().unwrap();
 }
 

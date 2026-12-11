@@ -1012,15 +1012,28 @@ impl Config {
 }
 
 /// Where a log file is, canonical: the file itself when it exists, else its canonical parent
-/// plus the file name. `None` when the parent can't be resolved either (a later open reports
-/// that).
+/// plus the file name. A symlink that dangles is followed to where opening it would create the
+/// file (a chain of them too, up to a limit), so a link outside the served folder can't hide a
+/// target inside it. `None` when that can't be resolved (a later open reports it).
 fn resolve_for_log(file: &Path) -> Option<PathBuf> {
-    if let Ok(real) = file.canonicalize() {
-        return Some(real);
+    const MAX_LINKS: usize = 40;
+    let mut file = file.to_path_buf();
+    for _ in 0..MAX_LINKS {
+        if let Ok(real) = file.canonicalize() {
+            return Some(real);
+        }
+        let dir = file.parent().filter(|d| !d.as_os_str().is_empty());
+        let dir = dir.unwrap_or(Path::new("."));
+        let is_link = std::fs::symlink_metadata(&file).is_ok_and(|m| m.file_type().is_symlink());
+        if is_link {
+            // Opening creates the link's target, so that is the file to check.
+            let target = std::fs::read_link(&file).ok()?;
+            file = dir.join(target);
+            continue;
+        }
+        return Some(dir.canonicalize().ok()?.join(file.file_name()?));
     }
-    let dir = file.parent().filter(|d| !d.as_os_str().is_empty());
-    let dir = dir.unwrap_or(Path::new(".")).canonicalize().ok()?;
-    Some(dir.join(file.file_name()?))
+    None
 }
 
 /// Parses sizes like `500`, `500K`, `500M`, `2G`, `1T`, `1.5G`, `10MB`, `10MiB`.
