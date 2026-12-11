@@ -284,3 +284,60 @@ async fn write_with_users_sends_no_header() {
     assert_eq!(r.status(), 200);
     assert_eq!(sandbox(&r), None);
 }
+
+/// The drop-box config: `/` is for signed-in users only and `/drop` lets anyone read and upload.
+async fn drop_box_config() -> common::TestServer {
+    let srv = spawn_with(
+        &["drop"],
+        vec![
+            rule("/", &[("users", "all")]),
+            rule("/drop", &[("anyone", "read"), ("anyone", "upload")]),
+        ],
+        |_| {},
+    )
+    .await;
+    srv.write("drop/x.html", b"<script>1</script>");
+    srv.write("drop/x.png", b"png");
+    srv.write("x.html", b"<script>1</script>");
+    srv
+}
+
+#[tokio::test]
+async fn a_drop_box_beside_signed_in_only_rights_is_sandboxed() {
+    let srv = drop_box_config().await;
+    for who in [None, Some(ALICE)] {
+        let r = get_as(&srv, "/drop/x.html", who).await;
+        assert_eq!(r.status(), 200);
+        assert_eq!(sandbox(&r), Some("sandbox"), "{who:?}");
+    }
+    // Types that can't run script stay alone.
+    let r = get_as(&srv, "/drop/x.png", None).await;
+    assert_eq!(sandbox(&r), None);
+    // At the root every signed-in user holds the same, and anonymous callers can't open it.
+    let r = get_as(&srv, "/x.html", Some(ALICE)).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(sandbox(&r), None);
+}
+
+#[tokio::test]
+async fn a_folder_where_anyone_holds_everything_is_sandboxed_when_others_hold_more_elsewhere() {
+    let srv = spawn_with(
+        &["inbox"],
+        vec![
+            rule("/", &[("anyone", "read"), ("users", "all")]),
+            rule("/inbox", &[("anyone", "all")]),
+        ],
+        |_| {},
+    )
+    .await;
+    srv.write("inbox/evil.html", b"<script>1</script>");
+    srv.write("pub.html", b"<script>1</script>");
+    for who in [None, Some(ALICE)] {
+        let r = get_as(&srv, "/inbox/evil.html", who).await;
+        assert_eq!(r.status(), 200);
+        assert_eq!(sandbox(&r), Some("sandbox"), "{who:?}");
+    }
+    // The root: only signed-in users upload there, and they hold everything.
+    let r = get_as(&srv, "/pub.html", Some(ALICE)).await;
+    assert_eq!(sandbox(&r), None);
+}

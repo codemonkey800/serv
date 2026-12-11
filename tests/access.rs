@@ -1020,6 +1020,20 @@ fn uniform_rights_needs_no_names_and_matching_groups() {
         users: Ops::ALL,
         names: vec![],
     }));
+    // `users` holding more than `anyone` is not uniform.
+    assert!(!r(Grants {
+        anyone: Ops::READ,
+        users: Ops::READ.with(Op::Upload),
+        names: vec![],
+    }));
+    // Different groups in different rules: anonymous and signed-in callers differ.
+    assert!(
+        !Access::from_rules(vec![
+            rule("", Grants::users(Ops::ALL)),
+            rule("drop", Grants::anyone(Ops::READ.with(Op::Upload))),
+        ])
+        .uniform_rights()
+    );
     // Any name breaks it.
     assert!(!r(Grants::named("alice", Ops::READ)));
     assert!(!standard_tree().uniform_rights());
@@ -1028,11 +1042,7 @@ fn uniform_rights_needs_no_names_and_matching_groups() {
 #[test]
 fn sandboxed_when_a_limited_caller_can_upload() {
     let sandboxed = |grants: Grants| {
-        // A second rule keeps the table from being uniform when the root's grants are.
-        let a = Access::from_rules(vec![
-            rule("", grants),
-            rule("other", Grants::named("zed", Ops::READ)),
-        ]);
+        let a = Access::from_rules(vec![rule("", grants)]);
         a.sandboxed(Path::new("x"))
     };
 
@@ -1041,7 +1051,7 @@ fn sandboxed_when_a_limited_caller_can_upload() {
     assert!(!flags.sandboxed(Path::new("")));
     assert!(!flags.sandboxed(Path::new("x/y")));
 
-    // `anyone = read, users = all`: nobody holds upload without all.
+    // `anyone = read, users = all`: the only uploaders hold everything a viewer holds.
     assert!(!sandboxed(Grants {
         anyone: Ops::READ,
         users: Ops::ALL,
@@ -1061,10 +1071,53 @@ fn sandboxed_when_a_limited_caller_can_upload() {
         users: Ops::READ.with(Op::Upload),
         names: vec![],
     }));
-    // A named user with upload and not the rest.
+    // A named user with upload and not the rest, while another user holds more.
     assert!(sandboxed(
-        Grants::anyone(Ops::READ).with_named("bob", Ops::of(Op::Upload))
+        Grants::anyone(Ops::READ)
+            .with_named("bob", Ops::of(Op::Upload))
+            .with_named("alice", Ops::ALL)
     ));
+}
+
+#[test]
+fn sandboxed_when_anonymous_and_signed_in_callers_differ_between_rules() {
+    // The drop box next to `users = all`: anonymous can upload to /drop, and a signed-in
+    // caller who opens the page holds `all` at the root.
+    let a = Access::from_rules(vec![
+        rule("", Grants::users(Ops::ALL)),
+        rule("drop", Grants::anyone(Ops::READ.with(Op::Upload))),
+    ]);
+    assert!(!a.uniform_rights());
+    assert!(a.sandboxed(Path::new("drop")));
+    assert!(a.sandboxed(Path::new("drop/x.html")));
+    // Where only signed-in callers act, they all hold the same.
+    assert!(!a.sandboxed(Path::new("elsewhere")));
+}
+
+#[test]
+fn sandboxed_when_the_uploader_holds_everything_here_but_not_elsewhere() {
+    // `/inbox` gives anyone all five operations, but a signed-in user who opens a page planted
+    // there holds `all` at the root too, where the anonymous uploader holds only `read`.
+    let a = Access::from_rules(vec![
+        rule(
+            "",
+            Grants {
+                anyone: Ops::READ,
+                users: Ops::ALL,
+                names: vec![],
+            },
+        ),
+        rule("inbox", Grants::anyone(Ops::ALL)),
+    ]);
+    assert!(a.sandboxed(Path::new("inbox")));
+    assert!(a.sandboxed(Path::new("inbox/evil.html")));
+    assert!(!a.sandboxed(Path::new("pub/p.txt")));
+    // Without anything to gain: nobody else holds more than the anonymous caller.
+    let b = Access::from_rules(vec![
+        rule("", Grants::anyone(Ops::READ)),
+        rule("inbox", Grants::anyone(Ops::ALL)),
+    ]);
+    assert!(!b.sandboxed(Path::new("inbox")));
 }
 
 #[test]
@@ -1074,7 +1127,9 @@ fn sandboxed_looks_at_the_closest_rule() {
     assert!(!a.sandboxed(Path::new("")));
     assert!(!a.sandboxed(Path::new("pub/p.txt")));
     assert!(!a.sandboxed(Path::new("private/s.txt")));
-    assert!(!a.sandboxed(Path::new("people/bob/b.txt")));
+    // Bob holds `all` in his folder but only `read` at the root, where alice holds `all`: a
+    // page he plants runs as alice when she opens it.
+    assert!(a.sandboxed(Path::new("people/bob/b.txt")));
     // The drop box: anyone = upload.
     assert!(a.sandboxed(Path::new("drop")));
     assert!(a.sandboxed(Path::new("drop/d.txt")));

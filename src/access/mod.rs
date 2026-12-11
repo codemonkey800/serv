@@ -454,30 +454,57 @@ impl Access {
         }))
     }
 
-    /// Whether every caller holds the same operations in every rule: no rule names a user, and
-    /// in each rule `anyone` and `users` are equal or one of them is empty.
+    /// Whether nobody can tell an anonymous caller from a signed-in one by their rights, and no
+    /// signed-in user differs from another: no rule names a user, and either every rule has an
+    /// empty `anyone` (the gate is closed to anonymous callers) or in every rule `users` adds
+    /// nothing to `anyone`. A mix of the two (one rule with only `users`, another with
+    /// `anyone`) is not uniform: the two groups differ between those rules.
     pub fn uniform_rights(&self) -> bool {
-        self.rules.iter().all(|r| {
-            let g = &r.grants;
-            g.names.is_empty() && (g.anyone.is_empty() || g.users.is_empty() || g.anyone == g.users)
-        })
+        self.rules.iter().all(|r| r.grants.names.is_empty())
+            && (self.rules.iter().all(|r| r.grants.anyone.is_empty())
+                || self
+                    .rules
+                    .iter()
+                    .all(|r| r.grants.users.union(r.grants.anyone) == r.grants.anyone))
+    }
+
+    /// The kinds of caller the table can tell apart: an anonymous one, a signed-in one no rule
+    /// names, and each user a rule names.
+    fn caller_kinds(&self) -> Vec<Caller> {
+        let mut kinds = vec![Caller::Anonymous, Caller::User("".into())];
+        for (name, _) in self.rules.iter().flat_map(|r| &r.grants.names) {
+            if !kinds.iter().any(|k| k.name() == Some(name)) {
+                kinds.push(Caller::User(name.as_str().into()));
+            }
+        }
+        kinds
     }
 
     /// Whether raw files at `path` (root-relative) are sent with `Content-Security-Policy:
-    /// sandbox`: some caller there holds `upload` without holding everything. With uniform
-    /// rights nobody could gain by planting a page, so it is false.
+    /// sandbox`: a page planted there would run with the credentials of whoever opens it. It
+    /// is true when some caller who can upload at `path` holds fewer than all five operations
+    /// there, or holds fewer, in some rule, than a caller who can read at `path` and so could
+    /// open the page (holding everything here gains nothing when the viewer holds more
+    /// elsewhere). With uniform rights nobody could gain by planting a page, so it is false.
     pub fn sandboxed(&self, path: &Path) -> bool {
         if self.uniform_rights() {
             return false;
         }
-        let g = &self.rule_for(path).grants;
-        let limited = |ops: Ops| ops.contains(Op::Upload) && ops != Ops::ALL;
-        let signed_in = g.anyone.union(g.users);
-        limited(g.anyone)
-            || limited(signed_in)
-            || g.names
-                .iter()
-                .any(|(_, ops)| limited(signed_in.union(*ops)))
+        let kinds = self.caller_kinds();
+        let uploaders = kinds.iter().filter(|c| self.can(c, path, Op::Upload));
+        let viewers = kinds
+            .iter()
+            .filter(|c| self.can(c, path, Op::Read))
+            .collect::<Vec<_>>();
+        uploaders.into_iter().any(|u| {
+            self.ops(u, path) != Ops::ALL
+                || viewers.iter().any(|v| {
+                    self.rules.iter().any(|r| {
+                        let held = r.grants.for_caller(u);
+                        r.grants.for_caller(v).union(held) != held
+                    })
+                })
+        })
     }
 
     /// How many rules there are, the root's included.
