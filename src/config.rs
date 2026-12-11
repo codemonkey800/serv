@@ -16,6 +16,7 @@ use crate::layers::headers::{self, ResponseHeaders};
 use crate::names::{Excluded, NameFilter, Pattern};
 use crate::prefix::PathPrefix;
 use crate::safe_path::{Root, rule_folder};
+use crate::sort::Sort;
 use crate::write::UploadMode;
 
 pub const DEFAULT_ROBOTS: &str = "User-agent: *\nDisallow: /";
@@ -147,6 +148,8 @@ pub struct Config {
     /// `--title`, a label for the page title, the UI header and the banner. Trimmed; `validate`
     /// refuses an empty one.
     pub title: Option<String>,
+    /// `--sort` and `--order` resolved: the order the file browser starts in.
+    pub sort: Sort,
     pub qr: bool,
     /// Age after which a search query triggers an index rebuild. Tests shorten it.
     pub search_stale_after: Duration,
@@ -302,6 +305,7 @@ impl Config {
             thumbs: !cli.no_thumbs,
             readme: !cli.no_readme,
             title: cli.title.map(|t| t.trim().to_string()),
+            sort: Sort::new(cli.sort, cli.order),
             qr: !cli.no_qr,
             search_stale_after: Duration::from_secs(10),
             size_deadline: Duration::from_secs(2),
@@ -367,6 +371,7 @@ impl Config {
             thumbs: true,
             readme: true,
             title: None,
+            sort: Sort::default(),
             qr: false,
             search_stale_after: Duration::from_secs(10),
             size_deadline: Duration::from_secs(2),

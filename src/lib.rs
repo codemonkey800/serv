@@ -22,6 +22,7 @@ pub mod prefix;
 pub mod safe_path;
 pub mod search;
 pub mod server;
+pub mod sort;
 pub mod state;
 pub mod thumbs;
 pub mod ui;

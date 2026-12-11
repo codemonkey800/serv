@@ -5,6 +5,7 @@ use std::sync::{Mutex, MutexGuard};
 use serv::access::Scheme;
 use serv::cli::Cli;
 use serv::config::{Config, DEFAULT_ROBOTS, default_root_in, parse_size};
+use serv::sort::{SortKey, SortOrder};
 
 /// Clap reads SERV_* env vars, so every parse holds this lock and env changes happen under it.
 static ENV: Mutex<()> = Mutex::new(());
@@ -265,6 +266,81 @@ fn title_flag_and_env() {
 fn empty_title_env_is_unset() {
     let c = try_parse_env(&[], &[("SERV_TITLE", "")]).unwrap();
     assert_eq!(c.title, None);
+}
+
+#[test]
+fn sort_is_name_ascending_by_default() {
+    let c = parse(&[]);
+    assert_eq!((c.sort.key, c.sort.order), (SortKey::Name, SortOrder::Asc));
+    assert!(c.sort.is_default());
+}
+
+#[test]
+fn sort_and_order_values_parse() {
+    for (word, key) in [
+        ("name", SortKey::Name),
+        ("size", SortKey::Size),
+        ("date", SortKey::Date),
+        ("kind", SortKey::Kind),
+    ] {
+        assert_eq!(parse(&["--sort", word]).sort.key, key, "{word}");
+    }
+    for (word, order) in [("asc", SortOrder::Asc), ("desc", SortOrder::Desc)] {
+        assert_eq!(parse(&["--order", word]).sort.order, order, "{word}");
+    }
+}
+
+#[test]
+fn order_defaults_to_the_keys_natural_direction() {
+    for (key, order) in [
+        ("name", SortOrder::Asc),
+        ("size", SortOrder::Desc),
+        ("date", SortOrder::Desc),
+        ("kind", SortOrder::Asc),
+    ] {
+        assert_eq!(parse(&["--sort", key]).sort.order, order, "--sort {key}");
+    }
+    let c = parse(&["--sort", "date", "--order", "asc"]);
+    assert_eq!((c.sort.key, c.sort.order), (SortKey::Date, SortOrder::Asc));
+}
+
+#[test]
+fn order_alone_applies_to_name() {
+    let c = parse(&["--order", "desc"]);
+    assert_eq!((c.sort.key, c.sort.order), (SortKey::Name, SortOrder::Desc));
+}
+
+#[test]
+fn sort_and_order_env() {
+    let c = try_parse_env(&[], &[("SERV_SORT", "size"), ("SERV_ORDER", "asc")]).unwrap();
+    assert_eq!((c.sort.key, c.sort.order), (SortKey::Size, SortOrder::Asc));
+    let c = try_parse_env(
+        &["--sort", "kind", "--order", "desc"],
+        &[("SERV_SORT", "size"), ("SERV_ORDER", "asc")],
+    )
+    .unwrap();
+    assert_eq!(
+        (c.sort.key, c.sort.order),
+        (SortKey::Kind, SortOrder::Desc),
+        "the flags beat the variables"
+    );
+}
+
+#[test]
+fn empty_sort_and_order_env_are_unset() {
+    let c = try_parse_env(&[], &[("SERV_SORT", ""), ("SERV_ORDER", "")]).unwrap();
+    assert!(c.sort.is_default());
+}
+
+#[test]
+fn bad_sort_and_order_values_fail() {
+    parse_err(&["--sort", "mtime"]);
+    parse_err(&["--sort", "Date"]);
+    parse_err(&["--sort", ""]);
+    parse_err(&["--order", "up"]);
+    parse_err(&["--order", "DESC"]);
+    assert!(try_parse_env(&[], &[("SERV_SORT", "bogus")]).is_err());
+    assert!(try_parse_env(&[], &[("SERV_ORDER", "bogus")]).is_err());
 }
 
 #[test]

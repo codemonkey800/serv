@@ -25,6 +25,7 @@ use crate::bind::BindAddr;
 use crate::config_file::{self, LoadError};
 use crate::names::Pattern;
 use crate::prefix::PathPrefix;
+use crate::sort::{SortKey, SortOrder};
 use crate::write::UploadMode;
 
 #[derive(Debug, Clone, Parser)]
@@ -270,6 +271,16 @@ pub struct Cli {
     /// Label for the share, shown as the page title, in the browser's header and in the banner.
     #[arg(long, value_name = "TEXT", env = "SERV_TITLE")]
     pub title: Option<String>,
+
+    /// What the file browser sorts by at first: name, size, date or kind. Visitors can still
+    /// pick their own.
+    #[arg(long, value_name = "KEY", env = "SERV_SORT")]
+    pub sort: Option<SortKey>,
+
+    /// Which way the first sort runs: asc or desc. Default: the key's natural way, so name and
+    /// kind run asc, size and date run desc (newest first).
+    #[arg(long, value_name = "ORDER", env = "SERV_ORDER")]
+    pub order: Option<SortOrder>,
 
     /// Don't print a QR code in the banner.
     #[arg(long, env = "SERV_NO_QR")]
