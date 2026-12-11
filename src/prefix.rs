@@ -1,10 +1,11 @@
 //! The path prefix serv is mounted under (`--path-prefix /files`).
 //!
 //! [`PathPrefix`] owns parsing, stripping and URL building. Every URL the server writes goes
-//! through [`PathPrefix::join`] or [`PathPrefix::url`].
+//! through [`PathPrefix::join`] or [`PathPrefix::url`]. `--random-route` is the same mechanism:
+//! [`PathPrefix::with_random_segment`] adds one random segment under the prefix.
 
 use std::convert::Infallible;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::sync::Arc;
 
 use axum::Router;
@@ -16,9 +17,15 @@ use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures_util::stream;
+use rand::TryRng;
+use rand::rngs::{SysError, SysRng};
 use serde::Deserialize;
+use subtle::ConstantTimeEq;
 use thiserror::Error;
 use tower::ServiceExt;
+
+/// Bytes of OS randomness in a `--random-route` segment: 128 bits.
+pub const RANDOM_SEGMENT_BYTES: usize = 16;
 
 /// A normalized path prefix: `""` (none) or `/seg[/seg...]`, never with a trailing slash.
 ///
@@ -91,15 +98,41 @@ impl PathPrefix {
         &self.0
     }
 
+    /// This prefix with a fresh random segment under it, for `--random-route`:
+    /// `""` becomes `/<32 hex>`, `/files` becomes `/files/<32 hex>`.
+    ///
+    /// The segment is [`RANDOM_SEGMENT_BYTES`] bytes from the operating system's
+    /// random source, as lowercase hex. It is a secret: it is never stored.
+    pub fn with_random_segment(&self) -> Result<PathPrefix, SysError> {
+        let mut bytes = [0u8; RANDOM_SEGMENT_BYTES];
+        SysRng.try_fill_bytes(&mut bytes)?;
+        let mut out = String::with_capacity(self.0.len() + 1 + bytes.len() * 2);
+        out.push_str(&self.0);
+        out.push('/');
+        for b in bytes {
+            let _ = write!(out, "{b:02x}");
+        }
+        Ok(PathPrefix(out))
+    }
+
     /// Splits a raw request path into inside, bare or outside the prefix. Matching is
-    /// byte-exact, case-sensitive and by whole segments.
+    /// byte-exact, case-sensitive and by whole segments. The prefix bytes are compared in
+    /// constant time, because the prefix may hold the `--random-route` secret.
     pub fn strip<'a>(&self, path: &'a str) -> Stripped<'a> {
         if self.0.is_empty() {
             return Stripped::Inside(path);
         }
-        match path.strip_prefix(self.0.as_str()) {
-            Some("") => Stripped::Bare,
-            Some(rest) if rest.starts_with('/') => Stripped::Inside(rest),
+        let n = self.0.len();
+        let Some(head) = path.as_bytes().get(..n) else {
+            return Stripped::Outside;
+        };
+        if !bool::from(head.ct_eq(self.0.as_bytes())) {
+            return Stripped::Outside;
+        }
+        // The prefix is ASCII, so `n` is a char boundary once the bytes match.
+        match &path[n..] {
+            "" => Stripped::Bare,
+            rest if rest.starts_with('/') => Stripped::Inside(rest),
             _ => Stripped::Outside,
         }
     }
@@ -271,6 +304,40 @@ mod tests {
         assert_eq!(f.strip("/"), Stripped::Outside);
         assert_eq!(p("/a/b").strip("/a/b/c"), Stripped::Inside("/c"));
         assert_eq!(p("/a/b").strip("/a"), Stripped::Outside);
+    }
+
+    #[test]
+    fn strip_handles_short_and_non_ascii_paths() {
+        let f = p("/files");
+        for path in ["/fil", "", "/file\u{e9}/x", "/files\u{e9}"] {
+            assert_eq!(f.strip(path), Stripped::Outside, "{path:?}");
+        }
+    }
+
+    #[test]
+    fn random_segment_goes_under_the_base() {
+        for base in ["", "/files", "/a/b"] {
+            let got = p(base).with_random_segment().unwrap();
+            let rest = got
+                .as_str()
+                .strip_prefix(&format!("{base}/"))
+                .unwrap_or_else(|| panic!("{got} does not start with {base}/"));
+            assert_eq!(rest.len(), 32, "{got}");
+            assert!(
+                rest.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')),
+                "{got}"
+            );
+            assert_eq!(PathPrefix::parse(got.as_str()), Ok(got.clone()));
+        }
+    }
+
+    #[test]
+    fn random_segments_differ() {
+        let base = PathPrefix::default();
+        let all: std::collections::HashSet<String> = (0..100)
+            .map(|_| base.with_random_segment().unwrap().to_string())
+            .collect();
+        assert_eq!(all.len(), 100);
     }
 
     #[test]
