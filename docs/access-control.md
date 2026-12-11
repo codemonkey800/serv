@@ -203,7 +203,7 @@ A request is checked twice: once against the path as asked, and once against whe
 | `fs/upload` | `upload` on the target folder. `mkdir` on each folder it has to create. `onConflict=rename` needs nothing beyond `upload`: it never replaces or removes anything. `onConflict=overwrite` follows the `overwrite=1` rule: it is treated as off when the caller lacks `delete`, so an existing file gives 409 instead of being replaced. |
 | `fs/mkdir` | `mkdir` on the parent folder. |
 | `fs/rename` | `rename` on the entry and on the folder holding it. For a symlink, the entry is the link. See [folders with rules](#operations-that-span-rules). |
-| `fs/move` | `rename`. One rule covers both the source and the destination today. |
+| `fs/move` | `rename`. One rule covers both the source and the destination today. It respects `--no-dotfiles` and `--hide`: a hidden source, or a destination folder that is hidden or under a hidden folder, gives 404. |
 | `fs/delete` | `delete` on the entry and on the folder holding it. For a symlink, the entry is the link. See [folders with rules](#operations-that-span-rules). |
 | `info`, `/__serv/assets/*`, `livereload.js`, `/__serv?login` | Nothing beyond the gate. |
 | `health` | Nothing. Answered before the gate, for the exact path only. |

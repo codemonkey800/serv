@@ -305,6 +305,8 @@ At startup, `--write` or any `--allow-*` flag on a non-loopback address (a Unix 
     `/a/b` to `/`). Links inside a moved folder aren't checked, and neither are links met along
     the target's path, so a link that now reaches outside is still only followed with
     `--follow-external-symlinks`.
+  - It respects `--no-dotfiles` and `--hide`: a hidden source, or a `dest` that is hidden or
+    under a hidden folder, gives 404, as for the other writes.
   - `move` needs `rename`. `can` has no `move`: it follows `rename`.
 - **delete**: permanent; there is no trash. `recursive` defaults to false, and a non-empty
   folder without it gives 409. A symlink loses only the link. A recursive delete of a visible folder also removes the hidden names inside it, while a plain delete of a folder that holds only hidden names gives 409 (`the folder isn't empty; pass recursive`).

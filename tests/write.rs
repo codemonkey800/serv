@@ -368,6 +368,38 @@ async fn hide_makes_existing_hidden_entries_not_found() {
 // ---- rename ----
 
 #[tokio::test]
+async fn hide_refuses_moves_from_or_into_hidden_names() {
+    let t = spawn(|c| {
+        c.write = true;
+        c.hide = vec!["*.log".parse().unwrap(), "node_modules".parse().unwrap()];
+    })
+    .await;
+    t.write("a.txt", b"a");
+    t.write("old.log", b"x");
+    t.write("node_modules/keep.txt", b"x");
+    t.write("d/keep.txt", b"x");
+    // A hidden source is not found, as for rename and delete.
+    let r = post(&t, "move", json!({"path": "/old.log", "dest": "/d/"})).await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    // So is a hidden destination folder, as for an upload under it.
+    let r = post(
+        &t,
+        "move",
+        json!({"path": "/a.txt", "dest": "/node_modules/"}),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    assert!(t.path("old.log").is_file());
+    assert!(t.path("a.txt").is_file());
+    assert!(!t.path("d/old.log").exists());
+    assert!(!t.path("node_modules/a.txt").exists());
+    // A visible entry still moves into a visible folder.
+    let r = post(&t, "move", json!({"path": "/a.txt", "dest": "/d/"})).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(t.path("d/a.txt").is_file());
+}
+
+#[tokio::test]
 async fn rename_happy_path() {
     let t = writable().await;
     t.write("docs/old name.txt", b"hello");
