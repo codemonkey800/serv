@@ -1271,12 +1271,22 @@ fn validate_refuses_upload_mode_off_unix() {
 fn validate_title() {
     let root = tempfile::tempdir().unwrap();
     let mut c = valid(&root);
-    for empty in ["", "   "] {
+    for empty in ["", "   ", "\u{200B}", " \u{200C}\u{200D}\u{2060}\u{FEFF} "] {
         c.title = Some(empty.into());
         let e = err_of(&c);
         assert!(e.contains("--title") && e.contains("empty"), "{e}");
     }
-    for bad in ["a\nb", "a\tb", "a\x1b[31m"] {
+    for bad in [
+        "a\nb",
+        "a\tb",
+        "a\x1b[31m",
+        "a\u{2028}b",
+        "a\u{2029}b",
+        "a\u{202E}b",
+        "a\u{202A}b",
+        "a\u{2066}b",
+        "a\u{2069}b",
+    ] {
         c.title = Some(bad.into());
         let e = err_of(&c);
         assert!(
@@ -1284,7 +1294,7 @@ fn validate_title() {
             "{e}"
         );
     }
-    for good in ["Family photos", "日本語 <b>&"] {
+    for good in ["Family photos", "日本語 <b>&", "a\u{200B}b", "\u{200B}x"] {
         c.title = Some(good.into());
         c.validate().unwrap();
     }
