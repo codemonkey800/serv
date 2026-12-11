@@ -1,21 +1,24 @@
-// Write mode: drag-and-drop and picker uploads, new folder, rename and delete. Mounted only when
+// Write mode: drag-and-drop, picker and camera uploads, new folder, rename, move and delete. Mounted only when
 // the server has a write operation on; each action also needs its operation in the folder's `can`. It plugs into the browser through its hooks.
 import { Portal, Show } from '@solidjs/web';
 import type { JSX } from '@solidjs/web';
 import { createEffect, createMemo, createSignal, onCleanup, onSettled, untrack } from 'solid-js';
 import { invalidate } from '../api/cache';
 import { currentInfo } from '../api/info';
-import type { Entry } from '../api/types';
+import type { Entry, OnConflict } from '../api/types';
 import { browseUrl, mode, navigate, viewUrl } from '../app/router';
 import { browserHandle, setRowSlot, type BrowserHandle } from '../browser/hooks';
 import { Icon } from '../lib/icons';
 import { useShortcut } from '../lib/keys';
 import { toast } from '../lib/toast';
 import { ConflictDialog, DeleteDialog, errorText, NewFolderDialog, RenameDialog } from './Dialogs';
+import { MoveDialog } from './MoveDialog';
+import { dragTarget, MoveDrag } from './MoveDrag';
 import { filesFromDrop, filesFromInput, type PickedFile } from './drop';
 import { nameError, stemLength, touchedDirs } from './names';
-import { createFolder, deleteEntry, renameEntry } from './ops';
+import { createFolder, deleteEntry, moveEntry, renameEntry } from './ops';
 import { QueuePanel } from './Queue';
+import { UploadButton } from './UploadButton';
 import { UploadQueue, type Sender, type UploadItem } from './uploads';
 import './write.css';
 
@@ -23,7 +26,11 @@ export { UploadQueue, xhrSend, uploadUrl, tooLargeMessage } from './uploads';
 export { filesFromDrop, filesFromInput, walkEntry } from './drop';
 export { nameError } from './names';
 
-type Dialog = { type: 'mkdir' } | { type: 'rename'; entry: Entry } | { type: 'delete'; entry: Entry };
+type Dialog =
+  | { type: 'mkdir' }
+  | { type: 'rename'; entry: Entry }
+  | { type: 'move'; entry: Entry }
+  | { type: 'delete'; entry: Entry };
 
 export function WriteLayer(props: { send?: Sender } = {}) {
   return (
@@ -46,6 +53,7 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
   const [drag, setDrag] = createSignal<{ count: number } | null>(null, { ownedWrite: true });
   const [showQueue, setShowQueue] = createSignal(false, { ownedWrite: true });
   let picker: HTMLInputElement | undefined;
+  let camera: HTMLInputElement | undefined;
   const browsing = () => mode() === 'browse';
   // What the current folder allows. A hidden button is a courtesy: the server decides.
   const canUpload = () => h.can().includes('upload');
@@ -92,10 +100,10 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
   // Callers check `canUpload` when the files are picked or dropped. The folder and whether it
   // allows overwriting are fixed then too, since a drop is read asynchronously and the user may
   // have navigated away by the time it finishes.
-  const enqueue = (files: PickedFile[], dir = h.dir(), canOverwrite = canDelete()) => {
+  const enqueue = (files: PickedFile[], dir = h.dir(), canOverwrite = canDelete(), onConflict: OnConflict = 'fail') => {
     if (!files.length) return;
     batchErrors.clear();
-    queue.add(files, dir, canOverwrite);
+    queue.add(files, dir, canOverwrite, onConflict);
     setShowQueue(true);
   };
   const conflict = createMemo(() => (queue.version(), queue.conflict));
@@ -103,12 +111,23 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
 
   // ---- actions ----
   const siblings = () => h.entries().map((e) => e.name);
+  // One hidden input serves both capture entries: set what it accepts just before opening it.
+  const takeCapture = (accept: string) => {
+    if (!camera) return;
+    camera.accept = accept;
+    camera.click();
+  };
   const openMkdir = () => browsing() && canMkdir() && setDialog({ type: 'mkdir' });
   const startRename = (e: Entry | undefined) => {
     if (!e || !browsing() || !canRename()) return;
     setMenu(null);
     if (h.view() === 'list') setRenaming(e.path);
     else setDialog({ type: 'rename', entry: e });
+  };
+  const askMove = (e: Entry | undefined) => {
+    if (!e || !browsing() || !canRename()) return;
+    setMenu(null);
+    setDialog({ type: 'move', entry: e });
   };
   const askDelete = (e: Entry | undefined) => {
     if (!e || !browsing() || !canDelete()) return;
@@ -139,6 +158,11 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
                 <Icon name="rename" />
               </button>
             </Show>
+            <Show when={canRename()}>
+              <button class="ibtn" aria-label="Move" title="Move to…" onClick={() => askMove(e)}>
+                <Icon name="move" />
+              </button>
+            </Show>
             <Show when={canDelete()}>
               <button class="ibtn" aria-label="Delete" title="Delete" onClick={() => askDelete(e)}>
                 <Icon name="trash" />
@@ -147,6 +171,9 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
           </>
         ),
         contextMenu: (entry, x, y) => setMenu({ entry, x, y }),
+        // An inline rename field inside a draggable row can't select text in Firefox.
+        draggable: (e) => canRename() && renaming() !== e.path,
+        dropTarget: (p) => dragTarget() === p,
         editing: (p) => canRename() && renaming() === p,
         editor: (e) => (
           <InlineRename
@@ -229,10 +256,7 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
         </button>
       </Show>
       <Show when={canUpload()}>
-        <button class="btn pri hide-sm" onClick={() => picker?.click()} title="Upload files">
-          <Icon name="upload" />
-          Upload
-        </button>
+        <UploadButton variant="bar" dir={h.dir()} onFiles={() => picker?.click()} onCamera={takeCapture} />
       </Show>
     </span>
   );
@@ -252,6 +276,20 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
             el.value = '';
           }}
         />
+        <input
+          type="file"
+          accept="image/*"
+          capture="environment"
+          hidden
+          data-camera-input
+          ref={(el: HTMLInputElement) => (camera = el)}
+          onChange={(e: Event) => {
+            const el = e.currentTarget as HTMLInputElement;
+            // A capture is always a new file, and iOS names every photo `image.jpg`: keep both.
+            enqueue(filesFromInput(el.files), h.dir(), canDelete(), 'rename');
+            el.value = '';
+          }}
+        />
       </Show>
       <Show when={browsing() && (canUpload() || canMkdir())}>
         <Show when={actionsMount()} fallback={buttons()}>
@@ -260,9 +298,7 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
       </Show>
       <Show when={browsing() && canUpload()}>
         <Portal mount={h.root}>
-          <button class="fab" aria-label="Upload" onClick={() => picker?.click()}>
-            <Icon name="upload" />
-          </button>
+          <UploadButton variant="fab" dir={h.dir()} onFiles={() => picker?.click()} onCamera={takeCapture} />
         </Portal>
       </Show>
       <Show when={drag()}>
@@ -287,6 +323,9 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
           </Portal>
         )}
       </Show>
+      <Show when={browsing()}>
+        <MoveDrag handle={h} enabled={() => browsing() && canRename()} onMove={(e, d) => moveEntry(h, e, d)} />
+      </Show>
       <Show when={showQueue() && queue.items.length > 0 && (queue.version(), true)}>
         <QueuePanel
           queue={queue}
@@ -296,7 +335,7 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
           }}
         />
       </Show>
-      <Show when={menu()}>{(m) => <RowMenu {...m()} canRename={canRename()} canDelete={canDelete()} onClose={() => setMenu(null)} onRename={startRename} onDelete={askDelete} />}</Show>
+      <Show when={menu()}>{(m) => <RowMenu {...m()} canRename={canRename()} canDelete={canDelete()} onClose={() => setMenu(null)} onRename={startRename} onMove={askMove} onDelete={askDelete} />}</Show>
       <Show when={dialog()}>
         {(d) => {
           const close = () => setDialog(null);
@@ -307,6 +346,8 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
             return (
               <RenameDialog entry={v.entry} siblings={siblings()} onRename={(n) => doRename(v.entry, n)} onClose={close} />
             );
+          if (v.type === 'move')
+            return <MoveDialog entry={v.entry} onMove={(d) => moveEntry(h, v.entry, d)} onClose={close} />;
           return <DeleteDialog entry={v.entry} onDelete={() => deleteEntry(h, v.entry)} onClose={close} />;
         }}
       </Show>
@@ -405,6 +446,7 @@ function RowMenu(props: {
   canDelete: boolean;
   onClose: () => void;
   onRename: (e: Entry) => void;
+  onMove: (e: Entry) => void;
   onDelete: (e: Entry) => void;
 }) {
   let el: HTMLDivElement | undefined;
@@ -427,7 +469,7 @@ function RowMenu(props: {
   });
   onSettled(() => el?.querySelector<HTMLElement>('.mi')?.focus());
   const left = Math.max(8, Math.min(props.x, window.innerWidth - 228));
-  const top = Math.max(8, Math.min(props.y, window.innerHeight - 140));
+  const top = Math.max(8, Math.min(props.y, window.innerHeight - 176));
   const item = (label: string, kbd: string, icon: Parameters<typeof Icon>[0]['name'], run: () => void): JSX.Element => (
     <button
       class="mi"
@@ -454,6 +496,7 @@ function RowMenu(props: {
         navigate(props.entry.isDir ? browseUrl(props.entry.path) : viewUrl(props.entry.path)),
       )}
       <Show when={props.canRename}>{item('Rename', 'F2', 'rename', () => props.onRename(props.entry))}</Show>
+      <Show when={props.canRename}>{item('Move to…', '', 'move', () => props.onMove(props.entry))}</Show>
       <Show when={props.canRename && props.canDelete}>
         <div class="msep" />
       </Show>

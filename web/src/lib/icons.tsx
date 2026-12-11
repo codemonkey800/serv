@@ -159,6 +159,14 @@ export function IconUpload(props: IconProps) {
   );
 }
 
+export function IconCamera(props: IconProps) {
+  return (
+    <svg class={'i' + (props.class ? ' ' + props.class : '')} viewBox="0 0 24 24" aria-hidden="true">
+      <g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"><path d="M13.997 4a2 2 0 0 1 1.76 1.05l.486.9A2 2 0 0 0 18.003 7H20a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h1.997a2 2 0 0 0 1.759-1.048l.489-.904A2 2 0 0 1 10.004 4z"/><circle cx="12" cy="13" r="3"/></g>
+    </svg>
+  );
+}
+
 export function IconPlus(props: IconProps) {
   return (
     <svg class={'i' + (props.class ? ' ' + props.class : '')} viewBox="0 0 24 24" aria-hidden="true">
@@ -211,6 +219,14 @@ export function IconRename(props: IconProps) {
   return (
     <svg class={'i' + (props.class ? ' ' + props.class : '')} viewBox="0 0 24 24" aria-hidden="true">
       <path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 21h8M15 5l4 4m2.174-2.188a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/>
+    </svg>
+  );
+}
+
+export function IconMove(props: IconProps) {
+  return (
+    <svg class={'i' + (props.class ? ' ' + props.class : '')} viewBox="0 0 24 24" aria-hidden="true">
+      <g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"><path d="M2 9V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H20a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-1"/><path d="M2 13h10"/><path d="m9 16l3-3l-3-3"/></g>
     </svg>
   );
 }
@@ -363,6 +379,7 @@ export const icons = {
   monitor: IconMonitor,
   folderplus: IconFolderplus,
   upload: IconUpload,
+  camera: IconCamera,
   plus: IconPlus,
   chl: IconChl,
   folderx: IconFolderx,
@@ -370,6 +387,7 @@ export const icons = {
   lock: IconLock,
   link: IconLink,
   rename: IconRename,
+  move: IconMove,
   trash: IconTrash,
   close: IconClose,
   alert: IconAlert,

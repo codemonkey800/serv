@@ -5,8 +5,11 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use percent_encoding::percent_decode_str;
+
+use crate::names::NameFilter;
 
 /// The served root, stored canonicalized: a folder, or the one served file.
 #[derive(Debug, Clone)]
@@ -71,15 +74,16 @@ pub enum PathError {
     NotFound,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ResolveOpts {
-    pub allow_dotfiles: bool,
+    /// Names that read as not found: dotfiles with `--no-dotfiles`, and `--hide` matches.
+    pub names: Arc<NameFilter>,
     pub follow_external_symlinks: bool,
 }
 
 /// Decodes a still percent-encoded path exactly once and splits it into checked segments.
 /// Returns the segments and whether the decoded path ended with `/`.
-fn segments(url_path: &str, allow_dotfiles: bool) -> Result<(Vec<String>, bool), PathError> {
+fn segments(url_path: &str, names: &NameFilter) -> Result<(Vec<String>, bool), PathError> {
     let decoded = percent_decode_str(url_path)
         .decode_utf8()
         .map_err(|_| PathError::BadRequest)?;
@@ -96,7 +100,7 @@ fn segments(url_path: &str, allow_dotfiles: bool) -> Result<(Vec<String>, bool),
             return Err(PathError::BadRequest);
         }
     }
-    if !allow_dotfiles && segs.iter().any(|s| s.starts_with('.')) {
+    if segs.iter().any(|s| names.excludes(s)) {
         return Err(PathError::NotFound);
     }
     Ok((segs, decoded.ends_with('/')))
@@ -129,7 +133,7 @@ pub fn resolve(root: &Root, url_path: &str, opts: &ResolveOpts) -> Result<Resolv
     if let Some(name) = &root.file {
         return resolve_file(root, name, url_path);
     }
-    let (segs, trailing_slash) = segments(url_path, opts.allow_dotfiles)?;
+    let (segs, trailing_slash) = segments(url_path, &opts.names)?;
     let joined = join_all(&root.canon, &segs);
     // Missing paths, symlink loops and non-folder intermediates all read as not found.
     let canon = fs::canonicalize(&joined).map_err(|_| PathError::NotFound)?;
@@ -155,8 +159,9 @@ pub fn resolve(root: &Root, url_path: &str, opts: &ResolveOpts) -> Result<Resolv
 /// Resolves a request against a root that is one file: only `/` and `/<name>` exist.
 /// Nothing is ever joined onto the file's path, so no sibling can be reached.
 fn resolve_file(root: &Root, name: &str, url_path: &str) -> Result<Resolved, PathError> {
-    // The operator named this file, so dotfiles are allowed; `..`, NUL and bad UTF-8 still fail.
-    let (segs, trailing_slash) = segments(url_path, true)?;
+    // The operator named this file, so no name is filtered here (startup refuses a file that
+    // `--no-dotfiles` or `--hide` would hide); `..`, NUL and bad UTF-8 still fail.
+    let (segs, trailing_slash) = segments(url_path, &NameFilter::default())?;
     let hit = match segs.as_slice() {
         [] => true,
         [only] => only == name && !trailing_slash,
@@ -206,13 +211,14 @@ pub fn validate_name(name: &str) -> Result<(), PathError> {
 /// `/`-separated names. The returned path may not exist yet. Writes never leave the root,
 /// whatever `--follow-external-symlinks` says.
 ///
-/// Dotfile policy is not applied here; callers enforce `--no-dotfiles` themselves.
+/// The name filter (`--no-dotfiles`, `--hide`) is not applied here; callers enforce it
+/// themselves.
 pub fn resolve_new(root: &Root, parent_rel: &str, rel_name: &str) -> Result<PathBuf, PathError> {
     if root.file.is_some() {
         return Err(PathError::Forbidden);
     }
     let opts = ResolveOpts {
-        allow_dotfiles: true,
+        names: Arc::default(),
         follow_external_symlinks: false,
     };
     let parent = resolve(root, parent_rel, &opts)?;

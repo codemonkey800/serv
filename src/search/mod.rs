@@ -19,6 +19,7 @@ use tokio::sync::{Semaphore, watch};
 
 use crate::config::Config;
 use crate::kind::{self, Kind};
+use crate::names::NameFilter;
 use crate::safe_path::{self, PathError, ResolveOpts, Root};
 
 /// Most entries the index holds. Past this the index is cut short and reports `truncated`.
@@ -63,10 +64,10 @@ pub struct Index {
     pub truncated: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct IndexOpts {
-    /// Include dotfiles (false with `--no-dotfiles`).
-    pub dotfiles: bool,
+    /// Names left out of the index: dotfiles with `--no-dotfiles`, and `--hide` matches.
+    pub names: Arc<NameFilter>,
     pub follow_external_symlinks: bool,
     pub max_entries: usize,
 }
@@ -76,8 +77,12 @@ pub struct IndexOpts {
 /// broken ones are dropped. Non-UTF-8 names are skipped.
 pub fn build_index(root: &Path, opts: IndexOpts) -> Index {
     let mut walk = ignore::WalkBuilder::new(root);
+    // `.hidden()` also skips files with the Windows hidden attribute, so it stays alongside
+    // the predicate.
+    let names = opts.names.clone();
     walk.standard_filters(false)
-        .hidden(!opts.dotfiles)
+        .hidden(!opts.names.dotfiles())
+        .filter_entry(move |e| e.depth() == 0 || !names.excludes(&e.file_name().to_string_lossy()))
         .follow_links(false)
         .sort_by_file_name(|a, b| a.cmp(b));
     let mut index = Index::default();
@@ -208,7 +213,7 @@ struct IndexState {
 
 pub struct Search {
     index_opts: IndexOpts,
-    dotfiles: bool,
+    names: Arc<NameFilter>,
     resolve_opts: ResolveOpts,
     stale_after: Duration,
     first_wait: Duration,
@@ -229,15 +234,18 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Search {
-    pub fn new(config: &Config) -> Search {
+    pub fn new(config: &Config, names: Arc<NameFilter>) -> Search {
         Search {
             index_opts: IndexOpts {
-                dotfiles: config.dotfiles,
+                names: names.clone(),
                 follow_external_symlinks: config.follow_external_symlinks,
                 max_entries: MAX_ENTRIES,
             },
-            dotfiles: config.dotfiles,
-            resolve_opts: config.resolve_opts(),
+            resolve_opts: ResolveOpts {
+                names: names.clone(),
+                follow_external_symlinks: config.follow_external_symlinks,
+            },
+            names,
             stale_after: config.search_stale_after,
             first_wait: FIRST_QUERY_WAIT,
             size_deadline: config.size_deadline,
@@ -276,7 +284,7 @@ impl Search {
         st.building = Some(rx);
         let state = Arc::clone(&self.state);
         let root = root.canon.clone();
-        let opts = self.index_opts;
+        let opts = self.index_opts.clone();
         tokio::spawn(async move {
             let built = tokio::task::spawn_blocking(move || build_index(&root, opts)).await;
             {
@@ -321,7 +329,7 @@ impl Search {
         let prefix = match q.path.as_deref() {
             None | Some("") => None,
             Some(p) => {
-                let (root2, p2, opts) = (root.clone(), p.to_owned(), self.resolve_opts);
+                let (root2, p2, opts) = (root.clone(), p.to_owned(), self.resolve_opts.clone());
                 let resolved =
                     tokio::task::spawn_blocking(move || safe_path::resolve(&root2, &p2, &opts))
                         .await
@@ -333,7 +341,7 @@ impl Search {
             }
         };
         let limit = q.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
-        let hidden = q.hidden && self.dotfiles;
+        let hidden = q.hidden && self.names.dotfiles();
 
         let index = match self.current(root) {
             Ok(index) => index,
@@ -368,7 +376,7 @@ impl Search {
 
     /// Recursive size of the folder at `path` (percent-encoded). Cached for [`SIZE_TTL`].
     pub async fn size(&self, root: &Root, path: &str) -> Result<SizeResponse, QueryError> {
-        let (root2, p, opts) = (root.clone(), path.to_owned(), self.resolve_opts);
+        let (root2, p, opts) = (root.clone(), path.to_owned(), self.resolve_opts.clone());
         let resolved = tokio::task::spawn_blocking(move || safe_path::resolve(&root2, &p, &opts))
             .await
             .map_err(|_| QueryError::Internal)??;
@@ -386,8 +394,8 @@ impl Search {
             .acquire()
             .await
             .map_err(|_| QueryError::Internal)?;
-        let (dir, deadline, dotfiles) = (key.clone(), self.size_deadline, self.dotfiles);
-        let size = tokio::task::spawn_blocking(move || dir_size(&dir, deadline, dotfiles))
+        let (dir, deadline, names) = (key.clone(), self.size_deadline, self.names.clone());
+        let size = tokio::task::spawn_blocking(move || dir_size(&dir, deadline, &names))
             .await
             .map_err(|_| QueryError::Internal)?;
         lock(&self.sizes).put(key, (Instant::now(), size));
@@ -396,7 +404,7 @@ impl Search {
 }
 
 /// Sums regular file sizes under `dir` without following symlinks, stopping at `deadline`.
-pub fn dir_size(dir: &Path, deadline: Duration, dotfiles: bool) -> SizeResponse {
+pub fn dir_size(dir: &Path, deadline: Duration, names: &NameFilter) -> SizeResponse {
     let end = Instant::now() + deadline;
     let mut out = SizeResponse {
         bytes: 0,
@@ -406,9 +414,7 @@ pub fn dir_size(dir: &Path, deadline: Duration, dotfiles: bool) -> SizeResponse 
     let walk = walkdir::WalkDir::new(dir)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| {
-            dotfiles || e.depth() == 0 || !e.file_name().as_encoded_bytes().starts_with(b".")
-        });
+        .filter_entry(|e| e.depth() == 0 || !names.excludes(&e.file_name().to_string_lossy()));
     for entry in walk {
         if Instant::now() >= end {
             out.partial = true;

@@ -76,6 +76,32 @@ fn flags_that_need_a_folder_are_refused_on_a_file() {
 }
 
 #[test]
+fn a_file_hidden_by_no_dotfiles_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(".env");
+    std::fs::write(&file, "x").unwrap();
+    let mut c = Config::for_root(&file);
+    Config::for_root(&file).validate().unwrap();
+    c.dotfiles = false;
+    let msg = err_of(&c);
+    assert!(msg.contains("--no-dotfiles"), "{msg}");
+    assert!(msg.contains(".env"), "{msg}");
+}
+
+#[test]
+fn a_file_hidden_by_hide_is_refused() {
+    let (_d, file) = file_root();
+    let mut c = Config::for_root(&file);
+    c.hide = vec!["*.PDF".parse().unwrap()];
+    let msg = err_of(&c);
+    assert!(msg.contains("--hide"), "{msg}");
+    assert!(msg.contains("report.pdf"), "{msg}");
+    // A pattern that doesn't match the file is fine: there is nothing else to hide.
+    c.hide = vec!["*.key".parse().unwrap()];
+    c.validate().unwrap();
+}
+
+#[test]
 fn write_flags_are_all_named_together() {
     let (_d, file) = file_root();
     let mut c = Config::for_root(&file);
@@ -891,6 +917,10 @@ async fn run_scene(scene: &Scene, follow: bool, prefix: &str) {
             .json(&serde_json::json!({ "path": format!("/{target}") })),
         w(reqwest::Method::POST, "/__serv/api/fs/delete")
             .json(&serde_json::json!({ "path": "/decoy-sub/", "recursive": true })),
+        w(reqwest::Method::POST, "/__serv/api/fs/move")
+            .json(&serde_json::json!({ "path": format!("/{target}"), "dest": "/decoy-sub/" })),
+        w(reqwest::Method::POST, "/__serv/api/fs/move")
+            .json(&serde_json::json!({ "path": "/decoy-secret.txt", "dest": "/" })),
     ];
     for (i, req) in attempts.into_iter().enumerate() {
         let res = req.send().await.unwrap();
@@ -1144,6 +1174,25 @@ mod banner {
             out.contains("  Viewer:   http://127.0.0.1:8080/report.pdf?view\n"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn a_file_on_a_unix_socket_shows_file_and_socket_lines() {
+        let (_d, file) = file_root();
+        let mut c = cfg(&file);
+        c.address = vec![serv::bind::BindAddr::Unix(PathBuf::from("/tmp/serv.sock"))];
+        let u = Urls {
+            local: vec![],
+            lan: vec![],
+        };
+        let out = render(&c, &file, &u, false);
+        assert!(
+            out.contains(&format!("  File:     {}\n", file.display())),
+            "{out}"
+        );
+        assert!(out.contains("  Socket:   /tmp/serv.sock\n"), "{out}");
+        // No URL to build a viewer link from.
+        assert!(!out.contains("Viewer:"), "{out}");
     }
 
     #[test]

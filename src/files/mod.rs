@@ -174,7 +174,7 @@ pub async fn serve_raw(s: &AppState, head: bool, headers: &HeaderMap, file: Reso
 /// `safe_path::resolve` off the async runtime.
 async fn resolve(s: &AppState, path: String) -> Result<Resolved, PathError> {
     let root = s.root.clone();
-    let opts = s.config.resolve_opts();
+    let opts = s.resolve_opts();
     tokio::task::spawn_blocking(move || safe_path::resolve(&root, &path, &opts))
         .await
         .unwrap_or(Err(PathError::NotFound))
@@ -772,7 +772,7 @@ mod tests {
         let mut c = Config::for_root(root);
         c.cache_dir = cache.to_path_buf();
         edit(&mut c);
-        AppState::new(c, "127.0.0.1:0".parse().unwrap()).unwrap()
+        AppState::new(c, "127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()).unwrap()
     }
 
     async fn raw(s: &AppState, head: bool, headers: &HeaderMap, rel: &str) -> Response {

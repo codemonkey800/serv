@@ -23,6 +23,7 @@ use thiserror::Error;
 use crate::access::User;
 use crate::bind::Addresses;
 use crate::cli::Cli;
+use crate::names::Patterns;
 use crate::prefix::PathPrefix;
 
 /// Generates [`File`], [`FLAG_KEYS`], [`File::rebase`] and [`File::apply`] from one
@@ -107,6 +108,7 @@ keys! {
     key: FilePath,
     robots: Flexible,
     no_dotfiles: bool,
+    hide: Patterns,
     mimetypes: FilePath,
     live_reload: bool,
     write: bool,
@@ -308,6 +310,7 @@ impl Rebase for PathPrefix {}
 impl Rebase for Flexible {}
 impl Rebase for Secret {}
 impl Rebase for Secrets {}
+impl Rebase for Patterns {}
 
 /// An optional-value flag's key: `true` (the bare flag), `false` or a string.
 #[derive(Debug, Clone, PartialEq, Eq)]

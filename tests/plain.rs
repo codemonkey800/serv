@@ -97,6 +97,34 @@ async fn simple_never_shows_dotfiles_with_no_dotfiles() {
     assert_eq!(simple(&srv, "/.git/?simple").await.0, 404);
 }
 
+#[tokio::test]
+async fn simple_and_raw_leave_out_hidden_names() {
+    let srv = common::spawn(|c| {
+        c.hide = vec!["*.log".parse().unwrap(), "node_modules".parse().unwrap()];
+    })
+    .await;
+    srv.write("a.log", b"x");
+    srv.write("node_modules/pkg/index.js", b"x");
+    srv.write("docs/deep/b.LOG", b"x");
+    srv.write("docs/deep/c.txt", b"x");
+    srv.write(".env", b"x");
+    srv.write("visible.txt", b"x");
+    assert_eq!(simple(&srv, "/?simple").await.1, "docs/\nvisible.txt\n");
+    assert_eq!(
+        simple(&srv, "/?simple&hidden=1").await.1,
+        "docs/\n.env\nvisible.txt\n"
+    );
+    assert_eq!(simple(&srv, "/docs/deep/?simple").await.1, "c.txt\n");
+    assert_eq!(simple(&srv, "/node_modules/?simple").await.0, 404);
+    for path in ["/?raw&hidden=1", "/docs/deep/?raw"] {
+        let (status, html) = raw(&srv, path).await;
+        assert_eq!(status, 200, "{path}");
+        assert!(!html.contains("a.log"), "{path}");
+        assert!(!html.contains("b.LOG"), "{path}");
+        assert!(!html.contains("node_modules"), "{path}");
+    }
+}
+
 // ---------- listings off, index.html, files ----------
 
 #[tokio::test]

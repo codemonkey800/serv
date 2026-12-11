@@ -27,7 +27,7 @@
 .browser .lg span.r{display:flex;justify-content:flex-end;padding-right:var(--s-4);height:100%}
 .browser .lg .i{width:13px;height:13px}
 .browser .lg .i.up{transform:rotate(180deg)}
-.browser .scroll.w .lg,.browser .scroll.w .row{grid-template-columns:56px minmax(0,1fr) 112px 148px 132px 84px}
+.browser .scroll.w .lg,.browser .scroll.w .row{grid-template-columns:56px minmax(0,1fr) 112px 148px 132px 116px}
 .c-acts{display:flex;justify-content:flex-end;gap:2px;visibility:hidden}
 .browser .row:hover .c-acts,.browser .row.sel .c-acts,.c-acts:focus-within{visibility:visible}
 .c-acts .ibtn{width:30px;height:30px}

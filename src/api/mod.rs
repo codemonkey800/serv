@@ -45,6 +45,7 @@ pub fn routes(config: &Config) -> Router<AppState> {
         .route("/__serv/api/fs/upload", put(fs::upload))
         .route("/__serv/api/fs/mkdir", post(fs::mkdir))
         .route("/__serv/api/fs/rename", post(fs::rename))
+        .route("/__serv/api/fs/move", post(fs::mv::handler))
         .route("/__serv/api/fs/delete", post(fs::delete))
         .route("/__serv/livereload", get(livereload::events))
         .route("/__serv/livereload.js", get(livereload::script))

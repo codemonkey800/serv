@@ -23,6 +23,7 @@ use clap::{Arg, ArgAction, ArgMatches, Command, CommandFactory, FromArgMatches, 
 use crate::access::{Scheme, User};
 use crate::bind::BindAddr;
 use crate::config_file::{self, LoadError};
+use crate::names::Pattern;
 use crate::prefix::PathPrefix;
 
 #[derive(Debug, Clone, Parser)]
@@ -43,6 +44,7 @@ pub struct Cli {
     pub port: Option<u16>,
 
     /// Address to bind. Repeat it, or separate addresses with commas, to listen on several.
+    /// `unix:PATH` listens on a Unix socket (not on Windows).
     /// Default: 0.0.0.0 and ::, every interface over IPv4 and IPv6.
     #[arg(
         short = 'a',
@@ -176,6 +178,11 @@ pub struct Cli {
     #[arg(long, env = "SERV_NO_DOTFILES")]
     pub no_dotfiles: bool,
 
+    /// Hide and refuse names matching these glob patterns, like `*.log,node_modules`. Repeat it,
+    /// or separate patterns with commas. Patterns match a file or folder name, not a path.
+    #[arg(long, value_name = "GLOBS", value_delimiter = ',', env = "SERV_HIDE")]
+    pub hide: Vec<Pattern>,
+
     /// Extra MIME mappings in Apache .types format.
     #[arg(long, value_name = "FILE", env = "SERV_MIMETYPES")]
     pub mimetypes: Option<PathBuf>,
@@ -184,7 +191,7 @@ pub struct Cli {
     #[arg(long, env = "SERV_LIVE_RELOAD")]
     pub live_reload: bool,
 
-    /// Enable write mode: all of upload, mkdir, rename and delete.
+    /// Enable write mode: all of upload, mkdir, rename, move and delete.
     #[arg(long, env = "SERV_WRITE")]
     pub write: bool,
 
@@ -196,7 +203,7 @@ pub struct Cli {
     #[arg(long, env = "SERV_ALLOW_MKDIR")]
     pub allow_mkdir: bool,
 
-    /// Allow renaming files and folders.
+    /// Allow renaming and moving files and folders.
     #[arg(long, env = "SERV_ALLOW_RENAME")]
     pub allow_rename: bool,
 

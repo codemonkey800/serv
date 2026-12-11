@@ -664,6 +664,62 @@ async fn dotfiles_hidden_with_no_dotfiles() {
     );
 }
 
+async fn hiding(globs: &[&str]) -> TestServer {
+    let globs: Vec<String> = globs.iter().map(|s| (*s).to_owned()).collect();
+    common::spawn(move |c| c.hide = globs.iter().map(|g| g.parse().unwrap()).collect()).await
+}
+
+#[tokio::test]
+async fn hide_refuses_matching_names_at_any_depth() {
+    let srv = hiding(&["*.log", "node_modules"]).await;
+    srv.write("a.log", b"SECRET-A");
+    srv.write("node_modules/pkg/index.js", b"SECRET-B");
+    srv.write("sub/deep/b.log", b"SECRET-C");
+    srv.write("ERROR.LOG", b"SECRET-D");
+    srv.write("ok.txt", b"ok");
+    srv.write("sub/ok.txt", b"ok");
+    for path in [
+        "/a.log",
+        "/node_modules/pkg/index.js",
+        "/node_modules/",
+        "/node_modules",
+        "/sub/deep/b.log",
+        "/ERROR.LOG",
+        "/%61.log",
+    ] {
+        let (status, body) = raw_get(&srv, path).await;
+        assert_eq!(status, 404, "{path}");
+        assert!(!String::from_utf8_lossy(&body).contains("SECRET"), "{path}");
+    }
+    assert_eq!(srv.get("/ok.txt").await.status(), 200);
+    assert_eq!(srv.get("/sub/ok.txt").await.status(), 200);
+}
+
+#[tokio::test]
+async fn hide_dot_git_leaves_other_dotfiles_alone() {
+    let srv = hiding(&[".git"]).await;
+    srv.write(".git/config", b"CONFIG");
+    srv.write(".env", b"ENV");
+    assert_eq!(srv.get("/.git/config").await.status(), 404);
+    assert_eq!(srv.get("/.env").await.status(), 200);
+}
+
+#[tokio::test]
+async fn hide_does_not_hide_the_precompressed_sibling_for_its_file() {
+    let srv = common::spawn(|c| {
+        c.gzip = true;
+        c.hide = vec!["*.gz".parse().unwrap()];
+    })
+    .await;
+    srv.write("app.js", b"ORIGINAL");
+    srv.write("app.js.gz", b"GZIP-BYTES!");
+    let res = get_with(&srv, "/app.js", &[("accept-encoding", "gzip")]).await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(hv(res.headers(), "content-encoding"), "gzip");
+    assert_eq!(res.bytes().await.unwrap().as_ref(), b"GZIP-BYTES!");
+    assert_eq!(srv.get("/app.js.gz").await.status(), 404);
+}
+
 #[tokio::test]
 async fn traversal_never_returns_file_bytes() {
     let outside = tempfile::tempdir().unwrap();

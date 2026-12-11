@@ -51,7 +51,7 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
     };
     let opts = WalkOpts {
         root: s.root.canon.clone(),
-        dotfiles: s.config.dotfiles,
+        names: s.names.clone(),
         follow_external_symlinks: s.config.follow_external_symlinks,
     };
     let body = match format {

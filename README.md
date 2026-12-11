@@ -44,7 +44,7 @@ serv is a Rust alternative to NPM's [`http-server`](https://github.com/http-part
 - **Viewers for most file types.** Images, video, audio, PDF, Markdown, code, CSV, JSON, fonts, zip archives and HTML, each with a SHA-256 checksum button.
 - **Fuzzy search.** Press `/` to search the folder you're in, or everything under the root.
 - **Share one file.** `serv report.pdf` serves that file, with its viewer one `?view` away, and nothing else in its folder.
-- **Write mode.** Uploads, new folders, rename and delete with one flag, or one switch each, guarded by safety checks. An upload whose name is taken can keep both files.
+- **Write mode.** Uploads, new folders, rename, move and delete with one flag, or one switch each, guarded by safety checks. An upload whose name is taken can keep both files.
 - **Read-only WebDAV.** `--webdav` mounts the folder in Finder, Windows, rclone or davfs2.
 - **Ready for a server.** A TOML config file, a hardened systemd unit in the Linux packages, a health check endpoint, and `--path-prefix /files` to run behind a reverse proxy.
 - **Still a full static server.** IPv4 and IPv6 out of the box, SPA mode, proxy fallback, live reload, compression, CORS, HTTPS and multiple logins with hashed passwords.
@@ -182,7 +182,9 @@ A folder's README (`README.md`, `README.markdown`, `README.mdx`, `README.txt` or
 
 ![serv's file browser in list view with the dark theme, with the folder's README below the listing](docs/images/browser-list-dark.png)
 
-Clients without JavaScript get a plain listing. `?raw` on a folder URL gives a server-rendered page with ordinary links that lynx, w3m and `wget -r` can walk. A symlink's row ends in ` -> /target`, or ` (link)` when there is no target to show. `?simple` gives the names alone, one per line. Both follow the same rules as the browser: logins, `--no-dotfiles`, symlinks and `-d false`.
+Clients without JavaScript get a plain listing. `?raw` on a folder URL gives a server-rendered page with ordinary links that lynx, w3m and `wget -r` can walk. A symlink's row ends in ` -> /target`, or ` (link)` when there is no target to show. `?simple` gives the names alone, one per line. Both follow the same rules as the browser: logins, `--no-dotfiles`, `--hide`, symlinks and `-d false`.
+
+`--hide` keeps names out of sight: a name that matches is left out of listings, search, folder sizes and zip and tar downloads, and gives 404 when someone asks for it. Each pattern is matched against one file or folder name, never a path, at any depth, so `--hide node_modules` covers every `node_modules` folder in the tree. Patterns use `*`, `?` and `[...]`. Commas separate patterns, so a pattern can't contain one, and a pattern with a `/` or braces stops serv with an error. Case is ignored, so `*.key` also hides `SERVER.KEY`. Case folding follows Unicode, so `ärger*` also hides `Ärger.txt`. `?` and `[...]` count one byte, so `?` doesn't match a single non-ASCII character, and `caf[éè].txt` won't match `café.txt`. As with `--no-dotfiles`, a symlink with a visible name that points into a hidden folder still works, and only its target is withheld from listings.
 
 ```sh
 lynx 'http://127.0.0.1:8080/?raw'
@@ -243,7 +245,9 @@ Press `/` or `Cmd+K` anywhere to open fuzzy search. Search the current folder or
 
 ### Write mode
 
-`--write` turns the browser into a simple file manager. You can drag and drop files or pick them to upload, create folders, rename, and delete. Uploads show live progress, speed and time left, and you can cancel them.
+`--write` turns the browser into a simple file manager. You can drag and drop files or pick them to upload, create folders, rename, move, and delete. To move something, drag a row onto a folder, or use "Move to…" in its menu. Uploads show live progress, speed and time left, and you can cancel them.
+
+On a phone or tablet, Upload also offers **Take photo** and **Record video**. Each opens the camera and uploads the shot into the folder you're in. It needs only `--allow-upload`, and a shot whose name is taken is kept under a numbered name instead of replacing the old one. Scan the QR code in the startup banner to open the server on your phone.
 
 ![Upload queue showing four files in progress](docs/images/write-upload.png)
 
@@ -261,8 +265,8 @@ Write mode is built to be safe by default:
 - **Atomic uploads.** Uploads stream to a temp file and move into place only when complete.
 - **Cross-site protection.** Write requests need an `X-Serv-Write: 1` header, which a form or link on another site can't send. When the browser sends `Origin`, it must match the host.
 - **DNS rebinding protection.** Without auth, writes only work through an IP address, `localhost` or `*.localhost`.
-- **Auth on the network.** `--write` or any `--allow-*` flag on a non-loopback address won't start without a login: `--auth`, or `--username` and `--password`. The default addresses are every interface over IPv4 and IPv6 (`0.0.0.0` and `::`), so either add auth or bind with `-a 127.0.0.1`. `--unsafe-open-write` skips this check. Use it only on a network you trust.
-- **No silent overwrites.** Rename never replaces an existing name. Uploads ask before they overwrite, and can keep both files under a numbered name such as `photo (1).jpg`.
+- **Auth on the network.** `--write` or any `--allow-*` flag on a non-loopback address won't start without a login: `--auth`, or `--username` and `--password`. The default addresses are every interface over IPv4 and IPv6 (`0.0.0.0` and `::`), so either add auth or bind with `-a 127.0.0.1`. A Unix socket counts as local, like loopback. `--unsafe-open-write` skips this check. Use it only on a network you trust.
+- **No silent overwrites.** Rename and move check that the name is free just before they rename, and never replace an existing name unless another request takes the name in that instant. Uploads ask before they overwrite, and can keep both files under a numbered name such as `photo (1).jpg`.
 - **Size limits.** `--max-upload` caps the size of each upload.
 
 > [!WARNING]
@@ -324,7 +328,7 @@ See [`docs/api.md`](docs/api.md#webdav) for the protocol details.
 
 ### Live reload
 
-`--live-reload` watches the served folder, or the served file, and tells open pages about changes over Server-Sent Events. serv adds a small script to every HTML page it serves. When only `.css` files change, stylesheets reload in place. Any other change reloads the page. Changes are batched for 100 ms, so a build that writes many files causes one reload.
+`--live-reload` watches the served folder, or the served file, and tells open pages about changes over Server-Sent Events. serv adds a small script to every HTML page it serves. When only `.css` files change, stylesheets reload in place. Any other change reloads the page. Changes are batched for 100 ms, so a build that writes many files causes one reload. Changes to names hidden by `--hide`, or to dotfiles with `--no-dotfiles`, cause no reload.
 
 ### Health check
 
@@ -393,12 +397,14 @@ Everything else in the folder is a 404, whichever way it's asked for: raw paths,
 
 | Flag | With a file |
 | ---- | ----------- |
-| `--write`, `--allow-upload`, `--allow-mkdir`, `--allow-rename`, `--allow-delete` | serv refuses to start. An upload would add files to the folder, and renaming or deleting the file would end the share |
+| `--write`, `--allow-upload`, `--allow-mkdir`, `--allow-rename`, `--allow-delete` | serv refuses to start. An upload would add files to the folder, and renaming, moving or deleting the file would end the share |
 | `--webdav` | serv refuses to start, because a WebDAV mount is a folder |
 | `--spa` | serv refuses to start, because there is no other file to fall back to |
 | `-d`, `-i` | No effect. There are no listings or folders |
 | `-g`, `-b` | The `.gz` and `.br` siblings are never used, because they are other files. Compression on the fly still applies |
-| `--no-dotfiles`, `--follow-external-symlinks` | No effect. You named the file, so it is served even when it is a dotfile or a symlink |
+| `--no-dotfiles`, `--hide` | serv refuses to start if they would hide the file's name (a dotfile with `--no-dotfiles`, or a name a `--hide` pattern matches). Otherwise no effect, since there is nothing else to hide |
+| `--follow-external-symlinks` | No effect. You named the file, so it is served even when it is a symlink |
+| `-a unix:<path>` | Works as usual. With only Unix sockets the banner shows `File:` and `Socket:`, and no `Viewer:` line, since there is no URL to build it from |
 | `-e`, `-P`, `--live-reload`, `--path-prefix`, `--auth`, `-S` | Work as usual. `--live-reload` watches only that file, `-e` maps `/page` to `page.html`, and with `--path-prefix /files` the file is at `/files/` and `/files/report.pdf` |
 
 ### More examples
@@ -406,6 +412,7 @@ Everything else in the folder is a 404, whichever way it's asked for: raw paths,
 ```sh
 serv -a 127.0.0.1 -p 3000 dist                        # loopback only, port 3000
 serv -a 127.0.0.1 -a ::1 dist                         # loopback only, IPv4 and IPv6
+serv -a unix:/run/serv/serv.sock dist                 # a Unix socket, for a reverse proxy
 serv -P http://localhost:5000 .                       # proxy anything that isn't a file
 serv --write --username me --password secret ~/share  # write mode on the LAN, with auth
 serv -S -C cert.pem -K key.pem .                      # HTTPS
@@ -424,7 +431,7 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | --------------------------------- | ------------ | -------- |
 | `[path]`                          | Folder or file to serve. A file is served alone, at `/` and at its name. Default `./public` if it exists, else `.` | `SERV_PATH` |
 | `-p`, `--port <PORT>`             | Port. `0` picks a free one | `SERV_PORT` |
-| `-a`, `--address <ADDR>`          | Address to bind. Repeat it, or separate addresses with commas, to listen on several. Default `0.0.0.0` and `::`, every interface over IPv4 and IPv6 | `SERV_ADDRESS` |
+| `-a`, `--address <ADDR>`          | Address to bind. Repeat it, or separate addresses with commas, to listen on several. `unix:<path>` listens on a [Unix socket](#over-a-unix-socket) (not on Windows). Default `0.0.0.0` and `::`, every interface over IPv4 and IPv6 | `SERV_ADDRESS` |
 | `-d <BOOL>`                       | Show folder listings. Default `true` | `SERV_SHOW_DIR` |
 | `-i <BOOL>`                       | Serve `index.html` for folders. Default `true` | `SERV_INDEX` |
 | `-g`, `--gzip`                    | Serve a `.gz` sibling when the client accepts gzip | `SERV_GZIP` |
@@ -448,12 +455,13 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `-K`, `--key <FILE>`              | TLS private key. Default `key.pem` | `SERV_KEY` |
 | `-r`, `--robots[=TXT]`            | Serve `/robots.txt`, optionally with custom content | `SERV_ROBOTS` |
 | `--no-dotfiles`                   | Hide and refuse dotfiles | `SERV_NO_DOTFILES` |
+| `--hide <GLOBS>`                  | Hide and refuse names matching these patterns, like `*.log,node_modules`. Repeat it, or separate patterns with commas | `SERV_HIDE` |
 | `--mimetypes <FILE>`              | Extra MIME mappings in Apache `.types` format | `SERV_MIMETYPES` |
 | `--live-reload`                   | Reload open pages when files change | `SERV_LIVE_RELOAD` |
-| `--write`                         | Write mode: all of upload, new folder, rename, delete | `SERV_WRITE` |
+| `--write`                         | Write mode: all of upload, new folder, rename, move, delete | `SERV_WRITE` |
 | `--allow-upload`                  | Allow uploading new files. Replacing one also needs `--allow-delete` | `SERV_ALLOW_UPLOAD` |
 | `--allow-mkdir`                   | Allow new folders, including the ones an upload creates | `SERV_ALLOW_MKDIR` |
-| `--allow-rename`                  | Allow renaming files and folders | `SERV_ALLOW_RENAME` |
+| `--allow-rename`                  | Allow renaming and moving files and folders | `SERV_ALLOW_RENAME` |
 | `--allow-delete`                  | Allow deleting files and folders | `SERV_ALLOW_DELETE` |
 | `--webdav`                        | Serve the folder over read-only WebDAV at `/dav/` | `SERV_WEBDAV` |
 | `--path-prefix <PREFIX>`          | Serve everything under this URL prefix, like `/files` | `SERV_PATH_PREFIX` |
@@ -481,7 +489,7 @@ Every flag except `-v`, `-h` and `--hash-password` also reads a variable. The na
 | `-d` and `-i` | A boolean | `SERV_SHOW_DIR=false` |
 | Optional value | A boolean, or the value. `true` is the bare flag | `SERV_SPA=true`, `SERV_SPA=app.html` |
 | `--auth` | One `USER:PASS` per line | `SERV_AUTH=$'alice:pw1\nbob:pw2'` |
-| `--address` | Comma-separated | `SERV_ADDRESS=127.0.0.1,::1` |
+| `--address`, `--hide` | Comma-separated | `SERV_ADDRESS=127.0.0.1,::1`, `SERV_HIDE='*.log,node_modules'` |
 
 - **Booleans.** `true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off`, `y`, `n`, `t` and `f`, in any case. Anything else stops serv with an error.
 - **Empty is unset.** `SERV_PORT=` is the same as no variable at all. The one exception is `SERV_USERNAME`, `SERV_PASSWORD` and `SERV_AUTH`: when one is set but empty (and its flag isn't given), serv stops with an error instead of starting without auth. Unset it or give it a value.
@@ -524,7 +532,7 @@ The key is the flag's name without the dashes in front, so `--no-dotfiles` is `n
 | Optional value (`cors`, `open`, `spa`, `robots`) | A boolean, or a string. `true` is the bare flag | `spa = "app.html"` |
 | `max-upload` | An integer (bytes), or a string | `max-upload = "500M"` |
 | Everything else | A string | `path-prefix = "/files"` |
-| `address` | A string, or a list of strings | `address = ["127.0.0.1", "::1"]` |
+| `address`, `hide` | A string, or a list of strings | `address = ["127.0.0.1", "::1"]`, `hide = ["*.log", "node_modules"]` |
 | `auth` | A list of strings | `auth = ["alice:pw1"]` |
 
 - **Precedence.** A flag beats its variable, a variable beats the file, and the file beats the default. A switch the file turns on can be turned off with its variable (`SERV_WRITE=false`), but not from the command line.
@@ -581,6 +589,56 @@ Things to know:
 - **`robots.txt` is at `/files/robots.txt`.** Crawlers only read the host's root, so set the site's `robots.txt` at the proxy. `-r` isn't useful here.
 - **`-P` proxy fallback.** The upstream sees the path inside the prefix (`/api/x`, not `/files/api/x`) plus an `X-Forwarded-Prefix: /files` header, and any `X-Forwarded-Prefix` the client sent is dropped. serv doesn't rewrite the upstream's responses, so a redirect like `Location: /login` points outside the prefix. The upstream has to honour `X-Forwarded-Prefix` or redirect with relative URLs.
 - **Paths in the JSON API don't change.** They stay root-relative. Only URLs that serv writes, like redirects, WebDAV hrefs and the live reload script, carry the prefix. See [`docs/api.md`](docs/api.md).
+
+#### Over a Unix socket
+
+To keep serv off the network entirely, listen on a Unix socket and point the proxy at it:
+
+```sh
+serv -a unix:/run/serv/serv.sock --path-prefix /files ~/share
+```
+
+**nginx:**
+
+```nginx
+location /files/ {
+    proxy_pass http://unix:/run/serv/serv.sock;   # no URI after the socket, so the prefix is kept
+    proxy_set_header Host $http_host;
+}
+```
+
+Use the other `location` settings from the nginx example above as they are.
+
+**Caddy:**
+
+```caddyfile
+example.com {
+    redir /files /files/
+    reverse_proxy /files/* unix//run/serv/serv.sock
+}
+```
+
+Check it from the shell:
+
+```sh
+curl --unix-socket /run/serv/serv.sock http://localhost/__serv/health
+```
+
+Rules for sockets:
+
+- **Mode `0660`.** Only the socket's owner and group can connect. Run the proxy as that user, or put its user in that group. It also needs search permission (`x`) on the socket's parent folder.
+- **serv doesn't create the parent folder.** A missing folder is an error.
+- **Leftovers are replaced.** A socket left by an earlier run is removed at startup. A socket that a running server holds, or a path that is any other kind of file (a regular file, a folder, a symlink), is an error, and serv touches nothing.
+- **Cleanup.** serv removes the socket on Ctrl-C. After a kill (`SIGTERM` or `SIGKILL`) the file stays, and the next start removes it as stale.
+- **Banner.** It shows one `Socket:` line per socket.
+- **Only sockets means no port.** `-p` is ignored, there is no QR code, and `-o` is skipped with a warning, because a browser can't open a socket. With IP addresses beside the socket, those work as usual.
+- **No `--tls`.** serv refuses `--tls` with a socket. Let the proxy terminate TLS.
+- **No client IP.** Requests over the socket have no client address, so `--log-ip` logs none and `-P` adds nothing to `X-Forwarded-For`. The proxy sets `X-Forwarded-For` itself.
+- **Use an absolute path.** A relative path resolves against the working directory, also when it comes from the config file.
+- **Commas.** `-a` and `SERV_ADDRESS` split on commas, so a path with a comma needs the config file's `address` list.
+- **Path length.** The OS limits a socket path to about 100 bytes.
+- **Beside IP addresses.** A socket can share a server with IP addresses: `-a 127.0.0.1 -a unix:/run/serv/serv.sock`.
+- **Not supported.** Abstract sockets (`@name`) and systemd socket activation.
 
 ### Keyboard shortcuts
 

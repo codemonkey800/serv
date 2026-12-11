@@ -133,6 +133,7 @@ fn every_key_works_under_its_kebab_case_name() {
         ("key", "\"k.pem\""),
         ("robots", "\"User-agent: x\""),
         ("no_dotfiles", "true"),
+        ("hide", "[\"*.log\", \"node_modules\"]"),
         ("mimetypes", "\"m.types\""),
         ("live_reload", "true"),
         ("write", "true"),
@@ -183,6 +184,7 @@ fn every_key_works_under_its_kebab_case_name() {
     assert_eq!(c.key, d.join("k.pem"));
     assert_eq!(c.robots.as_deref(), Some("User-agent: x"));
     assert!(!c.dotfiles);
+    assert_eq!(patterns(&c), ["*.log", "node_modules"]);
     assert_eq!(c.mimetypes, Some(d.join("m.types")));
     assert!(c.live_reload && c.write && c.webdav && c.unsafe_open_write);
     assert!(c.allow_upload && c.allow_mkdir && c.allow_rename && c.allow_delete);
@@ -190,6 +192,23 @@ fn every_key_works_under_its_kebab_case_name() {
     assert!(c.follow_external_symlinks);
     assert_eq!(c.cache_dir, d.join("cache"));
     assert!(!c.thumbs && !c.readme && !c.qr);
+}
+
+fn patterns(c: &Config) -> Vec<String> {
+    c.hide.iter().map(|p| p.to_string()).collect()
+}
+
+#[test]
+fn hide_takes_a_string_and_the_flag_overrides_it() {
+    let c = load_ok("hide = \"a,b\"\n", &[], &[]);
+    assert_eq!(patterns(&c), ["a", "b"]);
+    let c = load_ok("hide = \"a,b\"\n", &["--hide", "x"], &[]);
+    assert_eq!(patterns(&c), ["x"]);
+    let (_dir, res) = with_config("hide = [\"a/b\"]\n", &[], &[]);
+    let e = res.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidValue);
+    let msg = e.to_string();
+    assert!(msg.contains("serv.toml:1:"), "{msg}");
 }
 
 #[test]

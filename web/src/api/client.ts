@@ -158,5 +158,9 @@ export const mkdir = (path: string, name: string, signal?: AbortSignal) =>
 export const rename = (path: string, newName: string, signal?: AbortSignal) =>
   writeJson<Entry>(servUrl('/api/fs/rename'), { path, newName }, signal);
 
+/** Moves `path` into the folder `dest`, keeping its name. */
+export const move = (path: string, dest: string, signal?: AbortSignal) =>
+  writeJson<Entry>(servUrl('/api/fs/move'), { path, dest }, signal);
+
 export const remove = (path: string, recursive = false, signal?: AbortSignal) =>
   writeJson<{ ok: true }>(servUrl('/api/fs/delete'), { path, recursive }, signal);

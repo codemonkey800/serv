@@ -32,11 +32,14 @@ pub struct Info {
 
 pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
     let config = s.config.clone();
-    let port = s.local_addr.port();
+    let port = s.local_addr.map(|a| a.port());
     let root = s.root.clone();
-    // Interface enumeration and the file's metadata are syscalls; keep them off the async runtime.
+    // Interface enumeration and the file's metadata are syscalls; keep them off the async
+    // runtime. A socket-only server has no port, so no URL.
     let (lan_urls, file) = tokio::task::spawn_blocking(move || {
-        let lan_urls = crate::banner::lan_urls(&config, port);
+        let lan_urls = port
+            .map(|port| crate::banner::lan_urls(&config, port))
+            .unwrap_or_default();
         (lan_urls, served_file(&root, &config))
     })
     .await

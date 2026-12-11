@@ -206,7 +206,7 @@ mod tests {
             dir,
             root,
             opts: ResolveOpts {
-                allow_dotfiles: true,
+                names: Default::default(),
                 follow_external_symlinks: false,
             },
         }

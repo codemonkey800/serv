@@ -105,7 +105,7 @@ async fn serve_404_html(s: &AppState) -> Option<Response> {
 async fn resolve_root_file(s: &AppState, rel: &str) -> Option<Resolved> {
     let path = format!("/{}", rel.trim_start_matches('/'));
     let root = s.root.clone();
-    let opts = s.config.resolve_opts();
+    let opts = s.resolve_opts();
     let r = tokio::task::spawn_blocking(move || safe_path::resolve(&root, &path, &opts))
         .await
         .ok()?
@@ -262,7 +262,8 @@ async fn proxy(s: &AppState, upstream: &str, req: Request) -> Response {
     let host = original_host
         .or_else(|| parts.uri.authority().and_then(|a| a.as_str().parse().ok()))
         .unwrap_or_else(|| {
-            HeaderValue::from_str(&s.local_addr.to_string())
+            s.local_addr
+                .and_then(|a| HeaderValue::from_str(&a.to_string()).ok())
                 .unwrap_or(HeaderValue::from_static("localhost"))
         });
     headers.insert(HeaderName::from_static("x-forwarded-host"), host);

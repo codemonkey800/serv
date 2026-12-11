@@ -10,8 +10,8 @@ use anyhow::{Result, anyhow, bail};
 use crate::access::{Access, Op, Ops, Password, User, Users, check_name};
 use crate::bind::{self, BindAddr};
 use crate::cli::Cli;
+use crate::names::{Excluded, NameFilter, Pattern};
 use crate::prefix::PathPrefix;
-use crate::safe_path::ResolveOpts;
 
 pub const DEFAULT_ROBOTS: &str = "User-agent: *\nDisallow: /";
 
@@ -94,6 +94,8 @@ pub struct Config {
     pub robots: Option<String>,
     /// Serve dotfiles (false with `--no-dotfiles`).
     pub dotfiles: bool,
+    /// `--hide`: glob patterns for names to hide and refuse.
+    pub hide: Vec<Pattern>,
     pub mimetypes: Option<PathBuf>,
     pub live_reload: bool,
     pub write: bool,
@@ -181,6 +183,7 @@ impl Config {
             key: cli.key,
             robots: optional_value(cli.robots, DEFAULT_ROBOTS),
             dotfiles: !cli.no_dotfiles,
+            hide: cli.hide,
             mimetypes: cli.mimetypes,
             live_reload: cli.live_reload,
             write: cli.write,
@@ -235,6 +238,7 @@ impl Config {
             key: PathBuf::from("key.pem"),
             robots: None,
             dotfiles: true,
+            hide: Vec::new(),
             mimetypes: None,
             live_reload: false,
             write: false,
@@ -284,6 +288,12 @@ impl Config {
                     );
                 }
             }
+            if let Some(socket) = self.address.iter().find(|a| matches!(a, BindAddr::Unix(_))) {
+                bail!(
+                    "--tls can't be used with {socket}; drop --tls and let the proxy terminate \
+                     TLS, or drop the unix: address"
+                );
+            }
         }
         if let Some(raw) = &self.max_upload
             && parse_size(raw).is_none()
@@ -298,6 +308,7 @@ impl Config {
                  remove -d false or drop --webdav"
             );
         }
+        self.names()?;
         let open_addrs: Vec<String> = self
             .address
             .iter()
@@ -340,6 +351,27 @@ impl Config {
         if self.spa.is_some() {
             let flag = self.named("spa", "--spa");
             bail!("{flag} needs a folder, but PATH is the file {root}");
+        }
+        // A bad pattern is reported by `validate` itself.
+        if let (Ok(names), Ok(canon)) = (self.names(), self.root.canonicalize()) {
+            let name = crate::safe_path::served_name(&self.root, &canon);
+            match names.why(&name) {
+                Some(Excluded::Dotfile) => {
+                    let flag = self.named("no-dotfiles", "--no-dotfiles");
+                    bail!(
+                        "{flag} hides {name:?}, but PATH is that file ({root}): \
+                         drop {flag}, or serve its folder"
+                    );
+                }
+                Some(Excluded::Hidden) => {
+                    let flag = self.named("hide", "--hide");
+                    bail!(
+                        "{flag} hides {name:?}, but PATH is that file ({root}): \
+                         drop the pattern that matches it, or serve its folder"
+                    );
+                }
+                None => {}
+            }
         }
         Ok(())
     }
@@ -504,12 +536,10 @@ impl Config {
         self.max_upload.as_deref().and_then(parse_size)
     }
 
-    /// Path-resolution options for reads.
-    pub fn resolve_opts(&self) -> ResolveOpts {
-        ResolveOpts {
-            allow_dotfiles: self.dotfiles,
-            follow_external_symlinks: self.follow_external_symlinks,
-        }
+    /// The names serv never lists or serves: dotfiles with `--no-dotfiles`, and `--hide` matches.
+    pub fn names(&self) -> Result<NameFilter> {
+        NameFilter::new(self.dotfiles, &self.hide)
+            .map_err(|e| anyhow!("{}: {e}", self.named("hide", "--hide")))
     }
 
     pub fn scheme(&self) -> &'static str {

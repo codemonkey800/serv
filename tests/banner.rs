@@ -1,7 +1,8 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use serv::banner::{Urls, qr_code, render, urls, urls_for};
+use serv::banner::{Urls, primary_url, qr_code, render, urls, urls_for};
+use serv::bind::BindAddr;
 use serv::config::Config;
 use serv::prefix::PathPrefix;
 
@@ -396,4 +397,74 @@ fn render_qr_is_an_ipv6_url_when_that_is_all_there_is() {
     let out = render(&c, Path::new("/r"), &u, true);
     let qr = qr_code("http://[2001:db8::7]:8080").unwrap();
     assert!(out.contains(&qr), "{out}");
+}
+
+fn unix(path: &str) -> BindAddr {
+    BindAddr::Unix(PathBuf::from(path))
+}
+
+fn socket_cfg(address: Vec<BindAddr>) -> Config {
+    let mut c = Config::for_root(".");
+    c.address = address;
+    c
+}
+
+#[test]
+fn render_socket_only_shows_the_path_and_no_urls() {
+    let mut c = socket_cfg(vec![unix("/run/serv/serv.sock")]);
+    c.webdav = true;
+    let u = urls_for(&c, 8080, &LAN);
+    assert_eq!(
+        u,
+        Urls {
+            local: vec![],
+            lan: vec![]
+        }
+    );
+    let out = render(&c, Path::new("/r"), &u, true);
+    assert!(out.contains("  Socket:   /run/serv/serv.sock\n"), "{out}");
+    assert!(!out.contains("Local:"), "{out}");
+    assert!(!out.contains("Network:"), "{out}");
+    assert!(!out.contains("WebDAV:"), "{out}");
+    assert!(
+        !out.contains('\u{2580}') && !out.contains('\u{2584}'),
+        "{out}"
+    );
+    assert!(out.ends_with("\nHit Ctrl-C to stop.\n"), "{out}");
+}
+
+#[test]
+fn render_socket_beside_a_wildcard_lists_local_network_then_socket() {
+    let c = socket_cfg(vec![Ipv4Addr::UNSPECIFIED.into(), unix("/tmp/serv.sock")]);
+    let u = urls_for(&c, 8080, &LAN);
+    let out = render(&c, Path::new("/r"), &u, true);
+    let local = out.find("  Local:    http://127.0.0.1:8080\n").expect(&out);
+    let network = out
+        .find("  Network:  http://192.168.1.5:8080\n")
+        .expect(&out);
+    let socket = out.find("  Socket:   /tmp/serv.sock\n").expect(&out);
+    assert!(local < network && network < socket, "{out}");
+    let qr = qr_code("http://192.168.1.5:8080").unwrap();
+    assert!(out.contains(&qr), "{out}");
+}
+
+#[test]
+fn urls_and_primary_url_ignore_a_socket() {
+    let c = socket_cfg(vec![unix("/tmp/serv.sock")]);
+    assert_eq!(primary_url(&c, 8080), "");
+    let c = socket_cfg(vec![unix("/tmp/serv.sock"), Ipv4Addr::LOCALHOST.into()]);
+    assert_eq!(primary_url(&c, 8080), "http://127.0.0.1:8080");
+    let u = urls_for(&c, 8080, &LAN);
+    assert_eq!(u.local, vec!["http://127.0.0.1:8080"]);
+    assert!(u.lan.is_empty());
+}
+
+#[test]
+fn render_two_sockets_give_two_lines_in_order() {
+    let c = socket_cfg(vec![unix("/tmp/b.sock"), unix("a.sock")]);
+    let u = urls_for(&c, 8080, &[]);
+    let out = render(&c, Path::new("/r"), &u, false);
+    let first = out.find("  Socket:   /tmp/b.sock\n").expect(&out);
+    let second = out.find("  Socket:   a.sock\n").expect(&out);
+    assert!(first < second, "{out}");
 }

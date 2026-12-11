@@ -75,7 +75,7 @@ async fn resolve_request(s: &AppState, raw: &str) -> Result<safe_path::Resolved,
     }
     let rest = if rest.is_empty() { "/" } else { rest }.to_owned();
     let root = s.root.clone();
-    let opts = s.config.resolve_opts();
+    let opts = s.resolve_opts();
     match tokio::task::spawn_blocking(move || safe_path::resolve(&root, &rest, &opts)).await {
         Ok(Ok(r)) => Ok(r),
         Ok(Err(e)) => Err(crate::api::path_error(e)),

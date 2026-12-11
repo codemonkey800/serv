@@ -1,4 +1,4 @@
-//! Write mode: `/__serv/api/fs/*` upload, mkdir, rename and delete.
+//! Write mode: `/__serv/api/fs/*` upload, mkdir, rename, move and delete.
 
 mod common;
 
@@ -103,12 +103,14 @@ async fn disabled_without_write_flag() {
     for (op, body) in [
         ("mkdir", json!({"path": "/", "name": "n"})),
         ("rename", json!({"path": "/f.txt", "newName": "g.txt"})),
+        ("move", json!({"path": "/f.txt", "dest": "/a/"})),
         ("delete", json!({"path": "/a/", "recursive": true})),
     ] {
         let r = post(&t, op, body).await;
         assert_eq!(r.status(), StatusCode::FORBIDDEN, "{op}");
         assert_eq!(error_code(r).await, "write_disabled");
     }
+    assert!(!t.path("a/f.txt").exists());
     let r = upload(&t, "path=/&name=u.txt", b"hi").await;
     assert_eq!(r.status(), StatusCode::FORBIDDEN);
     assert_eq!(error_code(r).await, "write_disabled");
@@ -254,6 +256,11 @@ async fn bad_bodies_are_bad_requests() {
     assert_eq!(error_code(r).await, "bad_request");
     let r = post(&t, "rename", json!({"path": "/x"})).await;
     assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    let r = post(&t, "move", json!({"path": "/x"})).await;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(error_code(r).await, "bad_request");
+    let r = post(&t, "move", json!({"dest": "/"})).await;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
     let r = post(&t, "mkdir", json!({"path": "/../", "name": "x"})).await;
     assert_eq!(r.status(), StatusCode::BAD_REQUEST);
 }
@@ -266,6 +273,7 @@ async fn no_dotfiles_refuses_dot_names() {
     })
     .await;
     t.mkdir(".hidden");
+    t.write(".dot.txt", b"d");
     t.write("f.txt", b"x");
     let r = post(&t, "mkdir", json!({"path": "/", "name": ".git"})).await;
     assert_eq!(r.status(), StatusCode::FORBIDDEN);
@@ -282,12 +290,114 @@ async fn no_dotfiles_refuses_dot_names() {
     )
     .await;
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    // A dotfile source and a dot-folder destination are both not found.
+    let r = post(&t, "move", json!({"path": "/.dot.txt", "dest": "/"})).await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    let r = post(&t, "move", json!({"path": "/f.txt", "dest": "/.hidden/"})).await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    assert!(t.path("f.txt").exists());
+    assert!(t.path(".dot.txt").exists());
     assert!(t.path(".hidden").is_dir());
+    assert!(!t.path(".hidden/f.txt").exists());
     assert!(!t.path(".git").exists());
     assert!(!t.path("a").exists());
 }
 
+#[tokio::test]
+async fn hide_refuses_matching_new_names() {
+    let t = spawn(|c| {
+        c.write = true;
+        c.hide = vec!["*.log".parse().unwrap(), "node_modules".parse().unwrap()];
+    })
+    .await;
+    t.write("f.txt", b"x");
+    let r = upload(&t, "path=/&name=a.log", b"x").await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["error"], "forbidden");
+    assert_eq!(v["message"], "the name matches a --hide pattern");
+    let r = upload(&t, "path=/&name=a/node_modules/x.txt", b"x").await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert_eq!(error_code(r).await, "forbidden");
+    let r = post(&t, "mkdir", json!({"path": "/", "name": "node_modules"})).await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert_eq!(error_code(r).await, "forbidden");
+    let r = post(&t, "rename", json!({"path": "/f.txt", "newName": "f.LOG"})).await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert_eq!(error_code(r).await, "forbidden");
+    assert!(!t.path("a.log").exists());
+    assert!(!t.path("a").exists());
+    assert!(!t.path("node_modules").exists());
+    assert!(t.path("f.txt").is_file());
+    assert!(!t.path("f.LOG").exists());
+}
+
+#[tokio::test]
+async fn hide_makes_existing_hidden_entries_not_found() {
+    let t = spawn(|c| {
+        c.write = true;
+        c.hide = vec!["*.log".parse().unwrap(), "node_modules".parse().unwrap()];
+    })
+    .await;
+    t.write("old.log", b"x");
+    t.write("node_modules/keep.txt", b"x");
+    let r = post(
+        &t,
+        "rename",
+        json!({"path": "/old.log", "newName": "new.txt"}),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    let r = post(&t, "delete", json!({"path": "/old.log"})).await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    let r = post(
+        &t,
+        "delete",
+        json!({"path": "/node_modules/", "recursive": true}),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    let r = upload(&t, "path=/node_modules/&name=x.txt", b"x").await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    assert!(t.path("old.log").is_file());
+    assert!(t.path("node_modules/keep.txt").is_file());
+    assert!(!t.path("node_modules/x.txt").exists());
+    assert!(!t.path("new.txt").exists());
+}
+
 // ---- rename ----
+
+#[tokio::test]
+async fn hide_refuses_moves_from_or_into_hidden_names() {
+    let t = spawn(|c| {
+        c.write = true;
+        c.hide = vec!["*.log".parse().unwrap(), "node_modules".parse().unwrap()];
+    })
+    .await;
+    t.write("a.txt", b"a");
+    t.write("old.log", b"x");
+    t.write("node_modules/keep.txt", b"x");
+    t.write("d/keep.txt", b"x");
+    // A hidden source is not found, as for rename and delete.
+    let r = post(&t, "move", json!({"path": "/old.log", "dest": "/d/"})).await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    // So is a hidden destination folder, as for an upload under it.
+    let r = post(
+        &t,
+        "move",
+        json!({"path": "/a.txt", "dest": "/node_modules/"}),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    assert!(t.path("old.log").is_file());
+    assert!(t.path("a.txt").is_file());
+    assert!(!t.path("d/old.log").exists());
+    assert!(!t.path("node_modules/a.txt").exists());
+    // A visible entry still moves into a visible folder.
+    let r = post(&t, "move", json!({"path": "/a.txt", "dest": "/d/"})).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(t.path("d/a.txt").is_file());
+}
 
 #[tokio::test]
 async fn rename_happy_path() {
@@ -381,6 +491,227 @@ async fn rename_symlink_has_no_target_with_listings_off() {
     let v: Value = r.json().await.unwrap();
     assert_eq!(v["isSymlink"], true);
     assert!(v.get("linkTarget").is_none(), "{v}");
+}
+
+// ---- move ----
+
+#[tokio::test]
+async fn move_happy_path() {
+    let t = writable().await;
+    t.write("a/doc one.txt", b"hello");
+    t.write("a/dir/inner/deep.txt", b"deep");
+    t.mkdir("dest");
+    let r = post(
+        &t,
+        "move",
+        json!({"path": "/a/doc%20one.txt", "dest": "/dest/"}),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let v: Value = r.json().await.unwrap();
+    assert_entry_shape(&v);
+    assert_eq!(v["name"], "doc one.txt");
+    assert_eq!(v["path"], "/dest/doc one.txt");
+    assert_eq!(v["size"], 5);
+    assert_eq!(v["isDir"], false);
+    assert!(!t.path("a/doc one.txt").exists());
+    assert_eq!(std::fs::read(t.path("dest/doc one.txt")).unwrap(), b"hello");
+
+    // A folder comes along with its children; `dest` needs no trailing slash.
+    let r = post(&t, "move", json!({"path": "/a/dir/", "dest": "/dest"})).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let v: Value = r.json().await.unwrap();
+    assert_entry_shape(&v);
+    assert_eq!(v["path"], "/dest/dir/");
+    assert_eq!(v["isDir"], true);
+    assert!(!t.path("a/dir").exists());
+    assert_eq!(
+        std::fs::read(t.path("dest/dir/inner/deep.txt")).unwrap(),
+        b"deep"
+    );
+
+    // Into the root.
+    let r = post(&t, "move", json!({"path": "/dest/dir/", "dest": "/"})).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["path"], "/dir/");
+    assert!(t.path("dir/inner/deep.txt").exists());
+}
+
+#[tokio::test]
+async fn move_conflict_same_folder_root_and_missing() {
+    let t = writable().await;
+    t.write("a.txt", b"a");
+    t.write("dest/a.txt", b"other");
+    t.write("dest/sub/x.txt", b"x");
+    t.write("sub/y.txt", b"y");
+    t.write("plain.txt", b"p");
+    // A clash on a file, then on a folder.
+    let r = post(&t, "move", json!({"path": "/a.txt", "dest": "/dest/"})).await;
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+    assert_eq!(error_code(r).await, "conflict");
+    let r = post(&t, "move", json!({"path": "/sub/", "dest": "/dest/"})).await;
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+    assert_eq!(error_code(r).await, "conflict");
+    // Its own folder.
+    let r = post(&t, "move", json!({"path": "/a.txt", "dest": "/"})).await;
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+    assert_eq!(error_code(r).await, "conflict");
+    let r = post(&t, "move", json!({"path": "/dest/a.txt", "dest": "/dest"})).await;
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+    assert_eq!(std::fs::read(t.path("a.txt")).unwrap(), b"a");
+    assert_eq!(std::fs::read(t.path("dest/a.txt")).unwrap(), b"other");
+    assert!(t.path("sub/y.txt").exists());
+    assert!(t.path("dest/sub/x.txt").exists());
+
+    for root in ["/", "", "//"] {
+        let r = post(&t, "move", json!({"path": root, "dest": "/dest/"})).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{root:?}");
+    }
+    let r = post(&t, "move", json!({"path": "/nope", "dest": "/dest/"})).await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    let r = post(&t, "move", json!({"path": "/a.txt", "dest": "/nope/"})).await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    assert!(t.path("a.txt").exists());
+
+    // A file is not a folder.
+    let r = post(&t, "move", json!({"path": "/a.txt", "dest": "/plain.txt"})).await;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(error_code(r).await, "bad_request");
+    assert_eq!(std::fs::read(t.path("plain.txt")).unwrap(), b"p");
+    // So is a file named like a folder, with a trailing slash.
+    let r = post(&t, "move", json!({"path": "/a.txt", "dest": "/plain.txt/"})).await;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(error_code(r).await, "bad_request");
+    assert_eq!(std::fs::read(t.path("plain.txt")).unwrap(), b"p");
+
+    for (path, dest) in [("/../a.txt", "/dest/"), ("/a.txt", "/../")] {
+        let r = post(&t, "move", json!({"path": path, "dest": dest})).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{path} -> {dest}");
+    }
+    assert!(t.path("a.txt").exists());
+}
+
+#[tokio::test]
+async fn move_into_itself_or_its_subtree_is_refused() {
+    let t = writable().await;
+    t.write("a/b/c/f.txt", b"f");
+    t.mkdir("ab");
+    let before = tree(&t);
+    for dest in ["/a/", "/a", "/a/b/", "/a/b/c/"] {
+        let r = post(&t, "move", json!({"path": "/a/", "dest": dest})).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{dest}");
+        assert_eq!(error_code(r).await, "bad_request", "{dest}");
+    }
+    assert_eq!(tree(&t), before);
+
+    // `/a` is not an ancestor of `/ab`: whole components only.
+    let r = post(&t, "move", json!({"path": "/a/", "dest": "/ab/"})).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(t.path("ab/a/b/c/f.txt").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn move_symlink_moves_the_link() {
+    let t = writable().await;
+    t.write("target.txt", b"t");
+    t.mkdir("dest");
+    std::os::unix::fs::symlink(t.path("target.txt"), t.path("link")).unwrap();
+    let r = post(&t, "move", json!({"path": "/link", "dest": "/dest/"})).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["path"], "/dest/link");
+    assert_eq!(v["isSymlink"], true);
+    assert_eq!(v["linkTarget"], "/target.txt");
+    assert_eq!(std::fs::read(t.path("target.txt")).unwrap(), b"t");
+    assert!(std::fs::symlink_metadata(t.path("link")).is_err());
+    let m = std::fs::symlink_metadata(t.path("dest/link")).unwrap();
+    assert!(m.file_type().is_symlink());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn move_dest_through_the_moved_link_is_refused() {
+    let t = writable().await;
+    t.mkdir("real");
+    std::os::unix::fs::symlink("real", t.path("link2")).unwrap();
+    for dest in ["/link2/", "/link2"] {
+        let r = post(&t, "move", json!({"path": "/link2", "dest": dest})).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{dest}");
+        assert_eq!(error_code(r).await, "bad_request");
+    }
+    assert!(std::fs::symlink_metadata(t.path("link2")).is_ok());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn move_symlink_has_no_target_with_listings_off() {
+    let t = spawn(|c| {
+        c.write = true;
+        c.show_dir = false;
+    })
+    .await;
+    t.write("target.txt", b"t");
+    t.mkdir("dest");
+    std::os::unix::fs::symlink(t.path("target.txt"), t.path("link")).unwrap();
+    let r = post(&t, "move", json!({"path": "/link", "dest": "/dest/"})).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["isSymlink"], true);
+    assert!(v.get("linkTarget").is_none(), "{v}");
+}
+
+#[tokio::test]
+async fn move_needs_rename() {
+    for allowed in ["upload", "mkdir", "delete"] {
+        let t = only(allowed).await;
+        t.write("f.txt", b"keep");
+        t.mkdir("d");
+        let before = tree(&t);
+        let r = post(&t, "move", json!({"path": "/f.txt", "dest": "/d/"})).await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "{allowed} on");
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["error"], "forbidden", "{allowed} on");
+        let msg = v["message"].as_str().unwrap();
+        assert!(msg.contains("--allow-rename"), "{msg}");
+        assert!(msg.contains("--write"), "{msg}");
+        assert_eq!(tree(&t), before, "{allowed} on changed the disk");
+    }
+    let t = only("rename").await;
+    t.write("f.txt", b"keep");
+    t.mkdir("d");
+    let r = post(&t, "move", json!({"path": "/f.txt", "dest": "/d/"})).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(t.path("d/f.txt").exists());
+    assert!(!t.path("f.txt").exists());
+}
+
+#[tokio::test]
+async fn move_needs_the_header_and_a_same_origin() {
+    let t = writable().await;
+    t.write("f.txt", b"keep");
+    t.mkdir("d");
+    let before = tree(&t);
+    let body = json!({"path": "/f.txt", "dest": "/d/"});
+    let r = t
+        .client
+        .post(t.at("/__serv/api/fs/move"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert_eq!(error_code(r).await, "write_disabled");
+    let r = req(&t, Method::POST, "/__serv/api/fs/move")
+        .header("Origin", "http://evil.example")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert_eq!(error_code(r).await, "write_disabled");
+    assert_eq!(tree(&t), before);
 }
 
 // ---- delete ----
@@ -691,6 +1022,11 @@ async fn writes_through_external_symlink_are_refused_even_with_follow() {
     )
     .await;
     assert_eq!(r.status(), StatusCode::FORBIDDEN, "rename");
+    t.write("mine.txt", b"m");
+    let r = post(&t, "move", json!({"path": "/mine.txt", "dest": "/out/"})).await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN, "move into link");
+    let r = post(&t, "move", json!({"path": "/out/victim.txt", "dest": "/"})).await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN, "move out of link");
     let r = post(&t, "delete", json!({"path": "/out/victim.txt"})).await;
     assert_eq!(r.status(), StatusCode::FORBIDDEN, "delete");
     let r = post(
@@ -706,6 +1042,8 @@ async fn writes_through_external_symlink_are_refused_even_with_follow() {
         b"v"
     );
     assert!(outside.path().join("sub").is_dir());
+    assert!(t.path("mine.txt").exists());
+    assert!(!t.path("victim.txt").exists());
     let names: Vec<_> = std::fs::read_dir(outside.path())
         .unwrap()
         .flatten()

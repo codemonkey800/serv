@@ -1,4 +1,4 @@
-//! The startup banner: version, root, URLs, warnings and a QR code of the LAN URL.
+//! The startup banner: version, root, URLs, sockets, warnings and a QR code of the LAN URL.
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -159,6 +159,11 @@ pub fn render(config: &Config, root: &Path, urls: &Urls, qr: bool) -> String {
     }
     for lan in &urls.lan {
         let _ = writeln!(out, "  Network:  {}", root_url(prefix, lan));
+    }
+    for addr in &config.address {
+        if let BindAddr::Unix(path) = addr {
+            let _ = writeln!(out, "  Socket:   {}", path.display());
+        }
     }
     if single && let Some(base) = urls.lan.first().or(urls.local.first()) {
         let name = crate::safe_path::served_name(&config.root, root);

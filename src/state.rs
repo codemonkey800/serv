@@ -11,7 +11,8 @@ use crate::archive::ZipCache;
 use crate::config::Config;
 use crate::files::hash::Hashes;
 use crate::livereload::Reload;
-use crate::safe_path::Root;
+use crate::names::NameFilter;
+use crate::safe_path::{ResolveOpts, Root};
 use crate::search::Search;
 use crate::thumbs::Thumbs;
 
@@ -20,8 +21,11 @@ pub struct AppState {
     pub config: Arc<Config>,
     /// The canonical root: the served folder, or the one served file.
     pub root: Arc<Root>,
-    /// The address the server is bound to (the real port when `-p 0`).
-    pub local_addr: SocketAddr,
+    /// Dotfiles and `--hide` names: never listed, never served.
+    pub names: Arc<NameFilter>,
+    /// The first IP address the server is bound to (the real port when `-p 0`). `None` when it
+    /// listens only on Unix sockets.
+    pub local_addr: Option<SocketAddr>,
     pub ffmpeg: Option<PathBuf>,
     pub ffprobe: Option<PathBuf>,
     pub thumbs: Arc<Thumbs>,
@@ -36,23 +40,25 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(config: Config, local_addr: SocketAddr) -> Result<AppState> {
+    pub fn new(config: Config, local_addr: impl Into<Option<SocketAddr>>) -> Result<AppState> {
         let root = Root::new(&config.root)
             .with_context(|| format!("cannot open {}", config.root.display()))?;
         let users = Arc::new(config.users()?);
         let access = Arc::new(config.access());
+        let names = Arc::new(config.names()?);
         Ok(AppState {
             users,
             access,
             root: Arc::new(root),
-            local_addr,
+            names: names.clone(),
+            local_addr: local_addr.into(),
             ffmpeg: which::which("ffmpeg").ok(),
             ffprobe: which::which("ffprobe").ok(),
             thumbs: Arc::new(Thumbs::new(&config)),
-            search: Arc::new(Search::new(&config)),
+            search: Arc::new(Search::new(&config, names.clone())),
             zip: Arc::new(ZipCache::new(&config)),
             hashes: Arc::new(Hashes::new()),
-            reload: Arc::new(Reload::new(&config)),
+            reload: Arc::new(Reload::new(&config, names.clone())),
             config: Arc::new(config),
         })
     }
@@ -61,5 +67,13 @@ impl AppState {
     /// and the root is a folder, not one file.
     pub fn listings_on(&self) -> bool {
         self.config.show_dir && self.root.file.is_none()
+    }
+
+    /// Path-resolution options for reads.
+    pub fn resolve_opts(&self) -> ResolveOpts {
+        ResolveOpts {
+            names: self.names.clone(),
+            follow_external_symlinks: self.config.follow_external_symlinks,
+        }
     }
 }
