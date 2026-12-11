@@ -4,11 +4,18 @@
 //! The prefix is stripped before auth, so a request outside it gets its 404 without being
 //! asked for credentials, and everything inside it sees unprefixed paths.
 //!
-//! The request log writes its line when serv answers, with the signed-in user's name when
+//! The request log ([`log`]) writes one line per request, with the signed-in user's name when
 //! there is one. The log layer is outside the auth layer, so it puts a [`CallerSlot`] in the
 //! request extensions and the auth layer fills it on a good login. The line is written from
 //! a drop guard that reads the slot, so a request dropped before serv answers (stalled proxy,
 //! slow handler, panic) still names its user.
+//!
+//! Lines go to stdout, or to `--log-file` instead (append only, no colour). `--silent` silences
+//! the terminal only: a log file is still written. The `default` format is written when serv
+//! answers, as it always was. Every other format is written when the response body ends (or the
+//! client goes away), because the status, size and time are only known then; a request that
+//! ends before serv answers is logged as status 499. The `--random-route` secret is masked as
+//! `***` in every format, and `Authorization` is never read.
 //!
 //! The auth layer is the gate, always installed. It puts the [`Caller`] in the request
 //! extensions (and in the response's). With no users defined it ignores `Authorization` and
@@ -163,7 +170,7 @@ pub fn apply(router: Router, s: &AppState) -> Router {
 
     router = crate::prefix::mount(router, &config.path_prefix);
 
-    router = log::layer(router, config);
+    router = log::layer(router, &s.log);
 
     // Outermost, so the auth layer's 401 and the prefix layer's 404 and 301 get the headers too.
     router = headers::layer(router, &s.headers);

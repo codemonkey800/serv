@@ -922,3 +922,87 @@ async fn dropped_signed_in_request_is_logged_with_its_name() {
         l.contains(" alice \"GET /no-such-file\"")
     });
 }
+
+/// Runs the binary with `--random-route` and `extra` args, makes two requests under the route and
+/// returns the route (from the banner) and the log lines for those requests.
+async fn route_log(extra: &[&str]) -> (String, Vec<String>) {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("a.txt"), "x").unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_serv"))
+        .args(["-a", "127.0.0.1", "-p", "0", "--no-qr", "--random-route"])
+        .args(extra)
+        .arg(root.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut child = KillOnDrop(child);
+    let stdout = child.0.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut seen = Vec::new();
+    let banner = wait_for_line(&rx, &mut seen, "the banner's Local line", |l| {
+        l.trim_start().starts_with("Local:")
+    });
+    let base = banner
+        .trim_start()
+        .trim_start_matches("Local:")
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+    let route = base.rsplit('/').next().unwrap().to_string();
+    assert_eq!(route.len(), 32, "{banner}");
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .unwrap();
+    for path in ["a.txt", "missing"] {
+        client
+            .get(format!("{base}/{path}"))
+            .header("referer", format!("{base}/"))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+    }
+    let mut lines = Vec::new();
+    for want in ["a.txt", "missing"] {
+        lines.push(wait_for_line(&rx, &mut seen, want, |l| l.contains(want)));
+    }
+    (route, lines)
+}
+
+/// The `--random-route` secret is the one thing the banner shows and the log must not.
+#[tokio::test]
+async fn request_log_masks_the_random_route() {
+    let (route, lines) = route_log(&[]).await;
+    for line in &lines {
+        assert!(line.contains("/***/"), "{line}");
+        assert!(!line.contains(&route), "{line}");
+    }
+
+    let (route, lines) = route_log(&["--log-format", "json"]).await;
+    for line in &lines {
+        assert!(!line.contains(&route), "{line}");
+        let json: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert!(json["request_uri"].as_str().unwrap().starts_with("/***/"));
+        assert!(json["http_referer"].as_str().unwrap().contains("/***/"));
+    }
+}

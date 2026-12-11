@@ -643,7 +643,7 @@ impl Config {
 
     /// What to call a setting in an error: its `flag`, or its key and the file when the config
     /// file gave it.
-    fn named(&self, id: &str, flag: &str) -> String {
+    pub(crate) fn named(&self, id: &str, flag: &str) -> String {
         if self.file_keys.contains(&id) {
             format!("`{}` in {}", id.replace('_', "-"), self.config_file_name())
         } else {

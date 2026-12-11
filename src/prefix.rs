@@ -98,6 +98,12 @@ impl PathPrefix {
         &self.0
     }
 
+    /// The last segment, without a slash. `None` when there is no prefix. With `--random-route`
+    /// this is the secret.
+    pub fn last_segment(&self) -> Option<&str> {
+        self.0.rsplit('/').next().filter(|s| !s.is_empty())
+    }
+
     /// This prefix with a fresh random segment under it, for `--random-route`:
     /// `""` becomes `/<32 hex>`, `/files` becomes `/files/<32 hex>`.
     ///

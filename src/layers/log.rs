@@ -11,16 +11,25 @@
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
+use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
-use std::time::Duration;
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
+use anyhow::{Context as _, Result};
 use axum::Router;
+use axum::body::Body;
 use axum::extract::{ConnectInfo, Request};
-use axum::http::{HeaderMap, Method, Version, header};
+use axum::http::{HeaderMap, HeaderName, Method, Version, header};
 use axum::middleware::{self, Next};
+use axum::response::Response;
 use chrono::{DateTime, FixedOffset, Local, TimeZone, Utc};
+use hyper::body::{Bytes, Frame, SizeHint};
 use serde::Serialize;
 
 use super::CallerSlot;
@@ -189,6 +198,26 @@ impl LogFormat {
                 Ok(LogFormat::Template(parts))
             }
         }
+    }
+
+    /// The request headers this format reads, so the layer keeps only those per request.
+    fn header_names(&self) -> Vec<HeaderName> {
+        let names: Vec<&str> = match self {
+            LogFormat::Off => Vec::new(),
+            LogFormat::Default => vec!["user-agent"],
+            LogFormat::Json => vec!["referer", "user-agent"],
+            LogFormat::Template(parts) => parts
+                .iter()
+                .filter_map(|p| match p {
+                    Part::Var(Var::Http(name)) => Some(name.as_str()),
+                    _ => None,
+                })
+                .collect(),
+        };
+        names
+            .into_iter()
+            .filter_map(|n| HeaderName::from_bytes(n.as_bytes()).ok())
+            .collect()
     }
 
     /// One log line for a finished request, without a newline. `None` when the log is off.
@@ -478,98 +507,253 @@ where
     t.format("%Y-%m-%dT%H:%M:%S%:z").to_string()
 }
 
-struct LogOpts {
-    log_ip: bool,
+/// Where lines go.
+enum Sink {
+    /// Standard output. Write errors are ignored: a closed stdout must not panic.
+    Stdout,
+    /// `--log-file`, opened once in append mode. Each line is one `write_all` under the lock, so
+    /// lines never interleave and `tail -f` is live.
+    File(Mutex<File>),
+}
+
+/// The request log: the format, its options and where lines go. Built once by
+/// [`AccessLog::new`] and shared by every request.
+pub struct AccessLog {
+    format: LogFormat,
     utc: bool,
+    log_ip: bool,
+    mask: Mask,
+    sink: Sink,
+    /// The request headers the format reads. Only these are kept per request.
+    headers: Vec<HeaderName>,
+    /// Set after the first failed write to the file, so a full disk is reported once.
+    failed: AtomicBool,
 }
 
-impl LogOpts {
-    fn from_config(config: &Config) -> LogOpts {
-        LogOpts {
-            log_ip: config.log_ip,
+impl AccessLog {
+    /// `None` when there is nothing to write: the format is `off` (the file is then never opened),
+    /// or `--silent` is set and there is no `--log-file`. `--silent` silences the terminal only.
+    pub fn new(config: &Config) -> Result<Option<AccessLog>> {
+        let format = config.log_format()?;
+        if matches!(format, LogFormat::Off) {
+            return Ok(None);
+        }
+        let sink = match &config.log_file {
+            Some(path) => Sink::File(Mutex::new(open(config, path)?)),
+            None if config.silent => return Ok(None),
+            None => Sink::Stdout,
+        };
+        // The secret is the last segment of the prefix when `--random-route` made one.
+        let secret = config
+            .random_route
+            .then(|| config.path_prefix.last_segment())
+            .flatten();
+        Ok(Some(AccessLog {
+            headers: format.header_names(),
+            format,
             utc: config.utc,
-        }
+            log_ip: config.log_ip,
+            mask: Mask::new(secret),
+            sink,
+            failed: AtomicBool::new(false),
+        }))
     }
 
-    /// The current time, read per request so daylight-saving changes are picked up.
-    fn date(&self) -> String {
-        if self.utc {
-            format_utc(&Utc::now())
-        } else {
-            format_local(&Local::now())
+    /// Whether the line is written when serv answers (the `default` format, which has no status
+    /// or size) rather than when the response ends.
+    fn at_answer(&self) -> bool {
+        matches!(self.format, LogFormat::Default)
+    }
+
+    fn write(&self, line: &str) {
+        let mut bytes = Vec::with_capacity(line.len() + 1);
+        bytes.extend_from_slice(line.as_bytes());
+        bytes.push(b'\n');
+        match &self.sink {
+            // `println!` panics on a closed stdout, and a panic while unwinding aborts.
+            Sink::Stdout => {
+                let _ = std::io::stdout().lock().write_all(&bytes);
+            }
+            Sink::File(file) => {
+                let mut file = file.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Err(e) = file.write_all(&bytes)
+                    && !self.failed.swap(true, Ordering::Relaxed)
+                {
+                    tracing::warn!("cannot write to the log file, lines are lost: {e}");
+                }
+            }
         }
     }
 }
 
-/// A request's log line, written to stdout when it drops.
-struct LogEntry {
-    date: String,
+/// Opens the log file for appending, creating it. Never truncates.
+fn open(config: &Config, path: &Path) -> Result<File> {
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .with_context(|| {
+            let flag = config.named("log_file", "--log-file (or SERV_LOG_FILE)");
+            format!("{flag}: cannot open the log file {}", path.display())
+        })
+}
+
+/// Opens and closes the log file once, so a bad path stops serv before the banner. Does nothing
+/// when no line would be written to the file.
+pub fn probe(config: &Config) -> Result<()> {
+    if config.log_file.is_some() && !matches!(config.log_format()?, LogFormat::Off) {
+        AccessLog::new(config)?;
+    }
+    Ok(())
+}
+
+/// A request's log line, written when it drops.
+struct Entry {
+    log: Arc<AccessLog>,
+    started: Instant,
+    /// When the request arrived.
+    time: DateTime<FixedOffset>,
     ip: Option<IpAddr>,
     caller: CallerSlot,
     method: Method,
     path: String,
-    user_agent: String,
+    query: Option<String>,
+    version: Version,
+    /// The headers the format reads.
+    headers: HeaderMap,
+    /// `499` until serv answers: the client went away first.
+    status: u16,
+    bytes: u64,
 }
 
-impl LogEntry {
+impl Entry {
+    fn new(log: Arc<AccessLog>, req: &Request, caller: CallerSlot) -> Entry {
+        let mut headers = HeaderMap::new();
+        for name in &log.headers {
+            for value in req.headers().get_all(name) {
+                headers.append(name.clone(), value.clone());
+            }
+        }
+        let path = req.uri().path();
+        Entry {
+            started: Instant::now(),
+            time: Local::now().fixed_offset(),
+            ip: req
+                .extensions()
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|ConnectInfo(addr)| addr.ip()),
+            caller,
+            method: req.method().clone(),
+            path: if path.is_empty() { "/" } else { path }.to_owned(),
+            query: req.uri().query().map(str::to_owned),
+            version: req.version(),
+            headers,
+            status: 499,
+            bytes: 0,
+            log,
+        }
+    }
+
     /// The line as it stands now: the name is whatever the auth layer has filled in so far.
-    fn line(&self) -> String {
-        log_line(
-            &self.date,
-            self.ip,
-            self.caller.name(),
-            &self.method,
-            &self.path,
-            &self.user_agent,
-        )
+    fn line(&self) -> Option<String> {
+        self.log.format.render(&Record {
+            time: self.time,
+            utc: self.log.utc,
+            addr: self.ip,
+            log_ip: self.log.log_ip,
+            user: self.caller.name(),
+            method: &self.method,
+            path: &self.path,
+            query: self.query.as_deref(),
+            version: self.version,
+            status: self.status,
+            bytes: self.bytes,
+            elapsed: self.started.elapsed(),
+            headers: &self.headers,
+            mask: &self.log.mask,
+        })
     }
 }
 
-impl Drop for LogEntry {
+impl Drop for Entry {
     fn drop(&mut self) {
-        // `println!` panics on a closed stdout, and a panic while unwinding aborts.
-        let _ = writeln!(std::io::stdout().lock(), "{}", self.line());
+        if let Some(line) = self.line() {
+            self.log.write(&line);
+        }
     }
 }
 
-/// The request log layer. Not installed with `--silent`.
-pub(super) fn layer(router: Router, config: &Config) -> Router {
-    if config.silent {
-        return router;
+/// A response body that counts the bytes sent and writes the request's line when it ends: at the
+/// last frame, on an error, or when it is dropped (the client went away). `size_hint` and
+/// `is_end_stream` pass through, so hyper's choice of `Content-Length` or chunked is unchanged.
+struct Counted {
+    inner: Body,
+    entry: Option<Entry>,
+}
+
+impl hyper::body::Body for Counted {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        let this = &mut *self;
+        let poll = Pin::new(&mut this.inner).poll_frame(cx);
+        match &poll {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let (Some(data), Some(entry)) = (frame.data_ref(), this.entry.as_mut()) {
+                    entry.bytes += data.len() as u64;
+                }
+                // Hyper may not poll again after the last frame.
+                if this.inner.is_end_stream() {
+                    this.entry = None;
+                }
+            }
+            Poll::Ready(Some(Err(_)) | None) => this.entry = None,
+            Poll::Pending => {}
+        }
+        poll
     }
-    let log = Arc::new(LogOpts::from_config(config));
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// The request log layer. Not installed when there is nothing to write.
+///
+/// The `default` format writes when serv answers, as it always has. Every other format writes
+/// when the response ends, because the status, size and time are only known then.
+pub fn layer(router: Router, log: &Option<Arc<AccessLog>>) -> Router {
+    let Some(log) = log.clone() else {
+        return router;
+    };
     router.layer(middleware::from_fn(move |mut req: Request, next: Next| {
         let log = log.clone();
         async move {
-            let ip = req
-                .extensions()
-                .get::<ConnectInfo<SocketAddr>>()
-                .map(|ConnectInfo(addr)| addr.ip());
-            // The line is written when this guard drops, after serv answers, or when the
-            // request is dropped before that (client gone, handler panic).
+            // The line is written when the entry drops: after serv answers, or when the request
+            // is dropped before that (client gone, handler panic).
             let caller = CallerSlot::default();
             req.extensions_mut().insert(caller.clone());
-            let entry = LogEntry {
-                date: log.date(),
-                ip: log.log_ip.then_some(ip).flatten(),
-                caller,
-                method: req.method().clone(),
-                path: req
-                    .uri()
-                    .path_and_query()
-                    .map(|p| p.as_str())
-                    .unwrap_or("/")
-                    .to_owned(),
-                user_agent: req
-                    .headers()
-                    .get(header::USER_AGENT)
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("")
-                    .to_owned(),
-            };
+            let mut entry = Entry::new(log, &req, caller);
             let res = next.run(req).await;
-            drop(entry);
-            res
+            if entry.log.at_answer() {
+                drop(entry);
+                return res;
+            }
+            entry.status = res.status().as_u16();
+            let (parts, inner) = res.into_parts();
+            let body = Counted {
+                inner,
+                entry: Some(entry),
+            };
+            Response::from_parts(parts, Body::new(body))
         }
     }))
 }
@@ -617,33 +801,114 @@ mod tests {
     use super::*;
     use crate::access::Caller;
 
-    fn entry(caller: CallerSlot) -> LogEntry {
-        LogEntry {
-            date: "D".into(),
-            ip: None,
-            caller,
-            method: Method::GET,
-            path: "/a".into(),
-            user_agent: "ua".into(),
-        }
+    fn access_log(file: &Path) -> Arc<AccessLog> {
+        let mut config = Config::for_root(Path::new("."));
+        config.silent = false;
+        config.log_file = Some(file.to_path_buf());
+        Arc::new(AccessLog::new(&config).unwrap().unwrap())
     }
+
+    fn entry(log: &Arc<AccessLog>, caller: CallerSlot) -> Entry {
+        let req = Request::builder()
+            .uri("/a")
+            .header("user-agent", "ua")
+            .body(Body::empty())
+            .unwrap();
+        let mut e = Entry::new(log.clone(), &req, caller);
+        e.time = FixedOffset::west_opt(8 * 3600)
+            .unwrap()
+            .with_ymd_and_hms(2026, 12, 11, 10, 0, 0)
+            .unwrap();
+        e
+    }
+
+    const D: &str = "[Fri Dec 11 2026 10:00:00 GMT-0800]";
 
     /// The guard reads the slot when it writes, so a name filled in after the entry was made
     /// (the auth layer runs inside the log layer) still reaches the line.
     #[test]
     fn log_entry_reads_the_name_from_the_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = access_log(&dir.path().join("l"));
         let slot = CallerSlot::default();
-        let e = entry(slot.clone());
-        assert_eq!(e.line(), "[D] \"GET /a\" \"ua\"");
+        let e = entry(&log, slot.clone());
+        assert_eq!(e.line().unwrap(), format!("{D} \"GET /a\" \"ua\""));
         slot.fill(Caller::User("alice".into()));
-        assert_eq!(e.line(), "[D] alice \"GET /a\" \"ua\"");
+        assert_eq!(e.line().unwrap(), format!("{D} alice \"GET /a\" \"ua\""));
     }
 
     #[test]
     fn anonymous_caller_adds_no_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = access_log(&dir.path().join("l"));
         let slot = CallerSlot::default();
         slot.fill(Caller::Anonymous);
-        assert_eq!(entry(slot).line(), "[D] \"GET /a\" \"ua\"");
+        assert_eq!(
+            entry(&log, slot).line().unwrap(),
+            format!("{D} \"GET /a\" \"ua\"")
+        );
+    }
+
+    #[test]
+    fn an_entry_writes_one_line_when_it_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("l");
+        std::fs::write(&file, "seed\n").unwrap();
+        let log = access_log(&file);
+        drop(entry(&log, CallerSlot::default()));
+        drop(entry(&log, CallerSlot::default()));
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            format!("seed\n{D} \"GET /a\" \"ua\"\n{D} \"GET /a\" \"ua\"\n")
+        );
+    }
+
+    #[test]
+    fn nothing_is_logged_when_off_or_silent_without_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("l");
+        let mut config = Config::for_root(Path::new("."));
+        assert!(AccessLog::new(&config).unwrap().is_none(), "silent");
+        config.silent = false;
+        assert!(AccessLog::new(&config).unwrap().is_some());
+        config.log_file = Some(file.clone());
+        config.log_format = Some(String::new());
+        assert!(AccessLog::new(&config).unwrap().is_none(), "off");
+        assert!(!file.exists(), "off never creates the file");
+        config.log_format = None;
+        config.silent = true;
+        assert!(AccessLog::new(&config).unwrap().is_some(), "silent + file");
+        assert!(file.exists());
+    }
+
+    #[test]
+    fn probe_creates_the_file_and_reports_a_bad_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::for_root(Path::new("."));
+        config.log_file = Some(dir.path().join("nope").join("l"));
+        let err = probe(&config).unwrap_err().to_string();
+        assert!(err.contains("cannot open the log file"), "{err}");
+        assert!(err.contains("--log-file"), "{err}");
+        config.log_file = Some(dir.path().join("l"));
+        probe(&config).unwrap();
+        assert!(dir.path().join("l").exists());
+    }
+
+    #[test]
+    fn formats_name_the_headers_they_read() {
+        let names = |f: &str| -> Vec<String> {
+            LogFormat::parse(f)
+                .unwrap()
+                .header_names()
+                .iter()
+                .map(|n| n.to_string())
+                .collect()
+        };
+        assert_eq!(names("default"), ["user-agent"]);
+        assert_eq!(names("json"), ["referer", "user-agent"]);
+        assert_eq!(names("combined"), ["referer", "user-agent"]);
+        assert_eq!(names("$http_x_forwarded_for $status"), ["x-forwarded-for"]);
+        assert!(names("off").is_empty());
     }
 
     const SECRET: &str = "0123456789abcdef0123456789abcdef";
