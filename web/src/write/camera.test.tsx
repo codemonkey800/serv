@@ -80,7 +80,7 @@ describe('camera upload', () => {
     expect(b).not.toHaveAttribute('aria-expanded');
   });
 
-  it('on touch, Upload opens a menu with both choices', async () => {
+  it('on touch, Upload opens a menu with every choice', async () => {
     touch();
     const { container, picker } = await mount();
     const click = vi.spyOn(picker!, 'click');
@@ -94,6 +94,7 @@ describe('camera upload', () => {
       'Choose files',
       'Take photo',
       'Record video',
+      'New paste',
     ]);
     expect(b).toHaveAttribute('aria-expanded', 'true');
     expect(click).not.toHaveBeenCalled();
@@ -230,7 +231,7 @@ describe('camera upload', () => {
     flush();
     const menu = screen.getByRole('menu', { name: 'Upload' });
     expect(menu.closest('.upfab')).not.toBeNull();
-    expect(menu.querySelectorAll('[role=menuitem]')).toHaveLength(3);
+    expect(menu.querySelectorAll('[role=menuitem]')).toHaveLength(4);
     expect(f).toHaveAttribute('aria-expanded', 'true');
   });
 });

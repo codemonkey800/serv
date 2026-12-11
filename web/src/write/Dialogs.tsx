@@ -19,14 +19,15 @@ export function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
-export function Scrim(props: { onClose: () => void; children: JSX.Element }) {
+/** `onClose` runs on Escape; a press outside the dialog runs `onOutside` when given, else `onClose`. */
+export function Scrim(props: { onClose: () => void; onOutside?: () => void; children: JSX.Element }) {
   useShortcut('Escape', () => props.onClose(), { scope: 'dialog', inInput: true });
   return (
     <div
       class="scrim"
       role="presentation"
       onMouseDown={(e: MouseEvent) => {
-        if (e.target === e.currentTarget) props.onClose();
+        if (e.target === e.currentTarget) (props.onOutside ?? props.onClose)();
       }}
     >
       {props.children}
