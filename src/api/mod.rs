@@ -7,6 +7,7 @@ pub mod health;
 pub mod info;
 pub mod list;
 pub mod livereload;
+pub mod login;
 pub mod meta;
 pub mod search;
 pub mod size;
@@ -53,7 +54,7 @@ pub fn routes(config: &Config) -> Router<AppState> {
         .route("/__serv/livereload.js", get(livereload::script))
         .route("/__serv/assets/{*file}", get(crate::ui::asset))
         .route(health::PATH, get(health::handler))
-        .route("/__serv", any(unknown))
+        .route("/__serv", any(login::handler))
         .route("/__serv/", any(unknown))
         .route("/__serv/{*rest}", any(unknown));
     if config.webdav {
@@ -183,7 +184,7 @@ pub fn path_error(e: PathError) -> Response {
     }
 }
 
-async fn unknown() -> Response {
+pub(crate) async fn unknown() -> Response {
     error(StatusCode::NOT_FOUND, "not_found", "unknown serv route")
 }
 
