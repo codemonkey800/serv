@@ -247,3 +247,65 @@ async fn with_no_write_grant_anywhere_writes_are_off() {
         assert_eq!(error_of(r).await.0, "write_disabled", "{who:?}");
     }
 }
+
+// ---- raw `PUT` on a file's own path (`curl -T`) ----
+
+/// `PUT path` with a body and no `X-Serv-Write` header, signed in as `who` when given.
+async fn raw_put(srv: &TestServer, path: &str, who: Who) -> reqwest::Response {
+    request_as(srv, Method::PUT, path, who)
+        .body("x")
+        .send()
+        .await
+        .expect("PUT")
+}
+
+#[tokio::test]
+async fn raw_put_follows_the_folder_rules() {
+    let srv = standard(|_| {}).await;
+    let r = raw_put(&srv, "/people/bob/n.txt", Some(BOB)).await;
+    assert_eq!(r.status(), StatusCode::CREATED);
+    assert!(srv.path("people/bob/n.txt").exists());
+
+    let r = raw_put(&srv, "/pub/n.txt", Some(BOB)).await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    let (code, message) = error_of(r).await;
+    assert_eq!(code, "forbidden");
+    assert_eq!(message, "upload is not allowed in /pub/");
+    assert!(!srv.path("pub/n.txt").exists());
+
+    // The API door says the same thing for the same request.
+    let api = upload(&srv, "path=/pub/&name=n.txt", Some(BOB)).await;
+    assert_eq!(api.status(), StatusCode::FORBIDDEN);
+    assert_eq!(error_of(api).await.1, message);
+
+    for path in ["/n.txt", "/pub/n.txt", "/private/n.txt", "/drop/n.txt"] {
+        let r = raw_put(&srv, path, Some(ALICE)).await;
+        assert_eq!(r.status(), StatusCode::CREATED, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn raw_put_is_never_for_a_visitor_who_is_not_signed_in() {
+    let srv = standard(|_| {}).await;
+    // `anyone = upload` in /drop: the drop box.
+    let r = raw_put(&srv, "/drop/n.txt", None).await;
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    assert!(r.headers().contains_key("www-authenticate"));
+    assert_eq!(error_of(r).await.0, "unauthorized");
+    assert!(!srv.path("drop/n.txt").exists());
+
+    // The API door still serves the drop box.
+    let r = upload(&srv, "path=/drop/&name=n.txt", None).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(srv.path("drop/n.txt").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn raw_put_through_a_link_into_a_closed_folder_is_refused() {
+    let srv = standard(|_| {}).await;
+    std::os::unix::fs::symlink(srv.path("private"), srv.path("people/bob/in")).unwrap();
+    let r = raw_put(&srv, "/people/bob/in/n.txt", Some(BOB)).await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert!(!srv.path("private/n.txt").exists());
+}

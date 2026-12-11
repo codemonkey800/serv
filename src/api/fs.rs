@@ -4,6 +4,12 @@
 //! header, origin and host guards that every write route shares. See [`guard`]. The checks
 //! against the folder rules need the path, so they run in [`crate::write`]. Move lives in its
 //! own child module, [`mv`].
+//!
+//! A second door into the upload code is [`put`]: a raw `PUT` on a file's own path (`curl -T`).
+//! It is the same request as an API upload with `path=/&name=<the path>`, so [`place_upload`]
+//! and every rule behind it apply unchanged. Its guards differ from the API's only in
+//! [`Door::RawPut`]: no `X-Serv-Write` header, a signed-in caller always, and a `Sec-Fetch-Site`
+//! check. See [`guard`] and [`raw_put_on`].
 
 pub mod mv;
 
@@ -21,6 +27,7 @@ use tokio::io::AsyncWriteExt;
 use super::authz::{self, Asker};
 use super::search::{raw_params, raw_path};
 use crate::access::{Caller, Op};
+use crate::safe_path;
 use crate::state::AppState;
 use crate::write::{self, Ctx, OnConflict, PartGuard, WriteError, WriteResult};
 
@@ -29,7 +36,7 @@ const MAX_JSON_BODY: usize = 64 * 1024;
 
 pub async fn upload(State(s): State<AppState>, req: Request) -> Response {
     let asker = Asker::of(&req);
-    if let Err(r) = guard(&s, &asker, Op::Upload, req.headers(), req.uri()) {
+    if let Err(r) = guard(&s, &asker, Op::Upload, Door::Api, req.headers(), req.uri()) {
         return r;
     }
     let mut path = String::from("/");
@@ -60,6 +67,71 @@ pub async fn upload(State(s): State<AppState>, req: Request) -> Response {
         Ok(placed) => super::json_ok(&placed.entry),
         Err(r) => r,
     }
+}
+
+/// Whether a raw `PUT` on a file's own path is an upload. All four must hold: a user is
+/// defined, some rule grants a write operation, there is no `-P` proxy (a `PUT` on a missing
+/// path belongs to the upstream) and the root is a folder. Fixed for the life of the server.
+/// When it is off, a `PUT` there is the usual 405 (or the proxy), as before.
+pub fn raw_put_on(s: &AppState) -> bool {
+    !s.users.is_empty() && s.access.any_write() && s.config.proxy.is_none() && s.root.file.is_none()
+}
+
+/// `PUT <path>`: saves the body as the file the URL names, like `PUT /__serv/api/fs/upload`
+/// with `path=/&name=<the decoded path>` (see [`raw_put_on`]). Replaces an existing file by
+/// default (`onConflict=overwrite`, which is a 409 for a caller without `delete`); `?onConflict`
+/// takes `fail` or `rename` as on the API. Answers 201 with `Location`, `ETag` and the `Entry`
+/// for a new file, 204 with `ETag` for a replaced one. Every refusal comes before the body is
+/// read, so an `Expect: 100-continue` client never sends the file.
+pub async fn put(s: &AppState, req: Request) -> Response {
+    let asker = Asker::of(&req);
+    if let Err(r) = guard(
+        s,
+        &asker,
+        Op::Upload,
+        Door::RawPut,
+        req.headers(),
+        req.uri(),
+    ) {
+        return r;
+    }
+    // A range upload would save a fragment as the whole file (RFC 9110 section 14.4).
+    if req.headers().contains_key(header::CONTENT_RANGE) {
+        return bad_request("partial uploads are not supported");
+    }
+    let name = match safe_path::asked_file(req.uri().path()) {
+        Ok(n) => n,
+        Err(e) => return super::path_error(e),
+    };
+    let on_conflict = match on_conflict_param(req.uri().query(), OnConflict::Overwrite) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let placed = match place_upload(s, &asker, "/".into(), name, on_conflict, req).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let mut res = if placed.replaced {
+        let mut res = Response::new(Body::empty());
+        *res.status_mut() = StatusCode::NO_CONTENT;
+        res
+    } else {
+        let mut res = super::json_ok(&placed.entry);
+        *res.status_mut() = StatusCode::CREATED;
+        let mut loc = String::new();
+        for seg in placed.entry.path.split('/').filter(|s| !s.is_empty()) {
+            loc.push('/');
+            loc.push_str(&crate::files::encode_segment(seg));
+        }
+        if let Ok(v) = header::HeaderValue::from_str(&s.config.path_prefix.join(&loc)) {
+            res.headers_mut().insert(header::LOCATION, v);
+        }
+        res
+    };
+    if let Ok(v) = header::HeaderValue::from_str(&placed.etag) {
+        res.headers_mut().insert(header::ETAG, v);
+    }
+    res
 }
 
 /// The `onConflict` query value: `default` when it isn't given, a 400 when it isn't `fail`,
@@ -231,7 +303,17 @@ fn ctx(s: &AppState, caller: Caller) -> Ctx {
     }
 }
 
-/// The write guards, in order:
+/// Which route family a request came in by. The raw door has no `X-Serv-Write` header to
+/// lean on, so it holds a stricter line elsewhere (see [`guard`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Door {
+    /// `/__serv/api/fs/*`.
+    Api,
+    /// `PUT` on a file's own path, see [`put`].
+    RawPut,
+}
+
+/// The write guards, in order, for `Door::Api`:
 ///
 /// 1. Some write operation is on (`--write` or an `--allow-*` flag): else 403 `write_disabled`.
 /// 2. The caller holds this route's `op` in some rule: else 401 for a caller who isn't signed in
@@ -243,19 +325,37 @@ fn ctx(s: &AppState, caller: Caller) -> Ctx {
 /// 5. For a request that isn't signed in, a literal IP or `localhost` host (DNS rebinding).
 ///    That holds for every anonymous write, with or without users defined.
 ///
+/// `Door::RawPut` (a `PUT` on a file's own path) swaps step 3 for two checks that don't need a
+/// custom header. A `PUT` can't come from a form and is always preflighted cross-origin, and
+/// serv never approves that preflight. The order is 1, then the caller must be signed in (a
+/// 401 for anyone else, even where a rule grants `anyone` the operation), then 2, 4, a
+/// `Sec-Fetch-Site` of `same-origin` or `none` when one is sent (a browser holding cached
+/// Basic credentials would replay them for another site, as it would a cookie), then 5, which
+/// a signed-in caller never reaches a refusal in. Only a valid `Authorization` makes a caller
+/// signed in: if serv ever gets cookies, a session must not count here.
+///
 /// What follows is per path: [`crate::write`] checks the folder as asked, then its real
 /// location, against the folder rules. A refusal there is 401 or 403 the same way as in step 2.
-/// An upload's path is in the query, so that check also runs before its body is read.
+/// An upload's path is in the query (or, raw, the URL), so that check also runs before its body
+/// is read.
 fn guard(
     s: &AppState,
     asker: &Asker,
     op: Op,
+    door: Door,
     headers: &HeaderMap,
     uri: &Uri,
 ) -> Result<(), Response> {
     let deny = |msg: &str| Err(super::error(StatusCode::FORBIDDEN, "write_disabled", msg));
     if !s.access.any_write() {
         return deny("write mode is off; start serv with --write or an --allow-* flag");
+    }
+    if door == Door::RawPut && asker.caller == Caller::Anonymous {
+        return Err(authz::refuse(
+            s,
+            asker,
+            format!("{op} needs a signed-in user; start serv with --auth"),
+        ));
     }
     if !s.access.ops_anywhere(&asker.caller).contains(op) {
         return Err(authz::refuse(
@@ -264,10 +364,13 @@ fn guard(
             format!("{op} is not allowed; start serv with --allow-{op} or --write"),
         ));
     }
-    if headers.get("x-serv-write").map(|v| v.as_bytes()) != Some(b"1") {
+    if door == Door::Api && headers.get("x-serv-write").map(|v| v.as_bytes()) != Some(b"1") {
         return deny("missing X-Serv-Write: 1 header");
     }
     if !origin_allowed(headers, uri) {
+        return deny("cross-origin writes are refused");
+    }
+    if door == Door::RawPut && !fetch_site_allowed(headers) {
         return deny("cross-origin writes are refused");
     }
     // Without a sign-in, a DNS-rebound hostname would make an attacker's page same-origin.
@@ -275,6 +378,18 @@ fn guard(
         return deny("writes that aren't signed in need an IP address or localhost in the URL");
     }
     Ok(())
+}
+
+/// True when no `Sec-Fetch-Site` is sent (not a browser), or it is `same-origin` or `none`
+/// (typed in the address bar). `same-site` and `cross-site` fail, and so does anything else.
+fn fetch_site_allowed(headers: &HeaderMap) -> bool {
+    match headers.get("sec-fetch-site") {
+        None => true,
+        Some(v) => {
+            let v = v.as_bytes();
+            v.eq_ignore_ascii_case(b"same-origin") || v.eq_ignore_ascii_case(b"none")
+        }
+    }
 }
 
 /// True when the request's host (the `Host` header, else the URI authority) is an IP
@@ -350,7 +465,7 @@ async fn guarded_json<T: DeserializeOwned>(
     op: Op,
     req: Request,
 ) -> Result<T, Response> {
-    guard(s, asker, op, req.headers(), req.uri())?;
+    guard(s, asker, op, Door::Api, req.headers(), req.uri())?;
     let bytes = axum::body::to_bytes(req.into_body(), MAX_JSON_BODY)
         .await
         .map_err(|_| bad_request("unreadable or oversized body"))?;
@@ -408,7 +523,10 @@ fn write_error(s: &AppState, asker: &Asker, e: WriteError) -> Response {
 mod tests {
     use axum::http::{HeaderMap, HeaderValue, Uri, header};
 
-    use super::{host_is_literal, open_part, origin_allowed, origin_matches};
+    use super::{
+        Door, fetch_site_allowed, guard, host_is_literal, open_part, origin_allowed, origin_matches,
+    };
+    use crate::access::{Caller, Op};
 
     #[cfg(unix)]
     #[tokio::test]
@@ -419,6 +537,65 @@ mod tests {
         let file = open_part(&part, true).await.unwrap();
         let mode = file.metadata().await.unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn sec_fetch_site_values() {
+        let check = |v: Option<&str>| {
+            let mut h = HeaderMap::new();
+            if let Some(v) = v {
+                h.insert("sec-fetch-site", HeaderValue::from_str(v).unwrap());
+            }
+            fetch_site_allowed(&h)
+        };
+        for ok in [None, Some("same-origin"), Some("none"), Some("Same-Origin")] {
+            assert!(check(ok), "{ok:?}");
+        }
+        for bad in [
+            Some("cross-site"),
+            Some("same-site"),
+            Some(""),
+            Some("bogus"),
+        ] {
+            assert!(!check(bad), "{bad:?}");
+        }
+    }
+
+    /// With `--write` and a user, an anonymous caller is refused on the raw door whatever the
+    /// host is (a literal IP or a hostname), and whatever `anyone` holds.
+    #[test]
+    fn the_raw_door_refuses_an_anonymous_caller() {
+        use crate::access::{Access, Grants, Ops, Rule, User, Users};
+        use crate::api::authz::Asker;
+        use crate::config::Config;
+        use crate::state::AppState;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = AppState::new(Config::for_root(tmp.path()), None).unwrap();
+        s.users = Users::new(vec![User::parse("alice:pw-a").unwrap()])
+            .unwrap()
+            .into();
+        // `anyone` may upload, like a drop box.
+        s.access = Access::from_rules(vec![Rule {
+            folder: std::path::PathBuf::new(),
+            grants: Grants::anyone(Ops::ALL),
+        }])
+        .into();
+        let asker = Asker {
+            caller: Caller::Anonymous,
+            challenge: true,
+        };
+        for host in ["127.0.0.1:8080", "localhost", "evil.example"] {
+            let mut h = HeaderMap::new();
+            h.insert(header::HOST, HeaderValue::from_str(host).unwrap());
+            let uri: Uri = "/n.txt".parse().unwrap();
+            let r = guard(&s, &asker, Op::Upload, Door::RawPut, &h, &uri).unwrap_err();
+            assert_eq!(r.status(), 401, "{host}");
+            // The API door would let the literal hosts through the header check, given it.
+            h.insert("x-serv-write", HeaderValue::from_static("1"));
+            let api = guard(&s, &asker, Op::Upload, Door::Api, &h, &uri);
+            assert_eq!(api.is_ok(), host != "evil.example", "{host}");
+        }
     }
 
     #[test]

@@ -218,6 +218,19 @@ pub fn resolve(root: &Root, url_path: &str, opts: &ResolveOpts) -> Result<Resolv
     })
 }
 
+/// The file a raw `PUT` names: the decoded segments of `url_path` joined by `/`, with no
+/// leading slash. Normalized like a `GET` path (empty and `.` segments are dropped, `..` and bad
+/// encodings are refused), so the `PUT` and `GET` URLs name the same file. `BadRequest` when
+/// there is no segment or the decoded path ends in `/`. Hidden names are not filtered here:
+/// the upload's own name check gives them the same refusal an API upload gets.
+pub fn asked_file(url_path: &str) -> Result<String, PathError> {
+    let (segs, trailing_slash) = segments(url_path, &NameFilter::default())?;
+    if segs.is_empty() || trailing_slash {
+        return Err(PathError::BadRequest);
+    }
+    Ok(segs.join("/"))
+}
+
 /// The decoded, checked segments of a request path as a root-relative path (the root is the
 /// empty path), with no disk access. This is the folder as asked, before any link is followed.
 pub fn asked(url_path: &str, names: &NameFilter) -> Result<PathBuf, PathError> {

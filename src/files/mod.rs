@@ -117,6 +117,10 @@ struct Ctx {
 pub async fn handle(State(s): State<AppState>, req: Request) -> Response {
     let method = req.method().clone();
     let asker = Asker::of(&req);
+    let raw_put = crate::api::fs::raw_put_on(&s);
+    if method == Method::PUT && raw_put {
+        return crate::api::fs::put(&s, req).await;
+    }
     if method != Method::GET && method != Method::HEAD {
         // With `-P`, other methods on a missing path go to the proxy. Existing files never do,
         // and a path the caller may not read is refused rather than proxied.
@@ -134,8 +138,13 @@ pub async fn handle(State(s): State<AppState>, req: Request) -> Response {
             "bad_request",
             "method not allowed",
         );
+        let allow = if raw_put {
+            "GET, HEAD, PUT"
+        } else {
+            "GET, HEAD"
+        };
         res.headers_mut()
-            .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+            .insert(header::ALLOW, HeaderValue::from_static(allow));
         return res;
     }
     let query = req.uri().query().map(str::to_owned);
@@ -242,12 +251,17 @@ async fn serve_dir(s: &AppState, ctx: &Ctx, dir: Resolved, req: Request) -> Resp
     crate::ui::shell(s)
 }
 
+/// `segment` percent-encoded for a URL path (`Location`, redirects): `/` is escaped too.
+pub(crate) fn encode_segment(segment: &str) -> String {
+    utf8_percent_encode(segment, SEGMENT).to_string()
+}
+
 /// 301 to the folder's slash form, under the path prefix. Built from the resolved segments, so
 /// the target always stays on this origin.
 fn redirect_to_slash(prefix: &PathPrefix, rel: &str, query: Option<&str>) -> Response {
     let mut loc = String::from("/");
     for seg in rel.split('/').filter(|s| !s.is_empty()) {
-        loc.push_str(&utf8_percent_encode(seg, SEGMENT).to_string());
+        loc.push_str(&encode_segment(seg));
         loc.push('/');
     }
     if let Some(q) = query {
