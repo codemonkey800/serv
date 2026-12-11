@@ -12,7 +12,7 @@ use serde_json::Value;
 use serv::prefix::PathPrefix;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::{ALICE, BOB, common, common::TestServer, request_as, standard};
+use super::{ALICE, BOB, common, common::TestServer, request_as, rule, standard};
 
 type Who = Option<(&'static str, &'static str)>;
 
@@ -677,16 +677,22 @@ async fn a_response_for_one_caller_is_never_reused_for_another() {
     );
 }
 
-/// With `--anonymous` the gate is open and anonymous callers read, and with `--write` the API
-/// takes their uploads only where a rule allows. A raw `PUT` is never an anonymous write: there
+/// With `anyone = read` the gate is open and anonymous callers read, and `anyone = upload` lets
+/// the API take their uploads. A raw `PUT` is never an anonymous write: there
 /// is nothing that binds such a request to this origin, so it is a 401 with the challenge, and
 /// the UI's own calls get the 401 without the login dialog.
 #[tokio::test]
 async fn an_anonymous_raw_put_is_a_401_even_at_an_open_gate() {
-    let srv = super::spawn_with(&[], vec![], |c| {
-        c.anonymous = true;
-        c.write = true;
-    })
+    // `anyone = upload` is what makes the refusal itself the only thing in the way: without it
+    // an anonymous `PUT` is a 401 for lack of the operation, whatever the door does.
+    let srv = super::spawn_with(
+        &[],
+        vec![rule(
+            "/",
+            &[("anyone", "read"), ("anyone", "upload"), ("alice", "all")],
+        )],
+        |_| {},
+    )
     .await;
     srv.write("a.txt", b"a");
     // The open gate does let an anonymous read through.
@@ -736,10 +742,16 @@ async fn an_anonymous_raw_put_is_a_401_even_at_an_open_gate() {
 /// matching `Origin` and no `Sec-Fetch-Site` problem. It is still a 401.
 #[tokio::test]
 async fn an_anonymous_raw_put_with_a_rebound_host_is_a_401() {
-    let srv = super::spawn_with(&[], vec![], |c| {
-        c.anonymous = true;
-        c.write = true;
-    })
+    // `anyone = upload` is what makes the refusal itself the only thing in the way: without it
+    // an anonymous `PUT` is a 401 for lack of the operation, whatever the door does.
+    let srv = super::spawn_with(
+        &[],
+        vec![rule(
+            "/",
+            &[("anyone", "read"), ("anyone", "upload"), ("alice", "all")],
+        )],
+        |_| {},
+    )
     .await;
     let addr = srv.url.trim_start_matches("http://").to_string();
     let port = addr.rsplit(':').next().unwrap();
