@@ -285,11 +285,7 @@ mod tests {
     use crate::names::NameFilter;
 
     fn opts(dir: &Path, names: NameFilter) -> WalkOpts {
-        WalkOpts {
-            root: dir.canonicalize().unwrap(),
-            names: Arc::new(names),
-            follow_external_symlinks: false,
-        }
+        WalkOpts::unfiltered(dir.canonicalize().unwrap(), Arc::new(names), false)
     }
 
     fn dot_names(dotfiles: bool) -> NameFilter {

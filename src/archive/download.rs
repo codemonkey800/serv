@@ -23,6 +23,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::compat::FuturesAsyncWriteCompatExt;
 use tokio_util::io::ReaderStream;
 
+use crate::access::ReadFilter;
 use crate::kind::{self, Kind};
 use crate::names::NameFilter;
 
@@ -39,6 +40,34 @@ pub struct WalkOpts {
     pub names: Arc<NameFilter>,
     /// Follow symlinks that leave the root (`--follow-external-symlinks`).
     pub follow_external_symlinks: bool,
+    /// What the caller may read. A folder, or a link to anything, whose real location it
+    /// can't read is left out.
+    pub filter: ReadFilter,
+    /// The root-relative real location of the folder being archived, or `None` when it lies
+    /// outside the root.
+    pub real_base: Option<PathBuf>,
+}
+
+impl WalkOpts {
+    /// `canon` below the root, or `None` when it lies outside.
+    fn root_rel(&self, canon: &Path) -> Option<PathBuf> {
+        canon.strip_prefix(&self.root).ok().map(Path::to_path_buf)
+    }
+
+    /// Options with no read rules to apply: everything the other options allow is included.
+    pub fn unfiltered(
+        root: PathBuf,
+        names: Arc<NameFilter>,
+        follow_external_symlinks: bool,
+    ) -> WalkOpts {
+        WalkOpts {
+            root,
+            names,
+            follow_external_symlinks,
+            filter: ReadFilter::all(),
+            real_base: None,
+        }
+    }
 }
 
 /// The archive format of a folder download.
@@ -242,6 +271,12 @@ pub fn stored(name: &str) -> bool {
 /// Calls `sink` for every folder and regular file under `dir`, in name order. Stops when
 /// `sink` returns false. Blocking: run it on a blocking thread.
 pub(super) fn walk(dir: &Path, opts: &WalkOpts, mut sink: impl FnMut(Item) -> bool) {
+    // `follow_links` means a path under a followed link isn't a real path. So the real
+    // location is tracked by depth: `reals[d]` is where the entry last seen at depth `d` really
+    // is (root-relative, `None` outside the root). walkdir goes depth-first, so everything
+    // above the current depth is its ancestors.
+    let check = opts.filter.uniform() != Some(true);
+    let mut reals: Vec<Option<PathBuf>> = vec![opts.real_base.clone()];
     let it = walkdir::WalkDir::new(dir)
         .follow_links(true)
         .min_depth(1)
@@ -251,10 +286,14 @@ pub(super) fn walk(dir: &Path, opts: &WalkOpts, mut sink: impl FnMut(Item) -> bo
             if opts.names.excludes(&e.file_name().to_string_lossy()) {
                 return false;
             }
-            if e.path_is_symlink() && !opts.follow_external_symlinks {
-                return fs::canonicalize(e.path())
-                    .map(|c| c.starts_with(&opts.root))
-                    .unwrap_or(false);
+            if e.path_is_symlink()
+                && !opts.follow_external_symlinks
+                && !fs::canonicalize(e.path()).is_ok_and(|c| c.starts_with(&opts.root))
+            {
+                return false;
+            }
+            if check && !readable(e, opts, &mut reals) {
+                return false;
             }
             true
         });
@@ -284,6 +323,32 @@ pub(super) fn walk(dir: &Path, opts: &WalkOpts, mut sink: impl FnMut(Item) -> bo
             return;
         }
     }
+}
+
+/// Whether the caller may read what `e` really is, and records its real location in `reals`.
+/// A plain file takes its folder's answer, which was checked when the walk entered the folder.
+fn readable(e: &walkdir::DirEntry, opts: &WalkOpts, reals: &mut Vec<Option<PathBuf>>) -> bool {
+    let depth = e.depth();
+    reals.truncate(depth);
+    let real = if e.path_is_symlink() {
+        fs::canonicalize(e.path())
+            .ok()
+            .and_then(|c| opts.root_rel(&c))
+    } else {
+        reals
+            .get(depth - 1)
+            .cloned()
+            .flatten()
+            .map(|parent| parent.join(e.file_name()))
+    };
+    let allowed = match &real {
+        Some(real) if e.path_is_symlink() || e.file_type().is_dir() => {
+            opts.filter.allows_path(real)
+        }
+        _ => true,
+    };
+    reals.push(real);
+    allowed
 }
 
 /// The `/`-separated path of `path` under `base`.
