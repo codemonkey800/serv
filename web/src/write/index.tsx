@@ -1,4 +1,4 @@
-// Write mode: drag-and-drop, picker and camera uploads, new folder, rename and delete. Mounted only when
+// Write mode: drag-and-drop, picker and camera uploads, new folder, rename, move and delete. Mounted only when
 // the server has a write operation on; each action also needs its operation in the folder's `can`. It plugs into the browser through its hooks.
 import { Portal, Show } from '@solidjs/web';
 import type { JSX } from '@solidjs/web';
@@ -12,9 +12,11 @@ import { Icon } from '../lib/icons';
 import { useShortcut } from '../lib/keys';
 import { toast } from '../lib/toast';
 import { ConflictDialog, DeleteDialog, errorText, NewFolderDialog, RenameDialog } from './Dialogs';
+import { MoveDialog } from './MoveDialog';
+import { dragTarget, MoveDrag } from './MoveDrag';
 import { filesFromDrop, filesFromInput, type PickedFile } from './drop';
 import { nameError, stemLength, touchedDirs } from './names';
-import { createFolder, deleteEntry, renameEntry } from './ops';
+import { createFolder, deleteEntry, moveEntry, renameEntry } from './ops';
 import { QueuePanel } from './Queue';
 import { UploadButton } from './UploadButton';
 import { UploadQueue, type Sender, type UploadItem } from './uploads';
@@ -24,7 +26,11 @@ export { UploadQueue, xhrSend, uploadUrl, tooLargeMessage } from './uploads';
 export { filesFromDrop, filesFromInput, walkEntry } from './drop';
 export { nameError } from './names';
 
-type Dialog = { type: 'mkdir' } | { type: 'rename'; entry: Entry } | { type: 'delete'; entry: Entry };
+type Dialog =
+  | { type: 'mkdir' }
+  | { type: 'rename'; entry: Entry }
+  | { type: 'move'; entry: Entry }
+  | { type: 'delete'; entry: Entry };
 
 export function WriteLayer(props: { send?: Sender } = {}) {
   return (
@@ -118,6 +124,11 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
     if (h.view() === 'list') setRenaming(e.path);
     else setDialog({ type: 'rename', entry: e });
   };
+  const askMove = (e: Entry | undefined) => {
+    if (!e || !browsing() || !canRename()) return;
+    setMenu(null);
+    setDialog({ type: 'move', entry: e });
+  };
   const askDelete = (e: Entry | undefined) => {
     if (!e || !browsing() || !canDelete()) return;
     setMenu(null);
@@ -147,6 +158,11 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
                 <Icon name="rename" />
               </button>
             </Show>
+            <Show when={canRename()}>
+              <button class="ibtn" aria-label="Move" title="Move to…" onClick={() => askMove(e)}>
+                <Icon name="move" />
+              </button>
+            </Show>
             <Show when={canDelete()}>
               <button class="ibtn" aria-label="Delete" title="Delete" onClick={() => askDelete(e)}>
                 <Icon name="trash" />
@@ -155,6 +171,9 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
           </>
         ),
         contextMenu: (entry, x, y) => setMenu({ entry, x, y }),
+        // An inline rename field inside a draggable row can't select text in Firefox.
+        draggable: (e) => canRename() && renaming() !== e.path,
+        dropTarget: (p) => dragTarget() === p,
         editing: (p) => canRename() && renaming() === p,
         editor: (e) => (
           <InlineRename
@@ -304,6 +323,9 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
           </Portal>
         )}
       </Show>
+      <Show when={browsing()}>
+        <MoveDrag handle={h} enabled={() => browsing() && canRename()} onMove={(e, d) => moveEntry(h, e, d)} />
+      </Show>
       <Show when={showQueue() && queue.items.length > 0 && (queue.version(), true)}>
         <QueuePanel
           queue={queue}
@@ -313,7 +335,7 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
           }}
         />
       </Show>
-      <Show when={menu()}>{(m) => <RowMenu {...m()} canRename={canRename()} canDelete={canDelete()} onClose={() => setMenu(null)} onRename={startRename} onDelete={askDelete} />}</Show>
+      <Show when={menu()}>{(m) => <RowMenu {...m()} canRename={canRename()} canDelete={canDelete()} onClose={() => setMenu(null)} onRename={startRename} onMove={askMove} onDelete={askDelete} />}</Show>
       <Show when={dialog()}>
         {(d) => {
           const close = () => setDialog(null);
@@ -324,6 +346,8 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
             return (
               <RenameDialog entry={v.entry} siblings={siblings()} onRename={(n) => doRename(v.entry, n)} onClose={close} />
             );
+          if (v.type === 'move')
+            return <MoveDialog entry={v.entry} onMove={(d) => moveEntry(h, v.entry, d)} onClose={close} />;
           return <DeleteDialog entry={v.entry} onDelete={() => deleteEntry(h, v.entry)} onClose={close} />;
         }}
       </Show>
@@ -422,6 +446,7 @@ function RowMenu(props: {
   canDelete: boolean;
   onClose: () => void;
   onRename: (e: Entry) => void;
+  onMove: (e: Entry) => void;
   onDelete: (e: Entry) => void;
 }) {
   let el: HTMLDivElement | undefined;
@@ -444,7 +469,7 @@ function RowMenu(props: {
   });
   onSettled(() => el?.querySelector<HTMLElement>('.mi')?.focus());
   const left = Math.max(8, Math.min(props.x, window.innerWidth - 228));
-  const top = Math.max(8, Math.min(props.y, window.innerHeight - 140));
+  const top = Math.max(8, Math.min(props.y, window.innerHeight - 176));
   const item = (label: string, kbd: string, icon: Parameters<typeof Icon>[0]['name'], run: () => void): JSX.Element => (
     <button
       class="mi"
@@ -471,6 +496,7 @@ function RowMenu(props: {
         navigate(props.entry.isDir ? browseUrl(props.entry.path) : viewUrl(props.entry.path)),
       )}
       <Show when={props.canRename}>{item('Rename', 'F2', 'rename', () => props.onRename(props.entry))}</Show>
+      <Show when={props.canRename}>{item('Move to…', '', 'move', () => props.onMove(props.entry))}</Show>
       <Show when={props.canRename && props.canDelete}>
         <div class="msep" />
       </Show>

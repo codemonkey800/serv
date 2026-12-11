@@ -7,8 +7,6 @@ type Fetcher = (path: string, signal: AbortSignal) => Promise<SizeResponse>;
 
 interface Job {
   path: string;
-  /** Rows currently showing this folder. */
-  refs: number;
   ctrl?: AbortController;
 }
 
@@ -16,12 +14,14 @@ interface Job {
  * Folder sizes for rows on screen. A row calls `want` when it mounts and the returned release
  * when it unmounts. At most `limit` requests run at once; the rest wait in order. A folder that
  * scrolls away before its request finishes is dropped from the queue, or aborted. Results are
- * cached for the life of the page (or until `clear`).
+ * cached for the life of the page (or until `clear` or `forget`).
  */
 export class SizeQueue {
   private cache = new Map<string, SizeResponse | null>();
   private jobs = new Map<string, Job>();
   private waiting: Job[] = [];
+  /** Rows currently showing each folder, whether or not its size is cached yet. */
+  private watchers = new Map<string, number>();
   private active = 0;
   private version: () => number;
   private bump: () => void;
@@ -47,27 +47,39 @@ export class SizeQueue {
   }
 
   want(path: string): () => void {
-    if (this.cache.has(path)) return () => {};
-    let job = this.jobs.get(path);
-    if (!job) {
-      job = { path, refs: 0 };
-      this.jobs.set(path, job);
-      this.waiting.push(job);
-    }
-    job.refs++;
-    const j = job;
+    this.watchers.set(path, (this.watchers.get(path) ?? 0) + 1);
+    this.ensure(path);
     let released = false;
-    queueMicrotask(() => this.pump());
     return () => {
       if (released) return;
       released = true;
-      j.refs--;
-      if (j.refs > 0 || this.jobs.get(j.path) !== j) return;
-      this.jobs.delete(j.path);
-      const i = this.waiting.indexOf(j);
-      if (i >= 0) this.waiting.splice(i, 1);
-      else j.ctrl?.abort();
+      const n = (this.watchers.get(path) ?? 1) - 1;
+      if (n > 0) {
+        this.watchers.set(path, n);
+        return;
+      }
+      this.watchers.delete(path);
+      this.drop(path);
     };
+  }
+
+  /** Queues a request for `path` unless its size is known or it is already queued. */
+  private ensure(path: string) {
+    if (this.cache.has(path) || this.jobs.has(path)) return;
+    const job: Job = { path };
+    this.jobs.set(path, job);
+    this.waiting.push(job);
+    queueMicrotask(() => this.pump());
+  }
+
+  /** Cancels the request for `path`: out of the queue, or aborted while running. */
+  private drop(path: string) {
+    const job = this.jobs.get(path);
+    if (!job) return;
+    this.jobs.delete(path);
+    const i = this.waiting.indexOf(job);
+    if (i >= 0) this.waiting.splice(i, 1);
+    else job.ctrl?.abort();
   }
 
   private pump() {
@@ -83,7 +95,7 @@ export class SizeQueue {
     this.fetcher(job.path, job.ctrl.signal)
       .then(
         (r) => {
-          this.cache.set(job.path, r);
+          if (!job.ctrl?.signal.aborted) this.cache.set(job.path, r);
         },
         (e) => {
           if (!isAbort(e) && !job.ctrl?.signal.aborted) this.cache.set(job.path, null);
@@ -99,6 +111,19 @@ export class SizeQueue {
 
   clear() {
     this.cache.clear();
+    this.bump();
+  }
+
+  /**
+   * Drops the given folders' sizes because their contents changed. A row still showing one asks
+   * for it again, so the number refreshes instead of staying stale.
+   */
+  forget(paths: Iterable<string>) {
+    for (const p of paths) {
+      this.cache.delete(p);
+      this.drop(p);
+      if (this.watchers.has(p)) this.ensure(p);
+    }
     this.bump();
   }
 }

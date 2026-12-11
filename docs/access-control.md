@@ -1,6 +1,6 @@
 # Design: access control
 
-Status: partly built. [#11](https://github.com/codemonkey800/serv/issues/11) and [#33](https://github.com/codemonkey800/serv/issues/33) are done: `--auth`, `Caller`, the all-users check, the name in the request log, and the config file with its `[[user]]` list. [#12](https://github.com/codemonkey800/serv/issues/12) is done: `sha256:` and `sha512:` hashed passwords, compared as fixed-length digests, and `--hash-password`. [#14](https://github.com/codemonkey800/serv/issues/14) is done: `Op`, the four `--allow-*` switches, a check per operation on each write route, and `can` in the listing and `info`. The `=DIR` form is [#15](https://github.com/codemonkey800/serv/issues/15). The rest is still proposed. This is the design asked for in [#4](https://github.com/codemonkey800/serv/issues/4). The access-control issues ([#11](https://github.com/codemonkey800/serv/issues/11) to [#16](https://github.com/codemonkey800/serv/issues/16)) implement it.
+Status: partly built. [#11](https://github.com/codemonkey800/serv/issues/11) and [#33](https://github.com/codemonkey800/serv/issues/33) are done: `--auth`, `Caller`, the all-users check, the name in the request log, and the config file with its `[[user]]` list. [#12](https://github.com/codemonkey800/serv/issues/12) is done: `sha256:` and `sha512:` hashed passwords, compared as fixed-length digests, and `--hash-password`. [#14](https://github.com/codemonkey800/serv/issues/14) is done: `Op`, the four `--allow-*` switches, a check per operation on each write route, and `can` in the listing and `info`. [#17](https://github.com/codemonkey800/serv/issues/17) is done within one rule: `fs/move`, gated by `rename`. The `=DIR` form is [#15](https://github.com/codemonkey800/serv/issues/15). The rest is still proposed. This is the design asked for in [#4](https://github.com/codemonkey800/serv/issues/4). The access-control issues ([#11](https://github.com/codemonkey800/serv/issues/11) to [#16](https://github.com/codemonkey800/serv/issues/16)) implement it.
 
 serv has several logins, all with the same rights, and one `--write` switch today. This design replaces both with a single model: **rules** that say **who** may do **which operations** under **which folder**. Existing commands keep their current behavior, with two small exceptions listed under [Existing commands](#existing-commands).
 
@@ -203,6 +203,7 @@ A request is checked twice: once against the path as asked, and once against whe
 | `fs/upload` | `upload` on the target folder. `mkdir` on each folder it has to create. `onConflict=rename` needs nothing beyond `upload`: it never replaces or removes anything. `onConflict=overwrite` follows the `overwrite=1` rule: it is treated as off when the caller lacks `delete`, so an existing file gives 409 instead of being replaced. |
 | `fs/mkdir` | `mkdir` on the parent folder. |
 | `fs/rename` | `rename` on the entry and on the folder holding it. For a symlink, the entry is the link. See [folders with rules](#operations-that-span-rules). |
+| `fs/move` | `rename`. One rule covers both the source and the destination today. It respects `--no-dotfiles` and `--hide`: a hidden source, or a destination folder that is hidden or under a hidden folder, gives 404. |
 | `fs/delete` | `delete` on the entry and on the folder holding it. For a symlink, the entry is the link. See [folders with rules](#operations-that-span-rules). |
 | `info`, `/__serv/assets/*`, `livereload.js`, `/__serv?login` | Nothing beyond the gate. |
 | `health` | Nothing. Answered before the gate, for the exact path only. |
@@ -216,7 +217,7 @@ A request is checked twice: once against the path as asked, and once against whe
 
 | Feature | Needs |
 | --- | --- |
-| Move ([#17](https://github.com/codemonkey800/serv/issues/17)) | See [below](#operations-that-span-rules). |
+| Move between rules ([#17](https://github.com/codemonkey800/serv/issues/17)) | Within one rule it is built: see `fs/move` under [today's routes](#todays-routes). Between rules, see [below](#operations-that-span-rules). |
 | `curl -T` ([#22](https://github.com/codemonkey800/serv/issues/22)), resumable uploads ([#23](https://github.com/codemonkey800/serv/issues/23)), pastebin ([#19](https://github.com/codemonkey800/serv/issues/19)) | `upload`, plus `delete` to replace a file. |
 | Edit in the browser ([#24](https://github.com/codemonkey800/serv/issues/24)) | New file: `upload`. Existing file: `read`, `upload` and `delete`. |
 | Tar download ([#37](https://github.com/codemonkey800/serv/issues/37)) | `read`. |

@@ -5,6 +5,8 @@
 - The link mark on a symlink row (icon plus target) has no mockup. It reuses the list's muted mono text, and the sprite carries only its `i-link` icon.
 - The README panel below the listing has no mockup. It is composed from the Markdown viewer's prose (`viewers.html`) and the list's header row (`browser.html`).
 - The upload menu on touch devices (Choose files, Take photo, Record video) has no mockup. It reuses the header popover's `.menu` and `.mi`, opens above the FAB on mobile, and the sprite carries only the `i-camera` icon it adds.
+- The move dialog has no mockup. It is the rename frame (`.dlg`, title, intro with the path, hint line, Cancel and a primary button) around the delete dialog's bordered item list, made scrollable, with each row a button. The sprite carries its `i-move` icon (Lucide `folder-input`).
+- The drop target of a drag-to-move has no mockup. A folder row or tile under a dragged entry takes the upload drop overlay's look at row size: a 2px dashed `--c-accent` outline, offset inward, over `--c-accent-soft`.
 
 Both files are static and script-free (no `<script>`, no `on*=` handlers), so they render in the review tool's sandboxed iframe. Light and dark sit side by side in `[data-theme]` containers.
 

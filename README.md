@@ -43,7 +43,7 @@ serv is a Rust alternative to NPM's [`http-server`](https://github.com/http-part
 - **A real file browser.** List and grid views with thumbnails, sorting and filters, the folder's README underneath, and folder downloads as zip, tar or tar.gz, or as a `curl` or `wget` command to copy. It stays smooth past 10,000 entries. curl, lynx and `wget -r` get plain listings.
 - **Viewers for most file types.** Images, video, audio, PDF, Markdown, code, CSV, JSON, fonts, zip archives and HTML, each with a SHA-256 checksum button.
 - **Fuzzy search.** Press `/` to search the folder you're in, or everything under the root.
-- **Write mode.** Uploads, new folders, rename and delete with one flag, or one switch each, guarded by safety checks. An upload whose name is taken can keep both files.
+- **Write mode.** Uploads, new folders, rename, move and delete with one flag, or one switch each, guarded by safety checks. An upload whose name is taken can keep both files.
 - **Read-only WebDAV.** `--webdav` mounts the folder in Finder, Windows, rclone or davfs2.
 - **Ready for a server.** A TOML config file, a hardened systemd unit in the Linux packages, a health check endpoint, and `--path-prefix /files` to run behind a reverse proxy.
 - **Still a full static server.** IPv4 and IPv6 out of the box, SPA mode, proxy fallback, live reload, compression, CORS, HTTPS and multiple logins with hashed passwords.
@@ -243,7 +243,7 @@ Press `/` or `Cmd+K` anywhere to open fuzzy search. Search the current folder or
 
 ### Write mode
 
-`--write` turns the browser into a simple file manager. You can drag and drop files or pick them to upload, create folders, rename, and delete. Uploads show live progress, speed and time left, and you can cancel them.
+`--write` turns the browser into a simple file manager. You can drag and drop files or pick them to upload, create folders, rename, move, and delete. To move something, drag a row onto a folder, or use "Move to…" in its menu. Uploads show live progress, speed and time left, and you can cancel them.
 
 On a phone or tablet, Upload also offers **Take photo** and **Record video**. Each opens the camera and uploads the shot into the folder you're in. It needs only `--allow-upload`, and a shot whose name is taken is kept under a numbered name instead of replacing the old one. Scan the QR code in the startup banner to open the server on your phone.
 
@@ -264,7 +264,7 @@ Write mode is built to be safe by default:
 - **Cross-site protection.** Write requests need an `X-Serv-Write: 1` header, which a form or link on another site can't send. When the browser sends `Origin`, it must match the host.
 - **DNS rebinding protection.** Without auth, writes only work through an IP address, `localhost` or `*.localhost`.
 - **Auth on the network.** `--write` or any `--allow-*` flag on a non-loopback address won't start without a login: `--auth`, or `--username` and `--password`. The default addresses are every interface over IPv4 and IPv6 (`0.0.0.0` and `::`), so either add auth or bind with `-a 127.0.0.1`. A Unix socket counts as local, like loopback. `--unsafe-open-write` skips this check. Use it only on a network you trust.
-- **No silent overwrites.** Rename never replaces an existing name. Uploads ask before they overwrite, and can keep both files under a numbered name such as `photo (1).jpg`.
+- **No silent overwrites.** Rename and move check that the name is free just before they rename, and never replace an existing name unless another request takes the name in that instant. Uploads ask before they overwrite, and can keep both files under a numbered name such as `photo (1).jpg`.
 - **Size limits.** `--max-upload` caps the size of each upload.
 
 > [!WARNING]
@@ -423,10 +423,10 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `--hide <GLOBS>`                  | Hide and refuse names matching these patterns, like `*.log,node_modules`. Repeat it, or separate patterns with commas | `SERV_HIDE` |
 | `--mimetypes <FILE>`              | Extra MIME mappings in Apache `.types` format | `SERV_MIMETYPES` |
 | `--live-reload`                   | Reload open pages when files change | `SERV_LIVE_RELOAD` |
-| `--write`                         | Write mode: all of upload, new folder, rename, delete | `SERV_WRITE` |
+| `--write`                         | Write mode: all of upload, new folder, rename, move, delete | `SERV_WRITE` |
 | `--allow-upload`                  | Allow uploading new files. Replacing one also needs `--allow-delete` | `SERV_ALLOW_UPLOAD` |
 | `--allow-mkdir`                   | Allow new folders, including the ones an upload creates | `SERV_ALLOW_MKDIR` |
-| `--allow-rename`                  | Allow renaming files and folders | `SERV_ALLOW_RENAME` |
+| `--allow-rename`                  | Allow renaming and moving files and folders | `SERV_ALLOW_RENAME` |
 | `--allow-delete`                  | Allow deleting files and folders | `SERV_ALLOW_DELETE` |
 | `--webdav`                        | Serve the folder over read-only WebDAV at `/dav/` | `SERV_WEBDAV` |
 | `--path-prefix <PREFIX>`          | Serve everything under this URL prefix, like `/files` | `SERV_PATH_PREFIX` |

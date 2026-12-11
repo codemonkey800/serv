@@ -830,6 +830,108 @@ async fn rename_responses_never_name_a_path_outside_the_root() {
 
 #[tokio::test]
 #[cfg_attr(windows, ignore = "the fixture creates symlinks only on Unix")]
+async fn move_response_withholds_a_dotfile_target_without_dotfiles() {
+    let fx = fixture(|c| {
+        c.write = true;
+        c.dotfiles = false;
+    })
+    .await;
+    #[cfg(unix)]
+    add_target_links(&fx);
+    let res = post_json(&fx, "move", &json!({"path": "/to_dot", "dest": "/sub/"})).await;
+    assert_eq!(res.status, 200, "{}", res.head);
+    let v: Value = serde_json::from_slice(&res.body).expect("move json");
+    assert_eq!(v["isSymlink"], json!(true), "{v}");
+    assert!(v.get("linkTarget").is_none(), "{v}");
+    assert!(!contains(&res.body, b".secret"), "{v}");
+}
+
+#[tokio::test]
+#[cfg_attr(windows, ignore = "the fixture creates symlinks only on Unix")]
+async fn move_responses_never_name_a_path_outside_the_root() {
+    for follow in [false, true] {
+        let fx = fixture(|c| {
+            c.write = true;
+            c.follow_external_symlinks = follow;
+        })
+        .await;
+        #[cfg(unix)]
+        add_target_links(&fx);
+        for path in ["/esc_file", "/broken"] {
+            let what = format!("move {path} (follow={follow})");
+            let res = post_json(&fx, "move", &json!({"path": path, "dest": "/sub/"})).await;
+            assert_eq!(res.status, 200, "{what}: {}", res.head);
+            assert_no_link_leak(&fx, &res, &what);
+            assert!(
+                !contains(&res.body, b"linkTarget"),
+                "{what}: {}",
+                String::from_utf8_lossy(&res.body)
+            );
+            // Without the follow flag the response describes the link, not what it points
+            // at, so the outside file's size can't show.
+            if !follow {
+                let v: Value = serde_json::from_slice(&res.body).expect("move json");
+                assert_ne!(v["size"], json!(SENTINEL.len()), "{what}: {v}");
+                assert_eq!(v["isDir"], json!(false), "{what}: {v}");
+            }
+        }
+        // A link with an absolute target inside the root keeps naming that target, as a
+        // root-relative path.
+        let res = post_json(&fx, "move", &json!({"path": "/in_abs", "dest": "/sub/"})).await;
+        assert_eq!(res.status, 200, "{}", String::from_utf8_lossy(&res.body));
+        assert_no_link_leak(&fx, &res, "move /in_abs");
+        let v: Value = serde_json::from_slice(&res.body).unwrap();
+        assert_eq!(v["isSymlink"], json!(true), "follow={follow}: {v}");
+        assert_eq!(v["linkTarget"], json!("/sub/"), "follow={follow}: {v}");
+        // A relative link may dangle once it moves, and then it shows no target.
+        let res = post_json(&fx, "move", &json!({"path": "/in_rel", "dest": "/sub/"})).await;
+        assert_eq!(res.status, 200, "{}", String::from_utf8_lossy(&res.body));
+        assert_no_link_leak(&fx, &res, "move /in_rel");
+        let v: Value = serde_json::from_slice(&res.body).unwrap();
+        assert!(v.get("linkTarget").is_none(), "follow={follow}: {v}");
+    }
+}
+
+/// A move keeps a link's relative text, so `a/b/up -> ..` moved to `/` would point at the folder
+/// above the root, and `--follow-external-symlinks` would serve files from there.
+#[tokio::test]
+#[cfg_attr(windows, ignore = "the fixture creates symlinks only on Unix")]
+async fn moving_a_relative_link_cannot_aim_it_out_of_the_root() {
+    for follow in [false, true] {
+        let fx = fixture(|c| {
+            c.write = true;
+            c.follow_external_symlinks = follow;
+        })
+        .await;
+        #[cfg(unix)]
+        {
+            std::fs::create_dir_all(fx.root.join("a/b")).expect("mkdir");
+            symlink(Path::new(".."), &fx.root.join("a/b/up"));
+        }
+        let before = snapshot_outside(&fx.outer);
+        let res = post_json(&fx, "move", &json!({"path": "/a/b/up", "dest": "/"})).await;
+        assert_eq!(res.status, 403, "follow={follow}: {}", res.head);
+        assert!(!res.leaks(), "follow={follow}");
+        assert!(
+            fx.root.join("a/b/up").symlink_metadata().is_ok(),
+            "follow={follow}: the link left its folder"
+        );
+        assert!(
+            fx.root.join("up").symlink_metadata().is_err(),
+            "follow={follow}: the link arrived at the root"
+        );
+        let res = get(&fx, "/up/outside/secret.txt").await;
+        assert!(!res.leaks(), "follow={follow}: {}", res.head);
+        assert_eq!(res.status, 404, "follow={follow}: {}", res.head);
+        assert_eq!(snapshot_outside(&fx.outer), before, "follow={follow}");
+        // Where it still stays inside the root, the link moves.
+        let res = post_json(&fx, "move", &json!({"path": "/a/b/up", "dest": "/a/"})).await;
+        assert_eq!(res.status, 200, "follow={follow}: {}", res.head);
+    }
+}
+
+#[tokio::test]
+#[cfg_attr(windows, ignore = "the fixture creates symlinks only on Unix")]
 async fn link_targets_with_markup_are_escaped() {
     let fx = fixture(|_| {}).await;
     #[cfg(unix)]
@@ -924,6 +1026,11 @@ async fn write_attacks(fx: &Fx) -> Vec<String> {
             post_json(fx, "mkdir", &json!({"path": p, "name": "pwn"})).await,
             &mut failures,
         );
+        check(
+            format!("move dest={p}"),
+            post_json(fx, "move", &json!({"path": "/ok.txt", "dest": p})).await,
+            &mut failures,
+        );
     }
 
     let mut leaves = traversal_payloads(&fx.outer);
@@ -942,6 +1049,11 @@ async fn write_attacks(fx: &Fx) -> Vec<String> {
         check(
             format!("rename path={p}"),
             post_json(fx, "rename", &json!({"path": p, "newName": "pwn"})).await,
+            &mut failures,
+        );
+        check(
+            format!("move path={p}"),
+            post_json(fx, "move", &json!({"path": p, "dest": "/sub/"})).await,
             &mut failures,
         );
         check(
@@ -1015,6 +1127,23 @@ async fn writes_never_leave_the_root() {
         // exist only on Unix.
         #[cfg(unix)]
         {
+            // Moving an escaping folder link moves the link, never what it points at.
+            let res = post_json(&fx, "move", &json!({"path": "/esc_dir", "dest": "/sub/"})).await;
+            assert_eq!(res.status, 200, "follow={follow}: {}", res.head);
+            assert!(!fx.root.join("esc_dir").exists(), "follow={follow}");
+            assert!(
+                fx.root.join("sub/esc_dir").symlink_metadata().is_ok(),
+                "follow={follow}: the link did not arrive"
+            );
+            assert_eq!(
+                snapshot_outside(&fx.outer),
+                before,
+                "follow={follow}: outside changed by a move"
+            );
+            let res = post_json(&fx, "move", &json!({"path": "/sub/esc_dir", "dest": "/"})).await;
+            assert_eq!(res.status, 200, "follow={follow}: {}", res.head);
+            assert!(fx.root.join("esc_dir").symlink_metadata().is_ok());
+
             let res = post_json(
                 &fx,
                 "delete",
@@ -1186,6 +1315,7 @@ async fn basic_auth_guards_every_route() {
         (Method::PUT, "/__serv/api/fs/upload?path=/&name=up.txt"),
         (Method::POST, "/__serv/api/fs/mkdir"),
         (Method::POST, "/__serv/api/fs/rename"),
+        (Method::POST, "/__serv/api/fs/move"),
         (Method::POST, "/__serv/api/fs/delete"),
         (Method::DELETE, "/ok.txt"),
         (Method::OPTIONS, "/dav/"),
@@ -1280,6 +1410,7 @@ async fn basic_auth_guards_every_route_with_several_users() {
         (Method::GET, "/ok.txt"),
         (Method::GET, "/__serv/api/info"),
         (Method::POST, "/__serv/api/fs/mkdir"),
+        (Method::POST, "/__serv/api/fs/move"),
     ];
     let bad_creds = [
         None,
@@ -1468,7 +1599,7 @@ async fn write_routes_refuse_cross_site_requests() {
         assert!(!fx.root.join("pwn").exists(), "{what}: the folder was made");
     }
 
-    // Upload, rename and delete check the same guards.
+    // Upload, rename, move and delete check the same guards.
     let res = raw(
         &fx,
         "PUT",
@@ -1480,6 +1611,7 @@ async fn write_routes_refuse_cross_site_requests() {
     assert_eq!(res.status, 403);
     for (op, body) in [
         ("rename", r#"{"path":"/ok.txt","newName":"pwn"}"#),
+        ("move", r#"{"path":"/ok.txt","dest":"/sub/"}"#),
         ("delete", r#"{"path":"/ok.txt"}"#),
     ] {
         let res = raw(
@@ -1493,6 +1625,7 @@ async fn write_routes_refuse_cross_site_requests() {
         assert_eq!(res.status, 403, "{op}");
     }
     assert!(fx.root.join("ok.txt").exists());
+    assert!(!fx.root.join("sub/ok.txt").exists());
     assert!(!fx.root.join("pwn.txt").exists());
 
     // Reads of a write route are not writes.
@@ -1582,6 +1715,7 @@ async fn cors_never_reaches_write_routes() {
     for op in [
         "mkdir",
         "rename",
+        "move",
         "delete",
         "upload",
         "upload?path=/&name=x",
@@ -1819,6 +1953,14 @@ async fn script_file_names_are_escaped_in_json() {
     .await;
     assert_eq!(res.status, 200);
     assert_json_escaped(&res, "rename");
+    let res = post_json(
+        &fx,
+        "move",
+        &json!({"path": "/<u>.txt", "dest": "/<b>dir/"}),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.head);
+    assert_json_escaped(&res, "move");
 
     // Error messages that echo the request body are escaped too.
     let res = post_json(
@@ -2230,6 +2372,26 @@ async fn a_single_switch_keeps_every_write_guard() {
             tree_before,
             "{op}: root changed"
         );
+        if op == "rename" {
+            // Move is gated by the same switch and carries the same guards.
+            let body = br#"{"path":"/ok.txt","dest":"/sub/"}"#;
+            let req = format!(
+                "POST /__serv/api/fs/move HTTP/1.1\r\nHost: evil.example:{port}\r\n\
+                 Connection: close\r\nX-Serv-Write: 1\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\n\r\n",
+                body.len()
+            );
+            let mut bytes = req.into_bytes();
+            bytes.extend_from_slice(body);
+            let res = raw_bytes(&h, &bytes).await;
+            assert_eq!(res.status, 403, "move: {}", res.head);
+            assert!(contains(&res.body, b"write_disabled"), "move");
+            assert_eq!(
+                snapshot_outside(&fx.root),
+                tree_before,
+                "move: root changed"
+            );
+        }
 
         // Traversal payloads are refused on the allowed route.
         let mut failures = Vec::new();
@@ -2257,6 +2419,17 @@ async fn a_single_switch_keeps_every_write_guard() {
             };
             if !(400..500).contains(&res.status) {
                 failures.push(format!("{op} path={p}: status {}", res.status));
+            }
+            if op == "rename" {
+                // The same payloads as the source and as the destination of a move.
+                let res = post_json(&fx, "move", &json!({"path": p, "dest": "/sub/"})).await;
+                if !(400..500).contains(&res.status) {
+                    failures.push(format!("move path={p}: status {}", res.status));
+                }
+                let res = post_json(&fx, "move", &json!({"path": "/ok.txt", "dest": p})).await;
+                if !(400..500).contains(&res.status) {
+                    failures.push(format!("move dest={p}: status {}", res.status));
+                }
             }
         }
         if op == "upload" {

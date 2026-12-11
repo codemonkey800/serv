@@ -1,4 +1,4 @@
-//! Write mode: upload, mkdir, rename, delete.
+//! Write mode: upload, mkdir, rename, move, delete.
 //!
 //! Which of them a caller may do is decided in [`crate::api::fs`]; [`prepare_upload`] also
 //! takes the caller's operations, because an upload may need `mkdir` and `delete` too.
@@ -18,6 +18,10 @@ use crate::api::list::{Entry, link_target};
 use crate::files::mime;
 use crate::names::{Excluded, NameFilter};
 use crate::safe_path::{self, PathError, ResolveOpts, Resolved, Root};
+
+mod mv;
+
+pub use mv::move_entry;
 
 /// Why a write failed. [`crate::api::fs`] maps each variant to the JSON error shape.
 #[derive(Debug)]
