@@ -2,7 +2,7 @@
 // editor and "New file" can build on it.
 import { Show } from '@solidjs/web';
 import type { JSX } from '@solidjs/web';
-import { createSignal, onSettled } from 'solid-js';
+import { createMemo, createSignal, onSettled } from 'solid-js';
 import { Icon } from '../lib/icons';
 import { toast } from '../lib/toast';
 import { errorText, Scrim } from './Dialogs';
@@ -45,9 +45,15 @@ export function TextDialog(props: TextDialogProps) {
   const id = `wtxt-${Math.random().toString(36).slice(2, 8)}`;
 
   const nameErr = () => (props.name?.error ? props.name.error(name()) : null);
-  const textErr = () => (props.textError ? props.textError(text()) : null);
+  // Memoised: these are read several times per keystroke and each scans the whole text.
+  const textErr = createMemo(() => (props.textError ? props.textError(text()) : null));
+  const empty = createMemo(() => !props.allowEmpty && text().trim() === '');
   const err = () => serverErr() ?? nameErr() ?? textErr();
-  const blocked = () => !!(nameErr() ?? textErr()) || (!props.allowEmpty && text().trim() === '');
+  const blocked = () => !!(nameErr() ?? textErr()) || empty();
+  // A save in flight can't be cancelled, so the dialog stays until it settles.
+  const close = () => {
+    if (!busy()) props.onClose();
+  };
 
   onSettled(() => area?.focus());
 
@@ -70,9 +76,9 @@ export function TextDialog(props: TextDialogProps) {
 
   return (
     <Scrim
-      onClose={props.onClose}
+      onClose={close}
       onOutside={() => {
-        if (text() === (props.initialText ?? '')) props.onClose();
+        if (text() === (props.initialText ?? '')) close();
       }}
     >
       <form class="dlg txt" role="dialog" aria-modal="true" aria-label={props.title} onSubmit={submit}>
@@ -130,7 +136,7 @@ export function TextDialog(props: TextDialogProps) {
           </Show>
         </div>
         <div class="acts">
-          <button class="btn" type="button" onClick={() => props.onClose()}>
+          <button class="btn" type="button" disabled={busy()} onClick={close}>
             Cancel
           </button>
           <button class="btn pri" type="submit" disabled={busy() || !!err() || blocked()}>

@@ -8,7 +8,8 @@ import { Browser } from '../browser';
 import { entry, fakeLayout, go, INFO, listing, press, resetAll, settle, stubServer } from '../browser/testutil';
 import { ToastHost } from '../lib/toast';
 import { WriteLayer } from '.';
-import { pasteName, timestampName } from './paste';
+import type { BrowserHandle } from '../browser/hooks';
+import { pasteName, savePaste, timestampName } from './paste';
 
 const D = '/d/';
 const BOTH: Op[] = ['read', 'upload', 'mkdir'];
@@ -57,7 +58,11 @@ async function mount(opts: { can?: Op[]; info?: Partial<Info>; entries?: Entry[]
   sync();
   const base = stubServer({ info, lists, files: { '/d/a.txt': 'a' } });
   const puts: Put[] = [];
-  const state = { fail: null as null | { status: number; error: string; message: string } };
+  const state = {
+    fail: null as null | { status: number; error: string; message: string },
+    /** When set, an upload waits for it before it is answered. */
+    gate: null as null | Promise<void>,
+  };
   let listFetches = 0;
   const json = (b: unknown, status = 200) =>
     new Response(JSON.stringify(b), { status, headers: { 'Content-Type': 'application/json' } });
@@ -72,6 +77,7 @@ async function mount(opts: { can?: Op[]; info?: Partial<Info>; entries?: Entry[]
           headers: { ...(init?.headers as Record<string, string>) },
           body: await readBlob(init!.body as Blob),
         });
+        if (state.gate) await state.gate;
         if (state.fail) {
           const f = state.fail;
           state.fail = null;
@@ -268,6 +274,38 @@ describe('New paste', () => {
     expect(dlg()).not.toBeNull();
     expect(screen.getAllByText('Too large. The upload limit is 4 B.').length).toBeGreaterThan(0);
     expect(screen.queryByText('raw server text')).toBeNull();
+  });
+
+  it('can not be cancelled while saving, and a late finish opens the file without touching other dialogs', async () => {
+    let release!: () => void;
+    const { puts, state } = await mount();
+    state.gate = new Promise<void>((r) => (release = r));
+    fireEvent.click(openBtn()!);
+    flush();
+    type(textBox(), 'slow');
+    fireEvent.click(save());
+    await settle();
+    expect(puts).toHaveLength(1);
+    expect((screen.getByRole('button', { name: 'Cancel' }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.keyDown(textBox(), { key: 'Escape' });
+    flush();
+    expect(dlg()).not.toBeNull();
+    release();
+    await settle();
+    expect(dlg()).toBeNull();
+    expect(mode()).toBe('view');
+  });
+
+  it('only opens the file in the viewer while its dialog is still the open one', async () => {
+    const h = { dir: () => '/d/', refresh: async () => {}, select: () => {} } as unknown as BrowserHandle;
+    await mount();
+    const url = () => path();
+    const before = url();
+    await savePaste(h, '/d/', 'quiet.txt', 'x', () => false);
+    expect(url()).toBe(before);
+    expect(mode()).not.toBe('view');
+    await savePaste(h, '/d/', 'loud.txt', 'x');
+    expect(mode()).toBe('view');
   });
 
   it('on touch, the Upload menu lists New paste last and opens the dialog', async () => {

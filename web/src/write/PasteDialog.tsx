@@ -6,6 +6,14 @@ import { TextDialog } from './TextDialog';
 
 const utf8 = new TextEncoder();
 
+/** Whether `t` is over `max` bytes in UTF-8. A UTF-16 unit is at most 3 bytes, so only the middle band needs encoding. */
+function tooLarge(t: string, max: number | null | undefined): boolean {
+  if (typeof max !== 'number') return false;
+  if (t.length > max) return true;
+  if (t.length * 3 <= max) return false;
+  return utf8.encode(t).length > max;
+}
+
 export function NewPasteDialog(props: {
   dir: string;
   /** Names in the folder, to say when the name is taken. */
@@ -41,11 +49,7 @@ export function NewPasteDialog(props: {
           );
         },
       }}
-      textError={(t) =>
-        typeof props.maxUpload === 'number' && utf8.encode(t).length > props.maxUpload
-          ? tooLargeMessage(props.maxUpload)
-          : null
-      }
+      textError={(t) => (tooLarge(t, props.maxUpload) ? tooLargeMessage(props.maxUpload as number) : null)}
       onSubmit={({ name, text }) => props.onSave(pasteName(name, fallback), text)}
       onClose={props.onClose}
     />

@@ -29,7 +29,14 @@ export function pasteName(typed: string, fallback: string): string {
  * Saves `text` as `name` in `dir`, keeping both when the name is taken, then opens the new file in
  * the viewer. A paste is always a new file, so it never replaces one.
  */
-export async function savePaste(h: BrowserHandle, dir: string, name: string, text: string): Promise<Entry> {
+export async function savePaste(
+  h: BrowserHandle,
+  dir: string,
+  name: string,
+  text: string,
+  /** False once the dialog that asked for the save is gone: the file is still saved, but nothing opens it. */
+  stillOpen: () => boolean = () => true,
+): Promise<Entry> {
   let entry: Entry;
   try {
     entry = await upload(dir, name, new Blob([text], { type: 'text/plain;charset=utf-8' }), { onConflict: 'rename' });
@@ -46,6 +53,6 @@ export async function savePaste(h: BrowserHandle, dir: string, name: string, tex
     h.select(entry.path);
   }
   if (entry.name !== name) toast(`Saved as “${entry.name}”.`);
-  navigate(viewUrl(entry.path));
+  if (stillOpen()) navigate(viewUrl(entry.path));
   return entry;
 }

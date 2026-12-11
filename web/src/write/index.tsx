@@ -348,17 +348,18 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
       <Show when={menu()}>{(m) => <RowMenu {...m()} canRename={canRename()} canDelete={canDelete()} onClose={() => setMenu(null)} onRename={startRename} onMove={askMove} onDelete={askDelete} />}</Show>
       <Show when={dialog()}>
         {(d) => {
-          const close = () => setDialog(null);
           const v = d();
+          // Clears only this dialog, so a late close can't dismiss one opened since.
+          const close = () => setDialog((cur) => (cur === v ? null : cur));
           if (v.type === 'mkdir')
             return <NewFolderDialog dir={h.dir()} siblings={siblings()} onCreate={(n) => createFolder(h, n)} onClose={close} />;
           if (v.type === 'paste')
             return (
               <NewPasteDialog
                 dir={v.dir}
-                siblings={siblings()}
+                siblings={h.dir() === v.dir ? siblings() : []}
                 maxUpload={currentInfo()?.maxUpload}
-                onSave={(n, t) => savePaste(h, v.dir, n, t)}
+                onSave={(n, t) => savePaste(h, v.dir, n, t, () => dialog() === v)}
                 onClose={close}
               />
             );

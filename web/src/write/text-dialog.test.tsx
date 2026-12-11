@@ -174,6 +174,25 @@ describe('TextDialog', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it('ignores Cancel, Escape and outside presses while a save runs, then closes when it settles', async () => {
+    let done!: () => void;
+    const onSubmit = vi.fn<TextDialogProps['onSubmit']>(() => new Promise<void>((r) => (done = r)));
+    const { container, onClose } = mount({ onSubmit });
+    await settle();
+    await type(area(), 'x');
+    fireEvent.click(saveBtn());
+    flush();
+    const cancel = screen.getByRole('button', { name: 'Cancel' }) as HTMLButtonElement;
+    expect(cancel.disabled).toBe(true);
+    fireEvent.click(cancel);
+    fireEvent.keyDown(area(), { key: 'Escape' });
+    fireEvent.mouseDown(container.querySelector('.scrim')!);
+    expect(onClose).not.toHaveBeenCalled();
+    done();
+    await settle();
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
   it('closes on Escape and Cancel', async () => {
     const a = mount();
     await settle();
@@ -207,6 +226,16 @@ describe('TextDialog', () => {
     await type(area(), 'seed2');
     fireEvent.mouseDown(scrim);
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('evaluates textError once per edit, not once per read', async () => {
+    const textError = vi.fn((t: string) => (t.length > 5 ? 'Too long' : null));
+    mount({ textError });
+    await settle();
+    await type(area(), 'abc');
+    const n = textError.mock.calls.length;
+    await type(area(), 'abcd');
+    expect(textError.mock.calls.length - n).toBe(1);
   });
 
   it('renders no name field without `name`, and submits an empty name', async () => {
