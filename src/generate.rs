@@ -52,7 +52,9 @@ pub fn manpage() -> Result<()> {
 /// error, and `println!` would panic on a full or closed stdout.
 fn write_stdout(bytes: &[u8], what: &str) -> Result<()> {
     let mut out = std::io::stdout().lock();
-    out.write_all(bytes)
-        .and_then(|()| out.flush())
-        .with_context(|| format!("cannot write {what}"))
+    match out.write_all(bytes).and_then(|()| out.flush()) {
+        // The reader quit early (`serv --manpage | head`); that is not an error.
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        r => r.with_context(|| format!("cannot write {what}")),
+    }
 }

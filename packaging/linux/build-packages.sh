@@ -71,7 +71,7 @@ if ! host_version="$("$host_serv" --version 2>/dev/null)"; then
   echo "       $0 <target-triple> <serv-binary> <outdir> <host-serv>" >&2
   exit 1
 fi
-if [[ "$host_version" != *"$version"* ]]; then
+if [[ "$host_version" != "serv $version" ]]; then
   echo "error: '$host_serv' reports '$host_version', not version $version from Cargo.toml" >&2
   exit 1
 fi
@@ -81,13 +81,15 @@ mkdir -p "$assets"
 "$host_serv" --completions bash >"$assets/serv.bash"
 "$host_serv" --completions zsh >"$assets/_serv"
 "$host_serv" --completions fish >"$assets/serv.fish"
-"$host_serv" --manpage | gzip -9n >"$assets/serv.1.gz"
-for f in serv.bash _serv serv.fish serv.1.gz; do
-  if [[ ! -s "$assets/$f" ]]; then
-    echo "error: generated $f is empty" >&2
+"$host_serv" --manpage >"$tdir/serv.1"
+for f in "$assets/serv.bash" "$assets/_serv" "$assets/serv.fish" "$tdir/serv.1"; do
+  if [[ ! -s "$f" ]]; then
+    echo "error: generated ${f##*/} is empty" >&2
     exit 1
   fi
 done
+# Compress only after the empty check: gzip of empty input is not empty.
+gzip -9n <"$tdir/serv.1" >"$assets/serv.1.gz"
 
 deb="serv-cli_${version}-1_${deb_arch}.deb"
 rpm="serv-cli-${version}-1.${rpm_arch}.rpm"

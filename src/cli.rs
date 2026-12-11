@@ -350,13 +350,13 @@ impl Cli {
         let args = join_open_path(args.into_iter().map(Into::into).collect());
         // An action (`--hash-password`, `--completions`, `--manpage`) never reads the
         // environment, so a bad or empty `SERV_*` variable can't get in its way.
-        let hash_mode = asks_for_action(&args);
+        let action_mode = asks_for_action(&args);
         let mut command = Cli::command();
-        if hash_mode {
+        if action_mode {
             command = command.mut_args(|arg| arg.env(Resettable::Reset));
         }
         let mut matches = command.try_get_matches_from(args)?;
-        if !hash_mode {
+        if !action_mode {
             reject_empty_credentials(&matches)?;
         }
         let explicit = explicit_ids(&matches);
