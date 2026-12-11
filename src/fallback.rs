@@ -2,6 +2,9 @@
 //!
 //! Rules apply in order: `--spa`, then `-P` proxy, then a root `404.html`, then the
 //! built-in 404 (JSON or a small HTML page).
+//!
+//! The caller's rights apply to each step: a `--spa` file or `404.html` they may not read counts
+//! as missing (the next step runs), and a request they may not read is never proxied.
 
 use std::net::SocketAddr;
 use std::sync::OnceLock;
@@ -19,6 +22,8 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 use percent_encoding::percent_decode_str;
 
+use crate::access::{Caller, Op};
+use crate::api::authz::{self, Asker};
 use crate::files::{accepts_html, prefers_json};
 use crate::safe_path::{self, Resolved};
 use crate::state::AppState;
@@ -38,17 +43,21 @@ const HOP_BY_HOP: [&str; 8] = [
 ];
 
 pub async fn not_found(s: &AppState, req: Request) -> Response {
+    let asker = Asker::of(&req);
     if let Some(spa) = &s.config.spa
         && wants_spa(&req)
-        && let Some(res) = serve_spa(s, spa).await
+        && let Some(res) = serve_spa(s, &asker.caller, spa).await
     {
         return res;
     }
     if let Some(upstream) = &s.config.proxy {
+        if let Some(refused) = refuse_proxy(s, &asker, req.uri().path()) {
+            return refused;
+        }
         return proxy(s, upstream, req).await;
     }
     let path = req.uri().path().to_owned();
-    if let Some(res) = serve_404_html(s).await {
+    if let Some(res) = serve_404_html(s, &asker.caller).await {
         return res;
     }
     if prefers_json(req.headers()) {
@@ -82,16 +91,38 @@ fn wants_spa(req: &Request) -> bool {
     !percent_decode_str(last).decode_utf8_lossy().contains('.')
 }
 
-async fn serve_spa(s: &AppState, spa: &str) -> Option<Response> {
-    let file = resolve_root_file(s, spa).await?;
+/// The refusal for a request the caller may not read, so it never reaches the upstream. `None`
+/// when the request may be proxied. A path `asked` rejects (bad or hidden) is proxied as before.
+fn refuse_proxy(s: &AppState, asker: &Asker, url_path: &str) -> Option<Response> {
+    let asked = safe_path::asked(url_path, &s.names).ok()?;
+    if s.access.can(&asker.caller, &asked, Op::Read) {
+        return None;
+    }
+    let mut shown = String::new();
+    for part in asked.components() {
+        shown.push('/');
+        shown.push_str(&part.as_os_str().to_string_lossy());
+    }
+    if shown.is_empty() {
+        shown.push('/');
+    }
+    Some(authz::refuse(
+        s,
+        asker,
+        format!("read is not allowed at {shown}"),
+    ))
+}
+
+async fn serve_spa(s: &AppState, caller: &Caller, spa: &str) -> Option<Response> {
+    let file = resolve_root_file(s, caller, spa).await?;
     let bytes = read(&file).await?;
     let bytes = crate::livereload::maybe_inject(s, bytes.clone()).unwrap_or(bytes);
     let ct = crate::files::mime::content_type(file.rel.rsplit('/').next().unwrap_or(""), None);
     Some(html_response(StatusCode::OK, &ct, bytes))
 }
 
-async fn serve_404_html(s: &AppState) -> Option<Response> {
-    let file = resolve_root_file(s, "404.html").await?;
+async fn serve_404_html(s: &AppState, caller: &Caller) -> Option<Response> {
+    let file = resolve_root_file(s, caller, "404.html").await?;
     let bytes = read(&file).await?;
     let bytes = crate::livereload::maybe_inject(s, bytes.clone()).unwrap_or(bytes);
     Some(html_response(
@@ -101,15 +132,11 @@ async fn serve_404_html(s: &AppState) -> Option<Response> {
     ))
 }
 
-/// Resolves a root-relative file name through `safe_path`; folders don't count.
-async fn resolve_root_file(s: &AppState, rel: &str) -> Option<Resolved> {
+/// Resolves a root-relative file name through `safe_path` and the read check; folders don't
+/// count, and a file `caller` may not read counts as missing.
+async fn resolve_root_file(s: &AppState, caller: &Caller, rel: &str) -> Option<Resolved> {
     let path = format!("/{}", rel.trim_start_matches('/'));
-    let root = s.root.clone();
-    let opts = s.resolve_opts();
-    let r = tokio::task::spawn_blocking(move || safe_path::resolve(&root, &path, &opts))
-        .await
-        .ok()?
-        .ok()?;
+    let r = authz::resolve_quiet(s, caller, &path).await?;
     (!r.is_dir()).then_some(r)
 }
 
