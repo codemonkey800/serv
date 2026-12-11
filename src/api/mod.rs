@@ -1,5 +1,6 @@
 //! The complete route table and the shared JSON error helper. See `docs/api.md`.
 
+pub mod authz;
 pub mod download;
 pub mod fs;
 pub mod health;

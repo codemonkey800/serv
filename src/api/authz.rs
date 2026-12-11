@@ -1,0 +1,603 @@
+//! The read check every route shares, and the 401 or 403 it answers with.
+//!
+//! [`resolve_read`] is the one read check. It looks at the path as the request asked for it
+//! first, with no disk access, then at the real location after links are followed, so a link
+//! can't carry a caller into a folder they can't read. A refusal is a 401 for a caller who
+//! could sign in and a 403 for everyone else, never a 404 (a 404 would stop browsers prompting
+//! for a login on a shared private link).
+//!
+//! [`resolve_quiet`] is the same check for a file served in place of the one asked for
+//! (`index.html`, the `-e` extension, the `--spa` file, `404.html`): a refused file reads as
+//! missing. [`child_readable`] is the filter for one entry of a folder listing.
+
+use std::path::{Path, PathBuf};
+
+use axum::extract::Request;
+use axum::http::{Extensions, HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::Response;
+
+use crate::access::{Access, Caller, Op};
+use crate::safe_path::{self, PathError, Resolved, Root};
+use crate::state::AppState;
+
+/// Who is asking, and whether a refusal should open the browser's login dialog.
+#[derive(Debug, Clone)]
+pub struct Asker {
+    pub caller: Caller,
+    /// Whether a 401 carries `WWW-Authenticate`. False for the UI's own `fetch` calls
+    /// (`X-Serv-UI: 1`) and for requests a browser makes for a sub-resource or an
+    /// `EventSource` (`Sec-Fetch-Mode` is anything but `navigate`): a login dialog for each of
+    /// them would be noise. curl, rclone and WebDAV clients send neither header.
+    pub challenge: bool,
+}
+
+impl Asker {
+    /// The asker of `req`: the caller the auth layer stored, and the challenge rule.
+    pub fn of(req: &Request) -> Asker {
+        Asker::from_parts(req.extensions(), req.headers())
+    }
+
+    /// The same, from the parts of a request.
+    pub fn from_parts(extensions: &Extensions, headers: &HeaderMap) -> Asker {
+        let from_ui = headers
+            .get("x-serv-ui")
+            .is_some_and(|v| v.as_bytes() == b"1");
+        let sub_resource = headers
+            .get("sec-fetch-mode")
+            .is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"navigate"));
+        Asker {
+            caller: Caller::of(extensions),
+            challenge: !(from_ui || sub_resource),
+        }
+    }
+}
+
+/// The 401 `unauthorized`, with `WWW-Authenticate: Basic realm="serv"` when `challenge`.
+pub fn unauthorized(challenge: bool) -> Response {
+    let mut res = crate::api::error(
+        StatusCode::UNAUTHORIZED,
+        "unauthorized",
+        "authentication required",
+    );
+    if challenge {
+        res.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Basic realm=\"serv\""),
+        );
+    }
+    res
+}
+
+/// The answer for a caller who may not do something: 401 for an anonymous caller when a user
+/// is defined (signing in could help), else 403 `forbidden` with `message`.
+pub fn refuse(s: &AppState, asker: &Asker, message: String) -> Response {
+    if asker.caller == Caller::Anonymous && !s.users.is_empty() {
+        unauthorized(asker.challenge)
+    } else {
+        crate::api::error(StatusCode::FORBIDDEN, "forbidden", message)
+    }
+}
+
+/// Why a read didn't resolve.
+#[derive(Debug)]
+pub enum ReadError {
+    /// The caller may not read here. The response is the 401 or 403.
+    Denied(Response),
+    /// The path is bad, hidden, missing or outside the root.
+    Path(PathError),
+}
+
+impl ReadError {
+    /// The response to send: the refusal itself, or the path error's JSON error.
+    pub fn into_response(self) -> Response {
+        match self {
+            ReadError::Denied(res) => res,
+            ReadError::Path(e) => crate::api::path_error(e),
+        }
+    }
+}
+
+/// Why the blocking part of a read check didn't find a readable target.
+enum Blocked {
+    Denied,
+    Path(PathError),
+}
+
+/// The path as asked, as shown in a refusal: `/` or `/a/b`.
+fn shown(asked: &Path) -> String {
+    let mut out = String::new();
+    for part in asked.components() {
+        out.push('/');
+        out.push_str(&part.as_os_str().to_string_lossy());
+    }
+    if out.is_empty() {
+        out.push('/');
+    }
+    out
+}
+
+/// The disk half of the read check, as a closure for a blocking thread: resolves `url_path`
+/// and checks the real location (`asked` is the path as asked, already checked).
+fn check(
+    s: &AppState,
+    caller: &Caller,
+    url_path: &str,
+    asked: PathBuf,
+) -> impl FnOnce() -> Result<Resolved, Blocked> + Send + 'static {
+    let root = s.root.clone();
+    let opts = s.resolve_opts();
+    let access = s.access.clone();
+    let caller = caller.clone();
+    let url_path = url_path.to_owned();
+    move || match safe_path::resolve(&root, &url_path, &opts) {
+        Ok(resolved) => match root.rel_of(&resolved.fs_path) {
+            // A target outside the root (`--follow-external-symlinks`): the asked path counted.
+            Some(real) if !access.can(&caller, real, Op::Read) => Err(Blocked::Denied),
+            _ => Ok(resolved),
+        },
+        Err(PathError::NotFound) => {
+            if denied_when_missing(&access, &caller, &root, &asked) {
+                Err(Blocked::Denied)
+            } else {
+                Err(Blocked::Path(PathError::NotFound))
+            }
+        }
+        Err(e) => Err(Blocked::Path(e)),
+    }
+}
+
+/// A missing path under a link into a folder the caller can't read must answer as a refusal,
+/// not a 404: a 404 would show which names exist there. Only with more than one rule, and never
+/// for a root that is one file.
+fn denied_when_missing(access: &Access, caller: &Caller, root: &Root, asked: &Path) -> bool {
+    if access.rule_count() < 2 || root.file.is_some() {
+        return false;
+    }
+    match safe_path::real_of_new(root, &root.canon.join(asked)) {
+        Ok(real) => !access.can(caller, &real, Op::Read),
+        Err(_) => false,
+    }
+}
+
+/// Resolves `url_path` for a read, the one read check on every route.
+///
+/// In order: the path as asked is checked with no disk access (a bad or hidden name is a path
+/// error, a refused read is `Denied`); then the path is resolved, and its real location must
+/// allow `read` too; a missing path is checked at the real location of its deepest existing
+/// ancestor, so a name under a link into a closed folder is refused, not "not found".
+pub async fn resolve_read(
+    s: &AppState,
+    asker: &Asker,
+    url_path: &str,
+) -> Result<Resolved, ReadError> {
+    let asked = safe_path::asked(url_path, &s.names).map_err(ReadError::Path)?;
+    if !s.access.can(&asker.caller, &asked, Op::Read) {
+        let message = format!("read is not allowed at {}", shown(&asked));
+        return Err(ReadError::Denied(refuse(s, asker, message)));
+    }
+    let message = format!("read is not allowed at {}", shown(&asked));
+    let work = check(s, &asker.caller, url_path, asked);
+    match tokio::task::spawn_blocking(work).await {
+        Ok(Ok(resolved)) => Ok(resolved),
+        Ok(Err(Blocked::Denied)) => Err(ReadError::Denied(refuse(s, asker, message))),
+        Ok(Err(Blocked::Path(e))) => Err(ReadError::Path(e)),
+        Err(_) => Err(ReadError::Path(PathError::NotFound)),
+    }
+}
+
+/// The same check for a file opened in place of the one asked for. `None` when the file is
+/// missing or `caller` may not read it, so the caller acts as if it weren't there.
+pub async fn resolve_quiet(s: &AppState, caller: &Caller, url_path: &str) -> Option<Resolved> {
+    let asked = safe_path::asked(url_path, &s.names).ok()?;
+    if !s.access.can(caller, &asked, Op::Read) {
+        return None;
+    }
+    let work = check(s, caller, url_path, asked);
+    match tokio::task::spawn_blocking(work).await {
+        Ok(Ok(resolved)) => Some(resolved),
+        _ => None,
+    }
+}
+
+/// Whether `caller` may read the canonical path `canon`. A path outside the root is readable:
+/// only `--follow-external-symlinks` leads there, and the path as asked has already been checked.
+pub fn can_read_canon(s: &AppState, caller: &Caller, canon: &Path) -> bool {
+    match s.root.rel_of(canon) {
+        Some(real) => s.access.can(caller, real, Op::Read),
+        None => true,
+    }
+}
+
+/// Whether one entry of a folder the caller can already read belongs in its listing.
+///
+/// `real_parent` is the folder's real root-relative location (`None` when it is outside the
+/// root, where everything is readable). A plain file takes its folder's answer, which is
+/// already `true`, since rules are per folder. A real child folder is judged at
+/// `real_parent/name`. A symlink is judged at its target's real location (`link_target`, a
+/// canonical path; one outside the root is readable). With one rule, the answer is always yes.
+pub fn child_readable(
+    access: &Access,
+    caller: &Caller,
+    root: &Root,
+    real_parent: Option<&Path>,
+    name: &str,
+    link_target: Option<&Path>,
+) -> bool {
+    if access.rule_count() < 2 {
+        return true;
+    }
+    let Some(real_parent) = real_parent else {
+        return true;
+    };
+    match link_target {
+        Some(target) => match root.rel_of(target) {
+            Some(real) => access.can(caller, real, Op::Read),
+            None => true,
+        },
+        None => access.can(caller, &real_parent.join(name), Op::Read),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    use axum::http::Request as HttpRequest;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::access::{Grants, Ops, Rule, User, Users};
+    use crate::config::Config;
+
+    fn rule(folder: &str, grants: Grants) -> Rule {
+        Rule {
+            folder: PathBuf::from(folder),
+            grants,
+        }
+    }
+
+    /// `/`: anyone reads. `/private`: only alice. Users alice and bob.
+    fn state(tmp: &TempDir) -> AppState {
+        let mut config = Config::for_root(tmp.path());
+        config.dotfiles = false;
+        let mut s = AppState::new(config, None).unwrap();
+        s.users = Users::new(vec![
+            User::parse("alice:pw-a").unwrap(),
+            User::parse("bob:pw-b").unwrap(),
+        ])
+        .unwrap()
+        .into();
+        s.access = Access::from_rules(vec![
+            rule("", Grants::anyone(Ops::READ)),
+            rule("private", Grants::named("alice", Ops::ALL)),
+        ])
+        .into();
+        s
+    }
+
+    fn tree() -> TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path();
+        fs::create_dir_all(p.join("pub")).unwrap();
+        fs::create_dir_all(p.join("private")).unwrap();
+        fs::write(p.join("a.txt"), "a").unwrap();
+        fs::write(p.join("pub/p.txt"), "p").unwrap();
+        fs::write(p.join("private/s.txt"), "s").unwrap();
+        fs::write(p.join(".hidden"), "h").unwrap();
+        tmp
+    }
+
+    fn asker(caller: Caller) -> Asker {
+        Asker {
+            caller,
+            challenge: true,
+        }
+    }
+
+    fn alice() -> Caller {
+        Caller::User("alice".into())
+    }
+
+    fn bob() -> Caller {
+        Caller::User("bob".into())
+    }
+
+    fn headers(pairs: &[(&str, &str)]) -> Asker {
+        let mut b = HttpRequest::builder();
+        for (k, v) in pairs {
+            b = b.header(*k, *v);
+        }
+        Asker::of(&b.body(axum::body::Body::empty()).unwrap())
+    }
+
+    #[test]
+    fn challenge_is_on_without_headers_and_for_navigations() {
+        assert!(headers(&[]).challenge);
+        assert!(headers(&[("sec-fetch-mode", "navigate")]).challenge);
+    }
+
+    #[test]
+    fn challenge_is_off_for_sub_resources_and_the_ui() {
+        for mode in ["cors", "no-cors", "same-origin"] {
+            assert!(!headers(&[("sec-fetch-mode", mode)]).challenge, "{mode}");
+        }
+        assert!(!headers(&[("x-serv-ui", "1")]).challenge);
+        // Only the exact value counts for the UI header.
+        assert!(headers(&[("x-serv-ui", "0")]).challenge);
+    }
+
+    #[test]
+    fn unauthorized_challenges_only_when_asked() {
+        let res = unauthorized(true);
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            res.headers().get(header::WWW_AUTHENTICATE).unwrap(),
+            "Basic realm=\"serv\""
+        );
+        let res = unauthorized(false);
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert!(res.headers().get(header::WWW_AUTHENTICATE).is_none());
+    }
+
+    #[test]
+    fn refuse_picks_401_or_403() {
+        let tmp = tree();
+        let mut s = state(&tmp);
+        let anon = asker(Caller::Anonymous);
+        let res = refuse(&s, &anon, "no".into());
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert!(res.headers().contains_key(header::WWW_AUTHENTICATE));
+
+        let res = refuse(&s, &asker(bob()), "no".into());
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        s.users = Users::default().into();
+        let res = refuse(&s, &anon, "no".into());
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+
+    async fn status(r: Result<Resolved, ReadError>) -> StatusCode {
+        match r {
+            Ok(_) => StatusCode::OK,
+            Err(e) => e.into_response().status(),
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_read_allows_and_refuses() {
+        let tmp = tree();
+        let s = state(&tmp);
+        let anon = asker(Caller::Anonymous);
+        assert!(resolve_read(&s, &anon, "/pub/p.txt").await.is_ok());
+        assert_eq!(
+            status(resolve_read(&s, &anon, "/private/s.txt").await).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            status(resolve_read(&s, &asker(bob()), "/private/s.txt").await).await,
+            StatusCode::FORBIDDEN
+        );
+        assert!(
+            resolve_read(&s, &asker(alice()), "/private/s.txt")
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn refusal_names_the_path_as_asked() {
+        let tmp = tree();
+        let s = state(&tmp);
+        let res = resolve_read(&s, &asker(bob()), "/private/s.txt")
+            .await
+            .unwrap_err()
+            .into_response();
+        let body = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["error"], "forbidden");
+        assert_eq!(v["message"], "read is not allowed at /private/s.txt");
+    }
+
+    #[tokio::test]
+    async fn refusal_does_not_touch_the_disk() {
+        let tmp = tree();
+        let s = state(&tmp);
+        // Nothing named `nope` exists, and the answer is still a refusal, not a 404.
+        let r = resolve_read(&s, &asker(bob()), "/private/nope/deeper").await;
+        assert!(matches!(r, Err(ReadError::Denied(_))));
+    }
+
+    #[tokio::test]
+    async fn a_link_into_a_closed_folder_is_refused() {
+        let tmp = tree();
+        symlink(tmp.path().join("private"), tmp.path().join("pub/link")).unwrap();
+        symlink(
+            tmp.path().join("private/s.txt"),
+            tmp.path().join("pub/file-link"),
+        )
+        .unwrap();
+        let s = state(&tmp);
+        let bob = asker(bob());
+        for path in ["/pub/link", "/pub/link/s.txt", "/pub/file-link"] {
+            let r = resolve_read(&s, &bob, path).await;
+            assert!(matches!(r, Err(ReadError::Denied(_))), "{path}");
+        }
+        // The message still names the path as asked, never the real location.
+        let res = resolve_read(&s, &bob, "/pub/link/s.txt")
+            .await
+            .unwrap_err()
+            .into_response();
+        let body = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["message"], "read is not allowed at /pub/link/s.txt");
+        // The one who may read there gets through.
+        assert!(
+            resolve_read(&s, &asker(alice()), "/pub/link/s.txt")
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_name_under_a_closed_link_is_refused_not_missing() {
+        let tmp = tree();
+        symlink(tmp.path().join("private"), tmp.path().join("pub/link")).unwrap();
+        let s = state(&tmp);
+        let r = resolve_read(&s, &asker(bob()), "/pub/link/nope.txt").await;
+        assert!(matches!(r, Err(ReadError::Denied(_))));
+    }
+
+    #[tokio::test]
+    async fn a_missing_name_in_an_open_folder_is_not_found() {
+        let tmp = tree();
+        let s = state(&tmp);
+        let r = resolve_read(&s, &asker(Caller::Anonymous), "/pub/nope.txt").await;
+        assert!(matches!(r, Err(ReadError::Path(PathError::NotFound))));
+        let r = resolve_read(&s, &asker(alice()), "/private/nope.txt").await;
+        assert!(matches!(r, Err(ReadError::Path(PathError::NotFound))));
+    }
+
+    #[tokio::test]
+    async fn hidden_and_parent_paths_are_path_errors() {
+        let tmp = tree();
+        let s = state(&tmp);
+        let anon = asker(Caller::Anonymous);
+        let r = resolve_read(&s, &anon, "/.hidden").await;
+        assert!(matches!(r, Err(ReadError::Path(PathError::NotFound))));
+        let r = resolve_read(&s, &anon, "/pub/../a.txt").await;
+        assert!(matches!(r, Err(ReadError::Path(PathError::BadRequest))));
+        let r = resolve_read(&s, &anon, "/%2e%2e/a.txt").await;
+        assert!(matches!(r, Err(ReadError::Path(PathError::BadRequest))));
+    }
+
+    #[tokio::test]
+    async fn resolve_quiet_hides_what_is_refused_or_missing() {
+        let tmp = tree();
+        symlink(
+            tmp.path().join("private/s.txt"),
+            tmp.path().join("pub/link.txt"),
+        )
+        .unwrap();
+        let s = state(&tmp);
+        assert!(
+            resolve_quiet(&s, &Caller::Anonymous, "/pub/p.txt")
+                .await
+                .is_some()
+        );
+        assert!(
+            resolve_quiet(&s, &Caller::Anonymous, "/pub/missing")
+                .await
+                .is_none()
+        );
+        assert!(
+            resolve_quiet(&s, &Caller::Anonymous, "/private/s.txt")
+                .await
+                .is_none()
+        );
+        assert!(resolve_quiet(&s, &bob(), "/pub/link.txt").await.is_none());
+        assert!(resolve_quiet(&s, &alice(), "/pub/link.txt").await.is_some());
+    }
+
+    #[test]
+    fn can_read_canon_checks_the_real_location() {
+        let tmp = tree();
+        let s = state(&tmp);
+        let canon = |p: &str| fs::canonicalize(tmp.path().join(p)).unwrap();
+        assert!(can_read_canon(&s, &bob(), &canon("pub/p.txt")));
+        assert!(!can_read_canon(&s, &bob(), &canon("private/s.txt")));
+        assert!(can_read_canon(&s, &alice(), &canon("private/s.txt")));
+        // Outside the root: readable, the path as asked has been checked.
+        let other = tempfile::tempdir().unwrap();
+        let outside = fs::canonicalize(other.path()).unwrap();
+        assert!(can_read_canon(&s, &bob(), &outside));
+    }
+
+    #[test]
+    fn child_readable_filters_folders_and_links() {
+        let tmp = tree();
+        let outside = tempfile::tempdir().unwrap();
+        let s = state(&tmp);
+        let root = &s.root;
+        let access = &s.access;
+        let canon = |p: &str| fs::canonicalize(tmp.path().join(p)).unwrap();
+        let bob = bob();
+        let alice = alice();
+        let anon = Caller::Anonymous;
+
+        let at_root = Some(Path::new(""));
+        // A plain file, and a readable child folder.
+        assert!(child_readable(access, &bob, root, at_root, "a.txt", None));
+        assert!(child_readable(access, &bob, root, at_root, "pub", None));
+        // An unreadable child folder.
+        assert!(!child_readable(
+            access, &bob, root, at_root, "private", None
+        ));
+        assert!(!child_readable(
+            access, &anon, root, at_root, "private", None
+        ));
+        assert!(child_readable(
+            access, &alice, root, at_root, "private", None
+        ));
+        // A link to each.
+        let to_pub = canon("pub");
+        let to_private = canon("private");
+        let to_secret = canon("private/s.txt");
+        assert!(child_readable(
+            access,
+            &bob,
+            root,
+            at_root,
+            "l",
+            Some(&to_pub)
+        ));
+        assert!(!child_readable(
+            access,
+            &bob,
+            root,
+            at_root,
+            "l",
+            Some(&to_private)
+        ));
+        assert!(!child_readable(
+            access,
+            &bob,
+            root,
+            at_root,
+            "l",
+            Some(&to_secret)
+        ));
+        assert!(child_readable(
+            access,
+            &alice,
+            root,
+            at_root,
+            "l",
+            Some(&to_secret)
+        ));
+        // A link out of the root.
+        let out = fs::canonicalize(outside.path()).unwrap();
+        assert!(child_readable(access, &bob, root, at_root, "l", Some(&out)));
+        // A folder outside the root: everything is readable.
+        assert!(child_readable(access, &bob, root, None, "private", None));
+        // A folder below the root.
+        let in_pub = Some(Path::new("pub"));
+        assert!(child_readable(access, &bob, root, in_pub, "p.txt", None));
+    }
+
+    #[test]
+    fn child_readable_with_one_rule_is_always_yes() {
+        let tmp = tree();
+        let s = AppState::new(Config::for_root(tmp.path()), None).unwrap();
+        assert_eq!(s.access.rule_count(), 1);
+        let target = fs::canonicalize(tmp.path().join("private")).unwrap();
+        assert!(child_readable(
+            &s.access,
+            &Caller::Anonymous,
+            &s.root,
+            Some(Path::new("")),
+            "private",
+            Some(&target),
+        ));
+    }
+}
