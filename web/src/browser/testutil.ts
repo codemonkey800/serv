@@ -69,7 +69,7 @@ export interface Routes {
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 
-const CODE: Record<number, string> = { 400: 'bad_request', 403: 'forbidden', 404: 'not_found', 500: 'internal' };
+const CODE: Record<number, string> = { 400: 'bad_request', 401: 'unauthorized', 403: 'forbidden', 404: 'not_found', 500: 'internal' };
 
 /** Stubs fetch with the serv routes the browser calls. Returns the mock. */
 export function stubServer(r: Routes) {

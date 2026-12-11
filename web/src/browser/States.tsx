@@ -1,5 +1,8 @@
 import { Show } from '@solidjs/web';
+import { encodePath } from '../api/client';
 import type { ApiError } from '../api/error';
+import { currentInfo } from '../api/info';
+import { signInHref } from '../api/signin';
 import { browseUrl } from '../app/router';
 import { Icon, KindIcon } from '../lib/icons';
 
@@ -77,6 +80,8 @@ export function NotFound(props: { dir: string }) {
 }
 
 export function Forbidden(props: { dir: string }) {
+  // With sign-in on, a 403 is serv's own rules; without, it is the host's file permissions.
+  const rules = () => currentInfo()?.auth === true;
   return (
     <div class="state" data-state="forbidden">
       <div class="artbox bad">
@@ -85,14 +90,60 @@ export function Forbidden(props: { dir: string }) {
       <h2>
         Can't open this folder <span class="code bad">403</span>
       </h2>
-      <p>
-        serv isn't allowed to read <span class="path">{props.dir}</span>. Change the folder's permissions on
-        the host, or start serv with a different root.
-      </p>
+      <Show
+        when={rules()}
+        fallback={
+          <p>
+            serv isn't allowed to read <span class="path">{props.dir}</span>. Change the folder's permissions on
+            the host, or start serv with a different root.
+          </p>
+        }
+      >
+        <p>
+          You don't have access to <span class="path">{props.dir}</span>.
+          <Show when={currentInfo()?.user}>
+            {(name) => (
+              <>
+                {' '}
+                Signed in as <span class="path">{name()}</span>.
+              </>
+            )}
+          </Show>
+        </p>
+      </Show>
       <div class="row-btns">
         <ParentLink dir={props.dir} label="Back to" back />
       </div>
     </div>
+  );
+}
+
+/** A listing that failed with 401: the folder needs a sign-in. Without a sign-in URL it is a plain failure. */
+export function Unauthorized(props: { dir: string; error: ApiError; onRetry: () => void }) {
+  return (
+    <Show when={currentInfo()} fallback={<Loading />}>
+      {(i) => (
+        <Show when={i().signIn} fallback={<Failed dir={props.dir} error={props.error} onRetry={props.onRetry} />}>
+          {(signIn) => (
+            <div class="state" data-state="sign-in">
+              <div class="artbox">
+                <Icon name="lock" />
+              </div>
+              <h2>Sign in to open this folder</h2>
+              <p>
+                <span class="path">{props.dir}</span> is private. Sign in to see what is in it.
+              </p>
+              <div class="row-btns">
+                <a class="btn pri" href={signInHref(signIn(), encodePath(props.dir))}>
+                  Sign in
+                </a>
+                <ParentLink dir={props.dir} label="Back to" back />
+              </div>
+            </div>
+          )}
+        </Show>
+      )}
+    </Show>
   );
 }
 
