@@ -83,6 +83,8 @@ describe('info()', () => {
     writable: true,
     can: ['read', 'upload', 'mkdir', 'rename', 'delete'],
     auth: false,
+    user: null,
+    signIn: null,
     tls: false,
     liveReload: false,
     thumbs: true,

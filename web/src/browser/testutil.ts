@@ -16,6 +16,8 @@ export const INFO: Info = {
   writable: false,
   can: ['read'],
   auth: false,
+  user: null,
+  signIn: null,
   tls: false,
   liveReload: false,
   thumbs: true,

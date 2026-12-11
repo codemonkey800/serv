@@ -1,5 +1,6 @@
 import { For, Show } from '@solidjs/web';
 import { createEffect, createSignal } from 'solid-js';
+import { UI_HEADERS } from '../../api/client';
 import Fallback from '../fallback';
 import type { ViewerProps } from '../types';
 import { baseName, fontFormat, readFontInfo, type FontInfo } from './info';
@@ -80,7 +81,7 @@ export default function FontViewer(props: ViewerProps) {
       const ac = new AbortController();
       // The same bytes, read for the name table. Its status also explains a failed load, since
       // browsers report a bad download and an undecodable file alike as a network error.
-      const status = fetch(src, { signal: ac.signal }).then(
+      const status = fetch(src, { signal: ac.signal, headers: UI_HEADERS }).then(
         (r) => {
           if (r.ok)
             void r

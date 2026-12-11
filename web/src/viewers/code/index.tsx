@@ -1,5 +1,6 @@
 import { For, Show } from '@solidjs/web';
 import { createEffect, createMemo, createSignal, onCleanup, onSettled, untrack } from 'solid-js';
+import { UI_HEADERS } from '../../api/client';
 import { isAbort } from '../../api/error';
 import { resolvedTheme } from '../../app/theme';
 import { formatSize } from '../../lib/format';
@@ -69,7 +70,7 @@ async function loadText(src: string, size: number, signal: AbortSignal): Promise
       // The preload failed; fetch it here.
     }
   }
-  const res = await fetch(src, { signal, headers: big ? { Range: `bytes=0-${MAX_BYTES - 1}` } : undefined });
+  const res = await fetch(src, { signal, headers: big ? { ...UI_HEADERS, Range: `bytes=0-${MAX_BYTES - 1}` } : UI_HEADERS });
   if (!res.ok) throw new Error(`status ${res.status}`);
   const { text, capped } = await readCapped(res);
   return { text, truncated: big || capped };

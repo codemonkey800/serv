@@ -40,6 +40,7 @@ export type Op = 'read' | 'upload' | 'mkdir' | 'rename' | 'delete';
 
 export interface Listing {
   path: string;
+  /** The folder above, or `null` when the caller can't go up (the root, or the folder above is closed to them). */
   parent: string | null;
   /** The caller's operations in this folder. */
   can: Op[];
@@ -54,6 +55,10 @@ export interface Info {
   /** The caller's operations at the served root. The UI gates on each Listing's own `can`. */
   can: Op[];
   auth: boolean;
+  /** The signed-in user's name, `null` for an anonymous caller. */
+  user: string | null;
+  /** Where "Sign in" goes, with the path prefix and `?login`, ready for `&next=`. `null` when no user is defined. */
+  signIn: string | null;
   tls: boolean;
   liveReload: boolean;
   thumbs: boolean;
@@ -123,6 +128,7 @@ export type ArchiveFormat = 'zip' | 'tar' | 'tar.gz';
 
 export type ApiErrorCode =
   | 'bad_request'
+  | 'unauthorized'
   | 'forbidden'
   | 'not_found'
   | 'conflict'

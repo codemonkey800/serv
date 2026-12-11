@@ -1,3 +1,4 @@
+import { UI_HEADERS } from '../api/client';
 import type { Entry, EntryKind } from '../api/types';
 
 const TEXT_KINDS: ReadonlySet<EntryKind> = new Set(['markdown', 'code', 'text', 'csv', 'json']);
@@ -19,7 +20,7 @@ export function clearPreloads() {
 function preloadText(url: string): Promise<void> {
   let p = textCache.get(url);
   if (!p) {
-    p = fetch(url).then((r) => {
+    p = fetch(url, { headers: UI_HEADERS }).then((r) => {
       if (!r.ok) throw new Error(`status ${r.status}`);
       return r.text();
     });
