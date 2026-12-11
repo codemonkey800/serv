@@ -25,6 +25,7 @@ use percent_encoding::percent_decode_str;
 use crate::access::{Caller, Op};
 use crate::api::authz::{self, Asker};
 use crate::files::{accepts_html, prefers_json};
+use crate::names::NameFilter;
 use crate::safe_path::{self, Resolved};
 use crate::state::AppState;
 
@@ -92,9 +93,17 @@ fn wants_spa(req: &Request) -> bool {
 }
 
 /// The refusal for a request the caller may not read, so it never reaches the upstream. `None`
-/// when the request may be proxied. A path `asked` rejects (bad or hidden) is proxied as before.
+/// when the request may be proxied. A bad path (`..`) is proxied as before. A path with a hidden
+/// name (`--no-dotfiles`, `--hide`) is checked with the names as asked, so hiding a name never
+/// skips the read check.
 fn refuse_proxy(s: &AppState, asker: &Asker, url_path: &str) -> Option<Response> {
-    let asked = safe_path::asked(url_path, &s.names).ok()?;
+    let asked = match safe_path::asked(url_path, &s.names) {
+        Ok(asked) => asked,
+        Err(safe_path::PathError::NotFound) => {
+            safe_path::asked(url_path, &NameFilter::default()).ok()?
+        }
+        Err(_) => return None,
+    };
     if s.access.can(&asker.caller, &asked, Op::Read) {
         return None;
     }

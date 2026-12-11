@@ -165,3 +165,32 @@ async fn other_methods_are_not_proxied_when_the_path_is_unreadable() {
     assert_eq!(res.status(), 201);
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn a_hidden_name_does_not_skip_the_read_check_before_the_proxy() {
+    let (url, hits) = upstream().await;
+    let srv = closed_root(|c| {
+        c.proxy = Some(url);
+        c.dotfiles = false;
+        c.hide = vec!["*.secret".parse().unwrap()];
+    })
+    .await;
+
+    for path in ["/private/.env", "/private/x.secret", "/private/.git/config"] {
+        let res = get_as(&srv, path, None).await;
+        assert_eq!(res.status(), 401, "{path}");
+        let res = get_as(&srv, path, Some(super::BOB)).await;
+        assert_eq!(res.status(), 403, "{path}");
+        // Other methods take the same route.
+        let res = srv.client.post(srv.at(path)).send().await.expect("POST");
+        assert_eq!(res.status(), 401, "POST {path}");
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    // Readable by the caller: a hidden name is still proxied, as before.
+    let res = get_as(&srv, "/pub/.env", None).await;
+    assert_eq!(res.status(), 201);
+    let res = get_as(&srv, "/private/.env", Some(ALICE)).await;
+    assert_eq!(res.status(), 201);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+}
