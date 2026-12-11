@@ -132,12 +132,13 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::names::NameFilter;
     use crate::safe_path::{PathError, Root};
 
     fn ctx_for(dir: &Path, dotfiles: bool, follow_external: bool) -> Ctx {
         Ctx {
             root: Arc::new(Root::new(dir).unwrap()),
-            dotfiles,
+            names: Arc::new(NameFilter::new(dotfiles, &[]).unwrap()),
             show_dir: true,
             follow_external,
             mimetypes: None,
