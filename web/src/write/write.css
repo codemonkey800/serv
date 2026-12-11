@@ -1,5 +1,7 @@
 /* Write mode, from the approved browser.html mockup: drop overlay, upload queue, dialogs. */
 .wbtns{display:contents}
+/* Between the phone layout and a wide window the actions row has no room for every button. Let it wrap onto a second line instead of running past the edge. */
+@container (min-width:641px){.hdr-top .actions{flex-wrap:wrap;row-gap:var(--s-1)}}
 
 /* drop overlay, portalled into the browser */
 .drop{position:absolute;inset:var(--s-3);z-index:35;border:2px dashed var(--c-accent);border-radius:var(--r-lg);background:var(--c-accent-soft);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:var(--s-2);text-align:center;pointer-events:none}
