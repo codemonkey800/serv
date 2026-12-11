@@ -8,8 +8,8 @@
 //! the `keys!` list in `src/config_file.rs`, named after its field; a test fails when it is
 //! missing. Precedence is flags, then env vars, then the file, then the defaults.
 //!
-//! `-v`, `-h` and `--hash-password` are actions, not settings: they have no variable and no config
-//! key. `--hash-password` returns before the config file is loaded.
+//! `-v`, `-h`, `--hash-password`, `--completions` and `--manpage` are actions, not settings: they
+//! have no variable and no config key. The last three return before the config file is loaded.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -297,6 +297,16 @@ pub struct Cli {
     #[arg(skip)]
     pub file_keys: Vec<&'static str>,
 
+    /// Print a shell completion script to stdout and exit. The `SERV_*` variables are ignored.
+    ///
+    /// SHELL is bash, elvish, fish, powershell or zsh.
+    #[arg(long, value_name = "SHELL")]
+    pub completions: Option<clap_complete::Shell>,
+
+    /// Print the man page (roff) to stdout and exit. The `SERV_*` variables are ignored.
+    #[arg(long)]
+    pub manpage: bool,
+
     /// Print version.
     #[arg(short = 'v', long, action = ArgAction::Version)]
     pub version: Option<bool>,
@@ -338,9 +348,9 @@ impl Cli {
         T: Into<OsString> + Clone,
     {
         let args = join_open_path(args.into_iter().map(Into::into).collect());
-        // `--hash-password` is an action that never reads the environment, so a bad or empty
-        // `SERV_*` variable can't get in its way.
-        let hash_mode = asks_for_hash_password(&args);
+        // An action (`--hash-password`, `--completions`, `--manpage`) never reads the
+        // environment, so a bad or empty `SERV_*` variable can't get in its way.
+        let hash_mode = asks_for_action(&args);
         let mut command = Cli::command();
         if hash_mode {
             command = command.mut_args(|arg| arg.env(Resettable::Reset));
@@ -360,7 +370,7 @@ impl Cli {
         if header_from_env {
             cli.header = split_env_lines(&cli.header);
         }
-        if cli.hash_password.is_some() {
+        if cli.hash_password.is_some() || cli.completions.is_some() || cli.manpage {
             return Ok(cli);
         }
         if let Some(path) = cli.config.clone() {
@@ -377,14 +387,19 @@ impl Cli {
     }
 }
 
-/// Whether `args` (program name first) hold `--hash-password` or `--hash-password=SCHEME` before
-/// any `--`.
-fn asks_for_hash_password(args: &[OsString]) -> bool {
+/// Whether `args` (program name first) hold `--hash-password`, `--completions`, `--manpage` or
+/// the `=VALUE` form of the first two before any `--`.
+fn asks_for_action(args: &[OsString]) -> bool {
     args.iter()
         .skip(1)
         .take_while(|a| *a != "--")
         .filter_map(|a| a.to_str())
-        .any(|a| a == "--hash-password" || a.starts_with("--hash-password="))
+        .any(|a| {
+            a == "--manpage"
+                || ["--hash-password", "--completions"]
+                    .iter()
+                    .any(|f| a == *f || a.strip_prefix(f).is_some_and(|r| r.starts_with('=')))
+        })
 }
 
 /// The ids of the args given as a flag or through their env var. The config file only fills in

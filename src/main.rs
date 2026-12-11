@@ -16,6 +16,20 @@ async fn main() {
         }
         return;
     }
+    if let Some(shell) = cli.completions {
+        if let Err(e) = serv::generate::completions(shell) {
+            eprintln!("serv: {e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if cli.manpage {
+        if let Err(e) = serv::generate::manpage() {
+            eprintln!("serv: {e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("serv=info")),
