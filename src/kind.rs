@@ -95,7 +95,9 @@ pub fn classify(name: &str, is_dir: bool) -> Kind {
 
 /// The text of the browser's Kind column: `JPEG image`, `MP3 audio`, `PDF document`, `Folder`.
 /// A port of `kindLabel` in `web/src/browser/order.ts`, so `--sort kind` orders the plain
-/// listings the way the browser orders the Kind column. Keep the two in step.
+/// listings the way the browser orders the Kind column, except for some labels with symbols
+/// or accented letters (the server compares lowercased code points, the browser uses
+/// `Intl.Collator`). Keep the two in step.
 pub fn label(name: &str, kind: Kind) -> String {
     let fixed = match kind {
         Kind::Directory => Some("Folder"),
