@@ -4,6 +4,7 @@
 - [mockups/viewers.html](mockups/viewers.html): shared viewer chrome on image, video, audio, PDF, Markdown, code, CSV, JSON, archive, font and unsupported-format viewers, plus slideshow, speed menu, raw Markdown, filtered CSV and collapsed JSON states, each in light and dark, with mobile frames.
 - The link mark on a symlink row (icon plus target) has no mockup. It reuses the list's muted mono text, and the sprite carries only its `i-link` icon.
 - The README panel below the listing has no mockup. It is composed from the Markdown viewer's prose (`viewers.html`) and the list's header row (`browser.html`).
+- The upload menu on touch devices (Choose files, Take photo, Record video) has no mockup. It reuses the header popover's `.menu` and `.mi`, opens above the FAB on mobile, and the sprite carries only the `i-camera` icon it adds.
 
 Both files are static and script-free (no `<script>`, no `on*=` handlers), so they render in the review tool's sandboxed iframe. Light and dark sit side by side in `[data-theme]` containers.
 

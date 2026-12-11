@@ -67,6 +67,12 @@
 .browser .ren{display:flex;min-width:0}
 .browser .ren .inp{height:30px;padding:0 8px;font-size:var(--fs-md)}
 
+/* upload menu on touch devices: opens below the header button, or above the FAB */
+.upfab{display:contents}
+.upfab .menu{display:none;position:absolute;left:auto;right:var(--s-4);top:auto;bottom:calc(var(--s-4) + 56px + var(--s-2));margin:0;min-width:220px}
+.upmenu .mi{height:var(--hit)}
+.upmenu .i{width:16px;height:16px;color:var(--c-text-2)}
+
 /* row context menu */
 .wmenu{position:fixed;right:auto;z-index:45}
 .wmenu .i{width:16px;height:16px;color:var(--c-text-2)}
@@ -75,4 +81,5 @@
   .queue{left:var(--s-3);right:var(--s-3);bottom:var(--s-3);width:auto}
   .drop{inset:var(--s-2)}
   .fab{display:grid}
+  .upfab .menu{display:block}
 }

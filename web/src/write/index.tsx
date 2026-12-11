@@ -1,11 +1,11 @@
-// Write mode: drag-and-drop and picker uploads, new folder, rename and delete. Mounted only when
+// Write mode: drag-and-drop, picker and camera uploads, new folder, rename and delete. Mounted only when
 // the server has a write operation on; each action also needs its operation in the folder's `can`. It plugs into the browser through its hooks.
 import { Portal, Show } from '@solidjs/web';
 import type { JSX } from '@solidjs/web';
 import { createEffect, createMemo, createSignal, onCleanup, onSettled, untrack } from 'solid-js';
 import { invalidate } from '../api/cache';
 import { currentInfo } from '../api/info';
-import type { Entry } from '../api/types';
+import type { Entry, OnConflict } from '../api/types';
 import { browseUrl, mode, navigate, viewUrl } from '../app/router';
 import { browserHandle, setRowSlot, type BrowserHandle } from '../browser/hooks';
 import { Icon } from '../lib/icons';
@@ -16,6 +16,7 @@ import { filesFromDrop, filesFromInput, type PickedFile } from './drop';
 import { nameError, stemLength, touchedDirs } from './names';
 import { createFolder, deleteEntry, renameEntry } from './ops';
 import { QueuePanel } from './Queue';
+import { UploadButton } from './UploadButton';
 import { UploadQueue, type Sender, type UploadItem } from './uploads';
 import './write.css';
 
@@ -46,6 +47,7 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
   const [drag, setDrag] = createSignal<{ count: number } | null>(null, { ownedWrite: true });
   const [showQueue, setShowQueue] = createSignal(false, { ownedWrite: true });
   let picker: HTMLInputElement | undefined;
+  let camera: HTMLInputElement | undefined;
   const browsing = () => mode() === 'browse';
   // What the current folder allows. A hidden button is a courtesy: the server decides.
   const canUpload = () => h.can().includes('upload');
@@ -92,10 +94,10 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
   // Callers check `canUpload` when the files are picked or dropped. The folder and whether it
   // allows overwriting are fixed then too, since a drop is read asynchronously and the user may
   // have navigated away by the time it finishes.
-  const enqueue = (files: PickedFile[], dir = h.dir(), canOverwrite = canDelete()) => {
+  const enqueue = (files: PickedFile[], dir = h.dir(), canOverwrite = canDelete(), onConflict: OnConflict = 'fail') => {
     if (!files.length) return;
     batchErrors.clear();
-    queue.add(files, dir, canOverwrite);
+    queue.add(files, dir, canOverwrite, onConflict);
     setShowQueue(true);
   };
   const conflict = createMemo(() => (queue.version(), queue.conflict));
@@ -103,6 +105,12 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
 
   // ---- actions ----
   const siblings = () => h.entries().map((e) => e.name);
+  // One hidden input serves both capture entries: set what it accepts just before opening it.
+  const takeCapture = (accept: string) => {
+    if (!camera) return;
+    camera.accept = accept;
+    camera.click();
+  };
   const openMkdir = () => browsing() && canMkdir() && setDialog({ type: 'mkdir' });
   const startRename = (e: Entry | undefined) => {
     if (!e || !browsing() || !canRename()) return;
@@ -229,10 +237,7 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
         </button>
       </Show>
       <Show when={canUpload()}>
-        <button class="btn pri hide-sm" onClick={() => picker?.click()} title="Upload files">
-          <Icon name="upload" />
-          Upload
-        </button>
+        <UploadButton variant="bar" dir={h.dir()} onFiles={() => picker?.click()} onCamera={takeCapture} />
       </Show>
     </span>
   );
@@ -252,6 +257,20 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
             el.value = '';
           }}
         />
+        <input
+          type="file"
+          accept="image/*"
+          capture="environment"
+          hidden
+          data-camera-input
+          ref={(el: HTMLInputElement) => (camera = el)}
+          onChange={(e: Event) => {
+            const el = e.currentTarget as HTMLInputElement;
+            // A capture is always a new file, and iOS names every photo `image.jpg`: keep both.
+            enqueue(filesFromInput(el.files), h.dir(), canDelete(), 'rename');
+            el.value = '';
+          }}
+        />
       </Show>
       <Show when={browsing() && (canUpload() || canMkdir())}>
         <Show when={actionsMount()} fallback={buttons()}>
@@ -260,9 +279,7 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
       </Show>
       <Show when={browsing() && canUpload()}>
         <Portal mount={h.root}>
-          <button class="fab" aria-label="Upload" onClick={() => picker?.click()}>
-            <Icon name="upload" />
-          </button>
+          <UploadButton variant="fab" dir={h.dir()} onFiles={() => picker?.click()} onCamera={takeCapture} />
         </Portal>
       </Show>
       <Show when={drag()}>

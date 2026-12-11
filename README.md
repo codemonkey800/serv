@@ -243,6 +243,8 @@ Press `/` or `Cmd+K` anywhere to open fuzzy search. Search the current folder or
 
 `--write` turns the browser into a simple file manager. You can drag and drop files or pick them to upload, create folders, rename, and delete. Uploads show live progress, speed and time left, and you can cancel them.
 
+On a phone or tablet, Upload also offers **Take photo** and **Record video**. Each opens the camera and uploads the shot into the folder you're in. It needs only `--allow-upload`, and a shot whose name is taken is kept under a numbered name instead of replacing the old one. Scan the QR code in the startup banner to open the server on your phone.
+
 ![Upload queue showing four files in progress](docs/images/write-upload.png)
 
 To allow only some of that, use `--allow-upload`, `--allow-mkdir`, `--allow-rename` and `--allow-delete` instead. `--write` is all four. For an upload-only drop box:
