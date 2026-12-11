@@ -1,6 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
+use serv::access::Op;
 use serv::banner::{Urls, primary_url, qr_code, render, urls, urls_for};
 use serv::bind::BindAddr;
 use serv::config::Config;
@@ -149,6 +150,89 @@ fn render_names_the_write_operations_that_are_on() {
         out.contains("Write mode is ON") && !out.contains("No auth"),
         "{out}"
     );
+}
+
+#[test]
+fn render_names_the_folders_the_write_switches_cover() {
+    let urls = urls_for(&cfg(), 8080, &[]);
+    let banner = |c: &Config| render(c, Path::new("/r"), &urls, false);
+
+    // A folder alone: its line and the no-auth line, not the plain line.
+    let mut c = cfg();
+    c.allow_dirs = vec![(Op::Upload, "inbox".into())];
+    let out = banner(&c);
+    assert!(
+        out.contains("  ! Write mode is ON in /inbox: visitors can upload.\n"),
+        "{out}"
+    );
+    assert!(!out.contains("Write mode is ON:"), "{out}");
+    assert!(out.contains("No auth is set"), "{out}");
+
+    // A bare flag plus a folder prints both.
+    c.allow_delete = true;
+    let out = banner(&c);
+    assert!(
+        out.contains("  ! Write mode is ON: visitors can delete.\n"),
+        "{out}"
+    );
+    // The folder line counts the bare flags too.
+    assert!(
+        out.contains("  ! Write mode is ON in /inbox: visitors can upload and delete.\n"),
+        "{out}"
+    );
+
+    // Two operations on one folder share a line; two folders get a line each.
+    c.allow_delete = false;
+    c.allow_dirs = vec![
+        (Op::Upload, "/b/".into()),
+        (Op::Mkdir, "a".into()),
+        (Op::Delete, "./b".into()),
+    ];
+    let out = banner(&c);
+    let a = out
+        .find("ON in /a: visitors can create folders.\n")
+        .expect(&out);
+    let b = out
+        .find("ON in /b: visitors can upload and delete.\n")
+        .expect(&out);
+    assert!(a < b, "{out}");
+    assert_eq!(out.matches("Write mode is ON in").count(), 2, "{out}");
+
+    // A folder inside another one also has the rule above it.
+    c.allow_dirs = vec![(Op::Upload, "a".into()), (Op::Delete, "a/b".into())];
+    let out = banner(&c);
+    assert!(out.contains("ON in /a: visitors can upload.\n"), "{out}");
+    assert!(
+        out.contains("ON in /a/b: visitors can upload and delete.\n"),
+        "{out}"
+    );
+
+    // A rule for the whole share (`.` or `/`) is the plain line, not a folder line.
+    for dir in [".", "/", "./"] {
+        let mut c = cfg();
+        c.allow_dirs = vec![(Op::Upload, dir.into())];
+        let out = banner(&c);
+        assert!(
+            out.contains("  ! Write mode is ON: visitors can upload.\n"),
+            "{dir}: {out}"
+        );
+        assert!(!out.contains("Write mode is ON in"), "{dir}: {out}");
+        assert!(out.contains("No auth is set"), "{dir}: {out}");
+    }
+
+    // A folder rule the bare flags already cover adds no line.
+    let mut covered = cfg();
+    covered.write = true;
+    covered.allow_dirs = vec![(Op::Upload, "inbox".into())];
+    let out = banner(&covered);
+    assert!(!out.contains("Write mode is ON in"), "{out}");
+
+    // A login removes the no-auth line and keeps the folder line.
+    c.username = Some("u".into());
+    c.password = Some("p".into());
+    let out = banner(&c);
+    assert!(out.contains("Write mode is ON in /a"), "{out}");
+    assert!(!out.contains("No auth"), "{out}");
 }
 
 #[test]

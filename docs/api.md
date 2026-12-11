@@ -74,8 +74,12 @@ field is listed here. All internal routes live under `/__serv/`; every other pat
 ```
 
 `parent` is `null` at the root. `can` lists the operations the caller has in this folder, in the
-order `read`, `upload`, `mkdir`, `rename`, `delete`. `writable` is true when `can` holds any write
-operation.
+order `read`, `upload`, `mkdir`, `rename`, `delete`. It is per folder: with `--allow-upload=inbox`,
+`/inbox/` and the folders under it list `upload` and every other folder does not. It is what both
+[write path checks](#folder-limits) allow, so it is what a write to that folder can do: a symlink
+that leads to a folder with fewer operations lists only what both ends allow. `writable` is true
+when `can` holds any write operation. A folder outside the served folder, reached through a link with
+`--follow-external-symlinks`, lists only `read`: writes never go there.
 
 ### Error
 
@@ -87,7 +91,7 @@ operation.
 | ----------------- | ------ | ----------------------------------------------- |
 | `bad_request`     | 400    | malformed path or parameter (405 for a method, 416 for an unsatisfiable `Range`) |
 | `unauthorized`    | 401    | basic auth missing or wrong                     |
-| `forbidden`       | 403    | the path is outside what serv may serve, or the operation isn't allowed (`--allow-*`) |
+| `forbidden`       | 403    | the path is outside what serv may serve, the operation isn't allowed (`--allow-*`), the operation isn't allowed in that folder, or the folder is pinned |
 | `not_found`       | 404    | nothing there                                   |
 | `conflict`        | 409    | the target exists, or a folder isn't empty      |
 | `too_large`       | 413    | the upload exceeds `--max-upload`, or a subtitle file is over 32 MiB |
@@ -133,7 +137,7 @@ method returns 405 with code `bad_request`.
 - **info**: `rootName` is the root folder's name, or its full path when it has none. `auth` is true when at least one user is defined.
   `file` is `null` when serving a folder. When serving a single file it is that file's Entry, with `path` set to `/<name>`, and `rootName` is the served name (the link's name for a symlink).
   `thumbs` is false with `--no-thumbs`. `readme` is false with `--no-readme`. `ffmpeg` is true when ffmpeg was found on PATH.
-  `writable` is true when the caller holds any write operation. `can` lists the caller's operations at the root, in the same
+  `writable` is true when the caller holds a write operation in any folder, even when `can` has none, so the UI loads its write layer when only a subfolder is writable. `can` lists the caller's operations at the root, in the same
   order as a Listing's `can`; each Listing's `can` gives them per folder.
   `lanUrls` is the list the banner prints: IPv4 URLs first, then IPv6 ones when serv listens on IPv6. A Unix socket adds no URL, so the list is empty when serv listens only on sockets. `maxUpload` is in bytes, or `null` when unlimited.
   There is no README route. The UI picks the README from the `Listing` entries (so hidden-file and symlink rules apply) and fetches it as a raw file.
@@ -243,9 +247,10 @@ curl 'http://127.0.0.1:8080/photos/?simple'
 The `/__serv/api/fs/*` routes check these guards in order. Each failure is 403
 `write_disabled`, except step 2:
 
-1. A write operation must be on: `--write` or an `--allow-*` flag.
-2. The route's own operation must be allowed (`upload`, `mkdir`, `rename` or `delete`; `move`
-   needs `rename`), else 403 `forbidden`. The check runs before the body is read.
+1. A write operation must be on somewhere: `--write`, or an `--allow-*` flag with or without a folder.
+2. The caller must hold the route's own operation (`upload`, `mkdir`, `rename` or `delete`; `move`
+   needs `rename`) in some folder, else 403 `forbidden`. The check runs before the body is read.
+   Which folder is checked next, under [Folder limits](#folder-limits).
 3. The header `X-Serv-Write: 1` must be present.
 4. An `Origin` header, when sent, must match the request's host: scheme defaults aside,
    the same host and port as `Host` (or the URI authority on HTTP/2). No `Origin` passes.
@@ -256,8 +261,9 @@ The `/__serv/api/fs/*` routes check these guards in order. Each failure is 403
 
 They never get CORS headers, even with `--cors`.
 
-At startup, `--write` or any `--allow-*` flag on a non-loopback address (a Unix socket counts as local) refuses to run without a login (`--auth`, or
-`--username` and `--password`), unless `--unsafe-open-write` is given.
+At startup, `--write` or any `--allow-*` flag, with or without a folder, on a non-loopback address
+(a Unix socket counts as local) refuses to run without a login (`--auth`, or `--username` and
+`--password`), unless `--unsafe-open-write` is given.
 
 - **upload**: `path` defaults to `/` and must be a folder. `name` is required and may hold
   `/`, which creates the missing folders. The body streams to a temp file that is moved into
@@ -320,11 +326,50 @@ At startup, `--write` or any `--allow-*` flag on a non-loopback address (a Unix 
     `--follow-external-symlinks`.
   - It respects `--no-dotfiles` and `--hide`: a hidden source, or a `dest` that is hidden or
     under a hidden folder, gives 404, as for the other writes.
-  - `move` needs `rename`. `can` has no `move`: it follows `rename`.
+  - `move` needs `rename`, in the folder the entry leaves and in `dest`, each as asked and at its
+    real location (see [Folder limits](#folder-limits)). `can` has no `move`: it follows `rename`.
 - **delete**: permanent; there is no trash. `recursive` defaults to false, and a non-empty
   folder without it gives 409. A symlink loses only the link. A recursive delete of a visible folder also removes the hidden names inside it, while a plain delete of a folder that holds only hidden names gives 409 (`the folder isn't empty; pass recursive`).
 - The root can't be renamed, moved or deleted (400). With `--no-dotfiles`, new dotfile names give
   403 `forbidden`, and with `--hide`, so do new names that match a pattern (`the name matches a --hide pattern`). Renaming, moving or deleting an existing hidden entry, or writing under a hidden folder, gives 404. JSON bodies are limited to 64 KiB; a bigger or malformed one gives 400.
+
+#### Folder limits
+
+`--allow-upload=inbox` and the three other switches with a folder give each folder its own set of
+operations. The closest rule wins: a write in `/inbox/a/` follows the rule for `/inbox`, and one in
+`/other/` follows the rule for `/`. After guards 1 to 5 each route checks the folder it acts in
+twice, and both must allow the operation:
+
+- **As asked**: the folder named by the request, before the disk is touched.
+- **Real location**: the folder the request resolves to, after symlinks. This stops a link inside
+  an allowed folder from reaching a folder that isn't allowed, and a link outside it from reaching
+  in. A folder that doesn't exist yet is checked at its deepest existing ancestor.
+
+What each route needs:
+
+| Route | Operation, in which folder | Also |
+| ----- | -------------------------- | ---- |
+| `upload` | `upload` in the target folder: `path` plus the folders in `name` | `mkdir` in the parent of each new folder. `onConflict=overwrite` acts as `fail` unless `delete` holds in the target folder. `rename` needs nothing more. All of it is checked before the body is read |
+| `mkdir` | `mkdir` in the folder `path` | |
+| `rename` | `rename` in the folder that holds the entry | The pinned check below |
+| `move` | `rename` in the folder that holds the entry and in the folder `dest` | The pinned check below. Both folders are checked as asked and at their real location, so a limit can't be dodged by moving in or out |
+| `delete` | `delete` in the folder that holds the entry | The pinned check below |
+
+A refusal is 403 `forbidden` with the message `{op} is not allowed in {folder}`, for example
+`upload is not allowed in /`. The folder is the one named in the request, root-relative and ending
+in `/`, never its real location, so a symlink's target is not revealed. The refusal comes before
+the body is read, and nothing is created or changed.
+
+A symlink is the entry itself for `rename`, `move` and `delete`: they act on the link and are judged by the
+folder that holds it, never by its target. The target is unchanged.
+
+**Pinned folders.** A folder with a rule of its own, or one that holds such a rule below it, can't be
+renamed, moved or deleted, by any caller: with `--allow-upload=a/b`, neither `/a` nor `/a/b` can be
+renamed, moved or deleted, not even with `recursive`. Doing so would change which folder the rule covers. The answer
+is 403 `forbidden`: `this folder has its own access rule, or holds one, so it can't be renamed or
+deleted`. Files and other folders inside are not pinned. A symlink to a pinned folder is not pinned.
+The folder is recognized by what is on disk, not by the name in the request: on a case-insensitive
+filesystem `/INBOX` is the pinned folder `inbox` too.
 
 ## WebDAV
 

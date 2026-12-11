@@ -31,6 +31,68 @@ impl Root {
             .then(|| served_name(path, &canon));
         Ok(Root { canon, file })
     }
+
+    /// `canon` as a path below the root (empty for the root itself), or `None` when it lies
+    /// outside. `canon` must already be canonical.
+    pub fn rel_of<'a>(&self, canon: &'a Path) -> Option<&'a Path> {
+        canon.strip_prefix(&self.canon).ok()
+    }
+}
+
+/// Why a folder named by `--allow-*=DIR` can't hold a rule.
+#[derive(Debug, thiserror::Error)]
+pub enum RuleFolderError {
+    #[error(
+        "the folder {0} does not exist: a folder is relative to the served folder, so \
+         {1} was looked up"
+    )]
+    Missing(String, String),
+    #[error("{0} is not a folder")]
+    NotFolder(String),
+    #[error("the folder {0} goes through a symlink; name the real folder instead")]
+    Symlink(String),
+    #[error("the folder {0} is outside the served folder")]
+    Outside(String),
+    #[error("cannot read the folder {0}: {1}")]
+    Io(String, io::Error),
+}
+
+/// Checks a folder named for a rule and returns its canonical root-relative path (D8).
+///
+/// `rel` is already parsed (no `..`). Each component below the root is read with
+/// `symlink_metadata`: it must exist, must not be a symlink, and the last one must be a folder.
+/// Only the components below the root are checked, not the root's own path.
+pub fn rule_folder(root: &Root, rel: &Path) -> Result<PathBuf, RuleFolderError> {
+    let shown = if rel.as_os_str().is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", rel.display())
+    };
+    let mut cur = root.canon.clone();
+    for part in rel.components() {
+        cur.push(part);
+        let meta = match fs::symlink_metadata(&cur) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(RuleFolderError::Missing(
+                    shown,
+                    root.canon.join(rel).display().to_string(),
+                ));
+            }
+            Err(e) => return Err(RuleFolderError::Io(shown, e)),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(RuleFolderError::Symlink(shown));
+        }
+    }
+    let meta = fs::metadata(&cur).map_err(|e| RuleFolderError::Io(shown.clone(), e))?;
+    if !meta.is_dir() {
+        return Err(RuleFolderError::NotFolder(shown));
+    }
+    let canon = fs::canonicalize(&cur).map_err(|e| RuleFolderError::Io(shown.clone(), e))?;
+    root.rel_of(&canon)
+        .map(Path::to_path_buf)
+        .ok_or(RuleFolderError::Outside(shown))
 }
 
 /// The name a single served file answers to: the last component of the path as given (so a
@@ -154,6 +216,57 @@ pub fn resolve(root: &Root, url_path: &str, opts: &ResolveOpts) -> Result<Resolv
         meta,
         is_symlink,
     })
+}
+
+/// The decoded, checked segments of a request path as a root-relative path (the root is the
+/// empty path), with no disk access. This is the folder as asked, before any link is followed.
+pub fn asked(url_path: &str, names: &NameFilter) -> Result<PathBuf, PathError> {
+    let (segs, _) = segments(url_path, names)?;
+    Ok(segs.iter().collect())
+}
+
+/// Checks every `/`-separated name of an upload's `name` (already decoded), with no disk access.
+pub fn validate_rel_name(rel_name: &str) -> Result<(), PathError> {
+    for n in rel_name.split('/') {
+        validate_name(n)?;
+        if bad_on_platform(n) {
+            return Err(PathError::BadRequest);
+        }
+    }
+    Ok(())
+}
+
+/// The real, root-relative location of `target`, which may not exist yet: the canonical deepest
+/// existing ancestor plus the names that are missing. `Forbidden` when that ancestor is outside
+/// the root, or when a link on the way can't be resolved.
+pub fn real_of_new(root: &Root, target: &Path) -> Result<PathBuf, PathError> {
+    let mut missing = Vec::new();
+    let mut cur = target;
+    let canon = loop {
+        match fs::canonicalize(cur) {
+            Ok(c) => break c,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // A dangling link is not a missing name: its target is unknown.
+                if fs::symlink_metadata(cur).is_ok() {
+                    return Err(PathError::Forbidden);
+                }
+                match (cur.file_name(), cur.parent()) {
+                    (Some(name), Some(parent)) => {
+                        missing.push(name);
+                        cur = parent;
+                    }
+                    _ => return Err(PathError::Forbidden),
+                }
+            }
+            Err(_) => return Err(PathError::Forbidden),
+        }
+    };
+    let mut real = root
+        .rel_of(&canon)
+        .ok_or(PathError::Forbidden)?
+        .to_path_buf();
+    real.extend(missing.iter().rev());
+    Ok(real)
 }
 
 /// Resolves a request against a root that is one file: only `/` and `/<name>` exist.

@@ -112,6 +112,32 @@ fn write_flags_are_all_named_together() {
 }
 
 #[test]
+fn write_flags_with_a_folder_are_refused_on_a_file() {
+    use serv::access::Op;
+    let (_d, file) = file_root();
+    for (op, flag) in [
+        (Op::Upload, "--allow-upload=inbox"),
+        (Op::Mkdir, "--allow-mkdir=inbox"),
+        (Op::Rename, "--allow-rename=inbox"),
+        (Op::Delete, "--allow-delete=inbox"),
+    ] {
+        let mut c = Config::for_root(&file);
+        c.allow_dirs = vec![(op, "inbox".into())];
+        let msg = err_of(&c);
+        assert!(msg.contains(flag), "{flag}: {msg}");
+        assert!(
+            msg.contains("there is no folder to write to"),
+            "{flag}: {msg}"
+        );
+    }
+    let mut c = Config::for_root(&file);
+    c.allow_upload = true;
+    c.allow_dirs = vec![(Op::Delete, ".".into())];
+    let msg = err_of(&c);
+    assert!(msg.contains("--allow-upload --allow-delete=."), "{msg}");
+}
+
+#[test]
 fn write_is_refused_before_webdav_and_webdav_before_spa() {
     let (_d, file) = file_root();
     let mut c = Config::for_root(&file);

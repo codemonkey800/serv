@@ -57,7 +57,7 @@ src/
   config_file.rs    the TOML config file: a key per flag, and [[user]]
   api/              /__serv/ route table and JSON handlers
   files/            raw file responses: Range, ETag, MIME, precompressed siblings, plain listings
-  access/           users, the caller of a request, and the operations a caller may do
+  access/           users, the caller of a request, the folder rules, and the operations a caller may do in each folder
   prefix.rs         path prefix: parsing, stripping, URL building, mounting
   safe_path.rs      path decoding and root containment
   names.rs          the name filter: `--no-dotfiles` and `--hide` patterns

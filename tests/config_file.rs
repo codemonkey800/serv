@@ -885,3 +885,49 @@ fn an_address_key_clears_address_is_default() {
     let c = load_ok("port = 9000\n", &[], &[]);
     assert!(c.address_is_default);
 }
+
+#[test]
+fn allow_keys_take_a_folder_or_a_boolean() {
+    use serv::access::Op;
+    let c = load_ok("allow-upload = \"inbox\"\n", &[], &[]);
+    assert_eq!(c.allow_dirs, vec![(Op::Upload, "inbox".to_string())]);
+    assert!(!c.allow_upload);
+    let c = load_ok("allow-upload = true\n", &[], &[]);
+    assert!(c.allow_upload && c.allow_dirs.is_empty());
+    let c = load_ok("allow-upload = false\n", &[], &[]);
+    assert!(!c.allow_upload && c.allow_dirs.is_empty());
+}
+
+#[test]
+fn an_allow_folder_is_relative_to_the_served_root_not_the_file() {
+    let (dir, file) = config("path = \"site\"\nallow-upload = \"inbox\"\n");
+    std::fs::create_dir_all(dir.path().join("site/inbox")).unwrap();
+    let c = try_parse_env(&["--config", s(&file)], &[]).unwrap();
+    assert_eq!(c.allow_dirs[0].1, "inbox");
+    c.access().unwrap();
+    // `inbox` beside the file would not do: the rule looks under the served root.
+    let (dir, file) = config("path = \"site\"\nallow-upload = \"other\"\n");
+    std::fs::create_dir_all(dir.path().join("site")).unwrap();
+    std::fs::create_dir_all(dir.path().join("other")).unwrap();
+    let c = try_parse_env(&["--config", s(&file)], &[]).unwrap();
+    assert!(c.access().is_err());
+}
+
+#[test]
+fn a_flag_and_a_variable_each_beat_the_files_folder() {
+    use serv::access::Op;
+    let c = load_ok("allow-upload = \"a\"\n", &["--allow-upload=b"], &[]);
+    assert_eq!(c.allow_dirs, vec![(Op::Upload, "b".to_string())]);
+    let c = load_ok("allow-upload = \"a\"\n", &[], &[("SERV_ALLOW_UPLOAD", "c")]);
+    assert_eq!(c.allow_dirs, vec![(Op::Upload, "c".to_string())]);
+}
+
+#[test]
+fn a_bad_allow_folder_from_the_file_names_the_key_and_the_file() {
+    let (dir, file) = config("allow-upload = \"missing\"\n");
+    let mut c = try_parse_env(&["--config", s(&file), s(dir.path())], &[]).unwrap();
+    c.address = vec![Ipv4Addr::LOCALHOST.into()];
+    let e = c.validate().unwrap_err().to_string();
+    assert!(e.contains("`allow-upload`"), "{e}");
+    assert!(e.contains("serv.toml"), "{e}");
+}

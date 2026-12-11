@@ -8,6 +8,7 @@ use std::path::{Component, Path};
 use percent_encoding::percent_decode_str;
 
 use super::{Ctx, WriteError, WriteResult, locate, sync_dir};
+use crate::access::Op;
 use crate::api::list::Entry;
 use crate::safe_path::{self, PathError};
 
@@ -73,7 +74,12 @@ fn names_a_file(ctx: &Ctx, dest: &str) -> bool {
 /// without following its last component, so a symlink moves as the link itself; `dest` is
 /// resolved with the follow flag off, so it can't lead out of the root.
 pub fn move_entry(ctx: &Ctx, path: &str, dest: &str) -> WriteResult<Entry> {
-    let src = locate(ctx, path)?;
+    // `rename` must hold where the entry is and where it goes, as asked and for real, so a
+    // folder limit can't be dodged by moving. A folder with its own rule stays put.
+    let src = locate(ctx, Op::Rename, path)?;
+    ctx.check_pinned(&src)?;
+    let asked_dest = safe_path::asked(dest, &ctx.names)?;
+    ctx.check_asked(Op::Rename, &asked_dest)?;
     let dir = match safe_path::resolve(&ctx.root, dest, &ctx.opts()) {
         Ok(d) => d,
         // `/file.txt/` is a file named as a folder: the same 400 as `/file.txt`.
@@ -85,6 +91,7 @@ pub fn move_entry(ctx: &Ctx, path: &str, dest: &str) -> WriteResult<Entry> {
     if !dir.is_dir() {
         return Err(WriteError::BadRequest("dest must be a folder"));
     }
+    ctx.check_real(Op::Rename, &asked_dest, &ctx.real_of(&dir)?)?;
     if dest_passes_through(path, dest) {
         return Err(WriteError::BadRequest(THROUGH_ITSELF));
     }
@@ -132,12 +139,15 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::access::{Access, Caller, Ops};
     use crate::names::NameFilter;
     use crate::safe_path::{PathError, Root};
 
     fn ctx_for(dir: &Path, dotfiles: bool, follow_external: bool) -> Ctx {
         Ctx {
             root: Arc::new(Root::new(dir).unwrap()),
+            access: Arc::new(Access::from_flags(Ops::WRITE, &[], false)),
+            caller: Caller::Anonymous,
             names: Arc::new(NameFilter::new(dotfiles, &[]).unwrap()),
             show_dir: true,
             follow_external,

@@ -44,7 +44,7 @@ impl AppState {
         let root = Root::new(&config.root)
             .with_context(|| format!("cannot open {}", config.root.display()))?;
         let users = Arc::new(config.users()?);
-        let access = Arc::new(config.access());
+        let access = Arc::new(config.access()?);
         let names = Arc::new(config.names()?);
         Ok(AppState {
             users,

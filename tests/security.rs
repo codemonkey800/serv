@@ -18,6 +18,7 @@ use common::{TestServer, spawn};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
+use serv::access::Op;
 use serv::config::Config;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zip::write::SimpleFileOptions;
@@ -2450,5 +2451,203 @@ async fn a_single_switch_keeps_every_write_guard() {
         assert!(failures.is_empty(), "{op}: {failures:#?}");
         assert_eq!(snapshot_outside(&fx.outer), before, "{op}: outside changed");
         assert!(fx.root.join("ok.txt").exists(), "{op}: ok.txt moved");
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Folder-limited writes
+// ---------------------------------------------------------------------------------------
+
+const OPS: [(&str, Op); 4] = [
+    ("upload", Op::Upload),
+    ("mkdir", Op::Mkdir),
+    ("rename", Op::Rename),
+    ("delete", Op::Delete),
+];
+
+/// A server where `op` is allowed only under `sub`, with look-alike folders and links around.
+async fn limited_fx(op: Op) -> Fx {
+    let fx = fixture(|c| {
+        std::fs::create_dir_all(c.root.join("sub")).expect("create sub");
+        c.allow_dirs = vec![(op, "sub".to_string())];
+    })
+    .await;
+    for d in ["sub2", "subx", "other"] {
+        write(&fx.root.join(d).join("f.txt"), b"neighbour");
+    }
+    write(&fx.root.join("sub/keep.txt"), b"keep");
+    #[cfg(unix)]
+    {
+        // A link inside `sub` to another folder of the root, one to the outside, and one from
+        // outside `sub` into it.
+        symlink(&fx.root.join("other"), &fx.root.join("sub/out"));
+        symlink(&fx.outer.join("outside"), &fx.root.join("sub/esc"));
+        symlink(&fx.root.join("sub"), &fx.root.join("into"));
+    }
+    fx
+}
+
+/// Sends the request for `op` against `path` (a folder for upload and mkdir, a leaf for
+/// rename and delete). `upload` names the new file.
+async fn write_op(fx: &Fx, op: &str, path: &str, name: &str) -> Raw {
+    match op {
+        "upload" => upload(fx, path, name, true).await,
+        "mkdir" => post_json(fx, "mkdir", &json!({"path": path, "name": name})).await,
+        "rename" => post_json(fx, "rename", &json!({"path": path, "newName": name})).await,
+        _ => post_json(fx, "delete", &json!({"path": path, "recursive": true})).await,
+    }
+}
+
+#[tokio::test]
+async fn folder_limited_writes_stay_inside_their_folder() {
+    for (op, which) in OPS {
+        let fx = limited_fx(which).await;
+        let outer_before = snapshot_outside(&fx.outer);
+        let root_before = snapshot_outside(&fx.root);
+        let mut failures = Vec::new();
+
+        let mut paths = traversal_payloads(&fx.outer);
+        let ways_out = [
+            "/sub/../",
+            "/sub/..",
+            "/sub/%2e%2e/",
+            "/sub/%2e%2e/ok.txt",
+            "/sub%2f..",
+            "/sub%2f../ok.txt",
+            "/sub/%252e%252e/",
+            "/sub/./../",
+            "/sub/./../ok.txt",
+            "/sub2/",
+            "/sub2/f.txt",
+            "/subx",
+            "/subx/",
+            "/subx/f.txt",
+            "/SUB/",
+            "/SUB/keep.txt",
+            "/",
+            "/ok.txt",
+            "/other/f.txt",
+            "/other/",
+        ];
+        paths.extend(ways_out.iter().map(|s| s.to_string()));
+        if cfg!(unix) {
+            // Through links: out of `sub` to a root folder or outside it, and in from outside.
+            let through: &[&str] = if matches!(op, "upload" | "mkdir") {
+                &[
+                    "/sub/out/",
+                    "/sub/esc/",
+                    "/sub/up/",
+                    "/sub/up/outside/",
+                    "/esc_dir/",
+                    "/into/",
+                ]
+            } else {
+                &[
+                    "/sub/out/f.txt",
+                    "/sub/esc/secret.txt",
+                    "/sub/up/sentinel.txt",
+                    "/sub/up/outside",
+                    "/esc_dir/secret.txt",
+                    "/into/keep.txt",
+                    "/into",
+                ]
+            };
+            paths.extend(through.iter().map(|s| s.to_string()));
+        }
+        for p in &paths {
+            let res = write_op(&fx, op, p, "pwn.txt").await;
+            if res.leaks() || !(400..500).contains(&res.status) {
+                failures.push(format!("{op} path={p}: status {}", res.status));
+            }
+        }
+
+        if op == "upload" {
+            let mut names = vec!["../x", "/abs", "sub/../../x", "../sub/x", "../sub2/x"];
+            if cfg!(unix) {
+                names.extend(["out/x", "esc/x", "up/outside/x"]);
+            }
+            for base in ["/", "/sub/"] {
+                for n in &names {
+                    let res = upload(&fx, base, n, true).await;
+                    if res.leaks() || !(400..500).contains(&res.status) {
+                        failures.push(format!("upload base={base} name={n}: {}", res.status));
+                    }
+                }
+            }
+        }
+
+        assert!(failures.is_empty(), "{op}: {failures:#?}");
+        assert_eq!(snapshot_outside(&fx.outer), outer_before, "{op}: outside");
+        assert_eq!(snapshot_outside(&fx.root), root_before, "{op}: root");
+    }
+}
+
+#[tokio::test]
+async fn folder_limited_writes_refuse_rebindable_hosts() {
+    for (op, which) in OPS {
+        let fx = limited_fx(which).await;
+        let root_before = snapshot_outside(&fx.root);
+        let h = host(&fx);
+        let port = h.rsplit(':').next().unwrap().to_string();
+        let (method, target, body): (&str, &str, &[u8]) = match op {
+            "upload" => (
+                "PUT",
+                "/__serv/api/fs/upload?path=/sub/&name=made.txt",
+                b"PWNED",
+            ),
+            "mkdir" => (
+                "POST",
+                "/__serv/api/fs/mkdir",
+                br#"{"path":"/sub","name":"made"}"#,
+            ),
+            "rename" => (
+                "POST",
+                "/__serv/api/fs/rename",
+                br#"{"path":"/sub/keep.txt","newName":"made"}"#,
+            ),
+            _ => (
+                "POST",
+                "/__serv/api/fs/delete",
+                br#"{"path":"/sub/keep.txt"}"#,
+            ),
+        };
+        let req = format!(
+            "{method} {target} HTTP/1.1\r\nHost: evil.example:{port}\r\nConnection: close\r\n\
+             X-Serv-Write: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let mut bytes = req.into_bytes();
+        bytes.extend_from_slice(body);
+        let res = raw_bytes(&h, &bytes).await;
+        assert_eq!(res.status, 403, "{op}: {}", res.head);
+        assert!(contains(&res.body, b"write_disabled"), "{op}");
+        assert_eq!(
+            snapshot_outside(&fx.root),
+            root_before,
+            "{op}: root changed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn pinned_folders_cannot_be_renamed_or_deleted() {
+    for (op, which) in OPS {
+        let fx = fixture(|c| {
+            std::fs::create_dir_all(c.root.join("sub/deep")).expect("create deep");
+            c.write = true;
+            c.allow_dirs = vec![(which, "sub/deep".to_string())];
+        })
+        .await;
+        let outer_before = snapshot_outside(&fx.outer);
+        let root_before = snapshot_outside(&fx.root);
+        for p in ["/sub/deep", "/sub/deep/", "/sub"] {
+            for action in ["rename", "delete"] {
+                let res = write_op(&fx, action, p, "moved").await;
+                assert_eq!(res.status, 403, "{op}: {action} {p}: {}", res.head);
+            }
+        }
+        assert_eq!(snapshot_outside(&fx.outer), outer_before, "{op}: outside");
+        assert_eq!(snapshot_outside(&fx.root), root_before, "{op}: root");
+        assert!(fx.root.join("sub/deep").is_dir());
     }
 }

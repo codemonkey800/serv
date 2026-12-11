@@ -5,13 +5,14 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
-use crate::access::{Access, Op, Ops, Password, User, Users, check_name};
+use crate::access::{Access, Op, Ops, Password, User, Users, check_name, parse_dir};
 use crate::bind::{self, BindAddr};
 use crate::cli::Cli;
 use crate::names::{Excluded, NameFilter, Pattern};
 use crate::prefix::PathPrefix;
+use crate::safe_path::{Root, rule_folder};
 
 pub const DEFAULT_ROBOTS: &str = "User-agent: *\nDisallow: /";
 
@@ -99,14 +100,20 @@ pub struct Config {
     pub mimetypes: Option<PathBuf>,
     pub live_reload: bool,
     pub write: bool,
-    /// `--allow-upload`: allow uploading new files.
+    /// `--allow-upload` with no folder: allow uploading new files everywhere.
     pub allow_upload: bool,
-    /// `--allow-mkdir`: allow creating folders.
+    /// `--allow-mkdir` with no folder: allow creating folders everywhere.
     pub allow_mkdir: bool,
-    /// `--allow-rename`: allow renaming.
+    /// `--allow-rename` with no folder: allow renaming everywhere.
     pub allow_rename: bool,
-    /// `--allow-delete`: allow deleting.
+    /// `--allow-delete` with no folder: allow deleting everywhere.
     pub allow_delete: bool,
+    /// The `--allow-*=DIR` forms, as written: the operation and the folder, relative to the
+    /// served root. `access` checks them against the disk.
+    pub allow_dirs: Vec<(Op, String)>,
+    /// The `--allow-*=WORD` values that read as the bare flag (`true`, `yes`, `1`, ...), as
+    /// written. `access` refuses one that also names a folder in the root.
+    pub allow_words: Vec<(Op, String)>,
     /// `--webdav`: serve the root read-only over WebDAV at `/dav/`.
     pub webdav: bool,
     pub unsafe_open_write: bool,
@@ -151,6 +158,31 @@ impl Config {
         } else {
             bind::normalize(cli.address)
         };
+        let mut allow_bools = [false; 4];
+        let mut allow_dirs = Vec::new();
+        let mut allow_words = Vec::new();
+        for (i, (value, op)) in [
+            (cli.allow_upload, Op::Upload),
+            (cli.allow_mkdir, Op::Mkdir),
+            (cli.allow_rename, Op::Rename),
+            (cli.allow_delete, Op::Delete),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            match value {
+                None => {}
+                Some(v) => match boolish(&v) {
+                    Some(on) => {
+                        allow_bools[i] = on;
+                        if on {
+                            allow_words.push((op, v));
+                        }
+                    }
+                    None => allow_dirs.push((op, v)),
+                },
+            }
+        }
         Config {
             root,
             port: cli.port,
@@ -187,10 +219,12 @@ impl Config {
             mimetypes: cli.mimetypes,
             live_reload: cli.live_reload,
             write: cli.write,
-            allow_upload: cli.allow_upload,
-            allow_mkdir: cli.allow_mkdir,
-            allow_rename: cli.allow_rename,
-            allow_delete: cli.allow_delete,
+            allow_upload: allow_bools[0],
+            allow_mkdir: allow_bools[1],
+            allow_rename: allow_bools[2],
+            allow_delete: allow_bools[3],
+            allow_dirs,
+            allow_words,
             webdav: cli.webdav,
             unsafe_open_write: cli.unsafe_open_write,
             max_upload: cli.max_upload,
@@ -246,6 +280,8 @@ impl Config {
             allow_mkdir: false,
             allow_rename: false,
             allow_delete: false,
+            allow_dirs: Vec::new(),
+            allow_words: Vec::new(),
             webdav: false,
             unsafe_open_write: false,
             max_upload: None,
@@ -279,6 +315,7 @@ impl Config {
             _ => {}
         }
         self.users()?;
+        self.access()?;
         if self.tls {
             for (flag, path) in [("--cert", &self.cert), ("--key", &self.key)] {
                 if !path.is_file() {
@@ -315,7 +352,7 @@ impl Config {
             .filter(|a| !a.is_loopback())
             .map(|a| a.to_string())
             .collect();
-        if self.access().open_write() && !open_addrs.is_empty() && !self.unsafe_open_write {
+        if self.access()?.open_write() && !open_addrs.is_empty() && !self.unsafe_open_write {
             bail!(
                 "{} on {} would let anyone on the network change files. \
                  Add a login with --auth USER:PASS (or --username and --password), \
@@ -337,6 +374,7 @@ impl Config {
             || self.allow_mkdir
             || self.allow_rename
             || self.allow_delete
+            || !self.allow_dirs.is_empty()
         {
             bail!(
                 "{} can't be used when PATH is a file ({root}): there is no folder to write to. \
@@ -431,7 +469,7 @@ impl Config {
     /// file gave it.
     fn named(&self, id: &str, flag: &str) -> String {
         if self.file_keys.contains(&id) {
-            format!("`{id}` in {}", self.config_file_name())
+            format!("`{}` in {}", id.replace('_', "-"), self.config_file_name())
         } else {
             flag.to_string()
         }
@@ -499,16 +537,64 @@ impl Config {
         .fold(Ops::NONE, |ops, (_, op)| ops.with(op))
     }
 
-    /// Who may do what, from the flags: one rule for `/`.
-    pub fn access(&self) -> Access {
-        Access::from_flags(self.write_ops(), self.has_auth())
+    /// Who may do what, from the flags: a rule for `/` and one for each `=DIR` folder.
+    ///
+    /// Each folder is read with [`parse_dir`] and checked on disk with [`rule_folder`], so a
+    /// folder that is missing, not a folder, behind a symlink or outside the root is an error
+    /// that names the flag (or the config file's key) it came from.
+    pub fn access(&self) -> Result<Access> {
+        self.check_boolean_words()?;
+        let mut folders: Vec<(PathBuf, Ops)> = Vec::new();
+        if !self.allow_dirs.is_empty() {
+            let root = Root::new(&self.root)
+                .with_context(|| format!("cannot open root folder {}", self.root.display()))?;
+            for (op, dir) in &self.allow_dirs {
+                let (id, flag) = match op {
+                    Op::Upload => ("allow_upload", "--allow-upload (or SERV_ALLOW_UPLOAD)"),
+                    Op::Mkdir => ("allow_mkdir", "--allow-mkdir (or SERV_ALLOW_MKDIR)"),
+                    Op::Rename => ("allow_rename", "--allow-rename (or SERV_ALLOW_RENAME)"),
+                    Op::Delete => ("allow_delete", "--allow-delete (or SERV_ALLOW_DELETE)"),
+                    Op::Read => continue,
+                };
+                let source = self.named(id, flag);
+                let rel = parse_dir(dir).map_err(|e| anyhow!("{source}: {e}"))?;
+                let folder = rule_folder(&root, &rel).map_err(|e| anyhow!("{source}: {e}"))?;
+                folders.push((folder, Ops::of(*op)));
+            }
+        }
+        Ok(Access::from_flags(
+            self.write_ops(),
+            &folders,
+            self.has_auth(),
+        ))
+    }
+
+    /// Refuses a `--allow-*=WORD` that reads as the bare flag (`true`, `yes`, `1`, ...) while a
+    /// folder of that name exists in the root: it would silently turn the operation on
+    /// everywhere. The message points at `./WORD`, which names the folder.
+    fn check_boolean_words(&self) -> Result<()> {
+        for (op, word) in &self.allow_words {
+            if !self.root.join(word).is_dir() {
+                continue;
+            }
+            let flag = format!("--allow-{op}");
+            let source = self.named(
+                &format!("allow_{op}"),
+                &format!("{flag} (or SERV_ALLOW_{})", op.to_string().to_uppercase()),
+            );
+            bail!(
+                "{source}: {word:?} reads as the bare {flag} (the whole share), but the served \
+                 folder has a folder named {word:?}; write {flag}=./{word} to limit {op} to that folder"
+            );
+        }
+        Ok(())
     }
 
     /// The write flags that were given, for messages: `--write`, or the `--allow-*` flags joined.
     fn write_flags(&self) -> String {
-        let mut flags: Vec<&str> = Vec::new();
+        let mut flags: Vec<String> = Vec::new();
         if self.write {
-            flags.push("--write");
+            flags.push("--write".to_string());
         }
         for (on, name) in [
             (self.allow_upload, "--allow-upload"),
@@ -517,8 +603,11 @@ impl Config {
             (self.allow_delete, "--allow-delete"),
         ] {
             if on {
-                flags.push(name);
+                flags.push(name.to_string());
             }
+        }
+        for (op, dir) in &self.allow_dirs {
+            flags.push(format!("--allow-{op}={dir}"));
         }
         flags.join(" ")
     }
