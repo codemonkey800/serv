@@ -36,6 +36,7 @@ beforeEach(() => {
   syncRoute();
 });
 afterEach(() => {
+  document.title = '';
   setSingleForTest(false);
   vi.unstubAllGlobals();
 });
@@ -105,6 +106,71 @@ describe('App shell', () => {
     stub(true);
     const b = render(() => <App />);
     await vi.waitFor(() => expect(b.container.querySelector('[data-write]')).not.toBeNull());
+  });
+
+  describe('header title', () => {
+    function stubTitle(title?: string, extra: object = {}) {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(
+          async () =>
+            new Response(JSON.stringify({ ...info, can: ['read'], ...(title === undefined ? {} : { title }), ...extra }), {
+              status: 200,
+            }),
+        ),
+      );
+    }
+
+    it('shows serv when info has no title and the document has none', async () => {
+      stubTitle();
+      const { container } = render(() => <App />);
+      await new Promise((r) => setTimeout(r, 0));
+      flush();
+      expect(container.querySelector('.brand')?.textContent).toBe('serv');
+    });
+
+    it('shows the title once info has loaded, with the full text as a tooltip', async () => {
+      stubTitle('Family photos');
+      const { container } = render(() => <App />);
+      await vi.waitFor(() => expect(container.querySelector('.brand')?.textContent).toBe('Family photos'));
+      expect(container.querySelector('.brand span')).toHaveAttribute('title', 'Family photos');
+    });
+
+    it("shows the document's title on the first render, before info resolves", () => {
+      document.title = 'Family photos';
+      vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>(() => {})));
+      const { container } = render(() => <App />);
+      expect(container.querySelector('.brand')?.textContent).toBe('Family photos');
+    });
+
+    it('renders the title as text, never as HTML', async () => {
+      stubTitle('<b>x</b>');
+      const { container } = render(() => <App />);
+      await vi.waitFor(() => expect(container.querySelector('.brand')?.textContent).toBe('<b>x</b>'));
+      expect(container.querySelector('.brand b')).toBeNull();
+    });
+
+    it('shows the title in single-file mode, on the unlinked brand', async () => {
+      setSingleForTest(true);
+      const file = {
+        name: 'r.txt',
+        path: '/r.txt',
+        kind: 'text',
+        mime: 'text/plain',
+        size: 10,
+        mtime: 0,
+        isDir: false,
+        isSymlink: false,
+        hidden: false,
+      };
+      stubTitle('Family photos', { rootName: 'r.txt', file });
+      history.replaceState(null, '', '/r.txt?view');
+      syncRoute();
+      flush();
+      const { container } = render(() => <App />);
+      await vi.waitFor(() => expect(container.querySelector('.brand')?.textContent).toBe('Family photos'));
+      expect(container.querySelector('a.brand')).toBeNull();
+    });
   });
 });
 
