@@ -120,6 +120,15 @@ pub struct Cli {
     #[arg(long, env = "SERV_LOG_IP")]
     pub log_ip: bool,
 
+    /// Request log format: default, common, combined, json, off, or a template with $variables
+    /// such as `$remote_addr $request_method $uri $status`. Empty or off turns the log off.
+    #[arg(long, value_name = "FORMAT", env = "SERV_LOG_FORMAT")]
+    pub log_format: Option<String>,
+
+    /// Write the request log to this file instead of stdout. Lines are appended.
+    #[arg(long, value_name = "FILE", env = "SERV_LOG_FILE")]
+    pub log_file: Option<PathBuf>,
+
     /// Proxy requests that resolve to nothing to this URL.
     #[arg(short = 'P', long, value_name = "URL", env = "SERV_PROXY")]
     pub proxy: Option<String>,

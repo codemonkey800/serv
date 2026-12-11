@@ -5,6 +5,7 @@ use std::sync::{Mutex, MutexGuard};
 use serv::access::Scheme;
 use serv::cli::Cli;
 use serv::config::{Config, DEFAULT_ROBOTS, default_root_in, parse_size};
+use serv::layers::log::LogFormat;
 
 /// Clap reads SERV_* env vars, so every parse holds this lock and env changes happen under it.
 static ENV: Mutex<()> = Mutex::new(());
@@ -77,6 +78,8 @@ fn defaults() {
     assert_eq!(c.open, None);
     assert_eq!(c.cache, None);
     assert!(!c.utc && !c.log_ip);
+    assert_eq!(c.log_format, None);
+    assert_eq!(c.log_file, None);
     assert_eq!(c.proxy, None);
     assert_eq!(c.spa, None);
     assert_eq!(c.username, None);
@@ -870,6 +873,143 @@ fn help_lists_the_header_flag() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("--header <NAME: VALUE>"), "{stdout}");
     assert!(stdout.contains("SERV_HEADER"), "{stdout}");
+}
+
+#[test]
+fn log_format_and_log_file_are_set_by_flag_and_variable() {
+    let c = parse(&["--log-format", "json", "--log-file", "/var/log/serv.log"]);
+    assert_eq!(c.log_format.as_deref(), Some("json"));
+    assert_eq!(c.log_file, Some(PathBuf::from("/var/log/serv.log")));
+
+    let c = parse_env(&[
+        ("SERV_LOG_FORMAT", "combined"),
+        ("SERV_LOG_FILE", "/tmp/a.log"),
+    ]);
+    assert_eq!(c.log_format.as_deref(), Some("combined"));
+    assert_eq!(c.log_file, Some(PathBuf::from("/tmp/a.log")));
+
+    let c = try_parse_env(
+        &["--log-format", "common", "--log-file", "/tmp/flag.log"],
+        &[
+            ("SERV_LOG_FORMAT", "json"),
+            ("SERV_LOG_FILE", "/tmp/env.log"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(c.log_format.as_deref(), Some("common"));
+    assert_eq!(c.log_file, Some(PathBuf::from("/tmp/flag.log")));
+}
+
+#[test]
+fn log_format_empty_flag_is_off_and_empty_variable_is_unset() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = parse(&["--log-format", ""]);
+    c.root = root.path().to_path_buf();
+    assert_eq!(c.log_format.as_deref(), Some(""));
+    assert_eq!(c.log_format().unwrap(), LogFormat::Off);
+    c.validate().unwrap();
+
+    let c = parse_env(&[("SERV_LOG_FORMAT", ""), ("SERV_LOG_FILE", "")]);
+    assert_eq!(c.log_format, None);
+    assert_eq!(c.log_file, None);
+    assert_eq!(c.log_format().unwrap(), LogFormat::Default);
+
+    let c = parse_env(&[("SERV_LOG_FORMAT", "off")]);
+    assert_eq!(c.log_format().unwrap(), LogFormat::Off);
+}
+
+#[test]
+fn validate_log_format_refuses_bad_formats() {
+    let root = tempfile::tempdir().unwrap();
+    let fail = |format: &str| {
+        let mut c = valid(&root);
+        c.log_format = Some(format.to_string());
+        err_of(&c)
+    };
+
+    let e = fail("$remote_addr $bogus");
+    assert!(
+        e.contains("--log-format") && e.contains("$bogus") && e.contains("$status"),
+        "{e}"
+    );
+    let e = fail("commn");
+    assert!(
+        e.contains("--log-format") && e.contains("combined") && e.contains("$variable"),
+        "{e}"
+    );
+    for name in ["authorization", "proxy_authorization", "cookie"] {
+        let e = fail(&format!("$status $http_{name}"));
+        assert!(e.contains("credentials"), "{name}: {e}");
+    }
+
+    let mut c = valid(&root);
+    for ok in [
+        "common", "combined", "json", "default", "off", "", "$status",
+    ] {
+        c.log_format = Some(ok.to_string());
+        c.validate().unwrap_or_else(|e| panic!("{ok:?}: {e}"));
+    }
+}
+
+#[test]
+fn validate_log_file_inside_the_served_folder_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("sub")).unwrap();
+    std::fs::write(root.path().join("old.log"), "").unwrap();
+    let fail = |file: PathBuf| {
+        let mut c = valid(&root);
+        c.log_file = Some(file);
+        err_of(&c)
+    };
+
+    // A file that exists, one that doesn't yet, and one reached through `..`.
+    for file in [
+        root.path().join("old.log"),
+        root.path().join("new.log"),
+        root.path().join("sub/new.log"),
+        root.path().join("sub/../new.log"),
+    ] {
+        let e = fail(file.clone());
+        assert!(
+            e.contains("--log-file") && e.contains("inside the served folder"),
+            "{file:?}: {e}"
+        );
+        assert!(e.contains("outside the folder"), "{e}");
+    }
+    assert!(!root.path().join("new.log").exists());
+
+    // `off` never opens the file, so where it would be doesn't matter.
+    let mut c = valid(&root);
+    c.log_file = Some(root.path().join("new.log"));
+    c.log_format = Some("off".into());
+    c.validate().unwrap();
+}
+
+#[test]
+fn validate_log_file_outside_the_folder_is_accepted_and_not_created() {
+    let root = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let file = elsewhere.path().join("access.log");
+    let mut c = valid(&root);
+    c.log_file = Some(file.clone());
+    c.validate().unwrap();
+    c.validate().unwrap();
+    assert!(!file.exists(), "validate must not create the log file");
+
+    // A folder that doesn't exist is left for the open to report.
+    c.log_file = Some(elsewhere.path().join("missing/access.log"));
+    c.validate().unwrap();
+}
+
+#[test]
+fn help_lists_the_log_format_and_log_file_flags() {
+    let out = serv_bin().arg("--help").output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("--log-format <FORMAT>"), "{stdout}");
+    assert!(stdout.contains("SERV_LOG_FORMAT"), "{stdout}");
+    assert!(stdout.contains("--log-file <FILE>"), "{stdout}");
+    assert!(stdout.contains("SERV_LOG_FILE"), "{stdout}");
 }
 
 #[test]
