@@ -198,6 +198,12 @@ impl Ctx {
         // A broken link, or one that can't be shown, gets no target.
         let target = canon
             .filter(|_| self.show_dir)
+            .filter(|c| {
+                // A target outside the root has no folder rule.
+                self.root
+                    .rel_of(c)
+                    .is_none_or(|real| self.access.can(&self.caller, real, Op::Read))
+            })
             .and_then(|c| link_target(&self.root, &c, meta.is_dir(), &self.names));
         let overrides = self.mimetypes.as_deref().map(mime::load_overrides);
         Ok(Entry::new(
