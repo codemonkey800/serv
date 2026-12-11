@@ -8,9 +8,10 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
+use super::authz::{self, Asker};
 use crate::archive::{self, ArchiveError, ZipIndex};
 use crate::files::mime;
-use crate::safe_path::{self, Resolved};
+use crate::safe_path::Resolved;
 use crate::state::AppState;
 
 pub async fn list(State(s): State<AppState>, req: Request) -> Response {
@@ -19,7 +20,7 @@ pub async fn list(State(s): State<AppState>, req: Request) -> Response {
         Ok(p) => archive::normalize_prefix(p.as_deref().unwrap_or("")),
         Err(r) => return r,
     };
-    let index = match open(&s, query).await {
+    let index = match open(&s, &Asker::of(&req), query).await {
         Ok(i) => i,
         Err(r) => return r,
     };
@@ -40,7 +41,7 @@ pub async fn entry(State(s): State<AppState>, req: Request) -> Response {
         Some(Err(r)) => return r,
         _ => return super::error(StatusCode::BAD_REQUEST, "bad_request", "entry is required"),
     };
-    let index = match open(&s, query).await {
+    let index = match open(&s, &Asker::of(&req), query).await {
         Ok(i) => i,
         Err(r) => return r,
     };
@@ -67,9 +68,9 @@ pub async fn entry(State(s): State<AppState>, req: Request) -> Response {
     res
 }
 
-/// Resolves `path` through `safe_path` and opens its parsed index from the cache.
-async fn open(s: &AppState, query: &str) -> Result<Arc<ZipIndex>, Response> {
-    let resolved = resolve_param(s, query).await?;
+/// Resolves `path` through the read check and opens its parsed index from the cache.
+async fn open(s: &AppState, asker: &Asker, query: &str) -> Result<Arc<ZipIndex>, Response> {
+    let resolved = resolve_param(s, asker, query).await?;
     if resolved.is_dir() {
         return Err(super::error(
             StatusCode::BAD_REQUEST,
@@ -86,8 +87,12 @@ async fn open(s: &AppState, query: &str) -> Result<Arc<ZipIndex>, Response> {
 }
 
 /// Resolves the still percent-encoded `path` param (form `+` as `%20`). `safe_path` decodes
-/// it exactly once.
-pub(super) async fn resolve_param(s: &AppState, query: &str) -> Result<Resolved, Response> {
+/// it exactly once. The caller must be able to read the path, as asked and where it really is.
+pub(super) async fn resolve_param(
+    s: &AppState,
+    asker: &Asker,
+    query: &str,
+) -> Result<Resolved, Response> {
     let Some(path) = raw_param(query, "path").map(super::search::raw_path) else {
         return Err(super::error(
             StatusCode::BAD_REQUEST,
@@ -95,13 +100,9 @@ pub(super) async fn resolve_param(s: &AppState, query: &str) -> Result<Resolved,
             "path is required",
         ));
     };
-    let root = s.root.clone();
-    let opts = s.resolve_opts();
-    match tokio::task::spawn_blocking(move || safe_path::resolve(&root, &path, &opts)).await {
-        Ok(Ok(r)) => Ok(r),
-        Ok(Err(e)) => Err(super::path_error(e)),
-        Err(_) => Err(super::path_error(safe_path::PathError::NotFound)),
-    }
+    authz::resolve_read(s, asker, &path)
+        .await
+        .map_err(authz::ReadError::into_response)
 }
 
 fn archive_error(e: ArchiveError) -> Response {

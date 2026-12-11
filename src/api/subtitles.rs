@@ -1,5 +1,7 @@
 //! `GET /__serv/api/subtitles` and `GET /__serv/vtt`.
 
+use std::path::Path;
+
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
@@ -7,6 +9,8 @@ use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use serde_json::json;
 
+use super::authz::{self, Asker};
+use crate::access::{Access, Caller, Op};
 use crate::media::{self, SubFormat};
 use crate::prefix::PathPrefix;
 use crate::safe_path::{self, PathError, ResolveOpts, Resolved, Root};
@@ -27,7 +31,8 @@ struct Track {
 }
 
 pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
-    let resolved = match resolve_param(&s, req.uri().query()).await {
+    let asker = Asker::of(&req);
+    let resolved = match resolve_param(&s, &asker, req.uri().query()).await {
         Ok(r) => r,
         Err(res) => return res,
     };
@@ -45,23 +50,31 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
     let root = s.root.clone();
     let opts = s.resolve_opts();
     let prefix = s.config.path_prefix.clone();
-    let tracks = tokio::task::spawn_blocking(move || find_tracks(&root, &opts, &prefix, &resolved))
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!("subtitle scan task failed: {e}");
-            Vec::new()
-        });
+    let access = s.access.clone();
+    let caller = asker.caller;
+    let tracks = tokio::task::spawn_blocking(move || {
+        find_tracks(&root, &opts, &prefix, &resolved, &access, &caller)
+    })
+    .await
+    .unwrap_or_else(|e| {
+        tracing::warn!("subtitle scan task failed: {e}");
+        Vec::new()
+    });
     super::json_ok(&json!({ "tracks": tracks }))
 }
 
 /// Same-folder sidecars of the video at `video`, sorted with the language-less ones first.
 ///
 /// `path` stays root-relative; `src` is what a browser fetches, so it carries the path prefix.
+/// A sidecar the caller can't read at its own real location (a link into a closed folder) is
+/// left out.
 fn find_tracks(
     root: &Root,
     opts: &ResolveOpts,
     prefix: &PathPrefix,
     video: &Resolved,
+    access: &Access,
+    caller: &Caller,
 ) -> Vec<Track> {
     // The requested folder and name, not the canonical ones: a symlinked video looks for
     // sidecars beside the link.
@@ -84,10 +97,19 @@ fn find_tracks(
             }
             let side = media::match_sidecar(video_name, &name)?;
             // Follows symlinks; the vtt route re-checks containment through safe_path.
-            std::fs::metadata(e.path())
-                .ok()?
-                .is_file()
-                .then_some((name, side))
+            if !std::fs::metadata(e.path()).ok()?.is_file() {
+                return None;
+            }
+            // A target outside the root (`--follow-external-symlinks`) is judged by the
+            // sidecar's own path, which the folder's `read` already covers.
+            if let Some(real) = std::fs::canonicalize(e.path())
+                .ok()
+                .and_then(|c| root.rel_of(&c).map(Path::to_path_buf))
+                && !access.can(caller, &real, Op::Read)
+            {
+                return None;
+            }
+            Some((name, side))
         })
         .collect();
     found.sort_by(|a, b| {
@@ -113,7 +135,7 @@ fn find_tracks(
 }
 
 pub async fn vtt(State(s): State<AppState>, req: Request) -> Response {
-    let resolved = match resolve_param(&s, req.uri().query()).await {
+    let resolved = match resolve_param(&s, &Asker::of(&req), req.uri().query()).await {
         Ok(r) => r,
         Err(res) => return res,
     };
@@ -166,7 +188,11 @@ pub async fn vtt(State(s): State<AppState>, req: Request) -> Response {
 }
 
 /// Resolves the required `path` query param, or returns the error response.
-async fn resolve_param(s: &AppState, query: Option<&str>) -> Result<Resolved, Response> {
+async fn resolve_param(
+    s: &AppState,
+    asker: &Asker,
+    query: Option<&str>,
+) -> Result<Resolved, Response> {
     // Still percent-encoded (form `+` as `%20`): safe_path decodes it exactly once.
     let Some(path) = raw_param(query.unwrap_or(""), "path").map(super::search::raw_path) else {
         return Err(super::error(
@@ -175,13 +201,9 @@ async fn resolve_param(s: &AppState, query: Option<&str>) -> Result<Resolved, Re
             "path is required",
         ));
     };
-    let root = s.root.clone();
-    let opts = s.resolve_opts();
-    match tokio::task::spawn_blocking(move || safe_path::resolve(&root, &path, &opts)).await {
-        Ok(Ok(r)) => Ok(r),
-        Ok(Err(e)) => Err(super::path_error(e)),
-        Err(_) => Err(super::path_error(PathError::NotFound)),
-    }
+    authz::resolve_read(s, asker, &path)
+        .await
+        .map_err(authz::ReadError::into_response)
 }
 
 /// The first `name=` value in a raw query string, not decoded.

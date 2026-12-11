@@ -6,6 +6,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 
+use super::authz::Asker;
 use crate::archive::download::{self, Format, WalkOpts};
 use crate::archive::tarball;
 use crate::layers::NoCompress;
@@ -34,7 +35,7 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
             }
         },
     };
-    let resolved = match super::zip::resolve_param(&s, query).await {
+    let resolved = match super::zip::resolve_param(&s, &Asker::of(&req), query).await {
         Ok(r) => r,
         Err(r) => return r,
     };

@@ -5,9 +5,9 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use serde_json::{Map, Value};
 
+use super::authz::{self, Asker};
 use crate::kind::{Kind, classify};
 use crate::media;
-use crate::safe_path;
 use crate::state::AppState;
 
 pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
@@ -16,14 +16,11 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
     let Some(path) = super::subtitles::raw_param(query, "path").map(super::search::raw_path) else {
         return super::error(StatusCode::BAD_REQUEST, "bad_request", "path is required");
     };
-    let root = s.root.clone();
-    let opts = s.resolve_opts();
-    let resolved =
-        match tokio::task::spawn_blocking(move || safe_path::resolve(&root, &path, &opts)).await {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => return super::path_error(e),
-            Err(_) => return super::path_error(safe_path::PathError::NotFound),
-        };
+    let asker = Asker::of(&req);
+    let resolved = match authz::resolve_read(&s, &asker, &path).await {
+        Ok(r) => r,
+        Err(e) => return e.into_response(),
+    };
 
     // The requested name decides the kind, as in listings, even through a symlink.
     let name = resolved.rel.rsplit('/').next().unwrap_or("");
