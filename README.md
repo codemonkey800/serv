@@ -184,6 +184,8 @@ Folders open in a browser with list and grid views. Grid view shows thumbnails f
 
 A folder's README (`README.md`, `README.markdown`, `README.mdx`, `README.txt` or `README`) shows below the listing. Markdown is rendered and sanitized like the Markdown viewer, relative links and images resolve against the folder, and the panel collapses (serv remembers the choice). Use `--no-readme` to turn it off.
 
+`--title 'Family photos'` labels the share. The text replaces `serv` as the page title and in the browser's header, the banner prints it as a `Title:` line, and the plain listing (`?raw`) puts it before `Index of /path`. It is a label only, so download names and the WebDAV name stay the folder's name. An empty title (or one with nothing visible, like only zero-width characters), or one with a line break, another control character or a text-direction control, stops serv with an error. An empty `SERV_TITLE` is ignored, like every variable.
+
 ![serv's file browser in list view with the dark theme, with the folder's README below the listing](docs/images/browser-list-dark.png)
 
 Clients without JavaScript get a plain listing. `?raw` on a folder URL gives a server-rendered page with ordinary links that lynx, w3m and `wget -r` can walk. A symlink's row ends in ` -> /target`, or ` (link)` when there is no target to show. `?simple` gives the names alone, one per line. Both follow the same rules as the browser: logins, `--no-dotfiles`, `--hide`, symlinks and `-d false`.
@@ -512,6 +514,7 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `--cache-dir <DIR>`               | Thumbnail cache. Default the OS cache folder plus `/serv` | `SERV_CACHE_DIR` |
 | `--no-thumbs`                     | Turn off thumbnails | `SERV_NO_THUMBS` |
 | `--no-readme`                     | Don't show a folder's README below its listing | `SERV_NO_README` |
+| `--title <TEXT>`                  | Label for the share, shown as the page title, in the browser's header and in the banner | `SERV_TITLE` |
 | `--no-qr`                         | Don't print a QR code in the banner | `SERV_NO_QR` |
 | `--config <FILE>`                 | Load settings from a [config file](#config-file) | `SERV_CONFIG` |
 | `-v`, `--version`                 | Print the version |  |

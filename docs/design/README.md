@@ -8,6 +8,7 @@
 - The move dialog has no mockup. It is the rename frame (`.dlg`, title, intro with the path, hint line, Cancel and a primary button) around the delete dialog's bordered item list, made scrollable, with each row a button. The sprite carries its `i-move` icon (Lucide `folder-input`).
 - The new paste dialog has no mockup. It is the new folder frame (`.dlg`, title, intro with the path, hint line, Cancel and a primary button) at 640 px wide, with a multi-line field above the name field. The multi-line field takes `.inp`'s border, radius and focus ring around Geist Mono text. Its header button copies New folder's, and the touch upload menu gains a New paste row. The sprite carries its `i-paste` icon (Lucide `clipboard-paste`). Above 640 px, the header's actions row may wrap onto a second line when the write buttons don't fit.
 - The drop target of a drag-to-move has no mockup. A folder row or tile under a dragged entry takes the upload drop overlay's look at row size: a 2px dashed `--c-accent` outline, offset inward, over `--c-accent-soft`.
+- A custom title (`--title`) has no mockup. It replaces the `serv` wordmark next to the mark, in the same type, cut with an ellipsis at 28ch. At mobile width it is hidden, like the wordmark.
 
 Both files are static and script-free (no `<script>`, no `on*=` handlers), so they render in the review tool's sandboxed iframe. Light and dark sit side by side in `[data-theme]` containers.
 

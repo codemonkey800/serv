@@ -150,6 +150,7 @@ fn every_key_works_under_its_kebab_case_name() {
         ("cache_dir", "\"cache\""),
         ("no_thumbs", "true"),
         ("no_readme", "true"),
+        ("title", "\"Family photos\""),
         ("no_qr", "true"),
     ];
     let named: BTreeSet<&str> = values.iter().map(|(k, _)| *k).collect();
@@ -196,6 +197,7 @@ fn every_key_works_under_its_kebab_case_name() {
     assert!(c.follow_external_symlinks);
     assert_eq!(c.cache_dir, d.join("cache"));
     assert!(!c.thumbs && !c.readme && !c.qr);
+    assert_eq!(c.title.as_deref(), Some("Family photos"));
 }
 
 fn patterns(c: &Config) -> Vec<String> {
@@ -324,6 +326,29 @@ fn flag_beats_env_beats_file() {
 
     let c = load_ok(text, &["/srv/flag"], &[("SERV_PATH", "/srv/env")]);
     assert_eq!(c.root, PathBuf::from("/srv/flag"));
+}
+
+#[test]
+fn title_key_and_its_precedence() {
+    assert_eq!(
+        load_ok("title = \"A\"\n", &[], &[]).title.as_deref(),
+        Some("A")
+    );
+    let c = load_ok("title = \"A\"\n", &["--title", "B"], &[]);
+    assert_eq!(c.title.as_deref(), Some("B"));
+    let c = load_ok("title = \"A\"\n", &[], &[("SERV_TITLE", "C")]);
+    assert_eq!(c.title.as_deref(), Some("C"));
+
+    let c = load_ok("title = \"\"\n", &[], &[]);
+    let e = c
+        .validate()
+        .expect_err("an empty title should fail")
+        .to_string();
+    assert!(e.contains("`title` in serv.toml"), "{e}");
+
+    let (_dir, res) = with_config("title = 5\n", &[], &[]);
+    let msg = res.unwrap_err().to_string();
+    assert!(msg.contains("serv.toml:1:"), "{msg}");
 }
 
 #[test]

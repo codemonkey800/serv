@@ -18,6 +18,9 @@ use crate::state::AppState;
 pub struct Info {
     pub version: &'static str,
     pub root_name: String,
+    /// `--title`, left out when it isn't set. A label only: `root_name` stays the folder's name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub can: Ops,
     pub writable: bool,
     pub auth: bool,
@@ -56,6 +59,7 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
             .file
             .clone()
             .unwrap_or_else(|| root_name(&s.root.canon)),
+        title: c.title.clone(),
         can,
         writable: s.access.ops_anywhere(&caller).any_write(),
         auth: c.has_auth(),

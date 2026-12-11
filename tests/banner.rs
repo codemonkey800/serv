@@ -611,3 +611,23 @@ fn render_two_sockets_give_two_lines_in_order() {
     let second = out.find("  Socket:   a.sock\n").expect(&out);
     assert!(first < second, "{out}");
 }
+
+#[test]
+fn render_shows_the_title_after_the_version_line() {
+    let mut c = cfg();
+    c.title = Some("Family photos".into());
+    let u = urls_for(&c, 8080, &LAN);
+    let out = render(&c, Path::new("/r"), &u, false);
+    let version = out.find("serv v").expect(&out);
+    let title = out.find("\n  Title:    Family photos\n").expect(&out);
+    let root = out.find("  Root:").expect(&out);
+    assert!(version < title && title < root, "{out}");
+}
+
+#[test]
+fn render_without_a_title_has_no_title_line() {
+    let c = cfg();
+    let u = urls_for(&c, 8080, &LAN);
+    let out = render(&c, Path::new("/r"), &u, false);
+    assert!(!out.contains("Title:"), "{out}");
+}

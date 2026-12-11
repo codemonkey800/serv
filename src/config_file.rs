@@ -126,6 +126,7 @@ keys! {
     cache_dir: FilePath,
     no_thumbs: bool,
     no_readme: bool,
+    title: String,
     no_qr: bool,
 }
 

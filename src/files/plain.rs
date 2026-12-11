@@ -29,9 +29,10 @@ pub(super) async fn respond(
 ) -> Response {
     let hidden = hidden && s.config.dotfiles;
     let prefix = s.config.path_prefix.clone();
+    let title = s.config.title.clone();
     crate::api::list::listing_with(s, dir, hidden, caller, move |l| match kind {
         Plain::Text => text_response(text(l)),
-        Plain::Html => html_response(html(l, &prefix, hidden)),
+        Plain::Html => html_response(html(l, &prefix, hidden, title.as_deref())),
     })
     .await
 }
@@ -79,19 +80,21 @@ fn modified(mtime_ms: u64) -> String {
         )
 }
 
-fn html(listing: &Listing, prefix: &PathPrefix, hidden: bool) -> String {
+fn html(listing: &Listing, prefix: &PathPrefix, hidden: bool, title: Option<&str>) -> String {
     let query = if hidden { "?raw&hidden=1" } else { "?raw" };
-    let title = shown(&prefix.join(&listing.path));
+    let index = format!("Index of {}", shown(&prefix.join(&listing.path)));
+    let heading = match title {
+        Some(t) => format!("{} - {index}", shown(t)),
+        None => index,
+    };
     let mut out = String::with_capacity(256 + 200 * listing.entries.len());
     out.push_str(
         "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
          <meta name=\"color-scheme\" content=\"light dark\">\n",
     );
-    out.push_str(&format!(
-        "<title>Index of {title}</title>\n</head>\n<body>\n"
-    ));
-    out.push_str(&format!("<h1>Index of {title}</h1>\n<table>\n"));
+    out.push_str(&format!("<title>{heading}</title>\n</head>\n<body>\n"));
+    out.push_str(&format!("<h1>{heading}</h1>\n<table>\n"));
     out.push_str("<tr><th>Name</th><th>Size</th><th>Modified (UTC)</th></tr>\n");
     if let Some(parent) = &listing.parent {
         out.push_str(&format!(

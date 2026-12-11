@@ -108,7 +108,7 @@ when `can` holds any write operation. A folder outside the served folder, reache
 
 ```
 GET|HEAD /__serv/health      text/plain "ok"; no login needed
-GET  /__serv/api/info        {version, rootName, file: Entry|null, writable, can, auth, tls, liveReload, thumbs, readme, ffmpeg, lanUrls[], maxUpload|null}
+GET  /__serv/api/info        {version, rootName, title?, file: Entry|null, writable, can, auth, tls, liveReload, thumbs, readme, ffmpeg, lanUrls[], maxUpload|null}
 GET  /__serv/api/list?path=&hidden=1   Listing  (also: GET /<dir>/ with Accept: application/json)
 GET  /__serv/api/search?q=&path=&limit=&hidden=1   {results:[{path,name,kind,isDir,score,indices[]}], truncated, indexing}
 GET  /__serv/api/size?path=          {bytes, files, partial}
@@ -140,6 +140,7 @@ method returns 405 with code `bad_request`.
 - **info**: `rootName` is the root folder's name, or its full path when it has none. `auth` is true when at least one user is defined.
   `file` is `null` when serving a folder. When serving a single file it is that file's Entry, with `path` set to `/<name>`, and `rootName` is the served name (the link's name for a symlink).
   `thumbs` is false with `--no-thumbs`. `readme` is false with `--no-readme`. `ffmpeg` is true when ffmpeg was found on PATH.
+  `title` is the `--title` text, trimmed and not escaped. It is left out when the flag isn't set. It is a label only: `rootName`, download names and the WebDAV display name don't change.
   `writable` is true when the caller holds a write operation in any folder, even when `can` has none, so the UI loads its write layer when only a subfolder is writable. `can` lists the caller's operations at the root, in the same
   order as a Listing's `can`; each Listing's `can` gives them per folder.
   `lanUrls` is the list the banner prints: IPv4 URLs first, then IPv6 ones when serv listens on IPv6. A Unix socket adds no URL, so the list is empty when serv listens only on sockets. `maxUpload` is in bytes, or `null` when unlimited.
@@ -216,10 +217,10 @@ method returns 405 with code `bad_request`.
   `text/html` returns a Listing; `hidden=1` works there too.
 - `?raw` and `?simple` on a folder return a listing rendered on the server, for clients without JavaScript.
   - **Trigger.** Only the bare key counts, as with `?hash`. `?raw=1` and `?simple=1` are ordinary query strings. On a file both are ignored and the file is served as usual. They win over `index.html`, `?browse` and `Accept: application/json`. With both, `?simple` wins. `?hash` on a folder is still a 400.
-  - **`?raw`.** `text/html; charset=utf-8`. A table with one row per entry: name, size in bytes and modification time in UTC. A symlink row ends its name cell with ` -> /root/relative/target` after the name link, or ` (link)` when it has no `linkTarget`. That text is plain, not a link, so `wget -r` has nothing extra to walk. Folder links keep `?raw`, file links are the raw file, and a `../` row links to the parent except at the root. Hrefs are absolute paths, percent-encoded, and start with the path prefix. Names are HTML-escaped, with control characters shown as U+FFFD. There is no script or style. It is sent with `Content-Security-Policy: default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'`.
+  - **`?raw`.** `text/html; charset=utf-8`. A table with one row per entry: name, size in bytes and modification time in UTC. A symlink row ends its name cell with ` -> /root/relative/target` after the name link, or ` (link)` when it has no `linkTarget`. That text is plain, not a link, so `wget -r` has nothing extra to walk. Folder links keep `?raw`, file links are the raw file, and a `../` row links to the parent except at the root. Hrefs are absolute paths, percent-encoded, and start with the path prefix. Names are HTML-escaped, with control characters shown as U+FFFD. With `--title`, `<title>` and the heading read `<title text> - Index of <path>`, escaped the same way. There is no script or style. It is sent with `Content-Security-Policy: default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'`.
   - **`?simple`.** `text/plain; charset=utf-8`. One name per line, each line ending in a line feed, folders with a trailing `/`. Names are as on disk, not URL-encoded. A name with a control character, such as a line break, is left out. An empty folder gives an empty body.
   - **Rules.** The same entries and order as `list`. `hidden=1` adds dotfiles, and the links in `?raw` keep it. `--no-dotfiles`, `--hide`, symlinks and basic auth apply as for `list`. With `-d false` the request takes the fallback chain, so 404 by default. A folder serv can't read gives 403 `forbidden`, as a JSON error. Both send `Cache-Control: no-cache` and `X-Content-Type-Options: nosniff`.
-  - **Shell.** The UI shell carries a `<noscript>` link to `?raw`. It is a relative link, so it works under any path prefix.
+  - **Shell.** The UI shell carries a `<noscript>` link to `?raw`. It is a relative link, so it works under any path prefix. With `--title` the shell's `<title>` is that text, HTML-escaped. Otherwise it is `serv`.
 - `?download` adds `Content-Disposition: attachment`.
 - **Single file.** The root file is the response at `/` and at `/<name>`, with the same bytes, `ETag` and `Content-Type`. At `/` the URL carries no name, so the response adds `Content-Disposition: inline; filename="<name>"` (`attachment` with `?download`), which makes `curl -OJ` and Save As use the right name. `/<name>` has none. `?view` with an `Accept` that includes `text/html` returns the UI viewer at `/<name>` only. At `/` it is a 302 to `{prefix}/<name>?view`, with the query kept. The `-g` and `-b` siblings, `404.html` and every other file in the folder are never opened, even with `--follow-external-symlinks`. A path that isn't the file takes the fallback chain, so `-P` still proxies, but `--spa` can't be on.
 - `?hash` on a file returns its SHA-256 instead of its bytes.

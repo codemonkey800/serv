@@ -50,6 +50,8 @@ export interface Listing {
 export interface Info {
   version: string;
   rootName: string;
+  /** The share's label from `--title`. Absent when the flag isn't set. */
+  title?: string;
   writable: boolean;
   /** The caller's operations at the served root. The UI gates on each Listing's own `can`. */
   can: Op[];

@@ -39,6 +39,8 @@ The prefix rule: paths stay root-relative, and a URL the server writes goes thro
 
 The same way, the shell carries `<meta name="serv-single-file" content="1" />` only when serving one file. `web/src/app/single.ts` reads it once, so the UI starts as a viewer, without a flash of browser chrome or a `list` request. It gets the file's size and modification time from `info.file`. A route that isn't that file's viewer, such as a Markdown link to `docs/` or another file, shows a "serv is sharing only <name>" page with a link back, and hides the share and download buttons.
 
+With `--title`, `ui.rs` writes the text into the shell's `<title>`, and the header reads `info.title`, falling back to the page's `<title>` until info loads, so there is no flash.
+
 The heavier features keep work off the request path:
 
 - **Search** builds a recursive index the first time you search, scores matches with `nucleo-matcher` on a blocking thread, and rebuilds in the background when the index goes stale.
