@@ -245,7 +245,7 @@ fn parse_template(s: &str) -> Result<Vec<Part>, FormatError> {
             (&braced[..end], &braced[end + 1..])
         } else if after.starts_with(|c: char| c.is_ascii_alphabetic()) {
             let len = after
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .find(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
                 .unwrap_or(after.len());
             (&after[..len], &after[len..])
         } else {
@@ -282,6 +282,35 @@ impl Mask {
                 .filter(|s| !s.is_empty())
                 .map(str::to_ascii_lowercase),
         )
+    }
+
+    /// [`Mask::apply`] for raw bytes, which need not be UTF-8.
+    pub fn apply_bytes<'a>(&self, bytes: &'a [u8]) -> Cow<'a, [u8]> {
+        let Some(secret) = &self.0 else {
+            return Cow::Borrowed(bytes);
+        };
+        let secret = secret.as_bytes();
+        if bytes.len() < secret.len() {
+            return Cow::Borrowed(bytes);
+        }
+        let mut out = Vec::new();
+        let mut done = 0;
+        let mut at = 0;
+        while at + secret.len() <= bytes.len() {
+            if bytes[at..at + secret.len()].eq_ignore_ascii_case(secret) {
+                out.extend_from_slice(&bytes[done..at]);
+                out.extend_from_slice(MASKED.as_bytes());
+                at += secret.len();
+                done = at;
+            } else {
+                at += 1;
+            }
+        }
+        if done == 0 {
+            return Cow::Borrowed(bytes);
+        }
+        out.extend_from_slice(&bytes[done..]);
+        Cow::Owned(out)
     }
 
     /// `text` with every spelling of the secret replaced by `***`.
@@ -349,16 +378,22 @@ impl Record<'_> {
         uri
     }
 
-    /// A request header's values joined with `, `, masked. `None` when it is absent.
-    fn header(&self, name: &str) -> Option<String> {
+    /// A request header's raw bytes, values joined with `, `, masked. `None` when it is absent.
+    fn header_bytes(&self, name: &str) -> Option<Vec<u8>> {
         let mut values = self.headers.get_all(name).iter();
-        let first = values.next()?;
-        let mut text = String::from_utf8_lossy(first.as_bytes()).into_owned();
+        let mut bytes = values.next()?.as_bytes().to_vec();
         for v in values {
-            text.push_str(", ");
-            text.push_str(&String::from_utf8_lossy(v.as_bytes()));
+            bytes.extend_from_slice(b", ");
+            bytes.extend_from_slice(v.as_bytes());
         }
-        Some(self.mask.apply(&text).into_owned())
+        Some(self.mask.apply_bytes(&bytes).into_owned())
+    }
+
+    /// [`Record::header_bytes`] as text, for JSON, which can only hold valid UTF-8: bytes that
+    /// are not UTF-8 become U+FFFD.
+    fn header(&self, name: &str) -> Option<String> {
+        let bytes = self.header_bytes(name)?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     fn time_local(&self) -> String {
@@ -399,6 +434,8 @@ impl Record<'_> {
             Var::Status => self.status.to_string(),
             Var::BodyBytesSent => self.bytes.to_string(),
             Var::RequestTime => self.request_time(),
+            // Headers are raw bytes, not text: `template_line` escapes them without a lossy
+            // conversion. This is the JSON-safe form.
             Var::Http(name) => self.header(name)?,
         })
     }
@@ -408,6 +445,10 @@ impl Record<'_> {
         for part in parts {
             match part {
                 Part::Lit(text) => line.push_str(text),
+                Part::Var(Var::Http(name)) => match self.header_bytes(name).as_deref() {
+                    None | Some([]) => line.push('-'),
+                    Some(bytes) => escape_bytes_into(&mut line, bytes),
+                },
                 Part::Var(var) => match self.value(var).as_deref() {
                     None | Some("") => line.push('-'),
                     Some(text) => escape_into(&mut line, text),
@@ -482,7 +523,12 @@ struct JsonLine<'a> {
 /// Appends `text` with nginx's default escaping: `"` and `\` and every byte below 0x20 or above
 /// 0x7E become `\xXX`, so a client's value can't break a quoted field or start a new line.
 fn escape_into(out: &mut String, text: &str) {
-    for b in text.bytes() {
+    escape_bytes_into(out, text.as_bytes());
+}
+
+/// [`escape_into`] for raw bytes, so a byte that is not UTF-8 shows as itself (`\x80`).
+fn escape_bytes_into(out: &mut String, bytes: &[u8]) {
+    for &b in bytes {
         if b == b'"' || b == b'\\' || !(0x20..=0x7E).contains(&b) {
             let _ = write!(out, "\\x{b:02X}");
         } else {
@@ -579,7 +625,9 @@ impl AccessLog {
                 if let Err(e) = file.write_all(&bytes)
                     && !self.failed.swap(true, Ordering::Relaxed)
                 {
-                    tracing::warn!("cannot write to the log file, lines are lost: {e}");
+                    // Not `tracing::warn!`: a `RUST_LOG` filter could drop it, and this is
+                    // the only notice that lines are being lost.
+                    eprintln!("warning: cannot write to the log file, lines are lost: {e}");
                 }
             }
         }
@@ -1196,7 +1244,29 @@ mod tests {
         );
         let line = render("\"$http_user_agent\"", &fx.rec());
         assert!(!line.contains('\n') && !line.contains('\r'), "{line}");
-        assert_eq!(line, "\"x\\x22 200 0\\x09\\xEF\\xBF\\xBD9.9.9.9 evil\"");
+        assert_eq!(line, "\"x\\x22 200 0\\x09\\x809.9.9.9 evil\"");
+        // JSON can only hold UTF-8, so there the byte becomes U+FFFD.
+        let json = render("json", &fx.rec());
+        assert!(
+            json.contains("\\ufffd") || json.contains('\u{fffd}'),
+            "{json}"
+        );
+    }
+
+    #[test]
+    fn a_name_is_lower_case() {
+        let fx = Fixture::new();
+        assert_eq!(render("$statusOK", &fx.rec()), "200OK");
+    }
+
+    #[test]
+    fn mask_hides_the_secret_in_raw_header_bytes() {
+        let mask = Mask::new(Some(SECRET));
+        let mut raw = b"\x80a".to_vec();
+        raw.extend_from_slice(SECRET.to_ascii_uppercase().as_bytes());
+        raw.extend_from_slice(b"\xffb");
+        assert_eq!(mask.apply_bytes(&raw).as_ref(), b"\x80a***\xffb");
+        assert!(matches!(mask.apply_bytes(b"\x80plain"), Cow::Borrowed(_)));
     }
 
     #[test]

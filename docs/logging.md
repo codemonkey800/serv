@@ -56,7 +56,7 @@ combined: $remote_addr - $remote_user [$time_local] "$request" $status $body_byt
 
 ## Templates
 
-A template is text with `$variables`, the way nginx writes `log_format`. Write `$name` or `${name}` (use the braces when a letter follows, as in `${status}x`). A name is lower case letters, digits and `_`, and the longest name wins. A `$` that isn't followed by a letter or `{` is a plain `$`. An unknown name stops serv at startup and lists the variables.
+A template is text with `$variables`, the way nginx writes `log_format`. Write `$name` or `${name}` (use the braces when a letter follows, as in `${status}x`). A name is lower case letters, digits and `_`, and the longest name wins. An upper-case letter ends a name, so `$statusOK` is `$status` followed by `OK`. A `$` that isn't followed by a letter or `{` is a plain `$`. An unknown name stops serv at startup and lists the variables.
 
 ```sh
 serv --log-format '$time_iso8601 $remote_addr $request_method $uri $status $request_time' ~/share
@@ -83,7 +83,7 @@ Quote the template in your shell, or `$remote_addr` is expanded before serv sees
 
 - **Missing values are `-`.** In every text format, an empty or missing value is written as `-`. A header sent more than once is joined with `, `.
 - **Times.** Both time variables are the moment the request arrived, in the server's local time zone. `-U` puts both in UTC (`+0000` and `+00:00`), as it does for the default line's date.
-- **Escaping.** In `common`, `combined` and templates, a variable's value is escaped like nginx's default: `"` becomes `\x22`, `\` becomes `\x5C`, and every byte below 0x20 or above 0x7E becomes `\xXX`. A `User-Agent` holding a quote can't break a quoted field, and no client can forge a line with a newline. The literal text of your template is written as is. The default format is not escaped.
+- **Escaping.** In `common`, `combined` and templates, a variable's value is escaped like nginx's default: `"` becomes `\x22`, `\` becomes `\x5C`, and every byte below 0x20 or above 0x7E becomes `\xXX`. Header bytes are escaped as they arrived, so a byte that isn't UTF-8 shows as itself (`\x80`). A `User-Agent` holding a quote can't break a quoted field, and no client can forge a line with a newline. The literal text of your template is written as is. The default format is not escaped.
 
 ## JSON
 
@@ -135,7 +135,7 @@ By default, to standard output, with no colour. `-s` and `--log-file` change tha
 
 - **Append only.** serv opens the file once, creating it if needed, and never truncates it. Restarting serv, or running two copies on one file, keeps what is already there.
 - **One write per line.** Each line is written whole, with no buffering, so lines from different requests never mix and `tail -f` follows live. The file has no colour codes.
-- **A bad path stops serv before the banner.** A missing folder or a permission error is reported at startup. A write that fails later (a full disk, say) is reported once on stderr and then ignored, so a full disk doesn't take the server down or flood the terminal.
+- **A bad path stops serv before the banner.** A missing folder or a permission error is reported at startup. A write that fails later (a full disk, say) is reported once on stderr (always, whatever `RUST_LOG` says) and then ignored, so a full disk doesn't take the server down or flood the terminal.
 - **Not inside the served folder.** serv refuses to start when the log file would be in the folder it serves, or is the file it serves, and tells you to put it outside. Visitors who can read that folder could download the log and see every client's address, every user name and the names of files in folders they may not read. With `--live-reload`, each line would also trigger a reload, which writes another line. `serv --log-file access.log` in the served folder fails for this reason; use a path like `/var/log/serv/access.log` or `../access.log`. The check is skipped when the format is `off`.
 - **A relative path in the config file** is relative to the file's folder, like `cert` and `key`. On the command line and in `SERV_LOG_FILE` it is relative to where you start serv. `log-file = ""` is an error.
 
