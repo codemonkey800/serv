@@ -28,11 +28,18 @@ field is listed here. All internal routes live under `/__serv/`; every other pat
 - **JSON** responses use `Content-Type: application/json` and `X-Content-Type-Options:
   nosniff`. Inside strings, `<`, `>` and `&` are written as `\u003c`, `\u003e` and
   `\u0026`, so a file name can never be read as HTML. Any JSON parser reads them back.
+  They also carry `Cache-Control: no-store`, errors included, so a listing is never stale
+  after a write and a custom `--header 'Cache-Control: ...'` never reaches them.
 - **Basic auth**: with any user defined (`--auth`, or `--username` and `--password`), every
   route except `/__serv/health` needs the credentials of one of them. Every user has the
   same access. Without credentials, or with wrong ones, a request gets 401 `unauthorized`
   with `WWW-Authenticate: Basic realm="serv"`. With no user defined, `Authorization` is
   ignored.
+- **Custom headers**: with `--header`, every response on this page also carries those headers,
+  unless it already has a header of that name. That includes the write routes and `/dav`,
+  where serv itself sends no CORS headers, so a CORS header given with `--header` reaches
+  them. It doesn't open them: the write checks (`X-Serv-Write`, `Origin`, `Host` and auth)
+  apply whatever headers are added.
 - **`-d false`** turns off listings. Then `list`, `search`, `size` and `download` return 404
   `not_found` before looking at their parameters. `--webdav` refuses to start with it.
 - **Single file**: when `PATH` is a file, the root is that one file. It answers at `/` and at

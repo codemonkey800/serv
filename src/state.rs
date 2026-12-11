@@ -10,6 +10,7 @@ use crate::access::{Access, Users};
 use crate::archive::ZipCache;
 use crate::config::Config;
 use crate::files::hash::Hashes;
+use crate::layers::headers::ResponseHeaders;
 use crate::livereload::Reload;
 use crate::names::NameFilter;
 use crate::safe_path::{ResolveOpts, Root};
@@ -23,6 +24,8 @@ pub struct AppState {
     pub root: Arc<Root>,
     /// Dotfiles and `--hide` names: never listed, never served.
     pub names: Arc<NameFilter>,
+    /// The `--header` values, added to every response.
+    pub headers: Arc<ResponseHeaders>,
     /// The first IP address the server is bound to (the real port when `-p 0`). `None` when it
     /// listens only on Unix sockets.
     pub local_addr: Option<SocketAddr>,
@@ -46,11 +49,13 @@ impl AppState {
         let users = Arc::new(config.users()?);
         let access = Arc::new(config.access()?);
         let names = Arc::new(config.names()?);
+        let headers = Arc::new(config.headers()?);
         Ok(AppState {
             users,
             access,
             root: Arc::new(root),
             names: names.clone(),
+            headers,
             local_addr: local_addr.into(),
             ffmpeg: which::which("ffmpeg").ok(),
             ffprobe: which::which("ffprobe").ok(),

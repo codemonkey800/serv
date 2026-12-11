@@ -268,6 +268,100 @@ fn empty_title_env_is_unset() {
 }
 
 #[test]
+fn header_is_empty_by_default() {
+    assert!(parse(&[]).header.is_empty());
+}
+
+#[test]
+fn header_is_repeatable_and_a_comma_is_not_a_separator() {
+    let c = parse(&[
+        "--header",
+        "Cache-Control: no-cache, no-store",
+        "--header",
+        "X-A: 1",
+    ]);
+    assert_eq!(c.header, ["Cache-Control: no-cache, no-store", "X-A: 1"]);
+}
+
+#[test]
+fn header_variable_takes_one_header_per_line() {
+    let c = try_parse_env(&[], &[("SERV_HEADER", "X-A: 1\r\n\nX-B: a, b\n")]).unwrap();
+    assert_eq!(c.header, ["X-A: 1", "X-B: a, b"]);
+    // A whitespace-only line (a docker-compose `|` block can leave one) is dropped too.
+    let c = try_parse_env(&[], &[("SERV_HEADER", "X-A: 1\n  \nX-B: 2")]).unwrap();
+    assert_eq!(c.header, ["X-A: 1", "X-B: 2"]);
+    // The flag replaces the whole variable, and its value isn't split.
+    let c = try_parse_env(
+        &["--header", "X-C: 1\nX-D: 2"],
+        &[("SERV_HEADER", "X-A: 1")],
+    )
+    .unwrap();
+    assert_eq!(c.header, ["X-C: 1\nX-D: 2"]);
+}
+
+#[test]
+fn validate_header_rejects_bad_headers() {
+    let root = tempfile::tempdir().unwrap();
+    let fail = |list: &[&str]| {
+        let mut c = valid(&root);
+        c.header = list.iter().map(|h| h.to_string()).collect();
+        err_of(&c)
+    };
+
+    let e = fail(&["X-A: 1", "nocolon"]);
+    assert!(
+        e.contains("--header value 2") && e.contains("Name: value"),
+        "{e}"
+    );
+    let e = fail(&["X A: 1"]);
+    assert!(
+        e.contains("--header value 1") && e.contains("header name"),
+        "{e}"
+    );
+    let e = fail(&["X-A: ok", "X-B: ok", "X-C:   "]);
+    assert!(
+        e.contains("--header value 3") && e.contains("no value"),
+        "{e}"
+    );
+    let e = fail(&["X-A: a\u{7}b"]);
+    assert!(e.contains("--header value 1") && e.contains("ASCII"), "{e}");
+    for (name, why) in [
+        ("Content-Length", "serv writes it"),
+        ("Date", "serv writes it"),
+        ("transfer-encoding", "describes one connection"),
+        ("Upgrade", "describes one connection"),
+    ] {
+        let e = fail(&[&format!("{name}: 1")]);
+        assert!(
+            e.contains("--header value 1") && e.contains("can't be set") && e.contains(why),
+            "{e}"
+        );
+    }
+
+    let mut c = valid(&root);
+    c.header = vec![
+        "X-Frame-Options: DENY".into(),
+        "Content-Security-Policy: default-src 'self'; img-src https://x:8443".into(),
+        "x-frame-options: SAMEORIGIN".into(),
+    ];
+    c.validate().unwrap();
+    assert!(!c.headers().unwrap().is_empty());
+}
+
+#[test]
+fn binary_refuses_a_bad_header() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cmd = serv_bin();
+    cmd.args(["-a", "127.0.0.1", "-p", "0", "--no-qr"])
+        .args(["--header", "Content-Length: 1"])
+        .arg(root.path());
+    let out = run_with_deadline(cmd, b"");
+    assert!(!out.status.success(), "should not start");
+    assert!(out.stderr.contains("Content-Length"), "{}", out.stderr);
+    assert!(out.stderr.contains("--header"), "{}", out.stderr);
+}
+
+#[test]
 fn bool_flags_take_values() {
     assert!(!parse(&["-d", "false"]).show_dir);
     assert!(parse(&["-d", "true"]).show_dir);
@@ -762,6 +856,15 @@ fn help_lists_the_auth_flag() {
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("--auth <USER:PASS>"), "{stdout}");
+}
+
+#[test]
+fn help_lists_the_header_flag() {
+    let out = serv_bin().arg("--help").output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("--header <NAME: VALUE>"), "{stdout}");
+    assert!(stdout.contains("SERV_HEADER"), "{stdout}");
 }
 
 #[test]
