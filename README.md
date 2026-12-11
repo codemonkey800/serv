@@ -5,7 +5,7 @@
 <h1 align="center">serv</h1>
 
 <p align="center">
-  <b>A fast, single-binary static file server with a file browser and viewers built in.</b>
+  <b>Share, browse and manage files from any folder. One binary, with a file browser, viewers and search built in.</b>
 </p>
 
 <p align="center">
@@ -35,7 +35,7 @@ serv ~/Pictures
   <img src="docs/images/browser-grid-dark.jpg" alt="Demo: serv ~/Pictures prints a URL and QR code, then the browser shows a grid of thumbnails, fuzzy search opens spiral.jpg in the image viewer, and quick cuts show the Markdown, code and PDF viewers">
 </picture>
 
-serv is a Rust alternative to NPM's [`http-server`](https://github.com/http-party/http-server), which inspired it. Point it at a folder and you get a modern web UI for browsing, searching and previewing files. Every path still serves the raw file, so it works anywhere a plain static server does.
+serv turns a folder, or a single file, into a web app. Point it at one and you get a file browser, viewers for most file types, fuzzy search and, when you allow it, uploads and file management. Use it to share a folder with your phone, collect files in a drop box, preview a project, or put a share behind a reverse proxy with logins. Every path still serves the raw file, so it also works anywhere a plain static server does.
 
 ## Highlights
 
@@ -47,34 +47,34 @@ serv is a Rust alternative to NPM's [`http-server`](https://github.com/http-part
 - **Write mode.** Uploads, new folders, rename, move and delete with one flag, or one switch each, which can be limited to one folder. Guarded by safety checks. An upload whose name is taken can keep both files. On a phone, Upload can take a photo or record a video straight into the folder.
 - **Read-only WebDAV.** `--webdav` mounts the folder in Finder, Windows, rclone or davfs2.
 - **Ready for a server.** A TOML config file, a hardened systemd unit in the Linux packages, a health check endpoint, and `--path-prefix /files` or a Unix socket to run behind a reverse proxy.
-- **Still a full static server.** IPv4 and IPv6 out of the box, SPA mode, proxy fallback, live reload, compression, CORS, HTTPS, multiple logins with hashed passwords, and `--hide` to keep names like `*.key` or `node_modules` out of sight.
+- **A complete static server, too.** IPv4 and IPv6 out of the box, SPA mode, proxy fallback, live reload, compression, CORS, HTTPS, multiple logins with hashed passwords, and `--hide` to keep names like `*.key` or `node_modules` out of sight.
 
 ## Why serv
 
-There are plenty of good static file servers. serv is for when you want to *look at* what you're serving, not just list it.
+There are plenty of good file servers. serv is for when you want to *look at* what you're serving, and manage it, not just list it.
 
-| | serv | [http-server](https://github.com/http-party/http-server) | [miniserve](https://github.com/svenstaro/miniserve) | [dufs](https://github.com/sigoden/dufs) | `python -m http.server` |
-| --- | --- | --- | --- | --- | --- |
-| Single binary, no runtime | ✅ | Needs Node.js | ✅ | ✅ | Needs Python |
-| Grid view with thumbnails | ✅ Images and video | — | — | — | — |
-| In-browser viewers | ✅ 12 kinds | — | README only | Plain-text editor | — |
-| Search | Fuzzy, recursive | — | Name filter, one folder | Recursive name match | — |
-| Upload, rename, move, delete | ✅ | — | Upload, new folder, delete | ✅ | — |
-| Download a folder | Zip, tar or tar.gz | — | Tar or zip | Zip | — |
-| Live reload | ✅ | — | — | — | — |
-| Serve a single file | ✅ With its viewer | — | ✅ | ✅ | — |
-| Hide names by pattern | Hidden and refused | — | — | Hidden, still downloadable | — |
-| SPA and proxy fallback | Both | Proxy | SPA | SPA | — |
-| Serve under a subpath | ✅ | — | ✅ | ✅ | — |
-| Unix socket | ✅ | — | — | ✅ | — |
-| Precompressed `.gz`/`.br` files | ✅ | ✅ | — | — | — |
-| QR code for your phone | ✅ | — | ✅ | — | — |
-| WebDAV | Read-only | — | Read-only | ✅ | — |
-| Multiple users or per-path permissions | Multiple users | — | Multiple users | ✅ | — |
-| Limit writes to a folder | ✅ | — | Uploads only | ✅ | — |
-| Hashed passwords | SHA-256 or SHA-512 | — | SHA-256 or SHA-512 | SHA-512 crypt | — |
+| | serv | [miniserve](https://github.com/svenstaro/miniserve) | [dufs](https://github.com/sigoden/dufs) | `python -m http.server` |
+| --- | --- | --- | --- | --- |
+| Single binary, no runtime | ✅ | ✅ | ✅ | Needs Python |
+| Grid view with thumbnails | ✅ Images and video | — | — | — |
+| In-browser viewers | ✅ 12 kinds | README only | Plain-text editor | — |
+| Search | Fuzzy, recursive | Name filter, one folder | Recursive name match | — |
+| Upload, rename, move, delete | ✅ | Upload, new folder, delete | ✅ | — |
+| Download a folder | Zip, tar or tar.gz | Tar or zip | Zip | — |
+| Live reload | ✅ | — | — | — |
+| Serve a single file | ✅ With its viewer | ✅ | ✅ | — |
+| Hide names by pattern | Hidden and refused | — | Hidden, still downloadable | — |
+| SPA and proxy fallback | Both | SPA | SPA | — |
+| Serve under a subpath | ✅ | ✅ | ✅ | — |
+| Unix socket | ✅ | — | ✅ | — |
+| Precompressed `.gz`/`.br` files | ✅ | — | — | — |
+| QR code for your phone | ✅ | ✅ | — | — |
+| WebDAV | Read-only | Read-only | ✅ | — |
+| Multiple users or per-path permissions | Multiple users | Multiple users | ✅ | — |
+| Limit writes to a folder | ✅ | Uploads only | ✅ | — |
+| Hashed passwords | SHA-256 or SHA-512 | SHA-256 or SHA-512 | SHA-512 crypt | — |
 
-Need read-write WebDAV or per-user permissions? dufs is a better fit. Need only a quick listing with nothing to install? `python -m http.server` is already on most machines. Comparison checked against http-server 14.1.1, miniserve 0.35.0, dufs 0.47.0 and Python 3.15, in December 2026.
+Need read-write WebDAV or per-user permissions? dufs is a better fit. Need only a quick listing with nothing to install? `python -m http.server` is already on most machines. Comparison checked against miniserve 0.35.0, dufs 0.47.0 and Python 3.15, in December 2026.
 
 ## Install
 
