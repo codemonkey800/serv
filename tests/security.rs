@@ -2353,7 +2353,9 @@ async fn raw_put_never_leaves_the_root() {
             if res.status == 0 || res.status >= 500 {
                 failures.push(format!("PUT {p}: status {}", res.status));
             }
-            let refused = must_refuse(p) || symlinks.contains(p);
+            // The escaping links exist only in the Unix fixture; on Windows these names are
+            // ordinary paths inside the root, so only the climbing payloads must be refused.
+            let refused = must_refuse(p) || (cfg!(unix) && symlinks.contains(p));
             if refused && (200..300).contains(&res.status) {
                 failures.push(format!("PUT {p}: status {}", res.status));
             }
@@ -2378,6 +2380,22 @@ async fn raw_put_never_leaves_the_root() {
                 assert!(
                     fx.root.join(link).symlink_metadata().unwrap().is_symlink(),
                     "follow={follow}: {link} was replaced"
+                );
+            }
+        }
+        // Without the links the same names are plain uploads, and they land inside the root.
+        #[cfg(windows)]
+        {
+            for name in [
+                "esc_file",
+                "esc.png",
+                "sub/up/sentinel.txt",
+                "sub/up/outside/secret.txt",
+            ] {
+                assert_eq!(
+                    std::fs::read(fx.root.join(name)).unwrap(),
+                    b"PWNED",
+                    "follow={follow}: {name} did not land inside the root"
                 );
             }
         }
