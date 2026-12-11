@@ -200,12 +200,13 @@ mod tests {
         let cfg = Config::for_root(dir.path());
         let root = Root {
             canon: std::fs::canonicalize(&cfg.root).unwrap(),
+            file: None,
         };
         Fixture {
             dir,
             root,
             opts: ResolveOpts {
-                allow_dotfiles: true,
+                names: Default::default(),
                 follow_external_symlinks: false,
             },
         }

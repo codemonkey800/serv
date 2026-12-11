@@ -90,6 +90,7 @@ describe('info()', () => {
     ffmpeg: false,
     lanUrls: [],
     maxUpload: null,
+    file: null,
   };
   beforeEach(() => resetInfo());
   afterEach(() => vi.unstubAllGlobals());

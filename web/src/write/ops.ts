@@ -1,10 +1,11 @@
-// mkdir, rename and delete against the browser: call the route, drop stale listings, refresh,
+// mkdir, rename, move and delete against the browser: call the route, drop stale listings, refresh,
 // and leave a sensible selection.
 import { flush } from 'solid-js';
 import { invalidate, listings } from '../api/cache';
-import { encodePath, mkdir, remove, rename } from '../api/client';
+import { encodePath, mkdir, move, remove, rename } from '../api/client';
 import type { Entry } from '../api/types';
 import type { BrowserHandle } from '../browser/hooks';
+import { sizes } from '../browser/sizes';
 import { parentDir } from './names';
 
 /** Drops the folder's cached listings. A changed folder also drops everything, since its subtree moved. */
@@ -38,16 +39,10 @@ export async function renameEntry(h: BrowserHandle, entry: Entry, newName: strin
 }
 
 /**
- * Deletes an entry; folders go with `recursive: true`. The selection moves to the entry that
- * took its place in the list, or the one before it at the end.
+ * Refreshes the browsed folder after `entry` left it and selects the entry that took its place
+ * in the list, or the one before it at the end. `at` is the entry's index before the change.
  */
-export async function deleteEntry(h: BrowserHandle, entry: Entry): Promise<void> {
-  const dir = parentDir(entry.path);
-  const before = h.shown();
-  const at = before.findIndex((e) => e.path === entry.path);
-  await remove(encodePath(entry.path), entry.isDir);
-  invalidateAfter(dir, entry.isDir);
-  if (h.dir() !== dir) return;
+async function refreshAfterRemoval(h: BrowserHandle, at: number): Promise<void> {
   await h.refresh();
   // Writes are batched; flush so the refreshed order is readable now.
   flush();
@@ -58,4 +53,50 @@ export async function deleteEntry(h: BrowserHandle, entry: Entry): Promise<void>
   }
   const next = after[Math.min(Math.max(at, 0), after.length - 1)];
   h.select(next.path);
+}
+
+/**
+ * Deletes an entry; folders go with `recursive: true`. The selection moves to the entry that
+ * took its place in the list, or the one before it at the end.
+ */
+export async function deleteEntry(h: BrowserHandle, entry: Entry): Promise<void> {
+  const dir = parentDir(entry.path);
+  const at = h.shown().findIndex((e) => e.path === entry.path);
+  await remove(encodePath(entry.path), entry.isDir);
+  invalidateAfter(dir, entry.isDir);
+  if (h.dir() !== dir) return;
+  await refreshAfterRemoval(h, at);
+}
+
+/** `dir` and every folder above it, as the folder paths the size cache is keyed by. */
+function withAncestors(dir: string): string[] {
+  const parts = dir.split('/').filter(Boolean);
+  return ['/', ...parts.map((_, i) => '/' + parts.slice(0, i + 1).join('/') + '/')];
+}
+
+/**
+ * Moves an entry into the folder `destDir`, keeping its name. In the source folder the selection
+ * goes to the entry that took its place when the moved entry was the selected one, and otherwise
+ * stays where it is; in the destination the moved entry is selected.
+ */
+export async function moveEntry(h: BrowserHandle, entry: Entry, destDir: string): Promise<Entry> {
+  const dir = parentDir(entry.path);
+  const at = h.shown().findIndex((e) => e.path === entry.path);
+  const wasSelected = h.selected()?.path === entry.path;
+  const e = await move(encodePath(entry.path), encodePath(destDir));
+  if (entry.isDir) listings.clear();
+  else {
+    invalidate(dir);
+    invalidate(destDir);
+  }
+  // The folders on both sides, and the ones above them, hold different amounts now.
+  sizes.forget(new Set([...withAncestors(dir), ...withAncestors(destDir)]));
+  if (h.dir() === dir) {
+    if (wasSelected) await refreshAfterRemoval(h, at);
+    else await h.refresh();
+  } else if (h.dir() === destDir) {
+    await h.refresh();
+    h.select(e.path);
+  }
+  return e;
 }

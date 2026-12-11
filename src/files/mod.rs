@@ -174,7 +174,7 @@ pub async fn serve_raw(s: &AppState, head: bool, headers: &HeaderMap, file: Reso
 /// `safe_path::resolve` off the async runtime.
 async fn resolve(s: &AppState, path: String) -> Result<Resolved, PathError> {
     let root = s.root.clone();
-    let opts = s.config.resolve_opts();
+    let opts = s.resolve_opts();
     tokio::task::spawn_blocking(move || safe_path::resolve(&root, &path, &opts))
         .await
         .unwrap_or(Err(PathError::NotFound))
@@ -208,7 +208,7 @@ async fn serve_dir(s: &AppState, ctx: &Ctx, dir: Resolved, req: Request) -> Resp
             return serve_file(s, ctx, r).await;
         }
     }
-    if !s.config.show_dir {
+    if !s.listings_on() {
         return crate::fallback::not_found(s, req).await;
     }
     if let Some(kind) = ctx.flags.plain {
@@ -268,7 +268,13 @@ async fn serve_file(s: &AppState, ctx: &Ctx, file: Resolved) -> Response {
     let name = file.rel.rsplit('/').next().unwrap_or_default().to_string();
     let content_type = content_type_for(s, &name).await;
 
+    // Single-file mode: the file also answers at `/`, which carries no name.
+    let nameless = s.root.file.is_some() && !ctx.raw && !at_file_name(ctx, &file);
+
     if ctx.flags.view && accepts_html(&ctx.headers) {
+        if nameless {
+            return redirect_to_viewer(s, &name, ctx.query.as_deref());
+        }
         return crate::ui::shell(s);
     }
     if ctx.flags.hash {
@@ -278,7 +284,8 @@ async fn serve_file(s: &AppState, ctx: &Ctx, file: Resolved) -> Response {
     let is_html = mime::essence(&content_type) == "text/html";
     let inject = !ctx.raw && s.config.live_reload && is_html;
     let has_range = ctx.headers.contains_key(header::RANGE);
-    let precompress = !ctx.raw && (s.config.brotli || s.config.gzip);
+    // `report.pdf.gz` is another file in the folder, so it is never a sibling of the one served.
+    let precompress = !ctx.raw && s.root.file.is_none() && (s.config.brotli || s.config.gzip);
 
     let variant = if precompress && !has_range && !inject {
         pick_sibling(s, &ctx.headers, &file).await
@@ -324,7 +331,14 @@ async fn serve_file(s: &AppState, ctx: &Ctx, file: Resolved) -> Response {
         set(
             &mut headers,
             header::CONTENT_DISPOSITION,
-            &content_disposition(&name),
+            &content_disposition("attachment", &name),
+        );
+    } else if nameless {
+        // The URL has no file name, so tell `curl -OJ` and the browser's Save what to call it.
+        set(
+            &mut headers,
+            header::CONTENT_DISPOSITION,
+            &content_disposition("inline", &name),
         );
     }
 
@@ -516,8 +530,33 @@ fn not_modified(headers: &HeaderMap, etag: &str, mtime: SystemTime) -> bool {
     false
 }
 
-/// `attachment` with an ASCII fallback name and an RFC 5987 `filename*`.
-fn content_disposition(name: &str) -> String {
+/// Whether the request path, decoded, is exactly the resolved file's `/<name>`.
+fn at_file_name(ctx: &Ctx, file: &Resolved) -> bool {
+    percent_decode_str(&ctx.path).decode_utf8_lossy() == file.rel
+}
+
+/// 302 from the nameless `/?view` to the one URL that serves the viewer, `/<name>?view`.
+fn redirect_to_viewer(s: &AppState, name: &str, query: Option<&str>) -> Response {
+    let mut loc = format!("/{}", utf8_percent_encode(name, SEGMENT));
+    if let Some(q) = query {
+        loc.push('?');
+        loc.push_str(q);
+    }
+    let loc = s.config.path_prefix.join(&loc);
+    let mut res = Response::new(Body::empty());
+    *res.status_mut() = StatusCode::FOUND;
+    match HeaderValue::from_str(&loc) {
+        Ok(v) => {
+            res.headers_mut().insert(header::LOCATION, v);
+            res
+        }
+        Err(_) => crate::api::error(StatusCode::BAD_REQUEST, "bad_request", "invalid path"),
+    }
+}
+
+/// `disposition` (`attachment` or `inline`) with an ASCII fallback name and an RFC 5987
+/// `filename*`.
+fn content_disposition(disposition: &str, name: &str) -> String {
     let ascii: String = name
         .chars()
         .map(|c| {
@@ -529,7 +568,7 @@ fn content_disposition(name: &str) -> String {
         })
         .collect();
     let encoded = utf8_percent_encode(name, ATTR);
-    format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
+    format!("{disposition}; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
 }
 
 /// Finds an allowed `.br` (preferred) or `.gz` sibling that is a file inside the root.
@@ -719,9 +758,10 @@ mod tests {
     #[test]
     fn disposition() {
         assert_eq!(
-            content_disposition("na\"me é.txt"),
+            content_disposition("attachment", "na\"me é.txt"),
             "attachment; filename=\"na_me _.txt\"; filename*=UTF-8''na%22me%20%C3%A9.txt"
         );
+        assert!(content_disposition("inline", "a.txt").starts_with("inline; filename=\"a.txt\""));
     }
 
     fn state(
@@ -732,7 +772,7 @@ mod tests {
         let mut c = Config::for_root(root);
         c.cache_dir = cache.to_path_buf();
         edit(&mut c);
-        AppState::new(c, "127.0.0.1:0".parse().unwrap()).unwrap()
+        AppState::new(c, "127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()).unwrap()
     }
 
     async fn raw(s: &AppState, head: bool, headers: &HeaderMap, rel: &str) -> Response {

@@ -1,4 +1,4 @@
-//! Write mode: upload, mkdir, rename, delete.
+//! Write mode: upload, mkdir, rename, move, delete.
 //!
 //! [`crate::api::fs`] checks that the caller holds an operation in some rule. The per-path
 //! checks live here, because the path is only known once the request is read: each write is
@@ -20,7 +20,12 @@ use percent_encoding::percent_decode_str;
 use crate::access::{Access, Caller, Op};
 use crate::api::list::{Entry, link_target};
 use crate::files::mime;
+use crate::names::{Excluded, NameFilter};
 use crate::safe_path::{self, PathError, ResolveOpts, Resolved, Root};
+
+mod mv;
+
+pub use mv::move_entry;
 
 /// Why a write failed. [`crate::api::fs`] maps each variant to the JSON error shape.
 #[derive(Debug)]
@@ -64,8 +69,8 @@ pub struct Ctx {
     /// The folder rules, checked against every write path.
     pub access: Arc<Access>,
     pub caller: Caller,
-    /// False with `--no-dotfiles`: dotfile names and parents are refused.
-    pub dotfiles: bool,
+    /// Dotfiles (with `--no-dotfiles`) and `--hide` names: refused as new names and parents.
+    pub names: Arc<NameFilter>,
     /// False with `-d false`: a response never names another path, so no `linkTarget`.
     pub show_dir: bool,
     /// `--follow-external-symlinks`: a link leaving the root reports its target's metadata,
@@ -75,10 +80,10 @@ pub struct Ctx {
 }
 
 impl Ctx {
-    /// Parents resolve with the dotfile policy applied and the follow flag always off.
+    /// Parents resolve with the name filter applied and the follow flag always off.
     fn opts(&self) -> ResolveOpts {
         ResolveOpts {
-            allow_dotfiles: self.dotfiles,
+            names: self.names.clone(),
             follow_external_symlinks: false,
         }
     }
@@ -155,10 +160,19 @@ impl Ctx {
         Ok(dir)
     }
 
-    /// Refuses new names with a dotfile segment under `--no-dotfiles`.
+    /// Refuses new names with a segment that is a dotfile under `--no-dotfiles`, or matches
+    /// a `--hide` pattern.
     fn check_new_name(&self, rel_name: &str) -> WriteResult<()> {
-        if !self.dotfiles && rel_name.split('/').any(|s| s.starts_with('.')) {
-            return Err(WriteError::Forbidden("dotfiles are disabled"));
+        for seg in rel_name.split('/') {
+            match self.names.why(seg) {
+                Some(Excluded::Dotfile) => {
+                    return Err(WriteError::Forbidden("dotfiles are disabled"));
+                }
+                Some(Excluded::Hidden) => {
+                    return Err(WriteError::Forbidden("the name matches a --hide pattern"));
+                }
+                None => {}
+            }
         }
         Ok(())
     }
@@ -184,7 +198,7 @@ impl Ctx {
         // A broken link, or one that can't be shown, gets no target.
         let target = canon
             .filter(|_| self.show_dir)
-            .and_then(|c| link_target(&self.root, &c, meta.is_dir(), self.dotfiles));
+            .and_then(|c| link_target(&self.root, &c, meta.is_dir(), &self.names));
         let overrides = self.mimetypes.as_deref().map(mime::load_overrides);
         Ok(Entry::new(
             dir_rel,
@@ -226,7 +240,7 @@ fn locate(ctx: &Ctx, op: Op, url_path: &str) -> WriteResult<Existing> {
         return Err(WriteError::BadRequest("the root can't be changed"));
     }
     safe_path::validate_name(&name)?;
-    if !ctx.dotfiles && name.starts_with('.') {
+    if ctx.names.excludes(&name) {
         return Err(WriteError::Path(PathError::NotFound));
     }
     let parent_raw = if parent_raw.is_empty() {
@@ -234,7 +248,7 @@ fn locate(ctx: &Ctx, op: Op, url_path: &str) -> WriteResult<Existing> {
     } else {
         parent_raw
     };
-    let asked_parent = safe_path::asked(parent_raw, ctx.dotfiles)?;
+    let asked_parent = safe_path::asked(parent_raw, &ctx.names)?;
     ctx.check_asked(op, &asked_parent)?;
     let parent = safe_path::resolve(&ctx.root, parent_raw, &ctx.opts())?;
     if !parent.is_dir() {
@@ -258,7 +272,7 @@ fn locate(ctx: &Ctx, op: Op, url_path: &str) -> WriteResult<Existing> {
 pub fn mkdir(ctx: &Ctx, path: &str, name: &str) -> WriteResult<Entry> {
     safe_path::validate_name(name)?;
     ctx.check_new_name(name)?;
-    let asked = safe_path::asked(path, ctx.dotfiles)?;
+    let asked = safe_path::asked(path, &ctx.names)?;
     ctx.check_asked(Op::Mkdir, &asked)?;
     let dir = ctx.folder(path)?;
     ctx.check_real(Op::Mkdir, &asked, &ctx.real_of(&dir)?)?;
@@ -409,7 +423,7 @@ pub fn prepare_upload(
     let (subdirs, file_name) = rel_name.rsplit_once('/').unwrap_or(("", rel_name));
     let subdirs: Vec<&str> = subdirs.split('/').filter(|n| !n.is_empty()).collect();
 
-    let asked_base = safe_path::asked(path, ctx.dotfiles)?;
+    let asked_base = safe_path::asked(path, &ctx.names)?;
     let mut asked_dir = asked_base.clone();
     asked_dir.extend(&subdirs);
     ctx.check_asked(Op::Upload, &asked_dir)?;

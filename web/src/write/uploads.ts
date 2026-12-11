@@ -25,7 +25,7 @@ export interface UploadItem {
   loaded: number;
   status: UploadStatus;
   error?: string;
-  /** How the server treats a taken name: `fail` first, then what the user picked. */
+  /** How the server treats a taken name: `fail` unless the caller chose otherwise, then what the user picked. */
   onConflict: OnConflict;
   startedAt: number;
   entry?: Entry;
@@ -155,7 +155,7 @@ export class UploadQueue {
     return this.items.find((i) => i.status === 'conflict');
   }
 
-  add(files: PickedFile[], dir: string, canOverwrite = false): UploadItem[] {
+  add(files: PickedFile[], dir: string, canOverwrite = false, onConflict: OnConflict = 'fail'): UploadItem[] {
     if (!files.length) return [];
     if (!this.busy) {
       this.batchStart = Date.now();
@@ -172,7 +172,7 @@ export class UploadQueue {
       size: f.file.size,
       loaded: 0,
       status: 'waiting',
-      onConflict: 'fail',
+      onConflict,
       startedAt: 0,
     }));
     this.items.push(...added);

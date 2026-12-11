@@ -12,8 +12,9 @@ use crate::layers::NoCompress;
 use crate::state::AppState;
 
 pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
-    // A folder archive reveals more than a listing, so `-d false` hides it too.
-    if !s.config.show_dir {
+    // A folder archive reveals more than a listing, so `-d false` hides it too, and so does
+    // serving one file: there is no folder to archive.
+    if !s.listings_on() {
         return super::search::listings_disabled();
     }
     let query = req.uri().query().unwrap_or("");
@@ -50,7 +51,7 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
     };
     let opts = WalkOpts {
         root: s.root.canon.clone(),
-        dotfiles: s.config.dotfiles,
+        names: s.names.clone(),
         follow_external_symlinks: s.config.follow_external_symlinks,
     };
     let body = match format {

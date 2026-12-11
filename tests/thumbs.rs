@@ -383,7 +383,7 @@ async fn video_thumbnail_from_ffmpeg() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_identical_requests_generate_once() {
     use serv::config::Config;
-    use serv::safe_path::{Root, resolve};
+    use serv::safe_path::{ResolveOpts, Root, resolve};
     use serv::thumbs::Thumbs;
     use std::sync::Arc;
 
@@ -400,7 +400,10 @@ async fn concurrent_identical_requests_generate_once() {
     let src = resolve(
         &Root::new(root.path()).unwrap(),
         "/big.png",
-        &config.resolve_opts(),
+        &ResolveOpts {
+            names: Default::default(),
+            follow_external_symlinks: config.follow_external_symlinks,
+        },
     )
     .unwrap();
 

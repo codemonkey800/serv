@@ -21,6 +21,7 @@ use tokio::sync::mpsc;
 
 use super::xml::{self, PropRequest, Resource};
 use crate::files::{etag, mime};
+use crate::names::NameFilter;
 use crate::safe_path::{PathError, Resolved, Root};
 use crate::state::AppState;
 
@@ -94,7 +95,7 @@ pub async fn handle(s: &AppState, req: Request) -> Response {
         Some(dir) => {
             let walk = Walk {
                 root: s.root.clone(),
-                dotfiles: s.config.dotfiles,
+                names: s.names.clone(),
                 follow_external: s.config.follow_external_symlinks,
                 overrides,
                 prop: prop.clone(),
@@ -280,7 +281,7 @@ fn multistatus(body: Body) -> Response {
 /// What the walker needs, owned so it can move to the blocking thread.
 struct Walk {
     root: Arc<Root>,
-    dotfiles: bool,
+    names: Arc<NameFilter>,
     follow_external: bool,
     overrides: Option<Overrides>,
     prop: PropRequest,
@@ -321,7 +322,7 @@ fn walk_dir(dir: fs::ReadDir, walk: &Walk, mut buf: String, tx: &mpsc::Sender<io
                 return;
             }
         };
-        let Some(name) = crate::api::list::visible_name(item.file_name(), walk.dotfiles) else {
+        let Some(name) = crate::api::list::visible_name(item.file_name(), &walk.names, true) else {
             continue;
         };
         if super::is_probe_name(&name) {

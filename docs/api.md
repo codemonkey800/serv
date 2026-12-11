@@ -32,6 +32,17 @@ field is listed here. All internal routes live under `/__serv/`; every other pat
   ignored.
 - **`-d false`** turns off listings. Then `list`, `search`, `size` and `download` return 404
   `not_found` before looking at their parameters. `--webdav` refuses to start with it.
+- **Single file**: when `PATH` is a file, the root is that one file. It answers at `/` and at
+  `/<name>`, the last part of the path as given (a symlink keeps the link's name; the match is
+  exact, so `/<name>/` and a different case are 404). Every other path is `not_found`, before
+  the filesystem is touched, whatever the route. `list`, `search`, `size` and `download` return
+  404 `not_found` as with `-d false`. `thumb`, `meta`, `zip/list`, `zip/entry`, `vtt` and `?hash`
+  answer only for the file (`path=/<name>` or `path=/`) and 404 for anything else. `subtitles`
+  always returns `{"tracks": []}`, because sidecar files are other files. The `fs/*` routes,
+  `fs/move` included, return 403 `write_disabled`, and `/dav/` is an ordinary missing path.
+  serv refuses to start with any write flag, `--webdav` or `--spa`, and when `--no-dotfiles` or
+  `--hide` would hide the file's name. Over a `unix:` socket it works the same, and `info` has
+  empty `lanUrls`.
 
 ## Shapes
 
@@ -54,7 +65,7 @@ field is listed here. All internal routes live under `/__serv/`; every other pat
 - `kind` is one of `directory`, `image`, `video`, `audio`, `pdf`, `markdown`, `code`, `text`,
   `csv`, `json`, `font`, `archive`, `html`, `other`.
 - `size` is 0 for folders. `hidden` is true for dotfiles.
-- `linkTarget` is present only on a symlink that resolves inside the root. It is the root-relative path of the final target, with a trailing `/` for a folder (`/` for the root itself), and not URL-encoded. It is omitted, never `null`, on every other entry, on a link leaving the root (listed only with `--follow-external-symlinks`), when the target is not valid UTF-8, when the target path has a dotfile part and `--no-dotfiles` is set, on a broken link in a write response, and in every write response when directory listings are off (`-d false`). A write response for a link leaving the root also describes the link itself, not the outside target. Paths outside the root are never shown. Example: `{ "name": "latest", "path": "/pics/latest", "isSymlink": true, "linkTarget": "/pics/2025/", ... }`.
+- `linkTarget` is present only on a symlink that resolves inside the root. It is the root-relative path of the final target, with a trailing `/` for a folder (`/` for the root itself), and not URL-encoded. It is omitted, never `null`, on every other entry, on a link leaving the root (listed only with `--follow-external-symlinks`), when the target is not valid UTF-8, when a part of the target path is a dotfile and `--no-dotfiles` is set, when a part matches `--hide`, on a broken link in a write response, and in every write response when directory listings are off (`-d false`). A write response for a link leaving the root also describes the link itself, not the outside target. Paths outside the root are never shown. Example: `{ "name": "latest", "path": "/pics/latest", "isSymlink": true, "linkTarget": "/pics/2025/", ... }`.
 
 ### Listing
 
@@ -94,7 +105,7 @@ when `can` holds any write operation. A folder outside the served folder, reache
 
 ```
 GET|HEAD /__serv/health      text/plain "ok"; no login needed
-GET  /__serv/api/info        {version, rootName, writable, can, auth, tls, liveReload, thumbs, readme, ffmpeg, lanUrls[], maxUpload|null}
+GET  /__serv/api/info        {version, rootName, file: Entry|null, writable, can, auth, tls, liveReload, thumbs, readme, ffmpeg, lanUrls[], maxUpload|null}
 GET  /__serv/api/list?path=&hidden=1   Listing  (also: GET /<dir>/ with Accept: application/json)
 GET  /__serv/api/search?q=&path=&limit=&hidden=1   {results:[{path,name,kind,isDir,score,indices[]}], truncated, indexing}
 GET  /__serv/api/size?path=          {bytes, files, partial}
@@ -108,6 +119,7 @@ GET  /__serv/download?path=&format=zip|tar|tar.gz   a folder as a streamed zip, 
 PUT  /__serv/api/fs/upload?path=<dir>&name=<rel name>&onConflict=fail|overwrite|rename   raw body -> Entry
 POST /__serv/api/fs/mkdir   {path, name}         -> Entry
 POST /__serv/api/fs/rename  {path, newName}      -> Entry
+POST /__serv/api/fs/move    {path, dest}         -> Entry
 POST /__serv/api/fs/delete  {path, recursive}    -> {ok: true}
 GET  /__serv/livereload      text/event-stream (event: reload | css, data: root-relative path, no leading /)
 GET  /__serv/livereload.js
@@ -123,19 +135,21 @@ method returns 405 with code `bad_request`.
 
 - **health**: 200 with the body `ok` and `Cache-Control: no-store`. `HEAD` works too. It never asks for credentials and ignores an `Authorization` header, so it also answers when the header is wrong. Only the exact path is exempt: `/__serv/health/` and every other route are checked as usual. Under a path prefix it is `/files/__serv/health`. Another method gets 405, except `OPTIONS` with `--cors`, which the CORS layer answers first. It says the process answers HTTP, not that the served folder is readable.
 - **info**: `rootName` is the root folder's name, or its full path when it has none. `auth` is true when at least one user is defined.
+  `file` is `null` when serving a folder. When serving a single file it is that file's Entry, with `path` set to `/<name>`, and `rootName` is the served name (the link's name for a symlink).
   `thumbs` is false with `--no-thumbs`. `readme` is false with `--no-readme`. `ffmpeg` is true when ffmpeg was found on PATH.
   `writable` is true when the caller holds a write operation in any folder, even when `can` has none, so the UI loads its write layer when only a subfolder is writable. `can` lists the caller's operations at the root, in the same
   order as a Listing's `can`; each Listing's `can` gives them per folder.
-  `lanUrls` is the list the banner prints: IPv4 URLs first, then IPv6 ones when serv listens on IPv6. `maxUpload` is in bytes, or `null` when unlimited.
+  `lanUrls` is the list the banner prints: IPv4 URLs first, then IPv6 ones when serv listens on IPv6. A Unix socket adds no URL, so the list is empty when serv listens only on sockets. `maxUpload` is in bytes, or `null` when unlimited.
   There is no README route. The UI picks the README from the `Listing` entries (so hidden-file and symlink rules apply) and fetches it as a raw file.
 - **list**: `path` defaults to `/` and must be a folder; a file gives 400 `bad_request`.
-  Dotfiles are listed only with `hidden=1`, and never with `--no-dotfiles`. Folders sort
+  Dotfiles are listed only with `hidden=1`, and never with `--no-dotfiles`. Names matching
+  `--hide` are never listed, with or without `hidden=1`. Folders sort
   first, then natural case-insensitive name order. Names that aren't UTF-8, broken symlinks,
   and symlinks leaving the root (without `--follow-external-symlinks`) are left out. A folder
   serv can't read gives 403 `forbidden`.
 - **search**: `q` is required (400 when empty). `limit` defaults to 100 and is clamped to
   1..1000; a non-number gives 400. `path` scopes results to a folder; a file gives 400.
-  `hidden=1` includes dotfiles, and is ignored with `--no-dotfiles`. `indices` are sorted
+  `hidden=1` includes dotfiles, and is ignored with `--no-dotfiles`. Names matching `--hide`, and anything under a folder that matches, are never indexed or counted in folder sizes. `indices` are sorted
   char positions within `path` that matched. `indexing` is true, with empty `results`, when
   the first index build takes longer than 300 ms. `truncated` is true when the index hit its
   cap of 1,000,000 entries, not when `limit` cut the results.
@@ -178,13 +192,13 @@ method returns 405 with code `bad_request`.
   - A tar keeps the read, write and execute bits and modification times, and drops setuid,
     setgid and sticky. Owner ids are 0 and owner names are
     empty. Symlinks are followed and stored as regular files and folders, never as links.
-    The tar skips the same things as the zip: dotfiles (with `--no-dotfiles`) and links
+    The tar skips the same things as the zip: dotfiles (with `--no-dotfiles`), names matching `--hide` at any depth, and links
     leaving the root (without `--follow-external-symlinks`).
   - A file that changes size while it is read is cut, or padded with zeros, to the size in its
     header. A read error mid-file ends the stream early, so the client sees a failed download.
 - **livereload**: both routes return 404 `not_found` without `--live-reload`. Changes are
   debounced for 100 ms into one event. The event is `css` when every changed file is a
-  `.css`, else `reload`. Upload temp files are ignored. With `--live-reload`, served HTML
+  `.css`, else `reload`. Upload temp files are ignored, and so is a path with a name that `--hide` matches or that `--no-dotfiles` excludes, so its name is never sent. With `--live-reload`, served HTML
   gets `<script src="/__serv/livereload.js">` before `</body>`; under a path prefix the
   `src` starts with it (`/files/__serv/livereload.js`). The script finds the event stream
   next to itself, so it works under any prefix.
@@ -201,13 +215,14 @@ method returns 405 with code `bad_request`.
   - **Trigger.** Only the bare key counts, as with `?hash`. `?raw=1` and `?simple=1` are ordinary query strings. On a file both are ignored and the file is served as usual. They win over `index.html`, `?browse` and `Accept: application/json`. With both, `?simple` wins. `?hash` on a folder is still a 400.
   - **`?raw`.** `text/html; charset=utf-8`. A table with one row per entry: name, size in bytes and modification time in UTC. A symlink row ends its name cell with ` -> /root/relative/target` after the name link, or ` (link)` when it has no `linkTarget`. That text is plain, not a link, so `wget -r` has nothing extra to walk. Folder links keep `?raw`, file links are the raw file, and a `../` row links to the parent except at the root. Hrefs are absolute paths, percent-encoded, and start with the path prefix. Names are HTML-escaped, with control characters shown as U+FFFD. There is no script or style. It is sent with `Content-Security-Policy: default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'`.
   - **`?simple`.** `text/plain; charset=utf-8`. One name per line, each line ending in a line feed, folders with a trailing `/`. Names are as on disk, not URL-encoded. A name with a control character, such as a line break, is left out. An empty folder gives an empty body.
-  - **Rules.** The same entries and order as `list`. `hidden=1` adds dotfiles, and the links in `?raw` keep it. `--no-dotfiles`, symlinks and basic auth apply as for `list`. With `-d false` the request takes the fallback chain, so 404 by default. A folder serv can't read gives 403 `forbidden`, as a JSON error. Both send `Cache-Control: no-cache` and `X-Content-Type-Options: nosniff`.
+  - **Rules.** The same entries and order as `list`. `hidden=1` adds dotfiles, and the links in `?raw` keep it. `--no-dotfiles`, `--hide`, symlinks and basic auth apply as for `list`. With `-d false` the request takes the fallback chain, so 404 by default. A folder serv can't read gives 403 `forbidden`, as a JSON error. Both send `Cache-Control: no-cache` and `X-Content-Type-Options: nosniff`.
   - **Shell.** The UI shell carries a `<noscript>` link to `?raw`. It is a relative link, so it works under any path prefix.
 - `?download` adds `Content-Disposition: attachment`.
+- **Single file.** The root file is the response at `/` and at `/<name>`, with the same bytes, `ETag` and `Content-Type`. At `/` the URL carries no name, so the response adds `Content-Disposition: inline; filename="<name>"` (`attachment` with `?download`), which makes `curl -OJ` and Save As use the right name. `/<name>` has none. `?view` with an `Accept` that includes `text/html` returns the UI viewer at `/<name>` only. At `/` it is a 302 to `{prefix}/<name>?view`, with the query kept. The `-g` and `-b` siblings, `404.html` and every other file in the folder are never opened, even with `--follow-external-symlinks`. A path that isn't the file takes the fallback chain, so `-P` still proxies, but `--spa` can't be on.
 - `?hash` on a file returns its SHA-256 instead of its bytes.
   - **Trigger.** Only the bare key counts, alone or next to other parameters (`?download&hash`). `?hash=` and `?hash=abc` are ordinary query strings, so the file is served as usual. That keeps cache-busters like `app.js?hash=3f2a1` working.
   - **Response.** 200 with exactly 64 lowercase hex characters and no trailing newline, so it compares directly with `sha256sum`. Headers: `Content-Type: text/plain; charset=utf-8`, `Content-Length: 64`, `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`. There is no JSON form.
-  - **Access.** It goes through the same checks as a plain `GET` of the file (auth, `--no-dotfiles`, symlinks, `..`), with no flag of its own. A missing path takes the usual fallback chain.
+  - **Access.** It goes through the same checks as a plain `GET` of the file (auth, `--no-dotfiles`, `--hide`, symlinks, `..`), with no flag of its own. A missing path takes the usual fallback chain.
   - **Folders.** A folder, with or without the trailing `/`, and anything that is not a regular file gives 400 `bad_request`. There is no redirect, and `index.html` is not hashed in its place.
   - **Which bytes.** The digest is of the file on disk. Precompressed siblings (`-g`, `-b`), on-the-fly compression and the `--live-reload` script change nothing, so HTML that `--live-reload` serves with a script added will not match its digest. `Range` is ignored. `-e` applies as usual: `/page?hash` hashes `page.html`.
   - **`?view` and `?download`.** `?view` with an `Accept` that includes `text/html` still returns the UI. `?hash` wins over `?download`, so there is no `Content-Disposition`.
@@ -233,9 +248,9 @@ The `/__serv/api/fs/*` routes check these guards in order. Each failure is 403
 `write_disabled`, except step 2:
 
 1. A write operation must be on somewhere: `--write`, or an `--allow-*` flag with or without a folder.
-2. The caller must hold the route's own operation (`upload`, `mkdir`, `rename` or `delete`) in some
-   folder, else 403 `forbidden`. The check runs before the body is read. Which folder is checked
-   next, under [Folder limits](#folder-limits).
+2. The caller must hold the route's own operation (`upload`, `mkdir`, `rename` or `delete`; `move`
+   needs `rename`) in some folder, else 403 `forbidden`. The check runs before the body is read.
+   Which folder is checked next, under [Folder limits](#folder-limits).
 3. The header `X-Serv-Write: 1` must be present.
 4. An `Origin` header, when sent, must match the request's host: scheme defaults aside,
    the same host and port as `Host` (or the URI authority on HTTP/2). No `Origin` passes.
@@ -246,8 +261,9 @@ The `/__serv/api/fs/*` routes check these guards in order. Each failure is 403
 
 They never get CORS headers, even with `--cors`.
 
-At startup, `--write` or any `--allow-*` flag, with or without a folder, on a non-loopback address refuses to run
-without a login (`--auth`, or `--username` and `--password`), unless `--unsafe-open-write` is given.
+At startup, `--write` or any `--allow-*` flag, with or without a folder, on a non-loopback address
+(a Unix socket counts as local) refuses to run without a login (`--auth`, or `--username` and
+`--password`), unless `--unsafe-open-write` is given.
 
 - **upload**: `path` defaults to `/` and must be a folder. `name` is required and may hold
   `/`, which creates the missing folders. The body streams to a temp file that is moved into
@@ -284,10 +300,38 @@ without a login (`--auth`, or `--username` and `--password`), unless `--unsafe-o
 - **mkdir**: `name` is a single segment. An existing name gives 409.
 - **rename**: within the same folder, never replacing anything: an existing `newName` gives
   409. A case-only rename works on case-insensitive filesystems.
+- **move**: `path` goes into the folder `dest`, which is a folder, not the new full path. The
+  entry keeps its name, and `dest` works with or without a trailing `/`. Both are percent-encoded
+  root-relative paths, and `/` is the root. The `Entry` is the moved one: its `path` is the decoded
+  path in `dest`, as requested (`/dest/doc one.txt`), so a `dest` that is a symlink to a folder in
+  the root is reported as asked, though the entry lands in the real folder. A move never replaces
+  anything: the name is checked just before the move, like `rename`, so a request that takes the
+  same name in that instant can still win the race:
+  - A name already taken in `dest` (a file, folder, symlink or broken link) gives 409
+    `conflict`, and so does a `dest` that is the folder the entry is already in.
+  - A folder moved into itself or its own subtree gives 400 `bad_request`, and so does a `dest`
+    whose requested path is the entry or goes through it (`{"path": "/link", "dest": "/link/"}`
+    with a link to a folder), because that path stops existing once the entry has moved. A
+    missing `path` or `dest` gives 404, and a `dest` that is a file gives 400, with or without a
+    trailing `/`.
+  - A move to another filesystem, such as a mount point inside the root, gives 400
+    `bad_request` (`can't move between filesystems`). There is no copy-and-delete fallback.
+  - A symlink moves as the link itself, and its target is untouched. A `dest` that leads out of
+    the root through a link is 403, even with `--follow-external-symlinks`.
+  - A relative link keeps its text when it moves, so it can end up pointing somewhere else. When
+    the moved entry is itself a symlink with a relative target, the target is resolved lexically
+    from `dest`, and a move that would aim it out of the root gives 403 (`../..` moved from
+    `/a/b` to `/`). Links inside a moved folder aren't checked, and neither are links met along
+    the target's path, so a link that now reaches outside is still only followed with
+    `--follow-external-symlinks`.
+  - It respects `--no-dotfiles` and `--hide`: a hidden source, or a `dest` that is hidden or
+    under a hidden folder, gives 404, as for the other writes.
+  - `move` needs `rename`, in the folder the entry leaves and in `dest`, each as asked and at its
+    real location (see [Folder limits](#folder-limits)). `can` has no `move`: it follows `rename`.
 - **delete**: permanent; there is no trash. `recursive` defaults to false, and a non-empty
-  folder without it gives 409. A symlink loses only the link.
-- The root can't be renamed or deleted (400). With `--no-dotfiles`, new dotfile names give
-  403 `forbidden`. JSON bodies are limited to 64 KiB; a bigger or malformed one gives 400.
+  folder without it gives 409. A symlink loses only the link. A recursive delete of a visible folder also removes the hidden names inside it, while a plain delete of a folder that holds only hidden names gives 409 (`the folder isn't empty; pass recursive`).
+- The root can't be renamed, moved or deleted (400). With `--no-dotfiles`, new dotfile names give
+  403 `forbidden`, and with `--hide`, so do new names that match a pattern (`the name matches a --hide pattern`). Renaming, moving or deleting an existing hidden entry, or writing under a hidden folder, gives 404. JSON bodies are limited to 64 KiB; a bigger or malformed one gives 400.
 
 #### Folder limits
 
@@ -308,6 +352,7 @@ What each route needs:
 | `upload` | `upload` in the target folder: `path` plus the folders in `name` | `mkdir` in the parent of each new folder. `onConflict=overwrite` acts as `fail` unless `delete` holds in the target folder. `rename` needs nothing more. All of it is checked before the body is read |
 | `mkdir` | `mkdir` in the folder `path` | |
 | `rename` | `rename` in the folder that holds the entry | The pinned check below |
+| `move` | `rename` in the folder that holds the entry and in the folder `dest` | The pinned check below. Both folders are checked as asked and at their real location, so a limit can't be dodged by moving in or out |
 | `delete` | `delete` in the folder that holds the entry | The pinned check below |
 
 A refusal is 403 `forbidden` with the message `{op} is not allowed in {folder}`, for example
@@ -315,12 +360,12 @@ A refusal is 403 `forbidden` with the message `{op} is not allowed in {folder}`,
 in `/`, never its real location, so a symlink's target is not revealed. The refusal comes before
 the body is read, and nothing is created or changed.
 
-A symlink is the entry itself for `rename` and `delete`: they act on the link and are judged by the
+A symlink is the entry itself for `rename`, `move` and `delete`: they act on the link and are judged by the
 folder that holds it, never by its target. The target is unchanged.
 
 **Pinned folders.** A folder with a rule of its own, or one that holds such a rule below it, can't be
-renamed or deleted, by any caller: with `--allow-upload=a/b`, neither `/a` nor `/a/b` can be renamed
-or deleted, not even with `recursive`. Doing so would change which folder the rule covers. The answer
+renamed, moved or deleted, by any caller: with `--allow-upload=a/b`, neither `/a` nor `/a/b` can be
+renamed, moved or deleted, not even with `recursive`. Doing so would change which folder the rule covers. The answer
 is 403 `forbidden`: `this folder has its own access rule, or holds one, so it can't be renamed or
 deleted`. Files and other folders inside are not pinned. A symlink to a pinned folder is not pinned.
 The folder is recognized by what is on disk, not by the name in the request: on a case-insensitive
@@ -328,7 +373,7 @@ filesystem `/INBOX` is the pinned folder `inbox` too.
 
 ## WebDAV
 
-With `--webdav`, `/dav`, `/dav/` and `/dav/<path>` are a read-only WebDAV (class 1) mount of the root folder: `/dav/a.txt` is `<root>/a.txt`. Without the flag none of this exists, and `/dav/...` is an ordinary file path. It follows the same rules as the rest of serv for path safety, auth, `--no-dotfiles` and symlinks. Errors are the JSON [Error](#error) bodies.
+With `--webdav`, `/dav`, `/dav/` and `/dav/<path>` are a read-only WebDAV (class 1) mount of the root folder: `/dav/a.txt` is `<root>/a.txt`. Without the flag none of this exists, and `/dav/...` is an ordinary file path. It follows the same rules as the rest of serv for path safety, auth, `--no-dotfiles`, `--hide` and symlinks. Errors are the JSON [Error](#error) bodies.
 
 ### Methods
 
@@ -380,7 +425,7 @@ Any property the response can't give, such as an unknown name, another namespace
 
 ### Hidden files and symlinks
 
-- Dotfiles are served and listed by default, and hidden and refused (404) with `--no-dotfiles`.
+- Dotfiles are served and listed by default, and hidden and refused (404) with `--no-dotfiles`. With `--hide`, names matching a pattern are hidden and refused (404) the same way. A symlink with a visible name that points into a hidden folder is still listed and served, and only its `linkTarget` is withheld.
 - Symlinks follow the file server's rules: one that leaves the root is 403 on GET and left out of listings unless `--follow-external-symlinks` is on, and a broken one is 404 and left out.
 - Names that macOS probes for are always 404 on GET, HEAD and PROPFIND, and never listed: `.DS_Store`, `._*`, `.localized`, `.Spotlight-V100`, `.Trashes`, `.fseventsd`, `.TemporaryItems` and `.metadata_never_index*`. A folder with one of these names is unreachable too. Finder asks for them constantly, so the request log shows many harmless 404s. OPTIONS and the 405 methods skip this filter.
 
@@ -395,7 +440,7 @@ Any property the response can't give, such as an unknown name, another namespace
 | 400 | a bad path, `Depth` header or PROPFIND body |
 | 401 | basic auth missing or wrong; it applies to `/dav` like everywhere else |
 | 403 | `Depth: infinity`; a symlink out of the root; a folder serv can't read |
-| 404 | nothing there, a probe name, or a dotfile with `--no-dotfiles` |
+| 404 | nothing there, a probe name, a dotfile with `--no-dotfiles`, or a name matching `--hide` |
 | 405 | any other method |
 | 413 | a PROPFIND body over 64 KiB |
 

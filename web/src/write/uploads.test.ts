@@ -290,6 +290,51 @@ describe('UploadQueue conflicts', () => {
   }
 });
 
+describe('UploadQueue with a chosen conflict policy', () => {
+  it('sends the first request with the policy it was added with', () => {
+    const { send, calls } = manualSender();
+    const q = new UploadQueue({ send });
+    q.add(pick('image.jpg'), '/d/', false, 'rename');
+    expect(calls[0].req).toMatchObject({ dir: '/d/', name: 'image.jpg', onConflict: 'rename' });
+    expect(q.items[0].onConflict).toBe('rename');
+  });
+
+  it('defaults to onConflict=fail', () => {
+    const { send, calls } = manualSender();
+    const q = new UploadQueue({ send });
+    q.add(pick('image.jpg'), '/d/');
+    expect(calls[0].req.onConflict).toBe('fail');
+  });
+
+  it('shows the name the server picked, keeping the folders of the original', async () => {
+    const { send, calls } = manualSender();
+    const q = new UploadQueue({ send });
+    q.add(pick('image.jpg', 'trip/IMG.HEIC'), '/d/', false, 'rename');
+    calls[0].reply(200, { name: 'image (1).jpg', path: '/d/image (1).jpg' });
+    calls[1].reply(200, { name: 'IMG (1).HEIC', path: '/d/trip/IMG (1).HEIC' });
+    await tick();
+    expect(q.items.map((i) => i.status)).toEqual(['done', 'done']);
+    expect(q.items.map((i) => i.name)).toEqual(['image (1).jpg', 'trip/IMG (1).HEIC']);
+    expect(q.items.map((i) => i.original)).toEqual(['image.jpg', 'trip/IMG.HEIC']);
+  });
+
+  it('a 409 fails with the server message and never asks', async () => {
+    const onError = vi.fn();
+    const { send, calls } = manualSender();
+    const q = new UploadQueue({ send, onError });
+    q.add(pick('image.jpg'), '/d/', false, 'rename');
+    calls[0].reply(409, { error: 'conflict', message: 'too many copies of that name' });
+    await tick();
+    await tick();
+    expect(q.items[0].status).toBe('failed');
+    expect(q.items[0].error).toBe('too many copies of that name');
+    expect(q.conflict).toBeUndefined();
+    expect(q.busy).toBe(false);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(onError).toHaveBeenCalledWith(q.items[0]);
+  });
+});
+
 describe('413', () => {
   it('names the max upload size from info', async () => {
     const { send, calls } = manualSender();

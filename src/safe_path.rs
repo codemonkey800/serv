@@ -5,21 +5,31 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use percent_encoding::percent_decode_str;
 
-/// The served root folder, stored canonicalized.
+use crate::names::NameFilter;
+
+/// The served root, stored canonicalized: a folder, or the one served file.
 #[derive(Debug, Clone)]
 pub struct Root {
+    /// Canonical path of the root folder, or of the file when serving a single file.
     pub canon: PathBuf,
+    /// The name the file is served under, when the root is one file; `None` for a folder.
+    pub file: Option<String>,
 }
 
 impl Root {
     /// Canonicalizes `path` so every later containment check compares canonical paths.
+    /// When `path` is a regular file, the root is that file alone (see [`served_name`]).
     pub fn new(path: impl AsRef<Path>) -> io::Result<Root> {
-        Ok(Root {
-            canon: fs::canonicalize(path)?,
-        })
+        let path = path.as_ref();
+        let canon = fs::canonicalize(path)?;
+        let file = fs::metadata(&canon)?
+            .is_file()
+            .then(|| served_name(path, &canon));
+        Ok(Root { canon, file })
     }
 
     /// `canon` as a path below the root (empty for the root itself), or `None` when it lies
@@ -85,6 +95,17 @@ pub fn rule_folder(root: &Root, rel: &Path) -> Result<PathBuf, RuleFolderError> 
         .ok_or(RuleFolderError::Outside(shown))
 }
 
+/// The name a single served file answers to: the last component of the path as given (so a
+/// symlink is served under the link's name), else the canonical file's name. Non-UTF-8 names
+/// are used lossily.
+pub fn served_name(given: &Path, canon: &Path) -> String {
+    given
+        .file_name()
+        .or_else(|| canon.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
 /// A request path that exists and is allowed to be served.
 #[derive(Debug, Clone)]
 pub struct Resolved {
@@ -115,15 +136,16 @@ pub enum PathError {
     NotFound,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ResolveOpts {
-    pub allow_dotfiles: bool,
+    /// Names that read as not found: dotfiles with `--no-dotfiles`, and `--hide` matches.
+    pub names: Arc<NameFilter>,
     pub follow_external_symlinks: bool,
 }
 
 /// Decodes a still percent-encoded path exactly once and splits it into checked segments.
 /// Returns the segments and whether the decoded path ended with `/`.
-fn segments(url_path: &str, allow_dotfiles: bool) -> Result<(Vec<String>, bool), PathError> {
+fn segments(url_path: &str, names: &NameFilter) -> Result<(Vec<String>, bool), PathError> {
     let decoded = percent_decode_str(url_path)
         .decode_utf8()
         .map_err(|_| PathError::BadRequest)?;
@@ -140,7 +162,7 @@ fn segments(url_path: &str, allow_dotfiles: bool) -> Result<(Vec<String>, bool),
             return Err(PathError::BadRequest);
         }
     }
-    if !allow_dotfiles && segs.iter().any(|s| s.starts_with('.')) {
+    if segs.iter().any(|s| names.excludes(s)) {
         return Err(PathError::NotFound);
     }
     Ok((segs, decoded.ends_with('/')))
@@ -170,7 +192,10 @@ fn build_rel(segs: &[String], is_dir: bool) -> String {
 
 /// Resolves a percent-encoded URL path or query value against `root`.
 pub fn resolve(root: &Root, url_path: &str, opts: &ResolveOpts) -> Result<Resolved, PathError> {
-    let (segs, trailing_slash) = segments(url_path, opts.allow_dotfiles)?;
+    if let Some(name) = &root.file {
+        return resolve_file(root, name, url_path);
+    }
+    let (segs, trailing_slash) = segments(url_path, &opts.names)?;
     let joined = join_all(&root.canon, &segs);
     // Missing paths, symlink loops and non-folder intermediates all read as not found.
     let canon = fs::canonicalize(&joined).map_err(|_| PathError::NotFound)?;
@@ -195,8 +220,8 @@ pub fn resolve(root: &Root, url_path: &str, opts: &ResolveOpts) -> Result<Resolv
 
 /// The decoded, checked segments of a request path as a root-relative path (the root is the
 /// empty path), with no disk access. This is the folder as asked, before any link is followed.
-pub fn asked(url_path: &str, allow_dotfiles: bool) -> Result<PathBuf, PathError> {
-    let (segs, _) = segments(url_path, allow_dotfiles)?;
+pub fn asked(url_path: &str, names: &NameFilter) -> Result<PathBuf, PathError> {
+    let (segs, _) = segments(url_path, names)?;
     Ok(segs.iter().collect())
 }
 
@@ -244,6 +269,40 @@ pub fn real_of_new(root: &Root, target: &Path) -> Result<PathBuf, PathError> {
     Ok(real)
 }
 
+/// Resolves a request against a root that is one file: only `/` and `/<name>` exist.
+/// Nothing is ever joined onto the file's path, so no sibling can be reached.
+fn resolve_file(root: &Root, name: &str, url_path: &str) -> Result<Resolved, PathError> {
+    // The operator named this file, so no name is filtered here (startup refuses a file that
+    // `--no-dotfiles` or `--hide` would hide); `..`, NUL and bad UTF-8 still fail.
+    let (segs, trailing_slash) = segments(url_path, &NameFilter::default())?;
+    let hit = match segs.as_slice() {
+        [] => true,
+        [only] => only == name && !trailing_slash,
+        _ => false,
+    };
+    if !hit {
+        return Err(PathError::NotFound);
+    }
+    let meta = served_file_meta(root).ok_or(PathError::NotFound)?;
+    Ok(Resolved {
+        fs_path: root.canon.clone(),
+        rel: format!("/{name}"),
+        meta,
+        is_symlink: false,
+    })
+}
+
+/// Metadata of the served file, or `None` when it is gone, is no longer a regular file, or
+/// its path now resolves somewhere else (a symlink swapped in after startup). The path was
+/// canonical when the server started, so anything else means it was replaced.
+pub fn served_file_meta(root: &Root) -> Option<fs::Metadata> {
+    if fs::canonicalize(&root.canon).ok()? != root.canon {
+        return None;
+    }
+    let meta = fs::metadata(&root.canon).ok()?;
+    meta.is_file().then_some(meta)
+}
+
 /// Checks a single file or folder name supplied by a client.
 pub fn validate_name(name: &str) -> Result<(), PathError> {
     let bad = name.is_empty()
@@ -265,10 +324,14 @@ pub fn validate_name(name: &str) -> Result<(), PathError> {
 /// `/`-separated names. The returned path may not exist yet. Writes never leave the root,
 /// whatever `--follow-external-symlinks` says.
 ///
-/// Dotfile policy is not applied here; callers enforce `--no-dotfiles` themselves.
+/// The name filter (`--no-dotfiles`, `--hide`) is not applied here; callers enforce it
+/// themselves.
 pub fn resolve_new(root: &Root, parent_rel: &str, rel_name: &str) -> Result<PathBuf, PathError> {
+    if root.file.is_some() {
+        return Err(PathError::Forbidden);
+    }
     let opts = ResolveOpts {
-        allow_dotfiles: true,
+        names: Arc::default(),
         follow_external_symlinks: false,
     };
     let parent = resolve(root, parent_rel, &opts)?;

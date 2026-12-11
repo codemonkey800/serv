@@ -14,7 +14,7 @@ flowchart LR
   router -->|"yes"| api["JSON API, thumbnails,<br/>zip, live reload, writes"]
   router -->|"/dav/ with --webdav"| dav["Read-only WebDAV<br/>OPTIONS, PROPFIND, GET"]
   dav --> safe
-  router -->|"no"| safe["safe_path<br/>resolve inside root"]
+  router -->|"no"| safe["safe_path<br/>resolve inside root<br/>(the root may be one file)"]
   safe --> found{"What is it?"}
   found -->|"file"| raw["Raw bytes<br/>Range, ETag, compression"]
   found -->|"file + ?view"| shell["Embedded web UI"]
@@ -29,13 +29,15 @@ A request goes through these steps:
 1. **Middleware.** The request log, the path prefix, basic auth, CORS and compression wrap the router, in that order. The log prints the path as received. The prefix step comes before auth, so a request outside the prefix gets its 404 without being asked for credentials. Auth lets `/__serv/health` through without credentials, by exact path.
 2. **Path prefix.** With `--path-prefix`, `prefix::mount` is the only place that strips it. It rewrites the request's path and query, so everything after it, including auth, CORS and the handlers, sees paths without the prefix. A request outside the prefix gets a 404 (a 301 for the bare prefix). Without the flag, the router is used as is.
 3. **Routing.** Paths under `/__serv/` go to internal routes: the JSON API, thumbnails, zip entries, folder downloads, live reload and the UI's own assets. With `--webdav`, paths under `/dav/` go to the WebDAV handler. Every other path is a file request.
-4. **Path safety.** Every path from a URL, query string or request body goes through `safe_path`. It decodes the path once, rejects anything that escapes the root, and handles symlinks and dotfiles according to your flags.
+4. **Path safety.** Every path from a URL, query string or request body goes through `safe_path`. It decodes the path once, rejects anything that escapes the root, and handles symlinks according to your flags. Dotfiles (with `--no-dotfiles`) and names matching `--hide` are refused there too. The root is usually a folder, but it can be one file (`Root.file` holds the served name). Then `safe_path` accepts only `/` and `/<name>` and returns not found for every other path before touching the filesystem, so this one choke point confines every route to that file. The name filter is not applied to that name, because startup refuses a file that `--no-dotfiles` or `--hide` would hide. Each request also checks that the file's path still canonicalizes to itself, so a symlink swapped in after startup is not found rather than followed. Code that walks the root, such as search or folder downloads, walks a file and fails instead of listing the folder around it.
 5. **Response.** A file is streamed with Range, ETag and compression support, except that `?hash` answers with the file's SHA-256 instead of its bytes. A folder serves its `index.html` if it has one. Otherwise, and for any `?view` URL, serv returns the embedded UI shell. `?raw` and `?simple` on a folder return a listing rendered on the server (`files/plain.rs`) from the same `Listing` the JSON API returns.
 6. **Client side.** The UI reads the URL, then calls the JSON API for listings, search results, metadata and thumbnails. Navigation after that happens in the browser.
 
 The prefix rule: paths stay root-relative, and a URL the server writes goes through `PathPrefix::join` or `PathPrefix::url`. That covers headers, HTML, XML, URL fields in JSON and the banner.
 
 **How the UI learns the prefix.** One binary serves any prefix, so nothing is fixed at build time. The bundle is built with a relative Vite base. When `ui.rs` sends the shell, it turns the `./` asset references into `{prefix}/__serv/assets/…` and adds `<meta name="serv-path-prefix" content="/files">` to `<head>`. (An inline script would be refused by the shell's CSP.) `web/src/app/prefix.ts` reads the tag once, and a missing or malformed one means no prefix. The router strips the prefix from `location.pathname` once, and every URL helper adds it back.
+
+The same way, the shell carries `<meta name="serv-single-file" content="1" />` only when serving one file. `web/src/app/single.ts` reads it once, so the UI starts as a viewer, without a flash of browser chrome or a `list` request. It gets the file's size and modification time from `info.file`. A route that isn't that file's viewer, such as a Markdown link to `docs/` or another file, shows a "serv is sharing only <name>" page with a link back, and hides the share and download buttons.
 
 The heavier features keep work off the request path:
 
@@ -44,7 +46,7 @@ The heavier features keep work off the request path:
 - **Zip browsing** reads an archive's central directory once and keeps it in a small LRU cache. Entries stream straight out of the archive, with nothing extracted to disk.
 - **Folder downloads** stream a zip, tar or tar.gz as it's built, without a temp file.
 - **Hashes** (`?hash`) are computed on a blocking thread that reads the file through one fixed 1 MiB buffer, so a large file never sits in memory. At most two files are hashed at once. Digests are cached in memory, keyed by path, size and modification time. A request whose client disconnects stops reading between chunks.
-- **Live reload** uses a file watcher feeding a debounce thread, which broadcasts one event per batch of changes over Server-Sent Events.
+- **Live reload** uses a file watcher feeding a debounce thread, which broadcasts one event per batch of changes over Server-Sent Events. For a single file the watcher is on its folder, and events for any other path are dropped before the debounce, so a busy sibling never delays a reload.
 
 ## Project layout
 
@@ -58,6 +60,7 @@ src/
   access/           users, the caller of a request, the folder rules, and the operations a caller may do in each folder
   prefix.rs         path prefix: parsing, stripping, URL building, mounting
   safe_path.rs      path decoding and root containment
+  names.rs          the name filter: `--no-dotfiles` and `--hide` patterns
   fallback.rs       SPA, proxy and 404 handling
   layers/           middleware: log, auth, CORS, compression, robots
   search/           fuzzy search index and folder sizes
@@ -65,7 +68,7 @@ src/
   dav/              read-only WebDAV: OPTIONS, PROPFIND, GET
   archive/          zip browsing and streamed folder downloads
   media/            EXIF, video probing and subtitles
-  write/            upload, mkdir, rename and delete
+  write/            upload, mkdir, rename, move and delete
   livereload/       file watcher, SSE and HTML injection
   ui.rs             embedded web UI assets
 web/src/

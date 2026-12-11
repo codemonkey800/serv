@@ -38,8 +38,12 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
             "path must be a file",
         );
     }
+    // Sidecar subtitles are other files in the folder: never scan it for one served file.
+    if s.root.file.is_some() {
+        return super::json_ok(&json!({ "tracks": Vec::<Track>::new() }));
+    }
     let root = s.root.clone();
-    let opts = s.config.resolve_opts();
+    let opts = s.resolve_opts();
     let prefix = s.config.path_prefix.clone();
     let tracks = tokio::task::spawn_blocking(move || find_tracks(&root, &opts, &prefix, &resolved))
         .await
@@ -68,7 +72,6 @@ fn find_tracks(
     let Ok(dir) = safe_path::resolve(root, &parent_url, opts) else {
         return Vec::new();
     };
-    let dotfiles = opts.allow_dotfiles;
     let Ok(read) = std::fs::read_dir(&dir.fs_path) else {
         return Vec::new();
     };
@@ -76,7 +79,7 @@ fn find_tracks(
         .filter_map(Result::ok)
         .filter_map(|e| {
             let name = e.file_name().into_string().ok()?;
-            if name == video_name || (!dotfiles && name.starts_with('.')) {
+            if name == video_name || opts.names.excludes(&name) {
                 return None;
             }
             let side = media::match_sidecar(video_name, &name)?;
@@ -173,7 +176,7 @@ async fn resolve_param(s: &AppState, query: Option<&str>) -> Result<Resolved, Re
         ));
     };
     let root = s.root.clone();
-    let opts = s.config.resolve_opts();
+    let opts = s.resolve_opts();
     match tokio::task::spawn_blocking(move || safe_path::resolve(&root, &path, &opts)).await {
         Ok(Ok(r)) => Ok(r),
         Ok(Err(e)) => Err(super::path_error(e)),

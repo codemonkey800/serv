@@ -77,4 +77,39 @@ describe('SizeQueue', () => {
     await tick();
     expect(q.get('/x/')).toBeNull();
   });
+
+  it('forgets a size and asks again for a folder that is still on screen', async () => {
+    const f = deferredFetcher();
+    const q = new SizeQueue(4, f.fetcher);
+    q.want('/a/');
+    const releaseB = q.want('/b/');
+    await tick();
+    f.calls.forEach((c) => c.resolve({ bytes: 1, files: 1, partial: false }));
+    await tick();
+    expect(q.get('/a/')).toBeDefined();
+    expect(q.get('/b/')).toBeDefined();
+    releaseB();
+    f.calls.length = 0;
+    q.forget(['/a/', '/b/']);
+    expect(q.get('/a/')).toBeUndefined();
+    expect(q.get('/b/')).toBeUndefined();
+    await tick();
+    // Only the folder a row still shows is fetched again.
+    expect(f.calls.map((c) => c.path)).toEqual(['/a/']);
+    f.calls[0].resolve({ bytes: 9, files: 2, partial: false });
+    await tick();
+    expect(q.get('/a/')).toEqual({ bytes: 9, files: 2, partial: false });
+  });
+
+  it('discards a size that was still loading when it was forgotten', async () => {
+    const f = deferredFetcher();
+    const q = new SizeQueue(4, f.fetcher);
+    q.want('/a/');
+    await tick();
+    q.forget(['/a/']);
+    expect(f.calls[0].signal.aborted).toBe(true);
+    await tick();
+    expect(f.calls.map((c) => c.path)).toEqual(['/a/', '/a/']);
+    expect(q.get('/a/')).toBeUndefined();
+  });
 });

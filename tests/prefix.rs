@@ -437,14 +437,21 @@ fn routes() -> Vec<Case> {
             method: "POST",
             path: "/__serv/api/fs/rename",
             headers: WRITE,
-            body: Some(r#"{"path":"/made/up.txt","newName":"moved.txt"}"#),
+            body: Some(r#"{"path":"/made/up.txt","newName":"renamed.txt"}"#),
+            status: 200,
+        },
+        Case {
+            method: "POST",
+            path: "/__serv/api/fs/move",
+            headers: WRITE,
+            body: Some(r#"{"path":"/made/renamed.txt","dest":"/sub/"}"#),
             status: 200,
         },
         Case {
             method: "POST",
             path: "/__serv/api/fs/delete",
             headers: WRITE,
-            body: Some(r#"{"path":"/made/moved.txt"}"#),
+            body: Some(r#"{"path":"/sub/renamed.txt"}"#),
             status: 200,
         },
         // WebDAV.
@@ -492,7 +499,8 @@ async fn every_route_family_answers_under_the_prefix_and_404s_without_it() {
         );
     }
     assert!(s.path("made").is_dir());
-    assert!(!s.path("made/moved.txt").exists());
+    assert!(!s.path("made/renamed.txt").exists());
+    assert!(!s.path("sub/renamed.txt").exists());
 }
 
 #[tokio::test]

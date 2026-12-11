@@ -19,7 +19,7 @@ export function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
-function Scrim(props: { onClose: () => void; children: JSX.Element }) {
+export function Scrim(props: { onClose: () => void; children: JSX.Element }) {
   useShortcut('Escape', () => props.onClose(), { scope: 'dialog', inInput: true });
   return (
     <div

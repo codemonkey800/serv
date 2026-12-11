@@ -256,6 +256,81 @@ async fn link_target_is_withheld_for_dot_paths_without_dotfiles() {
     assert!(link.get("linkTarget").is_none());
 }
 
+/// A tree with a hidden file at the root, a hidden folder holding a visible file, and a hidden
+/// file two levels down.
+fn hide_tree(srv: &common::TestServer) {
+    srv.write("a.log", b"x");
+    srv.write("node_modules/pkg/index.js", b"x");
+    srv.write("docs/deep/b.LOG", b"x");
+    srv.write("docs/deep/c.txt", b"x");
+    srv.write("docs/shown.txt", b"x");
+    srv.write(".env", b"x");
+    srv.write("visible.txt", b"x");
+}
+
+fn hide_logs_and_modules(c: &mut serv::config::Config) {
+    c.hide = vec!["*.log".parse().unwrap(), "node_modules".parse().unwrap()];
+}
+
+#[tokio::test]
+async fn hidden_names_are_never_listed() {
+    let srv = common::spawn(hide_logs_and_modules).await;
+    hide_tree(&srv);
+    for hidden in ["", "&hidden=1"] {
+        let (_, body) = list(&srv, &format!("?path=/{hidden}")).await;
+        let want: &[&str] = if hidden.is_empty() {
+            &["docs", "visible.txt"]
+        } else {
+            &["docs", ".env", "visible.txt"]
+        };
+        assert_eq!(names(&body), want, "{hidden}");
+        let (_, body) = list(&srv, &format!("?path=/docs/deep/{hidden}")).await;
+        assert_eq!(names(&body), ["c.txt"], "{hidden}");
+    }
+    let (status, _) = list(&srv, "?path=/node_modules/").await;
+    assert_eq!(status, 404);
+}
+
+#[tokio::test]
+async fn hidden_names_are_not_listed_by_the_folder_json_route() {
+    let srv = common::spawn(hide_logs_and_modules).await;
+    hide_tree(&srv);
+    for (path, want) in [
+        ("/?hidden=1", vec!["docs", ".env", "visible.txt"]),
+        ("/docs/deep/", vec!["c.txt"]),
+    ] {
+        let res = srv
+            .client
+            .get(srv.at(path))
+            .header("accept", "application/json")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200, "{path}");
+        let body: Value = res.json().await.unwrap();
+        assert_eq!(names(&body), want, "{path}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn link_target_is_withheld_for_hidden_names() {
+    let srv = common::spawn(hide_logs_and_modules).await;
+    srv.write("node_modules/pkg/index.js", b"x");
+    srv.write("docs/b.log", b"x");
+    srv.write("docs/c.txt", b"x");
+    std::os::unix::fs::symlink(srv.path("node_modules/pkg/index.js"), srv.path("to_mod")).unwrap();
+    std::os::unix::fs::symlink(srv.path("docs/b.log"), srv.path("to_log")).unwrap();
+    std::os::unix::fs::symlink(srv.path("docs/c.txt"), srv.path("to_c")).unwrap();
+    let (_, body) = list(&srv, "").await;
+    for name in ["to_mod", "to_log"] {
+        let link = entry(&body, name);
+        assert_eq!(link["isSymlink"], true, "{name}");
+        assert!(link.get("linkTarget").is_none(), "{name}");
+    }
+    assert_eq!(entry(&body, "to_c")["linkTarget"], "/docs/c.txt");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn escaping_symlink_is_omitted_unless_followed() {

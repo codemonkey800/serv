@@ -79,7 +79,13 @@ function Tile(p: { entry: Entry; index: number; selected: boolean; thumbH: numbe
   const h = pointerHandlers(() => p.index, p.props);
   return (
     <div
-      class={'tile' + (p.selected ? ' sel' : '') + (p.entry.hidden ? ' dim' : '')}
+      class={
+        'tile' +
+        (p.selected ? ' sel' : '') +
+        (p.entry.hidden ? ' dim' : '') +
+        (rowSlot()?.dropTarget?.(p.entry.path) ? ' drop-to' : '')
+      }
+      draggable={rowSlot()?.draggable?.(p.entry) ? 'true' : undefined}
       role="option"
       aria-selected={ab(p.selected)}
       data-index={p.index}

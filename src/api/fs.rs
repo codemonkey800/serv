@@ -2,7 +2,10 @@
 //!
 //! Each route checks its own operation ([`Op`]) for the caller before anything else, then the
 //! header, origin and host guards that every write route shares. See [`guard`]. The checks
-//! against the folder rules need the path, so they run in [`crate::write`].
+//! against the folder rules need the path, so they run in [`crate::write`]. Move lives in its
+//! own child module, [`mv`].
+
+pub mod mv;
 
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -176,7 +179,7 @@ fn ctx(s: &AppState, caller: Caller) -> Ctx {
         root: s.root.clone(),
         access: s.access.clone(),
         caller,
-        dotfiles: s.config.dotfiles,
+        names: s.names.clone(),
         show_dir: s.config.show_dir,
         follow_external: s.config.follow_external_symlinks,
         mimetypes: s.config.mimetypes.clone(),
