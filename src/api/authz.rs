@@ -238,6 +238,49 @@ pub fn child_readable(
     }
 }
 
+/// Content types that can't run script as a page: a browser draws them, it doesn't run them.
+/// SVG is the exception (it carries script), and PDF is here because Chrome won't show a PDF
+/// sent with `sandbox`.
+fn inert(content_type: &str) -> bool {
+    let essence = crate::files::mime::essence(content_type);
+    if essence == "image/svg+xml" {
+        return false;
+    }
+    essence == "application/pdf"
+        || ["image/", "audio/", "video/", "font/"]
+            .iter()
+            .any(|p| essence.starts_with(p))
+}
+
+/// Whether a raw file response carries `Content-Security-Policy: sandbox`: the file sits where
+/// some caller holds `upload` without holding everything (the rules decide, see
+/// [`Access::sandboxed`]), at the path as asked or at its real location, and its type can run
+/// script as a page.
+pub fn sandbox_for(s: &AppState, asked: &Path, real: Option<&Path>, content_type: &str) -> bool {
+    (s.access.sandboxed(asked) || real.is_some_and(|r| s.access.sandboxed(r)))
+        && !inert(content_type)
+}
+
+/// [`sandbox_for`] for a resolved file: its asked path is `file.rel`, its real location the
+/// canonical path under the root (none outside it).
+pub fn sandbox_file(s: &AppState, file: &Resolved, content_type: &str) -> bool {
+    let asked = file.rel.trim_start_matches('/');
+    sandbox_for(
+        s,
+        Path::new(asked),
+        s.root.rel_of(&file.fs_path),
+        content_type,
+    )
+}
+
+/// Adds `Content-Security-Policy: sandbox` to `headers`.
+pub fn add_sandbox(headers: &mut HeaderMap) {
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("sandbox"),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -599,5 +642,73 @@ mod tests {
             "private",
             Some(&target),
         ));
+    }
+
+    /// `/drop`: anyone uploads, alice everything. The rest of `state`'s rules.
+    fn with_drop(tmp: &TempDir) -> AppState {
+        let mut s = state(tmp);
+        s.access = Access::from_rules(vec![
+            rule("", Grants::anyone(Ops::READ)),
+            rule("private", Grants::named("alice", Ops::ALL)),
+            rule(
+                "drop",
+                Grants::anyone(Ops::of(Op::Upload)).union(&Grants::named("alice", Ops::ALL)),
+            ),
+        ])
+        .into();
+        s
+    }
+
+    #[test]
+    fn sandbox_follows_the_rule_at_the_asked_path_or_the_real_location() {
+        let tmp = tree();
+        let s = with_drop(&tmp);
+        assert!(sandbox_for(&s, Path::new("drop/x.html"), None, "text/html"));
+        assert!(!sandbox_for(&s, Path::new("pub/x.html"), None, "text/html"));
+        // A file in a readable folder that is a link into the drop box.
+        assert!(sandbox_for(
+            &s,
+            Path::new("pub/link.html"),
+            Some(Path::new("drop/x.html")),
+            "text/html"
+        ));
+        // The root rule gives no one upload.
+        assert!(!sandbox_for(&s, Path::new("a.txt"), None, "text/plain"));
+    }
+
+    #[test]
+    fn sandbox_skips_types_that_cannot_run_script() {
+        let tmp = tree();
+        let s = with_drop(&tmp);
+        let drop = Path::new("drop/x");
+        for ty in [
+            "image/png",
+            "image/jpeg",
+            "audio/mpeg",
+            "video/mp4",
+            "font/woff2",
+            "application/pdf",
+            "IMAGE/PNG; charset=x",
+        ] {
+            assert!(!sandbox_for(&s, drop, None, ty), "{ty}");
+        }
+        for ty in [
+            "image/svg+xml",
+            "text/html; charset=utf-8",
+            "application/xhtml+xml",
+            "text/plain",
+            "application/octet-stream",
+        ] {
+            assert!(sandbox_for(&s, drop, None, ty), "{ty}");
+        }
+    }
+
+    #[test]
+    fn sandbox_is_off_with_uniform_rights() {
+        let tmp = tree();
+        let mut s = state(&tmp);
+        s.access =
+            Access::from_rules(vec![rule("", Grants::anyone(Ops::READ.with(Op::Upload)))]).into();
+        assert!(!sandbox_for(&s, Path::new("x.html"), None, "text/html"));
     }
 }

@@ -118,18 +118,17 @@ async fn serve_spa(s: &AppState, caller: &Caller, spa: &str) -> Option<Response>
     let bytes = read(&file).await?;
     let bytes = crate::livereload::maybe_inject(s, bytes.clone()).unwrap_or(bytes);
     let ct = crate::files::mime::content_type(file.rel.rsplit('/').next().unwrap_or(""), None);
-    Some(html_response(StatusCode::OK, &ct, bytes))
+    let sandbox = authz::sandbox_file(s, &file, &ct);
+    Some(html_response(StatusCode::OK, &ct, bytes, sandbox))
 }
 
 async fn serve_404_html(s: &AppState, caller: &Caller) -> Option<Response> {
     let file = resolve_root_file(s, caller, "404.html").await?;
     let bytes = read(&file).await?;
     let bytes = crate::livereload::maybe_inject(s, bytes.clone()).unwrap_or(bytes);
-    Some(html_response(
-        StatusCode::NOT_FOUND,
-        "text/html; charset=utf-8",
-        bytes,
-    ))
+    let ct = "text/html; charset=utf-8";
+    let sandbox = authz::sandbox_file(s, &file, ct);
+    Some(html_response(StatusCode::NOT_FOUND, ct, bytes, sandbox))
 }
 
 /// Resolves a root-relative file name through `safe_path` and the read check; folders don't
@@ -144,7 +143,7 @@ async fn read(file: &Resolved) -> Option<Bytes> {
     tokio::fs::read(&file.fs_path).await.ok().map(Bytes::from)
 }
 
-fn html_response(status: StatusCode, content_type: &str, body: Bytes) -> Response {
+fn html_response(status: StatusCode, content_type: &str, body: Bytes, sandbox: bool) -> Response {
     let mut res = Response::new(Body::from(body));
     *res.status_mut() = status;
     let h = res.headers_mut();
@@ -156,6 +155,9 @@ fn html_response(status: StatusCode, content_type: &str, body: Bytes) -> Respons
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    if sandbox {
+        authz::add_sandbox(h);
+    }
     res
 }
 
@@ -214,6 +216,7 @@ a:hover {{ text-decoration: underline; }}
         StatusCode::NOT_FOUND,
         "text/html; charset=utf-8",
         Bytes::from(html),
+        false,
     )
 }
 

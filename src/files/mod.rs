@@ -326,6 +326,10 @@ async fn serve_file(s: &AppState, ctx: &Ctx, file: Resolved) -> Response {
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    // Where a limited caller can upload, a planted page must not run script on this origin.
+    if authz::sandbox_file(s, &file, &content_type) {
+        authz::add_sandbox(&mut headers);
+    }
     headers.insert(
         header::ACCEPT_RANGES,
         HeaderValue::from_static(if inject { "none" } else { "bytes" }),
