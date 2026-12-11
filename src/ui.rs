@@ -51,6 +51,9 @@ pub fn shell(s: &AppState) -> Response {
     if s.root.file.is_some() {
         mark_single_file(&mut html);
     }
+    if let Some(title) = &s.config.title {
+        set_title(&mut html, title);
+    }
     (
         [
             (
@@ -125,6 +128,20 @@ fn mark_single_file(html: &mut String) {
         at,
         &format!("\n    <meta name=\"{SINGLE_FILE_META}\" content=\"1\" />"),
     );
+}
+
+/// Writes `title`, HTML-escaped, between the first `<title>` and the `</title>` after it. A page
+/// with no such pair is left alone. It must run after `render_shell`, so the title is never seen
+/// by the `./` URL rewrite or the meta-tag search.
+fn set_title(html: &mut String, title: &str) {
+    let Some(open) = html.find("<title>") else {
+        return;
+    };
+    let start = open + "<title>".len();
+    let Some(len) = html[start..].find("</title>") else {
+        return;
+    };
+    html.replace_range(start..start + len, &crate::fallback::escape_html(title));
 }
 
 /// What a client without JavaScript sees in place of the UI.
@@ -250,6 +267,38 @@ mod tests {
 
     fn prefix(s: &str) -> PathPrefix {
         PathPrefix::parse(s).unwrap()
+    }
+
+    #[test]
+    fn set_title_replaces_the_title_text() {
+        let mut out = BUILT.to_string();
+        set_title(&mut out, "Family photos");
+        assert!(out.contains("<title>Family photos</title>"));
+        assert!(!out.contains("<title>serv</title>"));
+        assert_eq!(
+            out,
+            BUILT.replace("<title>serv</title>", "<title>Family photos</title>")
+        );
+    }
+
+    #[test]
+    fn set_title_escapes_html() {
+        let mut out = BUILT.to_string();
+        set_title(&mut out, "</title><script>alert(1)</script>&\"'");
+        assert!(out.contains(
+            "<title>&lt;/title&gt;&lt;script&gt;alert(1)&lt;/script&gt;&amp;&quot;&#39;</title>"
+        ));
+        assert_eq!(out.matches("<title>").count(), 1);
+        assert_eq!(out.matches("</title>").count(), 1);
+    }
+
+    #[test]
+    fn set_title_leaves_a_page_without_a_title_alone() {
+        for page in ["<head></head>", "<head><title>no end</head>"] {
+            let mut out = page.to_string();
+            set_title(&mut out, "Family photos");
+            assert_eq!(out, page);
+        }
     }
 
     #[test]
