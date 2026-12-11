@@ -253,6 +253,10 @@ pub struct Cli {
     #[arg(long, env = "SERV_NO_README")]
     pub no_readme: bool,
 
+    /// Label for the share, shown as the page title, in the browser's header and in the banner.
+    #[arg(long, value_name = "TEXT", env = "SERV_TITLE")]
+    pub title: Option<String>,
+
     /// Don't print a QR code in the banner.
     #[arg(long, env = "SERV_NO_QR")]
     pub no_qr: bool,

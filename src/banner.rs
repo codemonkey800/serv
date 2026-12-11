@@ -151,6 +151,9 @@ pub fn render(config: &Config, root: &Path, urls: &Urls, qr: bool) -> String {
     let prefix = &config.path_prefix;
     let mut out = String::new();
     let _ = writeln!(out, "serv v{}", env!("CARGO_PKG_VERSION"));
+    if let Some(title) = &config.title {
+        let _ = writeln!(out, "  Title:    {title}");
+    }
     let single = root.is_file();
     let label = if single { "File:" } else { "Root:" };
     let _ = writeln!(out, "  {label:<9} {}", root.display());

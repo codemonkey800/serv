@@ -130,6 +130,9 @@ pub struct Config {
     pub thumbs: bool,
     /// False with `--no-readme`. Only tells the UI whether to show a folder's README.
     pub readme: bool,
+    /// `--title`, a label for the page title, the UI header and the banner. Trimmed; `validate`
+    /// refuses an empty one.
+    pub title: Option<String>,
     pub qr: bool,
     /// Age after which a search query triggers an index rebuild. Tests shorten it.
     pub search_stale_after: Duration,
@@ -240,6 +243,7 @@ impl Config {
             cache_dir: cli.cache_dir.unwrap_or_else(default_cache_dir),
             thumbs: !cli.no_thumbs,
             readme: !cli.no_readme,
+            title: cli.title.map(|t| t.trim().to_string()),
             qr: !cli.no_qr,
             search_stale_after: Duration::from_secs(10),
             size_deadline: Duration::from_secs(2),
@@ -299,6 +303,7 @@ impl Config {
             cache_dir: std::env::temp_dir().join("serv-test-cache"),
             thumbs: true,
             readme: true,
+            title: None,
             qr: false,
             search_stale_after: Duration::from_secs(10),
             size_deadline: Duration::from_secs(2),
@@ -377,6 +382,7 @@ impl Config {
             );
         }
         self.names()?;
+        self.check_title()?;
         let open_addrs: Vec<String> = self
             .address
             .iter()
@@ -398,6 +404,22 @@ impl Config {
 
     /// Single-file mode (PATH is a regular file): refuses the flags that need a folder to work
     /// on, in the order write flags, `--webdav`, `--spa`.
+    /// `--title` must be visible text on one line: it goes into the page title, the header and
+    /// the banner.
+    fn check_title(&self) -> Result<()> {
+        let Some(title) = &self.title else {
+            return Ok(());
+        };
+        let flag = self.named("title", "--title (or SERV_TITLE)");
+        if title.trim().is_empty() {
+            bail!("{flag} is empty; give it some text, or drop it");
+        }
+        if title.chars().any(char::is_control) {
+            bail!("{flag} can't hold control characters, such as a line break or a tab");
+        }
+        Ok(())
+    }
+
     fn check_flags_for_single_file(&self) -> Result<()> {
         let root = self.root.display();
         if self.write

@@ -241,6 +241,33 @@ fn bad_hide_patterns_fail() {
 }
 
 #[test]
+fn title_is_unset_by_default() {
+    assert_eq!(parse(&[]).title, None);
+}
+
+#[test]
+fn title_flag_and_env() {
+    let c = parse(&["--title", "Family photos"]);
+    assert_eq!(c.title.as_deref(), Some("Family photos"));
+    let c = try_parse_env(&[], &[("SERV_TITLE", "From env")]).unwrap();
+    assert_eq!(c.title.as_deref(), Some("From env"));
+    let c = try_parse_env(&["--title", "Flag"], &[("SERV_TITLE", "From env")]).unwrap();
+    assert_eq!(
+        c.title.as_deref(),
+        Some("Flag"),
+        "the flag beats the variable"
+    );
+    let c = parse(&["--title", "  Family photos  "]);
+    assert_eq!(c.title.as_deref(), Some("Family photos"), "trimmed");
+}
+
+#[test]
+fn empty_title_env_is_unset() {
+    let c = try_parse_env(&[], &[("SERV_TITLE", "")]).unwrap();
+    assert_eq!(c.title, None);
+}
+
+#[test]
 fn bool_flags_take_values() {
     assert!(!parse(&["-d", "false"]).show_dir);
     assert!(parse(&["-d", "true"]).show_dir);
@@ -1238,6 +1265,40 @@ fn validate_refuses_upload_mode_off_unix() {
     c.upload_mode = Some(serv::write::UploadMode::parse("644").unwrap());
     let e = err_of(&c);
     assert!(e.contains("--upload-mode") && e.contains("Unix"), "{e}");
+}
+
+#[test]
+fn validate_title() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = valid(&root);
+    for empty in ["", "   "] {
+        c.title = Some(empty.into());
+        let e = err_of(&c);
+        assert!(e.contains("--title") && e.contains("empty"), "{e}");
+    }
+    for bad in ["a\nb", "a\tb", "a\x1b[31m"] {
+        c.title = Some(bad.into());
+        let e = err_of(&c);
+        assert!(
+            e.contains("--title") && e.contains("control characters"),
+            "{e}"
+        );
+    }
+    for good in ["Family photos", "日本語 <b>&"] {
+        c.title = Some(good.into());
+        c.validate().unwrap();
+    }
+}
+
+#[test]
+fn an_empty_title_flag_fails_validation() {
+    let root = tempfile::tempdir().unwrap();
+    let c = parse(&["--title", "", root.path().to_str().unwrap()]);
+    let e = c
+        .validate()
+        .expect_err("an empty title should fail")
+        .to_string();
+    assert!(e.contains("--title") && e.contains("empty"), "{e}");
 }
 
 #[test]
