@@ -184,7 +184,7 @@ Folders open in a browser with list and grid views. Grid view shows thumbnails f
 
 A folder's README (`README.md`, `README.markdown`, `README.mdx`, `README.txt` or `README`) shows below the listing. Markdown is rendered and sanitized like the Markdown viewer, relative links and images resolve against the folder, and the panel collapses (serv remembers the choice). Use `--no-readme` to turn it off.
 
-`--title 'Family photos'` labels the share. The text replaces `serv` as the page title and in the browser's header, the banner prints it as a `Title:` line, and the plain listing (`?raw`) puts it before `Index of /path`. It is a label only, so download names and the WebDAV name stay the folder's name. An empty title, or one with a line break or another control character, stops serv with an error.
+`--title 'Family photos'` labels the share. The text replaces `serv` as the page title and in the browser's header, the banner prints it as a `Title:` line, and the plain listing (`?raw`) puts it before `Index of /path`. It is a label only, so download names and the WebDAV name stay the folder's name. An empty title (or one with nothing visible, like only zero-width characters), or one with a line break, another control character or a text-direction control, stops serv with an error. An empty `SERV_TITLE` is ignored, like every variable.
 
 ![serv's file browser in list view with the dark theme, with the folder's README below the listing](docs/images/browser-list-dark.png)
 
