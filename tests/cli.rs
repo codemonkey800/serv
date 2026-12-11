@@ -176,6 +176,31 @@ fn address_repeats_and_covered_addresses_are_dropped() {
     );
 }
 
+#[cfg(unix)]
+fn sock(s: &str) -> serv::bind::BindAddr {
+    s.parse().unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn address_accepts_a_unix_socket() {
+    let one = vec![sock("unix:/tmp/s.sock")];
+    assert_eq!(parse(&["-a", "unix:/tmp/s.sock"]).address, one);
+    let both = vec![v4("127.0.0.1"), sock("unix:/tmp/s.sock")];
+    assert_eq!(parse(&["-a", "127.0.0.1,unix:/tmp/s.sock"]).address, both);
+    let env = try_parse_env(&[], &[("SERV_ADDRESS", "unix:/tmp/s.sock")]).unwrap();
+    assert_eq!(env.address, one);
+    assert!(!env.address_is_default);
+    assert!(!parse(&["-a", "unix:/tmp/s.sock"]).address_is_default);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_unix_socket_needs_a_path() {
+    let e = parse_err(&["-a", "unix:"]).to_string();
+    assert!(e.contains("unix: needs a socket path"), "{e}");
+}
+
 #[test]
 fn bad_addresses_fail() {
     parse_err(&["-a", "localhost"]);
@@ -1051,6 +1076,27 @@ fn validate_tls_files() {
     c.validate().unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn validate_tls_refuses_a_unix_socket() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = valid(&root);
+    c.tls = true;
+    c.cert = root.path().join("cert.pem");
+    c.key = root.path().join("key.pem");
+    std::fs::write(&c.cert, "x").unwrap();
+    std::fs::write(&c.key, "x").unwrap();
+    c.address = vec![v4("127.0.0.1"), sock("unix:/tmp/s.sock")];
+    let e = err_of(&c);
+    assert!(e.contains("--tls") && e.contains("unix:/tmp/s.sock"), "{e}");
+    // Without a socket the same config is fine, and so is a socket without --tls.
+    c.address = vec![v4("127.0.0.1")];
+    c.validate().unwrap();
+    c.address = vec![sock("unix:/tmp/s.sock")];
+    c.tls = false;
+    c.validate().unwrap();
+}
+
 #[test]
 fn validate_max_upload() {
     let root = tempfile::tempdir().unwrap();
@@ -1152,6 +1198,21 @@ fn validate_open_write_checks_every_address() {
 
     c.address = vec![v4("0.0.0.0"), v6("::")];
     assert!(err_of(&c).contains("0.0.0.0 and ::"));
+}
+
+#[cfg(unix)]
+#[test]
+fn validate_open_write_treats_a_socket_as_local() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = valid(&root);
+    c.write = true;
+    c.address = vec![sock("unix:/tmp/s.sock")];
+    c.validate().unwrap();
+
+    c.address = vec![sock("unix:/tmp/s.sock"), v4("192.168.1.5")];
+    let e = err_of(&c);
+    assert!(e.contains("--write on 192.168.1.5 would"), "{e}");
+    assert!(!e.contains("unix:"), "{e}");
 }
 
 // ---- binding ----

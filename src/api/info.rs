@@ -26,11 +26,16 @@ pub struct Info {
 
 pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
     let config = s.config.clone();
-    let port = s.local_addr.port();
-    // Interface enumeration is a syscall; keep it off the async runtime.
-    let lan_urls = tokio::task::spawn_blocking(move || crate::banner::lan_urls(&config, port))
-        .await
-        .unwrap_or_default();
+    // Interface enumeration is a syscall; keep it off the async runtime. A socket-only server
+    // has no port, so no URL.
+    let lan_urls = match s.local_addr {
+        Some(addr) => {
+            tokio::task::spawn_blocking(move || crate::banner::lan_urls(&config, addr.port()))
+                .await
+                .unwrap_or_default()
+        }
+        None => Vec::new(),
+    };
     let c = &s.config;
     let can = s.access.ops(&Caller::of(req.extensions()));
     let info = Info {

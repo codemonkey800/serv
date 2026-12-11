@@ -16,7 +16,7 @@ fn state(live: bool) -> (AppState, tempfile::TempDir) {
     let mut c = serv::config::Config::for_root(root.path());
     c.cache_dir = root.path().join(".cache-not-used");
     c.live_reload = live;
-    let s = AppState::new(c, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let s = AppState::new(c, "127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()).unwrap();
     (s, root)
 }
 

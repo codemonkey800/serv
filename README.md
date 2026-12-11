@@ -261,7 +261,7 @@ Write mode is built to be safe by default:
 - **Atomic uploads.** Uploads stream to a temp file and move into place only when complete.
 - **Cross-site protection.** Write requests need an `X-Serv-Write: 1` header, which a form or link on another site can't send. When the browser sends `Origin`, it must match the host.
 - **DNS rebinding protection.** Without auth, writes only work through an IP address, `localhost` or `*.localhost`.
-- **Auth on the network.** `--write` or any `--allow-*` flag on a non-loopback address won't start without a login: `--auth`, or `--username` and `--password`. The default addresses are every interface over IPv4 and IPv6 (`0.0.0.0` and `::`), so either add auth or bind with `-a 127.0.0.1`. `--unsafe-open-write` skips this check. Use it only on a network you trust.
+- **Auth on the network.** `--write` or any `--allow-*` flag on a non-loopback address won't start without a login: `--auth`, or `--username` and `--password`. The default addresses are every interface over IPv4 and IPv6 (`0.0.0.0` and `::`), so either add auth or bind with `-a 127.0.0.1`. A Unix socket counts as local, like loopback. `--unsafe-open-write` skips this check. Use it only on a network you trust.
 - **No silent overwrites.** Rename never replaces an existing name. Uploads ask before they overwrite, and can keep both files under a numbered name such as `photo (1).jpg`.
 - **Size limits.** `--max-upload` caps the size of each upload.
 
@@ -375,6 +375,7 @@ With `--path-prefix /files`, every URL above lives under that prefix (`/files/a/
 ```sh
 serv -a 127.0.0.1 -p 3000 dist                        # loopback only, port 3000
 serv -a 127.0.0.1 -a ::1 dist                         # loopback only, IPv4 and IPv6
+serv -a unix:/run/serv/serv.sock dist                 # a Unix socket, for a reverse proxy
 serv -P http://localhost:5000 .                       # proxy anything that isn't a file
 serv --write --username me --password secret ~/share  # write mode on the LAN, with auth
 serv -S -C cert.pem -K key.pem .                      # HTTPS
@@ -393,7 +394,7 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | --------------------------------- | ------------ | -------- |
 | `[path]`                          | Folder to serve. Default `./public` if it exists, else `.` | `SERV_PATH` |
 | `-p`, `--port <PORT>`             | Port. `0` picks a free one | `SERV_PORT` |
-| `-a`, `--address <ADDR>`          | Address to bind. Repeat it, or separate addresses with commas, to listen on several. Default `0.0.0.0` and `::`, every interface over IPv4 and IPv6 | `SERV_ADDRESS` |
+| `-a`, `--address <ADDR>`          | Address to bind. Repeat it, or separate addresses with commas, to listen on several. `unix:<path>` listens on a [Unix socket](#over-a-unix-socket) (not on Windows). Default `0.0.0.0` and `::`, every interface over IPv4 and IPv6 | `SERV_ADDRESS` |
 | `-d <BOOL>`                       | Show folder listings. Default `true` | `SERV_SHOW_DIR` |
 | `-i <BOOL>`                       | Serve `index.html` for folders. Default `true` | `SERV_INDEX` |
 | `-g`, `--gzip`                    | Serve a `.gz` sibling when the client accepts gzip | `SERV_GZIP` |
@@ -550,6 +551,56 @@ Things to know:
 - **`robots.txt` is at `/files/robots.txt`.** Crawlers only read the host's root, so set the site's `robots.txt` at the proxy. `-r` isn't useful here.
 - **`-P` proxy fallback.** The upstream sees the path inside the prefix (`/api/x`, not `/files/api/x`) plus an `X-Forwarded-Prefix: /files` header, and any `X-Forwarded-Prefix` the client sent is dropped. serv doesn't rewrite the upstream's responses, so a redirect like `Location: /login` points outside the prefix. The upstream has to honour `X-Forwarded-Prefix` or redirect with relative URLs.
 - **Paths in the JSON API don't change.** They stay root-relative. Only URLs that serv writes, like redirects, WebDAV hrefs and the live reload script, carry the prefix. See [`docs/api.md`](docs/api.md).
+
+#### Over a Unix socket
+
+To keep serv off the network entirely, listen on a Unix socket and point the proxy at it:
+
+```sh
+serv -a unix:/run/serv/serv.sock --path-prefix /files ~/share
+```
+
+**nginx:**
+
+```nginx
+location /files/ {
+    proxy_pass http://unix:/run/serv/serv.sock;   # no URI after the socket, so the prefix is kept
+    proxy_set_header Host $http_host;
+}
+```
+
+Use the other `location` settings from the nginx example above as they are.
+
+**Caddy:**
+
+```caddyfile
+example.com {
+    redir /files /files/
+    reverse_proxy /files/* unix//run/serv/serv.sock
+}
+```
+
+Check it from the shell:
+
+```sh
+curl --unix-socket /run/serv/serv.sock http://localhost/__serv/health
+```
+
+Rules for sockets:
+
+- **Mode `0660`.** Only the socket's owner and group can connect. Run the proxy as that user, or put its user in that group. It also needs search permission (`x`) on the socket's parent folder.
+- **serv doesn't create the parent folder.** A missing folder is an error.
+- **Leftovers are replaced.** A socket left by an earlier run is removed at startup. A socket that a running server holds, or a path that is any other kind of file (a regular file, a folder, a symlink), is an error, and serv touches nothing.
+- **Cleanup.** serv removes the socket on Ctrl-C. After a kill (`SIGTERM` or `SIGKILL`) the file stays, and the next start removes it as stale.
+- **Banner.** It shows one `Socket:` line per socket.
+- **Only sockets means no port.** `-p` is ignored, there is no QR code, and `-o` is skipped with a warning, because a browser can't open a socket. With IP addresses beside the socket, those work as usual.
+- **No `--tls`.** serv refuses `--tls` with a socket. Let the proxy terminate TLS.
+- **No client IP.** Requests over the socket have no client address, so `--log-ip` logs none and `-P` adds nothing to `X-Forwarded-For`. The proxy sets `X-Forwarded-For` itself.
+- **Use an absolute path.** A relative path resolves against the working directory, also when it comes from the config file.
+- **Commas.** `-a` and `SERV_ADDRESS` split on commas, so a path with a comma needs the config file's `address` list.
+- **Path length.** The OS limits a socket path to about 100 bytes.
+- **Beside IP addresses.** A socket can share a server with IP addresses: `-a 127.0.0.1 -a unix:/run/serv/serv.sock`.
+- **Not supported.** Abstract sockets (`@name`) and systemd socket activation.
 
 ### Keyboard shortcuts
 

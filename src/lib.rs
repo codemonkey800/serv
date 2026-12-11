@@ -25,11 +25,13 @@ pub mod thumbs;
 pub mod ui;
 pub mod write;
 
-use anyhow::{Context, Result};
+use std::net::SocketAddr;
+
+use anyhow::Result;
 use axum::Router;
 use tokio::net::TcpListener;
 
-use crate::bind::BindAddr;
+use crate::bind::{BindAddr, Listener};
 use crate::config::Config;
 use crate::state::AppState;
 
@@ -42,39 +44,64 @@ pub fn app(state: AppState) -> Router {
 /// Validates, binds, prints the banner, opens the browser for `-o`, and serves until Ctrl-C.
 pub async fn run(mut config: Config) -> Result<()> {
     config.validate()?;
-    let listeners = server::bind(&config).await?;
+    let mut listeners: Vec<Listener> = server::bind(&config)
+        .await?
+        .into_iter()
+        .map(Listener::from)
+        .collect();
+    listeners.extend(bind::bind_sockets(&config.address)?);
     // Show and open what was bound: the default `::` may have been skipped.
     config.address = bound_addrs(&listeners)?;
-    let port = listeners
-        .first()
-        .context("no listener was bound")?
-        .local_addr()?
-        .port();
+    anyhow::ensure!(!listeners.is_empty(), "no listener was bound");
+    let port = first_tcp_addr(&listeners)?.map(|a| a.port());
     let root = std::fs::canonicalize(&config.root)?;
-    banner::print(&config, &root, port);
+    // The port is unused when no IP address is bound.
+    banner::print(&config, &root, port.unwrap_or(0));
     if let Some(path) = &config.open {
-        let path = if path.starts_with('/') {
-            path.clone()
-        } else {
-            format!("/{path}")
-        };
-        let url = config
-            .path_prefix
-            .url(&banner::primary_url(&config, port), &path);
-        if let Err(e) = open::that_detached(&url) {
-            tracing::warn!("could not open the browser at {url}: {e}");
+        match open_url(&config, port, path) {
+            Some(url) => {
+                if let Err(e) = open::that_detached(&url) {
+                    tracing::warn!("could not open the browser at {url}: {e}");
+                }
+            }
+            None => tracing::warn!(
+                "-o is skipped: a browser can't open a Unix socket, and no IP address is bound"
+            ),
         }
     }
     serve_all(listeners, config).await
 }
 
+/// The URL `-o` opens: the first local or network URL plus `path`, or `None` when no TCP port is
+/// bound (only Unix sockets).
+fn open_url(config: &Config, port: Option<u16>, path: &str) -> Option<String> {
+    let port = port?;
+    let path = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    };
+    Some(
+        config
+            .path_prefix
+            .url(&banner::primary_url(config, port), &path),
+    )
+}
+
 /// The addresses the listeners are actually bound to, in order. Replaces
 /// `config.address` so the banner, `-o` and `info.lanUrls` list what is served.
-fn bound_addrs(listeners: &[TcpListener]) -> std::io::Result<Vec<BindAddr>> {
-    listeners
-        .iter()
-        .map(|l| l.local_addr().map(|a| a.ip().into()))
-        .collect()
+fn bound_addrs(listeners: &[Listener]) -> std::io::Result<Vec<BindAddr>> {
+    listeners.iter().map(Listener::addr).collect()
+}
+
+/// The socket address of the first TCP listener, if there is one.
+fn first_tcp_addr(listeners: &[Listener]) -> std::io::Result<Option<SocketAddr>> {
+    for l in listeners {
+        if let Some(addr) = l.tcp_addr()? {
+            return Ok(Some(addr));
+        }
+    }
+    Ok(None)
 }
 
 /// Serves on a pre-bound listener until Ctrl-C, then shuts down gracefully.
@@ -82,13 +109,20 @@ pub async fn serve(listener: TcpListener, config: Config) -> Result<()> {
     serve_all(vec![listener], config).await
 }
 
-/// Serves on several pre-bound listeners with one app until Ctrl-C, then shuts
-/// down gracefully. `AppState.local_addr` is the first listener's address.
-pub async fn serve_all(listeners: Vec<TcpListener>, mut config: Config) -> Result<()> {
+/// Serves on several pre-bound listeners (TCP or Unix socket) with one app until Ctrl-C, then
+/// shuts down gracefully. `AppState.local_addr` is the first TCP listener's address, or `None`
+/// when there are only sockets. A Unix socket is removed again on shutdown.
+pub async fn serve_all<L: Into<Listener>>(listeners: Vec<L>, mut config: Config) -> Result<()> {
     config.validate()?;
-    let first = listeners.first().context("no listener to serve on")?;
-    let local_addr = first.local_addr()?;
+    let listeners: Vec<Listener> = listeners.into_iter().map(Into::into).collect();
+    anyhow::ensure!(!listeners.is_empty(), "no listener to serve on");
+    let local_addr = first_tcp_addr(&listeners)?;
     config.address = bound_addrs(&listeners)?;
+    let has_socket = listeners.iter().any(|l| !matches!(l, Listener::Tcp(_)));
+    anyhow::ensure!(
+        !(config.tls && has_socket),
+        "--tls can't be used with a Unix socket: let the reverse proxy terminate TLS"
+    );
     let tls = if config.tls {
         Some(server::load_tls(&config).await?)
     } else {
@@ -100,10 +134,16 @@ pub async fn serve_all(listeners: Vec<TcpListener>, mut config: Config) -> Resul
         let app = app.clone();
         let tls = tls.clone();
         async move {
-            if let Some(tls) = tls {
-                server::serve_tls_with(listener, app, tls, shutdown_signal()).await
-            } else {
-                server::serve_plain(listener, app, shutdown_signal()).await
+            match listener {
+                Listener::Tcp(listener) => {
+                    if let Some(tls) = tls {
+                        server::serve_tls_with(listener, app, tls, shutdown_signal()).await
+                    } else {
+                        server::serve_plain(listener, app, shutdown_signal()).await
+                    }
+                }
+                #[cfg(unix)]
+                Listener::Unix(socket) => socket.serve(app, shutdown_signal()).await,
             }
         }
     });
@@ -125,8 +165,25 @@ mod tests {
     #[tokio::test]
     async fn bound_addrs_lists_what_the_listeners_are_bound_to() {
         let v4 = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addrs = bound_addrs(&[v4]).unwrap();
+        let addrs = bound_addrs(&[v4.into()]).unwrap();
         assert_eq!(addrs, vec![BindAddr::from(std::net::Ipv4Addr::LOCALHOST)]);
         assert!(bound_addrs(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn open_url_needs_a_tcp_port() {
+        let mut config = Config::for_root(std::path::Path::new("."));
+        config.address = vec![BindAddr::from(std::net::Ipv4Addr::LOCALHOST)];
+        assert_eq!(
+            open_url(&config, Some(8080), "docs/"),
+            Some("http://127.0.0.1:8080/docs/".to_string())
+        );
+        assert_eq!(
+            open_url(&config, Some(8080), "/docs/"),
+            Some("http://127.0.0.1:8080/docs/".to_string())
+        );
+        // Only sockets are bound: there is nothing a browser could open.
+        config.address = vec![BindAddr::Unix("/run/serv.sock".into())];
+        assert_eq!(open_url(&config, None, "/"), None);
     }
 }

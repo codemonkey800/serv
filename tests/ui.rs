@@ -20,7 +20,11 @@ async fn shell_html_with(prefix: PathPrefix) -> (axum::http::HeaderMap, String) 
     let mut config = Config::for_root(root.path());
     config.cache_dir = cache.path().to_path_buf();
     config.path_prefix = prefix;
-    let state = AppState::new(config, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let state = AppState::new(
+        config,
+        "127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap(),
+    )
+    .unwrap();
     let res = serv::ui::shell(&state);
     assert_eq!(res.status(), StatusCode::OK);
     let headers = res.headers().clone();

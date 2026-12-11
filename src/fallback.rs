@@ -262,7 +262,8 @@ async fn proxy(s: &AppState, upstream: &str, req: Request) -> Response {
     let host = original_host
         .or_else(|| parts.uri.authority().and_then(|a| a.as_str().parse().ok()))
         .unwrap_or_else(|| {
-            HeaderValue::from_str(&s.local_addr.to_string())
+            s.local_addr
+                .and_then(|a| HeaderValue::from_str(&a.to_string()).ok())
                 .unwrap_or(HeaderValue::from_static("localhost"))
         });
     headers.insert(HeaderName::from_static("x-forwarded-host"), host);

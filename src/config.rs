@@ -278,6 +278,12 @@ impl Config {
                     );
                 }
             }
+            if let Some(socket) = self.address.iter().find(|a| matches!(a, BindAddr::Unix(_))) {
+                bail!(
+                    "--tls can't be used with {socket}; drop --tls and let the proxy terminate \
+                     TLS, or drop the unix: address"
+                );
+            }
         }
         if let Some(raw) = &self.max_upload
             && parse_size(raw).is_none()
