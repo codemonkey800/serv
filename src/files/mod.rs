@@ -20,8 +20,10 @@ use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_enco
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
+use crate::access::{Caller, Op};
+use crate::api::authz::{self, Asker, ReadError};
 use crate::prefix::PathPrefix;
-use crate::safe_path::{self, PathError, Resolved};
+use crate::safe_path::{PathError, Resolved};
 use crate::state::AppState;
 
 use self::range::RangeOutcome;
@@ -108,16 +110,22 @@ struct Ctx {
     flags: Flags,
     /// Serve the bytes on disk: no live-reload injection, no sibling, no UI shell.
     raw: bool,
+    /// Who asked: a signed-in response is marked `private` when `-c` lets caches keep it.
+    caller: Caller,
 }
 
 pub async fn handle(State(s): State<AppState>, req: Request) -> Response {
     let method = req.method().clone();
+    let asker = Asker::of(&req);
     if method != Method::GET && method != Method::HEAD {
-        // With `-P`, other methods on a missing path go to the proxy. Existing files never do.
+        // With `-P`, other methods on a missing path go to the proxy. Existing files never do,
+        // and a path the caller may not read is refused rather than proxied.
         if s.config.proxy.is_some() {
-            match resolve(&s, req.uri().path().to_owned()).await {
-                Err(PathError::NotFound) => return crate::fallback::not_found(&s, req).await,
-                Err(e) => return crate::api::path_error(e),
+            match authz::resolve_read(&s, &asker, req.uri().path()).await {
+                Err(ReadError::Path(PathError::NotFound)) => {
+                    return crate::fallback::not_found(&s, req).await;
+                }
+                Err(e) => return e.into_response(),
                 Ok(_) => {}
             }
         }
@@ -138,20 +146,22 @@ pub async fn handle(State(s): State<AppState>, req: Request) -> Response {
         query,
         headers: req.headers().clone(),
         raw: false,
+        caller: asker.caller.clone(),
     };
-    match resolve(&s, ctx.path.clone()).await {
+    match authz::resolve_read(&s, &asker, &ctx.path).await {
         Ok(r) if r.is_dir() => serve_dir(&s, &ctx, r, req).await,
         Ok(r) => serve_file(&s, &ctx, r).await,
-        Err(PathError::NotFound) => {
+        Err(ReadError::Path(PathError::NotFound)) => {
+            // A default-extension file the caller may not read counts as missing.
             if let Some(alt) = with_default_ext(&ctx.path, &s.config.ext)
-                && let Ok(r) = resolve(&s, alt).await
+                && let Some(r) = authz::resolve_quiet(&s, &ctx.caller, &alt).await
                 && !r.is_dir()
             {
                 return serve_file(&s, &ctx, r).await;
             }
             crate::fallback::not_found(&s, req).await
         }
-        Err(e) => crate::api::path_error(e),
+        Err(e) => e.into_response(),
     }
 }
 
@@ -159,7 +169,13 @@ pub async fn handle(State(s): State<AppState>, req: Request) -> Response {
 /// headers, but no live-reload injection, no precompressed sibling and no UI shell.
 ///
 /// WebDAV reports the length and ETag of the file itself, so the body must match them.
-pub async fn serve_raw(s: &AppState, head: bool, headers: &HeaderMap, file: Resolved) -> Response {
+pub async fn serve_raw(
+    s: &AppState,
+    head: bool,
+    headers: &HeaderMap,
+    file: Resolved,
+    caller: &Caller,
+) -> Response {
     let ctx = Ctx {
         head,
         path: String::new(),
@@ -167,17 +183,9 @@ pub async fn serve_raw(s: &AppState, head: bool, headers: &HeaderMap, file: Reso
         headers: headers.clone(),
         flags: Flags::default(),
         raw: true,
+        caller: caller.clone(),
     };
     serve_file(s, &ctx, file).await
-}
-
-/// `safe_path::resolve` off the async runtime.
-async fn resolve(s: &AppState, path: String) -> Result<Resolved, PathError> {
-    let root = s.root.clone();
-    let opts = s.resolve_opts();
-    tokio::task::spawn_blocking(move || safe_path::resolve(&root, &path, &opts))
-        .await
-        .unwrap_or(Err(PathError::NotFound))
 }
 
 /// `<path>.<ext>` when the last segment of a missing path has no extension.
@@ -202,7 +210,8 @@ async fn serve_dir(s: &AppState, ctx: &Ctx, dir: Resolved, req: Request) -> Resp
     }
     if s.config.index && !ctx.flags.browse && ctx.flags.plain.is_none() {
         let index = format!("{}index.html", ctx.path);
-        if let Ok(r) = resolve(s, index).await
+        // An `index.html` the caller may not read (a link into a closed folder) isn't there.
+        if let Some(r) = authz::resolve_quiet(s, &ctx.caller, &index).await
             && !r.is_dir()
         {
             return serve_file(s, ctx, r).await;
@@ -288,7 +297,7 @@ async fn serve_file(s: &AppState, ctx: &Ctx, file: Resolved) -> Response {
     let precompress = !ctx.raw && s.root.file.is_none() && (s.config.brotli || s.config.gzip);
 
     let variant = if precompress && !has_range && !inject {
-        pick_sibling(s, &ctx.headers, &file).await
+        pick_sibling(s, &ctx.caller, &ctx.headers, &file).await
     } else {
         None
     }
@@ -311,7 +320,7 @@ async fn serve_file(s: &AppState, ctx: &Ctx, file: Resolved) -> Response {
     set(
         &mut headers,
         header::CACHE_CONTROL,
-        &cache_control(s.config.cache),
+        &cache_control(s.config.cache, ctx.caller != Caller::Anonymous),
     );
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
@@ -502,9 +511,11 @@ pub fn etag(len: u64, mtime: SystemTime) -> String {
     format!("\"{len:x}-{nanos:x}\"")
 }
 
-fn cache_control(cache: Option<i64>) -> String {
+/// `private` keeps a shared cache from handing a signed-in response to someone else.
+fn cache_control(cache: Option<i64>, signed_in: bool) -> String {
     match cache {
         None => "no-cache".into(),
+        Some(n) if n >= 0 && signed_in => format!("private, max-age={n}"),
         Some(n) if n >= 0 => format!("max-age={n}"),
         Some(_) => "no-store".into(),
     }
@@ -571,8 +582,14 @@ fn content_disposition(disposition: &str, name: &str) -> String {
     format!("{disposition}; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
 }
 
-/// Finds an allowed `.br` (preferred) or `.gz` sibling that is a file inside the root.
-async fn pick_sibling(s: &AppState, headers: &HeaderMap, file: &Resolved) -> Option<Variant> {
+/// Finds an allowed `.br` (preferred) or `.gz` sibling that is a file inside the root. A sibling
+/// the caller may not read at its real location (a link into a closed folder) is skipped.
+async fn pick_sibling(
+    s: &AppState,
+    caller: &Caller,
+    headers: &HeaderMap,
+    file: &Resolved,
+) -> Option<Variant> {
     let accept = headers
         .get(header::ACCEPT_ENCODING)
         .and_then(|v| v.to_str().ok())
@@ -589,7 +606,9 @@ async fn pick_sibling(s: &AppState, headers: &HeaderMap, file: &Resolved) -> Opt
         return None;
     }
     let base = file.fs_path.clone();
-    let root = s.root.canon.clone();
+    let root = s.root.clone();
+    let access = s.access.clone();
+    let caller = caller.clone();
     let follow = s.config.follow_external_symlinks;
     tokio::task::spawn_blocking(move || {
         wanted.into_iter().find_map(|(enc, ext)| {
@@ -597,8 +616,11 @@ async fn pick_sibling(s: &AppState, headers: &HeaderMap, file: &Resolved) -> Opt
             p.push(".");
             p.push(ext);
             let canon = std::fs::canonicalize(PathBuf::from(p)).ok()?;
-            if !follow && !canon.starts_with(&root) {
-                return None;
+            match root.rel_of(&canon) {
+                Some(real) if !access.can(&caller, real, Op::Read) => return None,
+                Some(_) => {}
+                None if !follow => return None,
+                None => {}
             }
             let meta = std::fs::metadata(&canon).ok()?;
             meta.is_file().then_some(Variant {
@@ -776,8 +798,10 @@ mod tests {
     }
 
     async fn raw(s: &AppState, head: bool, headers: &HeaderMap, rel: &str) -> Response {
-        let r = resolve(s, rel.to_owned()).await.unwrap();
-        serve_raw(s, head, headers, r).await
+        let r = authz::resolve_quiet(s, &Caller::Anonymous, rel)
+            .await
+            .unwrap();
+        serve_raw(s, head, headers, r, &Caller::Anonymous).await
     }
 
     async fn body(res: Response) -> Bytes {

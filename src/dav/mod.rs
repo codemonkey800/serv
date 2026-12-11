@@ -63,7 +63,8 @@ pub async fn handle(State(s): State<AppState>, req: Request) -> Response {
     }
     let head = method == Method::HEAD;
     let headers: &HeaderMap = req.headers();
-    crate::files::serve_raw(&s, head, headers, resolved).await
+    let caller = crate::access::Caller::of(req.extensions());
+    crate::files::serve_raw(&s, head, headers, resolved, &caller).await
 }
 
 /// The probe filter, then [`safe_path::resolve`] on the part of `raw` after `/dav`. The error
