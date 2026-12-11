@@ -161,7 +161,8 @@ attaches it to the release, but it can't add install steps to the formula. So `p
 lists `./publish-homebrew` instead of dist's own `homebrew` job. That job downloads the release's
 `serv-cli.rb`, runs `packaging/homebrew/add-completions.sh` on it (it adds the completions and man
 page lines, and fails if dist's template no longer has the line it anchors on), and pushes the
-result to the tap. The `serv-cli.rb` attached to the release stays as dist made it; users install
+result to the tap. The patch is skipped when the release's own binary lacks `--completions` or
+`--manpage`. The `serv-cli.rb` attached to the release stays as dist made it; users install
 from the tap.
 
 ## Run one publish job by hand
@@ -170,14 +171,23 @@ The AUR, Homebrew, Scoop and winget workflows can be started on their own with a
 fixing a secret or when one job failed:
 
 ```sh
-gh workflow run publish-aur.yml -f tag=v0.1.0
-gh workflow run publish-homebrew.yml -f tag=v0.1.0
-gh workflow run publish-scoop.yml -f tag=v0.1.0
-gh workflow run publish-winget.yml -f tag=v0.1.0
+gh workflow run publish-aur.yml -f tag=v0.2.0
+gh workflow run publish-homebrew.yml -f tag=v0.2.0
+gh workflow run publish-scoop.yml -f tag=v0.2.0
+gh workflow run publish-winget.yml -f tag=v0.2.0
 ```
 
 The workflow file runs from the branch you pick (the default branch if you don't pass `--ref`),
 and the tag must already have a GitHub release.
+
+Re-publishing a release older than `--completions` and `--manpage` (such as `v0.1.0`) is safe:
+
+- **Homebrew** downloads the release's Linux x86_64 binary and runs `serv --completions bash` and
+  `serv --manpage` first. If either fails, the job pushes dist's formula as it is and prints a
+  notice, because a formula that runs those flags would fail to install.
+- **AUR** checks out the tag and renders the PKGBUILDs from that tag's `packaging/aur` templates,
+  not from the default branch. An old tag therefore gets its own old templates, which don't call
+  the flags, and needs no gate.
 
 `publish-crates.yml` has no `workflow_dispatch` trigger. Re-run it from the failed run's page
 with "Re-run failed jobs", or publish with `packaging/crate.sh publish`.

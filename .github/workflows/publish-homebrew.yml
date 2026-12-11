@@ -17,11 +17,12 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     env:
-      HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
       TAG: ${{ inputs.tag || fromJson(inputs.plan).announcement_tag }}
     steps:
       - name: Check for tap token
         id: gate
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
           if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
             echo "::notice::HOMEBREW_TAP_TOKEN is not set; skipping the Homebrew tap update."
@@ -47,7 +48,7 @@ jobs:
       # dist builds serv-cli.rb and attaches it to the release, but it has no setting for the
       # completions and man page install lines, so they are added here before the push.
       # The formula attached to the release stays as dist made it.
-      - name: Fetch and patch formula
+      - name: Fetch formula
         if: steps.gate.outputs.enabled == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -60,13 +61,41 @@ jobs:
           mkdir -p tap-repo/Formula
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern serv-cli.rb \
             --output tap-repo/Formula/serv-cli.rb --clobber
-          if ! grep -q "version \"$version\"" tap-repo/Formula/serv-cli.rb; then
+          if ! grep -qxF "  version \"$version\"" tap-repo/Formula/serv-cli.rb; then
             echo "::error::serv-cli.rb from $TAG doesn't have version $version"
             exit 1
           fi
-          packaging/homebrew/add-completions.sh tap-repo/Formula/serv-cli.rb
-          ruby -c tap-repo/Formula/serv-cli.rb
           echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      # The formula runs `serv --completions` and `serv --manpage` at install time, so only add the
+      # lines when the release's own binary has those flags. A release older than the feature
+      # (v0.1.0, say) would otherwise get a formula whose install fails. The runner is x86_64 Linux,
+      # so it can run that release's musl binary.
+      - name: Check that the release has completions and a man page
+        id: probe
+        if: steps.gate.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          probe="$RUNNER_TEMP/probe"
+          mkdir -p "$probe"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern serv-cli-x86_64-unknown-linux-musl.tar.xz --dir "$probe" --clobber
+          tar -xJf "$probe/serv-cli-x86_64-unknown-linux-musl.tar.xz" -C "$probe" --strip-components=1
+          if "$probe/serv" --completions bash >/dev/null 2>&1 && "$probe/serv" --manpage >/dev/null 2>&1; then
+            echo "supported=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::$TAG predates --completions/--manpage; pushing dist's formula without them."
+            echo "supported=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Patch formula
+        if: steps.gate.outputs.enabled == 'true'
+        run: |
+          if [ "${{ steps.probe.outputs.supported }}" = "true" ]; then
+            packaging/homebrew/add-completions.sh tap-repo/Formula/serv-cli.rb
+          fi
+          ruby -c tap-repo/Formula/serv-cli.rb
 
       # The same best-effort style fix dist's own job ran. It must not drop the added lines.
       - name: Style formula
@@ -76,10 +105,12 @@ jobs:
           brew update
           # We avoid reformatting user-provided data such as the app description and homepage.
           brew style --except-cops FormulaAudit/Homepage,FormulaAudit/Desc,FormulaAuditStrict --fix tap-repo/Formula/serv-cli.rb || true
-          grep -qF 'generate_completions_from_executable(bin/"serv", "--completions"' tap-repo/Formula/serv-cli.rb \
-            || { echo "::error::brew style removed the completions line"; exit 1; }
-          grep -qF '(man1/"serv.1").write' tap-repo/Formula/serv-cli.rb \
-            || { echo "::error::brew style removed the man page line"; exit 1; }
+          if [ "${{ steps.probe.outputs.supported }}" = "true" ]; then
+            grep -qxF '    generate_completions_from_executable(bin/"serv", "--completions")' tap-repo/Formula/serv-cli.rb \
+              || { echo "::error::brew style removed the completions line"; exit 1; }
+            grep -qxF '    (man1/"serv.1").write Utils.safe_popen_read(bin/"serv", "--manpage")' tap-repo/Formula/serv-cli.rb \
+              || { echo "::error::brew style removed the man page line"; exit 1; }
+          fi
           ruby -c tap-repo/Formula/serv-cli.rb
 
       - name: Commit and push

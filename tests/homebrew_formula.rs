@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 const ANCHOR: &str = "    install_binary_aliases!";
-const COMPLETIONS: &str = r#"    generate_completions_from_executable(bin/"serv", "--completions", shells: [:bash, :zsh, :fish])"#;
+const COMPLETIONS: &str =
+    r#"    generate_completions_from_executable(bin/"serv", "--completions")"#;
 const MANPAGE: &str = r#"    (man1/"serv.1").write Utils.safe_popen_read(bin/"serv", "--manpage")"#;
 
 fn fixture() -> String {

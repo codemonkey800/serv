@@ -16,7 +16,7 @@ formula="$1"
 [[ -f "$formula" ]] || { echo "add-completions: no such file: $formula" >&2; exit 2; }
 
 anchor='    install_binary_aliases!'
-completions='    generate_completions_from_executable(bin/"serv", "--completions", shells: [:bash, :zsh, :fish])'
+completions='    generate_completions_from_executable(bin/"serv", "--completions")'
 manpage='    (man1/"serv.1").write Utils.safe_popen_read(bin/"serv", "--manpage")'
 
 has_line() { grep -qxF -- "$1" "$formula"; }
