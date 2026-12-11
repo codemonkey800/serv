@@ -2,7 +2,8 @@
 //!
 //! The key is the flag's arg id with `_` as `-` (`--no-dotfiles` is `no-dotfiles`). Short-only
 //! flags use their field name (`show-dir`, `index`, `open`, `cache`) and the folder is `path`.
-//! There is no key for `--config`, `-v`, `-h` or `--hash-password`.
+//! There is no key for `--config`, `-v`, `-h` or `--hash-password`. The `[[user]]` and
+//! `[[access]]` lists are not flags, so they have no flag either.
 //!
 //! Give each new flag one line in the [`keys!`] list below, named after its field in
 //! [`Cli`](crate::cli::Cli). A misspelled field fails to compile and a missing line fails the
@@ -20,7 +21,7 @@ use serde::de::{self, IgnoredAny, Visitor};
 use serde::{Deserialize, Deserializer};
 use thiserror::Error;
 
-use crate::access::User;
+use crate::access::{FileRule, User};
 use crate::bind::Addresses;
 use crate::cli::Cli;
 use crate::names::Patterns;
@@ -34,8 +35,9 @@ use crate::write::UploadMode;
 /// key's TOML type and must convert with `.into()` to the field's type (`T` to `T` and `T` to
 /// `Option<T>` already do) and implement [`Rebase`].
 ///
-/// `[[user]]` is not a flag, so the macro adds it by hand: every entry is added to the users from
-/// the flags, whatever the flags say.
+/// `[[user]]` and `[[access]]` are not flags, so the macro adds them by hand: every `[[user]]` is
+/// added to the users from the flags, whatever the flags say, and the `[[access]]` rules are
+/// handed over as they are (a flag with a folder can't be used with them, `Config` checks).
 macro_rules! keys {
     ($($field:ident: $ty:ty,)*) => {
         /// A parsed config file: every flag as an optional key.
@@ -46,6 +48,9 @@ macro_rules! keys {
             /// The `[[user]]` entries, in file order.
             #[serde(default, deserialize_with = "users")]
             pub user: Vec<FileUser>,
+            /// The `[[access]]` rules, in file order.
+            #[serde(default)]
+            pub access: Vec<FileRule>,
         }
 
         /// The arg id of every flag that has a key.
@@ -77,6 +82,7 @@ macro_rules! keys {
                     }
                 )*
                 cli.file_users = self.user.into_iter().map(User::from).collect();
+                cli.file_access = self.access;
             }
         }
     };
@@ -119,6 +125,7 @@ keys! {
     allow_mkdir: Flexible,
     allow_rename: Flexible,
     allow_delete: Flexible,
+    anonymous: Flexible,
     webdav: bool,
     unsafe_open_write: bool,
     max_upload: Size,
@@ -590,10 +597,10 @@ mod tests {
     }
 
     #[test]
-    fn access_table_is_an_unknown_key_until_it_is_supported() {
+    fn an_access_rule_needs_its_allow_table() {
         let msg = err("[[access]]\npath = \"/private\"\n");
         assert!(msg.starts_with("config file serv.toml:1:"), "{msg}");
-        assert!(msg.contains("unknown field `access`"), "{msg}");
+        assert!(msg.contains("missing field `allow`"), "{msg}");
     }
 
     #[test]

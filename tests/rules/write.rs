@@ -1,0 +1,249 @@
+//! Write routes under rules: 401 for a caller who could sign in, the rebinding guard for every
+//! anonymous write, and `linkTarget` withheld when the caller can't read the target.
+
+use reqwest::{Method, StatusCode};
+use serde_json::{Value, json};
+
+use super::{ALICE, BOB, TestServer, request_as, rule, spawn_with, standard};
+
+type Who = Option<(&'static str, &'static str)>;
+
+/// A write request with the `X-Serv-Write: 1` header, signed in as `who` when given.
+fn write_req(srv: &TestServer, method: Method, path: &str, who: Who) -> reqwest::RequestBuilder {
+    request_as(srv, method, path, who).header("X-Serv-Write", "1")
+}
+
+async fn upload(srv: &TestServer, query: &str, who: Who) -> reqwest::Response {
+    write_req(
+        srv,
+        Method::PUT,
+        &format!("/__serv/api/fs/upload?{query}"),
+        who,
+    )
+    .body("x")
+    .send()
+    .await
+    .expect("PUT")
+}
+
+async fn post(srv: &TestServer, op: &str, body: Value, who: Who) -> reqwest::Response {
+    write_req(srv, Method::POST, &format!("/__serv/api/fs/{op}"), who)
+        .json(&body)
+        .send()
+        .await
+        .expect("POST")
+}
+
+async fn error_of(r: reqwest::Response) -> (String, String) {
+    let v: Value = r.json().await.expect("error JSON");
+    (
+        v["error"].as_str().expect("error code").to_string(),
+        v["message"].as_str().expect("message").to_string(),
+    )
+}
+
+#[tokio::test]
+async fn an_anonymous_write_where_upload_is_not_granted_is_a_401_with_the_challenge() {
+    let srv = standard(|_| {}).await;
+    let r = upload(&srv, "path=/pub/&name=n.txt", None).await;
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    assert!(r.headers().contains_key("www-authenticate"));
+    assert_eq!(error_of(r).await.0, "unauthorized");
+    assert!(!srv.path("pub/n.txt").exists());
+}
+
+#[tokio::test]
+async fn an_anonymous_write_of_a_kind_held_nowhere_is_a_401() {
+    let srv = standard(|_| {}).await;
+    // Step 2: anonymous holds `upload` in /drop, but not `mkdir` anywhere.
+    let r = post(&srv, "mkdir", json!({"path": "/", "name": "n"}), None).await;
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    assert!(r.headers().contains_key("www-authenticate"));
+    // The UI's own calls get the 401 without the login dialog.
+    let r = write_req(&srv, Method::POST, "/__serv/api/fs/mkdir", None)
+        .header("X-Serv-UI", "1")
+        .json(&json!({"path": "/", "name": "n"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    assert!(!r.headers().contains_key("www-authenticate"));
+}
+
+#[tokio::test]
+async fn a_signed_in_caller_without_the_right_gets_a_403_naming_the_folder() {
+    let srv = standard(|_| {}).await;
+    let r = upload(&srv, "path=/pub/&name=n.txt", Some(BOB)).await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    let (code, message) = error_of(r).await;
+    assert_eq!(code, "forbidden");
+    assert_eq!(message, "upload is not allowed in /pub/");
+    assert!(!srv.path("pub/n.txt").exists());
+}
+
+#[tokio::test]
+async fn a_user_writes_in_the_folder_their_rule_names_and_alice_everywhere() {
+    let srv = standard(|_| {}).await;
+    let r = upload(&srv, "path=/people/bob/&name=n.txt", Some(BOB)).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(srv.path("people/bob/n.txt").exists());
+    for path in ["/pub/", "/private/", "/people/bob/", "/drop/", "/"] {
+        let r = upload(&srv, &format!("path={path}&name=alice.txt"), Some(ALICE)).await;
+        assert_eq!(r.status(), StatusCode::OK, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn an_anonymous_upload_needs_an_ip_or_localhost_even_with_users_defined() {
+    let srv = standard(|_| {}).await;
+    let r = upload(&srv, "path=/drop/&name=n.txt", None).await;
+    assert_eq!(r.status(), StatusCode::OK, "127.0.0.1 host");
+
+    let url = format!("{}/__serv/api/fs/upload?path=/drop/&name=h.txt", srv.url);
+    let host = |who: Who| {
+        let mut req = srv
+            .client
+            .put(&url)
+            .header("X-Serv-Write", "1")
+            .header("Host", "files.example.com")
+            .body("x");
+        if let Some((name, pw)) = who {
+            req = req.basic_auth(name, Some(pw));
+        }
+        req.send()
+    };
+    let r = host(None).await.unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    let (code, message) = error_of(r).await;
+    assert_eq!(code, "write_disabled");
+    assert!(message.contains("aren't signed in"), "{message}");
+    assert!(!srv.path("drop/h.txt").exists());
+
+    let r = host(Some(ALICE)).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK, "signed in, hostname in Host");
+    assert!(srv.path("drop/h.txt").exists());
+}
+
+#[tokio::test]
+async fn the_drop_box_takes_files_and_shows_nothing() {
+    let srv = standard(|_| {}).await;
+    // A taken name is a conflict, and `rename` picks a numbered one.
+    let r = upload(&srv, "path=/drop/&name=d.txt", None).await;
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+    let r = upload(&srv, "path=/drop/&name=d.txt&onConflict=rename", None).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["name"], "d (1).txt");
+    assert!(srv.path("drop/d (1).txt").exists());
+    // Nothing there can be read back.
+    for path in ["/drop/d.txt", "/drop/", "/__serv/api/list?path=/drop/"] {
+        let r = request_as(&srv, Method::GET, path, None)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn overwrite_needs_delete_under_a_per_user_rule() {
+    let srv = standard(|_| {}).await;
+    // The drop box's anonymous caller holds upload only.
+    let r = upload(&srv, "path=/drop/&name=d.txt&onConflict=overwrite", None).await;
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+    assert_eq!(std::fs::read(srv.path("drop/d.txt")).unwrap(), b"d");
+    // Bob holds every operation in his own folder, so he may.
+    let r = upload(
+        &srv,
+        "path=/people/bob/&name=b.txt&onConflict=overwrite",
+        Some(BOB),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_folder_with_a_rule_at_or_below_it_is_kept_even_from_alice() {
+    let srv = standard(|_| {}).await;
+    for folder in ["/people", "/people/bob"] {
+        let r = post(
+            &srv,
+            "delete",
+            json!({"path": folder, "recursive": true}),
+            Some(ALICE),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "delete {folder}");
+        let r = post(
+            &srv,
+            "rename",
+            json!({"path": folder, "newName": "other"}),
+            Some(ALICE),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "rename {folder}");
+        let r = post(
+            &srv,
+            "move",
+            json!({"path": folder, "dest": "/pub/"}),
+            Some(ALICE),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "move {folder}");
+        assert!(srv.path(folder).is_dir(), "{folder} is still there");
+    }
+    assert!(srv.path("people/bob/b.txt").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_renamed_link_names_its_target_only_to_a_caller_who_can_read_it() {
+    let srv = standard(|_| {}).await;
+    std::os::unix::fs::symlink(
+        srv.path("private/s.txt"),
+        srv.path("people/bob/link-to-secret"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(srv.path("a.txt"), srv.path("people/bob/link-to-a")).unwrap();
+
+    let rename = |from: &'static str, to: &'static str, who: Who| {
+        let srv = &srv;
+        async move {
+            let r = post(
+                srv,
+                "rename",
+                json!({"path": format!("/people/bob/{from}"), "newName": to}),
+                who,
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::OK, "{from}");
+            r.json::<Value>().await.unwrap()
+        }
+    };
+
+    // Bob can't read /private: the entry is the link, with no target.
+    let v = rename("link-to-secret", "renamed-secret", Some(BOB)).await;
+    assert_eq!(v["name"], "renamed-secret");
+    assert!(v.get("linkTarget").is_none_or(Value::is_null), "{v}");
+    // He can read /a.txt, so that target is still named.
+    let v = rename("link-to-a", "renamed-a", Some(BOB)).await;
+    assert_eq!(v["linkTarget"], "/a.txt", "{v}");
+    // Alice can read both.
+    let v = rename("renamed-secret", "again", Some(ALICE)).await;
+    assert_eq!(v["linkTarget"], "/private/s.txt", "{v}");
+}
+
+#[tokio::test]
+async fn with_no_write_grant_anywhere_writes_are_off() {
+    let srv = spawn_with(
+        &["pub"],
+        vec![rule("/", &[("anyone", "read"), ("alice", "read")])],
+        |_| {},
+    )
+    .await;
+    for who in [None, Some(ALICE)] {
+        let r = upload(&srv, "path=/pub/&name=n.txt", who).await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "{who:?}");
+        assert_eq!(error_of(r).await.0, "write_disabled", "{who:?}");
+    }
+}

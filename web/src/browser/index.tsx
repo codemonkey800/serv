@@ -16,7 +16,7 @@ import { findReadme } from './readme';
 import ReadmePanel from './ReadmePanel';
 import { childToward, recall, remember, select, selection } from './selection';
 import type { ViewHandle } from './shared';
-import { Empty, Failed, Forbidden, Loading, NotFound } from './States';
+import { Empty, Failed, Forbidden, Loading, NotFound, Unauthorized } from './States';
 import './browser.css';
 
 export { browserOrder, orderEntries } from './order';
@@ -185,7 +185,9 @@ export function Browser() {
   };
   const rowStep = () => handle?.columns() ?? 1;
   const toParent = () => {
-    const p = parentOf(dir());
+    // A loaded listing knows its own parent, and the server sends null below a root that ends there.
+    const l = load();
+    const p = l.status === 'ok' && l.dir === dir() ? l.listing.parent : parentOf(dir());
     if (p) navigate(browseUrl(p));
   };
 
@@ -296,6 +298,9 @@ export function Browser() {
         </Match>
         <Match when={errorOf()?.status === 404}>
           <NotFound dir={load().dir} />
+        </Match>
+        <Match when={errorOf()?.status === 401}>
+          <Unauthorized dir={load().dir} error={errorOf()!} onRetry={() => setRetry(retry() + 1)} />
         </Match>
         <Match when={errorOf()?.status === 403}>
           <Forbidden dir={load().dir} />

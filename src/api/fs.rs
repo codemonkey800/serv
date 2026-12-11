@@ -18,6 +18,7 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use tokio::io::AsyncWriteExt;
 
+use super::authz::{self, Asker};
 use super::search::{raw_params, raw_path};
 use crate::access::{Caller, Op};
 use crate::state::AppState;
@@ -27,8 +28,8 @@ use crate::write::{self, Ctx, OnConflict, PartGuard, WriteError, WriteResult};
 const MAX_JSON_BODY: usize = 64 * 1024;
 
 pub async fn upload(State(s): State<AppState>, req: Request) -> Response {
-    let caller = Caller::of(req.extensions());
-    if let Err(r) = guard(&s, &caller, Op::Upload, req.headers(), req.uri()) {
+    let asker = Asker::of(&req);
+    if let Err(r) = guard(&s, &asker, Op::Upload, req.headers(), req.uri()) {
         return r;
     }
     let mut path = String::from("/");
@@ -74,12 +75,12 @@ pub async fn upload(State(s): State<AppState>, req: Request) -> Response {
     if let (Some(max), Some(len)) = (max, declared)
         && len > max
     {
-        return write_error(WriteError::TooLarge);
+        return write_error(&s, &asker, WriteError::TooLarge);
     }
-    let ctx = ctx(&s, caller);
+    let ctx = ctx(&s, asker.caller.clone());
     match do_upload(ctx, path, name, on_conflict, max, req.into_body()).await {
         Ok(entry) => super::json_ok(&entry),
-        Err(e) => write_error(e),
+        Err(e) => write_error(&s, &asker, e),
     }
 }
 
@@ -136,15 +137,15 @@ struct MkdirBody {
 }
 
 pub async fn mkdir(State(s): State<AppState>, req: Request) -> Response {
-    let caller = Caller::of(req.extensions());
-    let b: MkdirBody = match guarded_json(&s, &caller, Op::Mkdir, req).await {
+    let asker = Asker::of(&req);
+    let b: MkdirBody = match guarded_json(&s, &asker, Op::Mkdir, req).await {
         Ok(b) => b,
         Err(r) => return r,
     };
-    let ctx = ctx(&s, caller);
+    let ctx = ctx(&s, asker.caller.clone());
     match blocking(move || write::mkdir(&ctx, &b.path, &b.name)).await {
         Ok(entry) => super::json_ok(&entry),
-        Err(e) => write_error(e),
+        Err(e) => write_error(&s, &asker, e),
     }
 }
 
@@ -156,15 +157,15 @@ struct RenameBody {
 }
 
 pub async fn rename(State(s): State<AppState>, req: Request) -> Response {
-    let caller = Caller::of(req.extensions());
-    let b: RenameBody = match guarded_json(&s, &caller, Op::Rename, req).await {
+    let asker = Asker::of(&req);
+    let b: RenameBody = match guarded_json(&s, &asker, Op::Rename, req).await {
         Ok(b) => b,
         Err(r) => return r,
     };
-    let ctx = ctx(&s, caller);
+    let ctx = ctx(&s, asker.caller.clone());
     match blocking(move || write::rename(&ctx, &b.path, &b.new_name)).await {
         Ok(entry) => super::json_ok(&entry),
-        Err(e) => write_error(e),
+        Err(e) => write_error(&s, &asker, e),
     }
 }
 
@@ -176,15 +177,15 @@ struct DeleteBody {
 }
 
 pub async fn delete(State(s): State<AppState>, req: Request) -> Response {
-    let caller = Caller::of(req.extensions());
-    let b: DeleteBody = match guarded_json(&s, &caller, Op::Delete, req).await {
+    let asker = Asker::of(&req);
+    let b: DeleteBody = match guarded_json(&s, &asker, Op::Delete, req).await {
         Ok(b) => b,
         Err(r) => return r,
     };
-    let ctx = ctx(&s, caller);
+    let ctx = ctx(&s, asker.caller.clone());
     match blocking(move || write::delete(&ctx, &b.path, b.recursive)).await {
         Ok(()) => super::json_ok(&json!({ "ok": true })),
-        Err(e) => write_error(e),
+        Err(e) => write_error(&s, &asker, e),
     }
 }
 
@@ -204,19 +205,21 @@ fn ctx(s: &AppState, caller: Caller) -> Ctx {
 /// The write guards, in order:
 ///
 /// 1. Some write operation is on (`--write` or an `--allow-*` flag): else 403 `write_disabled`.
-/// 2. The caller holds this route's `op` in some rule: else 403 `forbidden`, naming the operation
+/// 2. The caller holds this route's `op` in some rule: else 401 for a caller who isn't signed in
+///    when a user is defined (signing in could help), else 403 `forbidden`, naming the operation
 ///    and the flag that would allow it. Needs no path yet, so an upload is refused before its
 ///    body is read.
 /// 3. The `X-Serv-Write: 1` header.
 /// 4. A same-origin `Origin` when one is sent.
-/// 5. Without a login, a literal IP or `localhost` host (DNS rebinding).
+/// 5. For a request that isn't signed in, a literal IP or `localhost` host (DNS rebinding).
+///    That holds for every anonymous write, with or without users defined.
 ///
 /// What follows is per path: [`crate::write`] checks the folder as asked, then its real
-/// location, against the folder rules. A refusal there is 403 `forbidden` too. An upload's path
-/// is in the query, so that check also runs before its body is read.
+/// location, against the folder rules. A refusal there is 401 or 403 the same way as in step 2.
+/// An upload's path is in the query, so that check also runs before its body is read.
 fn guard(
     s: &AppState,
-    caller: &Caller,
+    asker: &Asker,
     op: Op,
     headers: &HeaderMap,
     uri: &Uri,
@@ -225,10 +228,10 @@ fn guard(
     if !s.access.any_write() {
         return deny("write mode is off; start serv with --write or an --allow-* flag");
     }
-    if !s.access.ops_anywhere(caller).contains(op) {
-        return Err(super::error(
-            StatusCode::FORBIDDEN,
-            "forbidden",
+    if !s.access.ops_anywhere(&asker.caller).contains(op) {
+        return Err(authz::refuse(
+            s,
+            asker,
             format!("{op} is not allowed; start serv with --allow-{op} or --write"),
         ));
     }
@@ -238,9 +241,9 @@ fn guard(
     if !origin_allowed(headers, uri) {
         return deny("cross-origin writes are refused");
     }
-    // Without a login, a DNS-rebound hostname would make an attacker's page same-origin.
-    if !s.config.has_auth() && !host_is_literal(headers, uri) {
-        return deny("writes without a login need an IP address or localhost in the URL");
+    // Without a sign-in, a DNS-rebound hostname would make an attacker's page same-origin.
+    if asker.caller == Caller::Anonymous && !host_is_literal(headers, uri) {
+        return deny("writes that aren't signed in need an IP address or localhost in the URL");
     }
     Ok(())
 }
@@ -314,11 +317,11 @@ fn normalize_authority(authority: &str, scheme: &str) -> String {
 /// Runs the guards for `op`, then reads and parses a small JSON body.
 async fn guarded_json<T: DeserializeOwned>(
     s: &AppState,
-    caller: &Caller,
+    asker: &Asker,
     op: Op,
     req: Request,
 ) -> Result<T, Response> {
-    guard(s, caller, op, req.headers(), req.uri())?;
+    guard(s, asker, op, req.headers(), req.uri())?;
     let bytes = axum::body::to_bytes(req.into_body(), MAX_JSON_BODY)
         .await
         .map_err(|_| bad_request("unreadable or oversized body"))?;
@@ -347,12 +350,14 @@ fn bad_request(message: &str) -> Response {
     super::error(StatusCode::BAD_REQUEST, "bad_request", message)
 }
 
-fn write_error(e: WriteError) -> Response {
+fn write_error(s: &AppState, asker: &Asker, e: WriteError) -> Response {
     match e {
         WriteError::Path(p) => super::path_error(p),
         WriteError::BadRequest(m) => bad_request(m),
         WriteError::Forbidden(m) => super::error(StatusCode::FORBIDDEN, "forbidden", m),
-        WriteError::Denied { op, folder } => super::denied(op, &folder),
+        WriteError::Denied { op, folder } => {
+            authz::refuse(s, asker, format!("{op} is not allowed in {folder}"))
+        }
         WriteError::Conflict(m) => super::error(StatusCode::CONFLICT, "conflict", m),
         WriteError::TooLarge => super::error(
             StatusCode::PAYLOAD_TOO_LARGE,

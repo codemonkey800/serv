@@ -96,6 +96,76 @@ describe('states', () => {
     expect(screen.getByRole('link', { name: /Back to \/a\// })).toBeInTheDocument();
   });
 
+  it('shows the host wording for 403 unless sign-in is on', async () => {
+    await mount('/a/private/', { lists: { '/a/private/': 403 } });
+    expect(screen.getByText(/serv isn't allowed to read/)).toBeInTheDocument();
+    expect(screen.queryByText(/You don't have access/)).toBeNull();
+  });
+
+  it('says you have no access on 403 with sign-in on, and who is signed in', async () => {
+    const { container } = await mount('/a/private/', {
+      lists: { '/a/private/': 403 },
+      info: { ...INFO, auth: true, user: 'bob', signIn: '/__serv?login' },
+    });
+    const state = container.querySelector('[data-state=forbidden]') as HTMLElement;
+    expect(state.textContent).toContain("You don't have access to /a/private/");
+    expect(state.textContent).toContain('Signed in as bob');
+    expect(state.textContent).not.toContain("serv isn't allowed");
+    expect(screen.getByRole('link', { name: /Back to \/a\// })).toHaveAttribute('href', '/a/');
+  });
+
+  it('leaves out the name on 403 for an anonymous caller', async () => {
+    const { container } = await mount('/a/private/', {
+      lists: { '/a/private/': 403 },
+      info: { ...INFO, auth: true, signIn: null },
+    });
+    const state = container.querySelector('[data-state=forbidden]') as HTMLElement;
+    expect(state.textContent).toContain("You don't have access to /a/private/");
+    expect(state.textContent).not.toContain('Signed in as');
+  });
+
+  it('asks for a sign-in on 401, coming back to this folder', async () => {
+    const { container } = await mount('/a/my dir/', {
+      lists: { '/a/my dir/': 401 },
+      info: { ...INFO, auth: true, signIn: '/__serv?login' },
+    });
+    expect(container.querySelector('[data-state=sign-in]')).not.toBeNull();
+    expect(screen.getByText('Sign in to open this folder')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Sign in' })).toHaveAttribute(
+      'href',
+      '/__serv?login&next=' + encodeURIComponent('/a/my%20dir/'),
+    );
+    expect(screen.getByRole('link', { name: /Back to \/a\// })).toHaveAttribute('href', '/a/');
+  });
+
+  it('waits for info before it shows the sign-in state', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const real = stubServer({ lists: { '/p/': 401 }, info: { ...INFO, auth: true, signIn: '/__serv?login' } });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (u: RequestInfo | URL, init?: RequestInit) => {
+        if (String(u).startsWith('/__serv/api/info')) await gate;
+        return real(u, init);
+      }),
+    );
+    go('/p/');
+    const { container } = render(() => <Browser />);
+    await settle();
+    expect(container.querySelector('[data-state=sign-in]')).toBeNull();
+    expect(container.querySelector('[data-state=loading]')).not.toBeNull();
+    release();
+    await settle();
+    expect(container.querySelector('[data-state=sign-in]')).not.toBeNull();
+  });
+
+  it('falls back to the plain failure on 401 when no sign-in URL exists', async () => {
+    const { container } = await mount('/p/', { lists: { '/p/': 401 }, info: { ...INFO, signIn: null } });
+    expect(container.querySelector('[data-state=sign-in]')).toBeNull();
+    expect(container.querySelector('[data-state=error]')).not.toBeNull();
+    expect(screen.getByText('401')).toBeInTheDocument();
+  });
+
   it('shows other errors with a retry', async () => {
     const lists: Record<string, number | ReturnType<typeof listing>> = { [D]: 500 };
     const { container, fn } = await mount(D, { lists });
@@ -260,6 +330,34 @@ describe('keyboard', () => {
     await settle();
     expect(path()).toBe('/');
     expect(selected(container)).toBe('/d/');
+  });
+
+  it('h and Backspace do nothing when the listing has parent: null', async () => {
+    const closed = { ...listing('/d/sub/', [entry('/d/sub/', 'x.txt')]), parent: null };
+    await mount('/d/sub/', { lists: { '/d/sub/': closed } });
+    press('h');
+    await settle();
+    expect(path()).toBe('/d/sub/');
+    press('Backspace');
+    await settle();
+    expect(path()).toBe('/d/sub/');
+  });
+
+  it("h goes to the listing's parent when it has one", async () => {
+    await mount('/d/sub/', { lists: { '/d/sub/': listing('/d/sub/', [entry('/d/sub/', 'x.txt')]) } });
+    press('h');
+    await settle();
+    expect(path()).toBe('/d/');
+  });
+
+  it('h goes up before a listing has loaded', async () => {
+    vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>(() => {})));
+    go('/d/sub/');
+    render(() => <Browser />);
+    await settle();
+    press('h');
+    await settle();
+    expect(path()).toBe('/d/');
   });
 
   it('Enter or o on a file opens its ?view URL', async () => {

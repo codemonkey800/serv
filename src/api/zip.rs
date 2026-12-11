@@ -8,9 +8,10 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
+use super::authz::{self, Asker};
 use crate::archive::{self, ArchiveError, ZipIndex};
 use crate::files::mime;
-use crate::safe_path::{self, Resolved};
+use crate::safe_path::Resolved;
 use crate::state::AppState;
 
 pub async fn list(State(s): State<AppState>, req: Request) -> Response {
@@ -19,8 +20,8 @@ pub async fn list(State(s): State<AppState>, req: Request) -> Response {
         Ok(p) => archive::normalize_prefix(p.as_deref().unwrap_or("")),
         Err(r) => return r,
     };
-    let index = match open(&s, query).await {
-        Ok(i) => i,
+    let index = match open(&s, &Asker::of(&req), query).await {
+        Ok((i, _)) => i,
         Err(r) => return r,
     };
     let Some(entries) = index.list(&prefix) else {
@@ -40,8 +41,8 @@ pub async fn entry(State(s): State<AppState>, req: Request) -> Response {
         Some(Err(r)) => return r,
         _ => return super::error(StatusCode::BAD_REQUEST, "bad_request", "entry is required"),
     };
-    let index = match open(&s, query).await {
-        Ok(i) => i,
+    let (index, zip) = match open(&s, &Asker::of(&req), query).await {
+        Ok(v) => v,
         Err(r) => return r,
     };
     let display = archive::sanitize(&name)
@@ -54,7 +55,12 @@ pub async fn entry(State(s): State<AppState>, req: Request) -> Response {
     };
     let stream = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx));
     let mut res = Body::from_stream(stream).into_response();
+    // A zip planted where a limited caller can upload could hold a page: the zip's rule decides.
+    let sandbox = authz::sandbox_file(&s, &zip, &content_type);
     let h = res.headers_mut();
+    if sandbox {
+        authz::add_sandbox(h);
+    }
     if let Ok(v) = HeaderValue::from_str(&content_type) {
         h.insert(header::CONTENT_TYPE, v);
     }
@@ -67,9 +73,14 @@ pub async fn entry(State(s): State<AppState>, req: Request) -> Response {
     res
 }
 
-/// Resolves `path` through `safe_path` and opens its parsed index from the cache.
-async fn open(s: &AppState, query: &str) -> Result<Arc<ZipIndex>, Response> {
-    let resolved = resolve_param(s, query).await?;
+/// Resolves `path` through the read check and opens its parsed index from the cache. The zip's
+/// own resolution comes back too, for the rule that applies to its entries.
+async fn open(
+    s: &AppState,
+    asker: &Asker,
+    query: &str,
+) -> Result<(Arc<ZipIndex>, Resolved), Response> {
+    let resolved = resolve_param(s, asker, query).await?;
     if resolved.is_dir() {
         return Err(super::error(
             StatusCode::BAD_REQUEST,
@@ -78,16 +89,21 @@ async fn open(s: &AppState, query: &str) -> Result<Arc<ZipIndex>, Response> {
         ));
     }
     let cache = s.zip.clone();
-    match tokio::task::spawn_blocking(move || cache.open(&resolved.fs_path)).await {
-        Ok(Ok(i)) => Ok(i),
+    let fs_path = resolved.fs_path.clone();
+    match tokio::task::spawn_blocking(move || cache.open(&fs_path)).await {
+        Ok(Ok(i)) => Ok((i, resolved)),
         Ok(Err(e)) => Err(archive_error(e)),
         Err(_) => Err(archive_error(ArchiveError::Invalid)),
     }
 }
 
 /// Resolves the still percent-encoded `path` param (form `+` as `%20`). `safe_path` decodes
-/// it exactly once.
-pub(super) async fn resolve_param(s: &AppState, query: &str) -> Result<Resolved, Response> {
+/// it exactly once. The caller must be able to read the path, as asked and where it really is.
+pub(super) async fn resolve_param(
+    s: &AppState,
+    asker: &Asker,
+    query: &str,
+) -> Result<Resolved, Response> {
     let Some(path) = raw_param(query, "path").map(super::search::raw_path) else {
         return Err(super::error(
             StatusCode::BAD_REQUEST,
@@ -95,13 +111,9 @@ pub(super) async fn resolve_param(s: &AppState, query: &str) -> Result<Resolved,
             "path is required",
         ));
     };
-    let root = s.root.clone();
-    let opts = s.resolve_opts();
-    match tokio::task::spawn_blocking(move || safe_path::resolve(&root, &path, &opts)).await {
-        Ok(Ok(r)) => Ok(r),
-        Ok(Err(e)) => Err(super::path_error(e)),
-        Err(_) => Err(super::path_error(safe_path::PathError::NotFound)),
-    }
+    authz::resolve_read(s, asker, &path)
+        .await
+        .map_err(authz::ReadError::into_response)
 }
 
 fn archive_error(e: ArchiveError) -> Response {

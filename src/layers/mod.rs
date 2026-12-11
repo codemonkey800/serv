@@ -10,12 +10,15 @@
 //! a drop guard that reads the slot, so a request dropped before serv answers (stalled proxy,
 //! slow handler, panic) still names its user.
 //!
-//! The auth layer is always installed. It checks the credentials against every user and puts
-//! the [`Caller`] in the request extensions (and in the response's). With no users defined it
-//! ignores `Authorization` and every caller is anonymous. With users defined, a good login's
-//! `Authorization` header is removed before the request goes inward, so serv's credentials
-//! never reach a `-P` proxy upstream. The one exception is `/__serv/health`, matched by exact
-//! path: it is answered without credentials and its `Authorization` header is ignored.
+//! The auth layer is the gate, always installed. It puts the [`Caller`] in the request
+//! extensions (and in the response's). With no users defined it ignores `Authorization` and
+//! every caller is anonymous. With users defined, a request with a good login is that user
+//! and its `Authorization` header is removed before it goes inward, so serv's credentials
+//! never reach a `-P` proxy upstream. A request with a bad login is a 401, never anonymous.
+//! A request with no login passes as anonymous only when some access rule grants `anyone`
+//! something, and each route then checks its own path; otherwise it is a 401. The one
+//! exception is `/__serv/health`, matched by exact path: it is answered without credentials
+//! and its `Authorization` header is ignored.
 //!
 //! With `--header`, one more layer, [`headers`], sits outside all of the above, so the 401 and
 //! the prefix layer's 404 and 301 carry the custom headers too. It isn't installed without them.
@@ -28,7 +31,7 @@ use std::sync::{Arc, OnceLock};
 
 use axum::Router;
 use axum::extract::{ConnectInfo, Request};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -40,6 +43,7 @@ use tower_http::compression::predicate::{NotForContentType, Predicate, SizeAbove
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use crate::access::{Caller, Users};
+use crate::api::authz::{self, Asker};
 use crate::config::Config;
 use crate::state::AppState;
 
@@ -123,23 +127,31 @@ pub fn apply(router: Router, s: &AppState) -> Router {
 
     // Always installed, so every request carries a `Caller`. With no users it never reads
     // `Authorization`: `-P` proxy setups send their own bearer tokens upstream. The health
-    // check is answered without a login, for its exact path only.
+    // check is answered without a login, for its exact path only. See [`gate`].
     let users = s.users.clone();
+    let access = s.access.clone();
+    let webdav = config.webdav;
     router = router.layer(middleware::from_fn(move |mut req: Request, next: Next| {
         let users = users.clone();
+        let access = access.clone();
         async move {
-            let caller = if users.is_empty() || req.uri().path() == crate::api::health::PATH {
-                Caller::Anonymous
-            } else {
-                match sign_in(&users, req.headers()) {
-                    Some(caller) => {
-                        // serv's own credentials are not for the `-P` upstream.
-                        req.headers_mut().remove(header::AUTHORIZATION);
-                        caller
-                    }
-                    None => return unauthorized(),
-                }
+            // WebDAV clients don't send credentials unasked, so under `/dav` an anonymous
+            // request is always challenged once a user is defined, even at an open gate.
+            if webdav
+                && !users.is_empty()
+                && !req.headers().contains_key(header::AUTHORIZATION)
+                && crate::dav::is_dav_path(req.uri().path())
+            {
+                return authz::unauthorized(true);
+            }
+            let caller = match gate(&users, access.open_to_anyone(), &req) {
+                Ok(caller) => caller,
+                Err(res) => return res,
             };
+            if matches!(caller, Caller::User(_)) {
+                // serv's own credentials are not for the `-P` upstream.
+                req.headers_mut().remove(header::AUTHORIZATION);
+            }
             if let Some(slot) = req.extensions().get::<CallerSlot>() {
                 slot.fill(caller.clone());
             }
@@ -271,17 +283,47 @@ fn sign_in(users: &Users, headers: &HeaderMap) -> Option<Caller> {
     users.verify(&decoded[..colon], &decoded[colon + 1..])
 }
 
-fn unauthorized() -> Response {
-    let mut res = crate::api::error(
-        StatusCode::UNAUTHORIZED,
-        "unauthorized",
-        "authentication required",
-    );
-    res.headers_mut().insert(
-        header::WWW_AUTHENTICATE,
-        HeaderValue::from_static("Basic realm=\"serv\""),
-    );
-    res
+/// Who may pass, by the gate table:
+///
+/// | Request | Result |
+/// | --- | --- |
+/// | `/__serv/health` | Anonymous, whatever it carries. |
+/// | No user defined | Anonymous. `Authorization` is ignored. |
+/// | `Authorization` valid | That user. |
+/// | `Authorization` present and not valid | 401 with the challenge. Never anonymous. |
+/// | No `Authorization`, and no rule grants `anyone` anything | 401. |
+/// | No `Authorization`, and some rule grants `anyone` something | Anonymous. Each route checks its own path. |
+///
+/// A 401 carries the challenge unless the request is the UI's own or a sub-resource's (see
+/// [`Asker`]), except for `GET /__serv?login`, which exists to start one.
+fn gate(users: &Users, open_to_anyone: bool, req: &Request) -> Result<Caller, Response> {
+    if users.is_empty() || req.uri().path() == crate::api::health::PATH {
+        return Ok(Caller::Anonymous);
+    }
+    if req.headers().contains_key(header::AUTHORIZATION) {
+        return sign_in(users, req.headers()).ok_or_else(|| refused(req));
+    }
+    if open_to_anyone {
+        Ok(Caller::Anonymous)
+    } else {
+        Err(refused(req))
+    }
+}
+
+/// The gate's 401 for `req`.
+fn refused(req: &Request) -> Response {
+    let challenge = Asker::of(req).challenge || is_login_url(req);
+    authz::unauthorized(challenge)
+}
+
+/// Whether `req` is a GET or HEAD of the exact path `/__serv` with a `login` query key.
+fn is_login_url(req: &Request) -> bool {
+    matches!(*req.method(), Method::GET | Method::HEAD)
+        && req.uri().path() == "/__serv"
+        && req.uri().query().is_some_and(|q| {
+            q.split('&')
+                .any(|pair| pair.split('=').next() == Some("login"))
+        })
 }
 
 struct LogOpts {

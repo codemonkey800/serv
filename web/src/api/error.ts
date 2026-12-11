@@ -2,6 +2,7 @@ import type { ApiErrorCode } from './types';
 
 const KNOWN: ReadonlySet<string> = new Set([
   'bad_request',
+  'unauthorized',
   'forbidden',
   'not_found',
   'conflict',
@@ -13,6 +14,7 @@ const KNOWN: ReadonlySet<string> = new Set([
 
 const BY_STATUS: Record<number, ApiErrorCode> = {
   400: 'bad_request',
+  401: 'unauthorized',
   403: 'forbidden',
   404: 'not_found',
   405: 'bad_request',

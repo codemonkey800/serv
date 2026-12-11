@@ -20,6 +20,7 @@ import {
 } from './client';
 import { setPrefixForTest } from '../app/prefix';
 import { ApiError } from './error';
+import { UI_HEADERS } from './client';
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
@@ -36,9 +37,39 @@ const lastInit = (f: ReturnType<typeof stubFetch>) => lastCall(f)[1];
 
 afterEach(() => vi.unstubAllGlobals());
 
+describe('UI header', () => {
+  const header = (f: ReturnType<typeof stubFetch>) => (lastInit(f).headers as Record<string, string>)['X-Serv-UI'];
+
+  it('is X-Serv-UI: 1', () => expect(UI_HEADERS).toEqual({ 'X-Serv-UI': '1' }));
+
+  it('goes on read requests', async () => {
+    const f = stubFetch(json({}));
+    await fetchList('/');
+    expect(header(f)).toBe('1');
+  });
+
+  it('goes on write requests next to the caller\'s headers', async () => {
+    const f = stubFetch(json({}));
+    await mkdir('/', 'x');
+    expect(header(f)).toBe('1');
+    expect((lastInit(f).headers as Record<string, string>)['X-Serv-Write']).toBe('1');
+  });
+
+  it('goes on uploads and hash requests', async () => {
+    const f = stubFetch(json({}));
+    await upload('/', 'a.txt', new Blob(['x']));
+    expect(header(f)).toBe('1');
+    stubFetch(new Response('a'.repeat(64), { headers: { 'Content-Type': 'text/plain' } }));
+    const g = stubFetch(new Response('a'.repeat(64), { headers: { 'Content-Type': 'text/plain' } }));
+    await fileHash('/a.txt');
+    expect(header(g)).toBe('1');
+  });
+});
+
 describe('error mapping', () => {
   it.each([
     [400, 'bad_request'],
+    [401, 'unauthorized'],
     [403, 'forbidden'],
     [404, 'not_found'],
     [409, 'conflict'],

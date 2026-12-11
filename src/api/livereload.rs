@@ -3,13 +3,15 @@
 use std::convert::Infallible;
 use std::time::Duration;
 
-use axum::extract::State;
+use axum::extract::{Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures_util::stream;
 use tokio::sync::broadcast::error::RecvError;
 
+use crate::access::Caller;
+use crate::livereload::change_for;
 use crate::state::AppState;
 
 /// The client script: EventSource reconnects on its own. The event stream URL is resolved
@@ -37,18 +39,34 @@ fn disabled() -> Response {
     super::error(StatusCode::NOT_FOUND, "not_found", "live reload is off")
 }
 
-pub async fn events(State(s): State<AppState>) -> Response {
+/// The event stream. Each subscriber gets only the changes under folders its caller can read,
+/// so a private file's name never reaches someone who can't read it. The watcher follows links,
+/// so a path must be readable as given and at its real location (see [`crate::livereload::Batch`]).
+pub async fn events(State(s): State<AppState>, req: Request) -> Response {
     let Some(rx) = s.reload.subscribe() else {
         return disabled();
     };
+    let caller = Caller::of(req.extensions());
+    // One file served: there are no folders to scope to.
+    let filter = (!s.config.root.is_file())
+        .then(|| s.access.read_filter(&caller))
+        .filter(|f| f.uniform() != Some(true));
     // A first comment flushes the headers right away.
     let hello = stream::once(async { Ok::<_, Infallible>(Event::default().comment("serv")) });
-    let changes = stream::unfold(rx, |mut rx| async move {
+    let changes = stream::unfold((rx, filter), |(mut rx, filter)| async move {
         loop {
             match rx.recv().await {
-                Ok(c) => {
+                Ok(batch) => {
+                    let change = match &filter {
+                        Some(f) => {
+                            let kept = batch.readable(|p| f.allows(&format!("/{p}")));
+                            change_for(&kept, |_| true)
+                        }
+                        None => change_for(&batch.paths, |_| true),
+                    };
+                    let Some(c) = change else { continue };
                     let ev = Event::default().event(c.event).data(c.path);
-                    return Some((Ok::<_, Infallible>(ev), rx));
+                    return Some((Ok::<_, Infallible>(ev), (rx, filter)));
                 }
                 Err(RecvError::Lagged(_)) => continue,
                 Err(RecvError::Closed) => return None,

@@ -9,6 +9,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use percent_encoding::percent_decode_str;
 
+use crate::api::authz::{self, Asker};
 use crate::prefix::PathPrefix;
 use crate::safe_path;
 use crate::state::AppState;
@@ -54,7 +55,8 @@ pub async fn handle(State(s): State<AppState>, req: Request) -> Response {
     if propfind {
         return propfind::handle(&s, req).await;
     }
-    let resolved = match resolve_request(&s, req.uri().path()).await {
+    let asker = Asker::of(&req);
+    let resolved = match resolve_request(&s, &asker, req.uri().path()).await {
         Ok(r) => r,
         Err(res) => return res,
     };
@@ -63,24 +65,24 @@ pub async fn handle(State(s): State<AppState>, req: Request) -> Response {
     }
     let head = method == Method::HEAD;
     let headers: &HeaderMap = req.headers();
-    crate::files::serve_raw(&s, head, headers, resolved).await
+    crate::files::serve_raw(&s, head, headers, resolved, &asker.caller).await
 }
 
-/// The probe filter, then [`safe_path::resolve`] on the part of `raw` after `/dav`. The error
-/// is the response to send.
-async fn resolve_request(s: &AppState, raw: &str) -> Result<safe_path::Resolved, Response> {
+/// The probe filter, then the read check ([`authz::resolve_read`]) on the part of `raw` after
+/// `/dav`. The error is the response to send.
+pub(crate) async fn resolve_request(
+    s: &AppState,
+    asker: &Asker,
+    raw: &str,
+) -> Result<safe_path::Resolved, Response> {
     let rest = raw.strip_prefix("/dav").unwrap_or(raw);
     if has_probe_segment(rest) {
         return Err(StatusCode::NOT_FOUND.into_response());
     }
-    let rest = if rest.is_empty() { "/" } else { rest }.to_owned();
-    let root = s.root.clone();
-    let opts = s.resolve_opts();
-    match tokio::task::spawn_blocking(move || safe_path::resolve(&root, &rest, &opts)).await {
-        Ok(Ok(r)) => Ok(r),
-        Ok(Err(e)) => Err(crate::api::path_error(e)),
-        Err(_) => Err(crate::api::path_error(safe_path::PathError::NotFound)),
-    }
+    let rest = if rest.is_empty() { "/" } else { rest };
+    authz::resolve_read(s, asker, rest)
+        .await
+        .map_err(authz::ReadError::into_response)
 }
 
 /// 200 with the WebDAV headers, for any path under `/dav`. The filesystem is not touched.

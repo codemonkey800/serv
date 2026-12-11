@@ -1,11 +1,14 @@
 //! `GET /__serv/download`: streamed zip, tar or tar.gz of a folder.
 
+use std::path::Path;
+
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 
+use super::authz::Asker;
 use crate::archive::download::{self, Format, WalkOpts};
 use crate::archive::tarball;
 use crate::layers::NoCompress;
@@ -34,7 +37,8 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
             }
         },
     };
-    let resolved = match super::zip::resolve_param(&s, query).await {
+    let asker = Asker::of(&req);
+    let resolved = match super::zip::resolve_param(&s, &asker, query).await {
         Ok(r) => r,
         Err(r) => return r,
     };
@@ -53,6 +57,8 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
         root: s.root.canon.clone(),
         names: s.names.clone(),
         follow_external_symlinks: s.config.follow_external_symlinks,
+        filter: s.access.read_filter(&asker.caller),
+        real_base: s.root.rel_of(&resolved.fs_path).map(Path::to_path_buf),
     };
     let body = match format {
         Format::Zip => Body::from_stream(download::stream_folder(resolved.fs_path, opts)),

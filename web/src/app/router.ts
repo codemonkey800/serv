@@ -100,8 +100,9 @@ function shouldIntercept(e: MouseEvent, a: HTMLAnchorElement): boolean {
   if (a.hasAttribute('download') || a.hasAttribute('data-external')) return false;
   const u = new URL(a.href, location.href);
   if (u.origin !== location.origin) return false;
-  // Internal routes (assets, thumbs, downloads, ...) are real requests.
-  if (isServUrl(u.pathname)) return false;
+  // Internal routes (assets, thumbs, downloads, ...) are real requests. So is the sign-in
+  // route, `/__serv?login`, whose pathname has no trailing slash.
+  if (isServUrl(u.pathname) || stripPrefix(u.pathname) === '/__serv') return false;
   // Outside the prefix the path isn't ours: another app on the same origin, so let the browser go.
   return !prefix() || stripPrefix(u.pathname) !== u.pathname;
 }

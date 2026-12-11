@@ -1,7 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
-use serv::access::Op;
+use serv::access::{FileRule, Op};
 use serv::banner::{Urls, primary_url, qr_code, render, urls, urls_for};
 use serv::bind::BindAddr;
 use serv::config::Config;
@@ -610,6 +610,117 @@ fn render_two_sockets_give_two_lines_in_order() {
     let first = out.find("  Socket:   /tmp/b.sock\n").expect(&out);
     let second = out.find("  Socket:   a.sock\n").expect(&out);
     assert!(first < second, "{out}");
+}
+
+/// A config over a real temp folder with `dirs` made inside it, so `access()` can check them.
+fn with_folders(dirs: &[&str]) -> (tempfile::TempDir, Config) {
+    let root = tempfile::tempdir().unwrap();
+    for dir in dirs {
+        std::fs::create_dir_all(root.path().join(dir)).unwrap();
+    }
+    let mut c = Config::for_root(root.path());
+    c.address = vec![Ipv4Addr::LOCALHOST.into()];
+    (root, c)
+}
+
+fn banner_of(c: &Config, root: &Path) -> String {
+    render(c, root, &urls_for(c, 8080, &[]), false)
+}
+
+#[test]
+fn render_prints_the_rule_table_for_anonymous_with_write() {
+    let (root, mut c) = with_folders(&[]);
+    c.auth = vec!["me:pw".into()];
+    c.write = true;
+    c.anonymous = true;
+    let out = banner_of(&c, root.path());
+    assert!(
+        out.contains("  Access:\n    /  anyone: read · users: all\n"),
+        "{out}"
+    );
+    assert!(!out.contains("Write mode is ON"), "{out}");
+    assert!(!out.contains("No auth"), "{out}");
+    assert!(!out.contains("Anyone who can reach"), "{out}");
+}
+
+#[test]
+fn render_prints_the_rule_table_for_anonymous_in_one_folder() {
+    let (root, mut c) = with_folders(&["pub"]);
+    c.auth = vec!["me:pw".into()];
+    c.anonymous_dir = Some("pub".into());
+    let out = banner_of(&c, root.path());
+    assert!(
+        out.contains("  Access:\n    /     users: read\n    /pub  anyone: read · users: read\n"),
+        "{out}"
+    );
+}
+
+#[test]
+fn render_prints_the_rule_table_for_the_standard_tree() {
+    let (root, mut c) = with_folders(&["pub", "private", "people/bob", "drop"]);
+    c.auth = vec!["alice:pw-a".into(), "bob:pw-b".into()];
+    c.file_access = vec![
+        FileRule::new("/", &[("anyone", "read"), ("alice", "all")]),
+        FileRule::new("/private", &[("alice", "all")]),
+        FileRule::new("/people/bob", &[("bob", "all"), ("alice", "all")]),
+        FileRule::new("/drop", &[("anyone", "upload"), ("alice", "all")]),
+    ];
+    let out = banner_of(&c, root.path());
+    let table = "  Access:\n    \
+        /            anyone: read · alice: all\n    \
+        /drop        anyone: upload · alice: all\n    \
+        /people/bob  alice: all · bob: all\n    \
+        /private     alice: all\n";
+    // Shallowest first; rules at one depth keep a stable order, so compare as a set of lines.
+    let lines: Vec<&str> = table.lines().collect();
+    for line in &lines {
+        assert!(out.contains(line), "missing {line:?}:\n{out}");
+    }
+    assert!(out.contains("  Access:\n    /  "), "{out}");
+    assert!(
+        out.contains(
+            "  ! Anyone who can reach this server can change files where a rule grants anyone a write operation.\n"
+        ),
+        "the drop box is open to anyone:\n{out}"
+    );
+    assert!(!out.contains("No auth"), "{out}");
+}
+
+#[test]
+fn render_open_write_line_only_shows_for_a_rule_that_grants_anyone_a_write() {
+    let (root, mut c) = with_folders(&["drop"]);
+    c.auth = vec!["alice:pw-a".into()];
+    c.file_access = vec![
+        FileRule::new("/", &[("anyone", "read"), ("alice", "all")]),
+        FileRule::new("/drop", &[("alice", "all")]),
+    ];
+    let out = banner_of(&c, root.path());
+    assert!(out.contains("Access:"), "{out}");
+    assert!(!out.contains("Anyone who can reach"), "{out}");
+}
+
+#[test]
+fn render_says_nobody_for_a_rule_that_grants_nothing() {
+    let (root, mut c) = with_folders(&["vault"]);
+    c.auth = vec!["alice:pw-a".into()];
+    c.file_access = vec![
+        FileRule::new("/", &[("anyone", "read")]),
+        FileRule::new("/vault", &[]),
+    ];
+    let out = banner_of(&c, root.path());
+    assert!(out.contains("    /       anyone: read\n"), "{out}");
+    assert!(out.contains("    /vault  nobody\n"), "{out}");
+}
+
+#[test]
+fn render_prints_no_table_when_the_rules_cannot_be_built() {
+    // Made-up paths: `access()` fails, and the banner carries on without the table.
+    let mut c = cfg();
+    c.auth = vec!["me:pw".into()];
+    c.anonymous = true;
+    c.anonymous_dir = Some("missing".into());
+    let out = render(&c, Path::new("/srv/site"), &urls_for(&c, 8080, &[]), false);
+    assert!(!out.contains("Access:"), "{out}");
 }
 
 #[test]

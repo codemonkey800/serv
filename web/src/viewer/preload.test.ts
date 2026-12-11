@@ -14,7 +14,7 @@ describe('text preload', () => {
   it('fetches a small text sibling into the cache', async () => {
     const host = document.createElement('div');
     await preload(entry('/d/', 'small.log', 'text', { size: 1024 }), '/d/small.log', host);
-    expect(fetchFn).toHaveBeenCalledWith('/d/small.log');
+    expect(fetchFn).toHaveBeenCalledWith('/d/small.log', { headers: { 'X-Serv-UI': '1' } });
     expect(await preloadedText('/d/small.log')).toBe('body');
   });
 

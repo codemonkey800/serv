@@ -207,7 +207,7 @@ describe('code viewer', () => {
     const { container } = render(() => <CodeViewer {...props(entry('a.txt', 'text', 6))} />);
     await vi.waitFor(() => expect(container.querySelectorAll('.cl')).toHaveLength(1));
     expect(container.querySelector('[data-truncated]')).toBeNull();
-    expect(fetchMock.mock.calls[0][1]?.headers).toBeUndefined();
+    expect(fetchMock.mock.calls[0][1]?.headers).toEqual({ 'X-Serv-UI': '1' });
   });
 
   it('shows text kinds without a grammar', async () => {

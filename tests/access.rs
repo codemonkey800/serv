@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use serv::access::{
-    Access, Caller, DirError, Op, Ops, Password, Scheme, User, UserError, Users, check_name,
-    parse_dir,
+    Access, Caller, DirError, Grants, Op, Ops, Password, ReadFilter, Rule, Scheme, User, UserError,
+    Users, check_name, parse_dir,
 };
 
 fn user(name: &str, password: &str) -> User {
@@ -693,4 +693,445 @@ fn debug_shows_no_digest() {
         !shown.contains(PW1_256) && !shown.contains("hunter2"),
         "{shown}"
     );
+}
+
+fn rule(folder: &str, grants: Grants) -> Rule {
+    Rule {
+        folder: p(folder),
+        grants,
+    }
+}
+
+fn who(name: &str) -> Caller {
+    Caller::User(name.into())
+}
+
+#[test]
+fn a_named_grant_reaches_that_user_only() {
+    let g = Grants {
+        anyone: Ops::READ,
+        users: Ops::of(Op::Upload),
+        names: vec![("alice".into(), Ops::ALL)],
+    };
+    assert_eq!(g.for_caller(&Caller::Anonymous), Ops::READ);
+    assert_eq!(g.for_caller(&who("alice")), Ops::ALL);
+    assert_eq!(g.for_caller(&who("bob")), Ops::READ.with(Op::Upload));
+    // The name must match exactly.
+    assert_eq!(g.for_caller(&who("Alice")), Ops::READ.with(Op::Upload));
+}
+
+#[test]
+fn grants_builders_and_union() {
+    assert!(Grants::default().is_empty());
+    assert!(!Grants::anyone(Ops::READ).is_empty());
+    assert!(!Grants::users(Ops::READ).is_empty());
+    assert!(!Grants::named("alice", Ops::READ).is_empty());
+    assert!(Grants::named("alice", Ops::NONE).is_empty());
+
+    let a = Grants::anyone(Ops::READ).with_named("alice", Ops::READ);
+    let b = Grants::users(Ops::of(Op::Upload))
+        .with_named("alice", Ops::of(Op::Delete))
+        .with_named("bob", Ops::ALL);
+    let u = a.union(&b);
+    assert_eq!(u.anyone, Ops::READ);
+    assert_eq!(u.users, Ops::of(Op::Upload));
+    assert_eq!(
+        u.names,
+        [
+            ("alice".to_string(), Ops::READ.with(Op::Delete)),
+            ("bob".to_string(), Ops::ALL)
+        ]
+    );
+}
+
+#[test]
+fn grants_any_write_looks_at_all_three_kinds() {
+    assert!(!Grants::default().any_write());
+    assert!(!Grants::anyone(Ops::READ).any_write());
+    assert!(Grants::anyone(Ops::of(Op::Mkdir)).any_write());
+    assert!(Grants::users(Ops::of(Op::Rename)).any_write());
+    assert!(Grants::named("alice", Ops::of(Op::Delete)).any_write());
+    assert!(!Grants::named("alice", Ops::READ).any_write());
+}
+
+#[test]
+fn from_rules_replaces_the_rule_above_whole() {
+    let a = Access::from_rules(vec![
+        rule("", Grants::anyone(Ops::READ).with_named("alice", Ops::ALL)),
+        rule(
+            "people/bob",
+            Grants::named("bob", Ops::ALL).with_named("alice", Ops::ALL),
+        ),
+    ]);
+    let anon = Caller::Anonymous;
+    assert_eq!(a.ops(&anon, root()), Ops::READ);
+    assert_eq!(a.ops(&who("alice"), Path::new("people")), Ops::ALL);
+    // Nothing is inherited: anyone can't read inside the deeper rule.
+    assert_eq!(a.ops(&anon, Path::new("people/bob")), Ops::NONE);
+    assert_eq!(a.ops(&anon, Path::new("people/bob/x/y")), Ops::NONE);
+    assert_eq!(a.ops(&who("bob"), Path::new("people/bob/x")), Ops::ALL);
+    assert_eq!(a.ops(&who("bob"), Path::new("people")), Ops::READ);
+    assert_eq!(a.rule_count(), 2);
+}
+
+#[test]
+fn from_rules_sorts_deepest_first_in_any_order() {
+    let rules = [
+        rule("a/b/c", Grants::named("x", Ops::ALL)),
+        rule("", Grants::anyone(Ops::READ)),
+        rule("a", Grants::users(Ops::READ)),
+        rule("a/b", Grants::anyone(Ops::ALL)),
+    ];
+    let forward = Access::from_rules(rules.to_vec());
+    let mut rev = rules.to_vec();
+    rev.reverse();
+    let backward = Access::from_rules(rev);
+    for path in ["", "a", "a/b", "a/b/c", "a/b/c/d", "ab"] {
+        for c in [Caller::Anonymous, who("x")] {
+            assert_eq!(
+                forward.ops(&c, Path::new(path)),
+                backward.ops(&c, Path::new(path))
+            );
+        }
+    }
+    let shallow_first: Vec<String> = forward.rules().map(|r| r.to_string()).collect();
+    assert_eq!(shallow_first, ["/", "/a", "/a/b", "/a/b/c"]);
+    assert_eq!(forward.ops(&Caller::Anonymous, Path::new("ab")), Ops::READ);
+}
+
+#[test]
+fn from_flag_grants_adds_to_the_rule_above() {
+    let a = Access::from_flag_grants(
+        Grants::users(Ops::READ),
+        &[(p("pub"), Grants::anyone(Ops::READ))],
+    );
+    let t: Vec<_> = a
+        .rules()
+        .map(|r| (r.to_string(), r.grants.anyone, r.grants.users))
+        .collect();
+    assert_eq!(
+        t,
+        [
+            ("/".into(), Ops::NONE, Ops::READ),
+            ("/pub".into(), Ops::READ, Ops::READ)
+        ]
+    );
+    // A folder under /pub copies anyone = read.
+    let a = Access::from_flag_grants(
+        Grants::users(Ops::READ),
+        &[
+            (p("pub"), Grants::anyone(Ops::READ)),
+            (p("pub/in"), Grants::users(Ops::of(Op::Upload))),
+        ],
+    );
+    let inner = a.rule_for(Path::new("pub/in/x"));
+    assert_eq!(inner.to_string(), "/pub/in");
+    assert_eq!(inner.grants.anyone, Ops::READ);
+    assert_eq!(inner.grants.users, Ops::READ.with(Op::Upload));
+}
+
+#[test]
+fn from_flag_grants_merges_the_same_folder_and_the_root_and_keeps_names() {
+    let a = Access::from_flag_grants(
+        Grants::anyone(Ops::READ),
+        &[
+            (p(""), Grants::named("alice", Ops::ALL)),
+            (p("x"), Grants::users(Ops::of(Op::Upload))),
+            (p("x"), Grants::named("bob", Ops::of(Op::Delete))),
+        ],
+    );
+    assert_eq!(a.rule_count(), 2);
+    assert_eq!(a.ops(&who("alice"), root()), Ops::ALL);
+    let x = &a.rule_for(Path::new("x")).grants;
+    assert_eq!(x.users, Ops::of(Op::Upload));
+    // The folder copies the root rule (alice = all) and adds its own grants.
+    assert_eq!(
+        x.names,
+        [
+            ("alice".to_string(), Ops::ALL),
+            ("bob".to_string(), Ops::of(Op::Delete))
+        ]
+    );
+    assert_eq!(
+        a.ops(&who("bob"), Path::new("x")),
+        Ops::READ.with(Op::Upload).with(Op::Delete)
+    );
+    assert_eq!(a.ops(&who("bob"), root()), Ops::READ);
+}
+
+#[test]
+fn named_grants_count_for_the_any_questions() {
+    let a = Access::from_rules(vec![
+        rule("", Grants::anyone(Ops::READ)),
+        rule("mine", Grants::named("alice", Ops::of(Op::Upload))),
+    ]);
+    assert!(a.any_write());
+    assert!(!a.open_write());
+    assert!(a.open_to_anyone());
+    assert_eq!(a.ops_anywhere(&who("alice")), Ops::READ.with(Op::Upload));
+    assert_eq!(a.ops_anywhere(&who("bob")), Ops::READ);
+    assert_eq!(a.ops_anywhere(&Caller::Anonymous), Ops::READ);
+
+    let a = Access::from_rules(vec![rule("", Grants::users(Ops::of(Op::Mkdir)))]);
+    assert!(a.any_write());
+    assert!(!a.open_write());
+    assert!(!a.open_to_anyone());
+    assert_eq!(a.rule_count(), 1);
+
+    let a = Access::from_rules(vec![
+        rule("", Grants::users(Ops::READ)),
+        rule("drop", Grants::anyone(Ops::of(Op::Upload))),
+    ]);
+    assert!(a.open_write());
+    assert!(a.open_to_anyone());
+}
+
+/// The standard test tree's rules from the plan: alice and bob, four folders.
+fn standard_tree() -> Access {
+    Access::from_rules(vec![
+        rule("", Grants::anyone(Ops::READ).with_named("alice", Ops::ALL)),
+        rule("private", Grants::named("alice", Ops::ALL)),
+        rule(
+            "people/bob",
+            Grants::named("bob", Ops::ALL).with_named("alice", Ops::ALL),
+        ),
+        rule(
+            "drop",
+            Grants::anyone(Ops::of(Op::Upload)).with_named("alice", Ops::ALL),
+        ),
+    ])
+}
+
+#[test]
+fn read_filter_follows_the_closest_rule_by_whole_segments() {
+    let a = standard_tree();
+    let anon = a.read_filter(&Caller::Anonymous);
+    let alice = a.read_filter(&who("alice"));
+    let bob = a.read_filter(&who("bob"));
+
+    // (path, anonymous, alice, bob)
+    let cases = [
+        ("/", true, true, true),
+        ("/a.txt", true, true, true),
+        ("/pub/p.txt", true, true, true),
+        ("/people", true, true, true),
+        ("/people/", true, true, true),
+        ("/people/bob", false, true, true),
+        ("/people/bob/", false, true, true),
+        ("/people/bob/x", false, true, true),
+        ("/people/bobby", true, true, true),
+        ("/private", false, true, false),
+        ("/private/", false, true, false),
+        ("/private/s.txt", false, true, false),
+        ("/privateer", true, true, true),
+        ("/privateer/x", true, true, true),
+        ("/drop", false, true, false),
+        ("/drop/d.txt", false, true, false),
+    ];
+    for (path, want_anon, want_alice, want_bob) in cases {
+        assert_eq!(anon.allows(path), want_anon, "anonymous at {path}");
+        assert_eq!(alice.allows(path), want_alice, "alice at {path}");
+        assert_eq!(bob.allows(path), want_bob, "bob at {path}");
+        // The same question with a `Path` (no leading `/`).
+        let rel = Path::new(path.trim_start_matches('/'));
+        assert_eq!(
+            anon.allows_path(rel),
+            want_anon,
+            "anonymous at {path} (Path)"
+        );
+        assert_eq!(alice.allows_path(rel), want_alice, "alice at {path} (Path)");
+        assert_eq!(bob.allows_path(rel), want_bob, "bob at {path} (Path)");
+    }
+}
+
+#[test]
+fn read_filter_agrees_with_access_can() {
+    let a = standard_tree();
+    let callers = [Caller::Anonymous, who("alice"), who("bob")];
+    for caller in &callers {
+        let f = a.read_filter(caller);
+        for path in [
+            "",
+            "a.txt",
+            "pub/p.txt",
+            "people",
+            "people/bob",
+            "people/bob/b.txt",
+            "private/s.txt",
+            "drop/d.txt",
+            "privateer",
+        ] {
+            let rel = Path::new(path);
+            assert_eq!(f.allows_path(rel), a.can(caller, rel, Op::Read), "{path}");
+            assert_eq!(f.allows(&format!("/{path}")), a.can(caller, rel, Op::Read));
+        }
+    }
+}
+
+#[test]
+fn read_filter_uniform_answers_only_when_every_rule_agrees() {
+    // One rule: always uniform.
+    let one = Access::from_rules(vec![rule("", Grants::anyone(Ops::READ))]);
+    assert_eq!(one.read_filter(&Caller::Anonymous).uniform(), Some(true));
+    let none = Access::from_rules(vec![rule("", Grants::users(Ops::READ))]);
+    assert_eq!(none.read_filter(&Caller::Anonymous).uniform(), Some(false));
+    assert_eq!(none.read_filter(&who("alice")).uniform(), Some(true));
+
+    // The standard tree differs by caller.
+    let a = standard_tree();
+    assert_eq!(a.read_filter(&Caller::Anonymous).uniform(), None);
+    assert_eq!(a.read_filter(&who("alice")).uniform(), Some(true));
+    assert_eq!(a.read_filter(&who("bob")).uniform(), None);
+
+    // Two rules that agree.
+    let both = Access::from_rules(vec![
+        rule("", Grants::anyone(Ops::READ)),
+        rule("x", Grants::anyone(Ops::ALL)),
+    ]);
+    assert_eq!(both.read_filter(&Caller::Anonymous).uniform(), Some(true));
+}
+
+#[test]
+fn read_filter_all_allows_everything() {
+    let f = ReadFilter::all();
+    assert_eq!(f.uniform(), Some(true));
+    assert!(f.allows("/"));
+    assert!(f.allows("/private/s.txt"));
+    assert!(f.allows_path(Path::new("private/s.txt")));
+}
+
+#[test]
+fn uniform_rights_needs_no_names_and_matching_groups() {
+    // `serv --allow-upload` and friends.
+    assert!(Access::from_flags(Ops::of(Op::Upload), &[], false).uniform_rights());
+    assert!(Access::from_flags(Ops::of(Op::Upload), &[], true).uniform_rights());
+    // `anyone` and `users` equal, or one empty.
+    let r = |g: Grants| Access::from_rules(vec![rule("", g)]).uniform_rights();
+    assert!(r(Grants {
+        anyone: Ops::READ,
+        users: Ops::READ,
+        names: vec![],
+    }));
+    assert!(r(Grants::anyone(Ops::READ)));
+    assert!(r(Grants::users(Ops::ALL)));
+    // Different, both non-empty.
+    assert!(!r(Grants {
+        anyone: Ops::READ,
+        users: Ops::ALL,
+        names: vec![],
+    }));
+    // `users` holding more than `anyone` is not uniform.
+    assert!(!r(Grants {
+        anyone: Ops::READ,
+        users: Ops::READ.with(Op::Upload),
+        names: vec![],
+    }));
+    // Different groups in different rules: anonymous and signed-in callers differ.
+    assert!(
+        !Access::from_rules(vec![
+            rule("", Grants::users(Ops::ALL)),
+            rule("drop", Grants::anyone(Ops::READ.with(Op::Upload))),
+        ])
+        .uniform_rights()
+    );
+    // Any name breaks it.
+    assert!(!r(Grants::named("alice", Ops::READ)));
+    assert!(!standard_tree().uniform_rights());
+}
+
+#[test]
+fn sandboxed_when_a_limited_caller_can_upload() {
+    let sandboxed = |grants: Grants| {
+        let a = Access::from_rules(vec![rule("", grants)]);
+        a.sandboxed(Path::new("x"))
+    };
+
+    // `serv --allow-upload`: uniform, so never.
+    let flags = Access::from_flags(Ops::of(Op::Upload), &[], false);
+    assert!(!flags.sandboxed(Path::new("")));
+    assert!(!flags.sandboxed(Path::new("x/y")));
+
+    // `anyone = read, users = all`: the only uploaders hold everything a viewer holds.
+    assert!(!sandboxed(Grants {
+        anyone: Ops::READ,
+        users: Ops::ALL,
+        names: vec![],
+    }));
+    // The drop box.
+    assert!(sandboxed(
+        Grants::anyone(Ops::of(Op::Upload)).with_named("alice", Ops::ALL)
+    ));
+    // `users = read` and `alice = write`: alice holds read ∪ write = all.
+    assert!(!sandboxed(
+        Grants::users(Ops::READ).with_named("alice", Ops::WRITE)
+    ));
+    // `anyone = read, users = [read, upload]`.
+    assert!(sandboxed(Grants {
+        anyone: Ops::READ,
+        users: Ops::READ.with(Op::Upload),
+        names: vec![],
+    }));
+    // A named user with upload and not the rest, while another user holds more.
+    assert!(sandboxed(
+        Grants::anyone(Ops::READ)
+            .with_named("bob", Ops::of(Op::Upload))
+            .with_named("alice", Ops::ALL)
+    ));
+}
+
+#[test]
+fn sandboxed_when_anonymous_and_signed_in_callers_differ_between_rules() {
+    // The drop box next to `users = all`: anonymous can upload to /drop, and a signed-in
+    // caller who opens the page holds `all` at the root.
+    let a = Access::from_rules(vec![
+        rule("", Grants::users(Ops::ALL)),
+        rule("drop", Grants::anyone(Ops::READ.with(Op::Upload))),
+    ]);
+    assert!(!a.uniform_rights());
+    assert!(a.sandboxed(Path::new("drop")));
+    assert!(a.sandboxed(Path::new("drop/x.html")));
+    // Where only signed-in callers act, they all hold the same.
+    assert!(!a.sandboxed(Path::new("elsewhere")));
+}
+
+#[test]
+fn sandboxed_when_the_uploader_holds_everything_here_but_not_elsewhere() {
+    // `/inbox` gives anyone all five operations, but a signed-in user who opens a page planted
+    // there holds `all` at the root too, where the anonymous uploader holds only `read`.
+    let a = Access::from_rules(vec![
+        rule(
+            "",
+            Grants {
+                anyone: Ops::READ,
+                users: Ops::ALL,
+                names: vec![],
+            },
+        ),
+        rule("inbox", Grants::anyone(Ops::ALL)),
+    ]);
+    assert!(a.sandboxed(Path::new("inbox")));
+    assert!(a.sandboxed(Path::new("inbox/evil.html")));
+    assert!(!a.sandboxed(Path::new("pub/p.txt")));
+    // Without anything to gain: nobody else holds more than the anonymous caller.
+    let b = Access::from_rules(vec![
+        rule("", Grants::anyone(Ops::READ)),
+        rule("inbox", Grants::anyone(Ops::ALL)),
+    ]);
+    assert!(!b.sandboxed(Path::new("inbox")));
+}
+
+#[test]
+fn sandboxed_looks_at_the_closest_rule() {
+    let a = standard_tree();
+    // The root: anyone = read, alice = all. Nobody holds upload without all.
+    assert!(!a.sandboxed(Path::new("")));
+    assert!(!a.sandboxed(Path::new("pub/p.txt")));
+    assert!(!a.sandboxed(Path::new("private/s.txt")));
+    // Bob holds `all` in his folder but only `read` at the root, where alice holds `all`: a
+    // page he plants runs as alice when she opens it.
+    assert!(a.sandboxed(Path::new("people/bob/b.txt")));
+    // The drop box: anyone = upload.
+    assert!(a.sandboxed(Path::new("drop")));
+    assert!(a.sandboxed(Path::new("drop/d.txt")));
+    assert!(!a.sandboxed(Path::new("dropbox")));
 }

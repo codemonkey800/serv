@@ -4,15 +4,17 @@
 //! When the root is one file, the watcher is on its parent folder instead (non-recursive, so
 //! an atomic save that renames over the file is still seen) and events for anything but the
 //! file itself are dropped.
-//! Each quiet batch becomes one [`Change`] on a broadcast channel: `css` when every changed
-//! file is a `.css`, else `reload`. Upload temp files (`.serv-upload-*.part`) and paths with a
-//! name the [`NameFilter`] excludes are ignored.
+//! Each quiet batch is published as one [`Batch`] holding every changed path. Each subscriber
+//! turns it into a [`Change`] with [`change_for`], keeping only the paths it may read: `css`
+//! when every path left is a `.css`, else `reload`. Upload temp files (`.serv-upload-*.part`)
+//! and paths with a name the [`NameFilter`] excludes are ignored.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use bytes::Bytes;
+use notify::event::ModifyKind;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::broadcast;
 
@@ -42,13 +44,38 @@ pub struct Change {
     pub path: String,
 }
 
+/// One published batch: every changed path that survived [`classify_paths`], root-relative with
+/// `/` separators and no leading slash. Each subscriber narrows it with [`change_for`].
+///
+/// The watcher follows links, so an event can arrive under a link (`pub/link/name`) for a
+/// change in the folder it points at (`private/name`). `reals` holds each path's real location,
+/// in the same order: `None` when it is outside the root. A subscriber needs to be able to
+/// read a path both as given and at its real location.
+#[derive(Debug, Clone)]
+pub struct Batch {
+    pub paths: Arc<[String]>,
+    pub reals: Arc<[Option<String>]>,
+}
+
+impl Batch {
+    /// The paths `allow` accepts, as given and at their real location.
+    pub fn readable(&self, allow: impl Fn(&str) -> bool) -> Vec<String> {
+        self.paths
+            .iter()
+            .zip(self.reals.iter())
+            .filter(|(p, real)| allow(p) && real.as_deref().is_none_or(&allow))
+            .map(|(p, _)| p.clone())
+            .collect()
+    }
+}
+
 /// Live reload state. Inert (no watcher, no channel) without `--live-reload`.
 pub struct Reload {
     inner: Option<Inner>,
 }
 
 struct Inner {
-    tx: broadcast::Sender<Change>,
+    tx: broadcast::Sender<Batch>,
     /// Kept alive for the watch; dropping it stops the debounce thread too.
     _watcher: Option<RecommendedWatcher>,
 }
@@ -88,7 +115,7 @@ impl Reload {
     }
 
     /// A receiver for future changes, or `None` when live reload is off.
-    pub fn subscribe(&self) -> Option<broadcast::Receiver<Change>> {
+    pub fn subscribe(&self) -> Option<broadcast::Receiver<Batch>> {
         self.inner.as_ref().map(|i| i.tx.subscribe())
     }
 }
@@ -97,7 +124,7 @@ fn start_watcher(
     canon: &Path,
     given: &Path,
     names: Arc<NameFilter>,
-    tx: broadcast::Sender<Change>,
+    tx: broadcast::Sender<Batch>,
 ) -> notify::Result<RecommendedWatcher> {
     let (raw_tx, raw_rx) = mpsc::channel::<PathBuf>();
     let roots = vec![canon.to_path_buf(), given.to_path_buf()];
@@ -110,6 +137,9 @@ fn start_watcher(
             return;
         }
         for p in ev.paths {
+            if is_folder_touch(&ev.kind, || p.is_dir()) {
+                continue;
+            }
             if only_file.as_deref().is_some_and(|f| !is_one_of(&p, f)) {
                 continue;
             }
@@ -127,6 +157,16 @@ fn start_watcher(
     Ok(watcher)
 }
 
+/// Whether an event only says that a folder's contents changed: a modify of a folder itself.
+/// Windows reports one for the parent folder (or the root) next to every file written inside
+/// it. The changed file has its own event, so this one carries nothing, and kept it would turn a
+/// batch of only `.css` into a `reload`. A rename (`Modify(Name)`) is not dropped: it moves
+/// every path below the folder. `is_dir` is only asked for a modify, so other kinds cost no
+/// file system call.
+fn is_folder_touch(kind: &EventKind, is_dir: impl FnOnce() -> bool) -> bool {
+    matches!(kind, EventKind::Modify(k) if !matches!(k, ModifyKind::Name(_))) && is_dir()
+}
+
 /// Whether `p` is exactly one of `files`.
 fn is_one_of(p: &Path, files: &[PathBuf]) -> bool {
     files.iter().any(|f| f == p)
@@ -138,7 +178,7 @@ fn debounce_loop(
     rx: mpsc::Receiver<PathBuf>,
     roots: &[PathBuf],
     names: &NameFilter,
-    tx: &broadcast::Sender<Change>,
+    tx: &broadcast::Sender<Batch>,
 ) {
     while let Ok(first) = rx.recv() {
         let mut batch = vec![first];
@@ -147,40 +187,110 @@ fn debounce_loop(
                 Ok(p) => batch.push(p),
                 Err(mpsc::RecvTimeoutError::Timeout) => break,
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    if let Some(c) = classify(&batch, roots, names) {
-                        let _ = tx.send(c);
-                    }
+                    publish(&batch, roots, names, tx);
                     return;
                 }
             }
         }
-        if let Some(c) = classify(&batch, roots, names) {
-            // No subscribers is fine.
-            let _ = tx.send(c);
-        }
+        publish(&batch, roots, names, tx);
     }
 }
 
+/// Sends the batch's paths to every subscriber. No subscribers is fine.
+fn publish(
+    batch: &[PathBuf],
+    roots: &[PathBuf],
+    names: &NameFilter,
+    tx: &broadcast::Sender<Batch>,
+) {
+    let entries = classify_entries(batch, roots, names);
+    if !entries.is_empty() {
+        let canon = roots.first().map(PathBuf::as_path);
+        let reals = entries
+            .iter()
+            .map(|(_, abs)| canon.and_then(|c| real_rel(abs, c)))
+            .collect::<Vec<_>>();
+        let paths = entries.into_iter().map(|(rel, _)| rel).collect::<Vec<_>>();
+        let _ = tx.send(Batch {
+            paths: paths.into(),
+            reals: reals.into(),
+        });
+    }
+}
+
+/// The real location of `abs` relative to the canonical root, with `/` separators. `abs` may
+/// be gone, so the deepest existing ancestor is resolved and the missing names are put back.
+/// `None` when it is outside the root, or when nothing on the way resolves.
+fn real_rel(abs: &Path, canon_root: &Path) -> Option<String> {
+    let mut missing = Vec::new();
+    let mut cur = abs;
+    let mut real = loop {
+        match std::fs::canonicalize(cur) {
+            Ok(c) => break c,
+            Err(_) => {
+                missing.push(cur.file_name()?);
+                cur = cur.parent()?;
+            }
+        }
+    };
+    real.extend(missing.iter().rev());
+    let rel = real.strip_prefix(canon_root).ok()?;
+    let parts: Vec<_> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    Some(parts.join("/"))
+}
+
 /// Turns a batch of absolute paths into one change, or `None` when every path is ignored.
+/// See [`classify_paths`] for what is ignored.
+pub fn classify(batch: &[PathBuf], roots: &[PathBuf], names: &NameFilter) -> Option<Change> {
+    change_for(&classify_paths(batch, roots, names), |_| true)
+}
+
+/// The root-relative paths of a batch of absolute ones, without the ignored ones.
 /// A path with a segment `names` excludes (a `--hide` match, or a dotfile with
 /// `--no-dotfiles`) is ignored, so its name never reaches a client. A root that is the one
 /// served file is never filtered: the operator named it, and startup refuses a served name the
 /// filter excludes.
-pub fn classify(batch: &[PathBuf], roots: &[PathBuf], names: &NameFilter) -> Option<Change> {
-    let rels: Vec<String> = batch
+pub fn classify_paths(batch: &[PathBuf], roots: &[PathBuf], names: &NameFilter) -> Vec<String> {
+    classify_entries(batch, roots, names)
+        .into_iter()
+        .map(|(rel, _)| rel)
+        .collect()
+}
+
+/// [`classify_paths`], each kept path with the absolute one it came from.
+fn classify_entries<'a>(
+    batch: &'a [PathBuf],
+    roots: &[PathBuf],
+    names: &NameFilter,
+) -> Vec<(String, &'a Path)> {
+    batch
         .iter()
         .filter_map(|p| {
             let rel = relative(p, roots)?;
             let file_root = roots.iter().any(|r| r == p && r.is_file());
             let hidden = !file_root && rel.split('/').any(|seg| names.excludes(seg));
-            (!ignored(&rel) && !hidden).then_some(rel)
+            (!ignored(&rel) && !hidden).then_some((rel, p.as_path()))
         })
-        .collect();
-    let last = rels.last()?.clone();
-    let all_css = rels.iter().all(|r| is_css(r));
+        .collect()
+}
+
+/// The change one subscriber gets from a batch: only the paths `allow` accepts count. `None`
+/// when none are left, `css` when every one left is a `.css`, else `reload`, with the last
+/// path left. `allow` gets the path as published (no leading slash).
+pub fn change_for(paths: &[String], allow: impl Fn(&str) -> bool) -> Option<Change> {
+    let mut kept = paths.iter().filter(|p| allow(p)).peekable();
+    kept.peek()?;
+    let (mut last, mut all_css) = ("", true);
+    for p in kept {
+        last = p;
+        all_css &= is_css(p);
+    }
     Some(Change {
         event: if all_css { "css" } else { "reload" },
-        path: last,
+        path: last.to_string(),
     })
 }
 
@@ -272,6 +382,57 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.event, "css");
+    }
+
+    #[test]
+    fn change_for_keeps_only_what_is_allowed() {
+        let paths: Vec<String> = ["private/x.html", "pub/y.txt"].map(String::from).to_vec();
+        let public = |p: &str| !p.starts_with("private");
+        let c = change_for(&paths, public).unwrap();
+        assert_eq!((c.event, c.path.as_str()), ("reload", "pub/y.txt"));
+        assert!(change_for(&paths[..1], public).is_none());
+        assert!(change_for(&[], |_| true).is_none());
+        // A private `.html` next to a public `.css`: the subscriber only sees the css.
+        let mixed: Vec<String> = ["pub/site.css", "private/x.html"]
+            .map(String::from)
+            .to_vec();
+        let c = change_for(&mixed, public).unwrap();
+        assert_eq!((c.event, c.path.as_str()), ("css", "pub/site.css"));
+        // Everyone allowed: the last path, and `reload` as soon as one isn't css.
+        let c = change_for(&mixed, |_| true).unwrap();
+        assert_eq!((c.event, c.path.as_str()), ("reload", "private/x.html"));
+    }
+
+    #[test]
+    fn a_modify_of_a_folder_is_not_a_change() {
+        use notify::event::{CreateKind, DataChange, MetadataKind, RenameMode};
+        let modify = |k| EventKind::Modify(k);
+        for kind in [
+            modify(ModifyKind::Any),
+            modify(ModifyKind::Data(DataChange::Any)),
+            modify(ModifyKind::Metadata(MetadataKind::Any)),
+        ] {
+            assert!(is_folder_touch(&kind, || true), "{kind:?}");
+            assert!(!is_folder_touch(&kind, || false), "{kind:?}");
+        }
+        // A renamed folder moves its contents, and a created or removed one is a real change.
+        assert!(!is_folder_touch(
+            &modify(ModifyKind::Name(RenameMode::To)),
+            || true
+        ));
+        assert!(!is_folder_touch(
+            &EventKind::Create(CreateKind::Folder),
+            || true
+        ));
+        assert!(!is_folder_touch(
+            &EventKind::Remove(notify::event::RemoveKind::Folder),
+            || true
+        ));
+        // Only a modify asks the file system.
+        assert!(!is_folder_touch(
+            &EventKind::Create(CreateKind::File),
+            || unreachable!()
+        ));
     }
 
     #[test]

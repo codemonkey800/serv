@@ -5,7 +5,7 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
-use crate::safe_path;
+use super::authz::{self, Asker};
 use crate::state::AppState;
 use crate::thumbs::SIZES;
 
@@ -31,14 +31,11 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
         return super::error(StatusCode::BAD_REQUEST, "bad_request", "path is required");
     };
 
-    let root = s.root.clone();
-    let opts = s.resolve_opts();
-    let resolved =
-        match tokio::task::spawn_blocking(move || safe_path::resolve(&root, &path, &opts)).await {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => return super::path_error(e),
-            Err(_) => return no_thumb(),
-        };
+    let asker = Asker::of(&req);
+    let resolved = match authz::resolve_read(&s, &asker, &path).await {
+        Ok(r) => r,
+        Err(e) => return e.into_response(),
+    };
 
     let ffmpeg = s.ffmpeg.as_deref();
     let Some(key) = s.thumbs.key_for(&resolved, size, ffmpeg) else {

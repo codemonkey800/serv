@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -20,6 +21,8 @@ use http_body_util::{BodyExt, LengthLimitError, Limited};
 use tokio::sync::mpsc;
 
 use super::xml::{self, PropRequest, Resource};
+use crate::access::{Access, Caller};
+use crate::api::authz::{self, Asker};
 use crate::files::{etag, mime};
 use crate::names::NameFilter;
 use crate::safe_path::{PathError, Resolved, Root};
@@ -47,6 +50,7 @@ enum Depth {
 
 /// Answers a PROPFIND on `/dav/...`.
 pub async fn handle(s: &AppState, req: Request) -> Response {
+    let asker = Asker::of(&req);
     let depth = match parse_depth(req.headers()) {
         Ok(d) => d,
         Err(res) => return res,
@@ -56,7 +60,7 @@ pub async fn handle(s: &AppState, req: Request) -> Response {
         Ok(p) => p,
         Err(res) => return res,
     };
-    let resolved = match super::resolve_request(s, &raw).await {
+    let resolved = match super::resolve_request(s, &asker, &raw).await {
         Ok(r) => r,
         Err(res) => return res,
     };
@@ -97,6 +101,9 @@ pub async fn handle(s: &AppState, req: Request) -> Response {
                 root: s.root.clone(),
                 names: s.names.clone(),
                 follow_external: s.config.follow_external_symlinks,
+                access: s.access.clone(),
+                caller: asker.caller.clone(),
+                real_dir: s.root.rel_of(&resolved.fs_path).map(Path::to_path_buf),
                 overrides,
                 prop: prop.clone(),
                 parent_href: self_href.clone(),
@@ -283,6 +290,10 @@ struct Walk {
     root: Arc<Root>,
     names: Arc<NameFilter>,
     follow_external: bool,
+    access: Arc<Access>,
+    caller: Caller,
+    /// The folder's real root-relative location, `None` when it is outside the root.
+    real_dir: Option<PathBuf>,
     overrides: Option<Overrides>,
     prop: PropRequest,
     /// The folder's href, with its trailing slash.
@@ -331,7 +342,7 @@ fn walk_dir(dir: fs::ReadDir, walk: &Walk, mut buf: String, tx: &mpsc::Sender<io
         let Ok(ftype) = item.file_type() else {
             continue;
         };
-        let Some(meta) = crate::api::list::visible_meta(
+        let Some((meta, canon)) = crate::api::list::visible(
             &walk.root,
             &item.path(),
             ftype.is_symlink(),
@@ -339,6 +350,16 @@ fn walk_dir(dir: fs::ReadDir, walk: &Walk, mut buf: String, tx: &mpsc::Sender<io
         ) else {
             continue;
         };
+        if !authz::child_readable(
+            &walk.access,
+            &walk.caller,
+            &walk.root,
+            walk.real_dir.as_deref(),
+            &name,
+            canon.as_deref(),
+        ) {
+            continue;
+        }
         let mut href = format!("{}{}", walk.parent_href, xml::encode_segment(&name));
         if meta.is_dir() {
             href.push('/');

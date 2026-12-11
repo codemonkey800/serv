@@ -31,10 +31,49 @@ field is listed here. All internal routes live under `/__serv/`; every other pat
   They also carry `Cache-Control: no-store`, errors included, so a listing is never stale
   after a write and a custom `--header 'Cache-Control: ...'` never reaches them.
 - **Basic auth**: with any user defined (`--auth`, or `--username` and `--password`), every
-  route except `/__serv/health` needs the credentials of one of them. Every user has the
-  same access. Without credentials, or with wrong ones, a request gets 401 `unauthorized`
-  with `WWW-Authenticate: Basic realm="serv"`. With no user defined, `Authorization` is
-  ignored.
+  route except `/__serv/health` goes through the gate, which sorts a request by its
+  `Authorization` header. With no user defined, `Authorization` is ignored and every caller
+  is anonymous.
+  - **Valid credentials**: the request is that user's. Its `Authorization` header is removed before the
+    request goes further, so it never reaches a `-P` upstream.
+  - **Invalid credentials**, including a header that isn't basic auth: 401 `unauthorized` with
+    `WWW-Authenticate: Basic realm="serv"`, on every route. A typo never falls back to anonymous.
+  - **No header**: 401 with the challenge when no access rule grants `anyone` anything, as with
+    `--username` alone. When some rule does (`--anonymous`, or an `[[access]]` rule for
+    `anyone`), the request passes as anonymous and each route checks its own path, as in the
+    **Permissions** convention below. `/__serv/health` is answered either way.
+  - **The challenge** is left off a 401 for a request with `X-Serv-UI: 1` (the UI's own
+    `fetch` calls) or with a `Sec-Fetch-Mode` other than `navigate` (images, video and
+    `EventSource`, which can't carry a custom header). Browsers show a login dialog for any
+    401 with a challenge, so this keeps a background request from opening one. A request with
+    neither header, such as curl, rclone or a WebDAV client, gets the challenge. `GET /__serv?login`
+    always carries it.
+  - **Under `/dav`**, with `--webdav` and a user defined, a request with no `Authorization`
+    is always a 401 with the challenge, even when the gate is open: WebDAV clients send
+    credentials only after one.
+- **Permissions**: with `--anonymous` or `[[access]]` rules (see `docs/access-control.md`),
+  each route needs an operation for the caller on the path. The model is in that document;
+  these are the parts a client sees.
+  - **`read`** is checked on the path as asked, before the disk is touched, and on its real
+    location after symlinks. A file opened in place of the one asked for (`index.html`, the
+    `-e` file, a `-g` or `-b` sibling, the `--spa` file, `404.html`) is checked the same way,
+    and when it is refused it counts as missing. The `-P` proxy only gets a path the caller can
+    read.
+  - **A refusal is 401 or 403, never 404.** An anonymous caller gets 401 `unauthorized` when
+    a user is defined, since signing in could help, with the challenge as described above.
+    Anonymous with no user defined, and a signed-in caller, get 403 `forbidden`. A read
+    refusal says `read is not allowed at <path as asked>`, and never names the real location.
+    A write refusal says `<op> is not allowed in <folder>`, as under [Folder limits](#folder-limits).
+  - **A missing path is refused too**, when the caller can't read where it would be: below a
+    link into a closed folder, or in a folder with no `read`. Only a missing path in a folder
+    the caller can read is 404, so the answer never says whether a name exists. The
+    exception is `search`, which is never refused for its scope.
+  - **Listings leave things out.** A folder, or a link whose target, the caller can't read is
+    not listed, searched, sized, archived or announced by live reload. Plain files are never
+    filtered by rule, only the folder they sit in.
+  - **Every read route** (`meta`, `thumb`, `subtitles`, `vtt`, `zip/list`, `zip/entry`, `download`, `size`, `list`, raw files, `?hash`, WebDAV) runs the same check, so a refused path gives the same 401 or 403 on each. The thumbnail and zip caches are shared, since the check runs before either is used.
+  - **Sign in.** Browsers send credentials only after a challenge, so the UI links to
+    [`/__serv?login`](#notes-per-route), and `info.signIn` says where.
 - **Custom headers**: with `--header`, every response on this page also carries those headers,
   unless it already has a header of that name. That includes the write routes and `/dav`,
   where serv itself sends no CORS headers, so a CORS header given with `--header` reaches
@@ -75,7 +114,7 @@ field is listed here. All internal routes live under `/__serv/`; every other pat
 - `kind` is one of `directory`, `image`, `video`, `audio`, `pdf`, `markdown`, `code`, `text`,
   `csv`, `json`, `font`, `archive`, `html`, `other`.
 - `size` is 0 for folders. `hidden` is true for dotfiles.
-- `linkTarget` is present only on a symlink that resolves inside the root. It is the root-relative path of the final target, with a trailing `/` for a folder (`/` for the root itself), and not URL-encoded. It is omitted, never `null`, on every other entry, on a link leaving the root (listed only with `--follow-external-symlinks`), when the target is not valid UTF-8, when a part of the target path is a dotfile and `--no-dotfiles` is set, when a part matches `--hide`, on a broken link in a write response, and in every write response when directory listings are off (`-d false`). A write response for a link leaving the root also describes the link itself, not the outside target. Paths outside the root are never shown. Example: `{ "name": "latest", "path": "/pics/latest", "isSymlink": true, "linkTarget": "/pics/2025/", ... }`.
+- `linkTarget` is present only on a symlink that resolves inside the root. It is the root-relative path of the final target, with a trailing `/` for a folder (`/` for the root itself), and not URL-encoded. It is omitted, never `null`, on every other entry, on a link leaving the root (listed only with `--follow-external-symlinks`), when the target is not valid UTF-8, when a part of the target path is a dotfile and `--no-dotfiles` is set, when a part matches `--hide`, on a broken link in a write response, in a write response when the caller can't read the target's real location, and in every write response when directory listings are off (`-d false`). A write response for a link leaving the root also describes the link itself, not the outside target. Paths outside the root are never shown. Example: `{ "name": "latest", "path": "/pics/latest", "isSymlink": true, "linkTarget": "/pics/2025/", ... }`.
 
 ### Listing
 
@@ -83,7 +122,7 @@ field is listed here. All internal routes live under `/__serv/`; every other pat
 { "path": "/pics/", "parent": "/", "can": ["read"], "writable": false, "entries": [Entry, ...] }
 ```
 
-`parent` is `null` at the root. `can` lists the operations the caller has in this folder, in the
+`parent` is `null` at the root, and below it when the caller can't read the parent folder, as asked or at its real location (a folder reached by URL under a closed one). `can` lists the operations the caller has in this folder, in the
 order `read`, `upload`, `mkdir`, `rename`, `delete`. It is per folder: with `--allow-upload=inbox`,
 `/inbox/` and the folders under it list `upload` and every other folder does not. It is what both
 [write path checks](#folder-limits) allow, so it is what a write to that folder can do: a symlink
@@ -100,8 +139,8 @@ when `can` holds any write operation. A folder outside the served folder, reache
 | code              | status | meaning                                         |
 | ----------------- | ------ | ----------------------------------------------- |
 | `bad_request`     | 400    | malformed path or parameter (405 for a method, 416 for an unsatisfiable `Range`) |
-| `unauthorized`    | 401    | basic auth missing or wrong                     |
-| `forbidden`       | 403    | the path is outside what serv may serve, the operation isn't allowed (`--allow-*`), the operation isn't allowed in that folder, or the folder is pinned |
+| `unauthorized`    | 401    | basic auth missing or wrong, or an anonymous caller lacks a permission and a user is defined |
+| `forbidden`       | 403    | the path is outside what serv may serve, the operation isn't allowed (`--allow-*`), the operation isn't allowed in that folder, the folder is pinned, or a rule refuses a caller who can't sign in or is signed in (`read is not allowed at <path>`) |
 | `not_found`       | 404    | nothing there                                   |
 | `conflict`        | 409    | the target exists, or a folder isn't empty      |
 | `too_large`       | 413    | the upload exceeds `--max-upload`, or a subtitle file is over 32 MiB |
@@ -115,7 +154,8 @@ when `can` holds any write operation. A folder outside the served folder, reache
 
 ```
 GET|HEAD /__serv/health      text/plain "ok"; no login needed
-GET  /__serv/api/info        {version, rootName, title?, file: Entry|null, writable, can, auth, tls, liveReload, thumbs, readme, ffmpeg, lanUrls[], maxUpload|null}
+GET|HEAD /__serv?login&next=<path>   401 until signed in, then 303 to next (see below)
+GET  /__serv/api/info        {version, rootName, title?, file: Entry|null, writable, can, auth, user: string|null, signIn: string|null, tls, liveReload, thumbs, readme, ffmpeg, lanUrls[], maxUpload|null}
 GET  /__serv/api/list?path=&hidden=1   Listing  (also: GET /<dir>/ with Accept: application/json)
 GET  /__serv/api/search?q=&path=&limit=&hidden=1   {results:[{path,name,kind,isDir,score,indices[]}], truncated, indexing}
 GET  /__serv/api/size?path=          {bytes, files, partial}
@@ -144,7 +184,13 @@ method returns 405 with code `bad_request`.
 ### Notes per route
 
 - **health**: 200 with the body `ok` and `Cache-Control: no-store`. `HEAD` works too. It never asks for credentials and ignores an `Authorization` header, so it also answers when the header is wrong. Only the exact path is exempt: `/__serv/health/` and every other route are checked as usual. Under a path prefix it is `/files/__serv/health`. With `--random-route` it is under the random route as well, and `/__serv/health` is a 404. Another method gets 405, except `OPTIONS` with `--cors`, which the CORS layer answers first. It says the process answers HTTP, not that the served folder is readable.
+- **sign-in** (`GET` or `HEAD /__serv?login&next=<path>`): the exact path `/__serv` with a `login` key. Browsers send credentials only after a 401 with a challenge, and an anonymous visitor never gets one, so the UI's "Sign in" link points here.
+  - An anonymous caller gets 401 `unauthorized` with the challenge, always, even with `X-Serv-UI: 1`. A signed-in caller gets 303 to `next`, with `Cache-Control: no-store` and an empty body.
+  - The URL is at the root of the origin on purpose: a browser reuses the credentials it sent for a challenge for every path at or below the challenged URL's folder, and this one covers the whole origin.
+  - With no user defined it is 404 `not_found`, like any unknown route. Without the `login` key, or with another method, it is 404 too. Under a path prefix it is `/files/__serv?login`, and the `Location` carries the prefix. With `--random-route` it is under the random route, and so is the `Location`.
+  - `next` is a root-relative path with its query, without the path prefix, percent-encoded once more to travel in this query. It is decoded once, and must start with `/` and hold no `//`, no backslash and no control character. Anything else, and a missing or empty `next`, goes to `/`. That stops an open redirect: browsers drop tabs and newlines from URLs, so `/%09/evil.example` would otherwise turn into `//evil.example`. Characters a URL can't hold are encoded again in `Location`.
 - **info**: `rootName` is the root folder's name, or its full path when it has none. `auth` is true when at least one user is defined.
+  `user` is the caller's name, or `null` for an anonymous caller. `signIn` is the URL that starts a sign-in, `/__serv?login` (`/files/__serv?login` under a path prefix), and is `null` unless the caller is anonymous and a user is defined. The UI adds `&next=` and links to it. `info` needs no permission beyond the gate.
   `file` is `null` when serving a folder. When serving a single file it is that file's Entry, with `path` set to `/<name>`, and `rootName` is the served name (the link's name for a symlink).
   `thumbs` is false with `--no-thumbs`. `readme` is false with `--no-readme`. `ffmpeg` is true when ffmpeg was found on PATH.
   `title` is the `--title` text, trimmed and not escaped. It is left out when the flag isn't set. It is a label only: `rootName`, download names and the WebDAV display name don't change.
@@ -158,21 +204,23 @@ method returns 405 with code `bad_request`.
   first, then natural case-insensitive name order. Names that aren't UTF-8, broken symlinks,
   and symlinks leaving the root (without `--follow-external-symlinks`) are left out. A folder
   serv can't read gives 403 `forbidden`.
+  With permissions, the caller needs `read` on the folder (401 or 403 otherwise). Child folders the caller can't read are left out, judged at their real location, and so are symlinks whose target they can't read. A link that is left out never shows its `linkTarget`. Plain files are never left out. `parent` is `null` when the caller can't read the parent. A folder that is hidden from its parent can still be listed by URL, and has `parent: null`.
 - **search**: `q` is required (400 when empty). `limit` defaults to 100 and is clamped to
   1..1000; a non-number gives 400. `path` scopes results to a folder; a file gives 400.
   `hidden=1` includes dotfiles, and is ignored with `--no-dotfiles`. Names matching `--hide`, and anything under a folder that matches, are never indexed or counted in folder sizes. `indices` are sorted
   char positions within `path` that matched. `indexing` is true, with empty `results`, when
   the first index build takes longer than 300 ms. `truncated` is true when the index hit its
   cap of 1,000,000 entries, not when `limit` cut the results.
+  With permissions, search is never refused for its scope. It returns only the hits the caller can read, judged at their real location (a link hit at its target), and `limit` counts only those. When the caller can't read the `path` folder, the answer is an empty 200, built from the rules and the path as asked without touching the disk, so a missing folder and a closed one look the same. The index itself is shared.
 - **size**: totals for a folder, recursive, without following symlinks. `path` defaults to
   `/`; a file gives 400. `partial` is true when the walk hit its deadline. Results are cached
-  for 30 seconds.
+  for 30 seconds, per caller. With permissions, `read` on the folder is needed (401 or 403), and subtrees the caller can't read are not counted.
 - **meta**: `path` is required. Fields present depend on the kind. Images get `width` and
   `height` when readable, `exif` (an object of display labels, or `null` without EXIF) and
   `orientation` when EXIF has one. Videos get `video` only when ffprobe is on PATH and reads
   the file; its fields can each be `null`. Other kinds return `{}`.
 - **subtitles**: same-folder sidecars of a video; `path` must be a file. Tracks without a
-  language sort first. `path` and `src` are URL-encoded. `src` is a `/__serv/vtt?path=` URL
+  language sort first. `path` and `src` are URL-encoded. A sidecar the caller can't read at its own real location, such as a link into a closed folder, is left out. `src` is a `/__serv/vtt?path=` URL
   for srt, or the raw file URL for vtt. Under a path prefix `src` starts with it
   (`/files/__serv/vtt?path=/v/a.srt`), while `path` and the `path=` value stay root-relative.
 - **vtt**: `path` must end in `.srt` or `.vtt` (400 otherwise). Files over 32 MiB give 413
@@ -205,6 +253,7 @@ method returns 405 with code `bad_request`.
     empty. Symlinks are followed and stored as regular files and folders, never as links.
     The tar skips the same things as the zip: dotfiles (with `--no-dotfiles`), names matching `--hide` at any depth, and links
     leaving the root (without `--follow-external-symlinks`).
+  - With permissions, the caller needs `read` on the folder. The archive leaves out every subfolder, and every symlink to a folder or file, that the caller can't read, judged at the real location (a link to `/people` holds `bob/` only when the caller can read `/people/bob`). Plain files follow their folder.
   - A file that changes size while it is read is cut, or padded with zeros, to the size in its
     header. A read error mid-file ends the stream early, so the client sees a failed download.
 - **livereload**: both routes return 404 `not_found` without `--live-reload`. Changes are
@@ -212,7 +261,7 @@ method returns 405 with code `bad_request`.
   `.css`, else `reload`. Upload temp files are ignored, and so is a path with a name that `--hide` matches or that `--no-dotfiles` excludes, so its name is never sent. With `--live-reload`, served HTML
   gets `<script src="/__serv/livereload.js">` before `</body>`; under a path prefix the
   `src` starts with it (`/files/__serv/livereload.js`). The script finds the event stream
-  next to itself, so it works under any prefix.
+  next to itself, so it works under any prefix. With permissions, each subscriber's event is built from the changed paths of the batch it can read, so a change under a folder it can't read is never sent, and a batch with none left sends nothing.
 
 ### Raw files
 
@@ -229,6 +278,13 @@ method returns 405 with code `bad_request`.
   - **Rules.** The same entries and order as `list`. `hidden=1` adds dotfiles, and the links in `?raw` keep it. `--no-dotfiles`, `--hide`, symlinks and basic auth apply as for `list`. With `-d false` the request takes the fallback chain, so 404 by default. A folder serv can't read gives 403 `forbidden`, as a JSON error. Both send `Cache-Control: no-cache` and `X-Content-Type-Options: nosniff`.
   - **Shell.** The UI shell carries a `<noscript>` link to `?raw`. It is a relative link, so it works under any path prefix. With `--title` the shell's `<title>` is that text, HTML-escaped. Otherwise it is `serv`.
 - `?download` adds `Content-Disposition: attachment`.
+- **Permissions on raw files.** The **Permissions** convention above applies to the file, to a folder page and to `?raw` and `?simple`. A signed-in caller sees what its rules allow, so two callers can get different answers at one URL.
+  - **`Cache-Control: private`.** With `-c N` (a non-negative number), a response to a signed-in request is `private, max-age=N`, and an anonymous one is `max-age=N`, so a shared cache can't hand one caller's file to another. `no-cache` and `no-store` are unchanged.
+  - **`Content-Security-Policy: sandbox`.** A raw file under a folder where some caller holds `upload` and either holds fewer than every operation there or holds fewer, in some rule, than a caller who can read there is sent with `Content-Security-Policy: sandbox`, so a page planted by a caller who can only upload can't run script on serv's origin. It is judged at the path as asked and at the real location. It covers every status that carries the file's headers (200, 206, 304, `HEAD`), `index.html` served for a folder, the `-e` file, `.br` and `.gz` siblings, `?download`, WebDAV `GET`, the `--spa` file and `404.html` (at the root, so the root rule decides) and `zip/entry` (the rule of the zip file decides). It is not on `?hash` or on the UI shell. Two limits:
+    - **Uniform rights.** No header when every caller holds the same operations in every rule, such as `serv --allow-upload` with no users, because then an uploader gains nothing. Anonymous and signed-in callers who differ in any rule are not the same.
+    - **Inert types.** No header on content that can't run script as a page: `image/*` except `image/svg+xml`, `audio/*`, `video/*`, `font/*` and `application/pdf` (Chrome won't show a PDF sent with `sandbox`).
+    - What it turns off in such a folder: script in served pages, and with them live reload.
+  - **Files opened in place of the one asked for** (`index.html` for a folder, the `-e` file, a `-g` or `-b` sibling, the `--spa` file, `404.html`) are checked at their own real location. One the caller can't read counts as missing, so the next step of the fallback chain runs. A `.br` or `.gz` sibling that is a link into a closed folder is not used, and the plain file is sent.
 - **Single file.** The root file is the response at `/` and at `/<name>`, with the same bytes, `ETag` and `Content-Type`. At `/` the URL carries no name, so the response adds `Content-Disposition: inline; filename="<name>"` (`attachment` with `?download`), which makes `curl -OJ` and Save As use the right name. `/<name>` has none. `?view` with an `Accept` that includes `text/html` returns the UI viewer at `/<name>` only. At `/` it is a 302 to `{prefix}/<name>?view`, with the query kept. The `-g` and `-b` siblings, `404.html` and every other file in the folder are never opened, even with `--follow-external-symlinks`. A path that isn't the file takes the fallback chain, so `-P` still proxies, but `--spa` can't be on.
 - `?hash` on a file returns its SHA-256 instead of its bytes.
   - **Trigger.** Only the bare key counts, alone or next to other parameters (`?download&hash`). `?hash=` and `?hash=abc` are ordinary query strings, so the file is served as usual. That keeps cache-busters like `app.js?hash=3f2a1` working.
@@ -258,23 +314,26 @@ curl 'http://127.0.0.1:8080/photos/?simple'
 The `/__serv/api/fs/*` routes check these guards in order. Each failure is 403
 `write_disabled`, except step 2:
 
-1. A write operation must be on somewhere: `--write`, or an `--allow-*` flag with or without a folder.
+1. A write operation must be on somewhere: `--write`, an `--allow-*` flag with or without a folder, or an `[[access]]` rule that grants a write operation.
 2. The caller must hold the route's own operation (`upload`, `mkdir`, `rename` or `delete`; `move`
-   needs `rename`) in some folder, else 403 `forbidden`. The check runs before the body is read.
+   needs `rename`) in some folder, else 403 `forbidden`, or 401 `unauthorized` for an anonymous
+   caller when a user is defined. The check runs before the body is read.
    Which folder is checked next, under [Folder limits](#folder-limits).
 3. The header `X-Serv-Write: 1` must be present.
 4. An `Origin` header, when sent, must match the request's host: scheme defaults aside,
    the same host and port as `Host` (or the URI authority on HTTP/2). No `Origin` passes.
-5. Without a login, the host must be an IPv4 or bracketed IPv6 literal, `localhost`,
+5. For a request that isn't signed in, the host must be an IPv4 or bracketed IPv6 literal, `localhost`,
    or a `*.localhost` name, compared case-insensitively with the port and a trailing dot
    dropped. It comes from `Host`, else the URI authority; none at all fails. This blocks DNS
-   rebinding, where an attacker's hostname resolves to serv and so looks same-origin.
+   rebinding, where an attacker's hostname resolves to serv and so looks same-origin. It applies to every
+   anonymous write, with or without users defined: a signed-in request is safe, because browsers bind
+   basic credentials to the hostname.
 
 They never get CORS headers, even with `--cors`.
 
 At startup, `--write` or any `--allow-*` flag, with or without a folder, on a non-loopback address
 (a Unix socket counts as local) refuses to run without a login (`--auth`, or `--username` and
-`--password`), unless `--unsafe-open-write` is given.
+`--password`), unless `--unsafe-open-write` is given. The same holds for an `[[access]]` rule or `--anonymous` that grants `anyone` a write operation.
 
 - **upload**: `path` defaults to `/` and must be a folder. `name` is required and may hold
   `/`, which creates the missing folders. The body streams to a temp file that is moved into
@@ -372,7 +431,7 @@ What each route needs:
 | `move` | `rename` in the folder that holds the entry and in the folder `dest` | The pinned check below. Both folders are checked as asked and at their real location, so a limit can't be dodged by moving in or out |
 | `delete` | `delete` in the folder that holds the entry | The pinned check below |
 
-A refusal is 403 `forbidden` with the message `{op} is not allowed in {folder}`, for example
+A refusal is 403 `forbidden` with the message `{op} is not allowed in {folder}` (401 `unauthorized` instead, for an anonymous caller when a user is defined), for example
 `upload is not allowed in /`. The folder is the one named in the request, root-relative and ending
 in `/`, never its real location, so a symlink's target is not revealed. The refusal comes before
 the body is read, and nothing is created or changed.
@@ -390,7 +449,7 @@ filesystem `/INBOX` is the pinned folder `inbox` too.
 
 ## WebDAV
 
-With `--webdav`, `/dav`, `/dav/` and `/dav/<path>` are a read-only WebDAV (class 1) mount of the root folder: `/dav/a.txt` is `<root>/a.txt`. Without the flag none of this exists, and `/dav/...` is an ordinary file path. It follows the same rules as the rest of serv for path safety, auth, `--no-dotfiles`, `--hide` and symlinks. Errors are the JSON [Error](#error) bodies.
+With `--webdav`, `/dav`, `/dav/` and `/dav/<path>` are a read-only WebDAV (class 1) mount of the root folder: `/dav/a.txt` is `<root>/a.txt`. Without the flag none of this exists, and `/dav/...` is an ordinary file path. It follows the same rules as the rest of serv for path safety, auth, permissions, `--no-dotfiles`, `--hide` and symlinks. Errors are the JSON [Error](#error) bodies.
 
 ### Methods
 
@@ -443,6 +502,7 @@ Any property the response can't give, such as an unknown name, another namespace
 ### Hidden files and symlinks
 
 - Dotfiles are served and listed by default, and hidden and refused (404) with `--no-dotfiles`. With `--hide`, names matching a pattern are hidden and refused (404) the same way. A symlink with a visible name that points into a hidden folder is still listed and served, and only its `linkTarget` is withheld.
+- **Permissions.** `GET`, `HEAD` and both `PROPFIND` depths need `read` on the path as asked and at its real location, as for [raw files](#raw-files). At Depth 1 a child folder the caller can't read, and a symlink whose target it can't read, is left out of the answer. Plain files are never filtered by rule. A missing path where the caller can't read is refused, not 404.
 - Symlinks follow the file server's rules: one that leaves the root is 403 on GET and left out of listings unless `--follow-external-symlinks` is on, and a broken one is 404 and left out.
 - Names that macOS probes for are always 404 on GET, HEAD and PROPFIND, and never listed: `.DS_Store`, `._*`, `.localized`, `.Spotlight-V100`, `.Trashes`, `.fseventsd`, `.TemporaryItems` and `.metadata_never_index*`. A folder with one of these names is unreachable too. Finder asks for them constantly, so the request log shows many harmless 404s. OPTIONS and the 405 methods skip this filter.
 
@@ -455,8 +515,8 @@ Any property the response can't give, such as an unknown name, another namespace
 | 207 | `PROPFIND` |
 | 302 | `GET` or `HEAD` on a folder |
 | 400 | a bad path, `Depth` header or PROPFIND body |
-| 401 | basic auth missing or wrong; it applies to `/dav` like everywhere else |
-| 403 | `Depth: infinity`; a symlink out of the root; a folder serv can't read |
+| 401 | basic auth missing or wrong. With a user defined, any request under `/dav` without credentials is 401 with the challenge, `OPTIONS` included, even when the gate is open to anonymous callers, because WebDAV clients send credentials only after a challenge |
+| 403 | `Depth: infinity`; a symlink out of the root; a folder serv can't read; a rule that refuses a signed-in caller (`read is not allowed at <path>`), or an anonymous one when no user is defined |
 | 404 | nothing there, a probe name, a dotfile with `--no-dotfiles`, or a name matching `--hide` |
 | 405 | any other method |
 | 413 | a PROPFIND body over 64 KiB |

@@ -1,5 +1,6 @@
 import { Show } from '@solidjs/web';
 import { createEffect, createSignal, onCleanup } from 'solid-js';
+import { UI_HEADERS } from '../../api/client';
 import { isAbort } from '../../api/error';
 import { navigate } from '../../app/router';
 import { resolvedTheme } from '../../app/theme';
@@ -39,7 +40,7 @@ async function loadText(src: string, size: number, signal: AbortSignal): Promise
       // The preload failed; fetch it here.
     }
   }
-  const res = await fetch(src, { signal, headers: big ? { Range: `bytes=0-${FETCH_MAX - 1}` } : undefined });
+  const res = await fetch(src, { signal, headers: big ? { ...UI_HEADERS, Range: `bytes=0-${FETCH_MAX - 1}` } : UI_HEADERS });
   if (!res.ok) throw new Error(`status ${res.status}`);
   let text = await res.text();
   // Zip entries ignore Range, so the cap is applied here too.

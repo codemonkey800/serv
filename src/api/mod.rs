@@ -1,11 +1,13 @@
 //! The complete route table and the shared JSON error helper. See `docs/api.md`.
 
+pub mod authz;
 pub mod download;
 pub mod fs;
 pub mod health;
 pub mod info;
 pub mod list;
 pub mod livereload;
+pub mod login;
 pub mod meta;
 pub mod search;
 pub mod size;
@@ -22,7 +24,6 @@ use axum::routing::{any, get, post, put};
 use serde::Serialize;
 use serde_json::json;
 
-use crate::access::Op;
 use crate::config::Config;
 use crate::safe_path::PathError;
 use crate::state::AppState;
@@ -52,7 +53,7 @@ pub fn routes(config: &Config) -> Router<AppState> {
         .route("/__serv/livereload.js", get(livereload::script))
         .route("/__serv/assets/{*file}", get(crate::ui::asset))
         .route(health::PATH, get(health::handler))
-        .route("/__serv", any(unknown))
+        .route("/__serv", any(login::handler))
         .route("/__serv/", any(unknown))
         .route("/__serv/{*rest}", any(unknown));
     if config.webdav {
@@ -72,17 +73,6 @@ pub fn error(status: StatusCode, code: &str, message: impl Into<String>) -> Resp
     let mut res = json_ok(&body);
     *res.status_mut() = status;
     res
-}
-
-/// The 403 `forbidden` for a write that a folder's rule doesn't allow. `folder` is the folder
-/// as the request named it (root-relative, ending in `/`), never its real location, so a
-/// symlink's target is not leaked. #16 adds the 401 case here, for a caller who could sign in.
-pub(crate) fn denied(op: Op, folder: &str) -> Response {
-    error(
-        StatusCode::FORBIDDEN,
-        "forbidden",
-        format!("{op} is not allowed in {folder}"),
-    )
 }
 
 /// A 200 JSON response. Every serv JSON body goes through here: `<`, `>` and `&` inside
@@ -185,7 +175,7 @@ pub fn path_error(e: PathError) -> Response {
     }
 }
 
-async fn unknown() -> Response {
+pub(crate) async fn unknown() -> Response {
     error(StatusCode::NOT_FOUND, "not_found", "unknown serv route")
 }
 

@@ -115,6 +115,37 @@ async fn health_moves_under_the_route() {
     );
 }
 
+#[tokio::test]
+async fn sign_in_redirects_and_links_under_the_route() {
+    let (s, route) = spawn_routed("/files", |c| {
+        c.auth = vec!["alice:s3cret".into()];
+        c.anonymous = true;
+    })
+    .await;
+    let res = get_as(
+        &s,
+        &format!("{route}/__serv?login&next=%2Fa.txt"),
+        "*/*",
+        true,
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        res.headers().get("location").unwrap().to_str().unwrap(),
+        format!("{route}/a.txt")
+    );
+
+    let res = get_as(
+        &s,
+        &format!("{route}/__serv/api/info"),
+        "application/json",
+        false,
+    )
+    .await;
+    let v: serde_json::Value = res.json().await.unwrap();
+    assert_eq!(v["signIn"], format!("{route}/__serv?login"));
+}
+
 /// Kills the child when the test ends, however it ends.
 struct KillOnDrop(std::process::Child);
 

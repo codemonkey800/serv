@@ -1,3 +1,4 @@
+import { UI_HEADERS } from '../../api/client';
 import { preloadedText } from '../../viewer/preload';
 
 export interface LoadedText {
@@ -23,7 +24,7 @@ export async function loadText(src: string, size: number, max = Infinity): Promi
     }
   }
   const big = size > max;
-  const res = await fetch(src, big ? { headers: { Range: `bytes=0-${max - 1}` } } : undefined);
+  const res = await fetch(src, { headers: big ? { ...UI_HEADERS, Range: `bytes=0-${max - 1}` } : UI_HEADERS });
   if (!res.ok) throw new Error(`Couldn't load the file (HTTP ${res.status}).`);
   if (!big) return { text: await res.text(), truncated: false };
   let buf = new Uint8Array(await res.arrayBuffer());

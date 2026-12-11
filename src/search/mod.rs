@@ -17,6 +17,7 @@ use nucleo_matcher::{Matcher, Utf32Str};
 use serde::Serialize;
 use tokio::sync::{Semaphore, watch};
 
+use crate::access::{Access, Caller, Op, Ops, ReadFilter};
 use crate::config::Config;
 use crate::kind::{self, Kind};
 use crate::names::NameFilter;
@@ -35,6 +36,9 @@ pub const SIZE_TTL: Duration = Duration::from_secs(30);
 pub const MAX_SIZE_WALKS: usize = 2;
 const SIZE_CACHE_ENTRIES: usize = 4096;
 
+/// A cached size is per folder and per caller: who is asking changes what is counted.
+type SizeKey = (PathBuf, Option<String>);
+
 /// One indexed file or folder.
 #[derive(Debug, Clone)]
 pub struct IndexEntry {
@@ -49,6 +53,10 @@ pub struct IndexEntry {
     pub kind: Kind,
     /// True when any segment is a dotfile.
     pub hidden: bool,
+    /// For a symlink whose target is inside the root: the target's root-relative path in
+    /// [`ReadFilter`] form (leading `/`, trailing `/` for a folder). The index never descends
+    /// into links, so every other entry's path is its real location.
+    pub link_real: Option<String>,
 }
 
 impl IndexEntry {
@@ -94,6 +102,7 @@ pub fn build_index(root: &Path, opts: IndexOpts) -> Index {
         let Some(file_type) = entry.file_type() else {
             continue;
         };
+        let mut link_canon = None;
         let is_dir = if file_type.is_symlink() {
             let Ok(canon) = std::fs::canonicalize(entry.path()) else {
                 continue;
@@ -101,16 +110,25 @@ pub fn build_index(root: &Path, opts: IndexOpts) -> Index {
             if !canon.starts_with(root) && !opts.follow_external_symlinks {
                 continue;
             }
-            match std::fs::metadata(&canon) {
+            let is_dir = match std::fs::metadata(&canon) {
                 Ok(m) => m.is_dir(),
                 Err(_) => continue,
-            }
+            };
+            link_canon = Some(canon);
+            is_dir
         } else {
             file_type.is_dir()
         };
-        let Some(entry) = make_entry(root, entry.path(), is_dir) else {
+        let Some(mut entry) = make_entry(root, entry.path(), is_dir) else {
             continue;
         };
+        entry.link_real = link_canon.and_then(|canon| {
+            // A target at the root itself is `/`, which `make_entry` does not build.
+            if canon == root {
+                return Some("/".to_owned());
+            }
+            make_entry(root, &canon, is_dir).map(|e| e.path)
+        });
         if index.entries.len() >= opts.max_entries {
             index.truncated = true;
             break;
@@ -152,6 +170,7 @@ fn make_entry(root: &Path, path: &Path, is_dir: bool) -> Option<IndexEntry> {
         is_dir,
         kind,
         hidden,
+        link_real: None,
     })
 }
 
@@ -219,7 +238,7 @@ pub struct Search {
     first_wait: Duration,
     size_deadline: Duration,
     state: Arc<Mutex<IndexState>>,
-    sizes: Mutex<LruCache<PathBuf, (Instant, SizeResponse)>>,
+    sizes: Mutex<LruCache<SizeKey, (Instant, SizeResponse)>>,
     size_walks: Semaphore,
 }
 
@@ -227,6 +246,11 @@ impl std::fmt::Debug for Search {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Search").finish_non_exhaustive()
     }
+}
+
+/// Rules under which every caller reads everything, for the wrappers that see all.
+fn open_access() -> Access {
+    Access::from_flags(Ops::ALL, &[], false)
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -320,8 +344,22 @@ impl Search {
         }
     }
 
-    /// Runs a query. Concurrent first queries share one build.
+    /// Runs a query that sees every entry. Concurrent first queries share one build.
     pub async fn query(&self, root: &Root, q: &SearchQuery) -> Result<SearchResponse, QueryError> {
+        self.query_as(root, &open_access(), &Caller::Anonymous, q)
+            .await
+    }
+
+    /// Runs a query for `caller`: only entries the caller can read come back, a symlink judged
+    /// at its target too. A scope the caller can't read is never looked up on disk: the answer
+    /// comes from the rules and the path as asked, so a hidden folder shows nothing about itself.
+    pub async fn query_as(
+        &self,
+        root: &Root,
+        access: &Access,
+        caller: &Caller,
+        q: &SearchQuery,
+    ) -> Result<SearchResponse, QueryError> {
         let pattern = Pattern::parse(&q.q, CaseMatching::Smart, Normalization::Smart);
         if q.q.trim().is_empty() || pattern.atoms.is_empty() {
             return Err(QueryError::EmptyQuery);
@@ -329,17 +367,54 @@ impl Search {
         let prefix = match q.path.as_deref() {
             None | Some("") => None,
             Some(p) => {
-                let (root2, p2, opts) = (root.clone(), p.to_owned(), self.resolve_opts.clone());
-                let resolved =
-                    tokio::task::spawn_blocking(move || safe_path::resolve(&root2, &p2, &opts))
-                        .await
-                        .map_err(|_| QueryError::Internal)??;
-                if !resolved.is_dir() {
-                    return Err(QueryError::NotAFolder);
+                let asked = safe_path::asked(p, &self.names)?;
+                let asked_prefix = || {
+                    let mut out = String::from("/");
+                    for part in asked.components() {
+                        out.push_str(&part.as_os_str().to_string_lossy());
+                        out.push('/');
+                    }
+                    (out != "/").then_some(out)
+                };
+                if !access.can(caller, &asked, Op::Read) {
+                    asked_prefix()
+                } else {
+                    let (root2, p2, opts) = (root.clone(), p.to_owned(), self.resolve_opts.clone());
+                    let (access2, caller2, asked2) =
+                        (access.clone(), caller.clone(), asked.clone());
+                    let resolved = tokio::task::spawn_blocking(move || {
+                        let found = safe_path::resolve(&root2, &p2, &opts);
+                        // A missing name under a link into a folder the caller can't read
+                        // answers like an existing one there (an empty result), never 404.
+                        let hide = matches!(found, Err(PathError::NotFound))
+                            && crate::api::authz::denied_when_missing(
+                                &access2, &caller2, &root2, &asked2,
+                            );
+                        (!hide).then_some(found)
+                    })
+                    .await
+                    .map_err(|_| QueryError::Internal)?;
+                    match resolved {
+                        None => asked_prefix(),
+                        Some(found) => {
+                            let resolved = found?;
+                            if !resolved.is_dir() {
+                                return Err(QueryError::NotAFolder);
+                            }
+                            let readable = root
+                                .rel_of(&resolved.fs_path)
+                                .is_none_or(|real| access.can(caller, real, Op::Read));
+                            if readable {
+                                (resolved.rel != "/").then_some(resolved.rel)
+                            } else {
+                                asked_prefix()
+                            }
+                        }
+                    }
                 }
-                (resolved.rel != "/").then_some(resolved.rel)
             }
         };
+        let filter = access.read_filter(caller);
         let limit = q.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
         let hidden = q.hidden && self.names.dotfiles();
 
@@ -363,7 +438,7 @@ impl Search {
         };
         let truncated = index.truncated;
         let results = tokio::task::spawn_blocking(move || {
-            run_query(&index, &pattern, prefix.as_deref(), hidden, limit)
+            run_query(&index, &pattern, prefix.as_deref(), hidden, limit, &filter)
         })
         .await
         .map_err(|_| QueryError::Internal)?;
@@ -376,6 +451,20 @@ impl Search {
 
     /// Recursive size of the folder at `path` (percent-encoded). Cached for [`SIZE_TTL`].
     pub async fn size(&self, root: &Root, path: &str) -> Result<SizeResponse, QueryError> {
+        self.size_as(root, &open_access(), &Caller::Anonymous, path)
+            .await
+    }
+
+    /// The size of the folder at `path` as `caller` sees it: folders the caller can't read are
+    /// left out of the count. The cache is per caller. The route has already checked that the
+    /// caller can read `path` itself.
+    pub async fn size_as(
+        &self,
+        root: &Root,
+        access: &Access,
+        caller: &Caller,
+        path: &str,
+    ) -> Result<SizeResponse, QueryError> {
         let (root2, p, opts) = (root.clone(), path.to_owned(), self.resolve_opts.clone());
         let resolved = tokio::task::spawn_blocking(move || safe_path::resolve(&root2, &p, &opts))
             .await
@@ -383,7 +472,7 @@ impl Search {
         if !resolved.is_dir() {
             return Err(QueryError::NotAFolder);
         }
-        let key = resolved.fs_path;
+        let key = (resolved.fs_path, caller.name().map(str::to_owned));
         if let Some((at, hit)) = lock(&self.sizes).get(&key).copied()
             && at.elapsed() < SIZE_TTL
         {
@@ -394,17 +483,27 @@ impl Search {
             .acquire()
             .await
             .map_err(|_| QueryError::Internal)?;
-        let (dir, deadline, names) = (key.clone(), self.size_deadline, self.names.clone());
-        let size = tokio::task::spawn_blocking(move || dir_size(&dir, deadline, &names))
-            .await
-            .map_err(|_| QueryError::Internal)?;
+        let (dir, deadline, names) = (key.0.clone(), self.size_deadline, self.names.clone());
+        let (filter, canon) = (access.read_filter(caller), root.canon.clone());
+        let size =
+            tokio::task::spawn_blocking(move || dir_size(&dir, deadline, &names, &filter, &canon))
+                .await
+                .map_err(|_| QueryError::Internal)?;
         lock(&self.sizes).put(key, (Instant::now(), size));
         Ok(size)
     }
 }
 
 /// Sums regular file sizes under `dir` without following symlinks, stopping at `deadline`.
-pub fn dir_size(dir: &Path, deadline: Duration, names: &NameFilter) -> SizeResponse {
+/// A folder `filter` refuses (judged at its path under `root`, which is canonical) is skipped
+/// with everything in it. The walk never follows links, so every path is a real location.
+pub fn dir_size(
+    dir: &Path,
+    deadline: Duration,
+    names: &NameFilter,
+    filter: &ReadFilter,
+    root: &Path,
+) -> SizeResponse {
     let end = Instant::now() + deadline;
     let mut out = SizeResponse {
         bytes: 0,
@@ -414,7 +513,22 @@ pub fn dir_size(dir: &Path, deadline: Duration, names: &NameFilter) -> SizeRespo
     let walk = walkdir::WalkDir::new(dir)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| e.depth() == 0 || !names.excludes(&e.file_name().to_string_lossy()));
+        .filter_entry(|e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            if names.excludes(&e.file_name().to_string_lossy()) {
+                return false;
+            }
+            if filter.uniform() == Some(true) || !e.file_type().is_dir() {
+                return true;
+            }
+            // A location outside the root (an external link's target) has no rule: it counts as
+            // readable, as it does everywhere else.
+            e.path()
+                .strip_prefix(root)
+                .map_or(true, |rel| filter.allows_path(rel))
+        });
     for entry in walk {
         if Instant::now() >= end {
             out.partial = true;
@@ -446,7 +560,11 @@ fn run_query(
     prefix: Option<&str>,
     hidden: bool,
     limit: usize,
+    filter: &ReadFilter,
 ) -> Vec<SearchHit> {
+    if filter.uniform() == Some(false) {
+        return Vec::new();
+    }
     let n = index.entries.len();
     let threads = if n < PARALLEL_QUERY_MIN {
         1
@@ -458,14 +576,16 @@ fn run_query(
     // Each chunk keeps its own best `limit`; the overall best `limit` are among them, and
     // the key includes the entry's index, so the result is the same as one pass.
     let mut keys: Vec<Key> = if threads == 1 {
-        top_keys(index, 0..n, pattern, prefix, hidden, limit)
+        top_keys(index, 0..n, pattern, prefix, hidden, limit, filter)
     } else {
         let per = n.div_ceil(threads);
         std::thread::scope(|scope| {
             let handles: Vec<_> = (0..threads)
                 .map(|t| {
                     let range = (t * per).min(n)..((t + 1) * per).min(n);
-                    scope.spawn(move || top_keys(index, range, pattern, prefix, hidden, limit))
+                    scope.spawn(move || {
+                        top_keys(index, range, pattern, prefix, hidden, limit, filter)
+                    })
                 })
                 .collect();
             handles
@@ -503,7 +623,9 @@ fn top_keys(
     prefix: Option<&str>,
     hidden: bool,
     limit: usize,
+    filter: &ReadFilter,
 ) -> Vec<Key> {
+    let everything = filter.uniform() == Some(true);
     let mut matcher = Matcher::new(nucleo_matcher::Config::DEFAULT.match_paths());
     let mut buf = Vec::new();
     let mut heap: BinaryHeap<Reverse<Key>> = BinaryHeap::with_capacity(limit + 1);
@@ -514,6 +636,11 @@ fn top_keys(
         }
         if let Some(p) = prefix
             && !(e.path.starts_with(p) && e.path.len() > p.len())
+        {
+            continue;
+        }
+        if !everything
+            && !(filter.allows(&e.path) && e.link_real.as_deref().is_none_or(|r| filter.allows(r)))
         {
             continue;
         }
@@ -584,6 +711,7 @@ mod tests {
             prefix,
             false,
             limit,
+            &ReadFilter::all(),
         );
         keys.sort_unstable_by(|a, b| b.cmp(a));
         keys.into_iter()
@@ -617,10 +745,11 @@ mod tests {
             ("d", None, 1000),
         ] {
             let pattern = Pattern::parse(q, CaseMatching::Smart, Normalization::Smart);
-            let got: Vec<String> = run_query(&index, &pattern, prefix, false, limit)
-                .into_iter()
-                .map(|h| h.path)
-                .collect();
+            let got: Vec<String> =
+                run_query(&index, &pattern, prefix, false, limit, &ReadFilter::all())
+                    .into_iter()
+                    .map(|h| h.path)
+                    .collect();
             assert_eq!(got, single_pass(&index, q, prefix, limit), "{q}");
             assert!(got.len() <= limit);
         }

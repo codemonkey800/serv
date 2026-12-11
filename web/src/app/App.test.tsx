@@ -177,6 +177,114 @@ describe('App shell', () => {
   });
 });
 
+describe('header account', () => {
+  function stubAccount(extra: { user: string | null; signIn: string | null }) {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(JSON.stringify({ ...info, ...extra, can: ['read'] }), { status: 200 })),
+    );
+  }
+
+  async function renderAccount(url: string, extra: { user: string | null; signIn: string | null }) {
+    stubAccount(extra);
+    history.replaceState(null, '', url);
+    syncRoute();
+    flush();
+    const r = render(() => <App />);
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalled());
+    await new Promise((res) => setTimeout(res, 0));
+    flush();
+    return r;
+  }
+
+  const anon = { user: null, signIn: '/__serv?login' };
+
+  it('shows "Sign in" before the theme toggle, with next for the browsed folder', async () => {
+    const { container } = await renderAccount('/pics/2024/', anon);
+    const link = screen.getByRole('link', { name: 'Sign in' });
+    expect(link).toHaveAttribute('href', '/__serv?login&next=%2Fpics%2F2024%2F');
+    expect(link).toHaveClass('btn');
+    expect(link.querySelector('svg.i')).not.toBeNull();
+    expect(link.querySelector('.hide-sm')).toHaveTextContent('Sign in');
+    expect(link.parentElement).toBe(container.querySelector('.hdr-top .actions'));
+    expect(link.nextElementSibling).toBe(screen.getByLabelText(/^Theme:/));
+    expect(container.querySelector('.who')).toBeNull();
+  });
+
+  it('carries the viewed file in next', async () => {
+    await renderAccount('/pics/a b.png?view', anon);
+    expect(screen.getByRole('link', { name: 'Sign in' })).toHaveAttribute(
+      'href',
+      '/__serv?login&next=%2Fpics%2Fa%2520b.png%3Fview',
+    );
+  });
+
+  it('follows the route as it changes', async () => {
+    await renderAccount('/pics/', anon);
+    expect(screen.getByRole('link', { name: 'Sign in' })).toHaveAttribute('href', '/__serv?login&next=%2Fpics%2F');
+    history.pushState(null, '', '/docs/a%20b/');
+    syncRoute();
+    flush();
+    await vi.waitFor(() =>
+      expect(screen.getByRole('link', { name: 'Sign in' })).toHaveAttribute(
+        'href',
+        '/__serv?login&next=%2Fdocs%2Fa%2520b%2F',
+      ),
+    );
+  });
+
+  it('leaves the sign-in link to the browser, not the router', async () => {
+    await renderAccount('/pics/', anon);
+    const link = screen.getByRole('link', { name: 'Sign in' });
+    let prevented: boolean | undefined;
+    // The router listens on `document`; this runs after it, and stops jsdom's own navigation.
+    const onClick = (e: Event) => {
+      prevented = e.defaultPrevented;
+      e.preventDefault();
+    };
+    window.addEventListener('click', onClick);
+    link.click();
+    window.removeEventListener('click', onClick);
+    expect(prevented).toBe(false);
+    expect(location.pathname).toBe('/pics/');
+  });
+
+  it('shows the signed-in name as plain text, with the full name in the title', async () => {
+    const { container } = await renderAccount('/', { user: 'alice', signIn: null });
+    const who = container.querySelector('.who');
+    expect(who).not.toBeNull();
+    expect(who).toHaveAttribute('title', 'Signed in as alice');
+    expect(who).toHaveAttribute('aria-label', 'Signed in as alice');
+    expect(who).toHaveTextContent('alice');
+    expect(who?.querySelector('svg.i')).not.toBeNull();
+    expect(who?.closest('a, button')).toBeNull();
+    expect(screen.queryByRole('link', { name: 'Sign in' })).toBeNull();
+  });
+
+  it('shows neither with no users', async () => {
+    const { container } = await renderAccount('/', { user: null, signIn: null });
+    expect(screen.queryByRole('link', { name: 'Sign in' })).toBeNull();
+    expect(container.querySelector('.who')).toBeNull();
+  });
+
+  it('still renders in single-file mode', async () => {
+    setSingleForTest(true);
+    const file = { name: 'r.txt', path: '/r.txt', kind: 'text', mime: 'text/plain', size: 10, mtime: 0, isDir: false, isSymlink: false, hidden: false };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(JSON.stringify({ ...info, ...anon, can: ['read'], file }), { status: 200 })),
+    );
+    history.replaceState(null, '', '/r.txt?view');
+    syncRoute();
+    flush();
+    const { container } = render(() => <App />);
+    await vi.waitFor(() => expect(container.querySelector('[data-viewer-frame]')).not.toBeNull());
+    await new Promise((res) => setTimeout(res, 0));
+    flush();
+    expect(screen.getByRole('link', { name: 'Sign in' })).toHaveAttribute('href', '/__serv?login&next=%2Fr.txt%3Fview');
+  });
+});
+
 describe('header search trigger', () => {
   afterEach(() => resetSearch());
 

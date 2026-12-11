@@ -275,7 +275,6 @@ impl Write for ChannelWriter {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::path::Path;
 
     use futures_util::StreamExt;
@@ -285,11 +284,7 @@ mod tests {
     use crate::names::NameFilter;
 
     fn opts(dir: &Path, names: NameFilter) -> WalkOpts {
-        WalkOpts {
-            root: dir.canonicalize().unwrap(),
-            names: Arc::new(names),
-            follow_external_symlinks: false,
-        }
+        WalkOpts::unfiltered(dir.canonicalize().unwrap(), Arc::new(names), false)
     }
 
     fn dot_names(dotfiles: bool) -> NameFilter {
@@ -383,6 +378,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn keeps_modes_and_mtimes() {
+        use std::collections::BTreeMap;
         use std::os::unix::fs::PermissionsExt;
         use std::time::Duration;
 

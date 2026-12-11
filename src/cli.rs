@@ -20,7 +20,7 @@ use clap::error::ErrorKind;
 use clap::parser::ValueSource;
 use clap::{Arg, ArgAction, ArgMatches, Command, CommandFactory, FromArgMatches, Parser};
 
-use crate::access::{Scheme, User};
+use crate::access::{FileRule, Scheme, User};
 use crate::bind::BindAddr;
 use crate::config_file::{self, LoadError};
 use crate::names::Pattern;
@@ -228,6 +228,13 @@ pub struct Cli {
     #[arg(long, value_name = "DIR", env = "SERV_ALLOW_DELETE", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     pub allow_delete: Option<String>,
 
+    /// Let visitors who aren't signed in read, everywhere or only under `=DIR`. Needs at least one user.
+    ///
+    /// `DIR` is relative to the served folder, as in `--anonymous=pub`. Like --cors, the value
+    /// needs `=`, so `serv --anonymous pub` serves `pub` with anonymous reads everywhere.
+    #[arg(long, value_name = "DIR", env = "SERV_ANONYMOUS", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    pub anonymous: Option<String>,
+
     /// Serve the folder over read-only WebDAV at /dav/.
     #[arg(long, env = "SERV_WEBDAV")]
     pub webdav: bool,
@@ -275,6 +282,10 @@ pub struct Cli {
     /// The config file's `[[user]]` entries. Not a flag: [`config_file::File::apply`] fills it.
     #[arg(skip)]
     pub file_users: Vec<User>,
+
+    /// The config file's `[[access]]` rules. Not a flag: [`config_file::File::apply`] fills it.
+    #[arg(skip)]
+    pub file_access: Vec<FileRule>,
 
     /// True when the config file has `[[user]]`, `auth` or `password`, whether or not a flag
     /// overrode them. Not a flag: [`config_file::File::apply`] fills it.

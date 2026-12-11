@@ -263,6 +263,22 @@ export function IconAlert(props: IconProps) {
   );
 }
 
+export function IconLogin(props: IconProps) {
+  return (
+    <svg class={'i' + (props.class ? ' ' + props.class : '')} viewBox="0 0 24 24" aria-hidden="true">
+      <path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="m10 17l5-5l-5-5m5 5H3m12-9h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/>
+    </svg>
+  );
+}
+
+export function IconUser(props: IconProps) {
+  return (
+    <svg class={'i' + (props.class ? ' ' + props.class : '')} viewBox="0 0 24 24" aria-hidden="true">
+      <g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></g>
+    </svg>
+  );
+}
+
 export function GlyphAudio(props: IconProps) {
   return (
     <svg class={'glyph' + (props.class ? ' ' + props.class : '')} viewBox="0 0 32 32" aria-hidden="true">
@@ -400,6 +416,8 @@ export const icons = {
   trash: IconTrash,
   close: IconClose,
   alert: IconAlert,
+  'log-in': IconLogin,
+  user: IconUser,
 };
 export type IconName = keyof typeof icons;
 

@@ -5,6 +5,7 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use percent_encoding::percent_decode_str;
 
+use super::authz::Asker;
 use crate::search::{QueryError, SearchQuery};
 use crate::state::AppState;
 
@@ -38,7 +39,12 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
             _ => {}
         }
     }
-    match s.search.query(&s.root, &q).await {
+    let asker = Asker::of(&req);
+    match s
+        .search
+        .query_as(&s.root, &s.access, &asker.caller, &q)
+        .await
+    {
         Ok(body) => super::json_ok(&body),
         Err(e) => query_error(e),
     }

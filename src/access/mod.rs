@@ -7,10 +7,12 @@
 //!
 //! An [`Op`] is one thing a caller can do, and [`Ops`] is a set of them. [`Access`] says which
 //! operations a caller holds. It has a rule per folder, built from the `--write` and
-//! `--allow-*` flags, and the closest rule wins whole. Per-user rules come with #16: until then
-//! every user has the same rights.
+//! `--allow-*` flags or the config file's `[[access]]` rules, and the closest rule wins whole.
+//! A rule grants operations to `anyone`, to every signed-in user (`users`), and to users by name.
 
+mod filter;
 mod password;
+mod rules;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -20,7 +22,9 @@ use serde::{Serialize, Serializer};
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 use thiserror::Error;
 
+pub use filter::ReadFilter;
 pub use password::{Password, PasswordError, Presented, Scheme};
+pub use rules::FileRule;
 
 /// Names that stand for a group of callers in rules, so no user may take them.
 pub const RESERVED_NAMES: [&str; 2] = ["anyone", "users"];
@@ -157,22 +161,88 @@ impl Serialize for Ops {
     }
 }
 
-/// What the callers of one rule may do: a set of operations for each group.
+/// What the callers of one rule may do: a set of operations for each group, and for each
+/// user named in the rule.
 ///
-/// `anyone` applies to every caller and `users` only to signed-in ones. #16 adds per-name
-/// grants here, so `rule_for` and `ops` need no change when it lands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// `anyone` applies to every caller, `users` only to signed-in ones, and `names` to the user
+/// with that exact name.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Grants {
     pub anyone: Ops,
     pub users: Ops,
+    pub names: Vec<(String, Ops)>,
 }
 
 impl Grants {
+    /// Grants that give `ops` to everyone.
+    pub fn anyone(ops: Ops) -> Grants {
+        Grants {
+            anyone: ops,
+            ..Grants::default()
+        }
+    }
+
+    /// Grants that give `ops` to every signed-in user.
+    pub fn users(ops: Ops) -> Grants {
+        Grants {
+            users: ops,
+            ..Grants::default()
+        }
+    }
+
+    /// Grants that give `ops` to the user `name` only.
+    pub fn named(name: &str, ops: Ops) -> Grants {
+        Grants::default().with_named(name, ops)
+    }
+
+    /// These grants plus `ops` for the user `name`, merged with an entry already there.
+    pub fn with_named(mut self, name: &str, ops: Ops) -> Grants {
+        match self.names.iter_mut().find(|(n, _)| n == name) {
+            Some(entry) => entry.1 = entry.1.union(ops),
+            None => self.names.push((name.to_string(), ops)),
+        }
+        self
+    }
+
+    /// Everything granted by either set of grants, with `names` merged by name.
+    pub fn union(&self, other: &Grants) -> Grants {
+        let mut out = Grants {
+            anyone: self.anyone.union(other.anyone),
+            users: self.users.union(other.users),
+            names: self.names.clone(),
+        };
+        for (name, ops) in &other.names {
+            out = out.with_named(name, *ops);
+        }
+        out
+    }
+
+    /// Whether nothing is granted to anybody.
+    pub fn is_empty(&self) -> bool {
+        self.anyone.is_empty()
+            && self.users.is_empty()
+            && self.names.iter().all(|(_, ops)| ops.is_empty())
+    }
+
+    /// Whether any of the three kinds of grant holds a write operation.
+    pub fn any_write(&self) -> bool {
+        self.anyone.any_write()
+            || self.users.any_write()
+            || self.names.iter().any(|(_, ops)| ops.any_write())
+    }
+
     /// The operations `caller` holds under these grants.
     pub fn for_caller(&self, caller: &Caller) -> Ops {
         match caller {
             Caller::Anonymous => self.anyone,
-            Caller::User(_) => self.anyone.union(self.users),
+            Caller::User(name) => {
+                let own = self
+                    .names
+                    .iter()
+                    .filter(|(n, _)| n.as_str() == &**name)
+                    .fold(Ops::NONE, |all, (_, ops)| all.union(*ops));
+                self.anyone.union(self.users).union(own)
+            }
         }
     }
 }
@@ -235,8 +305,7 @@ pub fn parse_dir(dir: &str) -> Result<PathBuf, DirError> {
 /// What each caller may do, by folder.
 ///
 /// A rule per folder, always with one for the root. The closest rule above a path (or at it)
-/// wins whole: rules do not stack. Every check takes a root-relative path. Per-user rules
-/// come with #16.
+/// wins whole: rules do not stack. Every check takes a root-relative path.
 #[derive(Debug, Clone)]
 pub struct Access {
     /// Deepest folder first, so the first prefix match is the closest rule.
@@ -256,51 +325,65 @@ impl Access {
     pub fn from_flags(everywhere: Ops, folders: &[(PathBuf, Ops)], users: bool) -> Access {
         let group = |ops: Ops| {
             if users {
-                Grants {
-                    anyone: Ops::NONE,
-                    users: ops,
-                }
+                Grants::users(ops)
             } else {
-                Grants {
-                    anyone: ops,
-                    users: Ops::NONE,
-                }
+                Grants::anyone(ops)
             }
         };
-        let add = |g: Grants, ops: Ops| Grants {
-            anyone: g.anyone.union(group(ops).anyone),
-            users: g.users.union(group(ops).users),
-        };
+        let folders: Vec<(PathBuf, Grants)> = folders
+            .iter()
+            .map(|(folder, ops)| (folder.clone(), group(*ops)))
+            .collect();
+        Access::from_flag_grants(group(Ops::READ.union(everywhere)), &folders)
+    }
 
-        let mut root_ops = Ops::READ.union(everywhere);
-        let mut merged: Vec<(PathBuf, Ops)> = Vec::new();
-        for (folder, ops) in folders {
+    /// Builds the rules from flag grants. `root` is what the root rule starts with. `folders`
+    /// holds what each `=DIR` flag grants, with canonical root-relative paths; the same folder
+    /// twice merges, and the empty path merges into the root rule.
+    ///
+    /// Each folder gets a rule, shallowest first, that starts as a copy of the closest rule
+    /// above it and adds its own grants.
+    pub fn from_flag_grants(root: Grants, folders: &[(PathBuf, Grants)]) -> Access {
+        let mut root = root;
+        let mut merged: Vec<(PathBuf, Grants)> = Vec::new();
+        for (folder, grants) in folders {
             if folder.as_os_str().is_empty() {
-                root_ops = root_ops.union(*ops);
+                root = root.union(grants);
             } else if let Some(entry) = merged.iter_mut().find(|(f, _)| f == folder) {
-                entry.1 = entry.1.union(*ops);
+                entry.1 = entry.1.union(grants);
             } else {
-                merged.push((folder.clone(), *ops));
+                merged.push((folder.clone(), grants.clone()));
             }
         }
         merged.sort_by_key(|(f, _)| f.components().count());
 
         let mut rules = vec![Rule {
             folder: PathBuf::new(),
-            grants: group(root_ops),
+            grants: root,
         }];
-        for (folder, ops) in merged {
+        for (folder, grants) in merged {
             let parent = rules
                 .iter()
                 .filter(|r| folder.starts_with(&r.folder))
                 .max_by_key(|r| r.folder.components().count())
-                .map(|r| r.grants)
+                .map(|r| r.grants.clone())
                 .unwrap_or_default();
             rules.push(Rule {
-                grants: add(parent, ops),
+                grants: parent.union(&grants),
                 folder,
             });
         }
+        rules.sort_by_key(|r| std::cmp::Reverse(r.folder.components().count()));
+        Access { rules }
+    }
+
+    /// Builds the table from whole rules (the config file's `[[access]]`). Nothing is copied
+    /// from a rule above. The caller guarantees one rule has the empty folder (the root).
+    pub fn from_rules(mut rules: Vec<Rule>) -> Access {
+        debug_assert!(
+            rules.iter().any(|r| r.folder.as_os_str().is_empty()),
+            "a rule table needs a rule for the root"
+        );
         rules.sort_by_key(|r| std::cmp::Reverse(r.folder.components().count()));
         Access { rules }
     }
@@ -345,16 +428,88 @@ impl Access {
         self.rules.iter().any(|r| r.folder.starts_with(path))
     }
 
-    /// Whether some rule grants a write operation to anyone (guard 1 counts any group).
+    /// Whether some rule grants a write operation to anyone, to users or to a named user
+    /// (guard 1 counts every kind of grant).
     pub fn any_write(&self) -> bool {
-        self.rules
-            .iter()
-            .any(|r| r.grants.anyone.union(r.grants.users).any_write())
+        self.rules.iter().any(|r| r.grants.any_write())
     }
 
     /// Whether a caller who isn't signed in holds a write operation in some rule.
     pub fn open_write(&self) -> bool {
         self.rules.iter().any(|r| r.grants.anyone.any_write())
+    }
+
+    /// Whether some rule grants anyone (a caller who isn't signed in) something.
+    pub fn open_to_anyone(&self) -> bool {
+        self.rules.iter().any(|r| !r.grants.anyone.is_empty())
+    }
+
+    /// What `caller` may read, as a value that answers per path without allocating.
+    pub fn read_filter(&self, caller: &Caller) -> ReadFilter {
+        ReadFilter::new(self.rules.iter().map(|r| {
+            (
+                r.folder.clone(),
+                r.grants.for_caller(caller).contains(Op::Read),
+            )
+        }))
+    }
+
+    /// Whether nobody can tell an anonymous caller from a signed-in one by their rights, and no
+    /// signed-in user differs from another: no rule names a user, and either every rule has an
+    /// empty `anyone` (the gate is closed to anonymous callers) or in every rule `users` adds
+    /// nothing to `anyone`. A mix of the two (one rule with only `users`, another with
+    /// `anyone`) is not uniform: the two groups differ between those rules.
+    pub fn uniform_rights(&self) -> bool {
+        self.rules.iter().all(|r| r.grants.names.is_empty())
+            && (self.rules.iter().all(|r| r.grants.anyone.is_empty())
+                || self
+                    .rules
+                    .iter()
+                    .all(|r| r.grants.users.union(r.grants.anyone) == r.grants.anyone))
+    }
+
+    /// The kinds of caller the table can tell apart: an anonymous one, a signed-in one no rule
+    /// names, and each user a rule names.
+    fn caller_kinds(&self) -> Vec<Caller> {
+        let mut kinds = vec![Caller::Anonymous, Caller::User("".into())];
+        for (name, _) in self.rules.iter().flat_map(|r| &r.grants.names) {
+            if !kinds.iter().any(|k| k.name() == Some(name)) {
+                kinds.push(Caller::User(name.as_str().into()));
+            }
+        }
+        kinds
+    }
+
+    /// Whether raw files at `path` (root-relative) are sent with `Content-Security-Policy:
+    /// sandbox`: a page planted there would run with the credentials of whoever opens it. It
+    /// is true when some caller who can upload at `path` holds fewer than all five operations
+    /// there, or holds fewer, in some rule, than a caller who can read at `path` and so could
+    /// open the page (holding everything here gains nothing when the viewer holds more
+    /// elsewhere). With uniform rights nobody could gain by planting a page, so it is false.
+    pub fn sandboxed(&self, path: &Path) -> bool {
+        if self.uniform_rights() {
+            return false;
+        }
+        let kinds = self.caller_kinds();
+        let uploaders = kinds.iter().filter(|c| self.can(c, path, Op::Upload));
+        let viewers = kinds
+            .iter()
+            .filter(|c| self.can(c, path, Op::Read))
+            .collect::<Vec<_>>();
+        uploaders.into_iter().any(|u| {
+            self.ops(u, path) != Ops::ALL
+                || viewers.iter().any(|v| {
+                    self.rules.iter().any(|r| {
+                        let held = r.grants.for_caller(u);
+                        r.grants.for_caller(v).union(held) != held
+                    })
+                })
+        })
+    }
+
+    /// How many rules there are, the root's included.
+    pub fn rule_count(&self) -> usize {
+        self.rules.len()
     }
 
     /// The rules, shallowest first.

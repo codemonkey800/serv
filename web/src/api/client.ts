@@ -41,10 +41,16 @@ function zipQuery(path: string, prefix?: string): string {
   return '?' + parts.join('&');
 }
 
+/**
+ * Marks a request as coming from the UI. The server then answers a refusal with a plain 401, so
+ * the browser doesn't open its own login dialog. Add it to every `fetch` the UI makes.
+ */
+export const UI_HEADERS = { 'X-Serv-UI': '1' } as const;
+
 async function send(url: string, init: RequestInit): Promise<Response> {
   let res: Response;
   try {
-    res = await fetch(url, init);
+    res = await fetch(url, { ...init, headers: { ...UI_HEADERS, ...(init.headers as Record<string, string> | undefined) } });
   } catch (e) {
     if (isAbort(e)) throw e;
     throw new ApiError('network', e instanceof Error ? e.message : 'network error', 0);

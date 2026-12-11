@@ -45,6 +45,7 @@ serv turns a folder, or a single file, into a web app. Point it at one and you g
 - **Fuzzy search.** Press `/` to search the folder you're in, or everything under the root.
 - **Share one file.** `serv report.pdf` serves that file, with its viewer one `?view` away, and nothing else in its folder.
 - **Write mode.** Uploads, new folders, rename, move and delete with one flag, or one switch each, which can be limited to one folder. Guarded by safety checks. An upload whose name is taken can keep both files. On a phone, Upload can take a photo or record a video straight into the folder.
+- **Per-folder permissions.** Let anyone look and only signed-in users change things, or give each person a folder.
 - **Read-only WebDAV.** `--webdav` mounts the folder in Finder, Windows, rclone or davfs2.
 - **Ready for a server.** A TOML config file, a hardened systemd unit in the Linux packages, a health check endpoint, and `--path-prefix /files` or a Unix socket to run behind a reverse proxy.
 - **A complete static server, too.** IPv4 and IPv6 out of the box, SPA mode, proxy fallback, live reload, compression, CORS, HTTPS, multiple logins with hashed passwords, and `--hide` to keep names like `*.key` or `node_modules` out of sight.
@@ -70,11 +71,11 @@ There are plenty of good file servers. serv is for when you want to *look at* wh
 | Precompressed `.gz`/`.br` files | ✅ | — | — | — |
 | QR code for your phone | ✅ | ✅ | — | — |
 | WebDAV | Read-only | Read-only | ✅ | — |
-| Multiple users or per-path permissions | Multiple users | Multiple users | ✅ | — |
+| Multiple users or per-path permissions | ✅ | Multiple users | ✅ | — |
 | Limit writes to a folder | ✅ | Uploads only | ✅ | — |
 | Hashed passwords | SHA-256 or SHA-512 | SHA-256 or SHA-512 | SHA-512 crypt | — |
 
-Need read-write WebDAV or per-user permissions? dufs is a better fit. Need only a quick listing with nothing to install? `python -m http.server` is already on most machines. Comparison checked against miniserve 0.35.0, dufs 0.47.0 and Python 3.15, in December 2026.
+Need read-write WebDAV? dufs is a better fit. Need only a quick listing with nothing to install? `python -m http.server` is already on most machines. Comparison checked against miniserve 0.35.0, dufs 0.47.0 and Python 3.15, in December 2026.
 
 ## Install
 
@@ -280,7 +281,7 @@ Write mode is built to be safe by default:
 - **Root only.** Every write path is checked, so nothing lands outside the served folder. Writes never follow symlinks.
 - **Atomic uploads.** Uploads stream to a temp file and move into place only when complete.
 - **Cross-site protection.** Write requests need an `X-Serv-Write: 1` header, which a form or link on another site can't send. When the browser sends `Origin`, it must match the host.
-- **DNS rebinding protection.** Without auth, writes only work through an IP address, `localhost` or `*.localhost`.
+- **DNS rebinding protection.** For a request that isn't signed in, writes only work through an IP address, `localhost` or `*.localhost`.
 - **Auth on the network.** `--write` or any `--allow-*` flag on a non-loopback address won't start without a login: `--auth`, or `--username` and `--password`. The default addresses are every interface over IPv4 and IPv6 (`0.0.0.0` and `::`), so either add auth or bind with `-a 127.0.0.1`. A Unix socket counts as local, like loopback. `--unsafe-open-write` skips this check. Use it only on a network you trust.
 - **No silent overwrites.** Rename and move check that the name is free just before they rename, and never replace an existing name unless another request takes the name in that instant. Uploads ask before they overwrite, and can keep both files under a numbered name such as `photo (1).jpg`.
 - **Size limits.** `--max-upload` caps the size of each upload.
@@ -291,7 +292,7 @@ Write mode is built to be safe by default:
 
 ### Logins
 
-Basic auth protects every route, including the API and WebDAV, except the [health check](#health-check). Add one login per person:
+Basic auth protects every route, including the API and WebDAV, except the [health check](#health-check). With [`--anonymous`](#permissions) or an `[[access]]` rule that gives `anyone` something, visitors who aren't signed in can reach what the rules allow, and a wrong password is still a 401. Add one login per person:
 
 ```sh
 serv --auth alice:pw1 --auth bob:pw2 ~/share
@@ -310,7 +311,7 @@ serv --auth alice:sha256:<hex> ~/share
 - **`[[user]]` entries** in a [config file](#config-file) add more users. They combine with the flags.
 - **Hashed passwords.** Anywhere a password is accepted, you can give its SHA-256 or SHA-512 hash instead, as `sha256:<hex>` or `sha512:<hex>`, so the password itself stays out of the shell history, the process list and the config file. It works in `--auth`, `SERV_AUTH`, `--password`, `SERV_PASSWORD`, the `auth` and `password` config keys and `[[user]]` entries. The hex can be upper or lower case, and so can the scheme name. `serv --hash-password` makes one: it asks for the password twice without showing it, then prints `sha256:<hex>`. `--hash-password=sha512` prints a SHA-512 hash. The scheme name is case-insensitive. When stdin is not a terminal, serv reads it to its end instead, which is how you script it. Nothing is hidden then, and the input is one line (one trailing newline is allowed). An empty password, a second line or input that isn't UTF-8 is an error. So is a control character, such as a tab, in either mode. `--hash-password` ignores the `SERV_*` variables. To hash by hand, use `printf %s 'pw' | sha256sum | cut -d' ' -f1` (or `sha512sum`) and put `sha256:` (or `sha512:`) in front. Use `printf`, not `echo`: `echo` adds a newline, and the hash of `pw\n` is a different hash.
 - **A password that starts with `sha256:` or `sha512:` is always a hash.** If what follows isn't exactly 64 (or 128) hex characters, serv refuses to start rather than treat the text as a password. This is a change: such a password used to work as plain text. If your real password starts that way, give its hash instead. A hash can stand for any password.
-- **Same rights for everyone.** Every user can do what any other can. There are no per-user permissions yet. A write switch can be limited to a folder with `--allow-upload=DIR`, and the limit holds for every user.
+- **Same rights for everyone, unless you set rules.** By default every user can do what any other can, and a write switch limited to a folder with `--allow-upload=DIR` holds for every user. To give people different rights, see [Permissions](#permissions).
 - **Username rules.** A name can't be empty, can't contain `:` or control characters (a newline, say), can't be `anyone` or `users`, can't be `sha256` or `sha512` in any case (so `--auth sha256:<hex>` with the `USER:` part left out is refused, not read as the user `sha256`), and can only be defined once. Reserved names are case-sensitive, so `Anyone` is allowed. serv checks them at startup and exits with an error that names the user, never the password.
 - **Reserved names.** `--username anyone` and `--username users` used to work. They now stop serv, because later releases use those names for groups of callers.
 - **Without a login.** When no user is defined, serv ignores the `Authorization` header.
@@ -321,6 +322,89 @@ serv --auth alice:sha256:<hex> ~/share
 [Tue Dec 01 2026 18:00:00 GMT+0000] 10.0.0.2 alice "GET /a.txt" "curl/8"
 [Tue Dec 01 2026 18:00:01 GMT+0000] 10.0.0.2 "GET /a.txt" "curl/8"
 ```
+
+### Permissions
+
+Use `--anonymous` to let anyone look while only signed-in users change things:
+
+```sh
+serv --auth me:pw --write --anonymous ~/share
+```
+
+Visitors who aren't signed in can browse and read everywhere. `me` can also upload, create, rename, move and delete. To open only one folder to visitors, give it with `=`: `--anonymous=pub` makes `/pub` public and keeps the rest behind the login. The folder is relative to the served folder, and the value needs the `=`, because `--anonymous pub` serves `pub`. `--anonymous` needs at least one user, and takes one folder.
+
+- **Sign in.** The header shows a **Sign in** link when you aren't signed in, and your name when you are. The link goes to `/__serv?login&next=/path`: the browser asks for a login, then lands on `next`. There is no sign-out: serv keeps no session, and the browser decides how long it remembers the login. Scripts and curl just send `-u me:pw` with any request. `/__serv?login` answers 404 when no user is defined.
+- **What a visitor gets.** A visitor holds only what a rule grants `anyone`. `--anonymous` grants `read`. Without it, the login is needed for every route, as before.
+
+#### Rules in the config file
+
+For more than one folder, or more than one kind of person, write `[[access]]` rules in a [config file](#config-file). Each rule is a folder and a table of grants:
+
+```toml
+[[user]]
+name = "alice"
+password = "sha256:..."
+
+[[user]]
+name = "bob"
+password = "sha256:..."
+
+# Everyone can browse. Alice runs the place.
+[[access]]
+path = "/"
+allow = { anyone = "read", alice = "all" }
+
+# Each person's own folder. Nobody else gets in, visitors included.
+[[access]]
+path = "/people/bob"
+allow = { bob = "all", alice = "all" }
+
+# A blind drop box: anyone can add files through the API, only Alice sees them.
+[[access]]
+path = "/drop"
+allow = { anyone = "upload", alice = "all" }
+```
+
+| Part | What it is |
+| ---- | ---------- |
+| `path` | A folder, relative to the served folder. It must exist, and neither it nor any folder on the way can be a symlink |
+| Operations | `read`, `upload`, `mkdir`, `rename`, `delete`. `write` is the last four, and `all` is all five |
+| A grant | One operation, or a list of them: `alice = ["read", "upload"]` |
+| `anyone` | Everyone, including visitors who aren't signed in |
+| `users` | Everyone who is signed in |
+| A user's name | That one user. It must be defined, or serv refuses to start |
+
+- **The closest rule wins, whole.** A request is judged by the rule with the longest matching folder, and only that rule. A deeper rule doesn't add to the one above it, it replaces it. So name your admin in every rule: a rule that leaves `alice` out locks her out.
+- **There is always a rule for `/`.** When the file has none, the flags build it: the default group gets `read`, `--write` and the `--allow-*` switches add their operations, and `--anonymous` adds `anyone = read`. A flag aimed at `/` and a `/` rule in the file is an error, and so is any flag with `=DIR` next to rules. Write that rule in the file.
+- **Global flags still cap rules.** `--hide`, `--no-dotfiles`, `-d false` and `--follow-external-symlinks` apply on top.
+- **Mistakes stop serv.** A missing or symlinked folder, an undefined user, two rules on one folder, and a setup nobody could get into (no user, and no rule that gives `anyone` anything) are all startup errors. The banner prints the rule table.
+
+#### What a caller without `read` sees
+
+- **Left out.** A folder the caller can't read is missing from listings (the browser, `?raw`, `?simple` and WebDAV), search, folder sizes, folder downloads (zip, tar and tar.gz) and live reload. A symlink is judged at its target.
+- **Refused when asked for directly.** The answer is 401 for a visitor when a login exists, and 403 for a signed-in user, with a message like `read is not allowed at /private/s.txt`. It is never a 404, so a browser still prompts on a link someone shared. A file that doesn't exist in such a folder is refused the same way, so the answer reveals nothing.
+- **Search.** Search never fails for its folder. It just returns no results for what the caller can't read.
+- **Checked twice.** `read` is checked on the path as asked and on the real location, so a symlink from a public folder into a private one doesn't open it.
+- **Caches.** With `-c`, a signed-in response gets `Cache-Control: private`, so a shared cache doesn't hand it to a visitor.
+
+#### Drop box
+
+Give `anyone` `upload` and nothing else, and visitors can put files in a folder without seeing what is there (`/drop` above). Three limits apply:
+
+- **API only.** The folder page and the listing need `read`, so a visitor who opens `/drop/` gets a 401. Upload with `fs/upload`.
+- **Off loopback, it needs `--unsafe-open-write`.** A rule that gives `anyone` a write operation counts as an open write, so on the default addresses serv refuses to start without it.
+- **An IP address or `localhost` in the URL.** Writes that aren't signed in are refused for any other host name, whatever the rule says.
+
+A name that is taken answers 409, so a visitor can learn that a name exists. With `onConflict=rename` the answer is a numbered name, which tells them the same.
+
+#### Other things to know
+
+- **Folders with a rule can't be renamed, moved or deleted.** That includes a folder that holds one, because the change would move the folder a rule covers. A rule's folder and every folder above it are pinned.
+- **Uploaded pages are sandboxed where a limited caller can upload.** In a folder where some caller holds `upload` without holding everything (or while someone who can open the page holds more somewhere else), raw files that can run script as a page (HTML, SVG and the like) are sent with `Content-Security-Policy: sandbox`. Scripts in those pages don't run, which includes the live-reload script. Images, audio, video, fonts and PDF are left alone, and so is a setup where every caller has the same rights, such as `--allow-upload` with no users. This keeps a planted page from acting with a signed-in visitor's login.
+- **WebDAV always asks for a login once a user is defined.** Clients mounting `/dav/` don't send credentials unasked, so an anonymous request under `/dav/` gets a 401 with a challenge, even when `anyone` can read. After signing in, a rule's `read` decides what a client lists and reads.
+- **Not covered.** Rules decide who may do what through serv. Hard links and the targets of `--follow-external-symlinks` links aren't checked.
+
+The full design, with the reasons for each choice, is in [`docs/access-control.md`](docs/access-control.md). Routes and error codes are in [`docs/api.md`](docs/api.md).
 
 ### Random route
 
@@ -461,6 +545,7 @@ Everything else in the folder is a 404, whichever way it's asked for: raw paths,
 | Flag | With a file |
 | ---- | ----------- |
 | `--write`, `--allow-upload`, `--allow-mkdir`, `--allow-rename`, `--allow-delete`, with or without `=DIR` | serv refuses to start. An upload would add files to the folder, and renaming, moving or deleting the file would end the share |
+| `--anonymous=DIR`, an `[[access]]` rule for any folder but `/`, and a rule that grants a write operation | serv refuses to start. There is no folder to scope to, and writes are refused already. A bare `--anonymous` works |
 | `--webdav` | serv refuses to start, because a WebDAV mount is a folder |
 | `--spa` | serv refuses to start, because there is no other file to fall back to |
 | `-d`, `-i` | No effect. There are no listings or folders |
@@ -527,6 +612,7 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `--allow-mkdir[=DIR]`             | Allow new folders, including the ones an upload creates, everywhere or only under `DIR` | `SERV_ALLOW_MKDIR` |
 | `--allow-rename[=DIR]`            | Allow renaming and moving files and folders, everywhere or only under `DIR` (a move needs it in both folders) | `SERV_ALLOW_RENAME` |
 | `--allow-delete[=DIR]`            | Allow deleting files and folders, everywhere or only under `DIR` | `SERV_ALLOW_DELETE` |
+| `--anonymous[=DIR]`               | Let visitors who aren't signed in read, everywhere or only under `DIR`. Needs at least one user | `SERV_ANONYMOUS` |
 | `--webdav`                        | Serve the folder over read-only WebDAV at `/dav/` | `SERV_WEBDAV` |
 | `--path-prefix <PREFIX>`          | Serve everything under this URL prefix, like `/files` | `SERV_PATH_PREFIX` |
 | `--random-route`                  | Serve everything under a [random URL path](#random-route) that is new on every start | `SERV_RANDOM_ROUTE` |
@@ -561,7 +647,7 @@ Every flag except `-v`, `-h` and `--hash-password` also reads a variable. The na
 
 - **Booleans.** `true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off`, `y`, `n`, `t` and `f`, in any case. Anything else stops serv with an error. For an `--allow-*` switch, a value like `yes` or `1` is the boolean, so a folder with such a name is written `./yes`; serv stops at startup if the folder exists and the plain word was used.
 - **Empty is unset.** `SERV_PORT=` is the same as no variable at all. The one exception is `SERV_USERNAME`, `SERV_PASSWORD` and `SERV_AUTH`: when one is set but empty (and its flag isn't given), serv stops with an error instead of starting without auth. Unset it or give it a value.
-- **Precedence.** A flag beats its variable, a variable beats the [config file](#config-file), and the file beats the default. The exception is a switch: one turned on by its variable can't be turned off from the command line, because `--write=false` is rejected. Unset the variable instead. Optional-value flags (which now include the four `--allow-*` switches), `-d` and `-i` can be turned off with `=false`, so `--allow-upload=false` turns off a variable's `SERV_ALLOW_UPLOAD=inbox`.
+- **Precedence.** A flag beats its variable, a variable beats the [config file](#config-file), and the file beats the default. The exception is a switch: one turned on by its variable can't be turned off from the command line, because `--write=false` is rejected. Unset the variable instead. Optional-value flags (which now include the four `--allow-*` switches and `--anonymous`), `-d` and `-i` can be turned off with `=false`, so `--allow-upload=false` turns off a variable's `SERV_ALLOW_UPLOAD=inbox`.
 - **Kubernetes and Docker links.** `SERV_PORT` collides with the variables Kubernetes and Docker links inject for a service. A Service named `serv` sets `SERV_PORT=tcp://10.0.0.1:80`, which isn't a port. Name the Service something other than `serv`, or set `enableServiceLinks: false` on the pod.
 - **Optional values and `=`.** The boolean rule holds on the command line too, so `--spa=true` is the same as a bare `--spa`.
 - **Help.** `serv --help` lists the variable of every flag as `[env: SERV_…]`. It never prints their values.
@@ -597,7 +683,7 @@ The key is the flag's name without the dashes in front, so `--no-dotfiles` is `n
 | ---- | ---------- | ------- |
 | Switch, `show-dir`, `index` | A boolean | `write = true` |
 | `port`, `cache` | An integer | `port = 3000` |
-| Optional value (`cors`, `open`, `spa`, `robots`, `allow-upload`, `allow-mkdir`, `allow-rename`, `allow-delete`) | A boolean, or a string. `true` is the bare flag | `spa = "app.html"`, `allow-upload = "inbox"` |
+| Optional value (`cors`, `open`, `spa`, `robots`, `allow-upload`, `allow-mkdir`, `allow-rename`, `allow-delete`, `anonymous`) | A boolean, or a string. `true` is the bare flag | `spa = "app.html"`, `allow-upload = "inbox"` |
 | `max-upload` | An integer (bytes), or a string | `max-upload = "500M"` |
 | Everything else | A string | `path-prefix = "/files"` |
 | `address`, `hide` | A string, or a list of strings | `address = ["127.0.0.1", "::1"]`, `hide = ["*.log", "node_modules"]` |
@@ -609,9 +695,9 @@ The key is the flag's name without the dashes in front, so `--no-dotfiles` is `n
 - **Relative paths** in the file (`path`, `cert`, `key`, `mimetypes`, `cache-dir`) are relative to the file's folder, not to where you start serv. `~` isn't expanded. The folder in `allow-upload = "inbox"` and its three siblings is the exception: it is relative to the served folder, as `--allow-upload=inbox` is.
 - **Mistakes stop serv.** An unknown key, a wrong type or a syntax error is an error with the file, line and column. It never prints the line itself or a password.
 - **`upload-mode` is a string.** Write `upload-mode = "644"`. A bare number is refused, because TOML reads it as decimal.
-- **Put top-level keys before the first `[[user]]`.** TOML reads a key after a `[[user]]` header as part of that user, so serv refuses it.
+- **Put top-level keys before the first `[[user]]` or `[[access]]`.** TOML reads a key after either header as part of that table, so serv refuses it.
 - **Passwords can be hashes.** A `password` or `auth` value can be a `sha256:` or `sha512:` [hash](#logins), as `bob` is above. Hashed or not, treat the file as a secret: keep it out of version control and out of the served folder. serv refuses to start when a file with `[[user]]`, `auth` or `password` is inside the folder it serves, even if a flag overrides those keys. Move the file out, or give the passwords with `SERV_AUTH`. A file without passwords can sit in the folder, but it is served like any other file, so `/serv.toml` is downloadable.
-- **Access rules** (`[[access]]`) aren't supported yet. `access` is an unknown key. See [access control](docs/access-control.md#config-file).
+- **Access rules** go in `[[access]]` tables: a `path` and an `allow` table of grants, such as `allow = { anyone = "read", alice = "all" }`. `path` is relative to the served folder, like the `DIR` in `--allow-upload=DIR`. They only work in a config file, and the flags `--allow-*=DIR` and `--anonymous=DIR` can't be combined with them. See [Permissions](#permissions).
 
 </details>
 
@@ -791,7 +877,8 @@ serv is built for your own machine and your local network. Keep these in mind be
 
 - **It listens on every interface by default.** The default addresses are `0.0.0.0` and `::`, every interface over IPv4 and IPv6, so anyone on your network can browse the folder. A machine with a global IPv6 address and no inbound IPv6 firewall may also be reachable from the internet. `-a 0.0.0.0` gives IPv4 only; `-a 127.0.0.1` keeps it local.
 - **It isn't hardened for the public internet.** If you expose it, put it behind a reverse proxy with TLS and turn on basic auth. To serve it at a subpath, see [Behind a reverse proxy](#behind-a-reverse-proxy).
-- **Every login has the same rights.** You can add several users, but there are no per-user permissions yet. A write switch can be limited to a folder (`--allow-upload=inbox`), and that limit applies to every login.
+- **Logins have the same rights unless you set rules.** By default every login can do what any other can. [`[[access]]` rules](#permissions) give each user, or `anyone`, their own rights per folder.
+- **Rules cover serv, not the disk.** They decide who may do what through serv. Hard links, and the targets of symlinks that `--follow-external-symlinks` lets out of the root, are not checked.
 - **A password given as a flag is visible in the process list.** `--auth` and `--password` show up in `ps` for anyone on the machine. Prefer `SERV_AUTH` or `SERV_PASSWORD` where you can, or give a [hash](#logins) instead of the password.
 - **A hash keeps the password out of sight, not out of reach.** With `sha256:` or `sha512:` in place of a password, the password itself never lands in `ps`, the shell history or a config file, and the hash can't be used to sign in. But the hash is unsalted and fast, so someone who gets it can guess a short or common password from it offline. Use a long random password. Basic auth over plain HTTP still sends the password itself.
 - **Write mode can delete files for good.** There is no trash or undo. See [Write mode](#write-mode) for the safety checks.
