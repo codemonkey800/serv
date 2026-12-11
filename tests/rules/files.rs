@@ -1,6 +1,7 @@
 //! Raw files: the read check on files and folder pages, files opened in place of the one asked
 //! for (`index.html`, `-e`, `-g`), and `Cache-Control: private`.
 
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 
 use reqwest::StatusCode;
@@ -134,6 +135,7 @@ async fn a_missing_file_in_a_closed_folder_is_refused_not_missing() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_link_into_a_closed_folder_is_refused_by_its_real_location() {
     let srv = standard(|_| {}).await;
@@ -161,6 +163,7 @@ async fn a_link_into_a_closed_folder_is_refused_by_its_real_location() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn an_index_html_the_caller_may_not_read_is_not_served() {
     let srv = standard(|c| c.index = true).await;
@@ -194,6 +197,7 @@ async fn an_index_html_the_caller_may_not_read_is_not_served() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn the_default_extension_file_is_checked_too() {
     let srv = standard(|c| c.ext = "html".into()).await;
@@ -216,6 +220,7 @@ async fn the_default_extension_file_is_checked_too() {
     assert_eq!(res.text().await.unwrap(), "<p>secret</p>");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_precompressed_sibling_the_caller_may_not_read_is_skipped() {
     let srv = standard(|c| c.gzip = true).await;

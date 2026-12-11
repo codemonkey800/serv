@@ -289,6 +289,7 @@ pub fn add_sandbox(headers: &mut HeaderMap) {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
     use axum::http::Request as HttpRequest;
@@ -456,6 +457,7 @@ mod tests {
         assert!(matches!(r, Err(ReadError::Denied(_))));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_link_into_a_closed_folder_is_refused() {
         let tmp = tree();
@@ -487,6 +489,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_missing_name_under_a_closed_link_is_refused_not_missing() {
         let tmp = tree();
@@ -519,6 +522,7 @@ mod tests {
         assert!(matches!(r, Err(ReadError::Path(PathError::BadRequest))));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn resolve_quiet_hides_what_is_refused_or_missing() {
         let tmp = tree();

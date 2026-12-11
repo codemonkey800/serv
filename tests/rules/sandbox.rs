@@ -121,6 +121,7 @@ async fn the_header_is_on_every_status_of_the_file() {
     assert_eq!(sandbox(&hash), None);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_link_into_the_drop_box_is_judged_at_its_real_location() {
     let srv = tree().await;

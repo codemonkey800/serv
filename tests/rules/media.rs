@@ -2,6 +2,7 @@
 //! on its `path`, and sidecar subtitles are judged at their own real location.
 
 use std::io::{Cursor, Write};
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
@@ -144,6 +145,7 @@ async fn a_missing_path_in_a_closed_folder_is_refused_not_missing() {
     assert_eq!(res.status(), 404);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_link_into_a_closed_folder_is_refused_on_every_route() {
     let srv = tree().await;
@@ -179,6 +181,7 @@ async fn tracks(srv: &TestServer, who: Option<(&str, &str)>) -> Vec<String> {
     paths
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_sidecar_that_is_a_link_into_a_closed_folder_is_not_listed() {
     let srv = standard(|_| {}).await;

@@ -2,6 +2,7 @@
 //! folder it can't read (links, missing names, `..`, case, a path prefix, a single file,
 //! `--follow-external-symlinks`, wrong credentials, a cache shared between callers).
 
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 
 use base64::Engine;
@@ -157,12 +158,15 @@ async fn tree(f: impl FnOnce(&mut serv::config::Config)) -> TestServer {
     }
     srv.write("private/sub/deep.txt", b"deep");
     // A link to a folder, and one link per kind of file.
-    symlink("../private", srv.path("pub/dlink")).unwrap();
-    symlink("../private/s.txt", srv.path("pub/l.txt")).unwrap();
-    symlink("../private/pic.png", srv.path("pub/l.png")).unwrap();
-    symlink("../private/v.mp4", srv.path("pub/l.mp4")).unwrap();
-    symlink("../private/v.en.srt", srv.path("pub/l.srt")).unwrap();
-    symlink("../private/z.zip", srv.path("pub/l.zip")).unwrap();
+    #[cfg(unix)]
+    {
+        symlink("../private", srv.path("pub/dlink")).unwrap();
+        symlink("../private/s.txt", srv.path("pub/l.txt")).unwrap();
+        symlink("../private/pic.png", srv.path("pub/l.png")).unwrap();
+        symlink("../private/v.mp4", srv.path("pub/l.mp4")).unwrap();
+        symlink("../private/v.en.srt", srv.path("pub/l.srt")).unwrap();
+        symlink("../private/z.zip", srv.path("pub/l.zip")).unwrap();
+    }
     srv
 }
 
@@ -187,6 +191,7 @@ async fn refused_for_all_but_alice(srv: &TestServer, probes: &[Probe], what: &st
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_link_to_a_file_in_a_private_folder_is_refused_on_every_route() {
     let srv = tree(|_| {}).await;
@@ -200,6 +205,7 @@ async fn a_link_to_a_file_in_a_private_folder_is_refused_on_every_route() {
     refused_for_all_but_alice(&srv, &probes, "file link").await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_link_to_a_private_folder_is_refused_on_every_route() {
     let srv = tree(|_| {}).await;
@@ -215,6 +221,7 @@ async fn a_link_to_a_private_folder_is_refused_on_every_route() {
     refused_for_all_but_alice(&srv, &probes, "folder link").await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn nothing_below_a_link_to_a_private_folder_is_listed_found_sized_or_archived() {
     let srv = tree(|_| {}).await;
@@ -270,6 +277,7 @@ async fn nothing_below_a_link_to_a_private_folder_is_listed_found_sized_or_archi
     assert_eq!(size(None).await["files"], size(Some(ALICE)).await["files"]);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_folder_download_leaves_out_what_a_link_points_at() {
     let srv = tree(|_| {}).await;
@@ -311,6 +319,7 @@ const MISSING_NAMES: [(&str, &str); 6] = [
     ("gone", "sub"),
 ];
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_missing_path_below_a_link_into_a_private_folder_is_refused_not_404() {
     let srv = tree(|_| {}).await;
@@ -522,6 +531,7 @@ async fn a_single_file_with_auth_alone_is_401() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_link_out_of_the_root_follows_the_rule_of_the_folder_holding_it() {
     let outside = tempfile::tempdir().unwrap();

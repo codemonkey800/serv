@@ -1,6 +1,7 @@
 //! Search and folder sizes: each caller gets only what they can read, and the scope is never
 //! looked up on disk when it can't be read.
 
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::time::Duration;
 
@@ -82,6 +83,7 @@ async fn a_closed_folder_is_not_a_hit() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_link_hit_is_judged_at_its_target() {
     let srv = standard(|_| {}).await;
@@ -185,6 +187,7 @@ async fn the_size_of_a_closed_folder_is_refused() {
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_missing_scope_below_a_link_into_a_closed_folder_is_not_a_404() {
     let srv = standard(|_| {}).await;
@@ -215,6 +218,7 @@ async fn a_missing_scope_below_a_link_into_a_closed_folder_is_not_a_404() {
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn the_size_of_a_folder_outside_the_root_counts_its_subfolders() {
     let outside = tempfile::tempdir().unwrap();

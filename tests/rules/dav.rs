@@ -1,6 +1,7 @@
 //! WebDAV under rules: the read check on `GET` and `PROPFIND`, the depth-1 filter, and the
 //! challenge every anonymous request under `/dav` gets once a user is defined.
 
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 
 use reqwest::{Method, StatusCode};
@@ -92,6 +93,7 @@ async fn a_missing_path_in_a_closed_folder_is_refused_not_404() {
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_symlink_into_a_closed_folder_is_left_out_for_bob() {
     let srv = tree().await;

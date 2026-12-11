@@ -136,6 +136,7 @@ async fn a_batch_of_private_and_public_changes_is_narrowed_per_stream() {
     alice.until("pub/site.css", &[]).await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_change_in_a_closed_folder_does_not_leak_through_a_link() {
     let srv = standard(|c| c.live_reload = true).await;

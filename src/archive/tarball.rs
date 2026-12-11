@@ -275,7 +275,6 @@ impl Write for ChannelWriter {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::path::Path;
 
     use futures_util::StreamExt;
@@ -379,6 +378,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn keeps_modes_and_mtimes() {
+        use std::collections::BTreeMap;
         use std::os::unix::fs::PermissionsExt;
         use std::time::Duration;
 

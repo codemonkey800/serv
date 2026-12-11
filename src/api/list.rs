@@ -302,7 +302,7 @@ pub(crate) fn visible_name(
 /// Metadata of a listed entry, following symlinks, or `None` when it must be
 /// skipped: a broken link or loop, a link whose target leaves the root while
 /// `follow_external_symlinks` is false, or a failed stat.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn visible_meta(
     root: &Root,
     full: &Path,

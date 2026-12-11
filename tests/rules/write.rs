@@ -195,6 +195,7 @@ async fn a_folder_with_a_rule_at_or_below_it_is_kept_even_from_alice() {
     assert!(srv.path("people/bob/b.txt").exists());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_renamed_link_names_its_target_only_to_a_caller_who_can_read_it() {
     let srv = standard(|_| {}).await;
