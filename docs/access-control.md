@@ -392,6 +392,7 @@ serv refuses to start when:
 | A flag is given with `=DIR` and the config file has any `access` rule | The flag's rule copies the one above it and could replace a stricter config rule. |
 | A username is empty, contains `:`, is reserved, or is defined twice | |
 | The auth file can't be read, or a line has no `:` between the name and the password | The message names the file and the line, never the password. |
+| A line of the auth file holds a carriage return | A bare `\r` (a CR-only line ending, or a last line with no `\n`) would become part of the password. The error names the file and line, never the entry. |
 | The auth file defines no users | An emptied file would start serv without auth, the same accident as `SERV_AUTH=""`. |
 | The auth file is inside the served folder | `/users.txt` would hand every password to any client, hashed or not. |
 | `--anonymous` without any user | It would do nothing. |
@@ -401,7 +402,7 @@ serv refuses to start when:
 | PATH is a file and an `[[access]]` rule names any folder but `/` | There is no folder for it to cover. |
 | PATH is a file and an `[[access]]` rule grants a write operation | Writes are already refused when PATH is a file. |
 
-On Unix, serv also warns, once on stderr and even with `--silent`, when group or others can access the auth file (`mode & 0o077`). It names the file and its mode and suggests `chmod 600`. It does not stop serv.
+On Unix, serv also warns, once on stderr and even with `--silent`, when group or others can access the auth file (`mode & 0o077`). The warning is printed directly, so `RUST_LOG` can't hide it. It names the file and its mode and suggests `chmod 600`. It does not stop serv.
 
 ## API changes
 

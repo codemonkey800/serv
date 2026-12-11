@@ -602,7 +602,8 @@ impl Config {
         bail!(
             "config file {} holds passwords and is inside the served folder {}, \
              so anyone could download it. Move the file outside the folder, \
-             or keep the passwords out of it and give them with --auth or SERV_AUTH",
+             or keep the passwords out of it and give them with --auth or SERV_AUTH, \
+             or an --auth-file outside the folder",
             served_as.display(),
             root_abs.display()
         );
@@ -627,15 +628,15 @@ impl Config {
     }
 
     /// The warning for an auth file that group or others can access (Unix only), or `None`.
-    /// [`run`](crate::run) logs it once; it never stops serv.
+    /// [`run`](crate::run) prints it once on stderr; it never stops serv.
     pub fn auth_file_warning(&self) -> Option<String> {
         let auth_file = self.auth_file.as_ref()?;
         let mode = auth_file.open_mode?;
         Some(format!(
-            "auth file {} has mode {mode:04o}: other users on this machine can read or change \
-             it. Run `chmod 600 {}`",
+            "auth file {} has mode {mode:04o}: group or others on this machine can access it. \
+             Run `chmod 600 {}`",
             auth_file.path.display(),
-            auth_file.path.display()
+            shell_quote(&auth_file.path.to_string_lossy())
         ))
     }
 
@@ -721,6 +722,12 @@ impl Config {
             }
             for (line, spec) in &auth_file.entries {
                 let source = auth_file.source(*line);
+                if spec.contains('\r') {
+                    bail!(
+                        "{source}: the line holds a carriage return (\\r), which would become \
+                         part of the password. Use \\n or \\r\\n line endings"
+                    );
+                }
                 let user = User::parse(spec).map_err(|e| anyhow!("{source}: {e}"))?;
                 check_user(&source, &source, &user)?;
                 users.push((source, user));
@@ -1059,4 +1066,32 @@ fn default_cache_dir() -> PathBuf {
     directories::BaseDirs::new()
         .map(|d| d.cache_dir().join("serv"))
         .unwrap_or_else(|| std::env::temp_dir().join("serv-cache"))
+}
+
+/// Quotes `s` for a POSIX shell, unless it holds only characters that are safe bare.
+fn shell_quote(s: &str) -> String {
+    let safe = |c: char| c.is_ascii_alphanumeric() || "/._-+=:,@%".contains(c);
+    if !s.is_empty() && s.chars().all(safe) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+#[cfg(test)]
+mod shell_quote_tests {
+    use super::shell_quote;
+
+    #[test]
+    fn safe_paths_stay_bare() {
+        assert_eq!(shell_quote("/etc/serv/users.txt"), "/etc/serv/users.txt");
+    }
+
+    #[test]
+    fn other_paths_are_single_quoted() {
+        assert_eq!(shell_quote("/my dir/users"), "'/my dir/users'");
+        assert_eq!(shell_quote("a;rm -rf x"), "'a;rm -rf x'");
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+        assert_eq!(shell_quote(""), "''");
+    }
 }

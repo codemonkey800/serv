@@ -518,6 +518,8 @@ fn loose_permissions_warn_and_do_not_refuse() {
         assert!(w.contains(s(&file)), "{w}");
         assert!(w.contains(&format!("{mode:04o}")), "{w}");
         assert!(w.contains("chmod 600"), "{w}");
+        assert!(w.contains("group or others"), "{w}");
+        assert!(!w.contains("can read or change"), "{w}");
         assert!(!w.contains("a-pw"), "{w}");
         assert!(!w.contains('\n'), "{w}");
     }
@@ -525,6 +527,21 @@ fn loose_permissions_warn_and_do_not_refuse() {
     let c = try_parse_env(&["--auth-file", s(&file), s(root.path())], &[]).unwrap();
     c.validate().unwrap();
     assert_eq!(c.auth_file_warning(), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_warning_quotes_an_unusual_path_in_the_chmod_command() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("my 'users'.txt");
+    std::fs::write(&file, "alice:a-pw\n").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let c = try_parse_env(&["--auth-file", s(&file), s(root.path())], &[]).unwrap();
+    let w = c.auth_file_warning().expect("a warning");
+    let quoted = format!("'{}'", s(&file).replace('\'', "'\\''"));
+    assert!(w.contains(&format!("chmod 600 {quoted}")), "{w}");
 }
 
 /// Starts serv on a port that is already taken, so it exits after the startup warning.
@@ -561,4 +578,32 @@ fn binary_does_not_warn_about_a_private_auth_file() {
     let out = busy_port_run(&file);
     assert!(!out.status.success(), "the port is busy: {}", out.stderr);
     assert!(!out.stderr.contains("chmod"), "{}", out.stderr);
+}
+
+#[test]
+fn a_carriage_return_in_an_entry_is_refused_without_echoing_it() {
+    // A last line with no newline, and CR-only line endings.
+    for text in ["alice:a-pw\nbob:b-pw\r", "alice:a-pw\rbob:b-pw\r"] {
+        let (_d, file) = users_file(text);
+        let root = tempfile::tempdir().unwrap();
+        let msg = validate_in(root.path(), &file, &[])
+            .expect_err("a stray CR")
+            .to_string();
+        assert!(msg.contains(s(&file)), "{msg}");
+        assert!(msg.contains("carriage return"), "{msg}");
+        assert!(!msg.contains("a-pw") && !msg.contains("b-pw"), "{msg}");
+    }
+    let (_d, file) = users_file("alice:a-pw\nbob:b-pw\r");
+    let root = tempfile::tempdir().unwrap();
+    let msg = validate_in(root.path(), &file, &[])
+        .unwrap_err()
+        .to_string();
+    assert!(msg.contains(":2"), "{msg}");
+}
+
+#[test]
+fn crlf_line_endings_still_work() {
+    let (_d, file) = users_file("alice:a-pw\r\nbob:b-pw\r\n");
+    let root = tempfile::tempdir().unwrap();
+    validate_in(root.path(), &file, &[]).unwrap();
 }

@@ -49,7 +49,8 @@ pub async fn run(mut config: Config) -> Result<()> {
     config.validate()?;
     config.check_random_route()?;
     if let Some(warning) = config.auth_file_warning() {
-        tracing::warn!("{warning}");
+        // Not `tracing`: a log filter or `--silent` must not hide a security warning.
+        eprintln!("serv: warning: {warning}");
     }
     if config.random_route {
         config.path_prefix = config

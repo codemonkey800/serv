@@ -823,6 +823,7 @@ fn a_config_file_with_users_inside_the_root_is_refused() {
     assert!(msg.contains("serv.toml"), "{msg}");
     assert!(msg.contains("inside the served folder"), "{msg}");
     assert!(msg.contains("SERV_AUTH"), "{msg}");
+    assert!(msg.contains("--auth-file"), "{msg}");
     assert!(!msg.contains("a-pw"), "{msg}");
 }
 

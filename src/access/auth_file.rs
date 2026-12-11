@@ -10,7 +10,9 @@
 //!   no inline comments: a `#` later in a line is part of the password.
 //! - Any other line is an entry, taken as written and not trimmed: spaces are legal in names and
 //!   passwords. A name that starts with `#` can't be written in a file; use `--auth`.
-//! - `\n` and `\r\n` both end a line. A leading UTF-8 byte order mark is dropped.
+//! - `\n` and `\r\n` both end a line. A leading UTF-8 byte order mark is dropped. An entry that
+//!   still holds a `\r` (a CR-only line ending, or `\r` ending a last line with no `\n`) is
+//!   refused when the users are built, since it would silently become part of the password.
 //!
 //! The file is read once, at startup.
 
@@ -133,6 +135,14 @@ mod tests {
     fn crlf_leaves_no_carriage_return() {
         let got = entries("a:1\r\nb:2\r\n");
         assert_eq!(got, vec![(1, "a:1".to_string()), (2, "b:2".to_string())]);
+    }
+
+    #[test]
+    fn a_bare_carriage_return_stays_in_the_entry_so_it_can_be_refused() {
+        let got = entries("a:1\r");
+        assert_eq!(got, vec![(1, "a:1\r".to_string())]);
+        let got = entries("a:1\rb:2");
+        assert_eq!(got, vec![(1, "a:1\rb:2".to_string())]);
     }
 
     #[test]
