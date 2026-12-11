@@ -145,6 +145,7 @@ fn every_key_works_under_its_kebab_case_name() {
         ("webdav", "true"),
         ("unsafe_open_write", "true"),
         ("max_upload", "\"2G\""),
+        ("upload_mode", "\"640\""),
         ("follow_external_symlinks", "true"),
         ("cache_dir", "\"cache\""),
         ("no_thumbs", "true"),
@@ -191,6 +192,7 @@ fn every_key_works_under_its_kebab_case_name() {
     assert!(c.live_reload && c.write && c.webdav && c.unsafe_open_write);
     assert!(c.allow_upload && c.allow_mkdir && c.allow_rename && c.allow_delete);
     assert_eq!(c.max_upload.as_deref(), Some("2G"));
+    assert_eq!(c.upload_mode.map(|m| m.bits()), Some(0o640));
     assert!(c.follow_external_symlinks);
     assert_eq!(c.cache_dir, d.join("cache"));
     assert!(!c.thumbs && !c.readme && !c.qr);
@@ -210,6 +212,32 @@ fn hide_takes_a_string_and_the_flag_overrides_it() {
     let e = res.unwrap_err();
     assert_eq!(e.kind(), ErrorKind::InvalidValue);
     let msg = e.to_string();
+    assert!(msg.contains("serv.toml:1:"), "{msg}");
+}
+
+#[test]
+fn upload_mode_takes_a_string_and_the_flag_overrides_it() {
+    let bits = |c: Config| c.upload_mode.map(|m| m.bits());
+    let c = load_ok("upload-mode = \"644\"\n", &[], &[]);
+    assert_eq!(bits(c), Some(0o644));
+    let c = load_ok("upload-mode = \"644\"\n", &["--upload-mode", "600"], &[]);
+    assert_eq!(bits(c), Some(0o600));
+    let c = load_ok(
+        "upload-mode = \"644\"\n",
+        &[],
+        &[("SERV_UPLOAD_MODE", "640")],
+    );
+    assert_eq!(bits(c), Some(0o640));
+
+    let (_dir, res) = with_config("upload-mode = 644\n", &[], &[]);
+    let e = res.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidValue);
+    let msg = e.to_string();
+    assert!(msg.contains("serv.toml:1:"), "{msg}");
+    assert!(msg.contains("write the mode as a string"), "{msg}");
+
+    let (_dir, res) = with_config("upload-mode = \"999\"\n", &[], &[]);
+    let msg = res.unwrap_err().to_string();
     assert!(msg.contains("serv.toml:1:"), "{msg}");
 }
 

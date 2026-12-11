@@ -25,6 +25,7 @@ use crate::bind::BindAddr;
 use crate::config_file::{self, LoadError};
 use crate::names::Pattern;
 use crate::prefix::PathPrefix;
+use crate::write::UploadMode;
 
 #[derive(Debug, Clone, Parser)]
 #[command(
@@ -231,6 +232,10 @@ pub struct Cli {
     /// Maximum upload size, like 500M or 2G. Default unlimited.
     #[arg(long, value_name = "SIZE", env = "SERV_MAX_UPLOAD")]
     pub max_upload: Option<String>,
+
+    /// File mode for uploaded files, as octal digits like 644. Unix only. Default: the umask decides.
+    #[arg(long, value_name = "OCTAL", env = "SERV_UPLOAD_MODE", value_parser = UploadMode::parse)]
+    pub upload_mode: Option<UploadMode>,
 
     /// Serve symlinks that point outside the root.
     #[arg(long, env = "SERV_FOLLOW_EXTERNAL_SYMLINKS")]

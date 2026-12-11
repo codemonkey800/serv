@@ -25,6 +25,7 @@ use crate::bind::Addresses;
 use crate::cli::Cli;
 use crate::names::Patterns;
 use crate::prefix::PathPrefix;
+use crate::write::UploadMode;
 
 /// Generates [`File`], [`FLAG_KEYS`], [`File::rebase`] and [`File::apply`] from one
 /// `field: Type,` line per flag.
@@ -120,6 +121,7 @@ keys! {
     webdav: bool,
     unsafe_open_write: bool,
     max_upload: Size,
+    upload_mode: UploadMode,
     follow_external_symlinks: bool,
     cache_dir: FilePath,
     no_thumbs: bool,
@@ -312,6 +314,7 @@ impl Rebase for Flexible {}
 impl Rebase for Secret {}
 impl Rebase for Secrets {}
 impl Rebase for Patterns {}
+impl Rebase for UploadMode {}
 
 /// An optional-value flag's key: `true` (the bare flag), `false` or a string.
 #[derive(Debug, Clone, PartialEq, Eq)]

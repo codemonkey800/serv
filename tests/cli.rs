@@ -1197,6 +1197,50 @@ fn validate_max_upload() {
 }
 
 #[test]
+fn upload_mode_flag_and_env() {
+    assert_eq!(parse(&[]).upload_mode, None);
+    let bits = |c: Config| c.upload_mode.map(|m| m.bits());
+    assert_eq!(bits(parse(&["--upload-mode", "644"])), Some(0o644));
+    assert_eq!(bits(parse(&["--upload-mode", "0644"])), Some(0o644));
+    let c = try_parse_env(&[], &[("SERV_UPLOAD_MODE", "600")]).unwrap();
+    assert_eq!(bits(c), Some(0o600));
+    let c = try_parse_env(&["--upload-mode", "640"], &[("SERV_UPLOAD_MODE", "600")]).unwrap();
+    assert_eq!(bits(c), Some(0o640));
+    let c = try_parse_env(&[], &[("SERV_UPLOAD_MODE", "")]).unwrap();
+    assert_eq!(c.upload_mode, None);
+}
+
+#[test]
+fn bad_upload_modes_fail() {
+    for bad in ["abc", "888", "64", "1777", "0o644"] {
+        let e = parse_err(&["--upload-mode", bad]).to_string();
+        assert!(e.contains("--upload-mode") && e.contains(bad), "{e}");
+    }
+    let e = parse_err(&["--upload-mode", "1777"]).to_string();
+    assert!(e.contains("setuid"), "{e}");
+    assert!(try_parse_env(&[], &[("SERV_UPLOAD_MODE", "999")]).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn validate_accepts_upload_mode_on_unix() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = valid(&root);
+    c.upload_mode = Some(serv::write::UploadMode::parse("644").unwrap());
+    c.validate().unwrap();
+}
+
+#[cfg(not(unix))]
+#[test]
+fn validate_refuses_upload_mode_off_unix() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = valid(&root);
+    c.upload_mode = Some(serv::write::UploadMode::parse("644").unwrap());
+    let e = err_of(&c);
+    assert!(e.contains("--upload-mode") && e.contains("Unix"), "{e}");
+}
+
+#[test]
 fn webdav_flag_parses() {
     assert!(parse(&["--webdav"]).webdav);
 }
