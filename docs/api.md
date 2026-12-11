@@ -77,7 +77,8 @@ field is listed here. All internal routes live under `/__serv/`; every other pat
 - **Custom headers**: with `--header`, every response on this page also carries those headers,
   unless it already has a header of that name. That includes the write routes and `/dav`,
   where serv itself sends no CORS headers, so a CORS header given with `--header` reaches
-  them. It doesn't open them: the write checks (`X-Serv-Write`, `Origin`, `Host` and auth)
+  them. It doesn't open them: the write checks (`X-Serv-Write`, `Origin`, `Sec-Fetch-Site`, `Host`
+  and auth, for the API routes and for a [`PUT` on a file's own path](#put-on-a-files-own-path))
   apply whatever headers are added.
 - **`-d false`** turns off listings. Then `list`, `search`, `size` and `download` return 404
   `not_found` before looking at their parameters. `--webdav` refuses to start with it.
@@ -142,7 +143,7 @@ when `can` holds any write operation. A folder outside the served folder, reache
 | `unauthorized`    | 401    | basic auth missing or wrong, or an anonymous caller lacks a permission and a user is defined |
 | `forbidden`       | 403    | the path is outside what serv may serve, the operation isn't allowed (`--allow-*`), the operation isn't allowed in that folder, the folder is pinned, or a rule refuses a caller who can't sign in or is signed in (`read is not allowed at <path>`) |
 | `not_found`       | 404    | nothing there                                   |
-| `conflict`        | 409    | the target exists, or a folder isn't empty      |
+| `conflict`        | 409, 412 | the target exists, or a folder isn't empty (409); an upload's `If-Match`, `If-None-Match` or `If-Unmodified-Since` doesn't hold (412) |
 | `too_large`       | 413    | the upload exceeds `--max-upload`, or a subtitle file is over 32 MiB |
 | `unsupported`     | 415    | an archive that is unreadable, encrypted, uses an unsupported compression method, or has more than 200,000 entries |
 | `write_disabled`  | 403    | a write route with no write operation on, or a failed write guard |
@@ -176,6 +177,7 @@ GET  /__serv/livereload.js
 GET  /__serv/assets/*file    embedded UI assets
 OPTIONS|PROPFIND|GET|HEAD /dav, /dav/, /dav/<path>   read-only WebDAV, with --webdav (see below)
 GET|HEAD /<anything else>    raw files; ?view / ?browse -> UI; ?raw / ?simple -> plain folder listing; ?download -> attachment; ?hash -> SHA-256 hex
+PUT  /<path>                 upload to a file's own path, for curl -T: 201 + Location + ETag, or 204 when it replaces (see "PUT on a file's own path"); other methods are 405
 ```
 
 Any other path under `/__serv/` returns 404 `not_found`. A known route called with the wrong
@@ -297,7 +299,9 @@ method returns 405 with code `bad_request`.
   - **Cost.** The file is read in 1 MiB chunks on a blocking thread, and at most two files are hashed at once. Further requests wait their turn. Digests are cached in memory by path, size and modification time (up to 4096 entries), so a changed file is hashed again and a repeat request answers at once. The cache is dropped on restart.
   - **Large files.** The response is sent only after the whole file has been read, so a big file can take a while. If the client disconnects, hashing stops. Behind a reverse proxy, raise its read timeout; a proxy that gives up first never gets the digest.
 - Methods other than GET and HEAD get 405 `bad_request` with `Allow: GET, HEAD`. With `-P`,
-  they go to the proxy when the path doesn't exist.
+  they go to the proxy when the path doesn't exist. `PUT` is the exception when
+  [the raw `PUT` door](#put-on-a-files-own-path) is on: it saves the file, and the `Allow` of the
+  other methods says `GET, HEAD, PUT`.
 - A path that resolves to nothing tries, in order: the `--spa` file (GET or HEAD that
   accepts HTML, last segment without an extension), the `-P` proxy (502 `bad_gateway` when
   unreachable), a root `404.html`, then a built-in 404: JSON when the client prefers it,
@@ -329,7 +333,7 @@ The `/__serv/api/fs/*` routes check these guards in order. Each failure is 403
    anonymous write, with or without users defined: a signed-in request is safe, because browsers bind
    basic credentials to the hostname.
 
-They never get CORS headers, even with `--cors`.
+They never get CORS headers, even with `--cors`. That holds for a [`PUT` on a file's own path](#put-on-a-files-own-path) and its preflight too.
 
 At startup, `--write` or any `--allow-*` flag, with or without a folder, on a non-loopback address
 (a Unix socket counts as local) refuses to run without a login (`--auth`, or `--username` and
@@ -367,6 +371,8 @@ At startup, `--write` or any `--allow-*` flag, with or without a folder, on a no
     doesn't fit, this arrives before the body is read, while a longer number can still give it
     after the body is read. If `name` and its first 9999 numbered names are all taken,
     the answer is 409 `conflict` (`too many copies of that name`).
+  - **Preconditions and `ETag`.** `If-Match`, `If-None-Match` and `If-Unmodified-Since` are
+    honoured, and the `200` carries an `ETag`. See [Preconditions](#preconditions).
   - **File mode.** With `--upload-mode`, the file gets that mode before it moves into place, so it
     never appears under its final name with another mode. It applies to every `onConflict` value:
     a numbered copy gets it, and so does a file that replaces another. Folders created from
@@ -408,6 +414,104 @@ At startup, `--write` or any `--allow-*` flag, with or without a folder, on a no
   folder without it gives 409. A symlink loses only the link. A recursive delete of a visible folder also removes the hidden names inside it, while a plain delete of a folder that holds only hidden names gives 409 (`the folder isn't empty; pass recursive`).
 - The root can't be renamed, moved or deleted (400). With `--no-dotfiles`, new dotfile names give
   403 `forbidden`, and with `--hide`, so do new names that match a pattern (`the name matches a --hide pattern`). Renaming, moving or deleting an existing hidden entry, or writing under a hidden folder, gives 404. JSON bodies are limited to 64 KiB; a bigger or malformed one gives 400.
+
+#### `PUT` on a file's own path
+
+`curl -T` works without knowing the API: a `PUT` on a raw file path is a second door into the same
+code as `upload`. It is exactly the `upload` request with `path=/` and `name=<the decoded URL
+path>`, so every rule of `upload` applies unchanged: the upload switch, `--allow-mkdir` for new
+folders, [folder limits](#folder-limits), `--upload-mode`, `--max-upload`, `--no-dotfiles`,
+`--hide`, the temp file and the overwrite rule. The URL names the file the way a `GET` does: empty
+and `.` segments are dropped, `..` is a 400, and a path that ends in `/` is a 400 (`curl -T` adds
+the file name itself when the URL ends in `/`).
+
+```sh
+curl -u me -T notes.txt http://192.168.1.20:8080/inbox/notes.txt
+curl -u me -T notes.txt http://192.168.1.20:8080/inbox/        # curl adds notes.txt
+curl -u me -T notes.txt -H 'If-None-Match: *' http://192.168.1.20:8080/inbox/notes.txt   # never replace
+curl -u me -T notes.txt 'http://192.168.1.20:8080/inbox/notes.txt?onConflict=rename'      # keep both
+```
+
+**When it is on.** There is no flag. All four must hold, and they are fixed while serv runs:
+
+- A user is defined (`--auth`, `--username` and `--password`, or `[[user]]`).
+- Some rule grants a write operation (`--write`, an `--allow-*` flag, or an `[[access]]` rule).
+- There is no `-P` proxy. A `PUT` on a missing path belongs to the upstream, and the upstream's
+  CORS answers are never turned into a write here.
+- The root is a folder, not a single file.
+
+When any of them fails, nothing changes: the answer is the 405 `bad_request` with
+`Allow: GET, HEAD`, or the proxy with `-P`. The `--path-prefix` and `--random-route` are stripped
+first, as for every route, so a `PUT` outside them is the usual 404 before auth.
+
+**Guards, in order.** Each failure is before the body is read, so a client that sent
+`Expect: 100-continue` never gets `100 Continue` and never sends the file.
+
+1. A write operation is on somewhere, else 403 `write_disabled`.
+2. The caller must be **signed in**, else 401 `unauthorized` (with the challenge a browser needs,
+   by the same rule as everywhere). This holds even with `--anonymous`, and even in a folder
+   where a rule gives `anyone` `upload` (the drop box). Only a valid `Authorization: Basic` counts: a
+   cookie or a wrong password never makes a caller signed in.
+3. The caller must hold `upload` in some folder, else 403 `forbidden`.
+4. An `Origin`, when sent, must match the request's host (guard 4 above). `null` and another site
+   or port are refused.
+5. A `Sec-Fetch-Site`, when sent, must be `same-origin` or `none`. `same-site` and `cross-site` are
+   refused.
+6. The folder limits, as for `upload`.
+
+A refusal in 4 or 5 is 403 `write_disabled` (`cross-origin writes are refused`). There is no
+`X-Serv-Write` header to send: a form can't make a `PUT`, and a cross-origin `PUT` from a script
+needs a CORS preflight, which serv never approves. A raw `PUT` and its `OPTIONS` preflight never get CORS headers, even with `--cors`
+or a CORS header from `--header`, and the preflight is a 405. curl sends neither `Origin` nor
+`Sec-Fetch-Site`, so it passes. Because serv has no session and no cookie, a browser could
+replay a cached login on its own for another site, which is why 4 and 5 are there. A browser
+request from the same origin is allowed. For a request with no login there is nothing for DNS
+rebinding to use: it is a 401 whatever the host.
+
+**Status codes.**
+
+| Case | Status | Code | Notes |
+| ---- | ------ | ---- | ----- |
+| New file | 201 | | `Location: <prefix>/<encoded path>`, `ETag`, and the [Entry](#entry) as JSON |
+| Existing file replaced | 204 | | `ETag`, no body |
+| `?onConflict=rename`, name taken | 201 | | `Location` and the `Entry` carry the numbered name |
+| Existing file, caller lacks `delete`, or `?onConflict=fail` | 409 | `conflict` | As `upload` |
+| A folder has that name | 409 | `conflict` | |
+| Not signed in | 401 | `unauthorized` | Also for wrong credentials, even at an open gate |
+| Holds `upload` nowhere, or the folder or `mkdir` refuses | 403 | `forbidden` | |
+| Foreign or `null` `Origin`, or `Sec-Fetch-Site` that isn't `same-origin` or `none` | 403 | `write_disabled` | |
+| `..`, bad percent-encoding, a path ending in `/`, a bad `onConflict` | 400 | `bad_request` | |
+| `Content-Range` sent | 400 | `bad_request` | `partial uploads are not supported`: a range would save a fragment as the whole file, so `curl -C -` is refused |
+| Over `--max-upload` | 413 | `too_large` | From `Content-Length` before the body, or while it streams |
+| A precondition fails | 412 | `conflict` | See [Preconditions](#preconditions) |
+| `PUT /dav/...` with `--webdav` | 405 | `bad_request` | The WebDAV `Allow`. [WebDAV](#webdav) stays read-only |
+| The door is off | 405 | `bad_request` | `Allow: GET, HEAD` |
+
+`onConflict` defaults to `overwrite` here (`PUT` means replace), which still acts as `fail` for a
+caller without `delete`. The query takes `fail` or `rename` as well. `overwrite=1` is not read.
+A new file is the 201 with the `Entry` as its body, so a script can read the final name after
+`onConflict=rename`.
+
+##### Preconditions
+
+Both `upload` and a raw `PUT` honour the request's `If-Match`, `If-None-Match` and
+`If-Unmodified-Since`, in the order of RFC 9110 (section 13.2.2: `If-Match` first, else
+`If-Unmodified-Since`, then `If-None-Match`). They are compared with the `ETag` a `GET` of the file
+sends, and both routes send it back: the `204` and `201` of a raw `PUT`, and the `200` of `upload`.
+So a client can read a file, edit it and save it with `If-Match`, and use the returned `ETag` for
+the next save.
+
+- `If-Match` uses strong comparison, so a `W/` tag never matches, and `*` means "the file exists".
+- `If-None-Match` uses weak comparison, and `*` means "nothing is there": `-H 'If-None-Match: *'`
+  creates a file and never replaces one.
+- `If-Unmodified-Since` compares whole seconds. An unparsable date is ignored.
+- A failure is 412 with the code `conflict`, and the message `the file changed, or the precondition
+  doesn't hold`. The check runs after the other conflict checks (so a request that is a 409 anyway
+  stays 409) and before the body is read, and again just before the file moves into place. The
+  file is left as it was and no temp file remains.
+- `If-None-Match: *` is atomic: of two uploads racing for one free name, exactly one wins and the
+  other gets the 412. `If-Match` is checked again just before the move, but a small window between
+  that check and the move remains, so it is not a lock.
 
 #### Folder limits
 
@@ -460,6 +564,8 @@ With `--webdav`, `/dav`, `/dav/` and `/dav/<path>` are a read-only WebDAV (class
 | `GET`, `HEAD` on a file | The raw file: `Range`, `ETag`, `Last-Modified` and conditional requests work as for [raw files](#raw-files) |
 | `GET`, `HEAD` on a folder | 302 to the same folder in the web UI, such as `/dav/a/` to `/a/` |
 | anything else | 405 `bad_request` with `Allow: OPTIONS, GET, HEAD, PROPFIND`. The request body is never read, and `--write` changes nothing |
+
+`PUT` under `/dav` stays 405 even when [raw `PUT`](#put-on-a-files-own-path) is on. Upload to the plain path (`PUT /a.txt`, not `PUT /dav/a.txt`).
 
 A path that doesn't exist is a 404 JSON error. It never falls through to `--spa`, `-P`, `404.html` or the built-in 404 page.
 
