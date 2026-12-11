@@ -6,7 +6,7 @@ import { Grid } from './Grid';
 import { List } from './List';
 import type { Entry, SizeResponse } from '../api/types';
 import { mode, path } from '../app/router';
-import { browserOrder, setView } from './order';
+import { browserOrder, resetOrder, setDefaultSortForTest, setView } from './order';
 import { selection } from './selection';
 import { entry, fakeLayout, go, INFO, listing, press, resetAll, settle, stubServer } from './testutil';
 
@@ -241,6 +241,23 @@ describe('list view', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Sort by Name' }));
     flush();
     expect(rowPaths(container)).toEqual(['/d/sub/', '/d/pic.png', '/d/file10.txt', '/d/file2.txt']);
+  });
+
+  it("starts from the server's default sort until a column header is clicked", async () => {
+    setDefaultSortForTest('date desc');
+    resetOrder();
+    flush();
+    const { container } = await mount(D, { lists: { [D]: basic() } });
+    expect(rowPaths(container)).toEqual(['/d/sub/', '/d/file2.txt', '/d/pic.png', '/d/file10.txt']);
+    expect(screen.getByRole('button', { name: /^Sort: Modified/ })).toBeTruthy();
+    expect(localStorage.getItem('serv:sort')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Sort by Size' }));
+    flush();
+    expect(rowPaths(container)).toEqual(['/d/sub/', '/d/file2.txt', '/d/pic.png', '/d/file10.txt']);
+    fireEvent.click(screen.getByRole('button', { name: 'Sort by Name' }));
+    flush();
+    expect(rowPaths(container)).toEqual(['/d/sub/', '/d/file2.txt', '/d/file10.txt', '/d/pic.png']);
+    expect(JSON.parse(localStorage.getItem('serv:sort')!)).toMatchObject({ key: 'name', dir: 'asc' });
   });
 
   it('sorts from the sort menu', async () => {

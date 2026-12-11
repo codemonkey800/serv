@@ -2,12 +2,14 @@ import { flush } from 'solid-js';
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
   browserOrder,
+  defaultSort,
   filterChips,
   filterEntries,
   kindLabel,
   orderEntries,
   parseSort,
   resetOrder,
+  setDefaultSortForTest,
   setFilter,
   setSort,
   sortBy,
@@ -31,7 +33,9 @@ const sort = (key: Sort['key'], dir: Sort['dir'], foldersFirst = true): Sort => 
 
 beforeEach(() => {
   localStorage.clear();
+  setDefaultSortForTest(null);
   resetOrder();
+  flush();
 });
 
 describe('sortEntries', () => {
@@ -162,6 +166,63 @@ describe('persistence', () => {
     expect(parseSort('nope')).toEqual(sort('name', 'asc'));
     expect(parseSort('{"key":"bogus"}')).toEqual(sort('name', 'asc'));
     expect(parseSort('{"key":"mtime","dir":"desc","foldersFirst":false}')).toEqual(sort('mtime', 'desc', false));
+  });
+});
+
+describe('server default sort', () => {
+  it('reads each key and order from the meta tag, date meaning mtime', () => {
+    const keys = { name: 'name', size: 'size', date: 'mtime', kind: 'kind' } as const;
+    for (const [word, key] of Object.entries(keys)) {
+      for (const dir of ['asc', 'desc'] as const) {
+        setDefaultSortForTest(`${word} ${dir}`);
+        expect(defaultSort()).toEqual(sort(key, dir));
+      }
+    }
+  });
+
+  it('is name ascending without a tag or with a malformed one', () => {
+    expect(defaultSort()).toEqual(sort('name', 'asc'));
+    for (const bad of ['', 'date', 'date up', 'mtime desc', 'date desc x', 'constructor asc', 'date  desc']) {
+      setDefaultSortForTest(bad);
+      expect(defaultSort()).toEqual(sort('name', 'asc'));
+    }
+  });
+
+  it('starts the browser in the server order when nothing is saved', () => {
+    setDefaultSortForTest('date desc');
+    resetOrder();
+    flush();
+    expect(browserOrder().sort).toEqual(sort('mtime', 'desc'));
+    expect(localStorage.getItem('serv:sort')).toBeNull();
+  });
+
+  it('lets a saved sort win', () => {
+    setDefaultSortForTest('date desc');
+    localStorage.setItem('serv:sort', JSON.stringify(sort('size', 'asc')));
+    resetOrder();
+    flush();
+    expect(browserOrder().sort).toEqual(sort('size', 'asc'));
+  });
+
+  it('saves a pick, which then survives a reset', () => {
+    setDefaultSortForTest('date desc');
+    resetOrder();
+    flush();
+    sortBy('name');
+    flush();
+    expect(JSON.parse(localStorage.getItem('serv:sort')!)).toEqual(sort('name', 'asc'));
+    resetOrder();
+    flush();
+    expect(browserOrder().sort).toEqual(sort('name', 'asc'));
+  });
+
+  it('falls back to the server default for a malformed saved sort', () => {
+    setDefaultSortForTest('size asc');
+    expect(parseSort('nope')).toEqual(sort('size', 'asc'));
+    localStorage.setItem('serv:sort', '{"key":"bogus"}');
+    resetOrder();
+    flush();
+    expect(browserOrder().sort).toEqual(sort('size', 'asc'));
   });
 });
 
