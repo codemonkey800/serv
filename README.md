@@ -370,6 +370,28 @@ See [`docs/api.md`](docs/api.md#webdav) for the protocol details.
 
 `--live-reload` watches the served folder, or the served file, and tells open pages about changes over Server-Sent Events. serv adds a small script to every HTML page it serves. When only `.css` files change, stylesheets reload in place. Any other change reloads the page. Changes are batched for 100 ms, so a build that writes many files causes one reload. Changes to names hidden by `--hide`, or to dotfiles with `--no-dotfiles`, cause no reload.
 
+### Custom headers
+
+`--header 'Name: value'` adds a header to every response. Repeat it for more:
+
+```sh
+serv --header 'X-Frame-Options: DENY' --header 'Referrer-Policy: no-referrer'
+```
+
+The headers go on every response serv sends: files, the file browser and its assets, the JSON API, WebDAV, and also errors (401, 403, 404, 405), redirects, `304 Not Modified` and responses from a `-P` upstream.
+
+- **A custom header never replaces one the response already has.** The check is per response and per name: if the response already carries a header of that name (in any case), serv adds none of your values for that name. So serv's own security headers, its CORS headers and its `Cache-Control` can't be weakened by accident. Two cases come up often:
+  - A custom `Content-Security-Policy` covers your files, but the file browser's own pages keep serv's policy.
+  - Set `Cache-Control` with `-c`. A custom one only lands on responses where serv sends none.
+- **The same name twice sends both values**, as separate header lines in the order given, on every response where serv doesn't set that name. Use it for two `Content-Security-Policy` policies or two `Link` headers.
+- **Format.** Split at the first `:`, so a value keeps its own colons and commas (`--header 'Cache-Control: no-cache, no-store'`). Spaces around the name and the value are trimmed. The name must be a valid HTTP header name. The value can't be empty and must be printable ASCII.
+- **Some names are refused**: `Connection`, `Keep-Alive`, `Proxy-Connection`, `Proxy-Authenticate`, `Proxy-Authorization`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`, `Content-Length`, `Content-Encoding`, `Content-Range` and `Date`. The first nine describe one connection, and the rest say how the body is read or are written by the server for each response, so no fixed value is right.
+- **A bad header stops serv at startup**, with an error that names the flag (or the config key and file) and which value it is. `--header` can add a header but can't remove one, so `--header 'X-A:'` is an error too.
+- **A `-P` upstream keeps its own headers.** A custom header with the same name as one the upstream sent is not added.
+- **`Strict-Transport-Security`** only means something over HTTPS, so use it with `--tls` or behind a proxy that terminates TLS.
+- **`SERV_HEADER`** takes one `Name: value` per line, because a value often holds commas. A `--header` on the command line replaces the whole variable, and the variable replaces the config file's `header` list. For more than a couple of headers, the config file is easier: `header = ["X-Frame-Options: DENY", "Referrer-Policy: no-referrer"]`.
+- **Known limit.** A request that hyper rejects before it reaches serv (a request line it can't parse, headers that are too large) gets a plain error response without the custom headers.
+
 ### Health check
 
 `GET /__serv/health` answers 200 `ok`. It is always on and has no flag. It needs no login, even with `--auth`, and it reveals nothing else. Only that exact path is open.
@@ -481,6 +503,7 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `-e`, `--ext <EXT>`               | Extension tried for extension-less paths. Default `html` | `SERV_EXT` |
 | `-s`, `--silent`                  | No request log and no banner | `SERV_SILENT` |
 | `--cors[=HEADERS]`                | Enable CORS, optionally with extra allowed headers | `SERV_CORS` |
+| `--header <NAME: VALUE>`          | Add a header to every response, like `--header 'X-Frame-Options: DENY'`. Repeat it for more. It never replaces a header serv sets | `SERV_HEADER` |
 | `-o[=PATH]`                       | Open the browser after starting | `SERV_OPEN` |
 | `-c <SECS>`                       | Cache-Control max-age. `-1` sends `no-store`. Unset sends `no-cache` with an ETag | `SERV_CACHE` |
 | `-U`, `--utc`                     | Log dates in UTC | `SERV_UTC` |
@@ -533,6 +556,7 @@ Every flag except `-v`, `-h` and `--hash-password` also reads a variable. The na
 | `-d` and `-i` | A boolean | `SERV_SHOW_DIR=false` |
 | Optional value | A boolean, or the value. `true` is the bare flag | `SERV_SPA=true`, `SERV_SPA=app.html`, `SERV_ALLOW_UPLOAD=inbox` |
 | `--auth` | One `USER:PASS` per line | `SERV_AUTH=$'alice:pw1\nbob:pw2'` |
+| `--header` | One `Name: value` per line | `SERV_HEADER=$'X-Frame-Options: DENY\nReferrer-Policy: no-referrer'` |
 | `--address`, `--hide` | Comma-separated | `SERV_ADDRESS=127.0.0.1,::1`, `SERV_HIDE='*.log,node_modules'` |
 
 - **Booleans.** `true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off`, `y`, `n`, `t` and `f`, in any case. Anything else stops serv with an error. For an `--allow-*` switch, a value like `yes` or `1` is the boolean, so a folder with such a name is written `./yes`; serv stops at startup if the folder exists and the plain word was used.
@@ -578,6 +602,7 @@ The key is the flag's name without the dashes in front, so `--no-dotfiles` is `n
 | Everything else | A string | `path-prefix = "/files"` |
 | `address`, `hide` | A string, or a list of strings | `address = ["127.0.0.1", "::1"]`, `hide = ["*.log", "node_modules"]` |
 | `auth` | A list of strings | `auth = ["alice:pw1"]` |
+| `header` | A list of strings | `header = ["X-Frame-Options: DENY"]` |
 
 - **Precedence.** A flag beats its variable, a variable beats the file, and the file beats the default. A switch the file turns on can be turned off with its variable (`SERV_WRITE=false`), but not from the command line.
 - **Only `--config` or `SERV_CONFIG` loads a file.** serv never looks for `serv.toml` on its own.

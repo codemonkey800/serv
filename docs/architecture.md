@@ -26,7 +26,7 @@ flowchart LR
 
 A request goes through these steps:
 
-1. **Middleware.** The request log, the path prefix, basic auth, CORS and compression wrap the router, in that order. The log prints the path as received, so with `--random-route` the route is in the log. The prefix step comes before auth, so a request outside the prefix gets its 404 without being asked for credentials. Auth lets `/__serv/health` through without credentials, by exact path.
+1. **Middleware.** The request log, the path prefix, basic auth, CORS and compression wrap the router, in that order. The log prints the path as received, so with `--random-route` the route is in the log. The prefix step comes before auth, so a request outside the prefix gets its 404 without being asked for credentials. Auth lets `/__serv/health` through without credentials, by exact path. `--header` adds one more layer outside all the others, so the 401 and the prefix 404 and 301 get the headers too.
 2. **Path prefix.** With `--path-prefix`, `prefix::mount` is the only place that strips it. It rewrites the request's path and query, so everything after it, including auth, CORS and the handlers, sees paths without the prefix. A request outside the prefix gets a 404 (a 301 for the bare prefix). `--random-route` is the same mechanism: `run` adds one random segment to the prefix before the banner is printed (`PathPrefix::with_random_segment`, 16 bytes from the OS), and `strip` compares in constant time because the prefix can hold that secret. Without either flag, the router is used as is.
 3. **Routing.** Paths under `/__serv/` go to internal routes: the JSON API, thumbnails, zip entries, folder downloads, live reload and the UI's own assets. With `--webdav`, paths under `/dav/` go to the WebDAV handler. Every other path is a file request.
 4. **Path safety.** Every path from a URL, query string or request body goes through `safe_path`. It decodes the path once, rejects anything that escapes the root, and handles symlinks according to your flags. Dotfiles (with `--no-dotfiles`) and names matching `--hide` are refused there too. The root is usually a folder, but it can be one file (`Root.file` holds the served name). Then `safe_path` accepts only `/` and `/<name>` and returns not found for every other path before touching the filesystem, so this one choke point confines every route to that file. The name filter is not applied to that name, because startup refuses a file that `--no-dotfiles` or `--hide` would hide. Each request also checks that the file's path still canonicalizes to itself, so a symlink swapped in after startup is not found rather than followed. Code that walks the root, such as search or folder downloads, walks a file and fails instead of listing the folder around it.
@@ -64,7 +64,7 @@ src/
   safe_path.rs      path decoding and root containment
   names.rs          the name filter: `--no-dotfiles` and `--hide` patterns
   fallback.rs       SPA, proxy and 404 handling
-  layers/           middleware: log, auth, CORS, compression, robots
+  layers/           middleware: log, auth, CORS, compression, robots, custom headers
   search/           fuzzy search index and folder sizes
   thumbs/           thumbnail generation and disk cache
   dav/              read-only WebDAV: OPTIONS, PROPFIND, GET

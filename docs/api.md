@@ -33,6 +33,11 @@ field is listed here. All internal routes live under `/__serv/`; every other pat
   same access. Without credentials, or with wrong ones, a request gets 401 `unauthorized`
   with `WWW-Authenticate: Basic realm="serv"`. With no user defined, `Authorization` is
   ignored.
+- **Custom headers**: with `--header`, every response on this page also carries those headers,
+  unless it already has a header of that name. That includes the write routes and `/dav`,
+  where serv itself sends no CORS headers, so a CORS header given with `--header` reaches
+  them. It doesn't open them: the write checks (`X-Serv-Write`, `Origin`, `Host` and auth)
+  apply whatever headers are added.
 - **`-d false`** turns off listings. Then `list`, `search`, `size` and `download` return 404
   `not_found` before looking at their parameters. `--webdav` refuses to start with it.
 - **Single file**: when `PATH` is a file, the root is that one file. It answers at `/` and at
