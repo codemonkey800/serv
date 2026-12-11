@@ -13,12 +13,13 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use serde::Serialize;
 
+use super::authz;
 use super::search::{raw_params, raw_path};
-use crate::access::{Caller, Ops};
+use crate::access::{Access, Caller, Op, Ops};
 use crate::files::mime;
 use crate::kind;
 use crate::names::NameFilter;
-use crate::safe_path::{self, PathError, Resolved, Root};
+use crate::safe_path::{PathError, Resolved, Root};
 use crate::state::AppState;
 
 /// One file or folder, as described under "Entry" in `docs/api.md`.
@@ -113,21 +114,15 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
             _ => {}
         }
     }
-    let root = s.root.clone();
-    let opts = s.resolve_opts();
-    let resolved = tokio::task::spawn_blocking(move || safe_path::resolve(&root, &path, &opts))
-        .await
-        .unwrap_or(Err(PathError::NotFound));
-    match resolved {
-        Ok(dir) if dir.is_dir() => {
-            listing_json(&s, &dir, hidden, &Caller::of(req.extensions())).await
-        }
+    let asker = authz::Asker::of(&req);
+    match authz::resolve_read(&s, &asker, &path).await {
+        Ok(dir) if dir.is_dir() => listing_json(&s, &dir, hidden, &asker.caller).await,
         Ok(_) => super::error(
             StatusCode::BAD_REQUEST,
             "bad_request",
             "path must be a folder",
         ),
-        Err(e) => super::path_error(e),
+        Err(e) => e.into_response(),
     }
 }
 
@@ -154,13 +149,7 @@ pub async fn listing_json(
     let root = s.root.clone();
     let fs_path = dir.fs_path.clone();
     let rel = dir.rel.clone();
-    let opts = ListOpts {
-        hidden: include_hidden && s.config.dotfiles,
-        follow_external_symlinks: s.config.follow_external_symlinks,
-        names: s.names.clone(),
-        can: folder_ops(s, caller, dir),
-        mimetypes: s.config.mimetypes.clone(),
-    };
+    let opts = list_opts(s, dir, include_hidden, caller);
     // Serializing a big listing is real work too, so it stays on the blocking thread.
     let res = tokio::task::spawn_blocking(move || {
         read_listing(&root, &fs_path, &rel, &opts).map(|l| listing_body(&l))
@@ -256,6 +245,38 @@ struct ListOpts {
     names: Arc<NameFilter>,
     can: Ops,
     mimetypes: Option<std::path::PathBuf>,
+    /// The rules and the caller, to leave out what the caller can't read.
+    access: Arc<Access>,
+    caller: Caller,
+    /// The folder's real root-relative location, `None` when it is outside the root.
+    real_dir: Option<PathBuf>,
+}
+
+fn list_opts(s: &AppState, dir: &Resolved, include_hidden: bool, caller: &Caller) -> ListOpts {
+    ListOpts {
+        hidden: include_hidden && s.config.dotfiles,
+        follow_external_symlinks: s.config.follow_external_symlinks,
+        names: s.names.clone(),
+        can: folder_ops(s, caller, dir),
+        mimetypes: s.config.mimetypes.clone(),
+        access: s.access.clone(),
+        caller: caller.clone(),
+        real_dir: s.root.rel_of(&dir.fs_path).map(Path::to_path_buf),
+    }
+}
+
+/// The parent of the folder `rel` as asked, or `None` at the root and when the caller can't
+/// read the parent, either as asked or at its real location. Blocking (it canonicalizes).
+fn readable_parent(root: &Root, rel: &str, opts: &ListOpts) -> Option<String> {
+    let parent = parent_of(rel)?;
+    if opts.access.rule_count() < 2 {
+        return Some(parent);
+    }
+    let asked = Path::new(parent.trim_matches('/'));
+    let real = fs::canonicalize(root.canon.join(asked)).ok();
+    let real = real.as_deref().and_then(|c| root.rel_of(c));
+    let ops = opts.access.ops_at(&opts.caller, asked, real);
+    ops.contains(Op::Read).then_some(parent)
 }
 
 /// Folders with more entries than this stat their entries on several threads.
@@ -363,6 +384,16 @@ fn read_listing(root: &Root, fs_path: &Path, rel: &str, opts: &ListOpts) -> io::
                 let full = fs_path.join(name);
                 let (meta, canon) =
                     visible(root, &full, *is_symlink, opts.follow_external_symlinks)?;
+                if !authz::child_readable(
+                    &opts.access,
+                    &opts.caller,
+                    root,
+                    opts.real_dir.as_deref(),
+                    name,
+                    canon.as_deref(),
+                ) {
+                    return None;
+                }
                 let target = canon.and_then(|c| link_target(root, &c, meta.is_dir(), &opts.names));
                 Some(Entry::new(rel, name, &meta, *is_symlink, target, overrides))
             })
@@ -402,7 +433,7 @@ fn read_listing(root: &Root, fs_path: &Path, rel: &str, opts: &ListOpts) -> io::
     }
     Ok(Listing {
         path: rel.to_string(),
-        parent: parent_of(rel),
+        parent: readable_parent(root, rel, opts),
         can: opts.can,
         writable: opts.can.any_write(),
         entries,
@@ -446,13 +477,7 @@ where
     let root = s.root.clone();
     let fs_path = dir.fs_path.clone();
     let rel = dir.rel.clone();
-    let opts = ListOpts {
-        hidden: include_hidden && s.config.dotfiles,
-        follow_external_symlinks: s.config.follow_external_symlinks,
-        names: s.names.clone(),
-        can: folder_ops(s, caller, dir),
-        mimetypes: s.config.mimetypes.clone(),
-    };
+    let opts = list_opts(s, dir, include_hidden, caller);
     let res = tokio::task::spawn_blocking(move || {
         read_listing(&root, &fs_path, &rel, &opts).map(|l| render(&l))
     })
