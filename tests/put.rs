@@ -100,6 +100,37 @@ async fn a_new_file_is_201_with_location_etag_and_the_entry() {
 }
 
 #[tokio::test]
+async fn a_user_from_the_auth_file_can_put_like_an_auth_user() {
+    let t = spawn(|c| {
+        c.auth_file = Some(serv::access::AuthFile::parse(
+            std::path::Path::new("users.txt"),
+            "filed:pw-filed\n",
+        ));
+        c.write = true;
+    })
+    .await;
+    let r = t
+        .client
+        .put(t.at("/notes.txt"))
+        .basic_auth("filed", Some("pw-filed"))
+        .body("hello")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    assert_eq!(std::fs::read(t.path("notes.txt")).unwrap(), b"hello");
+    let r = t
+        .client
+        .put(t.at("/notes.txt"))
+        .basic_auth("filed", Some("wrong"))
+        .body("bye")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
 async fn no_write_header_is_needed_and_sending_one_changes_nothing() {
     let t = server(|_| {}).await;
     let r = put(&t, "/a.txt").send().await.unwrap();
