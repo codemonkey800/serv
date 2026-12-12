@@ -287,6 +287,11 @@ On a phone or tablet, Upload also offers **Take photo** and **Record video**. Ea
 
 Editing is for the code, text and Markdown viewers. JSON, CSV and HTML files have no Edit button. With `--gzip` or `--brotli`, a file that has a precompressed copy can't be edited, because that copy is what visitors get.
 
+<picture>
+  <source type="image/webp" srcset="docs/images/edit.webp">
+  <img src="docs/images/edit.png" alt="Edit in place: server.rs is open in the code viewer, and a click on Edit turns it into a text editor. The view zooms in on the /healthz route, where a double-click selects &quot;ok&quot;, &quot;healthy&quot; is typed over it and &quot;unsaved changes&quot; appears. ⌘S saves: the file size changes from 742 B to 747 B, the note clears and a Saved toast appears. The file then changes on disk, and the next edit and ⌘S show a red bar, &quot;This file changed elsewhere since you opened it&quot;, with Reload, Overwrite and Keep editing. A click on Overwrite saves anyway.">
+</picture>
+
 ![Write mode with New folder, New file, New paste and Upload in the header, and an upload queue with one file done and three in progress](docs/images/write-upload.png)
 
 To allow only some of that, use `--allow-upload`, `--allow-mkdir`, `--allow-rename`, `--allow-delete` and `--allow-edit` instead. `--write` is all five. For an upload-only drop box:

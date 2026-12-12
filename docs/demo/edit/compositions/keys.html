@@ -1,0 +1,63 @@
+<template>
+  <style>
+    @font-face {
+      font-family: "Geist Mono";
+      src: url("assets/fonts/GeistMono-Medium.woff2") format("woff2");
+      font-weight: 500;
+    }
+    #root {
+      position: absolute;
+      inset: 0;
+    }
+    /* The app's own shortcut hints (kbd: surface, strong border, mono), drawn at video size. */
+    .key {
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 812px;
+      height: 84px;
+      display: flex;
+      justify-content: center;
+    }
+    .cap {
+      min-width: 84px;
+      height: 84px;
+      padding: 0 24px;
+      border-radius: 14px;
+      border: 1.5px solid #313b52;
+      border-bottom-width: 5px;
+      background: #171d2e;
+      color: #e9edf3;
+      font: 500 40px/78px "Geist Mono", monospace;
+      text-align: center;
+      box-shadow: 0 18px 40px rgba(0, 0, 0, 0.55);
+    }
+    /* ⌘ and ⌫ come from a fallback font that draws them small: bring them up to the letters' size. */
+    .sym {
+      display: inline-block;
+      font-size: 50px;
+      line-height: 78px;
+      vertical-align: top;
+      margin-right: 2px;
+    }
+  </style>
+  <div id="root" data-composition-id="keys" data-width="1920" data-height="1080">
+    <!-- Absolute times; each key changes the editor on the same frame (start + 0.05). -->
+    <div id="k-save1" class="clip key" data-start="3.7" data-duration="0.6" data-track-index="0"><div class="cap"><span class="sym">⌘</span>S</div></div>
+    <div id="k-back" class="clip key" data-start="6.65" data-duration="0.45" data-track-index="0"><div class="cap"><span class="sym">⌫</span></div></div>
+    <div id="k-save2" class="clip key" data-start="7.15" data-duration="0.6" data-track-index="0"><div class="cap"><span class="sym">⌘</span>S</div></div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+    // Each cap arrives in 0.05 s, presses down on the frame its action lands (start + 0.05), and is gone on
+    // the clip's last frame: a cut, not a fade, which would leave a faint copy in the lossy WebP.
+    document.querySelectorAll(".key").forEach((key) => {
+      const cap = key.querySelector(".cap");
+      const start = parseFloat(key.dataset.start);
+      tl.fromTo(cap, { opacity: 0, y: 10 }, { opacity: 1, y: 0, duration: 0.05, ease: "expo.out" }, start);
+      tl.to(cap, { y: 4, borderBottomWidth: "1.5px", duration: 0.05, ease: "power2.in" }, start + 0.05);
+      tl.to(cap, { y: 0, borderBottomWidth: "5px", duration: 0.12, ease: "power2.out" }, start + 0.1);
+    });
+    window.__timelines["keys"] = tl;
+  </script>
+</template>

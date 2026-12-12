@@ -64,3 +64,21 @@ ffmpeg -i renders/resume.mp4 -vf "fps=24,scale=1280:-1:flags=lanczos" \
 - `capture.sh` serves a temp copy of `Documents/` with `--write`, clicks Upload and throttles the upload to 420 KB/s. Once serv holds about 45% of the file, it kills serv (the open request fails and the row shows **Resuming…**) and takes the page offline. Then it restarts serv on the same port and goes back online. The frames become `upload.mp4` (real time), `open.png` is the opening state, and `cues.json` records when each event happened and the `Upload-Offset` of every request.
 - `compositions/upload.html` cuts the recording into five pieces, speeds the upload up 1.6x and shortens the offline wait. The cue times in its comments come from `cues.json`, so a new capture needs them checked.
 - Encode at `-q:v 100`. At 80 to 95 the WebP encoder treats near-black pixels as unchanged, and the queue panel leaves faint blocks on the background after the camera pulls back.
+
+## Edit clip
+
+`docs/images/edit.webp` shows edit in place: click Edit on `server.rs`, change a line, save with `mod+S`, then a second save that hits the conflict bar and goes through with Overwrite. `docs/images/edit.png` is its still fallback.
+
+```sh
+cargo build --release
+docs/demo/fixture.sh                 # demo folder in /tmp/serv-demo
+docs/demo/edit/capture.sh            # 2x UI states and pointer targets -> edit/assets/capture/
+cd docs/demo/edit
+npx hyperframes preview              # optional: scrub and edit in the browser
+./encode.sh                          # -> ../../images/edit.webp and edit.png
+```
+
+- `capture.sh` runs serv with `--allow-edit` on a copy of the fixture's `Documents/`, takes one screenshot per state (hover, selection, each typed key, saved, conflict) and writes the pointer's click targets to `targets.json`. Between the two saves it changes `server.rs` on disk, which is what makes the second save conflict.
+- `compositions/editor.html` holds the captures, the camera and the pointer; `keys.html` holds the ⌘S and ⌫ key caps. Each cut lands on the click or key that causes it.
+- `encode.sh` renders a PNG sequence and encodes it with `webpanim.c` (libwebp, q88, a keyframe every 4-7 frames, mixed lossy/lossless), not with ffmpeg's `libwebp_anim`. ffmpeg's encoder can't set the keyframe interval, and its frames left faint copies of zoomed-in text on the dark editor after camera moves, even at `-q:v 100`.
+- The clip ends on the window, still opaque, shrinking away, and the loop cuts to frame 0, the empty ground. A fade to the ground left a faint copy of the window at the loop seam. Fade nothing out to the dark ground: cut instead.
