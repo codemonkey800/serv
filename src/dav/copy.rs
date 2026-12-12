@@ -39,7 +39,7 @@ use crate::access::Op;
 use crate::api::authz::{self, Asker};
 use crate::api::error as json_error;
 use crate::api::fs as api_fs;
-use crate::names::{Excluded, is_upload_temp};
+use crate::names::Excluded;
 use crate::safe_path::{self, ResolveOpts};
 use crate::state::AppState;
 use crate::write::{self, Ctx, OnConflict, PartGuard, Preconditions, WriteError, WriteResult};
@@ -72,7 +72,7 @@ async fn run(s: &AppState, req: Request) -> Result<Response, Response> {
     // These come before the lock gate, whose path check would answer a 404 for them.
     door::refuse_probe(&dest, true)?;
     let (dest_parent, dest_name) = door::split(&dest)?;
-    refuse_reserved(&dest, &dest_name)?;
+    door::refuse_reserved(&dest, &dest_name)?;
     let deep = match door::depth(headers)? {
         Some(Depth::Zero) => false,
         Some(Depth::One) => {
@@ -135,18 +135,6 @@ async fn run(s: &AppState, req: Request) -> Result<Response, Response> {
 
 fn forbidden(message: &str) -> Response {
     json_error(StatusCode::FORBIDDEN, "forbidden", message)
-}
-
-/// A 403 when the first segment of `rest` is a name serv answers itself (`__serv`, `dav`), or
-/// the new `name` is one of serv's upload temp files. Compared decoded, as the file server
-/// resolves it.
-fn refuse_reserved(rest: &str, name: &str) -> Result<(), Response> {
-    let key = door::lock_key(rest).unwrap_or_default();
-    let first = key.components().next().map(|c| c.as_os_str());
-    if is_upload_temp(name) || first.is_some_and(|f| f == "__serv" || f == "dav") {
-        return Err(forbidden("that name is reserved for serv"));
-    }
-    Ok(())
 }
 
 /// Tells the engine to stop between entries when the handler's future is dropped (the client
@@ -714,7 +702,7 @@ fn create_part(part: &Path, private: bool) -> io::Result<fs::File> {
 mod tests {
     use super::*;
     use crate::access::{Access, Caller, Ops};
-    use crate::names::NameFilter;
+    use crate::names::{NameFilter, is_upload_temp};
     use crate::safe_path::Root;
 
     fn ctx_for(dir: &Path) -> Ctx {

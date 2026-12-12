@@ -13,7 +13,6 @@ use axum::http::StatusCode;
 use axum::response::Response;
 
 use super::door::{self, Depth, Touch, Verb};
-use super::mkcol::refuse_reserved;
 use crate::access::Op;
 use crate::api::authz::{self, Asker};
 use crate::api::error as json_error;
@@ -59,7 +58,7 @@ pub async fn handle(s: &AppState, req: Request) -> Response {
         Ok(p) => p,
         Err(res) => return res,
     };
-    if let Err(res) = refuse_reserved(&dest, &dest_name) {
+    if let Err(res) = door::refuse_reserved(&dest, &dest_name) {
         return res;
     }
     let (src_key, dest_key) = match (door::lock_key(&src), door::lock_key(&dest)) {

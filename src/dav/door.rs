@@ -12,7 +12,7 @@
 //! path with no trailing slash ([`lock_key`]).
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use axum::body::Body;
@@ -22,11 +22,11 @@ use percent_encoding::percent_decode_str;
 
 pub use super::locks::Scope as Touch;
 use super::{has_probe_segment, ifheader, xml};
-use crate::access::{Caller, Op};
+use crate::access::{Caller, Op, Ops};
 use crate::api::authz::{self, Asker};
 use crate::api::fs::{self as api_fs, Door};
 use crate::api::{error as json_error, path_error};
-use crate::names::NameFilter;
+use crate::names::{NameFilter, is_upload_temp};
 use crate::prefix::Stripped;
 use crate::safe_path::{self, PathError};
 use crate::state::AppState;
@@ -228,6 +228,41 @@ pub fn overwrite(headers: &HeaderMap) -> Result<bool, Response> {
 /// filter (a lock can name any path). A 400 for a bad path.
 pub fn lock_key(rest: &str) -> Result<PathBuf, Response> {
     safe_path::asked(rest, &NameFilter::default()).map_err(path_error)
+}
+
+/// A 403 when the first segment of `rest` is a name serv answers itself (`__serv`, and `dav`
+/// while the mount is on), or the new `name` is one of serv's upload temp files
+/// (`.serv-upload-*.part`). The segment is compared decoded, as the file server resolves it.
+/// A creating verb (`PUT`, `MKCOL`, `LOCK` on a missing path, a `MOVE` or `COPY` destination)
+/// calls this before [`lock_gate`], whose path check would answer a 404 for a `.part` name.
+pub fn refuse_reserved(rest: &str, name: &str) -> Result<(), Response> {
+    let key = lock_key(rest).unwrap_or_default();
+    let first = key.components().next().map(|c| c.as_os_str());
+    if is_upload_temp(name) || first.is_some_and(|f| f == "__serv" || f == "dav") {
+        return Err(json_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "that name is reserved for serv",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `caller` holds a write operation at the path `key` or in the folder holding it
+/// (D29: `ops(P) ∪ ops(parent(P))`), each as asked and, when known, at its real location.
+/// What `OPTIONS` advertises for `LOCK`, `UNLOCK` and `PROPPATCH`, and what they check.
+pub fn may_write_at(
+    s: &AppState,
+    caller: &Caller,
+    key: &Path,
+    real: Option<&Path>,
+    real_parent: Option<&Path>,
+) -> bool {
+    let own = s.access.ops_at(caller, key, real);
+    let parent = key
+        .parent()
+        .map_or(Ops::NONE, |p| s.access.ops_at(caller, p, real_parent));
+    own.union(parent).any_write()
 }
 
 /// A 423 `locked`.
@@ -645,6 +680,58 @@ mod tests {
         for bad in ["", "yes", "TF", "1"] {
             assert_eq!(o(Some(bad)).unwrap_err().status(), 400, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn reserved_names_are_403_for_serv_and_its_temp_files() {
+        assert!(refuse_reserved("/a/b.txt", "b.txt").is_ok());
+        assert!(refuse_reserved("/dav-notes/x", "x").is_ok());
+        for (rest, name) in [
+            ("/__serv/x", "x"),
+            ("/dav/x", "x"),
+            ("/%64av/x", "x"),
+            ("/dav", "dav"),
+            ("/d/.serv-upload-abc.part", ".serv-upload-abc.part"),
+        ] {
+            assert_eq!(
+                refuse_reserved(rest, name).unwrap_err().status(),
+                403,
+                "{rest}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_write_op_at_the_path_or_its_folder_counts() {
+        // Alice may upload in `f1` only (rule 1); everywhere else she reads.
+        let (s, _t) = state(vec![
+            Grants::users(Ops::READ),
+            Grants::users(Ops::READ.with(Op::Upload)),
+        ]);
+        let may = |path: &str, real: Option<&str>, real_parent: Option<&str>| {
+            may_write_at(
+                &s,
+                &alice(),
+                Path::new(path),
+                real.map(Path::new),
+                real_parent.map(Path::new),
+            )
+        };
+        // The folder itself (the rule at the path), a name in it (the rule at its parent).
+        assert!(may("f1", None, None));
+        assert!(may("f1/a.txt", None, None));
+        assert!(may("f1/sub/a.txt", None, None));
+        // Next to it, and the root.
+        assert!(!may("f2", None, None));
+        assert!(!may("a.txt", None, None));
+        assert!(!may("", None, None));
+        // For real: a link in `f1` leading to a place she can't write is no way in.
+        assert!(!may("f1/link", Some("elsewhere"), Some("elsewhere")));
+        assert!(may("f1/a.txt", Some("f1/a.txt"), Some("f1")));
+        // The root folder is held by the rule at the root alone.
+        let (s, _t) = state(vec![Grants::users(Ops::READ.with(Op::Mkdir))]);
+        assert!(may_write_at(&s, &alice(), Path::new(""), None, None));
+        assert!(may_write_at(&s, &alice(), Path::new("a"), None, None));
     }
 
     #[test]

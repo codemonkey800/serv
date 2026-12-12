@@ -7,7 +7,7 @@
 //!
 //! The order is the plan's: [`door::guard_any`], the body (at most 64 KiB, a 413 past it, a 400
 //! when it isn't a `propertyupdate`), the read check on the path (a 404 when it's missing), any
-//! write operation in the folder holding it (a 403), then the lock gate on the path itself.
+//! write operation at the path or in the folder holding it (D29, a 403), then the lock gate on the path itself.
 
 use std::path::{Path, PathBuf};
 
@@ -52,14 +52,11 @@ pub async fn handle(s: &AppState, req: Request) -> Response {
         Ok(k) => k,
         Err(res) => return res,
     };
-    // Any write operation in the folder holding the path, as asked and for real (D4).
-    let asked = key.parent().map(Path::to_path_buf).unwrap_or_default();
-    let real = real_folder(s, &asked).await;
-    if !s
-        .access
-        .ops_at(&asker.caller, &asked, real.as_deref())
-        .any_write()
-    {
+    // A write operation at the path or in the folder holding it, as asked and for real (D29).
+    let parent = key.parent().map(Path::to_path_buf).unwrap_or_default();
+    let real_parent = real_folder(s, &parent).await;
+    let real = s.root.rel_of(&resolved.fs_path);
+    if !door::may_write_at(s, &asker.caller, &key, real, real_parent.as_deref()) {
         let shown = format!("/{}", key.display());
         return authz::refuse(
             s,

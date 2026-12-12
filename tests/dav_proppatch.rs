@@ -268,9 +268,9 @@ async fn a_caller_with_no_write_op_in_that_folder_is_403() {
     assert_eq!(error_code(res).await, "forbidden");
     let res = send(&srv, "bob", "PROPPATCH", "/dav/drop/b.txt", WIN32, &[]).await;
     refused(res).await;
-    // The folder-holding rule decides, not what the path itself is.
+    // The rule at the path or at its folder counts (D29): `/drop` itself is where bob writes.
     let res = send(&srv, "bob", "PROPPATCH", "/dav/drop", WIN32, &[]).await;
-    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    refused(res).await;
     refused(patch(&srv, "/dav/a.txt", WIN32).await).await;
 }
 

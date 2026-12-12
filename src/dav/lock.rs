@@ -19,7 +19,6 @@ use axum::response::Response;
 
 use super::door::{self, Depth, Touch, Verb};
 use super::locks::{self, LockError, UnlockError};
-use super::mkcol::refuse_reserved;
 use super::xml::{self, LockInfo, LockScope, LockView, Owner};
 use crate::api::authz::{self, Asker};
 use crate::api::error as json_error;
@@ -59,7 +58,7 @@ async fn lock(s: &AppState, req: Request) -> Response {
             Ok(p) => p,
             Err(r) => return r,
         };
-        if let Err(r) = refuse_reserved(&rest, &name) {
+        if let Err(r) = door::refuse_reserved(&rest, &name) {
             return r;
         }
         Some((parent, name))
@@ -200,18 +199,20 @@ async fn take(
     let Lockable { rest, key, target } = at;
     let place = look(s, rest, target.clone()).await;
     // Any write operation in the folder holding the path, as asked and for real (D4).
-    if place.exists {
-        let asked = key.parent().map(Path::to_path_buf).unwrap_or_default();
-        let ops = s
-            .access
-            .ops_at(&asker.caller, &asked, place.real_parent.as_deref());
-        if !ops.any_write() {
-            return authz::refuse(
-                s,
-                asker,
-                format!("locking is not allowed at {}", rel_of(&key)),
-            );
-        }
+    if place.exists
+        && !door::may_write_at(
+            s,
+            &asker.caller,
+            &key,
+            place.real.as_deref(),
+            place.real_parent.as_deref(),
+        )
+    {
+        return authz::refuse(
+            s,
+            asker,
+            format!("locking is not allowed at {}", rel_of(&key)),
+        );
     }
     let new_file = match (&target, place.exists) {
         (Some(t), false) => {
@@ -268,6 +269,19 @@ struct Place {
     exists: bool,
     /// Root-relative real location of the folder holding it (`None`: not found or outside).
     real_parent: Option<PathBuf>,
+    /// Root-relative real location of the path itself once links are followed (`None`: it isn't
+    /// there, or leads outside the root).
+    real: Option<PathBuf>,
+}
+
+impl Place {
+    fn missing() -> Place {
+        Place {
+            exists: false,
+            real_parent: None,
+            real: None,
+        }
+    }
 }
 
 /// Looks at the path as a write does: the parent folder resolved with the name filter, then the
@@ -286,10 +300,7 @@ async fn look(s: &AppState, rest: &str, target: Option<(String, String)>) -> Pla
             None => (rest.as_str(), None),
         };
         let Ok(dir) = safe_path::resolve(&root, parent, &opts) else {
-            return Place {
-                exists: false,
-                real_parent: None,
-            };
+            return Place::missing();
         };
         let real_parent = root.rel_of(&dir.fs_path).map(Path::to_path_buf);
         let exists = match name {
@@ -302,16 +313,24 @@ async fn look(s: &AppState, rest: &str, target: Option<(String, String)>) -> Pla
                         .is_ok_and(|p| std::fs::symlink_metadata(p).is_ok())
             }
         };
+        // The path itself, links followed, for the rule that holds there.
+        let real = if !exists {
+            None
+        } else if name.is_none() {
+            real_parent.clone()
+        } else {
+            safe_path::resolve(&root, &rest, &opts)
+                .ok()
+                .and_then(|r| root.rel_of(&r.fs_path).map(Path::to_path_buf))
+        };
         Place {
             exists,
             real_parent,
+            real,
         }
     })
     .await
-    .unwrap_or(Place {
-        exists: false,
-        real_parent: None,
-    })
+    .unwrap_or_else(|_| Place::missing())
 }
 
 /// Makes the empty file a `LOCK` on a missing path stands for: [`write::prepare_dav_put`] with
