@@ -2,6 +2,7 @@
 # Captures the real app for the README demo video: the terminal banner and one 2x screenshot per UI state.
 #
 #   docs/demo/capture.sh [OUT]       (default OUT: docs/demo/video/assets/capture)
+#   S=name docs/demo/capture.sh      (playwright-cli session name, default serv-demo-capture)
 #
 # Builds the fixture first (docs/demo/fixture.sh) when it is missing. Needs a built serv
 # (SERV, default target/release/serv) and playwright-cli. With bwrap installed, the banner is
@@ -13,7 +14,9 @@ OUT=${1:-$HERE/video/assets/capture}
 FIXTURE=${FIXTURE:-/tmp/serv-demo}
 SERV=${SERV:-$HERE/../../target/release/serv}
 LAN=${LAN:-192.168.1.117}             # address shown in the banner (and in its QR code)
+S=${S:-serv-demo-capture}
 mkdir -p "$OUT"
+OUT=$(cd "$OUT" && pwd)
 [[ -d "$FIXTURE/Pictures" ]] || "$HERE/fixture.sh" "$FIXTURE"
 
 # --- terminal banner -------------------------------------------------------
@@ -34,7 +37,10 @@ echo "banner -> $OUT/banner.txt, $OUT/qr.svg"
 log=$(mktemp)
 "$SERV" -a 127.0.0.1 -p 0 --no-qr -s "$FIXTURE" >"$log" 2>&1 &
 serv_pid=$!
-trap 'kill $serv_pid 2>/dev/null; playwright-cli -s=$S close >/dev/null 2>&1 || true' EXIT
+# playwright-cli writes .playwright-cli/ into its working directory, so run it from a temp one.
+WORK=$(mktemp -d)
+cd "$WORK"
+trap 'kill $serv_pid 2>/dev/null; playwright-cli -s=$S close >/dev/null 2>&1 || true; rm -rf "$WORK"' EXIT
 # -s hides the banner, so read the port from the socket table.
 for _ in $(seq 50); do
   port=$(ss -ltnp 2>/dev/null | grep "pid=$serv_pid," | grep -o '127.0.0.1:[0-9]*' | cut -d: -f2 || true)
@@ -42,7 +48,6 @@ for _ in $(seq 50); do
 done
 URL="http://127.0.0.1:$port"
 
-S=serv-demo-capture
 P() { playwright-cli -s=$S "$@" >/dev/null; }
 shot() { # shot NAME [SETTLE_SECONDS]
   sleep "${2:-0.6}"
