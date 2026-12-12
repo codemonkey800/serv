@@ -3,8 +3,8 @@ import { Show } from '@solidjs/web';
 import { flush } from 'solid-js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ViewerFrame, resetViewer, sameType, setSameType } from '.';
-import type { ZipListing } from '../api/types';
-import { mode, startRouter, viewUrl } from '../app/router';
+import type { Entry, Op, ZipListing } from '../api/types';
+import { mode, navigate, startRouter, viewUrl } from '../app/router';
 import { setSingleForTest } from '../app/single';
 import { Browser } from '../browser';
 import { setFilter, setSort } from '../browser/order';
@@ -513,5 +513,189 @@ describe('single-file mode', () => {
     press('Escape');
     await settle();
     expect(location.pathname + location.search).toBe(viewUrl('/pics.zip'));
+  });
+});
+
+describe('edit mode in the frame', () => {
+  const T = '/e/';
+  const mdFile = (over: Partial<Entry> = {}) => entry(T, 'n.md', 'markdown', { size: 6, ...over });
+  const txt = (over: Partial<Entry> = {}) => entry(T, 'c.txt', 'text', { size: 5, ...over });
+  const TXT_ZIP: ZipListing = {
+    prefix: '',
+    entries: [{ name: 't.txt', entry: 't.txt', isDir: false, size: 3, compressedSize: 3, mtime: 0, kind: 'text' }],
+  };
+
+  /** A folder with a text file, a Markdown file and a PNG; GET and PUT on the files behave like a disk. */
+  function editServer(opts: { can?: Op[]; entries?: Entry[]; maxEdit?: number } = {}) {
+    const can = opts.can ?? ['read', 'edit'];
+    const entries = opts.entries ?? [txt(), mdFile(), entry(T, 'p.png', 'image', { mime: 'image/png' })];
+    const disk: Record<string, string> = { '/e/c.txt': 'hello', '/e/n.md': '# Hi\n' };
+    const puts: { name: string; body: string }[] = [];
+    const base = stubServer({
+      info: { ...INFO, maxEdit: opts.maxEdit ?? 1048576 },
+      lists: { [T]: listing(T, entries, can) },
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const u = new URL(String(input), 'http://x');
+        if (u.pathname === '/__serv/api/fs/edit' && init?.method === 'PUT') {
+          const name = u.searchParams.get('name') ?? '';
+          const body = String(init.body);
+          puts.push({ name, body });
+          disk[T + name] = body;
+          const saved = { ...entries.find((e) => e.name === name)!, size: body.length, mtime: 99 };
+          return new Response(JSON.stringify(saved), { headers: { ETag: '"v2"', 'Content-Type': 'application/json' } });
+        }
+        if (u.pathname === '/__serv/api/zip/list') {
+          return new Response(JSON.stringify(TXT_ZIP), { headers: { 'Content-Type': 'application/json' } });
+        }
+        if (u.pathname === '/__serv/zip/entry') return new Response('zip text');
+        if (!u.pathname.startsWith('/__serv/') && u.pathname in disk) {
+          return new Response(disk[u.pathname], { headers: { ETag: '"v1"' } });
+        }
+        return base(input, init);
+      }),
+    );
+    return { puts, disk };
+  }
+
+  async function show(url: string) {
+    go(url);
+    const r = render(() => <ViewerFrame />);
+    await settle();
+    return r;
+  }
+  const editBtn = (c: HTMLElement) => c.querySelector<HTMLButtonElement>('[data-action="edit"]');
+  const lazyEdit = (c: HTMLElement) =>
+    vi.waitFor(
+      () => {
+        expect(editBtn(c)).not.toBeNull();
+        return editBtn(c)!;
+      },
+      { timeout: 5000 },
+    );
+
+  it('shows Edit only where the folder grants edit', async () => {
+    editServer({ can: ['read', 'upload'] });
+    const { container } = await show('/e/c.txt?view');
+    await vi.waitFor(() => expect(container.querySelector('[data-viewer="code"]')).not.toBeNull(), { timeout: 5000 });
+    await settle();
+    expect(editBtn(container)).toBeNull();
+  });
+
+  it('shows Edit for text and Markdown files with edit in can', async () => {
+    editServer();
+    const t = await show('/e/c.txt?view');
+    expect(await lazyEdit(t.container)).toBeEnabled();
+    t.unmount();
+    const m = await show('/e/n.md?view');
+    expect(await lazyEdit(m.container)).toBeEnabled();
+  });
+
+  it('never offers Edit for a symlink', async () => {
+    editServer({ entries: [txt({ isSymlink: true })] });
+    const { container } = await show('/e/c.txt?view');
+    await vi.waitFor(() => expect(container.querySelector('[data-viewer="code"]')).not.toBeNull(), { timeout: 5000 });
+    await settle();
+    expect(editBtn(container)).toBeNull();
+  });
+
+  it('never offers Edit for a zip entry', async () => {
+    editServer();
+    const { container } = await show('/e/a.zip?view&entry=t.txt');
+    await vi.waitFor(() => expect(container.querySelector('[data-viewer="code"]')).not.toBeNull(), { timeout: 5000 });
+    await settle();
+    expect(editBtn(container)).toBeNull();
+  });
+
+  it('never offers Edit in single-file mode', async () => {
+    editServer();
+    setSingleForTest(true);
+    const { container } = await show('/e/c.txt?view');
+    await vi.waitFor(() => expect(container.querySelector('[data-viewer="code"]')).not.toBeNull(), { timeout: 5000 });
+    await settle();
+    expect(editBtn(container)).toBeNull();
+  });
+
+  it('disables Edit over the server cap', async () => {
+    editServer({ maxEdit: 3 });
+    const { container } = await show('/e/c.txt?view');
+    expect(await lazyEdit(container)).toBeDisabled();
+  });
+
+  it('shows the saved size in the header after a save', async () => {
+    const { puts } = editServer();
+    const { container } = await show('/e/c.txt?view');
+    fireEvent.click(await lazyEdit(container));
+    const field = (await vi.waitFor(() => screen.getByLabelText('Edit c.txt'))) as HTMLTextAreaElement;
+    await settle();
+    expect(container.querySelector('.vname small')?.textContent).toContain('5 B');
+    fireEvent.input(field, { target: { value: 'hello, world' } });
+    await settle();
+    fireEvent.click(container.querySelector('[data-action="save"]')!);
+    await settle();
+    expect(puts).toEqual([{ name: 'c.txt', body: 'hello, world' }]);
+    expect(container.querySelector('.vname small')?.textContent).toContain('12 B');
+  });
+
+  describe('unsaved changes', () => {
+    async function dirtyEditor() {
+      editServer();
+      const { container } = await show('/e/c.txt?view');
+      fireEvent.click(await lazyEdit(container));
+      const field = (await vi.waitFor(() => screen.getByLabelText('Edit c.txt'))) as HTMLTextAreaElement;
+      await settle();
+      fireEvent.input(field, { target: { value: 'changed' } });
+      await settle();
+      for (const t of toastItems()) dismissToast(t.id);
+      return { container, field };
+    }
+    const blocked = () => toastItems().some((t) => /Save or discard/.test(t.message));
+
+    it('blocks close, Esc, stepping and navigate', async () => {
+      const { container } = await dirtyEditor();
+      screen.getByLabelText('Close viewer (Esc)').click();
+      await settle();
+      expect(blocked()).toBe(true);
+      expect(where()).toBe('/e/c.txt?view');
+      for (const t of toastItems()) dismissToast(t.id);
+      press('Escape');
+      await settle();
+      expect(blocked()).toBe(true);
+      for (const t of toastItems()) dismissToast(t.id);
+      screen.getByLabelText('Next file').click();
+      await settle();
+      expect(blocked()).toBe(true);
+      press('ArrowRight');
+      await settle();
+      navigate('/e/n.md?view');
+      await settle();
+      expect(where()).toBe('/e/c.txt?view');
+      expect(shownName(container)).toBe('c.txt');
+    });
+
+    it('unlocks once the editor is closed', async () => {
+      const { container } = await dirtyEditor();
+      fireEvent.click(container.querySelector('[data-action="done"]')!);
+      await settle();
+      fireEvent.click(screen.getByRole('button', { name: 'Discard' }));
+      await settle();
+      expect(container.querySelector('[data-editor]')).toBeNull();
+      for (const t of toastItems()) dismissToast(t.id);
+      navigate('/e/n.md?view');
+      await settle();
+      expect(where()).toBe('/e/n.md?view');
+      expect(blocked()).toBe(false);
+    });
+
+    it('unlocks after a save', async () => {
+      const { container } = await dirtyEditor();
+      fireEvent.click(container.querySelector('[data-action="save"]')!);
+      await settle();
+      navigate('/e/n.md?view');
+      await settle();
+      expect(where()).toBe('/e/n.md?view');
+    });
   });
 });

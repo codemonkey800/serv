@@ -1,11 +1,12 @@
 import { fireEvent, render, screen } from '@solidjs/testing-library';
-import { flush } from 'solid-js';
+import { createSignal, flush } from 'solid-js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Entry } from '../../api/types';
 import { setPrefixForTest } from '../../app/prefix';
 import { theme } from '../../app/theme';
 import { clearPreloads } from '../../viewer/preload';
-import type { ViewerProps } from '../types';
+import type { EditProps, ViewerProps } from '../types';
+import { press } from '../../browser/testutil';
 import MarkdownViewer, { RAW_KEY, RAW_ONLY_BYTES } from '.';
 import { articleLink, hashTarget } from './article';
 import { docBase, fenceLang, hasMermaid, linkRef, rawRef, renderMarkdown, slugify } from './render';
@@ -34,8 +35,8 @@ function entry(name: string, size = 100, path = '/docs/' + name): Entry {
   return { name, path, kind: 'markdown', mime: 'text/markdown', size, mtime: 0, isDir: false, isSymlink: false, hidden: false };
 }
 
-function props(e: Entry, src = '/docs/' + encodeURIComponent(e.name)): ViewerProps {
-  return { entry: e, src, siblings: [e], onEnded() {}, setActions() {} };
+function props(e: Entry, src = '/docs/' + encodeURIComponent(e.name), edit?: EditProps): ViewerProps {
+  return { entry: e, src, siblings: [e], onEnded() {}, setActions() {}, edit };
 }
 
 function serve(body: string) {
@@ -491,5 +492,87 @@ describe('article helpers', () => {
       const strong = root.querySelector('a strong')!;
       expect(articleLink(click(strong), root)).toEqual({ kind: 'hash', href: '#section' });
     });
+  });
+});
+
+describe('edit mode', () => {
+  function disk(body: string) {
+    const state = { body, gets: 0, puts: [] as string[] };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        if (init?.method === 'PUT') {
+          state.body = String(init.body);
+          state.puts.push(state.body);
+          const e = { ...entry('notes.md', state.body.length), mtime: 5 };
+          return new Response(JSON.stringify(e), { headers: { ETag: '"v2"', 'Content-Type': 'application/json' } });
+        }
+        state.gets++;
+        return new Response(state.body, { headers: { ETag: '"v1"' } });
+      }),
+    );
+    return state;
+  }
+  const editProps = (over: Partial<EditProps> = {}): EditProps => ({
+    maxBytes: 1024,
+    onSaved: vi.fn(),
+    setDirty: vi.fn(),
+    ...over,
+  });
+
+  it('has no Edit button without edit props', async () => {
+    serve('# T\n');
+    render(() => <MarkdownViewer {...props(entry('notes.md'))} />);
+    await settle();
+    expect(document.querySelector('[data-action="edit"]')).toBeNull();
+  });
+
+  it('disables Edit over the cap, with the reason', async () => {
+    serve('# T\n');
+    render(() => <MarkdownViewer {...props(entry('notes.md', 5000), undefined, editProps())} />);
+    await settle();
+    const b = document.querySelector('[data-action="edit"]') as HTMLButtonElement;
+    expect(b.disabled).toBe(true);
+    expect(b.title).toMatch(/read-only/);
+    press('e');
+    await settle();
+    expect(document.querySelector('[data-editor]')).toBeNull();
+  });
+
+  it('edits on the button and the E key, wraps the field, and shows the new rendering after a save', async () => {
+    const d = disk('# Old\n');
+    const [e, setE] = createSignal(entry('notes.md', 6));
+    const setDirty = vi.fn();
+    const onSaved = vi.fn((saved: Entry) => setE(saved));
+    const { container } = render(() => <MarkdownViewer {...props(e(), undefined, editProps({ setDirty, onSaved }))} />);
+    await settle();
+    expect(container.querySelector('article.md h1')?.textContent).toBe('Old');
+    fireEvent.click(document.querySelector('[data-action="edit"]')!);
+    const field = (await vi.waitFor(() => screen.getByLabelText('Edit notes.md'))) as HTMLTextAreaElement;
+    expect(field.getAttribute('wrap')).toBe('soft');
+    expect(container.querySelector('.mdv')).toHaveAttribute('hidden');
+    await settle();
+    fireEvent.input(field, { target: { value: '# Fresh\n' } });
+    await settle();
+    expect(setDirty).toHaveBeenLastCalledWith(true);
+    fireEvent.click(document.querySelector('[data-action="save"]')!);
+    await settle();
+    expect(d.puts).toEqual(['# Fresh\n']);
+    expect(setDirty).toHaveBeenLastCalledWith(false);
+    const gets = d.gets;
+    fireEvent.click(document.querySelector('[data-action="done"]')!);
+    await settle();
+    expect(document.querySelector('[data-editor]')).toBeNull();
+    expect(container.querySelector('.mdv')).not.toHaveAttribute('hidden');
+    expect(container.querySelector('article.md h1')?.textContent).toBe('Fresh');
+    expect(d.gets).toBe(gets);
+  });
+
+  it('opens on E', async () => {
+    disk('# T\n');
+    render(() => <MarkdownViewer {...props(entry('notes.md'), undefined, editProps())} />);
+    await settle();
+    press('e');
+    await vi.waitFor(() => expect(screen.getByLabelText('Edit notes.md')).toBeInTheDocument());
   });
 });

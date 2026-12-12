@@ -1,5 +1,5 @@
 import { Show } from '@solidjs/web';
-import { createEffect, createSignal, onCleanup } from 'solid-js';
+import { createEffect, createSignal, onCleanup, untrack } from 'solid-js';
 import { UI_HEADERS } from '../../api/client';
 import { isAbort } from '../../api/error';
 import { navigate } from '../../app/router';
@@ -11,6 +11,7 @@ import { toast } from '../../lib/toast';
 import { copyText } from '../../share';
 import { preloadedText } from '../../viewer/preload';
 import Fallback from '../fallback';
+import { createEditMode } from '../edit/mode';
 import type { ViewerProps } from '../types';
 import { IconCode } from './icons';
 import { articleLink, docBase, enhance, hashTarget, renderMarkdown } from './article';
@@ -85,6 +86,13 @@ export default function MarkdownViewer(props: ViewerProps) {
   const [doc, setDoc] = createSignal<{ n: number; text: string } | null>(null, { ownedWrite: true });
   let article: HTMLElement | undefined;
   let renderedText: string | null = null;
+  // The text an edit just saved, which the viewer already holds: the new size must not refetch it.
+  let saved: { src: string; size: number } | null = null;
+
+  const editor = createEditMode(props, (text, e) => {
+    saved = { src: props.src, size: e.size };
+    setLoaded({ src: props.src, text, truncated: false });
+  });
 
   const current = () => {
     const l = loaded();
@@ -96,6 +104,9 @@ export default function MarkdownViewer(props: ViewerProps) {
   createEffect(
     () => ({ src: props.src, size: props.entry.size }),
     ({ src, size }) => {
+      const known = saved;
+      saved = null;
+      if (known && known.src === src && known.size === size && untrack(loaded)?.src === src) return;
       const ctrl = new AbortController();
       setFailed(null);
       loadText(src, size, ctrl.signal).then(
@@ -219,7 +230,8 @@ export default function MarkdownViewer(props: ViewerProps) {
       when={failed() !== props.src}
       fallback={<Fallback {...props} reason={`Couldn't load ${props.entry.name}`} detail="Try again, or download the file." />}
     >
-      <div class="mdv" data-viewer="markdown" data-raw={raw() ? '' : undefined}>
+      {editor.body()}
+      <div class="mdv" data-viewer="markdown" data-raw={raw() ? '' : undefined} hidden={editor.editing()}>
         <div class="dtool">
           <div class="seg" role="group" aria-label="Markdown view">
             <button
@@ -240,6 +252,7 @@ export default function MarkdownViewer(props: ViewerProps) {
           <Show when={current()}>
             <span class="meta">{meta()}</span>
           </Show>
+          {editor.button()}
           <button class="ibtn" aria-label="Copy source" title="Copy source" data-action="copy" disabled={!current()} onClick={copySource}>
             <Icon name="copy" />
           </button>
