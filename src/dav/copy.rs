@@ -410,18 +410,28 @@ pub fn copy(job: &Job) -> WriteResult<Outcome> {
         ),
         dest_rel: dest_rel.clone(),
     };
-    if src.is_dir
-        && job.deep
-        && count_tree(ctx, &top, job.limits.max_entries, &job.cancel).is_none()
-    {
-        return Err(WriteError::Forbidden(
-            "the folder holds too many entries to copy",
-        ));
+    if src.is_dir && job.deep {
+        match count_tree(ctx, &top, job.limits.max_entries, &job.cancel) {
+            Counted::Within => {}
+            Counted::TooMany => {
+                return Err(WriteError::Forbidden(
+                    "the folder holds too many entries to copy",
+                ));
+            }
+            Counted::Cancelled => return Err(WriteError::Conflict(CANCELLED)),
+        }
     }
 
     let replaced = existing.is_some();
     let file_over_file = !src.is_dir && existing.as_ref().is_some_and(|m| m.is_file());
     if replaced && !file_over_file {
+        // Nothing is removed for a copy that can't happen, or that nobody is waiting for.
+        if job.cancel.load(Ordering::Relaxed) {
+            return Err(WriteError::Conflict(CANCELLED));
+        }
+        if !src.is_dir {
+            check_source_file(&src.fs, job.max_upload)?;
+        }
         write::delete(ctx, &job.dest_rest, true)?;
     }
     let mut out = Outcome {
@@ -506,14 +516,24 @@ fn children(ctx: &Ctx, dir: &Dir) -> io::Result<Vec<Child>> {
     Ok(out)
 }
 
-/// How many entries the tree under `top` holds, itself included; `None` once it is over `cap`.
-/// A folder that can't be read counts as empty here: the copy reports it.
-fn count_tree(ctx: &Ctx, top: &Dir, cap: u64, cancel: &AtomicBool) -> Option<u64> {
+/// What [`count_tree`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Counted {
+    /// The tree holds `cap` entries or fewer. The count itself has no use past the cap.
+    Within,
+    TooMany,
+    /// Nobody is waiting for the answer any more: the count is incomplete.
+    Cancelled,
+}
+
+/// Counts the entries of the tree under `top`, itself included, against `cap`. A folder that
+/// can't be read counts as empty here: the copy reports it.
+fn count_tree(ctx: &Ctx, top: &Dir, cap: u64, cancel: &AtomicBool) -> Counted {
     let mut n: u64 = 1;
     let mut stack = vec![top.clone()];
     while let Some(dir) = stack.pop() {
         if cancel.load(Ordering::Relaxed) {
-            return Some(n);
+            return Counted::Cancelled;
         }
         let Ok(kids) = children(ctx, &dir) else {
             continue;
@@ -521,14 +541,14 @@ fn count_tree(ctx: &Ctx, top: &Dir, cap: u64, cancel: &AtomicBool) -> Option<u64
         for kid in kids {
             n += 1;
             if n > cap {
-                return None;
+                return Counted::TooMany;
             }
             if kid.kind == Kind::Dir {
                 stack.push(dir.child(&kid.name));
             }
         }
     }
-    Some(n)
+    Counted::Within
 }
 
 /// Collects failures up to a limit.
@@ -641,10 +661,7 @@ fn copy_file(
         Preconditions::default(),
     )?;
     let mut input = open_source(src)?;
-    let len = input.metadata()?.len();
-    if max.is_some_and(|m| len > m) {
-        return Err(WriteError::TooLarge);
-    }
+    check_size(&input, max)?;
     // The part file starts private when a mode will be set on it, as an upload's does.
     let private = ctx.upload_mode.is_some();
     let mut out = create_part(&up.part, private)?;
@@ -660,6 +677,21 @@ fn copy_file(
     }
     write::finish_upload(ctx, &up, out)?;
     Ok(())
+}
+
+/// The file is no larger than `max`.
+fn check_size(file: &fs::File, max: Option<u64>) -> WriteResult<()> {
+    let len = file.metadata()?.len();
+    if max.is_some_and(|m| len > m) {
+        return Err(WriteError::TooLarge);
+    }
+    Ok(())
+}
+
+/// What the copy of a file will need of its source, looked at before anything at the destination
+/// is removed: it opens, and it is within `max`.
+fn check_source_file(src: &Path, max: Option<u64>) -> WriteResult<()> {
+    check_size(&open_source(src)?, max)
 }
 
 /// Opens a regular file that is not a link, and is still the one that was looked at.
@@ -684,6 +716,7 @@ fn open_source(path: &Path) -> WriteResult<fs::File> {
 }
 
 const CHANGED: &str = "the source changed while it was being copied";
+const CANCELLED: &str = "the request was cancelled";
 
 fn create_part(part: &Path, private: bool) -> io::Result<fs::File> {
     let mut opts = fs::OpenOptions::new();
@@ -839,9 +872,41 @@ mod tests {
             dest_rel: "/dst".into(),
         };
         let none = AtomicBool::new(false);
-        assert_eq!(count_tree(&j.ctx, &top, 10, &none), Some(4));
-        assert_eq!(count_tree(&j.ctx, &top, 4, &none), Some(4));
-        assert_eq!(count_tree(&j.ctx, &top, 3, &none), None);
+        assert_eq!(count_tree(&j.ctx, &top, 10, &none), Counted::Within);
+        assert_eq!(count_tree(&j.ctx, &top, 4, &none), Counted::Within);
+        assert_eq!(count_tree(&j.ctx, &top, 3, &none), Counted::TooMany);
+        let gone = AtomicBool::new(true);
+        assert_eq!(count_tree(&j.ctx, &top, 10, &gone), Counted::Cancelled);
+    }
+
+    #[test]
+    fn a_cancelled_copy_leaves_the_destination_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        put(tmp.path(), "src/a.txt", "a");
+        put(tmp.path(), "dst/old.txt", "old");
+        let j = job(ctx_for(tmp.path()), Limits::default());
+        j.cancel.store(true, Ordering::Relaxed);
+        copy(&j).unwrap_err();
+        assert_eq!(read(tmp.path(), "dst/old.txt"), "old");
+        assert!(!tmp.path().join("dst/a.txt").exists());
+    }
+
+    #[test]
+    fn a_file_that_cant_be_copied_doesnt_remove_the_folder_it_would_replace() {
+        let tmp = tempfile::tempdir().unwrap();
+        put(tmp.path(), "src", "way too long");
+        put(tmp.path(), "dst/keep.txt", "keep");
+        let mut j = job(ctx_for(tmp.path()), Limits::default());
+        j.src.is_dir = false;
+        j.max_upload = Some(5);
+        let err = copy(&j).unwrap_err();
+        assert!(matches!(err, WriteError::TooLarge), "{err:?}");
+        assert_eq!(read(tmp.path(), "dst/keep.txt"), "keep");
+        // The source vanishing is the same.
+        fs::remove_file(tmp.path().join("src")).unwrap();
+        j.max_upload = None;
+        copy(&j).unwrap_err();
+        assert_eq!(read(tmp.path(), "dst/keep.txt"), "keep");
     }
 
     #[test]
