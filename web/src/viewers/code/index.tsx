@@ -15,14 +15,13 @@ import Fallback from '../fallback';
 import { createEditMode } from '../edit/mode';
 import { firstVisibleLine } from '../edit/topline';
 import type { ViewerProps } from '../types';
-import { clickRange, editorLine, parseLineHash, splitLines, writeLineHash, type LineRange } from './lines';
+import { clickRange, editorLine, parseLineHash, PLAIN_BYTES, PLAIN_LINES, splitLines, writeLineHash, type LineRange } from './lines';
 import './code.css';
 
 /** Files over this are fetched with a Range header for their first 10 MB. */
 export const MAX_BYTES = 10 * 1024 * 1024;
-/** Files over either limit skip highlighting and render plain, virtualized lines. */
-export const PLAIN_BYTES = 1024 * 1024;
-export const PLAIN_LINES = 20_000;
+// Files over either limit skip highlighting and render plain, virtualized lines (see `./lines`).
+export { PLAIN_BYTES, PLAIN_LINES };
 export const WRAP_KEY = 'serv:wrap';
 const ROW_H = 24;
 const PAD = 12;

@@ -3,15 +3,21 @@
 // made elsewhere is a 412 and never a silent overwrite. Line endings and a BOM survive a save (D23).
 import { Show } from '@solidjs/web';
 import { createEffect, createMemo, createSignal, onCleanup, onSettled, untrack } from 'solid-js';
+import { resolvedTheme } from '../../app/theme';
 import { editFile, readForEdit } from '../../api/client';
 import { isAbort, isApiError } from '../../api/error';
 import type { Entry } from '../../api/types';
 import { formatSize } from '../../lib/format';
+import { lineTokenizer } from '../../lib/highlight';
 import { Icon } from '../../lib/icons';
 import { useShortcut } from '../../lib/keys';
 import { toast } from '../../lib/toast';
 import { Scrim } from '../../write/Dialogs';
+import { PLAIN_BYTES, PLAIN_LINES } from '../code/lines';
+import Backdrop from './backdrop';
 import { placeCaret } from './place';
+import { gutterWidth, scrollbarWidth, syncScroll } from './sync';
+import { createRehighlighter } from './tokens';
 import { byteLength, decode, encode, lineAt, lineStart, toLf, type Eol } from './text';
 import './edit.css';
 
@@ -25,6 +31,10 @@ export interface EditorProps {
   wrap: boolean;
   /** The 1-based line to open at: the caret goes to its start and it scrolls to the top. Read once. Default 1. */
   line?: number;
+  /** The grammar to highlight with while editing. Absent or null is the plain editor. */
+  lang?: string | null;
+  /** The viewer's highlighted lines for `text`, shown until the editor's own tokenizing catches up. Read once. */
+  seed?: { text: string; lines: string[] } | null;
   /** Called after each successful save with the new entry and the text now on disk (without a BOM). */
   onSaved: (entry: Entry, text: string) => void;
   /** Leave edit mode. */
@@ -67,6 +77,63 @@ export default function Editor(props: EditorProps) {
     return byteLength(encode(t, eol(), bom()));
   });
   const tooLarge = () => size() > props.maxBytes;
+
+  const lines = createMemo(() => text().split('\n'));
+  // The highlighted layer is on only while the viewer highlights the file and the text is within its limits.
+  const over = createMemo(
+    () => phase().kind === 'ready' && !!props.lang && lines().length <= PLAIN_LINES && text().length <= PLAIN_BYTES,
+  );
+  const [html, setHtml] = createSignal<string[]>([], { ownedWrite: true });
+  let rows: HTMLElement | undefined;
+  let pane: HTMLElement | undefined;
+  /** Moves the layer with the field and keeps its width equal to the field's text column. */
+  const sync = () => {
+    if (!field) return;
+    if (rows) syncScroll(field, rows);
+    pane?.style.setProperty('--sbw', `${scrollbarWidth(field)}px`);
+  };
+  const rehl = createRehighlighter({ onChange: (h) => setHtml(h) });
+  onCleanup(() => rehl.dispose());
+  let seed = untrack(() => props.seed) ?? null;
+
+  createEffect(
+    () => (over() ? lines() : null),
+    (ls) => {
+      if (!ls) return;
+      let lineSeed: string[] | undefined;
+      if (seed) {
+        if (toLf(seed.text) === untrack(text)) {
+          // The viewer drops a final empty line; the field has it.
+          lineSeed = untrack(text).endsWith('\n') ? [...seed.lines, ''] : seed.lines;
+        }
+        seed = null;
+      }
+      rehl.setLines(ls, lineSeed);
+    },
+  );
+
+  createEffect(
+    () => ({ lang: over() ? (props.lang ?? null) : null, theme: resolvedTheme() }),
+    ({ lang, theme }) => {
+      if (!lang) {
+        rehl.setTokenizer(null);
+        return;
+      }
+      let stale = false;
+      lineTokenizer(lang, theme).then(
+        (t) => {
+          if (!stale) rehl.setTokenizer(t);
+        },
+        () => {},
+      );
+      return () => {
+        stale = true;
+      };
+    },
+  );
+
+  // After each change of the layer's rows, the layer may have a new height: put it where the field is.
+  createEffect(html, () => queueMicrotask(sync));
 
   const away = (why: string) => setPhase({ kind: 'away', why });
 
@@ -267,21 +334,50 @@ export default function Editor(props: EditorProps) {
               )}
             </Show>
             <Show when={p.kind === 'ready'}>
-              <textarea
-                ref={(el: HTMLTextAreaElement) => {
-                  field = el;
-                  queueMicrotask(() => placeCaret(el, lineStart(el.value, openAt)));
+              <div
+                ref={(el: HTMLDivElement) => {
+                  pane = el;
                 }}
-                class={'field' + (tooLarge() ? ' err' : '')}
-                value={text()}
-                aria-label={`Edit ${props.entry.name}`}
-                wrap={props.wrap ? 'soft' : 'off'}
-                spellcheck={false}
-                autocomplete="off"
-                autocapitalize="off"
-                onInput={(e: InputEvent) => setText(toLf((e.currentTarget as HTMLTextAreaElement).value))}
-                onKeyDown={onFieldKeyDown}
-              />
+                class={{ pane: true, over: over(), wrap: props.wrap }}
+                style={over() ? { '--gw': gutterWidth(lines().length) } : undefined}
+              >
+                <Show when={over()}>
+                  <Backdrop
+                    html={html()}
+                    ref={(el) => {
+                      rows = el;
+                      queueMicrotask(sync);
+                    }}
+                  />
+                </Show>
+                <textarea
+                  ref={(el: HTMLTextAreaElement) => {
+                    field = el;
+                    queueMicrotask(() => {
+                      placeCaret(el, lineStart(el.value, openAt));
+                      sync();
+                    });
+                    if (typeof ResizeObserver !== 'undefined') {
+                      const ro = new ResizeObserver(sync);
+                      ro.observe(el);
+                      onCleanup(() => ro.disconnect());
+                    }
+                  }}
+                  class={'field' + (tooLarge() ? ' err' : '')}
+                  value={text()}
+                  aria-label={`Edit ${props.entry.name}`}
+                  wrap={props.wrap ? 'soft' : 'off'}
+                  spellcheck={false}
+                  autocomplete="off"
+                  autocapitalize="off"
+                  onInput={(e: InputEvent) => {
+                    setText(toLf((e.currentTarget as HTMLTextAreaElement).value));
+                    sync();
+                  }}
+                  onScroll={sync}
+                  onKeyDown={onFieldKeyDown}
+                />
+              </div>
             </Show>
           </>
         )}

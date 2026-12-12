@@ -2,10 +2,29 @@ import { fireEvent, render, screen } from '@solidjs/testing-library';
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import type { Entry } from '../../api/types';
 import { setPrefixForTest } from '../../app/prefix';
+import { theme } from '../../app/theme';
 import { entry, settle } from '../../browser/testutil';
 import { dismissToast, ToastHost, toastItems } from '../../lib/toast';
 import Editor from './index';
+import { PLAIN_LINES } from '../code/lines';
 import { lineStart } from './text';
+
+// A toy tokenizer: wraps every line in <b>, and records the theme of each load.
+const tok = vi.hoisted(() => ({ themes: [] as string[], gate: null as null | Promise<void> }));
+vi.mock('../../lib/highlight', async (orig) => {
+  const real = await orig<typeof import('../../lib/highlight')>();
+  return {
+    ...real,
+    lineTokenizer: async (_lang: string | null, t: string) => {
+      tok.themes.push(t);
+      await tok.gate;
+      return {
+        tokenize: (code: string) => ({ lines: code.split('\n').map((l) => `<b>${real.escapeHtml(l)}</b>`), state: undefined }),
+        same: () => true,
+      };
+    },
+  };
+});
 
 type Init = RequestInit & { headers?: Record<string, string> };
 
@@ -53,11 +72,13 @@ interface Spies {
   onDirty: Mock<(dirty: boolean) => void>;
 }
 
-async function mount(over: { maxBytes?: number; wrap?: boolean; line?: number } = {}): Promise<Spies> {
+async function mount(
+  over: { maxBytes?: number; wrap?: boolean; line?: number; lang?: string | null; seed?: { text: string; lines: string[] } | null } = {},
+): Promise<Spies> {
   const spies: Spies = { onSaved: vi.fn<Spies['onSaved']>(), onExit: vi.fn<Spies['onExit']>(), onDirty: vi.fn<Spies['onDirty']>() };
   render(() => (
     <>
-      <Editor entry={file} dir="/docs/" maxBytes={over.maxBytes ?? 1024} wrap={over.wrap ?? false} line={over.line} {...spies} />
+      <Editor entry={file} dir="/docs/" maxBytes={over.maxBytes ?? 1024} wrap={over.wrap ?? false} line={over.line} lang={over.lang} seed={over.seed} {...spies} />
       <ToastHost />
     </>
   ));
@@ -476,5 +497,124 @@ describe('Editor: caret and scroll', () => {
     await settle();
     expect(field().value).toBe('w\nx\ny\nz\nq\n');
     expect(field().selectionStart).toBe(lineStart(field().value, 3));
+  });
+});
+
+describe('Editor: highlighted layer', () => {
+  const rowsOf = () => Array.from(document.querySelectorAll('.hl .cl pre')) as HTMLElement[];
+  const pane = () => document.querySelector('.edt .pane') as HTMLElement;
+
+  beforeEach(() => {
+    tok.themes = [];
+    tok.gate = null;
+    theme().setMode('light');
+  });
+
+  it('draws one row per line, including the empty last one, under the unchanged field', async () => {
+    srv.body = bytes('a\nb\n');
+    await mount({ lang: 'rust', wrap: false });
+    expect(pane().classList.contains('over')).toBe(true);
+    expect(rowsOf()).toHaveLength(3);
+    expect(rowsOf()[0].innerHTML).toBe('<b>a</b>');
+    expect(document.querySelector('.hl')?.getAttribute('aria-hidden')).toBe('true');
+    expect(field().value).toBe('a\nb\n');
+    expect(field().getAttribute('wrap')).toBe('off');
+  });
+
+  it('has no layer without a language', async () => {
+    await mount({ lang: null });
+    expect(document.querySelector('.hl')).toBeNull();
+    expect(pane().classList.contains('over')).toBe(false);
+    await mount({});
+    expect(document.querySelector('.hl')).toBeNull();
+  });
+
+  it('typing changes the matching row', async () => {
+    srv.body = bytes('a\nb');
+    await mount({ lang: 'rust' });
+    await type('a\nxyz');
+    expect(rowsOf().map((r) => r.textContent)).toEqual(['a', 'xyz']);
+    expect(rowsOf()[1].innerHTML).toBe('<b>xyz</b>');
+  });
+
+  it('a scroll of the field moves the rows', async () => {
+    srv.body = bytes('a\nb');
+    await mount({ lang: 'rust' });
+    const f = field();
+    f.scrollTop = 40;
+    f.scrollLeft = 7;
+    fireEvent.scroll(f);
+    expect((document.querySelector('.hl .rows') as HTMLElement).style.transform).toBe('translate(-7px, -40px)');
+  });
+
+  it('widens the gutter when the line count gains a digit', async () => {
+    srv.body = bytes('x\n'.repeat(8) + 'x');
+    await mount({ lang: 'rust' });
+    const gw = () => pane().style.getPropertyValue('--gw');
+    expect(gw()).toContain('1ch');
+    await type('x\n'.repeat(9) + 'x');
+    expect(gw()).toContain('2ch');
+  });
+
+  it("shows the viewer's lines until the tokenizer resolves, and ignores a seed for other text", async () => {
+    let open!: () => void;
+    tok.gate = new Promise<void>((r) => (open = r));
+    srv.body = bytes('a\nb\n');
+    await mount({ lang: 'rust', seed: { text: 'a\r\nb\r\n', lines: ['<i>a</i>', '<i>b</i>'] } });
+    expect(rowsOf().map((r) => r.innerHTML)).toEqual(['<i>a</i>', '<i>b</i>', '']);
+    open();
+    await settle();
+    expect(rowsOf()[0].innerHTML).toBe('<b>a</b>');
+  });
+
+  it('ignores a seed for different text', async () => {
+    tok.gate = new Promise<void>(() => {});
+    srv.body = bytes('a\nb');
+    await mount({ lang: 'rust', seed: { text: 'other', lines: ['<i>other</i>'] } });
+    expect(rowsOf().map((r) => r.innerHTML)).toEqual(['a', 'b']);
+  });
+
+  it('loads a tokenizer for the new theme', async () => {
+    await mount({ lang: 'rust' });
+    expect(tok.themes.at(-1)).toBe('light');
+    theme().setMode('dark');
+    await settle();
+    expect(tok.themes.at(-1)).toBe('dark');
+  });
+
+  it('drops the layer past the line limit and brings it back', async () => {
+    await mount({ lang: 'rust' });
+    await type('\n'.repeat(PLAIN_LINES));
+    expect(document.querySelector('.hl')).toBeNull();
+    expect(pane().classList.contains('over')).toBe(false);
+    await type('a\nb');
+    expect(rowsOf().map((r) => r.textContent)).toEqual(['a', 'b']);
+  });
+
+  it('Reload redraws the rows from the new text and reopens at the caret line', async () => {
+    await mount({ lang: 'rust' });
+    await type('a\nb\nc\nd');
+    field().setSelectionRange(4, 4);
+    srv.put = { status: 412, etag: '' };
+    fireEvent.click(btn('Save'));
+    await settle();
+    srv.body = bytes('w\nx\ny\nz\nq\n');
+    srv.etag = '"v9"';
+    fireEvent.click(btn('Reload'));
+    await settle();
+    expect(rowsOf().map((r) => r.textContent)).toEqual(['w', 'x', 'y', 'z', 'q', '']);
+    expect(field().selectionStart).toBe(lineStart(field().value, 3));
+  });
+
+  it('Tab inserts a tab and mod+S saves with the layer on', async () => {
+    await mount({ lang: 'rust' });
+    field().setSelectionRange(0, 0);
+    fireEvent.keyDown(field(), { key: 'Tab' });
+    await settle();
+    expect(field().value).toBe('\thello');
+    await type('changed');
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true, bubbles: true, cancelable: true }));
+    await settle();
+    expect(srv.puts).toHaveLength(1);
   });
 });

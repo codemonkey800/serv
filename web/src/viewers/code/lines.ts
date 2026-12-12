@@ -1,3 +1,7 @@
+/** Files over either limit skip highlighting and render plain, virtualized lines. The editor drops its overlay at the same limits. */
+export const PLAIN_BYTES = 1024 * 1024;
+export const PLAIN_LINES = 20_000;
+
 /** A 1-based, inclusive line range from a `#L10` or `#L10-20` hash. */
 export interface LineRange {
   start: number;
