@@ -1,0 +1,13 @@
+{
+  "browser": {
+    "contextOptions": {
+      "viewport": { "width": 390, "height": 844 },
+      "deviceScaleFactor": 2,
+      "isMobile": true,
+      "hasTouch": true,
+      "colorScheme": "dark",
+      "reducedMotion": "reduce",
+      "httpCredentials": { "username": "you", "password": "pw" }
+    }
+  }
+}
