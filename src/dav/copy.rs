@@ -551,6 +551,12 @@ fn count_tree(ctx: &Ctx, top: &Dir, cap: u64, cancel: &AtomicBool) -> Counted {
     Counted::Within
 }
 
+/// Whether the folder `dir.fs` still resolves to its real place under the root, with no link on
+/// the way that was swapped in since it was listed.
+fn is_at_real(ctx: &Ctx, dir: &Dir) -> bool {
+    fs::canonicalize(&dir.fs).is_ok_and(|c| c == ctx.root.canon.join(&dir.real))
+}
+
 /// Collects failures up to a limit.
 struct Failures<'a> {
     list: &'a mut Vec<Failure>,
@@ -583,15 +589,22 @@ fn walk(job: &Job, top: Dir, failures: &mut Vec<Failure>) {
             return;
         }
         let src_rel = rel_string(&dir.asked);
-        // A folder swapped for a link since it was listed isn't followed.
-        if !fs::symlink_metadata(&dir.fs).is_ok_and(|m| m.is_dir()) {
+        // A folder swapped for a link since it was listed isn't followed: it is where its real
+        // location says before its names are read, and again after, before any is used.
+        if !is_at_real(ctx, &dir) {
             if !fails.add(src_rel, true, StatusCode::FORBIDDEN) {
                 return;
             }
             continue;
         }
         let kids = match children(ctx, &dir) {
-            Ok(k) => k,
+            Ok(k) if is_at_real(ctx, &dir) => k,
+            Ok(_) => {
+                if !fails.add(src_rel, true, StatusCode::FORBIDDEN) {
+                    return;
+                }
+                continue;
+            }
             Err(e) => {
                 if !fails.add(src_rel, true, status_of(&e.into())) {
                     return;
@@ -963,6 +976,34 @@ mod tests {
         assert!(!tmp.path().join("dst/dirlink").exists());
         assert!(!tmp.path().join("dst/filelink").exists());
         assert_eq!(read(tmp.path(), "outside/secret.txt"), "s");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_swapped_for_a_link_is_not_walked() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        put(tmp.path(), "src/d/a.txt", "a");
+        put(tmp.path(), "outside/secret.txt", "s");
+        let j = job(ctx_for(tmp.path()), Limits::default());
+        fs::create_dir(tmp.path().join("dst")).unwrap();
+        // `d` was listed as a folder; before it is walked it becomes a link out of the root.
+        let swapped = Dir {
+            fs: j.src.fs.join("d"),
+            real: "src/d".into(),
+            asked: "src/d".into(),
+            dest_raw: "/dst".into(),
+            dest_rel: "/dst".into(),
+        };
+        assert!(is_at_real(&j.ctx, &swapped));
+        fs::remove_dir_all(tmp.path().join("src/d")).unwrap();
+        symlink("../outside", tmp.path().join("src/d")).unwrap();
+        assert!(!is_at_real(&j.ctx, &swapped));
+        let mut failures = Vec::new();
+        walk(&j, swapped, &mut failures);
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].status, StatusCode::FORBIDDEN);
+        assert!(!tmp.path().join("dst/secret.txt").exists());
     }
 
     #[cfg(unix)]
