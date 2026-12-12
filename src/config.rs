@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::access::{
-    Access, FileRule, Grants, Op, Ops, Password, Rule, User, Users, check_name, parse_dir,
+    Access, AuthFile, FileRule, Grants, Op, Ops, Password, Rule, User, Users, check_name, parse_dir,
 };
 use crate::bind::{self, BindAddr};
 use crate::cli::Cli;
@@ -89,6 +89,8 @@ pub struct Config {
     pub password: Option<String>,
     /// Raw `--auth USER:PASS` values, in order. Use [`Config::users`].
     pub auth: Vec<String>,
+    /// `--auth-file`, read once by the CLI. Use [`Config::users`].
+    pub auth_file: Option<AuthFile>,
     /// The config file's `[[user]]` entries, in order. Use [`Config::users`].
     pub file_users: Vec<User>,
     /// The config file's `[[access]]` rules, in order. Use [`Config::access`].
@@ -157,10 +159,6 @@ pub struct Config {
     pub size_deadline: Duration,
 }
 
-/// Checks one user's name and password, naming where each came from in the error. Every source of
-/// users calls it, so a future `--auth-file` ([#13]) should too.
-///
-/// [#13]: https://github.com/codemonkey800/serv/issues/13
 /// A character a reader can see in a title: not whitespace, and not a zero-width or other
 /// invisible format character (`Cf`, such as U+200B, U+2060 or U+FEFF).
 fn is_visible_title_char(c: char) -> bool {
@@ -186,6 +184,8 @@ fn is_forbidden_title_char(c: char) -> bool {
         )
 }
 
+/// Checks one user's name and password, naming where each came from in the error. Every source of
+/// users calls it.
 fn check_user(name_source: &str, password_source: &str, user: &User) -> Result<()> {
     check_name(&user.name).map_err(|e| anyhow!("{name_source}: {e}"))?;
     Password::parse(&user.password).map_err(|e| anyhow!("{password_source}: {e}"))?;
@@ -273,6 +273,7 @@ impl Config {
             username: cli.username,
             password: cli.password,
             auth: cli.auth,
+            auth_file: cli.auth_file_loaded,
             file_users: cli.file_users,
             file_access: cli.file_access,
             config_file: cli.config,
@@ -339,6 +340,7 @@ impl Config {
             username: None,
             password: None,
             auth: Vec::new(),
+            auth_file: None,
             file_users: Vec::new(),
             file_access: Vec::new(),
             config_file: None,
@@ -405,6 +407,7 @@ impl Config {
             bail!("{} is not a folder or a regular file", self.root.display());
         }
         self.check_config_file_is_not_served()?;
+        self.check_auth_file_is_not_served()?;
         let username = self.named("username", "--username");
         let password = self.named("password", "--password");
         match (&self.username, &self.password) {
@@ -584,12 +587,8 @@ impl Config {
     }
 
     /// Refuses a config file that holds passwords and sits inside the served folder, because
-    /// `/serv.toml` would hand every password to any client. Paths are compared canonical, so
-    /// symlinks and `..` can't hide the file.
-    ///
-    /// With `--follow-external-symlinks` a symlink inside the folder that points at the file is
-    /// served too, so the file's own name is checked as well: only its folder is resolved, since
-    /// resolving the file itself would follow the link out of the folder.
+    /// `/serv.toml` would hand every password to any client. See `served_path` for how the path
+    /// is compared.
     fn check_config_file_is_not_served(&self) -> Result<()> {
         let Some(file) = self.config_file.as_deref() else {
             return Ok(());
@@ -597,9 +596,59 @@ impl Config {
         if !self.config_file_has_passwords {
             return Ok(());
         }
-        let Ok(root_abs) = self.root.canonicalize() else {
+        let Some((root_abs, served_as)) = self.served_path(file) else {
             return Ok(());
         };
+        bail!(
+            "config file {} holds passwords and is inside the served folder {}, \
+             so anyone could download it. Move the file outside the folder, \
+             or keep the passwords out of it and give them with --auth or SERV_AUTH, \
+             or an --auth-file outside the folder",
+            served_as.display(),
+            root_abs.display()
+        );
+    }
+
+    /// Refuses an auth file inside the served folder, because `/users.txt` would hand every
+    /// password to any client. Same path rules as the config file check, whether or not the
+    /// passwords are hashed.
+    fn check_auth_file_is_not_served(&self) -> Result<()> {
+        let Some(auth_file) = &self.auth_file else {
+            return Ok(());
+        };
+        let Some((root_abs, served_as)) = self.served_path(&auth_file.path) else {
+            return Ok(());
+        };
+        bail!(
+            "auth file {} is inside the served folder {}, so anyone could download it. \
+             Move the file outside the folder",
+            served_as.display(),
+            root_abs.display()
+        );
+    }
+
+    /// The warning for an auth file that group or others can access (Unix only), or `None`.
+    /// [`run`](crate::run) prints it once on stderr; it never stops serv.
+    pub fn auth_file_warning(&self) -> Option<String> {
+        let auth_file = self.auth_file.as_ref()?;
+        let mode = auth_file.open_mode?;
+        Some(format!(
+            "auth file {} has mode {mode:04o}: group or others on this machine can access it. \
+             Run `chmod 600 {}`",
+            auth_file.path.display(),
+            shell_quote(&auth_file.path.to_string_lossy())
+        ))
+    }
+
+    /// Where `file` would be served from the root: the canonical root and the canonical path of
+    /// the file, or `None` when it is outside the root. Paths are compared canonical, so
+    /// symlinks and `..` can't hide the file.
+    ///
+    /// With `--follow-external-symlinks` a symlink inside the folder that points at the file is
+    /// served too, so the file's own name is checked as well: only its folder is resolved, since
+    /// resolving the file itself would follow the link out of the folder.
+    fn served_path(&self, file: &Path) -> Option<(PathBuf, PathBuf)> {
+        let root_abs = self.root.canonicalize().ok()?;
         let real = file.canonicalize().ok();
         let link = self
             .follow_external_symlinks
@@ -609,20 +658,11 @@ impl Config {
                 Some(dir.join(file.file_name()?))
             })
             .flatten();
-        let Some(served_as) = [real, link]
+        let served_as = [real, link]
             .into_iter()
             .flatten()
-            .find(|p| p.starts_with(&root_abs))
-        else {
-            return Ok(());
-        };
-        bail!(
-            "config file {} holds passwords and is inside the served folder {}, \
-             so anyone could download it. Move the file outside the folder, \
-             or keep the passwords out of it and give them with --auth or SERV_AUTH",
-            served_as.display(),
-            root_abs.display()
-        );
+            .find(|p| p.starts_with(&root_abs))?;
+        Some((root_abs, served_as))
     }
 
     /// The config file's name, for errors.
@@ -645,8 +685,8 @@ impl Config {
     }
 
     /// Every user: the `--username`/`--password` pair first (when both are set), then each
-    /// `--auth` value in order, then the config file's `[[user]]` entries. Names are checked, and
-    /// a name may be defined once, across all of them.
+    /// `--auth` value in order, then each entry of the `--auth-file`, then the config file's
+    /// `[[user]]` entries. Names are checked, and a name may be defined once, across all of them.
     ///
     /// Errors say where the user came from and never show a password.
     pub fn users(&self) -> Result<Users> {
@@ -671,6 +711,27 @@ impl Config {
             let user = User::parse(spec).map_err(|e| anyhow!("{source}: {e}"))?;
             check_user(&source, &source, &user)?;
             users.push((source, user));
+        }
+        if let Some(auth_file) = &self.auth_file {
+            if auth_file.entries.is_empty() {
+                bail!(
+                    "auth file {} defines no users: add a USER:PASS line, or drop {}",
+                    auth_file.path.display(),
+                    self.named("auth_file", "--auth-file (or SERV_AUTH_FILE)")
+                );
+            }
+            for (line, spec) in &auth_file.entries {
+                let source = auth_file.source(*line);
+                if spec.contains('\r') {
+                    bail!(
+                        "{source}: the line holds a carriage return (\\r), which would become \
+                         part of the password. Use \\n or \\r\\n line endings"
+                    );
+                }
+                let user = User::parse(spec).map_err(|e| anyhow!("{source}: {e}"))?;
+                check_user(&source, &source, &user)?;
+                users.push((source, user));
+            }
         }
         let file = self.config_file_name();
         for (i, user) in self.file_users.iter().enumerate() {
@@ -927,6 +988,10 @@ impl Config {
     pub fn has_auth(&self) -> bool {
         (self.username.is_some() && self.password.is_some())
             || !self.auth.is_empty()
+            || self
+                .auth_file
+                .as_ref()
+                .is_some_and(|f| !f.entries.is_empty())
             || !self.file_users.is_empty()
     }
 
@@ -1001,4 +1066,32 @@ fn default_cache_dir() -> PathBuf {
     directories::BaseDirs::new()
         .map(|d| d.cache_dir().join("serv"))
         .unwrap_or_else(|| std::env::temp_dir().join("serv-cache"))
+}
+
+/// Quotes `s` for a POSIX shell, unless it holds only characters that are safe bare.
+fn shell_quote(s: &str) -> String {
+    let safe = |c: char| c.is_ascii_alphanumeric() || "/._-+=:,@%".contains(c);
+    if !s.is_empty() && s.chars().all(safe) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+#[cfg(test)]
+mod shell_quote_tests {
+    use super::shell_quote;
+
+    #[test]
+    fn safe_paths_stay_bare() {
+        assert_eq!(shell_quote("/etc/serv/users.txt"), "/etc/serv/users.txt");
+    }
+
+    #[test]
+    fn other_paths_are_single_quoted() {
+        assert_eq!(shell_quote("/my dir/users"), "'/my dir/users'");
+        assert_eq!(shell_quote("a;rm -rf x"), "'a;rm -rf x'");
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+        assert_eq!(shell_quote(""), "''");
+    }
 }

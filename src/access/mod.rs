@@ -1,8 +1,9 @@
 //! Who is asking: the caller of a request, and the users serv knows.
 //!
 //! A [`Caller`] is either anonymous or a signed-in [`User`]. The [`Users`] list holds every
-//! login defined with `--auth` (or `--username` and `--password`), and [`Users::verify`]
-//! checks a set of credentials against all of them in constant time. A password is plain or a
+//! login defined with `--auth`, `--auth-file` (or `--username` and `--password`), and
+//! [`Users::verify`] checks a set of credentials against all of them in constant time. A
+//! password is plain or a
 //! `sha256:<hex>` / `sha512:<hex>` hash (see [`Password`]), and every check compares digests.
 //!
 //! An [`Op`] is one thing a caller can do, and [`Ops`] is a set of them. [`Access`] says which
@@ -10,6 +11,7 @@
 //! `--allow-*` flags or the config file's `[[access]]` rules, and the closest rule wins whole.
 //! A rule grants operations to `anyone`, to every signed-in user (`users`), and to users by name.
 
+mod auth_file;
 mod filter;
 mod password;
 mod rules;
@@ -22,6 +24,7 @@ use serde::{Serialize, Serializer};
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 use thiserror::Error;
 
+pub use auth_file::{AuthFile, AuthFileError};
 pub use filter::ReadFilter;
 pub use password::{Password, PasswordError, Presented, Scheme};
 pub use rules::FileRule;

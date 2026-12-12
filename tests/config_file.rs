@@ -141,6 +141,7 @@ fn every_key_works_under_its_kebab_case_name() {
         ("username", "\"alice\""),
         ("password", "\"pw\""),
         ("auth", "[\"bob:pw\", \"carol:pw\"]"),
+        ("auth_file", "\"users.txt\""),
         ("tls", "true"),
         ("cert", "\"c.pem\""),
         ("key", "\"k.pem\""),
@@ -176,8 +177,10 @@ fn every_key_works_under_its_kebab_case_name() {
         .iter()
         .map(|(k, v)| format!("{} = {v}\n", k.replace('_', "-")))
         .collect();
-    let (dir, res) = with_config(&text, &[], &[]);
-    let c = res.unwrap_or_else(|e| panic!("{e}"));
+    // The auth file is read while parsing, so it has to exist next to the config file.
+    let (dir, file) = config(&text);
+    std::fs::write(dir.path().join("users.txt"), "dave:pw\n").unwrap();
+    let c = try_parse_env(&["--config", s(&file)], &[]).unwrap_or_else(|e| panic!("{e}"));
     let d = dir.path();
 
     assert_eq!(c.root, d.join("site"));
@@ -199,6 +202,10 @@ fn every_key_works_under_its_kebab_case_name() {
     assert_eq!(c.username.as_deref(), Some("alice"));
     assert_eq!(c.password.as_deref(), Some("pw"));
     assert_eq!(c.auth, ["bob:pw", "carol:pw"]);
+    assert_eq!(
+        c.auth_file.as_ref().map(|f| f.path.clone()),
+        Some(d.join("users.txt"))
+    );
     assert!(c.tls);
     assert_eq!(c.cert, d.join("c.pem"));
     assert_eq!(c.key, d.join("k.pem"));
@@ -816,6 +823,7 @@ fn a_config_file_with_users_inside_the_root_is_refused() {
     assert!(msg.contains("serv.toml"), "{msg}");
     assert!(msg.contains("inside the served folder"), "{msg}");
     assert!(msg.contains("SERV_AUTH"), "{msg}");
+    assert!(msg.contains("--auth-file"), "{msg}");
     assert!(!msg.contains("a-pw"), "{msg}");
 }
 

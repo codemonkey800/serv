@@ -20,7 +20,7 @@ use clap::error::ErrorKind;
 use clap::parser::ValueSource;
 use clap::{Arg, ArgAction, ArgMatches, Command, CommandFactory, FromArgMatches, Parser};
 
-use crate::access::{FileRule, Scheme, User};
+use crate::access::{AuthFile, FileRule, Scheme, User};
 use crate::bind::BindAddr;
 use crate::config_file::{self, LoadError};
 use crate::names::Pattern;
@@ -152,9 +152,21 @@ pub struct Cli {
     /// Add a basic auth user as `USER:PASS`. Repeat it for more users.
     ///
     /// `PASS` may be a hash, `sha256:<hex>` or `sha512:<hex>`. `--username` and `--password` are
-    /// shorthand for one more. `SERV_AUTH` takes one `USER:PASS` per line.
+    /// shorthand for one more. `SERV_AUTH` takes one `USER:PASS` per line. `--auth-file` reads
+    /// them from a file.
     #[arg(long, value_name = "USER:PASS", env = "SERV_AUTH")]
     pub auth: Vec<String>,
+
+    /// Read basic auth users from a file, one `USER:PASS` per line as `--auth` takes them.
+    ///
+    /// Blank lines and lines starting with `#` are skipped. The users are added to the other
+    /// sources, and the file is read once at startup.
+    #[arg(long, value_name = "FILE", env = "SERV_AUTH_FILE")]
+    pub auth_file: Option<PathBuf>,
+
+    /// The users read from `--auth-file`. Not a flag: `try_parse_from` fills it.
+    #[arg(skip)]
+    pub auth_file_loaded: Option<AuthFile>,
 
     /// Print the hash of a password and exit, for use as `PASS` in `--auth` or as `--password`.
     ///
@@ -394,6 +406,11 @@ impl Cli {
             })?;
             file.apply(&mut cli, |id| explicit.contains(id));
         }
+        if let Some(path) = &cli.auth_file {
+            let loaded =
+                AuthFile::load(path).map_err(|e| Cli::command().error(ErrorKind::Io, e))?;
+            cli.auth_file_loaded = Some(loaded);
+        }
         Ok(cli)
     }
 }
@@ -440,14 +457,15 @@ fn split_env_lines(values: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// An empty `SERV_USERNAME`, `SERV_PASSWORD` or `SERV_AUTH` counts as unset like every other
-/// variable, which would silently start the server without auth. Fail instead, unless the flag
-/// was given.
+/// An empty `SERV_USERNAME`, `SERV_PASSWORD`, `SERV_AUTH` or `SERV_AUTH_FILE` counts as unset
+/// like every other variable, which would silently start the server without auth. Fail instead,
+/// unless the flag was given.
 fn reject_empty_credentials(matches: &ArgMatches) -> Result<(), clap::Error> {
     for (id, var) in [
         ("username", "SERV_USERNAME"),
         ("password", "SERV_PASSWORD"),
         ("auth", "SERV_AUTH"),
+        ("auth_file", "SERV_AUTH_FILE"),
     ] {
         let given = matches.value_source(id) == Some(ValueSource::CommandLine);
         if !given && std::env::var_os(var).is_some_and(|v| v.is_empty()) {
