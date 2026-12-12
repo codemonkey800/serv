@@ -1,0 +1,146 @@
+//! The sweeper deletes abandoned partial uploads (`.serv-upload-*.part`) once they are older
+//! than `--upload-expiry`, and nothing else.
+
+mod common;
+
+use std::fs::{self, File};
+use std::path::Path;
+use std::time::{Duration, SystemTime};
+
+use common::{TestServer, spawn};
+
+const PART: &str = ".serv-upload-0123456789abcdef0123456789abcdef.part";
+/// The one-shot temp file an interrupted `PUT` leaves: 16 hex digits.
+const ONE_SHOT: &str = ".serv-upload-0123456789abcdef.part";
+
+fn age(path: &Path, by: Duration) {
+    let file = File::options().write(true).open(path).expect("open");
+    file.set_modified(SystemTime::now() - by)
+        .expect("set mtime");
+}
+
+async fn gone(path: &Path) -> bool {
+    for _ in 0..80 {
+        if fs::symlink_metadata(path).is_err() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+/// Plants files with `plant` under the root before the server starts: `spawn` creates the root
+/// itself, so the files go in through the config hook, which runs before `serve_all`.
+async fn server(expiry: &str, upload: bool, plant: impl FnOnce(&Path)) -> TestServer {
+    spawn(|c| {
+        c.allow_upload = upload;
+        c.upload_expiry = Some(expiry.to_owned());
+        plant(&c.root);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn an_old_partial_goes_and_a_fresh_one_stays() {
+    let t = server("1h", true, |root| {
+        fs::write(root.join(PART), b"old").unwrap();
+        age(&root.join(PART), Duration::from_secs(2 * 3600));
+        fs::create_dir(root.join("sub")).unwrap();
+        fs::write(root.join("sub").join(PART), b"fresh").unwrap();
+    })
+    .await;
+    assert!(gone(&t.path(PART)).await, "an old partial must be removed");
+    // Give a later tick the chance to wrongly remove the fresh one.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(t.path(&format!("sub/{PART}")).exists());
+}
+
+#[tokio::test]
+async fn a_fresh_partial_is_removed_once_it_passes_the_expiry() {
+    let t = server("1s", true, |root| {
+        fs::write(root.join(PART), b"soon").unwrap();
+    })
+    .await;
+    assert!(
+        gone(&t.path(PART)).await,
+        "the partial must expire after 1s"
+    );
+}
+
+#[tokio::test]
+async fn a_one_shot_temp_file_is_removed_too() {
+    let t = server("1h", true, |root| {
+        fs::write(root.join(ONE_SHOT), b"left by a killed PUT").unwrap();
+        age(&root.join(ONE_SHOT), Duration::from_secs(2 * 3600));
+    })
+    .await;
+    assert!(gone(&t.path(ONE_SHOT)).await);
+}
+
+#[tokio::test]
+async fn files_with_other_names_stay() {
+    let t = server("1s", true, |root| {
+        for name in [
+            "old.txt",
+            ".serv-upload-abc.txt",
+            "serv-upload-abc.part",
+            "x.part",
+        ] {
+            fs::write(root.join(name), b"keep").unwrap();
+            age(&root.join(name), Duration::from_secs(48 * 3600));
+        }
+        fs::write(root.join(PART), b"old").unwrap();
+        age(&root.join(PART), Duration::from_secs(48 * 3600));
+    })
+    .await;
+    assert!(gone(&t.path(PART)).await);
+    for name in [
+        "old.txt",
+        ".serv-upload-abc.txt",
+        "serv-upload-abc.part",
+        "x.part",
+    ] {
+        assert!(t.path(name).exists(), "{name} must stay");
+    }
+}
+
+#[tokio::test]
+async fn nothing_is_swept_without_an_upload_permission() {
+    let t = server("1s", false, |root| {
+        fs::write(root.join(PART), b"old").unwrap();
+        age(&root.join(PART), Duration::from_secs(48 * 3600));
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(t.path(PART).exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symlink_named_like_a_partial_is_neither_followed_nor_touched() {
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("precious.txt");
+    fs::write(&target, b"precious").unwrap();
+    age(&target, Duration::from_secs(48 * 3600));
+    let folder = outside.path().join("folder");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join(PART), b"outside partial").unwrap();
+    age(&folder.join(PART), Duration::from_secs(48 * 3600));
+    let (target2, folder2) = (target.clone(), folder.clone());
+    let t = server("1s", true, move |root| {
+        std::os::unix::fs::symlink(&target2, root.join(PART)).unwrap();
+        // A link to a folder that holds a partial: the scan must not walk into it.
+        std::os::unix::fs::symlink(&folder2, root.join("linked")).unwrap();
+        // A dangling link with the partial name.
+        std::os::unix::fs::symlink(root.join("nowhere"), root.join(ONE_SHOT)).unwrap();
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(fs::read(&target).unwrap(), b"precious");
+    assert!(
+        folder.join(PART).exists(),
+        "the walk must not follow a folder link"
+    );
+    assert!(fs::symlink_metadata(t.path(PART)).unwrap().is_symlink());
+    assert!(fs::symlink_metadata(t.path(ONE_SHOT)).unwrap().is_symlink());
+}

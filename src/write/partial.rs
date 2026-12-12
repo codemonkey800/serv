@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use sha2::{Digest, Sha256};
+use tracing::debug;
 use walkdir::WalkDir;
 
 use super::{Ctx, Placed, UploadTarget, WriteError, WriteResult, finish_upload};
@@ -216,6 +217,39 @@ pub struct Scan {
     pub capped: bool,
 }
 
+/// How often the sweeper looks: a quarter of the expiry, between 250 ms and 60 s.
+pub fn sweep_interval(expiry: Duration) -> Duration {
+    (expiry / 4).clamp(Duration::from_millis(250), Duration::from_secs(60))
+}
+
+/// The background task that deletes abandoned partials: one capped scan of `root` (blocking, on
+/// the blocking pool), then a cheap tick every [`sweep_interval`] over the registered paths.
+/// It never returns; the caller spawns it and drops it with the runtime.
+pub async fn run_sweeper(partials: Arc<Partials>, root: PathBuf, expiry: Duration) {
+    let scanner = partials.clone();
+    let scan = tokio::task::spawn_blocking(move || scanner.scan(&root, SCAN_CAP)).await;
+    match scan {
+        Ok(scan) => {
+            if scan.capped {
+                debug!(
+                    registered = scan.registered,
+                    cap = SCAN_CAP,
+                    "upload scan hit its entry cap: partials past it are not swept until they are used"
+                );
+            }
+        }
+        Err(e) => debug!("upload scan failed: {e}"),
+    }
+    let mut tick = tokio::time::interval(sweep_interval(expiry));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let partials = partials.clone();
+        let _ =
+            tokio::task::spawn_blocking(move || partials.sweep(SystemTime::now(), expiry)).await;
+    }
+}
+
 /// Every partial the server knows about, with its write lock, and the memo of finished uploads.
 #[derive(Default)]
 pub struct Partials {
@@ -343,6 +377,7 @@ impl Partials {
                 drop(st);
                 self.forget(&path, &slot);
                 lock(&self.done).remove(&path);
+                debug!(path = %path.display(), "removed an abandoned partial upload");
                 removed += 1;
             }
         }
