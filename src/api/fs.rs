@@ -90,8 +90,9 @@ pub async fn upload(State(s): State<AppState>, req: Request) -> Response {
 
 /// `PUT /__serv/api/fs/edit?path=<dir>&name=<name>&onConflict=fail|overwrite`: saves the body,
 /// UTF-8 text of at most 1 MiB (and `--max-upload`), as the file `name` in `path`. Needs `edit`
-/// there and nothing else. `onConflict` defaults to `fail`; `rename` is a 400. The body is
-/// buffered (the cap makes that safe), checked, then goes through the same code as an upload.
+/// there and nothing else. `onConflict` defaults to `fail`; `rename` is a 400. The folder rules, the
+/// target check and `If-Match` run before the body is read. The body is then buffered (the cap
+/// makes that safe), checked, and goes through the same code as an upload.
 /// Answers 200 with the `Entry` and its `ETag`, for a new file and a replaced one. Preconditions
 /// (`If-Match` and the others) are checked as for an upload: 412 `conflict`.
 pub async fn edit(State(s): State<AppState>, req: Request) -> Response {
@@ -119,7 +120,17 @@ pub async fn edit(State(s): State<AppState>, req: Request) -> Response {
     if name.contains('/') {
         return bad_request("name must be a single file name");
     }
+    if req.headers().contains_key(header::CONTENT_RANGE) {
+        return bad_request("partial uploads are not supported");
+    }
     let preconditions = preconditions(req.headers());
+    // The folder rules, the existence check and `If-Match` run before the body is read, so a 403,
+    // 404, 409 or 412 never costs the server a 1 MiB read.
+    let ctx = ctx(&s, asker.caller.clone());
+    let up = match prepare(&ctx, Op::Edit, path, name, on_conflict, preconditions).await {
+        Ok(up) => up,
+        Err(e) => return write_error(&s, &asker, e),
+    };
     // The cap is 1 MiB, or `--max-upload` when that is smaller.
     let cap = s
         .config
@@ -144,9 +155,8 @@ pub async fn edit(State(s): State<AppState>, req: Request) -> Response {
     if declared.is_some_and(|len| len > cap) {
         return too_large();
     }
-    let (parts, body) = req.into_parts();
     let mut text = Vec::new();
-    let mut stream = body.into_data_stream();
+    let mut stream = req.into_body().into_data_stream();
     while let Some(chunk) = stream.next().await {
         let Ok(chunk) = chunk else {
             return bad_request("the upload was interrupted");
@@ -159,18 +169,10 @@ pub async fn edit(State(s): State<AppState>, req: Request) -> Response {
     if std::str::from_utf8(&text).is_err() {
         return bad_request("the body must be UTF-8 text");
     }
-    let req = Request::from_parts(parts, Body::from(text));
-    match place_upload(
-        &s,
-        &asker,
-        Op::Edit,
-        path,
-        name,
-        on_conflict,
-        preconditions,
-        req,
-    )
-    .await
+    // `finish_upload` checks the preconditions again just before the rename.
+    match stream_into_place(ctx, up, s.config.max_upload_bytes(), Body::from(text))
+        .await
+        .map_err(|e| write_error(&s, &asker, e))
     {
         Ok(placed) => {
             let mut res = super::json_ok(&placed.entry);
@@ -380,12 +382,36 @@ async fn do_upload(
     max: Option<u64>,
     body: Body,
 ) -> WriteResult<write::Placed> {
+    let up = prepare(&ctx, op, path, name, on_conflict, preconditions).await?;
+    stream_into_place(ctx, up, max, body).await
+}
+
+/// Runs the folder rules, the existence check and the preconditions for `op`, before any body is
+/// read. Nothing is written: the part file is only named.
+async fn prepare(
+    ctx: &Ctx,
+    op: Op,
+    path: String,
+    name: String,
+    on_conflict: OnConflict,
+    preconditions: Preconditions,
+) -> WriteResult<write::UploadTarget> {
     let c = ctx.clone();
-    let up = blocking(move || match op {
+    blocking(move || match op {
         Op::Edit => write::prepare_edit(&c, &path, &name, on_conflict, preconditions),
         _ => write::prepare_upload(&c, &path, &name, on_conflict, preconditions),
     })
-    .await?;
+    .await
+}
+
+/// Streams `body` into the part file of a prepared target, then moves it into place (which
+/// checks the preconditions again, just before the rename).
+async fn stream_into_place(
+    ctx: Ctx,
+    up: write::UploadTarget,
+    max: Option<u64>,
+    body: Body,
+) -> WriteResult<write::Placed> {
     // The part file starts private when a mode will be set on it, so nobody can open it early.
     let private = ctx.upload_mode.is_some() || up.permissions.is_some();
     let mut file = open_part(&up.part, private).await?;

@@ -542,3 +542,56 @@ async fn a_missing_folder_is_404() {
     let r = edit(&t, "path=/nope&name=a.txt", "x").send().await.unwrap();
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
 }
+
+/// A body that sends one chunk and then never finishes. A route that reads it before it has
+/// checked the request would hang on it.
+fn stalled_body() -> reqwest::Body {
+    use futures_util::StreamExt as _;
+    let chunks = futures_util::stream::iter([Ok::<_, std::io::Error>(vec![b'a'; 16])])
+        .chain(futures_util::stream::pending());
+    reqwest::Body::wrap_stream(chunks)
+}
+
+#[tokio::test]
+async fn refusals_come_before_the_body_is_read() {
+    use std::time::Duration;
+    let t = spawn(|c| {
+        std::fs::create_dir(c.root.join("notes")).unwrap();
+        c.allow_dirs = vec![(serv::access::Op::Edit, "notes".into())];
+    })
+    .await;
+    t.write("notes/a.txt", b"one");
+    let tag = get_etag(&t, "/notes/a.txt").await;
+    t.write("notes/a.txt", b"changed elsewhere");
+    let send = |query: &'static str, tag: Option<String>| {
+        let mut r = edit(&t, query, stalled_body());
+        if let Some(tag) = tag {
+            r = r.header("If-Match", tag);
+        }
+        async move { tokio::time::timeout(Duration::from_secs(5), r.send()).await }
+    };
+
+    // 403: no `edit` in this folder.
+    let r = send("path=/&name=a.txt", None)
+        .await
+        .expect("answered without the body")
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    // 412: a stale If-Match.
+    let r = send("path=/notes&name=a.txt&onConflict=overwrite", Some(tag))
+        .await
+        .expect("answered without the body")
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::PRECONDITION_FAILED);
+    // 409: the name is taken and the default is to fail.
+    let r = send("path=/notes&name=a.txt", None)
+        .await
+        .expect("answered without the body")
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        std::fs::read(t.path("notes/a.txt")).unwrap(),
+        b"changed elsewhere"
+    );
+    no_part_files(&t);
+}
