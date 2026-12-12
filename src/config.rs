@@ -578,6 +578,12 @@ impl Config {
         if let (Ok(names), Ok(canon)) = (self.names(), self.root.canonicalize()) {
             let name = crate::safe_path::served_name(&self.root, &canon);
             match names.why(&name) {
+                Some(Excluded::Reserved) => {
+                    bail!(
+                        "{name:?} is a name serv reserves for its upload temp files, but PATH is \
+                         that file ({root}): rename it, or serve its folder"
+                    );
+                }
                 Some(Excluded::Dotfile) => {
                     let flag = self.named("no-dotfiles", "--no-dotfiles");
                     bail!(

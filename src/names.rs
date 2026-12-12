@@ -104,9 +104,17 @@ impl<'de> Deserialize<'de> for Patterns {
     }
 }
 
+/// True for the names serv gives its upload temp files: `.serv-upload-<id>.part`. They are
+/// never listed, served, counted or archived, whatever `--no-dotfiles` and `--hide` say.
+pub fn is_upload_temp(name: &str) -> bool {
+    name.starts_with(".serv-upload-") && name.ends_with(".part")
+}
+
 /// Which rule refuses a name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Excluded {
+    /// An upload temp file (see [`is_upload_temp`]), which serv reserves for itself.
+    Reserved,
     /// A dotfile, with `--no-dotfiles`.
     Dotfile,
     /// A `--hide` pattern matched.
@@ -143,8 +151,11 @@ impl NameFilter {
         })
     }
 
-    /// Which rule refuses `name` (one path segment), dotfiles first.
+    /// Which rule refuses `name` (one path segment): reserved names first, then dotfiles.
     pub fn why(&self, name: &str) -> Option<Excluded> {
+        if is_upload_temp(name) {
+            return Some(Excluded::Reserved);
+        }
         if !self.dotfiles && name.starts_with('.') {
             return Some(Excluded::Dotfile);
         }
@@ -214,6 +225,30 @@ mod tests {
         assert!(f.dotfiles());
         assert!(!f.excludes(".env"));
         assert!(!f.excludes("a.txt"));
+    }
+
+    #[test]
+    fn upload_temp_names_are_reserved() {
+        assert!(is_upload_temp(".serv-upload-abc.part"));
+        assert!(is_upload_temp(".serv-upload-.part"));
+        assert!(!is_upload_temp(".serv-upload-abc"));
+        assert!(!is_upload_temp("serv-upload-abc.part"));
+        assert!(!is_upload_temp("a.serv-upload-abc.part"));
+        assert!(!is_upload_temp(".serv-upload-abc.part.txt"));
+        // Excluded by every filter, whatever the flags say.
+        for f in [
+            NameFilter::default(),
+            filter(true, &["*.log"]),
+            filter(false, &[]),
+        ] {
+            assert_eq!(f.why(".serv-upload-abc.part"), Some(Excluded::Reserved));
+            assert!(f.excludes(".serv-upload-0123.part"));
+            assert_ne!(f.why(".serv-upload-abc.partial"), Some(Excluded::Reserved));
+        }
+        // Reserved wins over a dotfile or `--hide` match.
+        let f = filter(false, &[".serv-*"]);
+        assert_eq!(f.why(".serv-upload-a.part"), Some(Excluded::Reserved));
+        assert_eq!(f.why(".serv-other"), Some(Excluded::Dotfile));
     }
 
     #[test]

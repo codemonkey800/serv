@@ -208,6 +208,9 @@ impl Ctx {
     fn check_new_name(&self, rel_name: &str) -> WriteResult<()> {
         for seg in rel_name.split('/') {
             match self.names.why(seg) {
+                Some(Excluded::Reserved) => {
+                    return Err(WriteError::Forbidden("that name is reserved for serv"));
+                }
                 Some(Excluded::Dotfile) => {
                     return Err(WriteError::Forbidden("dotfiles are disabled"));
                 }
