@@ -50,7 +50,7 @@ pub async fn handle(s: &AppState, req: Request) -> Response {
     if has_body(req).await {
         return json_error(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "unsupported_media_type",
+            "unsupported",
             "MKCOL takes no request body",
         );
     }
