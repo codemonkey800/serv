@@ -5,6 +5,7 @@ import { setPrefixForTest } from '../../app/prefix';
 import { entry, settle } from '../../browser/testutil';
 import { dismissToast, ToastHost, toastItems } from '../../lib/toast';
 import Editor from './index';
+import { lineStart } from './text';
 
 type Init = RequestInit & { headers?: Record<string, string> };
 
@@ -52,11 +53,11 @@ interface Spies {
   onDirty: Mock<(dirty: boolean) => void>;
 }
 
-async function mount(over: { maxBytes?: number; wrap?: boolean } = {}): Promise<Spies> {
+async function mount(over: { maxBytes?: number; wrap?: boolean; line?: number } = {}): Promise<Spies> {
   const spies: Spies = { onSaved: vi.fn<Spies['onSaved']>(), onExit: vi.fn<Spies['onExit']>(), onDirty: vi.fn<Spies['onDirty']>() };
   render(() => (
     <>
-      <Editor entry={file} dir="/docs/" maxBytes={over.maxBytes ?? 1024} wrap={over.wrap ?? false} {...spies} />
+      <Editor entry={file} dir="/docs/" maxBytes={over.maxBytes ?? 1024} wrap={over.wrap ?? false} line={over.line} {...spies} />
       <ToastHost />
     </>
   ));
@@ -404,5 +405,76 @@ describe('Editor: keys', () => {
     expect(document.activeElement).toBe(field());
     fireEvent.keyDown(field(), { key: 'Escape' });
     expect(document.activeElement).not.toBe(field());
+  });
+});
+
+describe('Editor: caret and scroll', () => {
+  const text = 'one\ntwo\nthree\nfour\nfive\n';
+  let focus: ReturnType<typeof vi.spyOn>;
+  let top: number;
+  const markerTop = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetTop');
+
+  beforeEach(() => {
+    srv.body = bytes(text);
+    top = 120;
+    focus = vi.spyOn(HTMLTextAreaElement.prototype, 'focus');
+    // jsdom has no layout: the mirror's marker sits `top` px down whenever it is measured.
+    Object.defineProperty(HTMLElement.prototype, 'offsetTop', { configurable: true, get: () => top });
+  });
+  afterEach(() => {
+    focus.mockRestore();
+    if (markerTop) Object.defineProperty(HTMLElement.prototype, 'offsetTop', markerTop);
+    else delete (HTMLElement.prototype as { offsetTop?: number }).offsetTop;
+  });
+
+  it('opens at the start with the field focused, not at the end', async () => {
+    await mount();
+    expect(field().selectionStart).toBe(0);
+    expect(field().selectionEnd).toBe(0);
+    expect(field().scrollTop).toBe(0);
+    expect(document.activeElement).toBe(field());
+    expect(focus).toHaveBeenCalledWith({ preventScroll: true });
+  });
+
+  it('puts the caret at the start of `line` and scrolls it to the top', async () => {
+    await mount({ line: 3 });
+    expect(field().selectionStart).toBe(lineStart(text, 3));
+    expect(field().selectionEnd).toBe(lineStart(text, 3));
+    expect(field().scrollTop).toBe(120);
+    expect(field().scrollLeft).toBe(0);
+    expect(focus).toHaveBeenCalledWith({ preventScroll: true });
+  });
+
+  it('removes the measuring mirror from the page', async () => {
+    await mount({ line: 3 });
+    expect(document.querySelectorAll('[aria-hidden="true"]').length).toBe(0);
+  });
+
+  it('clamps a line past the end to the last line', async () => {
+    await mount({ line: 500 });
+    expect(field().selectionStart).toBe(lineStart(text, 5));
+    expect(field().selectionStart).toBeLessThan(text.length);
+  });
+
+  it('counts the offset in the LF text for a CRLF file', async () => {
+    srv.body = bytes('one\r\ntwo\r\nthree\r\n');
+    await mount({ line: 3 });
+    expect(field().value).toBe('one\ntwo\nthree\n');
+    expect(field().selectionStart).toBe(8);
+  });
+
+  it('Reload reopens at the line the caret was on', async () => {
+    await mount();
+    await type('a\nb\nc\nd');
+    field().setSelectionRange(4, 4);
+    srv.put = { status: 412, etag: '' };
+    fireEvent.click(btn('Save'));
+    await settle();
+    srv.body = bytes('w\nx\ny\nz\nq\n');
+    srv.etag = '"v9"';
+    fireEvent.click(btn('Reload'));
+    await settle();
+    expect(field().value).toBe('w\nx\ny\nz\nq\n');
+    expect(field().selectionStart).toBe(lineStart(field().value, 3));
   });
 });

@@ -51,20 +51,29 @@ function createParser(): Parser {
       space: false,
     }),
   });
+  // Every block records the source line it starts on (1-based), so the viewer can tell the editor
+  // which line is at the top. Inline tokens, closing tokens and raw HTML blocks have no element of their own.
+  md.core.ruler.push('src_line', (state) => {
+    for (const t of state.tokens) {
+      if (t.map && t.nesting >= 0 && t.type !== 'inline' && t.type !== 'html_block') t.attrSet('data-src-line', String(t.map[0] + 1));
+    }
+    return true;
+  });
   // Fences render as placeholders; the viewer highlights them, or draws Mermaid, after mount.
   md.renderer.rules.fence = (tokens, idx) => {
     const t = tokens[idx];
     const info = t.info ? md.utils.unescapeAll(t.info).trim() : '';
     const code = md.utils.escapeHtml(t.content);
+    const at = t.map ? ` data-src-line="${t.map[0] + 1}"` : '';
     if (info.split(/\s+/)[0]?.toLowerCase() === 'mermaid') {
       return (
-        '<div class="mmd" data-mermaid=""><span class="tag">mermaid</span>' +
+        `<div class="mmd" data-mermaid=""${at}><span class="tag">mermaid</span>` +
         `<pre class="mmd-src"><code>${code}</code></pre></div>\n`
       );
     }
     const lang = fenceLang(info);
     const attr = lang ? ` data-lang="${md.utils.escapeHtml(lang)}"` : '';
-    return `<pre class="fence"${attr}><code>${code}</code></pre>\n`;
+    return `<pre class="fence"${attr}${at}><code>${code}</code></pre>\n`;
   };
   return md;
 }

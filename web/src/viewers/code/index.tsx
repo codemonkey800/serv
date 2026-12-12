@@ -13,8 +13,9 @@ import { copyText } from '../../share';
 import { preloadedText } from '../../viewer/preload';
 import Fallback from '../fallback';
 import { createEditMode } from '../edit/mode';
+import { firstVisibleLine } from '../edit/topline';
 import type { ViewerProps } from '../types';
-import { clickRange, parseLineHash, splitLines, writeLineHash, type LineRange } from './lines';
+import { clickRange, editorLine, parseLineHash, splitLines, writeLineHash, type LineRange } from './lines';
 import './code.css';
 
 /** Files over this are fetched with a Range header for their first 10 MB. */
@@ -189,10 +190,14 @@ export default function CodeViewer(props: ViewerProps) {
   // The text an edit just saved, which the viewer already holds: the new size must not refetch it.
   let saved: { src: string; size: number } | null = null;
 
-  const editor = createEditMode(props, (text, e) => {
-    saved = { src: props.src, size: e.size };
-    setLoaded({ src: props.src, text, truncated: false });
-  });
+  const editor = createEditMode(
+    props,
+    (text, e) => {
+      saved = { src: props.src, size: e.size };
+      setLoaded({ src: props.src, text, truncated: false });
+    },
+    () => editorLine(lines(), firstVisibleLine(scrollEl, '.cl[data-line]')),
+  );
 
   const current = () => {
     const l = loaded();

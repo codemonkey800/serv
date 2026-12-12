@@ -9,7 +9,7 @@ import { clearPreloads } from '../../viewer/preload';
 import type { EditProps, ViewerProps } from '../types';
 import { ToastHost } from '../../lib/toast';
 import CodeViewer, { MAX_BYTES, WRAP_KEY } from '.';
-import { clickRange, lineHash, parseLineHash, splitLines } from './lines';
+import { clickRange, editorLine, lineHash, parseLineHash, splitLines } from './lines';
 
 const hl = vi.hoisted(() => ({ calls: [] as { lang: string | null; theme: string }[] }));
 vi.mock('../../lib/highlight', async (orig) => {
@@ -299,6 +299,19 @@ describe('code viewer, plain path', () => {
   });
 });
 
+describe('editorLine', () => {
+  it('is the line itself without lone CRs', () => {
+    expect(editorLine(splitLines('a\r\nb\nc\n'), 3)).toBe(3);
+  });
+
+  it('adds each lone CR in the rows above', () => {
+    // Rows: "a\rb" (two editor lines), "c", "d".
+    expect(editorLine(splitLines('a\rb\nc\nd\n'), 1)).toBe(1);
+    expect(editorLine(splitLines('a\rb\nc\nd\n'), 2)).toBe(3);
+    expect(editorLine(splitLines('a\rb\nc\nd\n'), 3)).toBe(4);
+  });
+});
+
 describe('edit mode', () => {
   /** Serves `body` for GET and answers a PUT with the text it carried, as the server would. */
   function disk(body: string) {
@@ -355,6 +368,79 @@ describe('edit mode', () => {
     await settle();
     expect(document.querySelector('[data-editor]')).toBeNull();
     expect(container.querySelector('.cv')).not.toHaveAttribute('hidden');
+  });
+
+  describe('opens where the viewer was', () => {
+    const ROW = 20;
+    /** Lays the viewer's rows out at `ROW` px each, with `scrolled` px off the top of the scroller. */
+    function layout(scrolled: number) {
+      const scroller = document.querySelector('.code') as HTMLElement;
+      vi.spyOn(scroller, 'getBoundingClientRect').mockReturnValue({ top: 0, height: 400, width: 600, bottom: 400, left: 0, right: 600, x: 0, y: 0 } as DOMRect);
+      for (const row of scroller.querySelectorAll<HTMLElement>('.cl[data-line]')) {
+        const top = (Number(row.dataset.line) - 1) * ROW - scrolled;
+        vi.spyOn(row, 'getBoundingClientRect').mockReturnValue({ top, height: ROW, width: 600, bottom: top + ROW, left: 0, right: 600, x: 0, y: top } as DOMRect);
+      }
+    }
+    const text = numbered(40);
+    const lineStart = (n: number) => splitLines(text).slice(0, n - 1).reduce((a, l) => a + l.length + 1, 0);
+    const open = async (e: Entry, scrolled: number, how: 'click' | 'key') => {
+      disk(text);
+      render(() => <CodeViewer {...props(e, editProps({ maxBytes: 1 << 20 }))} />);
+      await settle();
+      layout(scrolled);
+      if (how === 'click') fireEvent.click(document.querySelector('[data-action="edit"]')!);
+      else press('e');
+      const field = (await vi.waitFor(() => screen.getByLabelText(`Edit ${e.name}`))) as HTMLTextAreaElement;
+      await settle();
+      return field;
+    };
+
+    it('puts the caret at the start of the top line, on the Edit button', async () => {
+      const field = await open(entry('a.rs', 'code', text.length), 4 * ROW, 'click');
+      expect(field.selectionStart).toBe(lineStart(5));
+      expect(field.selectionEnd).toBe(lineStart(5));
+    });
+
+    it('does the same on the E key', async () => {
+      const field = await open(entry('a.rs', 'code', text.length), 4 * ROW, 'key');
+      expect(field.selectionStart).toBe(lineStart(5));
+    });
+
+    it('opens at the start when the viewer is at the top', async () => {
+      const field = await open(entry('a.rs', 'code', text.length), 0, 'click');
+      expect(field.selectionStart).toBe(0);
+      expect(field.selectionEnd).toBe(0);
+    });
+
+    it('does the same for a text file', async () => {
+      const field = await open(entry('a.txt', 'text', text.length), 9 * ROW, 'click');
+      expect(field.selectionStart).toBe(lineStart(10));
+    });
+
+    it('counts lone CR line endings as lines, as the editor does', async () => {
+      const crText = Array.from({ length: 12 }, (_, i) => `r${i + 1}`).join('\r\n').replace('r4\r\n', 'r4\r').replace('r6\r\n', 'r6\r') + '\n';
+      disk(crText);
+      const e = entry('a.rs', 'code', crText.length);
+      render(() => <CodeViewer {...props(e, editProps({ maxBytes: 1 << 20 }))} />);
+      await settle();
+      // The viewer's row 6 is "r8"; the two lone CRs above it make it line 8 of the editor's text.
+      expect(splitLines(crText)[5]).toBe('r8');
+      layout(5 * ROW);
+      fireEvent.click(document.querySelector('[data-action="edit"]')!);
+      const field = (await vi.waitFor(() => screen.getByLabelText('Edit a.rs'))) as HTMLTextAreaElement;
+      await settle();
+      expect(field.value.slice(field.selectionStart).startsWith('r8')).toBe(true);
+    });
+
+    it('does not move the caret when E is pressed again while editing', async () => {
+      const field = await open(entry('a.rs', 'code', text.length), 4 * ROW, 'click');
+      field.setSelectionRange(3, 3);
+      // The viewer is hidden now; its rows would measure as the top of the file.
+      layout(0);
+      press('e');
+      await settle();
+      expect(field.selectionStart).toBe(3);
+    });
   });
 
   it('opens on the E key', async () => {

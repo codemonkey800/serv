@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { byteLength, decode, encode, toLf } from './text';
+import { byteLength, decode, encode, lineAt, lineStart, toLf } from './text';
 
 const bytes = (s: string) => new TextEncoder().encode(s);
 
@@ -68,5 +68,65 @@ describe('helpers', () => {
 
   it('byteLength counts UTF-8 bytes', () => {
     expect(byteLength('aé€')).toBe(1 + 2 + 3);
+  });
+});
+
+describe('lineStart', () => {
+  const t = 'ab\ncde\nf\ng';
+
+  it('is 0 for line 1', () => {
+    expect(lineStart(t, 1)).toBe(0);
+  });
+
+  it('finds the start of a middle line', () => {
+    expect(lineStart(t, 2)).toBe(3);
+    expect(lineStart(t, 3)).toBe(7);
+    expect(lineStart(t, 4)).toBe(9);
+  });
+
+  it('clamps a line past the end to the last line', () => {
+    expect(lineStart(t, 99)).toBe(9);
+  });
+
+  it('is 0 for line 0 and negative lines', () => {
+    expect(lineStart(t, 0)).toBe(0);
+    expect(lineStart(t, -5)).toBe(0);
+  });
+
+  it('is 0 for empty text', () => {
+    expect(lineStart('', 1)).toBe(0);
+    expect(lineStart('', 7)).toBe(0);
+  });
+
+  it('works without a final newline and never clamps to the very end after one', () => {
+    expect(lineStart('a\nb', 2)).toBe(2);
+    expect(lineStart('a\nb\n', 99)).toBe(2);
+    expect(lineStart('a\n\n', 99)).toBe(2);
+  });
+});
+
+describe('lineAt', () => {
+  const t = 'ab\ncde\nf\ng';
+
+  it('finds the line holding an offset', () => {
+    expect(lineAt(t, 0)).toBe(1);
+    expect(lineAt(t, 2)).toBe(1);
+    expect(lineAt(t, 3)).toBe(2);
+    expect(lineAt(t, 9)).toBe(4);
+    expect(lineAt(t, t.length)).toBe(4);
+  });
+
+  it('clamps an offset outside the text', () => {
+    expect(lineAt(t, -3)).toBe(1);
+    expect(lineAt(t, 999)).toBe(4);
+  });
+
+  it('handles empty text and a final newline', () => {
+    expect(lineAt('', 0)).toBe(1);
+    expect(lineAt('a\n', 2)).toBe(2);
+  });
+
+  it('round-trips with lineStart', () => {
+    for (let n = 1; n <= 4; n++) expect(lineAt(t, lineStart(t, n))).toBe(n);
   });
 });

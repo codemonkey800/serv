@@ -133,6 +133,51 @@ describe('rendering', () => {
   });
 });
 
+describe('source lines', () => {
+  const src = [
+    '# Title', // 1
+    '',
+    'First paragraph.', // 3
+    '',
+    '- one', // 5
+    '- two', // 6
+    '',
+    '```ts', // 8
+    'const a = 1;',
+    '```',
+    '',
+    '```mermaid', // 12
+    'graph TD; A-->B',
+    '```',
+    '',
+    '| a | b |', // 16
+    '|---|---|',
+    '| 1 | 2 |', // 18
+    '',
+    '> quote', // 20
+  ].join('\n');
+  const lineOf = (d: HTMLElement, sel: string) => d.querySelector(sel)?.getAttribute('data-src-line');
+
+  it('marks each block with the line it starts on, and keeps the mark through sanitize', () => {
+    const d = html(src);
+    expect(lineOf(d, 'h1')).toBe('1');
+    expect(lineOf(d, 'p')).toBe('3');
+    expect(lineOf(d, 'ul')).toBe('5');
+    expect([...d.querySelectorAll('li')].map((li) => li.getAttribute('data-src-line'))).toEqual(['5', '6']);
+    expect(lineOf(d, 'pre.fence')).toBe('8');
+    expect(lineOf(d, '.mmd')).toBe('12');
+    expect(lineOf(d, 'table')).toBe('16');
+    expect([...d.querySelectorAll('tr')].map((tr) => tr.getAttribute('data-src-line'))).toEqual(['16', '18']);
+    expect(lineOf(d, 'blockquote')).toBe('20');
+  });
+
+  it('leaves raw HTML blocks as the author wrote them', () => {
+    const d = html('<div id="x">hi</div>\n\ntext');
+    expect(d.querySelector('div')?.hasAttribute('data-src-line')).toBe(false);
+    expect(lineOf(d, 'p')).toBe('3');
+  });
+});
+
 describe('sanitizing', () => {
   it('drops scripts, iframes and event handlers but keeps raw HTML', () => {
     const d = html(
@@ -574,5 +619,113 @@ describe('edit mode', () => {
     await settle();
     press('e');
     await vi.waitFor(() => expect(screen.getByLabelText('Edit notes.md')).toBeInTheDocument());
+  });
+
+  describe('opens where the viewer was', () => {
+    const doc = ['# One', '', 'alpha', '', '## Two', '', 'beta', '', '## Three', '', 'gamma', ''].join('\n');
+    const lineStart = (n: number) => doc.split('\n').slice(0, n - 1).reduce((a, l) => a + l.length + 1, 0);
+    const rect = (top: number, height: number) => ({ top, height, width: 600, bottom: top + height, left: 0, right: 600, x: 0, y: top }) as DOMRect;
+    const scrollTo = (el: HTMLElement, top: number) => Object.defineProperty(el, 'scrollTop', { value: top, configurable: true });
+
+    async function open(raw: boolean, scrolled: number) {
+      localStorage.setItem(RAW_KEY, raw ? '1' : '0');
+      disk(doc);
+      const { container } = render(() => <MarkdownViewer {...props(entry('notes.md', doc.length), undefined, editProps({ maxBytes: 1 << 20 }))} />);
+      await settle();
+      const scroller = container.querySelector('.mdmain') as HTMLElement;
+      scrollTo(scroller, scrolled);
+      vi.spyOn(scroller, 'getBoundingClientRect').mockReturnValue(rect(0, 400));
+      vi.spyOn(container.querySelector('article')!, 'getBoundingClientRect').mockReturnValue(rect(-scrolled, 1200));
+      return { container, scroller };
+    }
+    const edit = async () => {
+      fireEvent.click(document.querySelector('[data-action="edit"]')!);
+      const field = (await vi.waitFor(() => screen.getByLabelText('Edit notes.md'))) as HTMLTextAreaElement;
+      await settle();
+      return field;
+    };
+
+    it('rendered: the block crossing the top edge, at the start of its line', async () => {
+      const { container } = await open(false, 300);
+      // Blocks stacked 100px apart; scrolled 300px puts the "## Two" heading (line 5) at -50..50.
+      const tops = new Map([['1', -300], ['3', -250], ['5', -50], ['7', 50], ['9', 150], ['11', 250]]);
+      for (const el of container.querySelectorAll<HTMLElement>('[data-src-line]')) {
+        vi.spyOn(el, 'getBoundingClientRect').mockReturnValue(rect(tops.get(el.dataset.srcLine!) ?? 0, 100));
+      }
+      const field = await edit();
+      expect(field.selectionStart).toBe(lineStart(5));
+      expect(field.selectionEnd).toBe(lineStart(5));
+    });
+
+    it('rendered: the next block when the edge falls in a gap', async () => {
+      const { container } = await open(false, 300);
+      const tops = new Map([['1', -400], ['3', -300], ['5', 20], ['7', 120], ['9', 220], ['11', 320]]);
+      for (const el of container.querySelectorAll<HTMLElement>('[data-src-line]')) {
+        vi.spyOn(el, 'getBoundingClientRect').mockReturnValue(rect(tops.get(el.dataset.srcLine!) ?? 0, 60));
+      }
+      const field = await edit();
+      expect(field.selectionStart).toBe(lineStart(5));
+    });
+
+    it('rendered: line 1 when not scrolled, without measuring', async () => {
+      const { container } = await open(false, 0);
+      const spy = vi.spyOn(container.querySelector('h1')!, 'getBoundingClientRect');
+      const field = await edit();
+      expect(field.selectionStart).toBe(0);
+      expect(spy).not.toHaveBeenCalled();
+    });
+
+    describe('raw', () => {
+      const nodeAtLine = (container: HTMLElement, n: number) => {
+        // A position in the n-th line of the <pre>'s text.
+        const pre = container.querySelector('.mdraw')!;
+        const walker = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
+        let want = lineStart(n);
+        for (let t = walker.nextNode(); t; t = walker.nextNode()) {
+          const len = t.textContent!.length;
+          if (want <= len) return { offsetNode: t, offset: want };
+          want -= len;
+        }
+        throw new Error('no such line');
+      };
+      const stubPre = (container: HTMLElement) => vi.spyOn(container.querySelector('.mdraw')!, 'getBoundingClientRect').mockReturnValue(rect(-200, 600));
+      afterEach(() => {
+        Reflect.deleteProperty(document, 'caretPositionFromPoint');
+        Reflect.deleteProperty(document, 'caretRangeFromPoint');
+      });
+
+      it('asks the browser for the text position at the top and counts the lines before it', async () => {
+        const { container } = await open(true, 200);
+        stubPre(container);
+        const at = vi.fn(() => nodeAtLine(container, 7));
+        Object.defineProperty(document, 'caretPositionFromPoint', { value: at, configurable: true });
+        const field = await edit();
+        expect(at).toHaveBeenCalledOnce();
+        expect(field.selectionStart).toBe(lineStart(7));
+      });
+
+      it('falls back to caretRangeFromPoint', async () => {
+        const { container } = await open(true, 200);
+        stubPre(container);
+        const p = nodeAtLine(container, 5);
+        const range = document.createRange();
+        range.setStart(p.offsetNode, p.offset);
+        Object.defineProperty(document, 'caretRangeFromPoint', { value: () => range, configurable: true });
+        const field = await edit();
+        expect(field.selectionStart).toBe(lineStart(5));
+      });
+
+      it('opens at line 1 when the browser has neither call, or the point is outside the source', async () => {
+        const { container } = await open(true, 200);
+        stubPre(container);
+        let field = await edit();
+        expect(field.selectionStart).toBe(0);
+        fireEvent.click(document.querySelector('[data-action="done"]')!);
+        await settle();
+        Object.defineProperty(document, 'caretPositionFromPoint', { value: () => ({ offsetNode: document.body, offset: 0 }), configurable: true });
+        field = await edit();
+        expect(field.selectionStart).toBe(0);
+      });
+    });
   });
 });
