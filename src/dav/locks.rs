@@ -24,14 +24,7 @@ pub const MAX_LOCKS: usize = 4096;
 /// The most bytes of owner text kept.
 pub const MAX_OWNER: usize = 1024;
 
-/// What a client put in `<D:owner>`, reduced to its text.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Owner {
-    /// The text came inside a `<D:href>`.
-    Href(String),
-    /// Plain text.
-    Text(String),
-}
+pub use super::xml::Owner;
 
 /// One live exclusive write lock.
 #[derive(Debug, Clone, PartialEq, Eq)]

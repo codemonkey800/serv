@@ -1,5 +1,11 @@
-//! Read-only WebDAV at `/dav/`, behind `--webdav`: OPTIONS, PROPFIND, GET and HEAD. Every
-//! other method is a 405.
+//! WebDAV at `/dav/`, behind `--webdav`: OPTIONS, PROPFIND, GET and HEAD for everyone, and the
+//! write verbs (`PUT`, `MKCOL`, `DELETE`, `MOVE`, `COPY`, `LOCK`, `UNLOCK`, `PROPPATCH`) for a
+//! signed-in caller who holds a write permission somewhere (see [`door::is_open`]). For every
+//! other caller those verbs are a 405, exactly as on a read-only mount, and so is every other
+//! method.
+//!
+//! One module per write verb, each with `pub async fn handle(&AppState, Request) -> Response`;
+//! [`door`] holds what they share.
 //!
 //! The raw, still percent-encoded URI path goes to [`safe_path::resolve`], never axum's
 //! decoded `Path` extractor, so the rules for dotfiles and symlinks are the file server's.
@@ -14,9 +20,17 @@ use crate::prefix::PathPrefix;
 use crate::safe_path;
 use crate::state::AppState;
 
+pub mod copy;
+pub mod delete;
+pub mod door;
 pub mod ifheader;
+pub mod lock;
 pub mod locks;
+pub mod mkcol;
+pub mod mv;
 pub mod propfind;
+pub mod proppatch;
+pub mod put;
 pub mod xml;
 
 /// The methods a WebDAV client may use here.
@@ -51,7 +65,7 @@ pub async fn handle(State(s): State<AppState>, req: Request) -> Response {
     let propfind = method.as_str() == "PROPFIND";
     let get = method == Method::GET || method == Method::HEAD;
     if !propfind && !get {
-        return method_not_allowed();
+        return write_verb(&s, req).await;
     }
 
     if propfind {
@@ -68,6 +82,30 @@ pub async fn handle(State(s): State<AppState>, req: Request) -> Response {
     let head = method == Method::HEAD;
     let headers: &HeaderMap = req.headers();
     crate::files::serve_raw(&s, head, headers, resolved, &asker.caller).await
+}
+
+/// A method other than the read ones: a write verb for a caller the door is open to, else the
+/// 405 of a read-only mount.
+async fn write_verb(s: &AppState, req: Request) -> Response {
+    let method = req.method().clone();
+    let verb = match method.as_str() {
+        "PUT" | "MKCOL" | "DELETE" | "MOVE" | "COPY" | "LOCK" | "UNLOCK" | "PROPPATCH" => {
+            method.as_str()
+        }
+        _ => return method_not_allowed(),
+    };
+    if !door::is_open(s, &Asker::of(&req).caller) {
+        return method_not_allowed();
+    }
+    match verb {
+        "PUT" => put::handle(s, req).await,
+        "MKCOL" => mkcol::handle(s, req).await,
+        "DELETE" => delete::handle(s, req).await,
+        "MOVE" => mv::handle(s, req).await,
+        "COPY" => copy::handle(s, req).await,
+        "LOCK" | "UNLOCK" => lock::handle(s, req).await,
+        _ => proppatch::handle(s, req).await,
+    }
 }
 
 /// The probe filter, then the read check ([`authz::resolve_read`]) on the part of `raw` after
@@ -100,12 +138,20 @@ fn options() -> Response {
 
 /// 405 for every method this mount doesn't serve. The request body is never read, and
 /// `--write` has no say: nothing here reaches the write routes or the proxy.
-fn method_not_allowed() -> Response {
+pub(crate) fn method_not_allowed() -> Response {
     let mut res = crate::api::error(
         StatusCode::METHOD_NOT_ALLOWED,
         "bad_request",
         "method not allowed",
     );
+    res.headers_mut()
+        .insert(header::ALLOW, HeaderValue::from_static(ALLOW));
+    res
+}
+
+/// The 405 of [`method_not_allowed`] with its own message (`MKCOL` on a name that exists).
+pub(crate) fn method_not_allowed_with(message: &str) -> Response {
+    let mut res = crate::api::error(StatusCode::METHOD_NOT_ALLOWED, "conflict", message);
     res.headers_mut()
         .insert(header::ALLOW, HeaderValue::from_static(ALLOW));
     res
