@@ -540,6 +540,28 @@ async fn reserved_and_hidden_names_are_refused() {
 }
 
 #[tokio::test]
+async fn a_partial_upload_name_is_refused_even_with_dotfiles() {
+    // `.serv-upload-*.part` is where resumable uploads keep their partials: an edit can neither
+    // create one nor replace one, even when dotfiles are shown.
+    let t = server(|c| c.dotfiles = true).await;
+    let partial = ".serv-upload-0123456789abcdef0123456789abcdef.part";
+    t.write(partial, b"held bytes");
+    for q in [
+        format!("path=/&name={partial}&onConflict=overwrite"),
+        format!("path=/&name={partial}"),
+        "path=/&name=.serv-upload-new.part".to_string(),
+    ] {
+        let r = edit(&t, &q, "x").send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "{q}");
+        let (code, message) = error_of(r).await;
+        assert_eq!(code, "forbidden", "{q}");
+        assert!(message.contains("reserved"), "{q}: {message}");
+    }
+    assert_eq!(std::fs::read(t.path(partial)).unwrap(), b"held bytes");
+    assert!(!t.path(".serv-upload-new.part").exists());
+}
+
+#[tokio::test]
 async fn a_missing_folder_is_404() {
     let t = server(|_| {}).await;
     let r = edit(&t, "path=/nope&name=a.txt", "x").send().await.unwrap();
