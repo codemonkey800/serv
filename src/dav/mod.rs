@@ -14,6 +14,8 @@ use crate::prefix::PathPrefix;
 use crate::safe_path;
 use crate::state::AppState;
 
+pub mod ifheader;
+pub mod locks;
 pub mod propfind;
 pub mod xml;
 
