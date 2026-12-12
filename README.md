@@ -76,6 +76,8 @@ There are plenty of good file servers. serv is for when you want to *look at* wh
 | Multiple users or per-path permissions | ✅ | Multiple users | ✅ | — |
 | Limit writes to a folder | ✅ | Uploads only | ✅ | — |
 | Upload with `curl -T` | ✅ | Multipart form only | ✅ | — |
+| Resume an interrupted upload | ✅ Automatic in the browser, or `PATCH` | — | ✅ `PATCH` append | — |
+| Edit text files in the browser | ✅ With a conflict check | — | ✅ | — |
 | Custom response headers | ✅ | ✅ | CORS only | — |
 | Request log format | Presets, JSON or a template, to a file | On or off | Template or JSON, to a file | Fixed |
 | Hashed passwords | SHA-256 or SHA-512 | SHA-256 or SHA-512 | SHA-512 crypt | — |
@@ -280,7 +282,7 @@ On a phone or tablet, Upload also offers **Take photo** and **Record video**. Ea
 
 Editing is for the code, text and Markdown viewers. JSON, CSV and HTML files have no Edit button. With `--gzip` or `--brotli`, a file that has a precompressed copy can't be edited, because that copy is what visitors get.
 
-![Write mode with New folder, New paste and Upload in the header, and an upload queue with one file done and three in progress](docs/images/write-upload.png)
+![Write mode with New folder, New file, New paste and Upload in the header, and an upload queue with one file done and three in progress](docs/images/write-upload.png)
 
 To allow only some of that, use `--allow-upload`, `--allow-mkdir`, `--allow-rename`, `--allow-delete` and `--allow-edit` instead. `--write` is all five. For an upload-only drop box:
 
