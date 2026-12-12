@@ -765,7 +765,7 @@ For a caller the door is open to, each write verb runs the guards of the raw `PU
 | `DELETE` | `delete` | 204; a folder goes with everything in it |
 | `MOVE` | `rename` at both ends, plus `delete` on a destination it replaces | 201 or 204; see [MOVE and COPY](#move-and-copy) |
 | `COPY` | `read` on the source, `upload` per destination file, `mkdir` per destination folder, plus `delete` on a destination it replaces | 201, 204 or 207; see [MOVE and COPY](#move-and-copy) |
-| `LOCK`, `UNLOCK` | any write operation at the path or in its folder | 200, 201 or 204; see [Locking](#locking) |
+| `LOCK`, `UNLOCK` | any write operation at the path or in its folder; for a `Depth: infinity` lock on a folder, in the folder itself | 200, 201 or 204; see [Locking](#locking) |
 | `PROPPATCH` | `read` on the path and any write operation at the path or in its folder | 207 where every property is refused; see [PROPPATCH](#proppatch) |
 | anything else | | 405 `bad_request`. The request body is never read, and `--write` changes nothing |
 
@@ -790,6 +790,8 @@ With the door open, serv looks at what the caller holds at the path as asked and
 | `COPY` | `upload` or `mkdir` anywhere, since the destination can be anywhere |
 | `LOCK`, `UNLOCK`, `PROPPATCH` | any write operation |
 
+`OPTIONS` never touches the disk, so it can't tell a file from a folder: `LOCK` is listed when some lock could be taken there, which for a folder means a `Depth: 0` lock. A default (`Depth: infinity`) lock on a folder needs more, see [Locking](#locking). `PROPFIND` knows the kind, so its `supportedlock` follows that stricter rule.
+
 `DAV: 1, 2` is sent exactly when `LOCK` is listed. So a caller who may write only in `/drop` gets `DAV: 1` at `/dav/`, which makes Finder mount the root read-only: mount `/dav/drop/` instead. Inside `/dav/drop/` the answer is `DAV: 1, 2`.
 
 ### PUT
@@ -797,7 +799,7 @@ With the door open, serv looks at what the caller holds at the path as asked and
 `PUT /dav/<path>` saves the body as a file. It is the upload code of `fs/upload`, so `--upload-mode`, `--max-upload`, [folder limits](#folder-limits), hidden names and atomic placement are the same.
 
 - **Permission.** `upload` in the folder, and `delete` to replace an existing file. A caller who lacks `upload`, or lacks `delete` for a file that exists, but holds `edit` there saves it as an [`fs/edit`](#write-routes): the body must be UTF-8 text of at most 1 MiB, an existing target must be an editable text file, and the file keeps its mode. Without `edit`, the upload's own refusal is the answer.
-- **Empty files and locks.** Finder and Windows create an empty file first, then lock it and write the content. A `PUT` that carries the token of the caller's own lock on the file may replace a zero-byte regular file with `upload` alone.
+- **Empty files and locks.** Finder and Windows create an empty file first, then lock it and write the content. A `PUT` that carries the token of the caller's own lock on the file may replace a zero-byte regular file with `upload` alone. The file is checked again just before the move: if it gained content meanwhile (the `fs/*` routes and the raw `PUT` ignore locks), or was swapped for another file, the `PUT` is 409 and keeps it.
 - **No folders are created.** A missing parent folder is 409; `MKCOL` it first.
 - **Query and headers.** `?onConflict=fail` or `?onConflict=rename` works as on the raw door (the default is `overwrite`, which acts as `fail` without `delete`). `If-Match`, `If-None-Match` and `If-Unmodified-Since` fail with 412. `Content-Range` is 400 `partial uploads are not supported`, and so is a URL ending in `/`. Without a `Content-Length`, `X-Expected-Entity-Length` (what Finder sends with a chunked body) counts as the declared size against `--max-upload`, which is a 413 before the body is read.
 - **Answer.** 201 for a new file, with `Location` (the `/dav` URL) and `ETag`, and an empty body; 204 for a replaced one, with `ETag`.
@@ -810,14 +812,14 @@ With the door open, serv looks at what the caller holds at the path as asked and
 
 ### MOVE and COPY
 
-Both take a `Destination` header with an absolute URI or an absolute path under this server's `/dav` (and its path prefix). A missing or unreadable header is 400, another host or a path outside `/dav` is 502 `bad_gateway`. The destination's folder must exist (409), a reserved or probe name is 403, and so is a destination that is the source. The `Overwrite` header is `T` (the default) or `F`, anything else is 400. With `F` an existing destination is 412 and nothing changes. With `T` the destination is replaced, which needs `delete` there: a file over a file is one atomic rename, anything else removes the destination first.
+Both take a `Destination` header with an absolute URI or an absolute path under this server's `/dav` (and its path prefix). A full URI is compared with the request's host: the `Host` header, or the URI authority when there is none (HTTP/2), as is the `If` header's tagged resource. A missing or unreadable header is 400, another host or a path outside `/dav` is 502 `bad_gateway`. The destination's folder must exist (409, though a source that is missing is 404 first), a reserved or probe name is 403, and so is a destination that is the source. The `Overwrite` header is `T` (the default) or `F`, anything else is 400. With `F` an existing destination is 412 and nothing changes. With `T` the destination is replaced, which needs `delete` there: a file over a file is one atomic rename, anything else removes the destination first. Nothing is removed for a copy that can't happen, so a `COPY` whose source is missing or over `--max-upload`, or whose client has gone, leaves the destination as it was. A `MOVE` whose source is missing is 404 even when the destination's folder is missing too.
 
 **`MOVE`** is `fs/move` with a name of its own, so it renames, moves or both in one call (a case-only rename works). `rename` must hold at both ends, as asked and for real, and a [pinned folder](#folder-limits) is refused. `Depth` on a folder must be `infinity` or absent (else 400). It stays on one filesystem (400 across two). 201 when the destination is new, 204 when it replaced one. Locks on the source go with it, and so do those of a destination it replaced.
 
 **`COPY`** copies a file or a folder tree, built only from the upload and `mkdir` code, so every file is written to a `.serv-upload-*.part` file and moved into place, and the destination's rules, `--upload-mode` and `--max-upload` apply per file. A source needs `read`, as asked and for real. `Depth: 0` on a folder copies the folder alone, `infinity` or absent copies the tree, and `1` is 400.
 
 - **Walked like a listing.** Names that `--hide` or `--no-dotfiles` hide, macOS probe names, and folders the caller can't read are skipped silently, since reporting them would leak their names.
-- **Never follows symlinks.** A source that is a symlink is 403. A symlink inside the tree is a failed entry (403). A source outside the shared root is 403, and so is a destination that holds the source or lies inside it. A pinned destination folder can't be replaced (403).
+- **Never follows symlinks.** A source that is a symlink is 403. A symlink inside the tree is a failed entry (403), and so is a folder swapped for a link while the copy runs. A source outside the shared root is 403, and so is a destination that holds the source or lies inside it. A pinned destination folder can't be replaced (403).
 - **Caps.** A tree over 1,000,000 entries (files, folders and links) is refused up front with 403, and nothing is copied. A tree that grows past it while copying stops with a 507 entry. A file over `--max-upload` is a 413 entry. At most 1,000 failed entries are collected, then the copy stops. A client that disconnects stops it between entries.
 - **Answer.** 201 with `Location` when the destination is new, 204 when it replaced one, and when every entry copied. When some entries under the top one failed it is a `207` with one `<D:response>` per failure (an `href` and a status), the rest having been copied. The failure is reported at the source URL when the source failed (a symlink, the entry cap) and at the destination URL otherwise. A failure of the top entry itself is a plain error status.
 - **Locks** on a destination that is replaced stay on the path, since it keeps its name.
@@ -826,7 +828,7 @@ Both take a `Destination` header with an absolute URI or an absolute path under 
 
 Exclusive write locks only, in memory: they are lost when serv restarts. A `shared` scope or any lock type but `write` is 400.
 
-- **`LOCK`** takes a lock with a `lockinfo` body of at most 64 KiB (413). The answer is a `<D:prop><D:lockdiscovery>` body and a `Lock-Token: <opaquelocktoken:...>` header: 200 on an existing path, 201 on a missing one, which `LOCK` creates as an empty file through the `PUT` code (so it needs `upload`, or `edit`, in the folder; `mkdir` alone is 403, and a new file takes `--upload-mode`). A lock on an existing path needs only a write operation in its folder, no `read`, so an upload-only caller can finish a save. The owner is kept as text, at most 1024 bytes (else 400).
+- **`LOCK`** takes a lock with a `lockinfo` body of at most 64 KiB (413). The answer is a `<D:prop><D:lockdiscovery>` body (its `lockroot` ends in `/` for a folder, as the folder's URL does) and a `Lock-Token: <opaquelocktoken:...>` header: 200 on an existing path, 201 on a missing one, which `LOCK` creates as an empty file through the `PUT` code (so it needs `upload`, or `edit`, in the folder; `mkdir` alone is 403, and a new file takes `--upload-mode`). A lock on an existing file, or a `Depth: 0` lock on a folder, needs only a write operation in the folder holding it, no `read`, so an upload-only caller can finish a save. A `Depth: infinity` lock on a folder blocks every write inside it, so it needs a write operation in that folder itself: with a rule that gives the caller nothing there, the lock is 403 even where the folder above lets them upload. The owner is kept as text, at most 1024 bytes (else 400).
 - **Depth.** `0` locks the path, `infinity` (the default) also everything below it, and `1` is 400.
 - **Timeout.** `Timeout: Second-N` is honoured up to 3600 seconds, using the first usable entry. With no header the lock lasts 600 seconds, and `Infinite` is 3600. An expired lock is gone, and nothing leaks.
 - **Refresh.** `LOCK` with no body and the caller's own token in `If` restarts the clock: 200 and no `Lock-Token` header. With no `If` it is 400, and a token that isn't a live lock of the caller's on that path is 412.
@@ -867,7 +869,7 @@ Malformed XML, any other structure, and any `DOCTYPE` (which also rules out enti
 | `getetag` | the same `ETag` GET sends | not reported |
 | `getlastmodified` | modification time, HTTP date | same |
 | `creationdate` | birth time, RFC 3339 UTC; where the filesystem has none, the earlier of ctime (Unix only) and mtime | same |
-| `supportedlock` | one exclusive write `lockentry` when the caller could `LOCK` there (see [OPTIONS](#options)), else empty | same |
+| `supportedlock` | one exclusive write `lockentry` when the caller could `LOCK` there with the default depth (see [OPTIONS](#options) and [Locking](#locking)), else empty | same |
 | `lockdiscovery` | the live locks that cover the resource, taken on it or above it, with `locktoken`, `owner`, `depth`, `timeout` and `lockroot`. Empty when none | same |
 
 A reader sees the locks that exist but an empty `supportedlock`. Any property the response can't give, such as an unknown name, another namespace, or `getcontentlength` on a folder, comes back in a second `propstat` with `HTTP/1.1 404 Not Found`. That includes names listed under `include`. `propname` lists only the properties that apply. A property of a different namespace is echoed as `<name xmlns="ns"/>`.
