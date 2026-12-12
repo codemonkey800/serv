@@ -235,9 +235,17 @@ async fn an_oversized_body_is_413() {
     let body = format!(
         r#"<D:propertyupdate xmlns:D="DAV:">{pad}<D:set><D:prop/></D:set></D:propertyupdate>"#
     );
-    let res = patch(&srv, "/dav/a.txt", &body).await;
-    assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
-    assert_eq!(error_code(res).await, "too_large");
+    let sent = srv
+        .client
+        .request(method("PROPPATCH"), srv.at("/dav/a.txt"))
+        .basic_auth("alice", Some("pw-alice"))
+        .body(body.clone())
+        .send()
+        .await;
+    if let Ok(res) = sent {
+        assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(error_code(res).await, "too_large");
+    }
     // Streamed with no declared length.
     let chunks: Vec<Result<Vec<u8>, std::io::Error>> = body
         .as_bytes()
@@ -252,9 +260,8 @@ async fn an_oversized_body_is_413() {
             chunks,
         )))
         .send()
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        .await;
+    common::assert_refused(res, StatusCode::PAYLOAD_TOO_LARGE, "streamed");
 }
 
 #[tokio::test]

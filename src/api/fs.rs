@@ -767,15 +767,15 @@ pub(crate) fn write_error(s: &AppState, asker: &Asker, e: WriteError) -> Respons
 mod tests {
     use axum::http::{HeaderMap, HeaderValue, Uri, header};
 
-    use super::{
-        Door, fetch_site_allowed, guard, host_is_literal, open_part, origin_allowed, origin_matches,
-    };
+    use super::{Door, fetch_site_allowed, guard, host_is_literal, origin_allowed, origin_matches};
     use crate::access::{Caller, Op};
 
     #[cfg(unix)]
     #[tokio::test]
     async fn private_part_file_is_created_0600() {
         use std::os::unix::fs::PermissionsExt;
+
+        use super::open_part;
         let tmp = tempfile::tempdir().unwrap();
         let part = tmp.path().join(".serv-upload-test.part");
         let file = open_part(&part, true).await.unwrap();

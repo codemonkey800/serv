@@ -3516,6 +3516,7 @@ async fn folder_limited_resumable_uploads_stay_inside_their_folder() {
     let root_before = snapshot_outside(&fx.root);
 
     // Raw-door targets and API-door `path` values outside `inbox`.
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut targets: Vec<String> = [
         "/x.bin",
         "/other/x.bin",

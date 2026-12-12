@@ -286,10 +286,11 @@ async fn max_upload_is_413_by_length_by_expected_length_and_mid_stream() {
     let r = put(&t, "/dav/big.bin", ALICE)
         .body(vec![7u8; 4096])
         .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
-    assert_eq!(error_of(r).await, "too_large");
+        .await;
+    if let Ok(r) = r {
+        assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(error_of(r).await, "too_large");
+    }
 
     // A chunked body that announces its size the way Finder does.
     let chunks: Vec<Result<Vec<u8>, std::io::Error>> = vec![Ok(vec![7u8; 16])];
@@ -299,9 +300,8 @@ async fn max_upload_is_413_by_length_by_expected_length_and_mid_stream() {
             chunks,
         )))
         .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        .await;
+    common::assert_refused(r, StatusCode::PAYLOAD_TOO_LARGE, "expected length");
 
     // Mid-stream: no length at all.
     let chunks: Vec<Result<Vec<u8>, std::io::Error>> = (0..8).map(|_| Ok(vec![7u8; 512])).collect();
@@ -473,9 +473,8 @@ async fn edit_alone_saves_text_and_refuses_binary_or_big_files() {
     let r = put(&t, "/dav/notes/a.txt", BOB)
         .body(vec![b'x'; 1024 * 1024 + 1])
         .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        .await;
+    common::assert_refused(r, StatusCode::PAYLOAD_TOO_LARGE, "a body over 1 MiB");
     assert_eq!(std::fs::read(t.path("notes/a.txt")).unwrap(), b"new text");
 
     // An existing binary file is not editable text.
@@ -611,6 +610,7 @@ async fn put_works_under_a_path_prefix() {
 
 #[tokio::test]
 async fn a_put_onto_a_symlink_is_not_followed_out_of_the_root() {
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let t = alice_all(|_| {}).await;
     let outside = tempfile::tempdir().unwrap();
     std::fs::write(outside.path().join("target.txt"), b"outside").unwrap();

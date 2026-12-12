@@ -1160,8 +1160,14 @@ async fn propfind_bad_bodies() {
     let res = propfind_raw(&srv, "/dav/a.txt", Some("0"), &at_cap).await;
     assert_eq!(res.status().as_u16(), 207);
     let over = " ".repeat(64 * 1024 + 1);
-    let res = propfind_raw(&srv, "/dav/a.txt", Some("0"), &over).await;
-    assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE, "declared");
+    let sent = srv
+        .client
+        .request(method("PROPFIND"), srv.at("/dav/a.txt"))
+        .header("Depth", "0")
+        .body(over)
+        .send()
+        .await;
+    common::assert_refused(sent, StatusCode::PAYLOAD_TOO_LARGE, "declared");
 
     let chunks = futures_util::stream::iter(
         (0..65).map(|_| Ok::<_, std::io::Error>(bytes::Bytes::from(vec![b' '; 1024]))),
@@ -1172,9 +1178,8 @@ async fn propfind_bad_bodies() {
         .header("Depth", "0")
         .body(reqwest::Body::wrap_stream(chunks))
         .send()
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE, "chunked");
+        .await;
+    common::assert_refused(res, StatusCode::PAYLOAD_TOO_LARGE, "chunked");
 }
 
 #[tokio::test]

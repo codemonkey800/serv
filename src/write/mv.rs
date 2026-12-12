@@ -7,7 +7,7 @@ use std::path::{Component, Path};
 
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 
-use super::{Ctx, WriteError, WriteResult, locate, same_file, sync_dir};
+use super::{Ctx, WriteError, WriteResult, is_the_source, locate, sync_dir};
 use crate::access::Op;
 use crate::api::list::Entry;
 use crate::safe_path::{self, PathError};
@@ -140,7 +140,12 @@ pub fn move_to(
     let target = dir.fs_path.join(name);
     let replaced = match fs::symlink_metadata(&target) {
         // A case-only rename on a case-insensitive filesystem sees the source itself.
-        Ok(m) if same_folder && same_file(&src.lmeta, &m) => None,
+        Ok(m)
+            if same_folder
+                && is_the_source(&src.parent.fs_path, &src.lmeta, &src.name, name, &m) =>
+        {
+            None
+        }
         Ok(_) if !overwrite => return Err(WriteError::Conflict(CLASH)),
         Ok(m) => {
             check_replaceable(ctx, dest, name)?;
@@ -249,6 +254,25 @@ mod tests {
 
     fn read(root: &Path, rel: &str) -> String {
         fs::read_to_string(root.join(rel)).unwrap()
+    }
+
+    #[test]
+    fn a_name_that_folds_onto_the_source_is_the_source_even_without_file_identity() {
+        // What Windows shows: the lookup of `B.txt` answers with `b.txt`'s own metadata, and the
+        // folder lists only `b.txt`. Another file's metadata stands in for a missing identity.
+        let (tmp, _) = setup();
+        write(tmp.path(), "b.txt", "src");
+        write(tmp.path(), "other.txt", "other");
+        let src = fs::symlink_metadata(tmp.path().join("b.txt")).unwrap();
+        let found = fs::symlink_metadata(tmp.path().join("other.txt")).unwrap();
+        assert!(is_the_source(tmp.path(), &src, "b.txt", "B.txt", &found));
+        // Not when the name does not fold to the source's, or the folder lists it as its own.
+        assert!(!is_the_source(tmp.path(), &src, "b.txt", "c.txt", &found));
+        // On a case-sensitive filesystem a real `B.txt` is listed, so it is another entry.
+        if !tmp.path().join("B.txt").exists() {
+            write(tmp.path(), "B.txt", "different");
+            assert!(!is_the_source(tmp.path(), &src, "b.txt", "B.txt", &found));
+        }
     }
 
     #[test]

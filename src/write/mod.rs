@@ -347,7 +347,10 @@ pub fn rename(ctx: &Ctx, path: &str, new_name: &str) -> WriteResult<Entry> {
     let dst = src.parent.fs_path.join(new_name);
     match fs::symlink_metadata(&dst) {
         // A case-only rename on a case-insensitive filesystem sees the source itself.
-        Ok(m) if !(new_name != src.name && same_file(&src.lmeta, &m)) => {
+        Ok(m)
+            if !(new_name != src.name
+                && is_the_source(&src.parent.fs_path, &src.lmeta, &src.name, new_name, &m)) =>
+        {
             return Err(WriteError::Conflict("the new name already exists"));
         }
         Ok(_) => {}
@@ -430,6 +433,37 @@ fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
 #[cfg(not(unix))]
 fn same_file(_a: &fs::Metadata, _b: &fs::Metadata) -> bool {
     false
+}
+
+/// Whether `name` in `dir`, which was found as `found`, is the entry `src` called `src_name`
+/// seen under another case: a case-only rename on a case-insensitive filesystem (Windows, and
+/// macOS by default) finds the source itself at its new name. Where file identity is known
+/// that settles it. Elsewhere the name must fold to the source's own and the folder must list
+/// the source's name but not the asked one: a lookup that is answered while the folder holds no
+/// such name was answered by the source, and a different entry would be listed under its name.
+fn is_the_source(
+    dir: &Path,
+    src: &fs::Metadata,
+    src_name: &str,
+    name: &str,
+    found: &fs::Metadata,
+) -> bool {
+    if same_file(src, found) {
+        return true;
+    }
+    if src_name.to_lowercase() != name.to_lowercase() {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    let (mut has_src, mut has_name) = (false, false);
+    for entry in entries.flatten() {
+        let listed = entry.file_name();
+        has_src |= listed == src_name;
+        has_name |= listed == name;
+    }
+    has_src && !has_name
 }
 
 /// What an upload does when its name is already taken.
@@ -678,7 +712,8 @@ fn prepare(
     let file_name = file_name.to_string();
     let current = ctx.current(&target);
     let mut permissions = None;
-    let mut owner = None;
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut owner: Option<(u32, u32)> = None;
     match fs::symlink_metadata(&target) {
         Ok(_) if on_conflict == OnConflict::Rename => {
             check_numbered_name(&file_name, 1)?;

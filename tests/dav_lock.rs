@@ -432,8 +432,8 @@ async fn bad_requests_are_400_413() {
     assert_eq!(r.status(), StatusCode::BAD_REQUEST);
     // A body over 64 KiB.
     let big = format!("<!-- {} -->{LOCKINFO}", "x".repeat(70 * 1024));
-    let r = send(big).send().await.unwrap();
-    assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let r = send(big).send().await;
+    common::assert_refused(r, StatusCode::PAYLOAD_TOO_LARGE, "a LOCK body over 64 KiB");
     // Depth: 1 is not a lock depth, and neither is a bad one.
     for depth in ["1", "2"] {
         let r = lock(&t, "/dav/a.txt", ALICE)
