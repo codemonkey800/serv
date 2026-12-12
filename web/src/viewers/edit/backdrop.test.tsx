@@ -30,7 +30,27 @@ describe('Backdrop', () => {
     expect(after).toHaveLength(3);
     expect(after[0]).toBe(before[0]);
     expect(after[2]).toBe(before[2]);
+    // The changed line is rewritten in place: a replaced row would renumber every row below it.
+    expect(after[1]).toBe(before[1]);
     expect(after[1]?.querySelector('pre')?.innerHTML).toBe('<b>TWO</b>');
+  });
+
+  it('keeps rows after a removed line and renders a longer list', () => {
+    const [html, setHtml] = createSignal(['a', 'b', 'c', 'd']);
+    const { container } = render(() => <Backdrop html={html()} ref={() => {}} />);
+    const before = [...container.querySelectorAll('.cl')];
+    setHtml(['a', 'c', 'd']);
+    flush();
+    let after = [...container.querySelectorAll('.cl')];
+    expect(after.map((r) => r.querySelector('pre')?.innerHTML)).toEqual(['a', 'c', 'd']);
+    expect(after[0]).toBe(before[0]);
+    setHtml(['x', 'a', 'c', 'd', 'e', 'f']);
+    flush();
+    after = [...container.querySelectorAll('.cl')];
+    expect(after.map((r) => r.querySelector('pre')?.innerHTML)).toEqual(['x', 'a', 'c', 'd', 'e', 'f']);
+    setHtml([]);
+    flush();
+    expect(container.querySelectorAll('.cl')).toHaveLength(0);
   });
 
   it('keeps rows after an inserted line', () => {
