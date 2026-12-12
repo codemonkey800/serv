@@ -469,6 +469,24 @@ pub struct UploadTarget {
     /// part file, and drops the group permission bits when it can't give the group, so a mode like
     /// `0660` never reaches a group it wasn't meant for. Unix only.
     pub owner: Option<(u32, u32)>,
+    /// Set when `Overwrite` stands only because the target was an empty regular file (see
+    /// [`prepare_dav_put`]), not because the caller holds `delete`: which file that was.
+    /// [`finish_upload`] replaces nothing else, so a file that gained content meanwhile is kept.
+    pub replaces_empty: Option<FileId>,
+}
+
+/// Which file a path was: device and inode on Unix, nothing to tell apart elsewhere.
+pub type FileId = (u64, u64);
+
+#[cfg(unix)]
+fn file_id(m: &fs::Metadata) -> FileId {
+    use std::os::unix::fs::MetadataExt;
+    (m.dev(), m.ino())
+}
+
+#[cfg(not(unix))]
+fn file_id(_m: &fs::Metadata) -> FileId {
+    (0, 0)
 }
 
 /// The permission bits an edit keeps (the low nine, so setuid, setgid and sticky are dropped).
@@ -634,14 +652,26 @@ fn prepare(
         cur_asked.push(name);
     }
 
-    // An edit replaces with `edit` alone; an upload needs `delete` to replace.
-    let empty_file =
-        over_empty && fs::symlink_metadata(&target).is_ok_and(|m| m.is_file() && m.len() == 0);
+    // An edit replaces with `edit` alone; an upload needs `delete` to replace, bar the empty file
+    // the caller's own lock covers (`over_empty`). That file is remembered, so the move can check
+    // it is still the same empty file.
+    let empty_file = if over_empty {
+        fs::symlink_metadata(&target)
+            .ok()
+            .filter(|m| m.is_file() && m.len() == 0)
+    } else {
+        None
+    };
+    let mut replaces_empty = None;
     let on_conflict = match on_conflict {
-        OnConflict::Overwrite
-            if !editing && !empty_file && !ctx.holds(Op::Delete, &asked_dir, &real_dir) =>
-        {
-            OnConflict::Fail
+        OnConflict::Overwrite if !editing && !ctx.holds(Op::Delete, &asked_dir, &real_dir) => {
+            match &empty_file {
+                Some(m) => {
+                    replaces_empty = Some(file_id(m));
+                    OnConflict::Overwrite
+                }
+                None => OnConflict::Fail,
+            }
         }
         other => other,
     };
@@ -698,6 +728,7 @@ fn prepare(
         preconditions,
         permissions,
         owner,
+        replaces_empty,
     })
 }
 
@@ -904,6 +935,15 @@ pub fn finish_upload(ctx: &Ctx, up: &UploadTarget, part: fs::File) -> WriteResul
                 match fs::symlink_metadata(&up.target) {
                     Ok(m) if m.is_dir() => {
                         return Err(WriteError::Conflict("a folder has that name"));
+                    }
+                    // Without `delete`, only the empty file that was seen may go: the `fs/*`
+                    // and raw `PUT`/`PATCH` calls ignore DAV locks and may have filled it.
+                    Ok(m)
+                        if up.replaces_empty.is_some_and(|id| {
+                            !(m.is_file() && m.len() == 0 && file_id(&m) == id)
+                        }) =>
+                    {
+                        return Err(WriteError::Conflict(FILE_EXISTS));
                     }
                     Ok(_) => replaced = true,
                     Err(_) => {}
@@ -1135,6 +1175,7 @@ mod tests {
             preconditions: Preconditions::default(),
             permissions: None,
             owner: None,
+            replaces_empty: None,
         };
         finish_upload(ctx, &up, fs::File::open(&part_path).unwrap()).unwrap()
     }
@@ -1293,6 +1334,48 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_empty_file_exception_is_checked_again_just_before_the_move() {
+        use crate::access::Ops;
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("empty.txt"), "").unwrap();
+        let ctx = dav_ctx(dir.path(), Ops::READ.with(Op::Upload));
+        let (_, up) = put(&ctx, "empty.txt", OnConflict::Overwrite, true).unwrap();
+        assert!(up.replaces_empty.is_some());
+        // Someone else saves content into the file between the check and the move.
+        fs::write(dir.path().join("empty.txt"), "theirs").unwrap();
+        fs::write(&up.part, "mine").unwrap();
+        let err = finish_upload(&ctx, &up, fs::File::open(&up.part).unwrap()).unwrap_err();
+        assert!(matches!(err, WriteError::Conflict(FILE_EXISTS)), "{err:?}");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("empty.txt")).unwrap(),
+            "theirs"
+        );
+        // Swapped for another empty file: not the one that was seen either.
+        fs::write(dir.path().join("empty.txt"), "").unwrap();
+        let (_, up) = put(&ctx, "empty.txt", OnConflict::Overwrite, true).unwrap();
+        // Made before the old file goes, so the inode number can't be reused.
+        fs::write(dir.path().join("other"), "").unwrap();
+        fs::remove_file(dir.path().join("empty.txt")).unwrap();
+        fs::rename(dir.path().join("other"), dir.path().join("empty.txt")).unwrap();
+        fs::write(&up.part, "mine").unwrap();
+        #[cfg(unix)]
+        {
+            let err = finish_upload(&ctx, &up, fs::File::open(&up.part).unwrap()).unwrap_err();
+            assert!(matches!(err, WriteError::Conflict(FILE_EXISTS)), "{err:?}");
+        }
+        // Untouched, it is replaced as before.
+        fs::write(dir.path().join("empty.txt"), "").unwrap();
+        let (_, up) = put(&ctx, "empty.txt", OnConflict::Overwrite, true).unwrap();
+        fs::write(&up.part, "mine").unwrap();
+        let placed = finish_upload(&ctx, &up, fs::File::open(&up.part).unwrap()).unwrap();
+        assert!(placed.replaced);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("empty.txt")).unwrap(),
+            "mine"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn dav_put_under_a_lock_never_replaces_a_symlink_to_an_empty_file() {
@@ -1399,6 +1482,7 @@ mod tests {
             preconditions,
             permissions: None,
             owner: None,
+            replaces_empty: None,
         };
         finish_upload(ctx, &up, fs::File::open(&part_path).unwrap())
     }
