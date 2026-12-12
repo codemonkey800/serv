@@ -214,6 +214,30 @@ async fn serve_with_shutdown<L: Into<Listener>>(
 /// timeout, so `docker stop` never has to escalate to SIGKILL.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
+/// How long [`block_on`] waits for blocking tasks once the future is done. They can't be
+/// cancelled (a search index build over a huge tree, say), and a runtime that is simply dropped
+/// waits for them without limit, which would void [`SHUTDOWN_GRACE`].
+const BLOCKING_TASK_GRACE: Duration = Duration::from_secs(1);
+
+/// Runs `future` to completion on a new multi-threaded runtime, then shuts the runtime down
+/// without waiting more than [`BLOCKING_TASK_GRACE`] for blocking tasks still running. What is
+/// left is cut off when the process exits, so serv stops within [`SHUTDOWN_GRACE`] plus a second.
+pub fn block_on<F: std::future::Future>(future: F) -> std::io::Result<F::Output> {
+    block_on_with_grace(future, BLOCKING_TASK_GRACE)
+}
+
+fn block_on_with_grace<F: std::future::Future>(
+    future: F,
+    grace: Duration,
+) -> std::io::Result<F::Output> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let output = runtime.block_on(future);
+    runtime.shutdown_timeout(grace);
+    Ok(output)
+}
+
 /// The signals that stop serv: Ctrl-C, and on Unix also SIGTERM (what `docker stop`, `systemctl
 /// stop` and a Kubernetes pod delete send).
 ///
@@ -271,6 +295,27 @@ impl Shutdown {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_on_does_not_wait_for_a_blocking_task_that_never_ends() {
+        let start = std::time::Instant::now();
+        let output = block_on_with_grace(
+            async {
+                // Detached and uncancellable, like the search index build.
+                tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_secs(30)));
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                7
+            },
+            Duration::from_millis(200),
+        )
+        .unwrap();
+        assert_eq!(output, 7);
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+    }
 
     #[tokio::test]
     async fn bound_addrs_lists_what_the_listeners_are_bound_to() {

@@ -6,8 +6,7 @@ use tracing_subscriber::EnvFilter;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let cli = Cli::parse();
     if let Some(scheme) = cli.hash_password {
         if let Err(e) = serv::hash_password::run(scheme) {
@@ -36,8 +35,17 @@ async fn main() {
         )
         .with_writer(std::io::stderr)
         .init();
-    if let Err(e) = serv::run(Config::from_args(cli)).await {
-        eprintln!("serv: {e:#}");
-        std::process::exit(1);
+    // Not `#[tokio::main]`: dropping its runtime waits for blocking tasks without limit, which
+    // would hold serv past the shutdown grace period and let `docker stop` escalate to SIGKILL.
+    match serv::block_on(serv::run(Config::from_args(cli))) {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            eprintln!("serv: {e:#}");
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("serv: could not start the async runtime: {e}");
+            std::process::exit(1);
+        }
     }
 }
