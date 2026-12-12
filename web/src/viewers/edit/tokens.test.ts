@@ -218,8 +218,9 @@ describe('createRehighlighter', () => {
       settled(h, doc(CHUNK_LINES * 6));
       h.r.setLines([...doc(CHUNK_LINES * 6).slice(0, 70), 'extra', ...doc(CHUNK_LINES * 6).slice(70)]);
       h.flush();
-      // Chunks 2 to 6 of the new text (193 lines = 7 chunks).
-      expect(h.tok.calls).toHaveLength(5);
+      // The chunk holding the insert ends where the old chunk did, shifted by one line, in the state it had.
+      expect(h.tok.calls).toHaveLength(1);
+      expect(h.last()).toEqual(expected([...doc(CHUNK_LINES * 6).slice(0, 70), 'extra', ...doc(CHUNK_LINES * 6).slice(70)]));
     });
 
     it('does not stop early when `same` always says no', () => {
@@ -237,7 +238,35 @@ describe('createRehighlighter', () => {
       h.r.setLines(edited);
       h.flush();
       expect(h.last()).toEqual(expected(edited));
-      expect(h.tok.calls.length).toBeGreaterThanOrEqual(3);
+      // The chunks the edit touched are one now, tokenized in pieces of at most 2 chunks; the ones after stay valid.
+      expect(h.tok.calls.length).toBeGreaterThanOrEqual(2);
+      expect(h.tok.calls.length).toBeLessThanOrEqual(3);
+    });
+
+    it('stops early after a delete too, and the chunks after it keep their lines', () => {
+      const h = harness();
+      const base = doc(CHUNK_LINES * 6);
+      settled(h, base);
+      const edited = [...base.slice(0, 70), ...base.slice(72)];
+      h.r.setLines(edited);
+      h.flush();
+      expect(h.tok.calls).toHaveLength(1);
+      expect(h.last()).toEqual(expected(edited));
+    });
+
+    it('keeps going past a line-count change when the state differs, and ends with the whole-text result', () => {
+      const h = harness();
+      const base = doc(CHUNK_LINES * 6);
+      settled(h, base);
+      const edited = [...base.slice(0, 70), '/* open', ...base.slice(70)];
+      h.r.setLines(edited);
+      h.flush();
+      expect(h.tok.calls.length).toBeGreaterThan(3);
+      expect(h.last()).toEqual(expected(edited));
+      const closed = [...base.slice(0, 70), ...base.slice(70)];
+      h.r.setLines(closed);
+      h.flush();
+      expect(h.last()).toEqual(expected(closed));
     });
   });
 
@@ -291,7 +320,7 @@ describe('createRehighlighter', () => {
       return seed % n;
     };
     const pieces = ['a', 'b /* c', 'd */ e', '/* f */', 'g', '*/', '/*'];
-    for (let round = 0; round < 15; round++) {
+    for (let round = 0; round < 40; round++) {
       const h = harness({ tick: 3 });
       let lines = Array.from({ length: 40 + rand(200) }, () => pieces[rand(pieces.length)]);
       h.r.setLines(lines);
@@ -393,15 +422,78 @@ describe('createRehighlighter', () => {
     expect(h.last()).toEqual(expected(edited));
   });
 
-  it('has no sync step for a chunk that was never tokenized', () => {
+  it('colours only the changed line of a chunk the pass has not reached, keeping the seed for the others', () => {
+    const h = harness();
+    const lines = doc(CHUNK_LINES * 3);
+    const seed = lines.map((l) => `<seed>${l}</seed>`);
+    h.r.setLines(lines, seed);
+    h.r.setTokenizer(h.tok.tokenizer);
+    h.r.setLines(doc(CHUNK_LINES * 3, { 40: '/* x */' }));
+    // One guess for the chunk of line 40 (the pass is at chunk 0, so its start state is not known).
+    expect(h.tok.calls).toHaveLength(1);
+    expect(h.last()[40]).toBe('<i>/* x */</i>');
+    expect(h.last()[41]).toBe('<seed>line 41</seed>');
+    expect(h.last()[3]).toBe('<seed>line 3</seed>');
+    h.flush();
+    expect(h.last()).toEqual(expected(doc(CHUNK_LINES * 3, { 40: '/* x */' })));
+  });
+
+  it('colours the chunk at the frontier exactly, since its start state is known', () => {
     const h = harness();
     h.r.setLines(doc(CHUNK_LINES * 2));
     h.r.setTokenizer(h.tok.tokenizer);
     h.r.setLines(doc(CHUNK_LINES * 2, { 3: '/* x */' }));
-    expect(h.tok.calls).toHaveLength(0);
-    expect(h.last()[3]).toBe('/* x */');
+    expect(h.tok.calls).toHaveLength(1);
+    expect(h.last()[3]).toBe('<i>/* x */</i>');
     h.flush();
     expect(h.last()).toEqual(expected(doc(CHUNK_LINES * 2, { 3: '/* x */' })));
+  });
+
+  describe('a tokenizer that throws', () => {
+    const boom = (when: () => boolean): Tokenizer<boolean> => ({
+      tokenize(code, state) {
+        if (when()) throw new Error('grammar blew up');
+        return toyTokenizer().tokenizer.tokenize(code, state);
+      },
+      same: (a, b) => !!a === !!b,
+    });
+
+    it('in the background pass leaves the chunk plain, stops and does not rethrow', () => {
+      const h = harness();
+      let n = 0;
+      const lines = doc(CHUNK_LINES * 3, { 5: '<b>' });
+      h.r.setLines(lines);
+      h.r.setTokenizer(boom(() => ++n === 2));
+      expect(() => h.flush()).not.toThrow();
+      const out = h.last();
+      expect(out.slice(0, CHUNK_LINES)).toEqual(expected(lines).slice(0, CHUNK_LINES));
+      expect(out.slice(CHUNK_LINES, CHUNK_LINES * 2)).toEqual(lines.slice(CHUNK_LINES, CHUNK_LINES * 2).map(escapeHtml));
+      expect(h.pending()).toHaveLength(0);
+      // Later edits still work as plain text and do not call the tokenizer again.
+      h.r.setLines(doc(CHUNK_LINES * 3, { 5: '<b>', 7: 'x&y' }));
+      expect(h.last()[7]).toBe('x&amp;y');
+      expect(n).toBe(2);
+    });
+
+    it('in the same-tick step of an edit leaves the chunk plain and does not rethrow', () => {
+      const h = harness();
+      let fail = false;
+      h.r.setLines(doc(CHUNK_LINES * 2));
+      h.r.setTokenizer(boom(() => fail));
+      h.flush();
+      fail = true;
+      expect(() => h.r.setLines(doc(CHUNK_LINES * 2, { 3: '<edited>' }))).not.toThrow();
+      expect(h.last()[3]).toBe('&lt;edited&gt;');
+      expect(h.pending()).toHaveLength(0);
+    });
+
+    it('in the guess for an unreached chunk leaves the changed line plain', () => {
+      const h = harness();
+      h.r.setLines(doc(CHUNK_LINES * 3));
+      h.r.setTokenizer(boom(() => true));
+      expect(() => h.r.setLines(doc(CHUNK_LINES * 3, { 40: '<e>' }))).not.toThrow();
+      expect(h.last()[40]).toBe('&lt;e&gt;');
+    });
   });
 
   it('keeps the escaped text for a chunk when the tokenizer returns the wrong number of lines', () => {
