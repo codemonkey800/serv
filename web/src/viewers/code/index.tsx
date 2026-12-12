@@ -180,7 +180,7 @@ function PlainLines(props: {
 export default function CodeViewer(props: ViewerProps) {
   const [loaded, setLoaded] = createSignal<Loaded | null>(null, { ownedWrite: true });
   const [failed, setFailed] = createSignal<string | null>(null, { ownedWrite: true });
-  const [html, setHtml] = createSignal<{ text: string; lines: string[] } | null>(null, { ownedWrite: true });
+  const [html, setHtml] = createSignal<{ text: string; lines: string[]; theme: string } | null>(null, { ownedWrite: true });
   const [range, setRange] = createSignal<LineRange | null>(null, { ownedWrite: true });
   const [wrap, setWrapSignal] = createSignal(loadWrap(), { ownedWrite: true });
   // Bumped to ask for a scroll to the range: on load and on hashchange.
@@ -255,21 +255,26 @@ export default function CodeViewer(props: ViewerProps) {
   window.addEventListener('hashchange', readHash);
   onCleanup(() => window.removeEventListener('hashchange', readHash));
 
-  // Highlight, and again whenever the theme changes. Plain files and text kinds skip it.
+  // Highlight, and again whenever the theme changes. Plain files and text kinds skip it, and so does a viewer
+  // hidden behind the editor: a save would otherwise start a whole-file pass (seconds on 1 MiB) under the
+  // user's typing. It runs when editing ends.
   createEffect(
     () => {
       const l = current();
-      return { text: l && !plain() ? l.text : null, lang: lang(), theme: resolvedTheme() };
+      return { text: l && !plain() && !editor.editing() ? l.text : null, lang: lang(), theme: resolvedTheme() };
     },
     ({ text, lang, theme }) => {
       if (text == null || !lang) return;
+      // Back from an edit that changed nothing: what is shown is still right.
+      const shown = untrack(html);
+      if (shown && shown.text === text && shown.theme === theme) return;
       let stale = false;
       highlight(text, lang, theme).then(
         (out) => {
           if (stale) return;
           const ls = splitLines(out);
           // A grammar that splits lines differently from the source is ignored.
-          if (ls.length === splitLines(text).length) setHtml({ text, lines: ls });
+          if (ls.length === splitLines(text).length) setHtml({ text, lines: ls, theme });
         },
         () => {},
       );

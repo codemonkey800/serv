@@ -531,6 +531,44 @@ describe('edit mode', () => {
     expect(container.querySelector('.meta')?.textContent).toContain('1 line');
   });
 
+  it('does not re-highlight the whole file behind the editor after a save, only when editing ends', async () => {
+    disk('old\n');
+    const [e, setE] = createSignal(entry('a.rs', 'code', 4));
+    render(() => (
+      <>
+        <CodeViewer {...props(e(), editProps({ onSaved: (saved: Entry) => setE(saved) }))} />
+        <ToastHost />
+      </>
+    ));
+    await settle();
+    const first = hl.calls.length;
+    expect(first).toBeGreaterThan(0);
+    press('e');
+    const field = (await vi.waitFor(() => screen.getByLabelText('Edit a.rs'))) as HTMLTextAreaElement;
+    await settle();
+    fireEvent.input(field, { target: { value: 'brand new\n' } });
+    await settle();
+    fireEvent.click(document.querySelector('[data-action="save"]')!);
+    await settle();
+    expect(hl.calls).toHaveLength(first);
+    fireEvent.click(document.querySelector('[data-action="done"]')!);
+    await settle();
+    expect(hl.calls.length).toBeGreaterThan(first);
+  });
+
+  it('does not highlight again after an edit session that changed nothing', async () => {
+    disk('old\n');
+    render(() => <CodeViewer {...props(entry('a.rs', 'code', 4), editProps())} />);
+    await settle();
+    const first = hl.calls.length;
+    press('e');
+    await vi.waitFor(() => expect(screen.getByLabelText('Edit a.rs')).toBeInTheDocument());
+    await settle();
+    fireEvent.click(document.querySelector('[data-action="done"]')!);
+    await settle();
+    expect(hl.calls).toHaveLength(first);
+  });
+
   it('clears the dirty lock when the editor goes away with unsaved changes', async () => {
     disk('old\n');
     const setDirty = vi.fn();
