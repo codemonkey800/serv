@@ -1,10 +1,13 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
 use serv::access::Scheme;
 use serv::cli::Cli;
-use serv::config::{Config, DEFAULT_ROBOTS, default_root_in, parse_size};
+use serv::config::{
+    Config, DEFAULT_ROBOTS, DEFAULT_UPLOAD_EXPIRY, default_root_in, parse_duration, parse_size,
+};
 use serv::layers::log::LogFormat;
 use serv::sort::{SortKey, SortOrder};
 
@@ -97,6 +100,9 @@ fn defaults() {
     assert!(!c.webdav);
     assert_eq!(c.max_upload, None);
     assert_eq!(c.max_upload_bytes(), None);
+    assert_eq!(c.upload_expiry, None);
+    assert_eq!(c.upload_expiry(), Duration::from_secs(24 * 60 * 60));
+    assert_eq!(c.upload_expiry(), DEFAULT_UPLOAD_EXPIRY);
     assert!(!c.follow_external_symlinks);
     assert!(c.cache_dir.ends_with("serv") || c.cache_dir.ends_with("serv-cache"));
     assert!(c.thumbs && c.qr && c.readme);
@@ -1456,6 +1462,35 @@ fn sizes_parse() {
     }
 }
 
+#[test]
+fn durations_parse() {
+    let secs = |s: &str| parse_duration(s).map(|d| d.as_secs());
+    assert_eq!(secs("0"), Some(0));
+    assert_eq!(secs("90"), Some(90));
+    assert_eq!(secs("30s"), Some(30));
+    assert_eq!(secs("15m"), Some(900));
+    assert_eq!(secs("24h"), Some(86_400));
+    assert_eq!(secs("7d"), Some(604_800));
+    assert_eq!(secs("2H"), Some(7_200));
+    assert_eq!(secs("7D"), Some(604_800));
+    assert_eq!(secs(" 5m "), Some(300));
+    for bad in [
+        "",
+        "h",
+        "soon",
+        "1.5h",
+        "-1h",
+        "5x",
+        "5 m",
+        "5min",
+        "1h30m",
+        "99999999999999999999",
+        "99999999999999999d",
+    ] {
+        assert_eq!(parse_duration(bad), None, "{bad:?}");
+    }
+}
+
 // ---- validate() ----
 
 fn valid(root: &tempfile::TempDir) -> Config {
@@ -1713,6 +1748,40 @@ fn validate_tls_refuses_a_unix_socket() {
     c.address = vec![sock("unix:/tmp/s.sock")];
     c.tls = false;
     c.validate().unwrap();
+}
+
+#[test]
+fn upload_expiry_flag_and_env() {
+    let secs = |c: Config| c.upload_expiry().as_secs();
+    let c = parse(&["--upload-expiry", "12h"]);
+    assert_eq!(c.upload_expiry.as_deref(), Some("12h"));
+    assert_eq!(secs(c), 12 * 3600);
+    assert_eq!(secs(parse(&["--upload-expiry", "90"])), 90);
+    let c = try_parse_env(&[], &[("SERV_UPLOAD_EXPIRY", "7d")]).unwrap();
+    assert_eq!(secs(c), 7 * 86_400);
+    let c = try_parse_env(&["--upload-expiry", "1h"], &[("SERV_UPLOAD_EXPIRY", "7d")]).unwrap();
+    assert_eq!(secs(c), 3600);
+    let c = try_parse_env(&[], &[("SERV_UPLOAD_EXPIRY", "")]).unwrap();
+    assert_eq!(c.upload_expiry, None);
+}
+
+#[test]
+fn validate_upload_expiry() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = valid(&root);
+    for bad in ["soon", "1.5h", "5x", ""] {
+        c.upload_expiry = Some(bad.into());
+        let e = err_of(&c);
+        assert!(e.contains("--upload-expiry") && e.contains(bad), "{e}");
+    }
+    for zero in ["0", "0s", "0d"] {
+        c.upload_expiry = Some(zero.into());
+        let e = err_of(&c);
+        assert!(e.contains("--upload-expiry") && e.contains('0'), "{e}");
+    }
+    c.upload_expiry = Some("15m".into());
+    c.validate().unwrap();
+    assert_eq!(c.upload_expiry(), Duration::from_secs(900));
 }
 
 #[test]
@@ -2079,6 +2148,7 @@ fn env_vars_set_every_kind_of_value() {
         ("SERV_KEY", "my-key.pem"),
         ("SERV_MIMETYPES", "my.types"),
         ("SERV_MAX_UPLOAD", "2G"),
+        ("SERV_UPLOAD_EXPIRY", "12h"),
         ("SERV_SHOW_DIR", "false"),
         ("SERV_INDEX", "false"),
     ]);
@@ -2092,6 +2162,7 @@ fn env_vars_set_every_kind_of_value() {
     assert_eq!(c.key, PathBuf::from("my-key.pem"));
     assert_eq!(c.mimetypes, Some(PathBuf::from("my.types")));
     assert_eq!(c.max_upload.as_deref(), Some("2G"));
+    assert_eq!(c.upload_expiry.as_deref(), Some("12h"));
     assert!(!c.show_dir && !c.index);
 }
 

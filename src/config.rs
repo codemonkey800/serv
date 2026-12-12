@@ -148,6 +148,8 @@ pub struct Config {
     pub max_upload: Option<String>,
     /// `--upload-mode`: the mode every uploaded file gets. `None` leaves it to the umask.
     pub upload_mode: Option<UploadMode>,
+    /// Raw `--upload-expiry` value. Use [`Config::upload_expiry`].
+    pub upload_expiry: Option<String>,
     pub follow_external_symlinks: bool,
     pub cache_dir: PathBuf,
     pub thumbs: bool,
@@ -309,6 +311,7 @@ impl Config {
             unsafe_open_write: cli.unsafe_open_write,
             max_upload: cli.max_upload,
             upload_mode: cli.upload_mode,
+            upload_expiry: cli.upload_expiry,
             follow_external_symlinks: cli.follow_external_symlinks,
             cache_dir: cli.cache_dir.unwrap_or_else(default_cache_dir),
             thumbs: !cli.no_thumbs,
@@ -378,6 +381,7 @@ impl Config {
             unsafe_open_write: false,
             max_upload: None,
             upload_mode: None,
+            upload_expiry: None,
             follow_external_symlinks: false,
             cache_dir: std::env::temp_dir().join("serv-test-cache"),
             thumbs: true,
@@ -477,6 +481,18 @@ impl Config {
             bail!(
                 "{flag} works only on Unix (Linux, macOS, BSD), because this system has no file modes; remove it"
             );
+        }
+        if let Some(raw) = &self.upload_expiry {
+            let flag = self.named("upload_expiry", "--upload-expiry");
+            match parse_duration(raw) {
+                None => bail!(
+                    "{flag} {raw:?} is not a duration; use a number with an optional s, m, h or d suffix, like 30m, 24h or 7d"
+                ),
+                Some(d) if d.is_zero() => {
+                    bail!("{flag} can't be 0; use a duration like 24h")
+                }
+                Some(_) => {}
+            }
         }
         if self.webdav && !self.show_dir {
             bail!(
@@ -1018,6 +1034,16 @@ impl Config {
         self.max_upload.as_deref().and_then(parse_size)
     }
 
+    /// `--upload-expiry`: how long an unfinished upload is kept. Default 24 hours. An invalid
+    /// value, which `validate` rejects, also reads as the default.
+    pub fn upload_expiry(&self) -> Duration {
+        self.upload_expiry
+            .as_deref()
+            .and_then(parse_duration)
+            .filter(|d| !d.is_zero())
+            .unwrap_or(DEFAULT_UPLOAD_EXPIRY)
+    }
+
     /// The names serv never lists or serves: dotfiles with `--no-dotfiles`, and `--hide` matches.
     pub fn names(&self) -> Result<NameFilter> {
         NameFilter::new(self.dotfiles, &self.hide)
@@ -1137,6 +1163,26 @@ pub fn parse_size(s: &str) -> Option<u64> {
     let f: f64 = num.parse().ok()?;
     let bytes = f * mult as f64;
     (bytes.is_finite() && bytes >= 0.0 && bytes < u64::MAX as f64).then_some(bytes as u64)
+}
+
+/// How long an unfinished upload is kept when `--upload-expiry` is not given.
+pub const DEFAULT_UPLOAD_EXPIRY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Parses durations like `90` (seconds), `30s`, `15m`, `24h`, `7d`. Units are case-insensitive
+/// and the number is a whole number, so `1.5h` is refused.
+pub fn parse_duration(s: &str) -> Option<Duration> {
+    let s = s.trim();
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (num, unit) = s.split_at(split);
+    let n: u64 = num.parse().ok()?;
+    let mult: u64 = match unit.to_ascii_lowercase().as_str() {
+        "" | "s" => 1,
+        "m" => 60,
+        "h" => 60 * 60,
+        "d" => 24 * 60 * 60,
+        _ => return None,
+    };
+    n.checked_mul(mult).map(Duration::from_secs)
 }
 
 /// The root used when no PATH is given: `<base>/public` if it is a folder, else `base`.
