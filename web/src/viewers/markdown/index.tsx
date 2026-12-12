@@ -14,6 +14,7 @@ import Fallback from '../fallback';
 import { createEditMode } from '../edit/mode';
 import type { ViewerProps } from '../types';
 import { IconCode } from './icons';
+import { rawTopLine, renderedTopLine } from './topline';
 import { articleLink, docBase, enhance, hashTarget, renderMarkdown } from './article';
 
 /** Persisted Rendered / Raw choice. */
@@ -89,10 +90,17 @@ export default function MarkdownViewer(props: ViewerProps) {
   // The text an edit just saved, which the viewer already holds: the new size must not refetch it.
   let saved: { src: string; size: number } | null = null;
 
-  const editor = createEditMode(props, (text, e) => {
-    saved = { src: props.src, size: e.size };
-    setLoaded({ src: props.src, text, truncated: false });
-  });
+  let scroller: HTMLElement | undefined;
+  let rawPre: HTMLElement | undefined;
+
+  const editor = createEditMode(
+    props,
+    (text, e) => {
+      saved = { src: props.src, size: e.size };
+      setLoaded({ src: props.src, text, truncated: false });
+    },
+    () => (raw() ? rawTopLine(scroller, rawPre) : renderedTopLine(scroller, article)),
+  );
 
   const current = () => {
     const l = loaded();
@@ -275,7 +283,7 @@ export default function MarkdownViewer(props: ViewerProps) {
             </span>
           </div>
         </Show>
-        <div class="mdmain">
+        <div class="mdmain" ref={(el) => (scroller = el)}>
           <article
             class="md"
             ref={(el) => (article = el)}
@@ -284,7 +292,7 @@ export default function MarkdownViewer(props: ViewerProps) {
             aria-label={props.entry.name}
           />
           <Show when={raw() && current()}>
-            <pre class="mdraw" aria-label="Markdown source" innerHTML={rawView()} />
+            <pre class="mdraw" ref={(el) => (rawPre = el)} aria-label="Markdown source" innerHTML={rawView()} />
           </Show>
         </div>
       </div>
