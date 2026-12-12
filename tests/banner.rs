@@ -285,6 +285,54 @@ fn render_webdav_line_and_warning() {
 }
 
 #[test]
+fn render_webdav_line_says_read_write_only_with_write_and_a_user() {
+    const RW: &str = "(read-write for signed-in users who may write)";
+    let root = tempfile::tempdir().unwrap();
+    let line = |c: &Config| {
+        let urls = urls_for(c, 8080, &LAN);
+        render(c, root.path(), &urls, false)
+            .lines()
+            .find(|l| l.contains("WebDAV:"))
+            .map(str::to_owned)
+            .unwrap_or_default()
+    };
+    let mut c = cfg();
+    c.webdav = true;
+    assert!(line(&c).ends_with("(read-only)"), "{}", line(&c));
+
+    // Write mode alone: anonymous never writes over DAV.
+    c.write = true;
+    assert!(line(&c).ends_with("(read-only)"), "{}", line(&c));
+
+    // Write mode and a user.
+    c.username = Some("u".into());
+    c.password = Some("p".into());
+    assert!(
+        line(&c).ends_with(&format!("http://192.168.1.5:8080/dav/ {RW}")),
+        "{}",
+        line(&c)
+    );
+
+    // A user but nothing writable.
+    c.write = false;
+    assert!(line(&c).ends_with("(read-only)"), "{}", line(&c));
+
+    // Rules: a write grant counts, a read-only table doesn't.
+    c.write = false;
+    c.username = None;
+    c.password = None;
+    c.auth = vec!["alice:pw".into()];
+    c.file_access = vec![FileRule::new("/", &[("anyone", "read")])];
+    assert!(line(&c).ends_with("(read-only)"), "{}", line(&c));
+    c.file_access = vec![FileRule::new("/", &[("anyone", "read"), ("alice", "all")])];
+    assert!(line(&c).ends_with(RW), "{}", line(&c));
+
+    // Not served: no line at all.
+    c.webdav = false;
+    assert!(line(&c).is_empty());
+}
+
+#[test]
 fn render_qr_of_first_lan_url() {
     let c = cfg();
     let urls = urls_for(&c, 8080, &LAN);

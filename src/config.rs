@@ -143,7 +143,7 @@ pub struct Config {
     /// The `--anonymous=WORD` value that reads as the bare flag, as written. `access` refuses
     /// it when it also names a folder in the root.
     pub anonymous_word: Option<String>,
-    /// `--webdav`: serve the root read-only over WebDAV at `/dav/`.
+    /// `--webdav`: serve the root over WebDAV at `/dav/`, read-write for signed-in callers who may write.
     pub webdav: bool,
     pub unsafe_open_write: bool,
     /// Raw `--max-upload` value. Use [`Config::max_upload_bytes`].

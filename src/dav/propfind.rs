@@ -10,7 +10,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::extract::Request;
@@ -20,8 +20,9 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 use tokio::sync::mpsc;
 
-use super::xml::{self, PropRequest, Resource};
-use crate::access::{Access, Caller};
+use super::locks::Lock;
+use super::xml::{self, LockView, Owner, PropRequest, Resource};
+use crate::access::{Access, Caller, Ops};
 use crate::api::authz::{self, Asker};
 use crate::files::{etag, mime};
 use crate::names::NameFilter;
@@ -95,6 +96,8 @@ pub async fn handle(s: &AppState, req: Request) -> Response {
     };
 
     let me = describe(&resolved.meta, &name, overrides.as_deref());
+    let locking = Locking::snapshot(s, &asker.caller, &raw, list);
+    let me_locks = locking.of(&s.access, &asker.caller, None, me.is_dir);
     let mut res = match dir {
         Some(dir) => {
             let walk = Walk {
@@ -107,17 +110,18 @@ pub async fn handle(s: &AppState, req: Request) -> Response {
                 overrides,
                 prop: prop.clone(),
                 parent_href: self_href.clone(),
+                locking: locking.clone(),
             };
             let head = {
                 let mut head = String::from(xml::MULTISTATUS_OPEN);
-                write(&mut head, &self_href, &me, &prop);
+                write(&mut head, &self_href, &me, &prop, &me_locks);
                 head
             };
             multistatus(Body::from_stream(stream(dir, walk, head)))
         }
         None => {
             let mut body = String::from(xml::MULTISTATUS_OPEN);
-            write(&mut body, &self_href, &me, &prop);
+            write(&mut body, &self_href, &me, &prop, &me_locks);
             body.push_str(xml::MULTISTATUS_CLOSE);
             multistatus(Body::from(body))
         }
@@ -258,7 +262,159 @@ fn fallback_created(_meta: &fs::Metadata, mtime: SystemTime) -> SystemTime {
     mtime
 }
 
-fn write(out: &mut String, href: &str, f: &Facts, prop: &PropRequest) {
+/// What `PROPFIND` says about locks for one resource: whether the caller could `LOCK` there
+/// (`supportedlock`) and the live locks covering it (`lockdiscovery`).
+struct LockFacts {
+    lockable: bool,
+    held: Vec<Held>,
+}
+
+/// One live lock, owned so it can be listed from the walker's thread.
+#[derive(Clone)]
+struct Held {
+    token: String,
+    owner: Option<Owner>,
+    deep: bool,
+    timeout_secs: u64,
+    /// The href of the resource the lock was taken on.
+    root_href: String,
+    /// Where the lock sits, as the table keys it.
+    path: PathBuf,
+}
+
+impl Held {
+    fn of(s: &AppState, lock: &Lock, now: Instant) -> Held {
+        let mut rel = String::new();
+        for c in lock.path.components() {
+            rel.push('/');
+            rel.push_str(&c.as_os_str().to_string_lossy());
+        }
+        if rel.is_empty() {
+            rel.push('/');
+        }
+        Held {
+            token: lock.token.clone(),
+            owner: lock.owner.clone(),
+            deep: lock.deep,
+            timeout_secs: lock.remaining_secs(now),
+            root_href: super::door::href(s, &rel, lock.is_dir),
+            path: lock.path.clone(),
+        }
+    }
+}
+
+/// The lock state a `PROPFIND` reads once, before it walks: no lock table access during the
+/// walk, which runs on a blocking thread (D30).
+#[derive(Clone)]
+struct Locking {
+    /// The requested folder or file as the lock table keys it, `None` when it can't be keyed.
+    key: Option<PathBuf>,
+    /// What the caller holds at the requested path's folder (for children) and its parent
+    /// (for the path itself); `None` at the mount root.
+    own_folder_ops: Option<Ops>,
+    /// What the caller holds at the requested path, for its children.
+    ops_here: Ops,
+    /// Whether the write door is open to the caller at all.
+    open: bool,
+    /// The locks covering the requested path, nearest first.
+    covering: Vec<Held>,
+    /// The locks strictly below it (Depth 1 only).
+    below: Vec<Held>,
+}
+
+impl Locking {
+    /// Reads the table once. `list`: a folder at Depth 1, whose children need the locks below.
+    fn snapshot(s: &AppState, caller: &Caller, raw: &str, list: bool) -> Locking {
+        let open = super::door::is_open(s, caller);
+        let key = super::door::lock_key(super::door::rest(raw)).ok();
+        let (mut ops_here, mut own_folder_ops) = (Ops::NONE, None);
+        let (mut covering, mut below) = (Vec::new(), Vec::new());
+        if let Some(key) = &key {
+            let now = Instant::now();
+            ops_here = s.access.ops(caller, key);
+            own_folder_ops = key.parent().map(|p| s.access.ops(caller, p));
+            covering = s
+                .locks
+                .covering(key, now)
+                .iter()
+                .map(|l| Held::of(s, l, now))
+                .collect();
+            if list {
+                below = s
+                    .locks
+                    .below(key, now)
+                    .iter()
+                    .map(|l| Held::of(s, l, now))
+                    .collect();
+            }
+        }
+        Locking {
+            key,
+            own_folder_ops,
+            ops_here,
+            open,
+            covering,
+            below,
+        }
+    }
+
+    /// The facts for the requested resource (`None`) or for its child `name`. A folder is
+    /// lockable (a default, `Depth: infinity` lock) with a write operation in the folder itself;
+    /// a file with one there or in the folder above it, as `LOCK` decides it.
+    fn of(&self, access: &Access, caller: &Caller, child: Option<&str>, is_dir: bool) -> LockFacts {
+        let Some(name) = child else {
+            let lockable = self.open
+                && if is_dir {
+                    self.ops_here
+                } else {
+                    self.own_folder_ops
+                        .map_or(self.ops_here, |f| self.ops_here.union(f))
+                }
+                .any_write();
+            return LockFacts {
+                lockable,
+                held: self.covering.clone(),
+            };
+        };
+        // A child is covered by the deep locks above it and by a lock taken on it.
+        let Some(key) = &self.key else {
+            return LockFacts {
+                lockable: false,
+                held: Vec::new(),
+            };
+        };
+        let child_key = key.join(name);
+        let mut held: Vec<Held> = self
+            .below
+            .iter()
+            .filter(|h| h.path == child_key)
+            .cloned()
+            .collect();
+        held.extend(self.covering.iter().filter(|h| h.deep).cloned());
+        let own = access.ops(caller, &child_key);
+        let lockable = self.open
+            && if is_dir {
+                own
+            } else {
+                own.union(self.ops_here)
+            }
+            .any_write();
+        LockFacts { lockable, held }
+    }
+}
+
+fn write(out: &mut String, href: &str, f: &Facts, prop: &PropRequest, locks: &LockFacts) {
+    let views: Vec<LockView<'_>> = locks
+        .held
+        .iter()
+        .map(|h| LockView {
+            token: &h.token,
+            owner: h.owner.as_ref(),
+            deep: h.deep,
+            timeout_secs: h.timeout_secs,
+            root_href: &h.root_href,
+        })
+        .collect();
     let res = Resource {
         href,
         displayname: &f.name,
@@ -268,6 +424,8 @@ fn write(out: &mut String, href: &str, f: &Facts, prop: &PropRequest) {
         created: f.created,
         content_type: &f.content_type,
         etag: &f.etag,
+        lockable: locks.lockable,
+        locks: &views,
     };
     xml::write_response(out, &res, prop);
 }
@@ -298,6 +456,8 @@ struct Walk {
     prop: PropRequest,
     /// The folder's href, with its trailing slash.
     parent_href: String,
+    /// The lock state read before the walk.
+    locking: Locking,
 }
 
 /// The response body: `head` (the declaration and the folder itself) followed by every
@@ -365,7 +525,10 @@ fn walk_dir(dir: fs::ReadDir, walk: &Walk, mut buf: String, tx: &mpsc::Sender<io
             href.push('/');
         }
         let facts = describe(&meta, &name, walk.overrides.as_deref());
-        write(&mut buf, &href, &facts, &walk.prop);
+        let locks = walk
+            .locking
+            .of(&walk.access, &walk.caller, Some(&name), facts.is_dir);
+        write(&mut buf, &href, &facts, &walk.prop, &locks);
         if buf.len() >= CHUNK && !flush(&mut buf) {
             return;
         }

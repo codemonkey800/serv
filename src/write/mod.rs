@@ -24,7 +24,7 @@ use crate::names::{Excluded, NameFilter};
 use crate::safe_path::{self, PathError, ResolveOpts, Resolved, Root};
 
 mod mode;
-mod mv;
+pub(crate) mod mv;
 pub mod partial;
 pub mod precond;
 
@@ -347,7 +347,10 @@ pub fn rename(ctx: &Ctx, path: &str, new_name: &str) -> WriteResult<Entry> {
     let dst = src.parent.fs_path.join(new_name);
     match fs::symlink_metadata(&dst) {
         // A case-only rename on a case-insensitive filesystem sees the source itself.
-        Ok(m) if !(new_name != src.name && same_file(&src.lmeta, &m)) => {
+        Ok(m)
+            if !(new_name != src.name
+                && is_the_source(&src.parent.fs_path, &src.lmeta, &src.name, new_name, &m)) =>
+        {
             return Err(WriteError::Conflict("the new name already exists"));
         }
         Ok(_) => {}
@@ -432,6 +435,37 @@ fn same_file(_a: &fs::Metadata, _b: &fs::Metadata) -> bool {
     false
 }
 
+/// Whether `name` in `dir`, which was found as `found`, is the entry `src` called `src_name`
+/// seen under another case: a case-only rename on a case-insensitive filesystem (Windows, and
+/// macOS by default) finds the source itself at its new name. Where file identity is known
+/// that settles it. Elsewhere the name must fold to the source's own and the folder must list
+/// the source's name but not the asked one: a lookup that is answered while the folder holds no
+/// such name was answered by the source, and a different entry would be listed under its name.
+fn is_the_source(
+    dir: &Path,
+    src: &fs::Metadata,
+    src_name: &str,
+    name: &str,
+    found: &fs::Metadata,
+) -> bool {
+    if same_file(src, found) {
+        return true;
+    }
+    if src_name.to_lowercase() != name.to_lowercase() {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    let (mut has_src, mut has_name) = (false, false);
+    for entry in entries.flatten() {
+        let listed = entry.file_name();
+        has_src |= listed == src_name;
+        has_name |= listed == name;
+    }
+    has_src && !has_name
+}
+
 /// What an upload does when its name is already taken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnConflict {
@@ -469,6 +503,24 @@ pub struct UploadTarget {
     /// part file, and drops the group permission bits when it can't give the group, so a mode like
     /// `0660` never reaches a group it wasn't meant for. Unix only.
     pub owner: Option<(u32, u32)>,
+    /// Set when `Overwrite` stands only because the target was an empty regular file (see
+    /// [`prepare_dav_put`]), not because the caller holds `delete`: which file that was.
+    /// [`finish_upload`] replaces nothing else, so a file that gained content meanwhile is kept.
+    pub replaces_empty: Option<FileId>,
+}
+
+/// Which file a path was: device and inode on Unix, nothing to tell apart elsewhere.
+pub type FileId = (u64, u64);
+
+#[cfg(unix)]
+fn file_id(m: &fs::Metadata) -> FileId {
+    use std::os::unix::fs::MetadataExt;
+    (m.dev(), m.ino())
+}
+
+#[cfg(not(unix))]
+fn file_id(_m: &fs::Metadata) -> FileId {
+    (0, 0)
 }
 
 /// The permission bits an edit keeps (the low nine, so setuid, setgid and sticky are dropped).
@@ -498,7 +550,61 @@ pub fn prepare_upload(
     on_conflict: OnConflict,
     preconditions: Preconditions,
 ) -> WriteResult<UploadTarget> {
-    prepare(ctx, Op::Upload, path, rel_name, on_conflict, preconditions)
+    prepare(
+        ctx,
+        Op::Upload,
+        path,
+        rel_name,
+        on_conflict,
+        preconditions,
+        false,
+    )
+}
+
+/// What a `PUT` under `/dav/` needs from the write code: [`prepare_upload`] first, then, when
+/// that refuses for want of `upload` or because the file exists and `delete` isn't held,
+/// [`prepare_edit`] for a caller who holds `edit` there. `name` is one name, as the edit code
+/// has it, so a `PUT` never creates a folder. The op that was prepared comes back with the
+/// target: `Upload` streams the body, `Edit` has it buffered and checked as UTF-8 text first.
+///
+/// With `own_lock` (the request carries a token of the caller's own lock on the path), a
+/// zero-byte regular file is replaced with `upload` alone, as Finder and Windows need: both
+/// create an empty file before they write the content.
+///
+/// When the edit is refused for want of `edit` as well, the upload's refusal is the answer. Any
+/// other edit refusal (not UTF-8, too big, a symlink) is the answer when the upload failed only
+/// for lack of a permission, since the caller can't do better than that.
+pub fn prepare_dav_put(
+    ctx: &Ctx,
+    path: &str,
+    name: &str,
+    on_conflict: OnConflict,
+    preconditions: Preconditions,
+    own_lock: bool,
+) -> WriteResult<(Op, UploadTarget)> {
+    let upload = prepare(
+        ctx,
+        Op::Upload,
+        path,
+        name,
+        on_conflict,
+        preconditions.clone(),
+        own_lock,
+    );
+    let first = match upload {
+        Ok(up) => return Ok((Op::Upload, up)),
+        Err(e) => e,
+    };
+    let refused = matches!(&first, WriteError::Denied { op: Op::Upload, .. })
+        || matches!(&first, WriteError::Conflict(m) if *m == FILE_EXISTS);
+    if !refused || on_conflict == OnConflict::Rename || name.contains('/') {
+        return Err(first);
+    }
+    match prepare_edit(ctx, path, name, on_conflict, preconditions) {
+        Ok(up) => Ok((Op::Edit, up)),
+        Err(WriteError::Denied { op: Op::Edit, .. }) => Err(first),
+        Err(e) => Err(e),
+    }
 }
 
 /// Checks an edit (`PUT /__serv/api/fs/edit`) the way [`prepare_upload`] checks an upload, with
@@ -523,10 +629,15 @@ pub fn prepare_edit(
     if on_conflict == OnConflict::Rename {
         return Err(WriteError::BadRequest("an edit can't be renamed"));
     }
-    prepare(ctx, Op::Edit, path, name, on_conflict, preconditions)
+    prepare(ctx, Op::Edit, path, name, on_conflict, preconditions, false)
 }
 
-/// The one body of [`prepare_upload`] and [`prepare_edit`]. `op` is `Upload` or `Edit`.
+/// The error for an upload onto a name that is taken and may not be replaced.
+const FILE_EXISTS: &str = "the file already exists";
+
+/// The one body of [`prepare_upload`], [`prepare_edit`] and [`prepare_dav_put`]. `op` is `Upload`
+/// or `Edit`. With `over_empty`, an upload's `Overwrite` stands without `delete` when the target
+/// is a zero-byte regular file (nothing is lost by replacing it).
 fn prepare(
     ctx: &Ctx,
     op: Op,
@@ -534,6 +645,7 @@ fn prepare(
     rel_name: &str,
     on_conflict: OnConflict,
     preconditions: Preconditions,
+    over_empty: bool,
 ) -> WriteResult<UploadTarget> {
     let editing = op == Op::Edit;
     // The names are checked first, so a `..` never reaches the rule lookup.
@@ -574,24 +686,41 @@ fn prepare(
         cur_asked.push(name);
     }
 
-    // An edit replaces with `edit` alone; an upload needs `delete` to replace.
+    // An edit replaces with `edit` alone; an upload needs `delete` to replace, bar the empty file
+    // the caller's own lock covers (`over_empty`). That file is remembered, so the move can check
+    // it is still the same empty file.
+    let empty_file = if over_empty {
+        fs::symlink_metadata(&target)
+            .ok()
+            .filter(|m| m.is_file() && m.len() == 0)
+    } else {
+        None
+    };
+    let mut replaces_empty = None;
     let on_conflict = match on_conflict {
         OnConflict::Overwrite if !editing && !ctx.holds(Op::Delete, &asked_dir, &real_dir) => {
-            OnConflict::Fail
+            match &empty_file {
+                Some(m) => {
+                    replaces_empty = Some(file_id(m));
+                    OnConflict::Overwrite
+                }
+                None => OnConflict::Fail,
+            }
         }
         other => other,
     };
     let file_name = file_name.to_string();
     let current = ctx.current(&target);
     let mut permissions = None;
-    let mut owner = None;
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut owner: Option<(u32, u32)> = None;
     match fs::symlink_metadata(&target) {
         Ok(_) if on_conflict == OnConflict::Rename => {
             check_numbered_name(&file_name, 1)?;
         }
         Ok(m) if m.is_dir() => return Err(WriteError::Conflict("a folder has that name")),
         Ok(_) if on_conflict != OnConflict::Overwrite => {
-            return Err(WriteError::Conflict("the file already exists"));
+            return Err(WriteError::Conflict(FILE_EXISTS));
         }
         Ok(m) if editing => {
             permissions = check_editable(&target, &m, current.as_ref())?;
@@ -634,6 +763,7 @@ fn prepare(
         preconditions,
         permissions,
         owner,
+        replaces_empty,
     })
 }
 
@@ -841,6 +971,15 @@ pub fn finish_upload(ctx: &Ctx, up: &UploadTarget, part: fs::File) -> WriteResul
                     Ok(m) if m.is_dir() => {
                         return Err(WriteError::Conflict("a folder has that name"));
                     }
+                    // Without `delete`, only the empty file that was seen may go: the `fs/*`
+                    // and raw `PUT`/`PATCH` calls ignore DAV locks and may have filled it.
+                    Ok(m)
+                        if up.replaces_empty.is_some_and(|id| {
+                            !(m.is_file() && m.len() == 0 && file_id(&m) == id)
+                        }) =>
+                    {
+                        return Err(WriteError::Conflict(FILE_EXISTS));
+                    }
                     Ok(_) => replaced = true,
                     Err(_) => {}
                 }
@@ -848,7 +987,7 @@ pub fn finish_upload(ctx: &Ctx, up: &UploadTarget, part: fs::File) -> WriteResul
             }
             OnConflict::Fail => {
                 if !place_no_replace(&up.part, &up.target)? {
-                    return Err(WriteError::Conflict("the file already exists"));
+                    return Err(WriteError::Conflict(FILE_EXISTS));
                 }
             }
             OnConflict::Rename => {
@@ -1071,8 +1210,235 @@ mod tests {
             preconditions: Preconditions::default(),
             permissions: None,
             owner: None,
+            replaces_empty: None,
         };
         finish_upload(ctx, &up, fs::File::open(&part_path).unwrap()).unwrap()
+    }
+
+    /// A context for `prepare_dav_put`: the caller holds `ops` everywhere in `root`.
+    fn dav_ctx(root: &Path, ops: crate::access::Ops) -> Ctx {
+        let mut ctx = upload_ctx(root);
+        ctx.access = Arc::new(Access::from_flags(ops, &[], false));
+        ctx
+    }
+
+    fn put(
+        ctx: &Ctx,
+        name: &str,
+        on_conflict: OnConflict,
+        own_lock: bool,
+    ) -> WriteResult<(Op, UploadTarget)> {
+        prepare_dav_put(
+            ctx,
+            "/",
+            name,
+            on_conflict,
+            Preconditions::default(),
+            own_lock,
+        )
+    }
+
+    #[test]
+    fn dav_put_prefers_upload_when_it_is_allowed() {
+        use crate::access::Ops;
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("old.txt"), "old").unwrap();
+        let ctx = dav_ctx(
+            dir.path(),
+            Ops::READ.with(Op::Upload).with(Op::Delete).with(Op::Edit),
+        );
+        let (op, up) = put(&ctx, "new.txt", OnConflict::Overwrite, false).unwrap();
+        assert_eq!(op, Op::Upload);
+        assert_eq!(up.file_name, "new.txt");
+        let (op, _) = put(&ctx, "old.txt", OnConflict::Overwrite, false).unwrap();
+        assert_eq!(op, Op::Upload, "upload + delete replaces as an upload");
+    }
+
+    #[test]
+    fn dav_put_upload_without_delete_falls_back_to_edit() {
+        use crate::access::Ops;
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("old.txt"), "old").unwrap();
+        fs::write(dir.path().join("bin.dat"), [0xff, 0xfe, 0x00]).unwrap();
+        // Upload + edit, no delete: a new file is an upload, a replacement is an edit.
+        let ctx = dav_ctx(dir.path(), Ops::READ.with(Op::Upload).with(Op::Edit));
+        assert_eq!(
+            put(&ctx, "new.txt", OnConflict::Overwrite, false)
+                .unwrap()
+                .0,
+            Op::Upload
+        );
+        assert_eq!(
+            put(&ctx, "old.txt", OnConflict::Overwrite, false)
+                .unwrap()
+                .0,
+            Op::Edit
+        );
+        // The edit's own checks stand: a binary file can't be saved over.
+        assert!(matches!(
+            put(&ctx, "bin.dat", OnConflict::Overwrite, false),
+            Err(WriteError::Conflict("the file isn't UTF-8 text"))
+        ));
+        // Upload without delete or edit: the plain 409.
+        let ctx = dav_ctx(dir.path(), Ops::READ.with(Op::Upload));
+        assert!(matches!(
+            put(&ctx, "old.txt", OnConflict::Overwrite, false),
+            Err(WriteError::Conflict(FILE_EXISTS))
+        ));
+        // `Fail` is never an edit of an existing file either.
+        let ctx = dav_ctx(dir.path(), Ops::READ.with(Op::Upload).with(Op::Edit));
+        assert!(matches!(
+            put(&ctx, "old.txt", OnConflict::Fail, false),
+            Err(WriteError::Conflict(FILE_EXISTS))
+        ));
+    }
+
+    #[test]
+    fn dav_put_edit_only() {
+        use crate::access::Ops;
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("old.txt"), "old").unwrap();
+        let ctx = dav_ctx(dir.path(), Ops::READ.with(Op::Edit));
+        let (op, up) = put(&ctx, "old.txt", OnConflict::Overwrite, false).unwrap();
+        assert_eq!(op, Op::Edit);
+        assert_eq!(up.on_conflict, OnConflict::Overwrite);
+        // An edit may create a text file too.
+        assert_eq!(
+            put(&ctx, "fresh.txt", OnConflict::Overwrite, false)
+                .unwrap()
+                .0,
+            Op::Edit
+        );
+        // `Rename` is never an edit.
+        assert!(matches!(
+            put(&ctx, "old.txt", OnConflict::Rename, false),
+            Err(WriteError::Denied { op: Op::Upload, .. })
+        ));
+        // A name with a folder in it is never an edit.
+        assert!(matches!(
+            put(&ctx, "sub/x.txt", OnConflict::Overwrite, false),
+            Err(WriteError::Denied { op: Op::Upload, .. })
+        ));
+    }
+
+    #[test]
+    fn dav_put_with_neither_is_the_uploads_refusal() {
+        use crate::access::Ops;
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("old.txt"), "old").unwrap();
+        let ctx = dav_ctx(dir.path(), Ops::READ.with(Op::Mkdir).with(Op::Rename));
+        for name in ["old.txt", "new.txt"] {
+            assert!(
+                matches!(
+                    put(&ctx, name, OnConflict::Overwrite, false),
+                    Err(WriteError::Denied { op: Op::Upload, .. })
+                ),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn dav_put_under_the_callers_own_lock_replaces_an_empty_file_with_upload_alone() {
+        use crate::access::Ops;
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("empty.txt"), "").unwrap();
+        fs::write(dir.path().join("full.txt"), "x").unwrap();
+        fs::create_dir(dir.path().join("folder")).unwrap();
+        let ctx = dav_ctx(dir.path(), Ops::READ.with(Op::Upload));
+        // Without the lock, an upload-only caller can't replace even an empty file.
+        assert!(matches!(
+            put(&ctx, "empty.txt", OnConflict::Overwrite, false),
+            Err(WriteError::Conflict(FILE_EXISTS))
+        ));
+        let (op, up) = put(&ctx, "empty.txt", OnConflict::Overwrite, true).unwrap();
+        assert_eq!((op, up.on_conflict), (Op::Upload, OnConflict::Overwrite));
+        // A file with content, or a folder, is not covered.
+        assert!(matches!(
+            put(&ctx, "full.txt", OnConflict::Overwrite, true),
+            Err(WriteError::Conflict(FILE_EXISTS))
+        ));
+        assert!(matches!(
+            put(&ctx, "folder", OnConflict::Overwrite, true),
+            Err(WriteError::Conflict("a folder has that name"))
+        ));
+        // A missing name needs nothing from the lock.
+        assert_eq!(
+            put(&ctx, "new.txt", OnConflict::Overwrite, true).unwrap().0,
+            Op::Upload
+        );
+    }
+
+    #[test]
+    fn the_empty_file_exception_is_checked_again_just_before_the_move() {
+        use crate::access::Ops;
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("empty.txt"), "").unwrap();
+        let ctx = dav_ctx(dir.path(), Ops::READ.with(Op::Upload));
+        let (_, up) = put(&ctx, "empty.txt", OnConflict::Overwrite, true).unwrap();
+        assert!(up.replaces_empty.is_some());
+        // Someone else saves content into the file between the check and the move.
+        fs::write(dir.path().join("empty.txt"), "theirs").unwrap();
+        fs::write(&up.part, "mine").unwrap();
+        let err = finish_upload(&ctx, &up, fs::File::open(&up.part).unwrap()).unwrap_err();
+        assert!(matches!(err, WriteError::Conflict(FILE_EXISTS)), "{err:?}");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("empty.txt")).unwrap(),
+            "theirs"
+        );
+        // Swapped for another empty file: not the one that was seen either.
+        fs::write(dir.path().join("empty.txt"), "").unwrap();
+        let (_, up) = put(&ctx, "empty.txt", OnConflict::Overwrite, true).unwrap();
+        // Made before the old file goes, so the inode number can't be reused.
+        fs::write(dir.path().join("other"), "").unwrap();
+        fs::remove_file(dir.path().join("empty.txt")).unwrap();
+        fs::rename(dir.path().join("other"), dir.path().join("empty.txt")).unwrap();
+        fs::write(&up.part, "mine").unwrap();
+        #[cfg(unix)]
+        {
+            let err = finish_upload(&ctx, &up, fs::File::open(&up.part).unwrap()).unwrap_err();
+            assert!(matches!(err, WriteError::Conflict(FILE_EXISTS)), "{err:?}");
+        }
+        // Untouched, it is replaced as before.
+        fs::write(dir.path().join("empty.txt"), "").unwrap();
+        let (_, up) = put(&ctx, "empty.txt", OnConflict::Overwrite, true).unwrap();
+        fs::write(&up.part, "mine").unwrap();
+        let placed = finish_upload(&ctx, &up, fs::File::open(&up.part).unwrap()).unwrap();
+        assert!(placed.replaced);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("empty.txt")).unwrap(),
+            "mine"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dav_put_under_a_lock_never_replaces_a_symlink_to_an_empty_file() {
+        use crate::access::Ops;
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("empty.txt"), "").unwrap();
+        std::os::unix::fs::symlink("empty.txt", dir.path().join("link.txt")).unwrap();
+        let ctx = dav_ctx(dir.path(), Ops::READ.with(Op::Upload));
+        assert!(matches!(
+            put(&ctx, "link.txt", OnConflict::Overwrite, true),
+            Err(WriteError::Conflict(FILE_EXISTS))
+        ));
+    }
+
+    #[test]
+    fn dav_put_precondition_failures_stay_precondition_failures() {
+        use crate::access::Ops;
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("old.txt"), "old").unwrap();
+        let ctx = dav_ctx(dir.path(), Ops::READ.with(Op::Upload).with(Op::Delete));
+        let pre = Preconditions {
+            if_match: Some("\"nope\"".into()),
+            ..Preconditions::default()
+        };
+        assert!(matches!(
+            prepare_dav_put(&ctx, "/", "old.txt", OnConflict::Overwrite, pre, false),
+            Err(WriteError::Precondition)
+        ));
     }
 
     #[test]
@@ -1151,6 +1517,7 @@ mod tests {
             preconditions,
             permissions: None,
             owner: None,
+            replaces_empty: None,
         };
         finish_upload(ctx, &up, fs::File::open(&part_path).unwrap())
     }
