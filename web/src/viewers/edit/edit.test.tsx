@@ -9,17 +9,33 @@ import Editor from './index';
 import { PLAIN_LINES } from '../code/lines';
 import { lineStart } from './text';
 
-// A toy tokenizer: wraps every line in <b>, and records the theme of each load.
-const tok = vi.hoisted(() => ({ themes: [] as string[], gate: null as null | Promise<void> }));
+// A toy tokenizer: wraps every line in <b> (<u> for the dark theme), and records the theme of each load.
+const tok = vi.hoisted(() => ({
+  themes: [] as string[],
+  gate: null as null | Promise<void>,
+  /** One per load, taken in order: that load waits for it. */
+  gates: [] as Promise<void>[],
+  /** Loads fail. */
+  reject: false,
+  /** The tokenizer throws when it is used. */
+  throws: false,
+}));
 vi.mock('../../lib/highlight', async (orig) => {
   const real = await orig<typeof import('../../lib/highlight')>();
   return {
     ...real,
     lineTokenizer: async (_lang: string | null, t: string) => {
       tok.themes.push(t);
+      const mine = tok.gates.shift();
       await tok.gate;
+      await mine;
+      if (tok.reject) throw new Error('grammar failed to load');
+      const tag = t === 'dark' ? 'u' : 'b';
       return {
-        tokenize: (code: string) => ({ lines: code.split('\n').map((l) => `<b>${real.escapeHtml(l)}</b>`), state: undefined }),
+        tokenize: (code: string) => {
+          if (tok.throws) throw new Error('grammar blew up');
+          return { lines: code.split('\n').map((l) => `<${tag}>${real.escapeHtml(l)}</${tag}>`), state: undefined };
+        },
         same: () => true,
       };
     },
@@ -507,6 +523,9 @@ describe('Editor: highlighted layer', () => {
   beforeEach(() => {
     tok.themes = [];
     tok.gate = null;
+    tok.gates = [];
+    tok.reject = false;
+    tok.throws = false;
     theme().setMode('light');
   });
 
@@ -584,7 +603,10 @@ describe('Editor: highlighted layer', () => {
 
   it('drops the layer past the line limit and brings it back', async () => {
     await mount({ lang: 'rust' });
+    // PLAIN_LINES lines ending in a newline are PLAIN_LINES lines to the viewer, so still highlighted.
     await type('\n'.repeat(PLAIN_LINES));
+    expect(document.querySelector('.hl')).not.toBeNull();
+    await type('\n'.repeat(PLAIN_LINES + 1));
     expect(document.querySelector('.hl')).toBeNull();
     expect(pane().classList.contains('over')).toBe(false);
     await type('a\nb');
@@ -616,5 +638,112 @@ describe('Editor: highlighted layer', () => {
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true, bubbles: true, cancelable: true }));
     await settle();
     expect(srv.puts).toHaveLength(1);
+  });
+
+  it('counts bytes, not characters, against the size limit', async () => {
+    // 400,000 euro signs: 400,000 characters but 1.2 MB.
+    await mount({ lang: 'rust', maxBytes: 1024 * 1024 });
+    expect(document.querySelector('.hl')).not.toBeNull();
+    await type('€'.repeat(400_000));
+    expect(document.querySelector('.hl')).toBeNull();
+    expect(pane().classList.contains('over')).toBe(false);
+    await type('€'.repeat(1000));
+    expect(rowsOf().map((r) => r.textContent)).toEqual(['€'.repeat(1000)]);
+  });
+
+  it('uses the tokenizer of the latest theme when an older load finishes last', async () => {
+    let first!: () => void;
+    tok.gates = [new Promise<void>((r) => (first = r))];
+    srv.body = bytes('a');
+    await mount({ lang: 'rust' });
+    theme().setMode('dark');
+    await settle();
+    expect(rowsOf()[0].innerHTML).toBe('<u>a</u>');
+    first();
+    await settle();
+    expect(tok.themes).toEqual(['light', 'dark']);
+    expect(rowsOf()[0].innerHTML).toBe('<u>a</u>');
+    await type('ab');
+    expect(rowsOf()[0].innerHTML).toBe('<u>ab</u>');
+  });
+
+  it('keeps the text and plain rows when the grammar fails to load', async () => {
+    tok.reject = true;
+    srv.body = bytes('a < b\nc');
+    await mount({ lang: 'rust' });
+    expect(pane().classList.contains('over')).toBe(true);
+    expect(rowsOf().map((r) => r.innerHTML)).toEqual(['a &lt; b', 'c']);
+    await type('a < b\ncd');
+    expect(field().value).toBe('a < b\ncd');
+    expect(rowsOf().map((r) => r.innerHTML)).toEqual(['a &lt; b', 'cd']);
+  });
+
+  it('keeps editing, as plain rows, when the tokenizer throws', async () => {
+    tok.throws = true;
+    srv.body = bytes('a\nb');
+    await mount({ lang: 'rust' });
+    expect(rowsOf().map((r) => r.innerHTML)).toEqual(['a', 'b']);
+    await type('a\n<b>');
+    expect(field()).toBeTruthy();
+    expect(rowsOf().map((r) => r.innerHTML)).toEqual(['a', '&lt;b&gt;']);
+    expect(pane().classList.contains('over')).toBe(true);
+  });
+
+  it('keeps the tokenizer, and the colours, through a Reload', async () => {
+    srv.body = bytes('a\nb');
+    await mount({ lang: 'rust' });
+    expect(tok.themes).toEqual(['light']);
+    await type('a\nb\nc');
+    srv.put = { status: 412, etag: '' };
+    fireEvent.click(btn('Save'));
+    await settle();
+    srv.body = bytes('x\ny');
+    srv.etag = '"v9"';
+    fireEvent.click(btn('Reload'));
+    await settle();
+    expect(tok.themes).toEqual(['light']);
+    expect(rowsOf().map((r) => r.innerHTML)).toEqual(['<b>x</b>', '<b>y</b>']);
+  });
+
+  describe('the resize observer', () => {
+    const made: { disconnected: boolean }[] = [];
+    beforeEach(() => {
+      made.length = 0;
+      vi.stubGlobal(
+        'ResizeObserver',
+        class {
+          rec = { disconnected: false };
+          constructor() {
+            made.push(this.rec);
+          }
+          observe() {}
+          unobserve() {}
+          disconnect() {
+            this.rec.disconnected = true;
+          }
+        },
+      );
+    });
+    afterEach(() => vi.unstubAllGlobals());
+
+    it('is replaced, not stacked, by a Reload, and is gone when the editor closes', async () => {
+      // The fetch stub was removed by unstubAllGlobals of a previous test: set it up again.
+      stubServer();
+      const { unmount } = render(() => (
+        <Editor entry={file} dir="/docs/" maxBytes={1024} wrap={false} lang="rust" onSaved={() => {}} onExit={() => {}} onDirty={() => {}} />
+      ));
+      await settle();
+      expect(made).toHaveLength(1);
+      await type('changed');
+      srv.put = { status: 412, etag: '' };
+      fireEvent.click(btn('Save'));
+      await settle();
+      fireEvent.click(btn('Reload'));
+      await settle();
+      expect(made).toHaveLength(2);
+      expect(made.map((m) => m.disconnected)).toEqual([true, false]);
+      unmount();
+      expect(made.every((m) => m.disconnected)).toBe(true);
+    });
   });
 });
