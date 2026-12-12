@@ -27,6 +27,7 @@ interface Row {
   loaded: number;
   error?: string;
   startedAt: number;
+  resuming: boolean;
 }
 
 const snap = (i: UploadItem): Row => ({
@@ -38,6 +39,7 @@ const snap = (i: UploadItem): Row => ({
   loaded: i.loaded,
   error: i.error,
   startedAt: i.startedAt,
+  resuming: i.resuming,
 });
 
 function secondsLeft(r: Row, now: number): string {
@@ -50,6 +52,7 @@ function secondsLeft(r: Row, now: number): string {
 export function statusText(r: Row, now = Date.now()): string {
   switch (r.status) {
     case 'uploading':
+      if (r.resuming) return `${formatSize(r.loaded)} of ${formatSize(r.size)} · Resuming…`;
       return `${formatSize(r.loaded)} of ${formatSize(r.size)}${secondsLeft(r, now)}`;
     case 'done':
       return `${formatSize(r.size)} · Done`;
@@ -111,7 +114,7 @@ export function QueuePanel(props: { queue: UploadQueue; onClose: () => void }) {
         <div class="q-list">
           <For each={rows()} keyed={(r) => r.id}>
             {(r) => (
-              <div class={'q-i' + (r().status === 'failed' ? ' err' : '')} data-status={r().status} data-id={r().id}>
+              <div class={'q-i' + (r().status === 'failed' ? ' err' : '')} data-status={r().status} data-id={r().id} data-resuming={r().resuming ? '' : undefined}>
                 <KindIcon kind={r().kind} />
                 <div class="qn" title={r().name}>
                   {r().name}

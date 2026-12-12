@@ -164,6 +164,7 @@ fn every_key_works_under_its_kebab_case_name() {
         ("unsafe_open_write", "true"),
         ("max_upload", "\"2G\""),
         ("upload_mode", "\"640\""),
+        ("upload_expiry", "\"12h\""),
         ("follow_external_symlinks", "true"),
         ("cache_dir", "\"cache\""),
         ("no_thumbs", "true"),
@@ -224,6 +225,7 @@ fn every_key_works_under_its_kebab_case_name() {
     assert!(c.anonymous && c.anonymous_dir.is_none());
     assert_eq!(c.max_upload.as_deref(), Some("2G"));
     assert_eq!(c.upload_mode.map(|m| m.bits()), Some(0o640));
+    assert_eq!(c.upload_expiry.as_deref(), Some("12h"));
     assert!(c.follow_external_symlinks);
     assert_eq!(c.cache_dir, d.join("cache"));
     assert!(!c.thumbs && !c.readme && !c.qr);
@@ -272,6 +274,35 @@ fn upload_mode_takes_a_string_and_the_flag_overrides_it() {
     let (_dir, res) = with_config("upload-mode = \"999\"\n", &[], &[]);
     let msg = res.unwrap_err().to_string();
     assert!(msg.contains("serv.toml:1:"), "{msg}");
+}
+
+#[test]
+fn upload_expiry_takes_a_string_and_the_flag_overrides_it() {
+    let secs = |c: Config| c.upload_expiry().as_secs();
+    let c = load_ok("upload-expiry = \"12h\"\n", &[], &[]);
+    assert_eq!(secs(c), 12 * 3600);
+    let c = load_ok(
+        "upload-expiry = \"12h\"\n",
+        &["--upload-expiry", "30m"],
+        &[],
+    );
+    assert_eq!(secs(c), 1800);
+    let c = load_ok(
+        "upload-expiry = \"12h\"\n",
+        &[],
+        &[("SERV_UPLOAD_EXPIRY", "7d")],
+    );
+    assert_eq!(secs(c), 7 * 86_400);
+
+    // A bare number is a type error: the key is a string.
+    let (_dir, res) = with_config("upload-expiry = 3600\n", &[], &[]);
+    let msg = res.unwrap_err().to_string();
+    assert!(msg.contains("serv.toml:1:"), "{msg}");
+
+    // A bad value is refused by validate, naming the key.
+    let c = load_ok("upload-expiry = \"soon\"\n", &[], &[]);
+    let e = c.validate().unwrap_err().to_string();
+    assert!(e.contains("`upload-expiry`") && e.contains("soon"), "{e}");
 }
 
 #[test]

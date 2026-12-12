@@ -308,6 +308,36 @@ async fn existing_file_is_never_proxied() {
     assert_eq!(up.hits.load(Ordering::SeqCst), 0);
 }
 
+/// With `-P` the raw `PATCH` and `HEAD ?upload` doors are off too: a `PATCH` on a missing path is
+/// the upstream's, and nothing is stored here.
+#[tokio::test]
+async fn a_raw_patch_goes_upstream_with_a_proxy_and_stores_nothing() {
+    let up = upstream().await;
+    let url = up.url.clone();
+    let srv = spawn(|c| {
+        c.proxy = Some(url);
+        c.auth = vec!["alice:pw1".into()];
+        c.write = true;
+    })
+    .await;
+    let res = srv
+        .client
+        .patch(srv.at("/new.bin"))
+        .basic_auth("alice", Some("pw1"))
+        .header("Upload-Offset", "0")
+        .header("Upload-Length", "3")
+        .body("abc")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.headers()["x-upstream"], "yes");
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["method"], "PATCH");
+    assert_eq!(up.hits.load(Ordering::SeqCst), 1);
+    assert!(!srv.path("new.bin").exists());
+    assert!(std::fs::read_dir(srv.root_path()).unwrap().next().is_none());
+}
+
 /// With `-P` the raw `PUT` door is off: a `PUT` on a missing path is the upstream's (an upload
 /// almost always targets a path that doesn't exist yet), and on an existing file it is the
 /// usual 405. Nothing is saved here, whatever the login and the write switch say.

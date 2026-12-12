@@ -2574,6 +2574,1295 @@ async fn api_upload_never_writes_under_the_internal_prefix() {
 }
 
 // ---------------------------------------------------------------------------------------
+// Resumable uploads (`PATCH` with `Upload-Offset`)
+// ---------------------------------------------------------------------------------------
+
+/// `Upload-Offset` and `Upload-Length` header lines.
+fn up_hdrs(offset: u64, length: u64) -> String {
+    format!("Upload-Offset: {offset}\r\nUpload-Length: {length}\r\n")
+}
+
+/// An API-door request on `fs/upload` with a valid login and `X-Serv-Write`. `path` is still
+/// percent-encoded, `name` is encoded here, `q` is extra query text such as `&onConflict=rename`
+/// and `extra` is whole header lines.
+async fn api_resume(
+    fx: &Fx,
+    method: &str,
+    (path, name): (&str, &str),
+    q: &str,
+    extra: &str,
+    body: &[u8],
+) -> Raw {
+    let name = utf8_percent_encode(name, NON_ALPHANUMERIC);
+    raw(
+        fx,
+        method,
+        &format!("/__serv/api/fs/upload?path={path}&name={name}{q}"),
+        &format!("{}{WRITE_HDR}{extra}", auth_line()),
+        body,
+    )
+    .await
+}
+
+/// An API-door `PATCH` that starts at `offset` of a file of `length` bytes.
+async fn api_patch(
+    fx: &Fx,
+    (path, name): (&str, &str),
+    (offset, length): (u64, u64),
+    body: &[u8],
+) -> Raw {
+    api_resume(
+        fx,
+        "PATCH",
+        (path, name),
+        "",
+        &up_hdrs(offset, length),
+        body,
+    )
+    .await
+}
+
+/// A raw-door `PATCH` with a valid login.
+async fn raw_patch(
+    fx: &Fx,
+    target: &str,
+    (offset, length): (u64, u64),
+    extra: &str,
+    body: &[u8],
+) -> Raw {
+    let extra = format!("{}{}{extra}", auth_line(), up_hdrs(offset, length));
+    raw(fx, "PATCH", target, &extra, body).await
+}
+
+/// A raw-door `HEAD /<path>?upload` with a valid login.
+async fn raw_upload_head(fx: &Fx, path: &str) -> Raw {
+    raw(fx, "HEAD", &format!("{path}?upload"), &auth_line(), b"").await
+}
+
+/// A request head that announces `len` body bytes and asks for `100 Continue`, with no body
+/// sent. A server that refuses answers at once; one that accepts waits for the body.
+async fn head_only(fx: &Fx, method: &str, target: &str, extra: &str, len: usize) -> Raw {
+    let h = host(fx);
+    let req = format!(
+        "{method} {target} HTTP/1.1\r\nHost: {h}\r\nConnection: close\r\n{extra}\
+         Expect: 100-continue\r\nContent-Length: {len}\r\n\r\n"
+    );
+    raw_bytes_within(&h, req.as_bytes(), Duration::from_secs(5)).await
+}
+
+fn client_error(res: &Raw) -> bool {
+    (400..500).contains(&res.status)
+}
+
+fn offset_header(res: &Raw) -> Option<u64> {
+    res.header("upload-offset").and_then(|v| v.parse().ok())
+}
+
+/// The name of the partial that `user` (`None` is anonymous) gets for `name` and `token`.
+fn part_of(user: Option<&str>, name: &str, token: Option<&str>) -> String {
+    let caller = match user {
+        Some(u) => serv::access::Caller::User(u.into()),
+        None => serv::access::Caller::Anonymous,
+    };
+    serv::write::partial::part_name(&caller, name, token)
+}
+
+/// Every entry under `dir` named like a partial, links not followed, skipping `skip`.
+fn parts_under(dir: &Path, skip: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if skip == Some(p.as_path()) {
+            continue;
+        }
+        if e.file_name().to_string_lossy().starts_with(".serv-upload-") {
+            out.push(p.clone());
+        }
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            out.extend(parts_under(&p, skip));
+        }
+    }
+    out
+}
+
+/// Nothing outside the root changed, and no partial landed there.
+fn assert_contained(fx: &Fx, before: &BTreeMap<PathBuf, Vec<u8>>, what: &str) {
+    assert_eq!(
+        &snapshot_outside(&fx.outer),
+        before,
+        "{what}: outside changed"
+    );
+    let strays = parts_under(&fx.outer, Some(&fx.root));
+    assert!(strays.is_empty(), "{what}: partials outside: {strays:?}");
+    assert_eq!(
+        std::fs::read(fx.outer.join("sentinel.txt")).unwrap(),
+        SENTINEL,
+        "{what}: sentinel changed"
+    );
+}
+
+/// Whether a still-encoded path climbs with `..` (or holds a NUL) once decoded.
+fn climbs(p: &str) -> bool {
+    percent_encoding::percent_decode_str(p)
+        .decode_utf8_lossy()
+        .split(if cfg!(windows) {
+            &['/', '\\'][..]
+        } else {
+            &['/'][..]
+        })
+        .any(|seg| seg == ".." || seg.contains('\0'))
+}
+
+/// Traversal and escaping links, as the `path` and `name` of the API door and as the target of
+/// the raw door, for `PATCH`, `HEAD` and `DELETE`: nothing is created, read or removed outside
+/// the root, and what climbs out or goes through an escaping folder link is refused.
+#[tokio::test]
+async fn resumable_uploads_never_leave_the_root() {
+    for follow in [false, true] {
+        let fx = put_fixture(|c| c.follow_external_symlinks = follow).await;
+        let before = snapshot_outside(&fx.outer);
+        let mut failures = Vec::new();
+        let mut note = |what: String, res: &Raw, refused: bool| {
+            if res.leaks() || res.status == 0 || res.status >= 500 {
+                failures.push(format!("{what}: status {}", res.status));
+            }
+            if refused && (200..300).contains(&res.status) {
+                failures.push(format!("{what}: accepted ({})", res.status));
+            }
+        };
+
+        let mut payloads = traversal_payloads(&fx.outer);
+        payloads.extend(symlink_payloads());
+        // Files inside an escaping folder link: only meaningful where the links exist.
+        let through_link = |p: &str| {
+            cfg!(unix)
+                && ["/esc_dir/", "/sub/up/"]
+                    .iter()
+                    .any(|l| p.starts_with(l) && p.len() > l.len())
+        };
+
+        for p in &payloads {
+            // API door, `path`.
+            let folder_link = cfg!(unix)
+                && ["/esc_dir/", "/esc_dir", "/sub/up/", "/sub/up/outside/"].contains(&p.as_str());
+            let refused = climbs(p) || through_link(p) || folder_link;
+            let res = api_patch(&fx, (p, "pwn.bin"), (0, 10), b"PWNED").await;
+            if !client_error(&res) {
+                note(format!("PATCH path={p}: not a 4xx"), &res, true);
+            }
+            for method in ["HEAD", "DELETE"] {
+                let res = api_resume(&fx, method, (p, "pwn.bin"), "", "", b"").await;
+                note(format!("{method} path={p}"), &res, refused);
+            }
+            // Raw door, the path itself.
+            if p.starts_with('/') {
+                let refused = climbs(p) || through_link(p);
+                let res = raw_patch(&fx, p, (0, 10), "", b"PWNED").await;
+                note(format!("raw PATCH {p}"), &res, refused);
+                let res = raw_upload_head(&fx, p).await;
+                note(format!("raw HEAD {p}?upload"), &res, refused);
+            }
+        }
+
+        // API door, `name`: the names writes must never accept, and names through links.
+        let mut names = bad_names(&fx.outer);
+        names.extend(["../../sentinel.txt", "sub/../../pwn", "./../pwn"].map(String::from));
+        #[cfg(unix)]
+        names.extend(["esc_dir/pwn", "sub/up/pwn", "sub/up/outside/pwn"].map(String::from));
+        for n in &names {
+            for q in ["", "&onConflict=overwrite", "&onConflict=rename"] {
+                let res = api_resume(&fx, "PATCH", ("/", n), q, &up_hdrs(0, 10), b"PWNED").await;
+                if !client_error(&res) {
+                    note(format!("PATCH name={n:?}{q}: not a 4xx"), &res, true);
+                }
+            }
+            for method in ["HEAD", "DELETE"] {
+                let res = api_resume(&fx, method, ("/", n), "", "", b"").await;
+                note(format!("{method} name={n:?}"), &res, true);
+            }
+        }
+        // Names that decode to a way out once, as the query carries them.
+        for n in [
+            "..%2fpwn.bin",
+            "%2e%2e%2fpwn.bin",
+            "%2e%2e/pwn.bin",
+            ".%2e/pwn.bin",
+            "..%5cpwn.bin",
+            "%2fabs.bin",
+            "a%00b.bin",
+            "sub%2f..%2f..%2fpwn.bin",
+        ] {
+            let url = format!("/__serv/api/fs/upload?path=/&name={n}");
+            let extra = format!("{}{WRITE_HDR}{}", auth_line(), up_hdrs(0, 10));
+            let res = raw(&fx, "PATCH", &url, &extra, b"PWNED").await;
+            if !client_error(&res) {
+                note(format!("PATCH name={n}: not a 4xx"), &res, true);
+            }
+            for method in ["HEAD", "DELETE"] {
+                let res = raw(&fx, method, &url, &extra, b"").await;
+                note(format!("{method} name={n}"), &res, true);
+            }
+        }
+        #[cfg(unix)]
+        {
+            // A file link at the target name: the link is replaced or refused, never followed.
+            let res = api_resume(
+                &fx,
+                "PATCH",
+                ("/", "esc_file"),
+                "&onConflict=overwrite",
+                &up_hdrs(0, 10),
+                b"PWNED",
+            )
+            .await;
+            note("PATCH name=esc_file overwrite".into(), &res, true);
+            let res = raw_patch(&fx, "/esc_file", (0, 10), "", b"PWNED").await;
+            note("raw PATCH /esc_file".into(), &res, true);
+        }
+
+        // Dot segments reach serv as written: the raw door refuses them with a 400.
+        for target in [
+            "/../pwn.bin",
+            "/%2e%2e/pwn.bin",
+            "/%2E%2E/pwn.bin",
+            "/.%2e/pwn.bin",
+            "/..%2fpwn.bin",
+            "/%2e%2e%2fpwn.bin",
+            "/sub/../../pwn.bin",
+            "/sub/up/../../pwn.bin",
+            "/..\\pwn.bin",
+            "/..%5cpwn.bin",
+        ] {
+            let res = raw_patch(&fx, target, (0, 10), "", b"PWNED").await;
+            assert_eq!(res.status, 400, "PATCH {target}: {}", res.head);
+            assert_eq!(error_code(&res), "bad_request", "PATCH {target}");
+            let res = raw_upload_head(&fx, target).await;
+            assert_eq!(res.status, 400, "HEAD {target}?upload: {}", res.head);
+            let res = raw(&fx, "DELETE", target, &auth_line(), b"").await;
+            assert!(!(200..300).contains(&res.status), "DELETE {target}");
+        }
+
+        assert!(failures.is_empty(), "follow={follow}: {failures:#?}");
+        assert_contained(&fx, &before, &format!("follow={follow}"));
+        assert!(!fx.root.join("pwn.bin").exists(), "follow={follow}");
+        #[cfg(unix)]
+        for link in ["esc_file", "esc.png", "esc.zip", "video.en.srt", "esc_dir"] {
+            assert!(
+                fx.root.join(link).symlink_metadata().unwrap().is_symlink(),
+                "follow={follow}: {link} was replaced"
+            );
+        }
+    }
+}
+
+/// A link planted at the partial's own path is never opened, read or written through: the
+/// upload is refused and what the link points at stays as it was.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_at_the_partials_path_is_never_followed() {
+    for follow in [false, true] {
+        let fx = put_fixture(|c| c.follow_external_symlinks = follow).await;
+        let outside = fx.outer.join("outside");
+        let before = snapshot_outside(&fx.outer);
+        let in_root = fx.root.join("ok.txt");
+        let targets: Vec<(&str, PathBuf)> = vec![
+            ("an existing outside file", outside.join("secret.txt")),
+            ("a missing outside file", outside.join("planted.bin")),
+            ("an outside folder", outside.clone()),
+            ("a file in the root", in_root.clone()),
+            ("a missing file in the root", fx.root.join("planted.bin")),
+        ];
+        for (i, (what, target)) in targets.iter().enumerate() {
+            for token in [None, Some("tk")] {
+                let name = format!("pwn{i}{}.bin", token.unwrap_or(""));
+                let part = fx.root.join(part_of(Some(USER), &name, token));
+                symlink(target, &part);
+                let tok = token
+                    .map(|t| format!("Upload-Token: {t}\r\n"))
+                    .unwrap_or_default();
+                let case = format!("follow={follow} {what} token={token:?}");
+
+                for offset in [0u64, 5] {
+                    let res = api_resume(
+                        &fx,
+                        "PATCH",
+                        ("/", &name),
+                        "",
+                        &format!("{}{tok}", up_hdrs(offset, 10)),
+                        b"PWNED",
+                    )
+                    .await;
+                    assert_eq!(res.status, 403, "{case} API PATCH @{offset}: {}", res.head);
+                    let res =
+                        raw_patch(&fx, &format!("/{name}"), (offset, 10), &tok, b"PWNED").await;
+                    assert_eq!(res.status, 403, "{case} raw PATCH @{offset}: {}", res.head);
+                }
+                let res = api_resume(&fx, "HEAD", ("/", &name), "", &tok, b"").await;
+                assert_eq!(res.status, 403, "{case} API HEAD: {}", res.head);
+                let res = raw(
+                    &fx,
+                    "HEAD",
+                    &format!("/{name}?upload"),
+                    &format!("{}{tok}", auth_line()),
+                    b"",
+                )
+                .await;
+                assert_eq!(res.status, 403, "{case} raw HEAD: {}", res.head);
+                // Cancel may drop the link or leave it, but never touches what it points at.
+                let res = api_resume(&fx, "DELETE", ("/", &name), "", &tok, b"").await;
+                assert!(res.status < 500, "{case} DELETE: {}", res.head);
+
+                assert!(!fx.root.join(&name).exists(), "{case}: file created");
+                std::fs::remove_file(&part).ok();
+            }
+        }
+        assert_contained(&fx, &before, &format!("follow={follow}"));
+        assert_eq!(std::fs::read(&in_root).unwrap(), b"hello world");
+        assert_eq!(std::fs::read(outside.join("secret.txt")).unwrap(), SENTINEL);
+        assert!(!outside.join("planted.bin").exists());
+        assert!(!fx.root.join("planted.bin").exists());
+        assert!(parts_under(&fx.root, None).is_empty(), "follow={follow}");
+    }
+}
+
+/// Cancelling an upload removes only that caller's partial of that name and token: never a real
+/// file, a folder, a link, another caller's partial, nor anything named like a partial.
+#[tokio::test]
+async fn cancelling_removes_only_the_callers_own_partial() {
+    let fx = fixture(|c| {
+        c.auth = vec![format!("{USER}:{PASS}"), "bob:pw-bob".to_string()];
+        c.write = true;
+    })
+    .await;
+    let before = snapshot_outside(&fx.outer);
+    let bob = |extra: String| {
+        format!(
+            "Authorization: {}\r\n{WRITE_HDR}{extra}",
+            basic("bob", "pw-bob")
+        )
+    };
+    let target = |name: &str| format!("/__serv/api/fs/upload?path=/&name={name}");
+
+    let res = api_patch(&fx, ("/", "mine.bin"), (0, 10), b"AAAAA").await;
+    assert_eq!(res.status, 204, "{}", res.head);
+    assert_eq!(offset_header(&res), Some(5));
+    let res = raw(
+        &fx,
+        "PATCH",
+        &target("mine.bin"),
+        &bob(up_hdrs(0, 10)),
+        b"BBB",
+    )
+    .await;
+    assert_eq!(res.status, 204, "{}", res.head);
+    assert_eq!(offset_header(&res), Some(3));
+    let alice_part = fx.root.join(part_of(Some(USER), "mine.bin", None));
+    let bob_part = fx.root.join(part_of(Some("bob"), "mine.bin", None));
+    assert_eq!(std::fs::read(&alice_part).unwrap(), b"AAAAA");
+    assert_eq!(std::fs::read(&bob_part).unwrap(), b"BBB");
+    let bob_name = part_of(Some("bob"), "mine.bin", None);
+
+    // Each caller sees only their own offset, and cannot append to the other's bytes.
+    let res = api_resume(&fx, "HEAD", ("/", "mine.bin"), "", "", b"").await;
+    assert_eq!(offset_header(&res), Some(5), "{}", res.head);
+    let res = api_patch(&fx, ("/", "mine.bin"), (3, 10), b"XX").await;
+    assert_eq!(res.status, 409, "{}", res.head);
+    assert_eq!(offset_header(&res), Some(5));
+    assert_eq!(std::fs::read(&bob_part).unwrap(), b"BBB");
+
+    // Names that are not that caller's partial: real files, folders, links, the other caller's
+    // partial by its own name, other tokens, and ways out of the root.
+    let mut names: Vec<String> = ["ok.txt", "sub", "sub/inner.txt", "big.bin", "pic.png"]
+        .map(String::from)
+        .to_vec();
+    names.extend([bob_name.clone(), part_of(Some(USER), "mine.bin", None)]);
+    names.extend(
+        [
+            "../sentinel.txt",
+            "../outside/secret.txt",
+            "/abs",
+            "a\\b",
+            "x\0y",
+        ]
+        .map(String::from),
+    );
+    #[cfg(unix)]
+    names.extend(
+        [
+            "esc_file",
+            "esc_dir",
+            "esc_dir/secret.txt",
+            "sub/up/sentinel.txt",
+        ]
+        .map(String::from),
+    );
+    for n in &names {
+        let res = api_resume(&fx, "DELETE", ("/", n), "", "", b"").await;
+        assert!(res.status < 500, "DELETE {n:?}: {}", res.head);
+        assert_eq!(
+            std::fs::read(&bob_part).unwrap(),
+            b"BBB",
+            "DELETE {n:?} touched another caller's partial"
+        );
+    }
+    assert_eq!(std::fs::read(&alice_part).unwrap(), b"AAAAA");
+    for f in ["ok.txt", "big.bin", "pic.png", "sub/inner.txt"] {
+        assert!(fx.root.join(f).is_file(), "{f} was removed");
+    }
+    assert!(fx.root.join("sub").is_dir());
+    #[cfg(unix)]
+    for link in ["esc_file", "esc_dir"] {
+        assert!(fx.root.join(link).symlink_metadata().unwrap().is_symlink());
+    }
+
+    // Another token is another upload: it removes nothing of the token-less partial.
+    let res = api_resume(
+        &fx,
+        "DELETE",
+        ("/", "mine.bin"),
+        "",
+        "Upload-Token: other\r\n",
+        b"",
+    )
+    .await;
+    assert_eq!(res.status, 204, "{}", res.head);
+    assert_eq!(std::fs::read(&alice_part).unwrap(), b"AAAAA");
+
+    // The caller's own partial goes; the other caller's stays.
+    let res = api_resume(&fx, "DELETE", ("/", "mine.bin"), "", "", b"").await;
+    assert_eq!(res.status, 204, "{}", res.head);
+    assert!(!alice_part.exists(), "own partial not removed");
+    assert_eq!(std::fs::read(&bob_part).unwrap(), b"BBB");
+
+    // No sign-in, or a wrong password, removes nothing.
+    for auth in ["", &format!("Authorization: {}\r\n", basic("bob", "wrong"))] {
+        let res = raw(
+            &fx,
+            "DELETE",
+            &target("mine.bin"),
+            &format!("{auth}{WRITE_HDR}"),
+            b"",
+        )
+        .await;
+        assert_eq!(res.status, 401, "{auth:?}: {}", res.head);
+    }
+    // The raw door has no cancel: a `DELETE` on a path is not an upload operation.
+    for path in ["/ok.txt".to_string(), format!("/{bob_name}")] {
+        let res = raw(&fx, "DELETE", &path, &auth_line(), b"").await;
+        assert_eq!(res.status, 405, "DELETE {path}: {}", res.head);
+    }
+    assert!(fx.root.join("ok.txt").is_file());
+    assert_eq!(std::fs::read(&bob_part).unwrap(), b"BBB");
+    assert_contained(&fx, &before, "cancel");
+}
+
+/// A partial exists on disk but is no file at all to any read route: not served, listed,
+/// searched, sized, archived, mounted over WebDAV, thumbnailed or described, and the upload
+/// routes cannot be aimed at it by its own name.
+#[tokio::test]
+async fn partials_are_unreadable_on_every_route() {
+    const MARKER: &[u8] = b"PARTIAL-MARKER-7f3a9c";
+    let fx = put_fixture(|_| {}).await;
+    let auth = auth_line();
+    let get_auth = |target: String, method: &'static str, extra: &'static str| {
+        let (fx, auth) = (&fx, auth.clone());
+        async move { raw(fx, method, &target, &format!("{auth}{extra}"), b"").await }
+    };
+    let sizes_before = get_auth("/__serv/api/size?path=/".into(), "GET", "").await;
+    assert_eq!(sizes_before.status, 200, "{}", sizes_before.head);
+
+    let mut parts = Vec::new();
+    for (folder, name) in [("/", "secret.bin"), ("/sub/", "deep.bin")] {
+        let res = api_resume(
+            &fx,
+            "PATCH",
+            (folder, name),
+            "",
+            &format!("{}Upload-Token: tk1\r\n", up_hdrs(0, 1000)),
+            MARKER,
+        )
+        .await;
+        assert_eq!(res.status, 204, "{folder}{name}: {}", res.head);
+        let part = part_of(Some(USER), name, Some("tk1"));
+        let rel = format!("{folder}{part}");
+        assert_eq!(
+            std::fs::read(fx.root.join(rel.trim_start_matches('/'))).unwrap(),
+            MARKER
+        );
+        assert!(
+            !fx.root
+                .join(folder.trim_start_matches('/'))
+                .join(name)
+                .exists()
+        );
+        parts.push((folder, name, part, rel));
+    }
+
+    // Aimed at the partial by its own name: every read route says no.
+    for (_, _, _, rel) in &parts {
+        let mut targets: Vec<(String, &'static str, &'static str)> = vec![
+            (rel.clone(), "GET", ""),
+            (rel.clone(), "HEAD", ""),
+            (format!("{rel}?view"), "GET", "Accept: text/html\r\n"),
+            (format!("{rel}?download"), "GET", ""),
+            (format!("{rel}?hash"), "GET", ""),
+            (rel.clone(), "GET", "Accept: application/json\r\n"),
+            (rel.clone(), "GET", "Range: bytes=0-5\r\n"),
+            (format!("/dav{rel}"), "GET", ""),
+            (format!("/dav{rel}"), "HEAD", ""),
+            (format!("/dav{rel}"), "PROPFIND", "Depth: 0\r\n"),
+        ];
+        targets.extend(READ_ROUTES.iter().map(|r| (r.replace('P', rel), "GET", "")));
+        for (target, method, extra) in targets {
+            let res = get_auth(target.clone(), method, extra).await;
+            assert!(
+                !(200..300).contains(&res.status),
+                "{method} {target}: {}",
+                res.head
+            );
+            assert!(!contains(&res.body, MARKER), "{method} {target}: leaked");
+        }
+    }
+
+    // Folder-level routes never name or count a partial.
+    let mut folder_targets: Vec<(String, &'static str, &'static str)> = Vec::new();
+    for dir in ["/", "/sub/"] {
+        for q in ["", "&hidden=1"] {
+            folder_targets.push((format!("/__serv/api/list?path={dir}{q}"), "GET", ""));
+            for needle in ["serv", "upload", "part", "deep", "secret"] {
+                folder_targets.push((
+                    format!("/__serv/api/search?q={needle}&path={dir}{q}"),
+                    "GET",
+                    "",
+                ));
+            }
+        }
+        folder_targets.push((format!("/__serv/api/size?path={dir}"), "GET", ""));
+        folder_targets.push((format!("/__serv/download?path={dir}"), "GET", ""));
+        folder_targets.push((format!("/__serv/download?path={dir}&format=tar"), "GET", ""));
+        folder_targets.push((format!("/__serv/download?path={dir}&format=zip"), "GET", ""));
+        folder_targets.push((format!("/dav{dir}"), "PROPFIND", "Depth: 1\r\n"));
+        folder_targets.push((dir.to_string(), "GET", "Accept: application/json\r\n"));
+        folder_targets.push((
+            format!("{dir}?hidden=1"),
+            "GET",
+            "Accept: application/json\r\n",
+        ));
+    }
+    for (target, method, extra) in folder_targets {
+        let res = get_auth(target.clone(), method, extra).await;
+        assert!(res.status < 500, "{method} {target}: {}", res.head);
+        assert!(!contains(&res.body, MARKER), "{method} {target}: marker");
+        assert!(
+            !contains(&res.body, b".serv-upload-"),
+            "{method} {target}: names a partial"
+        );
+    }
+    let listing = get_auth("/__serv/api/list?path=/&hidden=1".into(), "GET", "").await;
+    assert_eq!(listing.status, 200, "{}", listing.head);
+    assert!(
+        contains(&listing.body, b"ok.txt"),
+        "the listing route works"
+    );
+    let sizes_after = get_auth("/__serv/api/size?path=/".into(), "GET", "").await;
+    assert_eq!(sizes_before.body, sizes_after.body, "a partial was counted");
+
+    // The upload routes cannot be pointed at a partial by its own name either.
+    for (folder, _, part, rel) in &parts {
+        let on_disk = fx.root.join(rel.trim_start_matches('/'));
+        let res = api_resume(
+            &fx,
+            "PATCH",
+            (folder, part),
+            "",
+            &up_hdrs(MARKER.len() as u64, 1000),
+            b"X",
+        )
+        .await;
+        assert_eq!(res.status, 403, "API PATCH {rel}: {}", res.head);
+        let res = api_resume(&fx, "HEAD", (folder, part), "", "", b"").await;
+        assert_eq!(res.status, 403, "API HEAD {rel}: {}", res.head);
+        let res = api_resume(&fx, "DELETE", (folder, part), "", "", b"").await;
+        assert_eq!(res.status, 403, "API DELETE {rel}: {}", res.head);
+        let res = raw_patch(&fx, rel, (MARKER.len() as u64, 1000), "", b"X").await;
+        assert!(
+            !(200..300).contains(&res.status),
+            "raw PATCH {rel}: {}",
+            res.head
+        );
+        let res = raw_upload_head(&fx, rel).await;
+        assert!(
+            !(200..300).contains(&res.status),
+            "raw HEAD {rel}: {}",
+            res.head
+        );
+        assert_eq!(std::fs::read(on_disk).unwrap(), MARKER, "{rel} was touched");
+    }
+}
+
+/// Every refusal of the write door holds for the resumable routes, before the body is read.
+#[tokio::test]
+async fn resumable_uploads_keep_every_write_guard() {
+    let fx = put_fixture(|_| {}).await;
+    let h = host(&fx);
+    let (ip, port) = h.rsplit_once(':').expect("host:port");
+    let origins = [
+        "Origin: http://evil.example\r\n".to_string(),
+        format!("Origin: http://evil.example:{port}\r\n"),
+        format!("Origin: http://{ip}:1\r\n"),
+        "Origin: null\r\n".to_string(),
+    ];
+
+    // API door: no `X-Serv-Write`, or an origin that is not this one.
+    let (patch, head, del) = ("PATCH", "HEAD", "DELETE");
+    let target = "/__serv/api/fs/upload?path=/&name=pwn.bin";
+    let mut cases: Vec<(String, String)> = vec![("no X-Serv-Write".into(), auth_line())];
+    for o in &origins {
+        cases.push((
+            o.trim().to_string(),
+            format!("{}{WRITE_HDR}{o}", auth_line()),
+        ));
+    }
+    for (what, extra) in &cases {
+        for method in [patch, head, del] {
+            let extra = format!("{extra}{}", up_hdrs(0, 10));
+            let res = head_only(&fx, method, target, &extra, 5).await;
+            assert_eq!(res.status, 403, "API {method} {what}: {}", res.head);
+            assert!(!res.head.contains("100 Continue"), "API {method} {what}");
+        }
+    }
+    // Not signed in, or the wrong password.
+    for extra in [
+        String::new(),
+        format!("Authorization: {}\r\n", basic(USER, "wrong")),
+        "Cookie: session=x\r\n".into(),
+    ] {
+        for method in [patch, head, del] {
+            let extra = format!("{extra}{WRITE_HDR}{}", up_hdrs(0, 10));
+            let res = head_only(&fx, method, target, &extra, 5).await;
+            assert_eq!(res.status, 401, "API {method} {extra:?}: {}", res.head);
+        }
+    }
+
+    // Raw door: the same, plus the fetch metadata a browser adds.
+    let mut raw_cases: Vec<(String, String)> = origins
+        .iter()
+        .map(|o| (o.trim().into(), o.clone()))
+        .collect();
+    for v in ["cross-site", "same-site", "nonsense"] {
+        raw_cases.push((
+            format!("Sec-Fetch-Site: {v}"),
+            format!("Sec-Fetch-Site: {v}\r\n"),
+        ));
+    }
+    raw_cases.push((
+        "cross-site next to a matching Origin".into(),
+        format!("Origin: http://{h}\r\nSec-Fetch-Site: cross-site\r\n"),
+    ));
+    for (what, extra) in &raw_cases {
+        let extra = format!("{}{extra}{}", auth_line(), up_hdrs(0, 10));
+        let res = head_only(&fx, "PATCH", "/pwn.bin", &extra, 5).await;
+        assert_eq!(res.status, 403, "raw PATCH {what}: {}", res.head);
+        assert!(!res.head.contains("100 Continue"), "raw PATCH {what}");
+        let res = raw(&fx, "HEAD", "/pwn.bin?upload", &extra, b"").await;
+        assert_eq!(res.status, 403, "raw HEAD {what}: {}", res.head);
+    }
+    for (what, extra) in [
+        ("no login", String::new()),
+        (
+            "wrong password",
+            format!("Authorization: {}\r\n", basic(USER, "wrong")),
+        ),
+        ("a cookie", "Cookie: session=x\r\n".into()),
+        ("a bare Basic", "Authorization: Basic\r\n".into()),
+    ] {
+        let extra = format!("{extra}{}", up_hdrs(0, 10));
+        let res = head_only(&fx, "PATCH", "/pwn.bin", &extra, 5).await;
+        assert_eq!(res.status, 401, "raw PATCH {what}: {}", res.head);
+        let res = raw(&fx, "HEAD", "/pwn.bin?upload", &extra, b"").await;
+        assert_eq!(res.status, 401, "raw HEAD {what}: {}", res.head);
+    }
+    // A rebound host has no login, so the raw door never takes it.
+    for host_hdr in [
+        "evil.example".to_string(),
+        format!("evil.example:{port}"),
+        format!("127.0.0.1.nip.io:{port}"),
+    ] {
+        for line in ["PATCH /pwn.bin", "HEAD /pwn.bin?upload"] {
+            let req = format!(
+                "{line} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n{}\r\n",
+                up_hdrs(0, 10)
+            );
+            let res = raw_bytes_within(&h, req.as_bytes(), Duration::from_secs(5)).await;
+            assert_eq!(res.status, 401, "{line} Host {host_hdr}: {}", res.head);
+        }
+    }
+    assert!(
+        parts_under(&fx.root, None).is_empty(),
+        "a refused request left a partial"
+    );
+    assert!(!fx.root.join("pwn.bin").exists());
+
+    // Control: with the right headers the same requests are served.
+    let res = api_patch(&fx, ("/", "pwn.bin"), (0, 10), b"hello").await;
+    assert_eq!(res.status, 204, "{}", res.head);
+    let res = raw_patch(&fx, "/pwn2.bin", (0, 10), "", b"hello").await;
+    assert_eq!(res.status, 204, "{}", res.head);
+
+    // Without a login the raw door doesn't exist; the API door takes only a literal host.
+    let anon = fixture(|c| c.write = true).await;
+    let h = host(&anon);
+    let port = h.rsplit(':').next().unwrap().to_string();
+    for host_hdr in [
+        "evil.example".to_string(),
+        format!("evil.example:{port}"),
+        format!("127.0.0.1.nip.io:{port}"),
+    ] {
+        for method in [patch, head, del] {
+            let req = format!(
+                "{method} {target} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\
+                 {WRITE_HDR}{}Content-Length: 5\r\n\r\nPWNED",
+                up_hdrs(0, 10)
+            );
+            let res = raw_bytes(&h, req.as_bytes()).await;
+            assert_eq!(res.status, 403, "{method} Host {host_hdr}: {}", res.head);
+        }
+    }
+    let res = raw(&anon, "PATCH", "/pwn.bin", &up_hdrs(0, 10), b"hello").await;
+    assert_eq!(res.status, 405, "{}", res.head);
+    assert_eq!(res.header("allow").as_deref(), Some("GET, HEAD"));
+    let res = raw(&anon, "HEAD", "/pwn.bin?upload", "", b"").await;
+    assert_eq!(res.status, 404, "{}", res.head);
+    assert!(parts_under(&anon.root, None).is_empty());
+    let res = raw(
+        &anon,
+        "PATCH",
+        target,
+        &format!("{WRITE_HDR}{}", up_hdrs(0, 10)),
+        b"hello",
+    )
+    .await;
+    assert_eq!(
+        res.status, 204,
+        "an anonymous caller on localhost: {}",
+        res.head
+    );
+}
+
+/// No CORS headers on the resumable routes, and no preflight is ever approved, with or without
+/// `--cors`: a page on another origin can neither send nor read them.
+#[tokio::test]
+async fn resumable_uploads_never_get_cors() {
+    type Setup = fn(&mut Config);
+    let setups: [(&str, Setup); 3] = [
+        ("no --cors", |_| {}),
+        ("--cors", |c| c.cors = Some(Vec::new())),
+        ("--cors=Authorization", |c| {
+            c.cors = Some(vec![
+                "Authorization".into(),
+                "X-Serv-Write".into(),
+                "Upload-Offset".into(),
+                "Upload-Length".into(),
+            ])
+        }),
+    ];
+    for (what, setup) in setups {
+        let fx = put_fixture(setup).await;
+        let foreign = "Origin: http://evil.example\r\n";
+        let preflight = format!(
+            "{foreign}Access-Control-Request-Method: PATCH\r\n\
+             Access-Control-Request-Headers: authorization, upload-offset, upload-length, x-serv-write\r\n"
+        );
+        for target in [
+            "/new.bin",
+            "/ok.txt",
+            "/__serv/api/fs/upload?path=/&name=new.bin",
+        ] {
+            let res = raw(&fx, "OPTIONS", target, &preflight, b"").await;
+            assert_eq!(res.status, 401, "{what} {target}: {}", res.head);
+            no_access_control(&res, &format!("{what} preflight {target}"));
+            let res = raw(
+                &fx,
+                "OPTIONS",
+                target,
+                &format!("{}{preflight}", auth_line()),
+                b"",
+            )
+            .await;
+            assert!(
+                !(200..300).contains(&res.status),
+                "{what} {target}: {}",
+                res.head
+            );
+            no_access_control(&res, &format!("{what} signed-in preflight {target}"));
+        }
+
+        // Cross-origin writes are refused and carry no CORS headers.
+        let res = raw_patch(&fx, "/new.bin", (0, 10), foreign, b"hello").await;
+        assert_eq!(res.status, 403, "{what}: {}", res.head);
+        no_access_control(&res, &format!("{what} cross-origin raw PATCH"));
+        let res = api_resume(
+            &fx,
+            "PATCH",
+            ("/", "new.bin"),
+            "",
+            &format!("{foreign}{}", up_hdrs(0, 10)),
+            b"hello",
+        )
+        .await;
+        assert_eq!(res.status, 403, "{what}: {}", res.head);
+        no_access_control(&res, &format!("{what} cross-origin API PATCH"));
+        assert!(parts_under(&fx.root, None).is_empty(), "{what}");
+
+        // Accepted requests carry none either, with the foreign Origin header absent or same-origin.
+        let same = format!("Origin: http://{}\r\n", host(&fx));
+        for (n, origin) in ["", same.as_str()].into_iter().enumerate() {
+            let res = raw_patch(&fx, &format!("/made{n}.bin"), (0, 10), origin, b"hello").await;
+            assert_eq!(res.status, 204, "{what}: {}", res.head);
+            no_access_control(&res, &format!("{what} raw PATCH"));
+            let res = raw(
+                &fx,
+                "HEAD",
+                &format!("/made{n}.bin?upload"),
+                &format!("{}{origin}", auth_line()),
+                b"",
+            )
+            .await;
+            assert_eq!(res.status, 204, "{what}: {}", res.head);
+            // A `HEAD` is a read, so `--cors` marks it like any other read; it carries no
+            // credentials a page could use, since a browser never sends them to a `*` origin.
+            let res = api_resume(
+                &fx,
+                "PATCH",
+                ("/", &format!("api{n}.bin")),
+                "",
+                &format!("{origin}{}", up_hdrs(0, 10)),
+                b"hello",
+            )
+            .await;
+            assert_eq!(res.status, 204, "{what}: {}", res.head);
+            no_access_control(&res, &format!("{what} API PATCH"));
+            for method in ["HEAD", "DELETE"] {
+                let res =
+                    api_resume(&fx, method, ("/", &format!("api{n}.bin")), "", origin, b"").await;
+                assert_eq!(res.status, 204, "{what}: {}", res.head);
+                no_access_control(&res, &format!("{what} API {method}"));
+            }
+        }
+        if what.starts_with("--cors") {
+            let res = raw(
+                &fx,
+                "GET",
+                "/ok.txt",
+                &format!("{}{foreign}", auth_line()),
+                b"",
+            )
+            .await;
+            assert!(
+                res.header("access-control-allow-origin").is_some(),
+                "{what}: {}",
+                res.head
+            );
+        }
+    }
+}
+
+/// With uploads allowed only in `inbox`, every resumable route stays there: elsewhere, up and
+/// out of it, and through links, `PATCH`, `HEAD` and `DELETE` are refused before the body.
+#[tokio::test]
+async fn folder_limited_resumable_uploads_stay_inside_their_folder() {
+    let fx = fixture(|c| {
+        std::fs::create_dir_all(c.root.join("inbox")).expect("create inbox");
+        c.auth = vec![format!("{USER}:{PASS}")];
+        c.allow_dirs = vec![(Op::Upload, "inbox".to_string())];
+    })
+    .await;
+    for d in ["other", "inbox2", "INBOXED"] {
+        write(&fx.root.join(d).join("f.txt"), b"neighbour");
+    }
+    #[cfg(unix)]
+    {
+        symlink(&fx.root.join("other"), &fx.root.join("inbox/out"));
+        symlink(&fx.outer.join("outside"), &fx.root.join("inbox/esc"));
+        symlink(&fx.root.join("inbox"), &fx.root.join("into"));
+    }
+    let before = snapshot_outside(&fx.outer);
+    let root_before = snapshot_outside(&fx.root);
+
+    // Raw-door targets and API-door `path` values outside `inbox`.
+    let mut targets: Vec<String> = [
+        "/x.bin",
+        "/other/x.bin",
+        "/inbox2/x.bin",
+        "/INBOXED/x.bin",
+        "/inbox/../other/x.bin",
+        "/inbox/%2e%2e/other/x.bin",
+        "/inbox%2f..%2fother/x.bin",
+        "/../x.bin",
+    ]
+    .map(String::from)
+    .to_vec();
+    #[cfg(unix)]
+    targets.extend(
+        [
+            "/inbox/out/x.bin",
+            "/inbox/esc/x.bin",
+            "/inbox/esc/secret.txt",
+            "/into/x.bin",
+            "/esc_dir/x.bin",
+        ]
+        .map(String::from),
+    );
+    for t in &targets {
+        let extra = format!("{}{}", auth_line(), up_hdrs(0, 10));
+        let res = head_only(&fx, "PATCH", t, &extra, 5).await;
+        assert!(client_error(&res), "raw PATCH {t}: {}", res.head);
+        assert!(!res.head.contains("100 Continue"), "raw PATCH {t}");
+        let res = raw_upload_head(&fx, t).await;
+        assert!(client_error(&res), "raw HEAD {t}: {}", res.head);
+
+        // The same place as an API `path` and `name`.
+        let (dir, name) = t.rsplit_once('/').expect("a slash");
+        let dir = if dir.is_empty() { "/" } else { dir };
+        let extra = format!("{}{WRITE_HDR}{}", auth_line(), up_hdrs(0, 10));
+        let url = format!("/__serv/api/fs/upload?path={dir}&name={name}");
+        let res = head_only(&fx, "PATCH", &url, &extra, 5).await;
+        assert!(client_error(&res), "API PATCH {t}: {}", res.head);
+        assert!(!res.head.contains("100 Continue"), "API PATCH {t}");
+        for method in ["HEAD", "DELETE"] {
+            let res = raw(&fx, method, &url, &extra, b"").await;
+            assert!(client_error(&res), "API {method} {t}: {}", res.head);
+        }
+    }
+    // Names that climb out of `inbox`, or enter a link out of it, under a permitted `path`.
+    let mut names = vec!["../x.bin", "../other/x.bin", "sub/../../x.bin", "/abs"];
+    if cfg!(unix) {
+        names.extend(["out/x.bin", "esc/x.bin", "esc/secret.txt"]);
+    }
+    for n in names {
+        let res = api_resume(&fx, "PATCH", ("/inbox/", n), "", &up_hdrs(0, 10), b"hello").await;
+        assert!(client_error(&res), "API PATCH name={n}: {}", res.head);
+        for method in ["HEAD", "DELETE"] {
+            let res = api_resume(&fx, method, ("/inbox/", n), "", "", b"").await;
+            assert!(client_error(&res), "API {method} name={n}: {}", res.head);
+        }
+    }
+    assert_eq!(snapshot_outside(&fx.root), root_before, "root changed");
+    assert_contained(&fx, &before, "limited");
+
+    // Control: inside `inbox` both doors work, and the partial lands there and nowhere else.
+    let res = raw_patch(&fx, "/inbox/a.bin", (0, 10), "", b"hello").await;
+    assert_eq!(res.status, 204, "{}", res.head);
+    let res = api_patch(&fx, ("/inbox/", "b.bin"), (0, 10), b"hello").await;
+    assert_eq!(res.status, 204, "{}", res.head);
+    let parts = parts_under(&fx.root, None);
+    assert_eq!(parts.len(), 2, "{parts:?}");
+    assert!(
+        parts
+            .iter()
+            .all(|p| p.parent() == Some(&fx.root.join("inbox"))),
+        "{parts:?}"
+    );
+}
+
+/// `--max-upload` and the declared length are enforced before the body is read, malformed or
+/// repeated headers are refused, and a body longer than `Upload-Length` never grows the partial.
+#[tokio::test]
+async fn resumable_upload_limits_hold_before_and_during_the_body() {
+    let fx = put_fixture(|c| c.max_upload = Some("1000".into())).await;
+    let api = "/__serv/api/fs/upload?path=/&name=huge.bin";
+    let api_head = format!("{}{WRITE_HDR}", auth_line());
+    let raw_head = auth_line();
+
+    // Over the limit: 413 before `100 Continue`, nothing stored. Exactly the limit is fine.
+    for length in ["1001", "1048576", "18446744073709551615"] {
+        let h = format!("Upload-Offset: 0\r\nUpload-Length: {length}\r\n");
+        for (target, auth) in [(api, &api_head), ("/huge.bin", &raw_head)] {
+            let res = head_only(&fx, "PATCH", target, &format!("{auth}{h}"), 5).await;
+            assert_eq!(res.status, 413, "{target} {length}: {}", res.head);
+            assert_eq!(error_code(&res), "too_large", "{target} {length}");
+            assert!(!res.head.contains("100 Continue"), "{target} {length}");
+        }
+    }
+    let res = api_patch(&fx, ("/", "huge.bin"), (0, 1000), b"hello").await;
+    assert_eq!(res.status, 204, "{}", res.head);
+    assert_eq!(offset_header(&res), Some(5));
+    let part = fx.root.join(part_of(Some(USER), "huge.bin", None));
+    assert_eq!(std::fs::read(&part).unwrap(), b"hello");
+
+    // A body that the declared length cannot hold is refused before it is read, and a wrong
+    // offset is a 409 that stores nothing.
+    for (target, auth) in [(api, &api_head), ("/huge.bin", &raw_head)] {
+        let h = format!("{auth}{}", up_hdrs(5, 10));
+        let res = head_only(&fx, "PATCH", target, &h, 20).await;
+        assert_eq!(res.status, 400, "{target}: {}", res.head);
+        assert!(!res.head.contains("100 Continue"), "{target}");
+        let h = format!("{auth}{}", up_hdrs(0, 10));
+        let res = head_only(&fx, "PATCH", target, &h, 5).await;
+        assert_eq!(res.status, 409, "{target}: {}", res.head);
+        assert_eq!(offset_header(&res), Some(5), "{target}");
+        let h = format!("{auth}{}", up_hdrs(11, 10));
+        let res = head_only(&fx, "PATCH", target, &h, 0).await;
+        assert_eq!(res.status, 400, "{target}: {}", res.head);
+        let h = format!("{auth}{}", up_hdrs(5, 3));
+        let res = head_only(&fx, "PATCH", target, &h, 0).await;
+        assert_eq!(res.status, 400, "{target}: {}", res.head);
+    }
+    assert_eq!(std::fs::read(&part).unwrap(), b"hello");
+
+    // Chunked, so the length is not declared: the bytes past `Upload-Length` are never written.
+    let h = host(&fx);
+    let chunk = |data: &[u8]| {
+        let mut v = format!("{:x}\r\n", data.len()).into_bytes();
+        v.extend_from_slice(data);
+        v.extend_from_slice(b"\r\n");
+        v
+    };
+    let mut req = format!(
+        "PATCH /chunked.bin HTTP/1.1\r\nHost: {h}\r\nConnection: close\r\n{}{}\
+         Transfer-Encoding: chunked\r\n\r\n",
+        auth_line(),
+        up_hdrs(0, 10)
+    )
+    .into_bytes();
+    req.extend(chunk(b"12345"));
+    req.extend(chunk(b"ABCDEFGHIJKLMNOPQRST"));
+    req.extend_from_slice(b"0\r\n\r\n");
+    let res = raw_bytes(&h, &req).await;
+    assert_eq!(res.status, 400, "{}", res.head);
+    let held =
+        std::fs::read(fx.root.join(part_of(Some(USER), "chunked.bin", None))).unwrap_or_default();
+    assert!(
+        b"12345ABCDEFGHIJKLMNOPQRST".starts_with(&held) && held.len() <= 10,
+        "the partial grew past Upload-Length: {held:?}"
+    );
+    assert!(!fx.root.join("chunked.bin").exists());
+
+    // Headers that are not plain numbers, repeated, or missing; ranges; bad tokens.
+    let door = |n: u8, extra: &str| -> (String, String) {
+        match n {
+            0 => (api.to_string(), format!("{api_head}{extra}")),
+            _ => ("/hdr.bin".to_string(), format!("{raw_head}{extra}")),
+        }
+    };
+    let mut bad: Vec<(String, String)> = Vec::new();
+    for v in [
+        "-1",
+        "+1",
+        "0x1",
+        "1 2",
+        "",
+        "1.0",
+        "99999999999999999999",
+        "1,2",
+        "abc",
+    ] {
+        bad.push((
+            format!("Upload-Offset {v:?}"),
+            format!("Upload-Offset: {v}\r\nUpload-Length: 10\r\n"),
+        ));
+        bad.push((
+            format!("Upload-Length {v:?}"),
+            format!("Upload-Offset: 0\r\nUpload-Length: {v}\r\n"),
+        ));
+    }
+    bad.push((
+        "repeated offset".into(),
+        "Upload-Offset: 0\r\nUpload-Offset: 0\r\nUpload-Length: 10\r\n".into(),
+    ));
+    bad.push((
+        "repeated length".into(),
+        "Upload-Offset: 0\r\nUpload-Length: 10\r\nUpload-Length: 10\r\n".into(),
+    ));
+    bad.push(("no offset".into(), "Upload-Length: 10\r\n".into()));
+    bad.push(("no length".into(), "Upload-Offset: 0\r\n".into()));
+    bad.push(("neither".into(), String::new()));
+    bad.push((
+        "Content-Range".into(),
+        format!("{}Content-Range: bytes 0-4/5\r\n", up_hdrs(0, 10)),
+    ));
+    for t in [
+        "../x",
+        "a/b",
+        "a b",
+        "",
+        "x".repeat(65).as_str(),
+        "é",
+        "a\\b",
+        "%2e%2e",
+        "a;b",
+        "*",
+    ] {
+        bad.push((
+            format!("token {t:?}"),
+            format!("{}Upload-Token: {t}\r\n", up_hdrs(0, 10)),
+        ));
+    }
+    bad.push((
+        "repeated token".into(),
+        format!("{}Upload-Token: a\r\nUpload-Token: b\r\n", up_hdrs(0, 10)),
+    ));
+    for (what, extra) in &bad {
+        for n in [0u8, 1] {
+            let (target, hdrs) = door(n, extra);
+            let res = head_only(&fx, "PATCH", &target, &hdrs, 5).await;
+            assert_eq!(res.status, 400, "PATCH {what} door {n}: {}", res.head);
+            assert!(!res.head.contains("100 Continue"), "PATCH {what} door {n}");
+        }
+        // `HEAD` and `DELETE` check the token too.
+        if what.contains("token") {
+            let hdrs = extra.replace(&up_hdrs(0, 10), "");
+            for method in ["HEAD", "DELETE"] {
+                let res = raw(&fx, method, api, &format!("{api_head}{hdrs}"), b"").await;
+                assert_eq!(res.status, 400, "{method} {what}: {}", res.head);
+            }
+            let res = raw(
+                &fx,
+                "HEAD",
+                "/hdr.bin?upload",
+                &format!("{raw_head}{hdrs}"),
+                b"",
+            )
+            .await;
+            assert_eq!(res.status, 400, "raw HEAD {what}: {}", res.head);
+        }
+    }
+    assert!(!fx.root.join("hdr.bin").exists());
+    assert_eq!(
+        parts_under(&fx.root, None).len(),
+        2,
+        "only the two earlier partials"
+    );
+}
+
+/// The sweeper removes expired regular `.serv-upload-*.part` files inside the root and nothing
+/// else: not a file elsewhere, not a link (nor what it points at), not a folder named like a
+/// partial, not a name that only looks similar, and not a link swapped in for a partial it knew.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_sweeper_removes_only_regular_partials_inside_the_root() {
+    use std::fs::File;
+    const PART: &str = ".serv-upload-0123456789abcdef0123456789abcdef.part";
+    const LINK: &str = ".serv-upload-fedcba9876543210fedcba9876543210.part";
+    fn age(p: &Path) {
+        File::options()
+            .write(true)
+            .open(p)
+            .and_then(|f| f.set_modified(std::time::SystemTime::now() - Duration::from_secs(7200)))
+            .expect("age a file");
+    }
+    // `fixture` starts the server before it builds its tree, so the files go in through the
+    // config hook: the sweeper's first scan sees them.
+    let fx = fixture(|c| {
+        c.write = true;
+        c.upload_expiry = Some("1s".into());
+        let outer = c.root.parent().expect("outer").to_path_buf();
+        let outside = outer.join("outside");
+        write(&outside.join(PART), b"outside partial");
+        write(&outside.join("victim.txt"), b"victim");
+        write(&outside.join("sub/deep").join(PART), b"outside deep");
+        let root = c.root.clone();
+        write(&root.join(PART), b"abandoned");
+        for f in [
+            "keep.txt",
+            ".serv-upload-aaaa.txt",
+            "serv-upload-aaaa.part",
+            ".serv-upload-.part.bak",
+        ] {
+            write(&root.join(f), b"keep");
+        }
+        write(&root.join(".serv-upload-dir.part/inner.txt"), b"inner");
+        write(&root.join("walked/deeper").join(PART), b"abandoned too");
+        for p in [
+            outside.join(PART),
+            outside.join("victim.txt"),
+            outside.join("sub/deep").join(PART),
+            root.join(PART),
+            root.join("keep.txt"),
+            root.join(".serv-upload-aaaa.txt"),
+            root.join("serv-upload-aaaa.part"),
+            root.join(".serv-upload-.part.bak"),
+            root.join(".serv-upload-dir.part/inner.txt"),
+            root.join("walked/deeper").join(PART),
+        ] {
+            age(&p);
+        }
+        symlink(&outside.join("victim.txt"), &root.join(LINK));
+        symlink(&outside, &root.join("lnk"));
+    })
+    .await;
+    let before = snapshot_outside(&fx.outer);
+
+    // A partial the server knows about, swapped for a link to a file outside before it expires.
+    let res = raw(
+        &fx,
+        "PATCH",
+        "/__serv/api/fs/upload?path=/&name=swap.bin",
+        &format!("{WRITE_HDR}{}", up_hdrs(0, 10)),
+        b"abc",
+    )
+    .await;
+    assert_eq!(res.status, 204, "{}", res.head);
+    let swapped = fx.root.join(part_of(None, "swap.bin", None));
+    std::fs::remove_file(&swapped).ok();
+    symlink(&fx.outer.join("outside/victim.txt"), &swapped);
+
+    // The abandoned partials go...
+    for _ in 0..160 {
+        if !fx.root.join(PART).exists() && !fx.root.join("walked/deeper").join(PART).exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!fx.root.join(PART).exists(), "the sweeper did not run");
+    assert!(!fx.root.join("walked/deeper").join(PART).exists());
+    // ...and a few more ticks change nothing else.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        snapshot_outside(&fx.outer),
+        before,
+        "the sweep changed the outside"
+    );
+    assert_eq!(
+        std::fs::read(fx.outer.join("outside").join(PART)).unwrap(),
+        b"outside partial"
+    );
+    assert_eq!(
+        std::fs::read(fx.outer.join("outside/sub/deep").join(PART)).unwrap(),
+        b"outside deep"
+    );
+    assert_eq!(
+        std::fs::read(fx.outer.join("outside/victim.txt")).unwrap(),
+        b"victim"
+    );
+    for f in [
+        "keep.txt",
+        ".serv-upload-aaaa.txt",
+        "serv-upload-aaaa.part",
+        ".serv-upload-.part.bak",
+    ] {
+        assert_eq!(std::fs::read(fx.root.join(f)).unwrap(), b"keep", "{f}");
+    }
+    assert_eq!(
+        std::fs::read(fx.root.join(".serv-upload-dir.part/inner.txt")).unwrap(),
+        b"inner"
+    );
+    for link in [LINK, "lnk"] {
+        assert!(
+            fx.root.join(link).symlink_metadata().unwrap().is_symlink(),
+            "{link}"
+        );
+    }
+    assert!(
+        swapped.symlink_metadata().unwrap().is_symlink(),
+        "the swapped link"
+    );
+}
+
+// ---------------------------------------------------------------------------------------
 // Ranges and malformed headers
 // ---------------------------------------------------------------------------------------
 

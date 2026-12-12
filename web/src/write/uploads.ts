@@ -6,6 +6,7 @@ import { encodePath, servUrl } from '../api/client';
 import type { Entry, OnConflict } from '../api/types';
 import { formatSize } from '../lib/format';
 import type { PickedFile } from './drop';
+import { resumableSender, xhrWire } from './resumable';
 
 export type UploadStatus = 'waiting' | 'uploading' | 'done' | 'failed' | 'canceled' | 'skipped' | 'conflict';
 export type Resolution = 'overwrite' | 'skip' | 'keep';
@@ -29,6 +30,12 @@ export interface UploadItem {
   onConflict: OnConflict;
   startedAt: number;
   entry?: Entry;
+  /** Names this upload's partial file on the server. Stays the same across Retry and Keep both. */
+  readonly token: string;
+  /** How many times the upload has started. Above 0, the next start asks the server what it holds. */
+  attempts: number;
+  /** True while the sender waits to retry or resumes after a dropped connection. */
+  resuming: boolean;
 }
 
 export interface SendRequest {
@@ -36,6 +43,10 @@ export interface SendRequest {
   name: string;
   onConflict: OnConflict;
   file: Blob;
+  /** The item's token, sent as `Upload-Token`. */
+  token?: string;
+  /** True when an earlier attempt may have left bytes on the server. */
+  resume?: boolean;
 }
 
 /** One request in flight. `status` -1 means aborted, 0 means a network error. */
@@ -44,7 +55,19 @@ export interface Transfer {
   done: Promise<{ status: number; body: string }>;
 }
 
-export type Sender = (req: SendRequest, onProgress: (loaded: number) => void) => Transfer;
+export type Sender = (
+  req: SendRequest,
+  onProgress: (loaded: number) => void,
+  /** `true` while the sender waits to retry or resumes, `false` once bytes flow again. */
+  onState?: (resuming: boolean) => void,
+) => Transfer;
+
+/** A random token that fits the server's `[A-Za-z0-9._-]{1,64}`, also where `crypto.randomUUID` is missing (plain http). */
+function newToken(): string {
+  const c = globalThis.crypto;
+  if (typeof c?.randomUUID === 'function') return c.randomUUID();
+  return Array.from({ length: 4 }, () => Math.random().toString(36).slice(2, 10).padEnd(8, '0')).join('');
+}
 
 /** The upload URL from docs/api.md: the folder is a path, the name a fully encoded value. */
 export function uploadUrl(dir: string, name: string, onConflict: OnConflict): string {
@@ -93,6 +116,12 @@ export interface QueueOptions {
   onDone?: (item: UploadItem) => void;
   /** After each failure, with the message shown on the item. */
   onError?: (item: UploadItem) => void;
+  /**
+   * Frees the partial an item left on the server: called, best effort, when an item that is not
+   * in flight is skipped or canceled. Defaults to the resumable sender's `DELETE`, and to nothing
+   * with a custom `send`.
+   */
+  discard?: (target: { dir: string; name: string; token: string }) => void | Promise<void>;
 }
 
 export interface QueueStats {
@@ -128,10 +157,22 @@ export class UploadQueue {
 
   constructor(private opts: QueueOptions = {}) {
     this.limit = opts.limit ?? 3;
-    this.send = opts.send ?? xhrSend;
+    this.send = opts.send ?? resumableSender();
     const [v, setV] = createSignal(0, { ownedWrite: true });
     this.version = v;
     this.setVersion = setV;
+  }
+
+  /** Asks the server to drop what an item that isn't in flight left behind. Never throws. */
+  private discard(item: UploadItem) {
+    if (item.attempts === 0) return;
+    const target = { dir: item.dir, name: item.name, token: item.token };
+    try {
+      const done = this.opts.discard ? this.opts.discard(target) : this.opts.send ? undefined : xhrWire.del(target);
+      void Promise.resolve(done).catch(() => undefined);
+    } catch {
+      // best effort: the server expires it anyway
+    }
   }
 
   private bump() {
@@ -174,6 +215,9 @@ export class UploadQueue {
       status: 'waiting',
       onConflict,
       startedAt: 0,
+      token: newToken(),
+      attempts: 0,
+      resuming: false,
     }));
     this.items.push(...added);
     this.pump();
@@ -194,11 +238,30 @@ export class UploadQueue {
     item.loaded = 0;
     item.error = undefined;
     item.startedAt = Date.now();
-    const t = this.send({ dir: item.dir, name: item.name, onConflict: item.onConflict, file: item.file }, (n) => {
-      if (item.status !== 'uploading') return;
-      item.loaded = Math.min(n, item.size);
-      this.bumpSoon();
-    });
+    item.resuming = false;
+    const resume = item.attempts > 0;
+    item.attempts++;
+    const req: SendRequest = {
+      dir: item.dir,
+      name: item.name,
+      onConflict: item.onConflict,
+      file: item.file,
+      token: item.token,
+      resume,
+    };
+    const t = this.send(
+      req,
+      (n) => {
+        if (item.status !== 'uploading') return;
+        item.loaded = Math.min(n, item.size);
+        this.bumpSoon();
+      },
+      (resuming) => {
+        if (item.status !== 'uploading' || item.resuming === resuming) return;
+        item.resuming = resuming;
+        this.bump();
+      },
+    );
     this.transfers.set(item.id, t);
     t.done.then(
       (r) => this.finish(item, t, r.status, r.body),
@@ -209,6 +272,7 @@ export class UploadQueue {
   private finish(item: UploadItem, t: Transfer, status: number, body: string) {
     if (this.transfers.get(item.id) !== t) return;
     this.transfers.delete(item.id);
+    item.resuming = false;
     if (item.status !== 'uploading') {
       // Canceled while in flight; its status is already set.
     } else if (status >= 200 && status < 300) {
@@ -261,6 +325,7 @@ export class UploadQueue {
   private apply(item: UploadItem, r: Resolution) {
     if (r === 'skip') {
       item.status = 'skipped';
+      this.discard(item);
       return;
     }
     item.onConflict = r === 'overwrite' ? 'overwrite' : 'rename';
@@ -282,13 +347,17 @@ export class UploadQueue {
 
   cancel(id: number) {
     const item = this.items.find((i) => i.id === id);
-    if (!item || !OPEN.has(item.status)) return;
+    // A failed item can be canceled too: it frees what it left on the server.
+    if (!item || !(OPEN.has(item.status) || item.status === 'failed')) return;
     item.status = 'canceled';
     item.loaded = 0;
+    item.resuming = false;
     const t = this.transfers.get(id);
     if (t) {
       this.transfers.delete(id);
       t.abort();
+    } else {
+      this.discard(item);
     }
     this.pump();
     this.bump();
@@ -297,8 +366,11 @@ export class UploadQueue {
   cancelAll() {
     for (const i of this.items) {
       if (!OPEN.has(i.status)) continue;
+      const inFlight = this.transfers.has(i.id);
       i.status = 'canceled';
       i.loaded = 0;
+      i.resuming = false;
+      if (!inFlight) this.discard(i);
     }
     const ts = [...this.transfers.values()];
     this.transfers.clear();
@@ -321,6 +393,7 @@ export class UploadQueue {
 
   /** Drops every finished item. Open ones stay. */
   clear() {
+    for (const i of this.items) if (i.status === 'failed') this.discard(i);
     this.items = this.items.filter((i) => OPEN.has(i.status));
     this.bump();
   }

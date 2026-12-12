@@ -143,7 +143,7 @@ when `can` holds any write operation. A folder outside the served folder, reache
 | `unauthorized`    | 401    | basic auth missing or wrong, or an anonymous caller lacks a permission and a user is defined |
 | `forbidden`       | 403    | the path is outside what serv may serve, the operation isn't allowed (`--allow-*`), the operation isn't allowed in that folder, the folder is pinned, or a rule refuses a caller who can't sign in or is signed in (`read is not allowed at <path>`) |
 | `not_found`       | 404    | nothing there                                   |
-| `conflict`        | 409, 412 | the target exists, or a folder isn't empty (409); an edit's target is a symlink, over 1 MiB, not UTF-8 or has a precompressed copy (409); an upload's or an edit's `If-Match`, `If-None-Match` or `If-Unmodified-Since` doesn't hold (412) |
+| `conflict`        | 409, 412 | the target exists, or a folder isn't empty (409); an edit's target is a symlink, over 1 MiB, not UTF-8 or has a precompressed copy (409); a resumable upload's `Upload-Offset` isn't what the server holds (409, with the real offset in an `Upload-Offset` header); an upload's or an edit's `If-Match`, `If-None-Match` or `If-Unmodified-Since` doesn't hold (412) |
 | `too_large`       | 413    | the upload exceeds `--max-upload`, an edit's text is over 1 MiB (or `--max-upload`), or a subtitle file is over 32 MiB |
 | `unsupported`     | 415    | an archive that is unreadable, encrypted, uses an unsupported compression method, or has more than 200,000 entries |
 | `write_disabled`  | 403    | a write route with no write operation on, or a failed write guard |
@@ -168,6 +168,9 @@ GET  /__serv/thumb?path=&size=128|256|512   image/jpeg or image/png; 404 = no th
 GET  /__serv/vtt?path=               text/vtt (converts .srt)
 GET  /__serv/download?path=&format=zip|tar|tar.gz   a folder as a streamed zip, tar or tar.gz
 PUT  /__serv/api/fs/upload?path=<dir>&name=<rel name>&onConflict=fail|overwrite|rename   raw body -> Entry
+PATCH  /__serv/api/fs/upload?path=<dir>&name=<rel name>&onConflict=...   resumable upload: Upload-Offset + Upload-Length -> 204 + Upload-Offset, or the Entry when complete
+HEAD   /__serv/api/fs/upload?path=<dir>&name=<rel name>   204 + Upload-Offset: the bytes held for this upload
+DELETE /__serv/api/fs/upload?path=<dir>&name=<rel name>   204: drops the unfinished upload
 PUT  /__serv/api/fs/edit?path=<dir>&name=<name>&onConflict=fail|overwrite   UTF-8 text body -> Entry
 POST /__serv/api/fs/mkdir   {path, name}         -> Entry
 POST /__serv/api/fs/rename  {path, newName}      -> Entry
@@ -178,7 +181,9 @@ GET  /__serv/livereload.js
 GET  /__serv/assets/*file    embedded UI assets
 OPTIONS|PROPFIND|GET|HEAD /dav, /dav/, /dav/<path>   read-only WebDAV, with --webdav (see below)
 GET|HEAD /<anything else>    raw files; ?view / ?browse -> UI; ?raw / ?simple -> plain folder listing; ?download -> attachment; ?hash -> SHA-256 hex
-PUT  /<path>                 upload to a file's own path, for curl -T: 201 + Location + ETag, or 204 when it replaces (see "PUT on a file's own path"); other methods are 405
+PUT  /<path>                 upload to a file's own path, for curl -T: 201 + Location + ETag, or 204 when it replaces (see "PUT on a file's own path")
+PATCH /<path>                resumable upload to a file's own path, same door as PUT (see "Resumable uploads"); other methods are 405
+HEAD /<path>?upload          where that upload stands: 204 + Upload-Offset, same door as PUT
 ```
 
 Any other path under `/__serv/` returns 404 `not_found`. A known route called with the wrong
@@ -301,8 +306,9 @@ method returns 405 with code `bad_request`.
   - **Large files.** The response is sent only after the whole file has been read, so a big file can take a while. If the client disconnects, hashing stops. Behind a reverse proxy, raise its read timeout; a proxy that gives up first never gets the digest.
 - Methods other than GET and HEAD get 405 `bad_request` with `Allow: GET, HEAD`. With `-P`,
   they go to the proxy when the path doesn't exist. `PUT` is the exception when
-  [the raw `PUT` door](#put-on-a-files-own-path) is on: it saves the file, and the `Allow` of the
-  other methods says `GET, HEAD, PUT`.
+  [the raw `PUT` door](#put-on-a-files-own-path) is on: it saves the file, `PATCH` resumes an
+  [upload](#resumable-uploads), and the `Allow` of the other methods says `GET, HEAD, PUT, PATCH`.
+  With the door on, `HEAD /<path>?upload` is the upload's offset, not the file's headers.
 - A path that resolves to nothing tries, in order: the `--spa` file (GET or HEAD that
   accepts HTML, last segment without an extension), the `-P` proxy (502 `bad_gateway` when
   unreachable), a root `404.html`, then a built-in 404: JSON when the client prefers it,
@@ -362,10 +368,14 @@ At startup, `--write` or any `--allow-*` flag, with or without a folder, on a no
     name that leaves the root, or points nowhere, still gives 403 in every mode.
   - **Concurrent uploads** of one name are safe. The name is chosen atomically when the temp file
     moves into place, so each upload gets its own file and none replaces another.
+  - **The temp file** is `.serv-upload-<id>.part` in the target folder. It is never listed or
+    served (see [Resumable uploads](#resumable-uploads)). If serv is killed mid-upload it stays, and
+    the next start removes it (whatever the rules grant) once it is older than `--upload-expiry`.
   - **Refused names.** A first segment of `__serv` (or `dav` with `--webdav`), in `path` or at the
     start of `name`, gives 403 `forbidden` (`that name is reserved for serv`), because those
     routes shadow the folder. A request with a `Content-Range` header gives 400 `bad_request`
     (`partial uploads are not supported`), because it would save a fragment as the whole file.
+    To send a file in pieces, use [`PATCH`](#resumable-uploads).
   - **`overwrite=1`** is the older spelling of `onConflict=overwrite`. When both are sent,
     `onConflict` wins and `overwrite` is ignored. Without `delete`, `overwrite` in either
     spelling is treated as `fail`, so an existing file gives 409.
@@ -534,7 +544,7 @@ rebinding to use: it is a 401 whatever the host.
 | Holds `upload` nowhere, or the folder or `mkdir` refuses | 403 | `forbidden` | |
 | Foreign or `null` `Origin`, or `Sec-Fetch-Site` that isn't `same-origin` or `none` | 403 | `write_disabled` | |
 | `..`, bad percent-encoding, a path ending in `/`, a bad `onConflict` | 400 | `bad_request` | |
-| `Content-Range` sent | 400 | `bad_request` | `partial uploads are not supported`: a range would save a fragment as the whole file, so `curl -C -` is refused. `upload` refuses it the same way |
+| `Content-Range` sent | 400 | `bad_request` | `partial uploads are not supported`: a range would save a fragment as the whole file, so `curl -C -` is refused. `upload` refuses it the same way. A file sent in pieces goes through [`PATCH`](#resumable-uploads) |
 | Over `--max-upload` | 413 | `too_large` | From `Content-Length` before the body, or while it streams |
 | A precondition fails | 412 | `conflict` | See [Preconditions](#preconditions) |
 | The first segment, once decoded, is `__serv` (or `dav` with `--webdav`) | 403 | `forbidden` | `that name is reserved for serv`. The router shadows those folders, so a file saved there could never be read back; `/%5F%5Fserv/x.txt` is the same name. `upload` refuses them in `path` and `name` the same way |
@@ -571,6 +581,118 @@ the next save.
   other gets the 412. `If-Match` is checked again just before the move, but a small window between
   that check and the move remains, so it is not a lock.
 
+#### Resumable uploads
+
+A large upload survives a dropped connection or a laptop that went to sleep. The client sends the
+file with `PATCH` and a byte offset. serv keeps what arrived in a hidden partial file, and the client
+asks where it stands and sends only the rest. The partial becomes the real file when every byte is
+there. It is a small scheme of its own, not tus: `Upload-Offset` and
+`Upload-Length` mean what they mean in tus and the IETF resumable-upload draft, but serv doesn't
+claim either protocol.
+
+**Two doors**, like `upload` and `PUT`:
+
+```
+PATCH  /__serv/api/fs/upload?path=<dir>&name=<rel name>&onConflict=fail|overwrite|rename   (X-Serv-Write: 1)
+HEAD   /__serv/api/fs/upload?path=<dir>&name=<rel name>                                     204, Upload-Offset  (X-Serv-Write: 1)
+DELETE /__serv/api/fs/upload?path=<dir>&name=<rel name>                                     204                 (X-Serv-Write: 1)
+PATCH  /<path>[?onConflict=fail|overwrite|rename]    the file's own path; onConflict defaults to overwrite, as PUT
+HEAD   /<path>?upload                                the file's own path; the bare key only, as ?hash
+```
+
+- **The API door** is what the web UI uses. It works wherever `upload` does, including anonymous
+  `--write` on localhost, and its `HEAD` and `DELETE` need the `X-Serv-Write: 1` header like `PATCH`.
+- **The raw door** is for curl. It exists exactly when [the raw `PUT` door](#put-on-a-files-own-path)
+  does, and follows its [guards](#put-on-a-files-own-path): a signed-in caller, no foreign `Origin` or
+  `Sec-Fetch-Site`, and no CORS headers, even with `--cors`. With the door off, `PATCH` is the usual
+  405 (`Allow: GET, HEAD`, or the `-P` proxy) and `?upload` is an ordinary query string, so `HEAD`
+  answers for the file itself. `?upload=1` is an ordinary query string with the door on too. The raw
+  door has no `DELETE`: its partials expire (see [Expiry](#expiry-and-cleanup)). `PATCH /dav/...`
+  stays 405.
+
+Everything not listed here is exactly as for `upload` (API door) and a raw `PUT` (raw door): `path`,
+`name`, `onConflict`, `overwrite` needing `delete`, `mkdir` for new folders, [folder limits](#folder-limits),
+[preconditions](#preconditions), `--upload-mode`, `--max-upload`, `--no-dotfiles`, `--hide` and the
+refused names. `PATCH`, `HEAD` and `DELETE` all need `upload`; there is no new permission.
+
+##### Headers
+
+Numbers are plain decimal bytes. A header is sent once: a repeated one is a 400.
+
+| Header | On | Meaning |
+| ------ | -- | ------- |
+| `Upload-Offset: <n>` | `PATCH`, required. Also a response header (see below) | Position in the file of the first byte of this body. |
+| `Upload-Length: <n>` | `PATCH`, required | The size of the whole file. The upload is complete when the server holds this many bytes. serv keeps no other metadata about the upload. |
+| `Upload-Token: <token>` | `PATCH`, `HEAD`, `DELETE`, optional | `[A-Za-z0-9._-]{1,64}`, anything else is a 400. It names one upload among several of the same file by the same caller. |
+
+The partial belongs to the caller (anonymous, or one user), the folder, the final name and the token.
+Two users never share a partial. Without a token, one caller has one partial per name, so a second
+tab, or yesterday's abandoned upload of the same name, would be spliced onto it: send a random token
+for each upload (the web UI does), or leave it out only when one upload at a time is certain. A script that resumes by itself should derive the token from the file, for example its size and modification time (`stat -c %s-%Y big.iso`), so a changed file never continues the old bytes.
+
+##### `PATCH` answers
+
+| Case | Status | Headers | Body |
+| ---- | ------ | ------- | ---- |
+| Bytes stored, file not complete | 204 | `Upload-Offset: <held>`, `Cache-Control: no-store` | none |
+| Complete, API door | 200 | `Upload-Offset: <total>`, `ETag` | the [Entry](#entry) |
+| Complete, raw door, new file | 201 | `Upload-Offset: <total>`, `Location`, `ETag` | the Entry |
+| Complete, raw door, file replaced | 204 | `Upload-Offset: <total>`, `ETag` | none |
+| `Upload-Offset` is not what the server holds | 409 `conflict` | `Upload-Offset: <held>` | `the upload is at byte <held>`. Answered before the body is read, or when another request moved the offset while this body arrived. A nonzero offset into a folder that doesn't exist yet is this 409 with `Upload-Offset: 0`, and creates no folder |
+| The name is taken, the folder has the name, or there are too many copies | 409 `conflict` | no `Upload-Offset` | As `upload`. Answered before the body is read, and again at completion when the name was taken meanwhile. The partial stays |
+| A precondition fails | 412 `conflict` | | As `upload`. Checked on every `PATCH` and again at completion |
+| `Upload-Offset` or `Upload-Length` missing, repeated or not a number (a sign or any other non-digit counts), a bad `Upload-Token`, `Upload-Offset` past `Upload-Length`, a body longer than `Upload-Length` allows, or a `Content-Range` | 400 `bad_request` | | A `Content-Length` that is too long is refused before the body is read. Without one, the first byte past `Upload-Length` is refused and never written |
+| `Upload-Length` over `--max-upload` | 413 `too_large` | | Before the body is read. It is the whole file's size that counts, not this body's |
+| Guards, permissions, the path, a reserved or hidden name | 401, 403 or 404 | | As `upload` and a raw `PUT`, before the body is read |
+| The connection drops mid-body | none | | The bytes that arrived stay in the partial |
+
+A client tells "stored" from "complete" by `Upload-Offset == Upload-Length`: on the raw door both can
+be 204, and only the complete one has an `ETag`.
+
+- **Compare and append.** A chunk is stored only when `Upload-Offset` is the number of bytes held, checked and written under one lock per partial. A dead connection can leave a handler running for a while; when it and the client's retry both write, one wins and the other gets the 409 with the real offset and carries on from it.
+- **Chunks.** Any number of sequential `PATCH`es work. Each starts where the last ended, and the one that reaches `Upload-Length` completes the file. A client can also send the rest in a single `PATCH`.
+- **An empty body is allowed.** At the right offset it stores nothing. At `Upload-Offset == Upload-Length` it completes the file, which is how a zero-byte file is uploaded (`Upload-Length: 0`, `Upload-Offset: 0`) and how a client retries a completion that failed with a 409 or 412, with another `onConflict` and without sending the bytes again.
+- **Completion** is the code of `upload`: the folder rules, `onConflict`, the preconditions and `--upload-mode` are checked again, and the partial is moved into place in one step, on the same filesystem. With `--upload-mode` the partial is created private (0600) and gets the mode before it moves.
+- **A lost answer.** When the last `PATCH` of an upload that sent a token is answered but the answer never arrives, `HEAD` says `Upload-Offset: <total>` and an empty `PATCH` at that offset gets the same answer again, for 10 minutes (the last 1024 such uploads are kept). Without a token nothing is remembered, so a new upload of that name is a new upload.
+
+##### `HEAD` and `DELETE`
+
+- **`HEAD`** answers 204 with `Upload-Offset: <held>` and `Cache-Control: no-store`: the bytes the server holds for this caller, name and token, or 0 when there is none, including when the target folder doesn't exist yet. It runs the guards and the folder checks of `upload`, but not the conflict checks, and it creates nothing, so a taken name still answers with the partial's offset.
+- **`DELETE`** (API door only) answers 204 whether or not a partial existed. It removes only that caller's partial for that name and token, and never a finished file. The web UI sends it when an upload is canceled.
+
+##### Client flow
+
+1. `PATCH` from offset 0, or `HEAD` first when resuming.
+2. On a network error: wait, `HEAD`, then `PATCH` the rest from the `Upload-Offset` it gave.
+3. On a 409 with `Upload-Offset`: continue from that offset.
+4. Done when an answer's `Upload-Offset` equals `Upload-Length`.
+
+With curl on the raw door (`-T -` streams the rest of the file from standard input):
+
+```sh
+size=$(stat -c %s big.iso)
+tok="$(stat -c %s-%Y big.iso)"   # size and mtime: another version of the file gets another upload
+off=$(curl -u me -sI -H "Upload-Token: $tok" 'http://192.168.1.20:8080/inbox/big.iso?upload' | awk 'tolower($1)=="upload-offset:"{print $2+0}')
+tail -c +$((off + 1)) big.iso | curl -u me -X PATCH -T - \
+  -H "Upload-Token: $tok" -H "Upload-Offset: $off" -H "Upload-Length: $size" http://192.168.1.20:8080/inbox/big.iso
+```
+
+Run it again after an interruption and it continues. The web UI does this on its own: it sends the rest
+of the file in one `PATCH` with a random token per queued file, starts each retry with a `HEAD`,
+retries a network error, 408, 429, 502, 503 and 504 after 1, 2, 4, 8, 15 and then 30 seconds (the
+`online` event cuts the wait short and drops the request in flight), counts a request that gets no answer as a
+network error (30 seconds for a `HEAD`, 5 minutes once the last byte of a `PATCH` is sent, or 30 seconds without
+progress while sending), re-syncs on a 409 with an `Upload-Offset` (a 409 that keeps repeating with no progress
+is shown as a failure, never as a name conflict), frees the partial with a `DELETE` on Cancel and on Skip, and
+gives up after 10 failures in a row with no progress. The row shows `Resuming…` meanwhile. The token lives with the queue item, so Retry and the
+Overwrite, Skip and Keep both choices continue the same upload, but a page reload starts again.
+
+##### Expiry and cleanup
+
+- **Where it lives.** The partial is `<target folder>/.serv-upload-<32 hex>.part`, next to where the file will land. It is never listed, served, searched, counted in a size, archived, sent in a [WebDAV](#webdav) listing or reported by live reload, whatever `hidden=1`, `--no-dotfiles` and `--hide` say. A request for its URL is a 404, and an `upload`, `mkdir` or `rename` to a name of that shape is a 403. A symlink with that name is never followed.
+- **Expiry.** `--upload-expiry <DURATION>` (`SERV_UPLOAD_EXPIRY`, config key `upload-expiry`) says how long an unfinished upload is kept. The default is `24h`. A duration is a whole number with an optional `s`, `m`, `h` or `d` (a bare number is seconds); `0` and `1.5h` are refused at startup. A partial is removed when it was last written that long ago, so every chunk starts the time again.
+- **The sweeper** runs when the root is a folder. At start it walks the root once, without following links and looking at no more than 1,000,000 entries, registers every leftover `.serv-upload-*.part` (that includes the temp file of a one-shot upload that a killed serv left behind) and removes the expired ones, whatever the rules grant; an error, such as a read-only mount, is ignored. When some rule grants `upload`, it then checks the registered ones every quarter of the expiry (at least every 250 ms, at most every 60 s), skips one that is being written, and removes only regular files. A partial created while serv runs is registered as it is created.
+
 #### Folder limits
 
 `--allow-upload=inbox` and the four other switches with a folder give each folder its own set of
@@ -587,7 +709,7 @@ What each route needs:
 
 | Route | Operation, in which folder | Also |
 | ----- | -------------------------- | ---- |
-| `upload` | `upload` in the target folder: `path` plus the folders in `name` | `mkdir` in the parent of each new folder. `onConflict=overwrite` acts as `fail` unless `delete` holds in the target folder. `rename` needs nothing more. All of it is checked before the body is read |
+| `upload` (`PUT`, and `PATCH`, `HEAD` and `DELETE` of a [resumable upload](#resumable-uploads)) | `upload` in the target folder: `path` plus the folders in `name` | `mkdir` in the parent of each new folder. `onConflict=overwrite` acts as `fail` unless `delete` holds in the target folder. `rename` needs nothing more. All of it is checked before the body is read |
 | `edit` | `edit` in the target folder: `path` | Nothing else: no `upload`, `delete` or `mkdir`. Checked after the body is read, which is capped at 1 MiB. Only the caller's right to `edit` somewhere (guard 2) is checked before it |
 | `mkdir` | `mkdir` in the folder `path` | |
 | `rename` | `rename` in the folder that holds the entry | The pinned check below |

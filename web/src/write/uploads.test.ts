@@ -8,15 +8,17 @@ function manualSender() {
   const calls: {
     req: SendRequest;
     progress: (n: number) => void;
+    state: (resuming: boolean) => void;
     reply: (status: number, body?: unknown) => void;
     aborted: boolean;
   }[] = [];
-  const send = vi.fn((req: SendRequest, progress: (n: number) => void): Transfer => {
+  const send = vi.fn((req: SendRequest, progress: (n: number) => void, state = (_r: boolean) => {}): Transfer => {
     let ok!: (r: { status: number; body: string }) => void;
     const done = new Promise<{ status: number; body: string }>((r) => (ok = r));
     const call = {
       req,
       progress,
+      state,
       aborted: false,
       reply: (status: number, body: unknown = {}) =>
         ok({ status, body: typeof body === 'string' ? body : JSON.stringify(body) }),
@@ -175,6 +177,48 @@ describe('UploadQueue conflicts', () => {
     calls[1].reply(200);
     await tick();
     expect(q.items[0].status).toBe('done');
+  });
+
+  it('Skip, and cancelling a failed item, free the partial on the server', async () => {
+    const discard = vi.fn();
+    const { send, calls } = manualSender();
+    const q = new UploadQueue({ send, discard });
+    q.add(pick('photo.jpg', 'b.txt'), '/d/');
+    calls[0].reply(409, { error: 'conflict', message: 'exists' });
+    calls[1].reply(500, { message: 'boom' });
+    await tick();
+    expect(discard).not.toHaveBeenCalled();
+    q.resolve(q.items[0].id, 'skip');
+    expect(discard).toHaveBeenCalledTimes(1);
+    expect(discard).toHaveBeenLastCalledWith({ dir: '/d/', name: 'photo.jpg', token: q.items[0].token });
+    expect(q.items[1].status).toBe('failed');
+    q.cancel(q.items[1].id);
+    expect(q.items[1].status).toBe('canceled');
+    expect(discard).toHaveBeenLastCalledWith({ dir: '/d/', name: 'b.txt', token: q.items[1].token });
+  });
+
+  it('cancelling an item in conflict, and a queue-wide cancel, free the partial too', async () => {
+    const discard = vi.fn();
+    const { send, calls } = manualSender();
+    const q = new UploadQueue({ send, discard });
+    q.add(pick('a', 'b'), '/d/');
+    calls[0].reply(409, { error: 'conflict', message: 'exists' });
+    await tick();
+    expect(q.items[0].status).toBe('conflict');
+    q.cancelAll();
+    // `a` waited on an answer; `b` was in flight, and the sender deletes its own partial.
+    expect(discard).toHaveBeenCalledTimes(1);
+    expect(discard.mock.calls[0][0]).toMatchObject({ name: 'a' });
+    expect(calls[1].aborted).toBe(true);
+  });
+
+  it('never frees anything for an item that never started', () => {
+    const discard = vi.fn();
+    const { send } = manualSender();
+    const q = new UploadQueue({ send, limit: 1, discard });
+    q.add(pick('a', 'b'), '/d/');
+    q.cancel(q.items[1].id);
+    expect(discard).not.toHaveBeenCalled();
   });
 
   it('Skip drops the file', async () => {
@@ -422,5 +466,86 @@ describe('xhrSend', () => {
     } finally {
       setPrefixForTest(null);
     }
+  });
+});
+
+describe('UploadQueue resumable requests', () => {
+  it('gives each item its own token and sends resume only after the first start', async () => {
+    const { send, calls } = manualSender();
+    const q = new UploadQueue({ send });
+    q.add(pick('a.txt', 'b.txt'), '/');
+    const [a, b] = q.items;
+    expect(a.token).toMatch(/^[A-Za-z0-9._-]{1,64}$/);
+    expect(b.token).not.toBe(a.token);
+    expect(calls[0].req.token).toBe(a.token);
+    expect(calls[0].req.resume).toBe(false);
+    calls[0].reply(0);
+    await tick();
+    expect(a.attempts).toBe(1);
+    q.retry(a.id);
+    expect(calls[2].req.token).toBe(a.token);
+    expect(calls[2].req.resume).toBe(true);
+    expect(a.attempts).toBe(2);
+  });
+
+  it('keeps the token across a conflict answer', async () => {
+    const { send, calls } = manualSender();
+    const q = new UploadQueue({ send });
+    q.add(pick('a.txt'), '/');
+    const token = q.items[0].token;
+    calls[0].reply(409);
+    await tick();
+    q.resolve(q.items[0].id, 'overwrite');
+    expect(calls[1].req).toMatchObject({ token, resume: true, onConflict: 'overwrite' });
+  });
+
+  it('falls back to a valid token without crypto.randomUUID', () => {
+    vi.stubGlobal('crypto', {});
+    try {
+      const q = new UploadQueue({ send: manualSender().send });
+      q.add(pick('a.txt'), '/');
+      expect(q.items[0].token).toMatch(/^[A-Za-z0-9._-]{1,64}$/);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('follows the sender onState into item.resuming', async () => {
+    const { send, calls } = manualSender();
+    const q = new UploadQueue({ send });
+    q.add(pick('a.txt'), '/');
+    calls[0].state(true);
+    expect(q.items[0].resuming).toBe(true);
+    calls[0].state(false);
+    expect(q.items[0].resuming).toBe(false);
+  });
+
+  it('clears resuming on finish, cancel and cancel all', async () => {
+    const { send, calls } = manualSender();
+    const q = new UploadQueue({ send });
+    q.add(pick('a.txt', 'b.txt', 'c.txt'), '/');
+    calls.forEach((c) => c.state(true));
+    expect(q.items.every((i) => i.resuming)).toBe(true);
+    calls[0].reply(200, { name: 'a.txt' });
+    await tick();
+    expect(q.items[0].resuming).toBe(false);
+    q.cancel(q.items[1].id);
+    expect(q.items[1].resuming).toBe(false);
+    q.cancelAll();
+    expect(q.items[2].resuming).toBe(false);
+    // A late state report from a canceled transfer changes nothing.
+    calls[2].state(true);
+    expect(q.items[2].resuming).toBe(false);
+  });
+
+  it('starts a retry with resuming off', async () => {
+    const { send, calls } = manualSender();
+    const q = new UploadQueue({ send });
+    q.add(pick('a.txt'), '/');
+    calls[0].state(true);
+    calls[0].reply(500);
+    await tick();
+    q.retry(q.items[0].id);
+    expect(q.items[0].resuming).toBe(false);
   });
 });

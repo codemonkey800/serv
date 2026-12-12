@@ -128,7 +128,13 @@ pub fn apply(router: Router, s: &AppState) -> Router {
                 let path = req.uri().path();
                 if path.starts_with(FS_PREFIX)
                     || (webdav && crate::dav::is_dav_path(path))
-                    || cors_skips_raw_put(raw_put, req.method(), req.headers(), path)
+                    || cors_skips_raw_put(
+                        raw_put,
+                        req.method(),
+                        req.headers(),
+                        path,
+                        req.uri().query(),
+                    )
                 {
                     return next.run(req).await;
                 }
@@ -187,19 +193,30 @@ pub fn apply(router: Router, s: &AppState) -> Router {
     router
 }
 
-/// Whether the CORS layer steps aside for a raw `PUT` (a write on a file's own path) or its
-/// preflight: an `OPTIONS` that asks about `PUT`. serv never approves a preflight for a write
-/// and never marks a write's response as readable from another origin. Only when `raw_put` is
-/// on; `/__serv/` paths are the API's, handled by their own skip.
-fn cors_skips_raw_put(raw_put: bool, method: &Method, headers: &HeaderMap, path: &str) -> bool {
+/// Whether the CORS layer steps aside for a raw `PUT` or `PATCH` (a write on a file's own path),
+/// a raw `HEAD /<path>?upload` (where an upload stands) or a preflight: an `OPTIONS` that asks
+/// about `PUT` or `PATCH`. serv never approves a preflight for a write and never marks a
+/// write's response as readable from another origin. Only when `raw_put` is on; `/__serv/` paths
+/// are the API's, handled by their own skip.
+fn cors_skips_raw_put(
+    raw_put: bool,
+    method: &Method,
+    headers: &HeaderMap,
+    path: &str,
+    query: Option<&str>,
+) -> bool {
     if !raw_put || path.starts_with("/__serv/") {
         return false;
     }
     match *method {
-        Method::PUT => true,
+        Method::PUT | Method::PATCH => true,
+        Method::HEAD => crate::files::asks_upload_state(query),
         Method::OPTIONS => headers
             .get(header::ACCESS_CONTROL_REQUEST_METHOD)
-            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"PUT")),
+            .is_some_and(|v| {
+                v.as_bytes().eq_ignore_ascii_case(b"PUT")
+                    || v.as_bytes().eq_ignore_ascii_case(b"PATCH")
+            }),
         _ => false,
     }
 }
@@ -334,18 +351,107 @@ mod tests {
             header::HeaderValue::from_static("put"),
         );
         let none = HeaderMap::new();
-        assert!(cors_skips_raw_put(true, &Method::PUT, &none, "/a.txt"));
+        assert!(cors_skips_raw_put(
+            true,
+            &Method::PUT,
+            &none,
+            "/a.txt",
+            None
+        ));
         assert!(cors_skips_raw_put(
             true,
             &Method::OPTIONS,
             &preflight,
-            "/a.txt"
+            "/a.txt",
+            None
         ));
         // Off, or not a write, or the API's own prefix: the layer decides as before.
-        assert!(!cors_skips_raw_put(false, &Method::PUT, &none, "/a.txt"));
-        assert!(!cors_skips_raw_put(true, &Method::OPTIONS, &none, "/a.txt"));
-        assert!(!cors_skips_raw_put(true, &Method::GET, &none, "/a.txt"));
-        assert!(!cors_skips_raw_put(true, &Method::PUT, &none, "/__serv/x"));
+        assert!(cors_skips_raw_put(
+            true,
+            &Method::PATCH,
+            &none,
+            "/a.txt",
+            None
+        ));
+        let mut patch_pre = HeaderMap::new();
+        patch_pre.insert(
+            header::ACCESS_CONTROL_REQUEST_METHOD,
+            header::HeaderValue::from_static("PATCH"),
+        );
+        assert!(cors_skips_raw_put(
+            true,
+            &Method::OPTIONS,
+            &patch_pre,
+            "/a.txt",
+            None
+        ));
+        assert!(!cors_skips_raw_put(
+            false,
+            &Method::PATCH,
+            &none,
+            "/a.txt",
+            None
+        ));
+        assert!(!cors_skips_raw_put(
+            true,
+            &Method::PATCH,
+            &none,
+            "/__serv/api/fs/upload",
+            None
+        ));
+        assert!(!cors_skips_raw_put(
+            false,
+            &Method::PUT,
+            &none,
+            "/a.txt",
+            None
+        ));
+        assert!(!cors_skips_raw_put(
+            true,
+            &Method::OPTIONS,
+            &none,
+            "/a.txt",
+            None
+        ));
+        assert!(!cors_skips_raw_put(
+            true,
+            &Method::GET,
+            &none,
+            "/a.txt",
+            None
+        ));
+        // `HEAD /<path>?upload` is the upload's, not the file's: the bare key only.
+        let up = Some("upload");
+        assert!(cors_skips_raw_put(true, &Method::HEAD, &none, "/a.txt", up));
+        assert!(!cors_skips_raw_put(
+            false,
+            &Method::HEAD,
+            &none,
+            "/a.txt",
+            up
+        ));
+        assert!(!cors_skips_raw_put(
+            true,
+            &Method::HEAD,
+            &none,
+            "/a.txt",
+            None
+        ));
+        assert!(!cors_skips_raw_put(
+            true,
+            &Method::HEAD,
+            &none,
+            "/a.txt",
+            Some("upload=1")
+        ));
+        assert!(!cors_skips_raw_put(true, &Method::GET, &none, "/a.txt", up));
+        assert!(!cors_skips_raw_put(
+            true,
+            &Method::PUT,
+            &none,
+            "/__serv/x",
+            None
+        ));
         let mut get_pre = HeaderMap::new();
         get_pre.insert(
             header::ACCESS_CONTROL_REQUEST_METHOD,
@@ -355,7 +461,8 @@ mod tests {
             true,
             &Method::OPTIONS,
             &get_pre,
-            "/a.txt"
+            "/a.txt",
+            None
         ));
     }
 }

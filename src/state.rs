@@ -17,6 +17,7 @@ use crate::names::NameFilter;
 use crate::safe_path::{ResolveOpts, Root};
 use crate::search::Search;
 use crate::thumbs::Thumbs;
+use crate::write::Partials;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -43,6 +44,8 @@ pub struct AppState {
     pub users: Arc<Users>,
     /// Who may do what, built from the write flags.
     pub access: Arc<Access>,
+    /// The partial files of resumable uploads, and their write locks.
+    pub partials: Arc<Partials>,
 }
 
 impl AppState {
@@ -69,6 +72,7 @@ impl AppState {
             zip: Arc::new(ZipCache::new(&config)),
             hashes: Arc::new(Hashes::new()),
             reload: Arc::new(Reload::new(&config, names.clone())),
+            partials: Arc::new(Partials::default()),
             config: Arc::new(config),
         })
     }

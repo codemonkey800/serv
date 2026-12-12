@@ -537,6 +537,40 @@ describe('uploads', () => {
     expect(panel).toHaveTextContent('Uploaded 1 of 4');
   });
 
+  it('marks a resuming row with its text and data-resuming, and returns to normal after', async () => {
+    let state!: (resuming: boolean) => void;
+    const calls: { reply: (s: number, b?: unknown) => void }[] = [];
+    const send = vi.fn((_req: SendRequest, onProgress: (n: number) => void, onState?: (r: boolean) => void): Transfer => {
+      state = onState!;
+      let ok!: (r: { status: number; body: string }) => void;
+      const done = new Promise<{ status: number; body: string }>((r) => (ok = r));
+      calls.push({ reply: (s, b = {}) => ok({ status: s, body: JSON.stringify(b) }) });
+      onProgress(512);
+      return { abort: () => ok({ status: -1, body: '' }), done };
+    });
+    const { container } = await mount(files(), {}, send as unknown as ReturnType<typeof sender>['send']);
+    const input = container.querySelector('[data-upload-input]') as HTMLInputElement;
+    Object.defineProperty(input, 'files', { value: [new File(['x'.repeat(2048)], 'big.bin')], configurable: true });
+    fireEvent.change(input);
+    flush();
+    const panel = screen.getByRole('region', { name: 'Uploads' });
+    const row = () => panel.querySelector('[data-status=uploading]') as HTMLElement;
+    expect(row()).not.toHaveAttribute('data-resuming');
+    expect(row().querySelector('.qs')).not.toHaveTextContent('Resuming');
+
+    state(true);
+    flush();
+    expect(row()).toHaveAttribute('data-resuming');
+    expect(row().querySelector('.qs')).toHaveTextContent('512 B of 2.0 KB · Resuming…');
+    expect(row().querySelector('.qs')).not.toHaveTextContent('left');
+    expect(screen.getByRole('button', { name: 'Cancel upload of big.bin' })).toBeInTheDocument();
+
+    state(false);
+    flush();
+    expect(row()).not.toHaveAttribute('data-resuming');
+    expect(row().querySelector('.qs')).not.toHaveTextContent('Resuming');
+  });
+
   async function conflict(can?: Op[]) {
     const { send, calls } = sender();
     const r = await mount(files(), { can }, send);

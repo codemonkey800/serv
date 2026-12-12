@@ -30,6 +30,7 @@
 .q-i .qn{font-size:var(--fs-sm);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .q-i .qs{font:var(--fw-regular) var(--fs-xs) var(--font-mono);color:var(--c-text-3);grid-column:2;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .q-i .bar{grid-column:2/4;margin-top:4px}
+.q-i[data-resuming] .bar i{background:var(--c-text-3)}
 .q-i.err .qs{color:var(--c-danger);white-space:normal}
 .q-i .st{grid-row:1/3;grid-column:3;display:flex;align-items:center}
 .q-i .st .ibtn{width:26px;height:26px}

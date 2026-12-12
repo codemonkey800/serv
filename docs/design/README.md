@@ -12,6 +12,7 @@
 - The new file dialog has no mockup. It is the new paste frame (`.dlg` at 640 px, multi-line field above the name field) with a required name field and optional text. Its header button sits between New folder and New paste, and the touch upload menu gains a New file row. The sprite gains `i-file-plus` (Lucide `file-plus`).
 - The drop target of a drag-to-move has no mockup. A folder row or tile under a dragged entry takes the upload drop overlay's look at row size: a 2px dashed `--c-accent` outline, offset inward, over `--c-accent-soft`.
 - A custom title (`--title`) has no mockup. It replaces the `serv` wordmark next to the mark, in the same type, cut with an ellipsis at 28ch. At mobile width it is hidden, like the wordmark.
+- A resuming upload has no mockup. A row whose upload is waiting to retry or picking up from the server's offset keeps its place in the queue. Its status line reads `<loaded> of <size> · Resuming…` in the usual muted mono text (no time left), and its bar turns `--c-text-3` instead of `--c-accent`. Cancel stays on the row.
 
 Both files are static and script-free (no `<script>`, no `on*=` handlers), so they render in the review tool's sandboxed iframe. Light and dark sit side by side in `[data-theme]` containers.
 

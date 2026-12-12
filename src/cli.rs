@@ -277,6 +277,10 @@ pub struct Cli {
     #[arg(long, value_name = "OCTAL", env = "SERV_UPLOAD_MODE", value_parser = UploadMode::parse)]
     pub upload_mode: Option<UploadMode>,
 
+    /// How long an unfinished upload is kept for resuming, like 30m, 24h or 7d. Default 24h.
+    #[arg(long, value_name = "DURATION", env = "SERV_UPLOAD_EXPIRY")]
+    pub upload_expiry: Option<String>,
+
     /// Serve symlinks that point outside the root.
     #[arg(long, env = "SERV_FOLLOW_EXTERNAL_SYMLINKS")]
     pub follow_external_symlinks: bool,

@@ -73,6 +73,9 @@ struct Flags {
     hidden: bool,
     /// Only the bare key: `?hash=1` is an ordinary query string, such as a cache-buster.
     hash: bool,
+    /// `?upload`, bare key only: on a `HEAD` with the raw write door on, where a resumable
+    /// upload of this file stands.
+    upload: bool,
     /// `?raw` (HTML) or `?simple` (text), bare key only, like `hash`: a plain listing of the
     /// folder. `?simple` wins when both are given.
     plain: Option<plain::Plain>,
@@ -90,6 +93,7 @@ impl Flags {
                 "download" => f.download = true,
                 "hidden" => f.hidden = v == "1",
                 "hash" if !pair.contains('=') => f.hash = true,
+                "upload" if !pair.contains('=') => f.upload = true,
                 "raw" if !pair.contains('=') && f.plain != Some(plain::Plain::Text) => {
                     f.plain = Some(plain::Plain::Html);
                 }
@@ -114,12 +118,24 @@ struct Ctx {
     caller: Caller,
 }
 
+/// Whether the query has the bare `upload` key, which turns a raw `HEAD` into the upload's own
+/// (`HEAD /<path>?upload`).
+pub fn asks_upload_state(query: Option<&str>) -> bool {
+    Flags::parse(query).upload
+}
+
 pub async fn handle(State(s): State<AppState>, req: Request) -> Response {
     let method = req.method().clone();
     let asker = Asker::of(&req);
     let raw_put = crate::api::fs::raw_put_on(&s);
     if method == Method::PUT && raw_put {
         return crate::api::fs::put(&s, req).await;
+    }
+    if raw_put && method == Method::PATCH {
+        return crate::api::fs::resume::raw_patch(&s, req).await;
+    }
+    if raw_put && method == Method::HEAD && asks_upload_state(req.uri().query()) {
+        return crate::api::fs::resume::raw_head(&s, req).await;
     }
     if method != Method::GET && method != Method::HEAD {
         // With `-P`, other methods on a missing path go to the proxy. Existing files never do,
@@ -139,7 +155,7 @@ pub async fn handle(State(s): State<AppState>, req: Request) -> Response {
             "method not allowed",
         );
         let allow = if raw_put {
-            "GET, HEAD, PUT"
+            "GET, HEAD, PUT, PATCH"
         } else {
             "GET, HEAD"
         };

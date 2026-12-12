@@ -25,10 +25,12 @@ use crate::safe_path::{self, PathError, ResolveOpts, Resolved, Root};
 
 mod mode;
 mod mv;
+pub mod partial;
 pub mod precond;
 
 pub use mode::{ModeError, UploadMode};
 pub use mv::move_entry;
+pub use partial::{AppendError, Partials, Writer};
 pub use precond::{Current, Preconditions};
 
 /// Why a write failed. [`crate::api::fs`] maps each variant to the JSON error shape.
@@ -208,6 +210,9 @@ impl Ctx {
     fn check_new_name(&self, rel_name: &str) -> WriteResult<()> {
         for seg in rel_name.split('/') {
             match self.names.why(seg) {
+                Some(Excluded::Reserved) => {
+                    return Err(WriteError::Forbidden("that name is reserved for serv"));
+                }
                 Some(Excluded::Dotfile) => {
                     return Err(WriteError::Forbidden("dotfiles are disabled"));
                 }
@@ -771,7 +776,7 @@ fn place_numbered(part: &Path, dir: &Path, name: &str, max: u32) -> WriteResult<
 }
 
 /// What [`finish_upload`] placed.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Placed {
     /// The new file, under its final name (which differs from the asked one after `Rename`).
     pub entry: Entry,

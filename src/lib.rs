@@ -145,6 +145,16 @@ pub async fn serve_all<L: Into<Listener>>(listeners: Vec<L>, mut config: Config)
         None
     };
     let state = AppState::new(config, local_addr)?;
+    // Leftover partials of an earlier run go whatever the rules say; the periodic sweep, for
+    // partials made while serv runs, only matters where some rule grants `upload`.
+    let sweeper = state.root.file.is_none().then(|| {
+        tokio::spawn(write::partial::run_sweeper(
+            state.partials.clone(),
+            state.root.canon.clone(),
+            state.config.upload_expiry(),
+            state.access.any_upload(),
+        ))
+    });
     let app = app(state);
     let servers = listeners.into_iter().map(|listener| {
         let app = app.clone();
@@ -163,7 +173,11 @@ pub async fn serve_all<L: Into<Listener>>(listeners: Vec<L>, mut config: Config)
             }
         }
     });
-    futures_util::future::try_join_all(servers).await?;
+    let served = futures_util::future::try_join_all(servers).await;
+    if let Some(sweeper) = sweeper {
+        sweeper.abort();
+    }
+    served?;
     Ok(())
 }
 

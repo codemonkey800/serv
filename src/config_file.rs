@@ -135,6 +135,7 @@ keys! {
     unsafe_open_write: bool,
     max_upload: Size,
     upload_mode: UploadMode,
+    upload_expiry: String,
     follow_external_symlinks: bool,
     cache_dir: FilePath,
     no_thumbs: bool,
