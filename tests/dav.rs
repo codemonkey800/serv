@@ -1119,6 +1119,29 @@ async fn propfind_supportedlock_follows_the_folder_a_caller_can_write_in() {
 }
 
 #[tokio::test]
+async fn propfind_supportedlock_of_a_folder_needs_a_write_op_in_it() {
+    let srv = spawn(|c| {
+        std::fs::create_dir_all(c.root.join("drop/ro")).unwrap();
+        c.webdav = true;
+        c.auth = vec!["bob:pw-bob".into()];
+        c.file_access = vec![
+            serv::access::FileRule::new("/", &[("anyone", "read")]),
+            serv::access::FileRule::new("/drop", &[("anyone", "read"), ("bob", "upload")]),
+            serv::access::FileRule::new("/drop/ro", &[("anyone", "read")]),
+        ];
+    })
+    .await;
+    srv.write("drop/ro/a.txt", b"a");
+    // `LOCK` of a folder takes Depth: infinity unless told otherwise, which `ro` refuses bob:
+    // he holds nothing there, only in the folder above.
+    let (_, e) = propfind_as(&srv, "bob", "/dav/drop/", "1").await;
+    assert_eq!(lock_counts(&e, "/dav/drop/ro/"), (0, 0));
+    let (_, e) = propfind_as(&srv, "bob", "/dav/drop/ro/", "1").await;
+    assert_eq!(lock_counts(&e, "/dav/drop/ro/"), (0, 0));
+    assert_eq!(lock_counts(&e, "/dav/drop/ro/a.txt"), (0, 0));
+}
+
+#[tokio::test]
 async fn propfind_bad_bodies() {
     let srv = dav_server().await;
     srv.write("a.txt", b"abc");

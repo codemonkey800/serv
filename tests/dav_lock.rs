@@ -674,3 +674,65 @@ async fn the_lockroot_and_location_carry_the_path_prefix_and_encoding() {
     );
     assert!(t.path("my dir/néw.txt").exists());
 }
+
+#[tokio::test]
+async fn a_deep_folder_lock_needs_a_write_op_in_the_folder_itself() {
+    let t = server(
+        &["drop/ro", "drop/sub"],
+        vec![
+            rule("/", &[("alice", "all"), ("bob", "read")]),
+            rule("/drop", &[("bob", "upload")]),
+            rule("/drop/ro", &[("bob", "read")]),
+        ],
+        |_| {},
+    )
+    .await;
+    t.write("drop/ro/a.txt", b"x");
+    // `ro` is read-only for bob; `drop` above it lets him upload. A lock reaching everything
+    // below `ro` would block writes he has no say in, so the default (infinity) lock is refused...
+    let r = lock(&t, "/dav/drop/ro/", BOB).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    // ...the same as an explicit one, and a lock on the file inside, where he holds nothing.
+    let r = lock(&t, "/dav/drop/ro/", BOB)
+        .header("depth", "infinity")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    let r = lock(&t, "/dav/drop/ro/a.txt", BOB).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    // A lock on the folder alone reaches nothing below, so the folder above it is enough.
+    let r = lock(&t, "/dav/drop/ro/", BOB)
+        .header("depth", "0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    // Where he holds a write op in the folder itself, a deep lock is fine.
+    let r = lock(&t, "/dav/drop/sub/", BOB).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_lockroot_of_a_folder_lock_ends_in_a_slash() {
+    let t = alice_all(|_| {}).await;
+    t.mkdir("dir");
+    t.write("f.txt", b"x");
+    for (path, root) in [("/dav/dir/", "/dav/dir/"), ("/dav/f.txt", "/dav/f.txt")] {
+        let r = lock(&t, path, ALICE).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{path}");
+        let body = r.text().await.unwrap();
+        assert_eq!(href_in(&body, "lockroot").as_deref(), Some(root), "{path}");
+    }
+    // `lockdiscovery` names the same root.
+    let r = t
+        .client
+        .request(method("PROPFIND"), t.at("/dav/dir/"))
+        .basic_auth(ALICE.0, Some(ALICE.1))
+        .header("depth", "0")
+        .send()
+        .await
+        .unwrap();
+    let body = r.text().await.unwrap();
+    assert_eq!(href_in(&body, "lockroot").as_deref(), Some("/dav/dir/"));
+}

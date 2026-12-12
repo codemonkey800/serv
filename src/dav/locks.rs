@@ -32,6 +32,8 @@ pub struct Lock {
     /// `opaquelocktoken:<uuid>`.
     pub token: String,
     pub path: PathBuf,
+    /// What the lock was taken on is a folder, so its root's URL ends in `/`.
+    pub is_dir: bool,
     /// `Depth: infinity`: also covers everything below `path`.
     pub deep: bool,
     pub owner: Option<Owner>,
@@ -151,6 +153,7 @@ impl Locks {
     pub fn lock(
         &self,
         path: &Path,
+        is_dir: bool,
         deep: bool,
         owner: Option<Owner>,
         caller: &Caller,
@@ -173,6 +176,7 @@ impl Locks {
         let lock = Lock {
             token: new_token(),
             path: path.to_path_buf(),
+            is_dir,
             deep,
             owner,
             caller: caller.clone(),
@@ -332,7 +336,7 @@ mod tests {
         who: &Caller,
         now: Instant,
     ) -> Result<Lock, LockError> {
-        l.lock(&p(path), deep, None, who, secs(60), now)
+        l.lock(&p(path), deep, deep, None, who, secs(60), now)
     }
 
     #[test]
@@ -517,7 +521,15 @@ mod tests {
         let l = Locks::new();
         let now = Instant::now();
         let lock = l
-            .lock(&p("f"), false, None, &user("amy"), secs(999_999), now)
+            .lock(
+                &p("f"),
+                false,
+                false,
+                None,
+                &user("amy"),
+                secs(999_999),
+                now,
+            )
             .unwrap();
         assert_eq!(lock.timeout, MAX_TIMEOUT);
         let fresh = l
@@ -750,6 +762,7 @@ mod tests {
         let lock = l
             .lock(
                 &p("f"),
+                false,
                 false,
                 Some(Owner::Href("https://amy".into())),
                 &user("amy"),

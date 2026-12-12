@@ -265,6 +265,25 @@ pub fn may_write_at(
     own.union(parent).any_write()
 }
 
+/// Whether `caller` may take a lock at `key`. A lock on a file, or one on a folder that doesn't
+/// reach below it (`Depth: 0`), is allowed like any write there: [`may_write_at`]. A deep lock
+/// on a folder blocks every write inside it, so it needs a write operation in the folder itself
+/// (as asked and, when known, for real), not just in the folder above it.
+pub fn may_lock_at(
+    s: &AppState,
+    caller: &Caller,
+    key: &Path,
+    real: Option<&Path>,
+    real_parent: Option<&Path>,
+    deep_folder: bool,
+) -> bool {
+    if deep_folder {
+        s.access.ops_at(caller, key, real).any_write()
+    } else {
+        may_write_at(s, caller, key, real, real_parent)
+    }
+}
+
 /// A 423 `locked`.
 pub fn locked() -> Response {
     json_error(
@@ -749,6 +768,7 @@ mod tests {
         s.locks
             .lock(
                 Path::new(path),
+                deep,
                 deep,
                 None,
                 caller,

@@ -97,7 +97,7 @@ pub async fn handle(s: &AppState, req: Request) -> Response {
 
     let me = describe(&resolved.meta, &name, overrides.as_deref());
     let locking = Locking::snapshot(s, &asker.caller, &raw, list);
-    let me_locks = locking.of(&s.access, &asker.caller, None);
+    let me_locks = locking.of(&s.access, &asker.caller, None, me.is_dir);
     let mut res = match dir {
         Some(dir) => {
             let walk = Walk {
@@ -297,7 +297,7 @@ impl Held {
             owner: lock.owner.clone(),
             deep: lock.deep,
             timeout_secs: lock.remaining_secs(now),
-            root_href: super::door::href(s, &rel, false),
+            root_href: super::door::href(s, &rel, lock.is_dir),
             path: lock.path.clone(),
         }
     }
@@ -358,14 +358,19 @@ impl Locking {
         }
     }
 
-    /// The facts for the requested resource (`None`) or for its child `name`.
-    fn of(&self, access: &Access, caller: &Caller, child: Option<&str>) -> LockFacts {
+    /// The facts for the requested resource (`None`) or for its child `name`. A folder is
+    /// lockable (a default, `Depth: infinity` lock) with a write operation in the folder itself;
+    /// a file with one there or in the folder above it, as `LOCK` decides it.
+    fn of(&self, access: &Access, caller: &Caller, child: Option<&str>, is_dir: bool) -> LockFacts {
         let Some(name) = child else {
             let lockable = self.open
-                && self
-                    .own_folder_ops
-                    .map_or(self.ops_here, |f| self.ops_here.union(f))
-                    .any_write();
+                && if is_dir {
+                    self.ops_here
+                } else {
+                    self.own_folder_ops
+                        .map_or(self.ops_here, |f| self.ops_here.union(f))
+                }
+                .any_write();
             return LockFacts {
                 lockable,
                 held: self.covering.clone(),
@@ -386,11 +391,14 @@ impl Locking {
             .cloned()
             .collect();
         held.extend(self.covering.iter().filter(|h| h.deep).cloned());
+        let own = access.ops(caller, &child_key);
         let lockable = self.open
-            && access
-                .ops(caller, &child_key)
-                .union(self.ops_here)
-                .any_write();
+            && if is_dir {
+                own
+            } else {
+                own.union(self.ops_here)
+            }
+            .any_write();
         LockFacts { lockable, held }
     }
 }
@@ -517,7 +525,9 @@ fn walk_dir(dir: fs::ReadDir, walk: &Walk, mut buf: String, tx: &mpsc::Sender<io
             href.push('/');
         }
         let facts = describe(&meta, &name, walk.overrides.as_deref());
-        let locks = walk.locking.of(&walk.access, &walk.caller, Some(&name));
+        let locks = walk
+            .locking
+            .of(&walk.access, &walk.caller, Some(&name), facts.is_dir);
         write(&mut buf, &href, &facts, &walk.prop, &locks);
         if buf.len() >= CHUNK && !flush(&mut buf) {
             return;

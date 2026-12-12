@@ -200,12 +200,13 @@ async fn take(
     let place = look(s, rest, target.clone()).await;
     // Any write operation in the folder holding the path, as asked and for real (D4).
     if place.exists
-        && !door::may_write_at(
+        && !door::may_lock_at(
             s,
             &asker.caller,
             &key,
             place.real.as_deref(),
             place.real_parent.as_deref(),
+            deep && place.is_dir,
         )
     {
         return authz::refuse(
@@ -236,10 +237,15 @@ async fn take(
         return r;
     }
     let now = Instant::now();
-    let lock = match s
-        .locks
-        .lock(&key, deep, info.owner, &asker.caller, timeout, now)
-    {
+    let lock = match s.locks.lock(
+        &key,
+        place.is_dir,
+        deep,
+        info.owner,
+        &asker.caller,
+        timeout,
+        now,
+    ) {
         Ok(l) => l,
         Err(LockError::Locked) => return door::locked(),
         Err(LockError::Full) => {
@@ -267,6 +273,8 @@ async fn take(
 struct Place {
     /// Something is there (a link counts as itself), or it is the mount.
     exists: bool,
+    /// What is there is a folder, links followed.
+    is_dir: bool,
     /// Root-relative real location of the folder holding it (`None`: not found or outside).
     real_parent: Option<PathBuf>,
     /// Root-relative real location of the path itself once links are followed (`None`: it isn't
@@ -278,6 +286,7 @@ impl Place {
     fn missing() -> Place {
         Place {
             exists: false,
+            is_dir: false,
             real_parent: None,
             real: None,
         }
@@ -314,17 +323,19 @@ async fn look(s: &AppState, rest: &str, target: Option<(String, String)>) -> Pla
             }
         };
         // The path itself, links followed, for the rule that holds there.
-        let real = if !exists {
-            None
+        let (real, is_dir) = if !exists {
+            (None, false)
         } else if name.is_none() {
-            real_parent.clone()
+            (real_parent.clone(), true)
         } else {
-            safe_path::resolve(&root, &rest, &opts)
-                .ok()
-                .and_then(|r| root.rel_of(&r.fs_path).map(Path::to_path_buf))
+            match safe_path::resolve(&root, &rest, &opts) {
+                Ok(r) => (root.rel_of(&r.fs_path).map(Path::to_path_buf), r.is_dir()),
+                Err(_) => (None, false),
+            }
         };
         Place {
             exists,
+            is_dir,
             real_parent,
             real,
         }
@@ -375,7 +386,7 @@ fn answer(
     with_token: bool,
     now: Instant,
 ) -> Response {
-    let root_href = door::href(s, &rel_of(key), false);
+    let root_href = door::href(s, &rel_of(key), lock.is_dir);
     let view = LockView {
         token: &lock.token,
         owner: lock.owner.as_ref(),
