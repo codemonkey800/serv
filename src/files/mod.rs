@@ -118,6 +118,12 @@ struct Ctx {
     caller: Caller,
 }
 
+/// Whether the query has the bare `upload` key, which turns a raw `HEAD` into the upload's own
+/// (`HEAD /<path>?upload`).
+pub fn asks_upload_state(query: Option<&str>) -> bool {
+    Flags::parse(query).upload
+}
+
 pub async fn handle(State(s): State<AppState>, req: Request) -> Response {
     let method = req.method().clone();
     let asker = Asker::of(&req);
@@ -128,7 +134,7 @@ pub async fn handle(State(s): State<AppState>, req: Request) -> Response {
     if raw_put && method == Method::PATCH {
         return crate::api::fs::resume::raw_patch(&s, req).await;
     }
-    if raw_put && method == Method::HEAD && Flags::parse(req.uri().query()).upload {
+    if raw_put && method == Method::HEAD && asks_upload_state(req.uri().query()) {
         return crate::api::fs::resume::raw_head(&s, req).await;
     }
     if method != Method::GET && method != Method::HEAD {

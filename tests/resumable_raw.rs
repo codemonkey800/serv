@@ -346,3 +346,27 @@ async fn cors_never_approves_a_patch_preflight() {
     assert!(r.headers().get("access-control-allow-origin").is_none());
     assert!(r.headers().get("access-control-allow-methods").is_none());
 }
+
+#[tokio::test]
+async fn cors_leaves_the_raw_upload_head_alone_but_not_the_files_own() {
+    let t = server(|c| c.cors = Some(vec![])).await;
+    t.write("a.txt", b"hello");
+    let with_origin = |path: &str| {
+        t.client
+            .head(t.at(path))
+            .basic_auth(USER, Some(PASS))
+            .header("Origin", t.url.as_str())
+            .send()
+    };
+    let r = with_origin("/a.txt?upload").await.unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    assert!(
+        r.headers().get("access-control-allow-origin").is_none(),
+        "{:?}",
+        r.headers()
+    );
+    // The file's own HEAD is a read, and CORS applies to it.
+    let r = with_origin("/a.txt").await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(r.headers().get("access-control-allow-origin").is_some());
+}
