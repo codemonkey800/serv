@@ -38,6 +38,19 @@ export function createEditMode(props: ViewerProps, onText: (text: string, saved:
     },
   );
 
+  // Files of one kind share this component, so a step to the next file (or a browser Back) keeps it
+  // mounted. The editor holds the old file's text and ETag, so any change of path closes it: the
+  // text it holds can then never be saved over another file.
+  let editedPath = untrack(() => props.entry.path);
+  createEffect(
+    () => props.entry.path,
+    (p) => {
+      if (p === editedPath) return;
+      editedPath = p;
+      setEditing(false);
+    },
+  );
+
   const button = () => (
     <Show when={props.edit}>
       <button

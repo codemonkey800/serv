@@ -639,6 +639,44 @@ describe('edit mode in the frame', () => {
     expect(container.querySelector('.vname small')?.textContent).toContain('12 B');
   });
 
+  describe('stepping while editing', () => {
+    const two = () => [txt(), entry(T, 'd.txt', 'text', { size: 5 })];
+    const openEditor = async () => {
+      const s = editServer({ entries: two() });
+      s.disk['/e/d.txt'] = 'other';
+      const { container } = await show('/e/c.txt?view');
+      fireEvent.click(await lazyEdit(container));
+      await vi.waitFor(() => screen.getByLabelText('Edit c.txt'));
+      await settle();
+      return { ...s, container };
+    };
+
+    it('closes the editor on a step to another file, so c.txt can never be saved over d.txt', async () => {
+      const { container, puts } = await openEditor();
+      screen.getByLabelText('Next file').click();
+      await settle();
+      expect(where()).toBe('/e/d.txt?view');
+      expect(container.querySelector('[data-editor]')).toBeNull();
+      expect(screen.queryByLabelText('Edit c.txt')).toBeNull();
+      expect(puts).toEqual([]);
+    });
+
+    it('closes the editor when the path changes by browser Back, even with unsaved changes', async () => {
+      const { container, puts } = await openEditor();
+      fireEvent.input(screen.getByLabelText('Edit c.txt'), { target: { value: 'changed' } });
+      await settle();
+      history.pushState(null, '', '/e/d.txt?view');
+      history.back();
+      await vi.waitFor(() => expect(where()).toBe('/e/c.txt?view'));
+      // Back to c.txt is the same file; go forward to the other one instead.
+      history.forward();
+      await vi.waitFor(() => expect(where()).toBe('/e/d.txt?view'));
+      await settle();
+      expect(container.querySelector('[data-editor]')).toBeNull();
+      expect(puts).toEqual([]);
+    });
+  });
+
   describe('unsaved changes', () => {
     async function dirtyEditor() {
       editServer();
