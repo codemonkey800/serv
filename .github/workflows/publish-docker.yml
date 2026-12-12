@@ -51,17 +51,16 @@ jobs:
         run: |
           set -euo pipefail
           version="${TAG#v}"
-          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+.][0-9A-Za-z.+-]+)?$ ]]; then
-            echo "::error::Unexpected release tag: $TAG"
-            exit 1
-          fi
           latest="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)"
           revision="$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)"
           created="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          # tags.sh validates the version. Captured first, not read through a process
+          # substitution, so that its failure stops the step.
+          names="$(packaging/docker/tags.sh "$version" "$latest")"
           tags=""
           while IFS= read -r t; do
             tags+="${IMAGE}:${t}"$'\n'
-          done < <(packaging/docker/tags.sh "$version" "$latest")
+          done <<<"$names"
           {
             echo "version=$version"
             echo "revision=$revision"
