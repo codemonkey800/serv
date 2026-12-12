@@ -33,6 +33,7 @@ static int luma(const uint8_t *p) { return (299 * p[0] + 587 * p[1] + 114 * p[2]
 
 // Fills ok[by * bw + bx] with 1 for blocks that are dark, flat and surrounded by dark flat blocks.
 static void mask_blocks(const uint8_t *f, int w, int h, int bw, int bh, uint8_t *ok, uint8_t *tmp) {
+  (void)h;
   for (int by = 0; by < bh; by++)
     for (int bx = 0; bx < bw; bx++) {
       int lo = 255, hi = 0;
@@ -91,6 +92,10 @@ int main(int argc, char **argv) {
     return 2;
   }
   int w = atoi(argv[1]), h = atoi(argv[2]), fps = atoi(argv[3]);
+  if (w <= 0 || h <= 0 || fps <= 0) {
+    fprintf(stderr, "webpcheck: W, H and FPS must be positive integers (got %s %s %s)\n", argv[1], argv[2], argv[3]);
+    return 2;
+  }
   int bw = w / BLOCK, bh = h / BLOCK;
   size_t n = (size_t)w * h * 4;
 
@@ -112,6 +117,11 @@ int main(int argc, char **argv) {
   if (!dec) { fprintf(stderr, "webpcheck: %s is not a decodable animated WebP\n", argv[4]); return 2; }
   WebPAnimInfo info;
   WebPAnimDecoderGetInfo(dec, &info);
+  // Every buffer below is w*h*4 and the decoder's frames are canvas-sized, so a mismatch ends the run here.
+  if ((int)info.canvas_width != w || (int)info.canvas_height != h) {
+    fprintf(stderr, "webpcheck: structure: canvas %ux%u (want %dx%d): FAIL\n", info.canvas_width, info.canvas_height, w, h);
+    return 1;
+  }
   FILE *outf = argc == 6 ? fopen(argv[5], "wb") : NULL;
   if (argc == 6 && !outf) { perror(argv[5]); return 2; }
 
@@ -123,7 +133,8 @@ int main(int argc, char **argv) {
   long ms = 0;
   int worst_hold = 0, worst_move = 0;
   long hold_frames = 0, move_frames = 0;
-  while (fread(src, 1, n, stdin) == n) {
+  size_t got;
+  while ((got = fread(src, 1, n, stdin)) == n) {
     ms = (long)i * 1000 / fps;
     while (!ended && (didx < 0 || dts <= ms)) {
       if (!WebPAnimDecoderHasMoreFrames(dec)) { ended = 1; break; }
@@ -148,15 +159,15 @@ int main(int argc, char **argv) {
     memcpy(prev, src, n);
     i++;
   }
+  if (got != 0) { fprintf(stderr, "webpcheck: stdin ends in a partial frame (%zu of %zu bytes)\n", got, n); return 2; }
   if (i == 0) { fprintf(stderr, "webpcheck: no source frames on stdin\n"); return 2; }
 
   // The loop seam: what the viewer sees when the last frame is followed by frame 0.
-  Diff s = diff_masked(cur, dec0, ok, ok0, src, src0, w, bw, bh);
+  Diff s = diff_masked(cur, dec0, ok, ok0, prev, src0, w, bw, bh);
   printf("seam\t-\t-\t-\t%ld\t%d\t%ld\n", s.px, s.max, s.over3);
 
   long want = (long)i * 1000 / fps;
   int bad = 0;
-  if ((int)info.canvas_width != w || (int)info.canvas_height != h) bad = 1;
   if (info.loop_count != 0) bad = 1;
   if (dend != want || ended != 0 || WebPAnimDecoderHasMoreFrames(dec)) bad = 1;
   fprintf(stderr, "structure: canvas %ux%u (want %dx%d), loop count %u (want 0), duration %d ms (want %ld), "
