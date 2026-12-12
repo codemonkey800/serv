@@ -635,6 +635,7 @@ describe('edit mode', () => {
       const scroller = container.querySelector('.mdmain') as HTMLElement;
       scrollTo(scroller, scrolled);
       vi.spyOn(scroller, 'getBoundingClientRect').mockReturnValue(rect(0, 400));
+      vi.spyOn(container.querySelector('article')!, 'getBoundingClientRect').mockReturnValue(rect(-scrolled, 1200));
       return { container, scroller };
     }
     const edit = async () => {
