@@ -47,7 +47,7 @@ serv turns a folder, or a single file, into a web app. Point it at one and you g
 - **Links nobody can guess.** `--random-route` puts the share under a random path that is new on every start.
 - **Write mode.** Uploads, new folders, rename, move, delete and text editing with one flag, or one switch each, which can be limited to one folder. Guarded by safety checks. An upload whose name is taken can keep both files. On a phone, Upload can take a photo or record a video straight into the folder. **New paste** saves text as a file, **New file** and **Edit** create and change text files in the browser, and scripts can upload with plain `curl -T`. A big upload [resumes](#resumable-uploads) after a dropped connection instead of starting again.
 - **Per-folder permissions.** Let anyone look and only signed-in users change things, or give each person a folder. Logins can live in a file with `--auth-file`.
-- **Read-only WebDAV.** `--webdav` mounts the folder in Finder, Windows, rclone or davfs2.
+- **WebDAV.** `--webdav` mounts the folder in Finder, Windows, rclone or davfs2, read-write for signed-in users who may write: save, rename, move, copy, delete and lock, with the same per-folder permissions.
 - **Ready for a server.** A TOML config file, a hardened systemd unit in the Linux packages, a health check endpoint, an official Docker image, JSON or custom request logs written to a file, shell completions and a man page, and `--path-prefix /files` or a Unix socket to run behind a reverse proxy.
 - **A complete static server, too.** IPv4 and IPv6 out of the box, SPA mode, proxy fallback, live reload, compression, CORS, HTTPS, custom response headers, multiple logins with hashed passwords, and `--hide` to keep names like `*.key` or `node_modules` out of sight.
 
@@ -72,7 +72,7 @@ There are plenty of good file servers. serv is for when you want to *look at* wh
 | Unix socket | ✅ | — | ✅ | — |
 | Precompressed `.gz`/`.br` files | ✅ | — | — | — |
 | QR code for your phone | ✅ | ✅ | — | — |
-| WebDAV | Read-only | Read-only | ✅ | — |
+| WebDAV | ✅ Read-write, with locks | Read-only | ✅ | — |
 | Multiple users or per-path permissions | ✅ | Multiple users | ✅ | — |
 | Limit writes to a folder | ✅ | Uploads only | ✅ | — |
 | Upload with `curl -T` | ✅ | Multipart form only | ✅ | — |
@@ -82,7 +82,7 @@ There are plenty of good file servers. serv is for when you want to *look at* wh
 | Request log format | Presets, JSON or a template, to a file | On or off | Template or JSON, to a file | Fixed |
 | Hashed passwords | SHA-256 or SHA-512 | SHA-256 or SHA-512 | SHA-512 crypt | — |
 
-Need read-write WebDAV? dufs is a better fit. Need only a quick listing with nothing to install? `python -m http.server` is already on most machines. Comparison checked against miniserve 0.35.0, dufs 0.47.0 and Python 3.15, in December 2026.
+Need only a quick listing with nothing to install? `python -m http.server` is already on most machines. Comparison checked against miniserve 0.35.0, dufs 0.47.0 and Python 3.15, in December 2026.
 
 ## Install
 
@@ -326,7 +326,7 @@ curl -u me -T notes.txt http://192.168.1.20:8080/inbox/      # curl adds the fil
 curl -u me -T notes.txt -H 'If-None-Match: *' http://192.168.1.20:8080/inbox/notes.txt   # never replace
 ```
 
-It is the same upload as the browser's, so every rule above applies: it needs a login and `--allow-upload`, plus `--allow-delete` to replace a file and `--allow-mkdir` for folders that don't exist yet. A new file answers `201 Created` with a `Location` and an `ETag`, and a replaced one `204 No Content`. `?onConflict=fail` or `?onConflict=rename` changes what happens when the name is taken. `If-Match`, `If-None-Match` (including `*`) and `If-Unmodified-Since` are honoured and fail with 412. The door is on only when a login is defined, some folder allows `upload`, there is no `-P`, and you serve a folder. There is no flag for it, and without those it stays the usual 405. Details are in [`docs/api.md`](docs/api.md#put-on-a-files-own-path). `--webdav` stays read-only, and uploads go to the plain path. With `--gzip` or `--brotli`, the `ETag` of a `GET` that got a precompressed sibling works in `If-Match` too.
+It is the same upload as the browser's, so every rule above applies: it needs a login and `--allow-upload`, plus `--allow-delete` to replace a file and `--allow-mkdir` for folders that don't exist yet. A new file answers `201 Created` with a `Location` and an `ETag`, and a replaced one `204 No Content`. `?onConflict=fail` or `?onConflict=rename` changes what happens when the name is taken. `If-Match`, `If-None-Match` (including `*`) and `If-Unmodified-Since` are honoured and fail with 412. The door is on only when a login is defined, some folder allows `upload`, there is no `-P`, and you serve a folder. There is no flag for it, and without those it stays the usual 405. Details are in [`docs/api.md`](docs/api.md#put-on-a-files-own-path). With `--webdav`, `PUT /dav/...` is the [WebDAV](#webdav) one instead, with its own rules. With `--gzip` or `--brotli`, the `ETag` of a `GET` that got a precompressed sibling works in `If-Match` too.
 
 To read a file, edit it and save it back, mind `--live-reload`: it adds a script tag to the HTML that `GET` returns (and `?download` and `?raw` don't remove it), so a round trip would write the tag into your file. Fetch the original bytes from `/dav/<path>` with `--webdav` instead (`curl -u me http://192.168.1.20:8080/dav/inbox/page.html`), and save to the plain path.
 
@@ -522,20 +522,23 @@ The banner URLs, the QR code and `-o` carry the route. Every other path is a 404
 
 ### WebDAV
 
-`serv --webdav` mounts the folder read-only at `http://host:port/dav/`, so `/dav/a.txt` is `<root>/a.txt`. Add the flag, then mount it from your OS or rclone:
+`serv --webdav` mounts the folder at `http://host:port/dav/`, so `/dav/a.txt` is `<root>/a.txt`. Add the flag, then mount it from your OS or rclone:
 
 | Client | Mount |
 | ------ | ----- |
 | macOS Finder | Go > Connect to Server (`Cmd-K`), then enter `http://host:port/dav/` |
 | Windows | `net use Z: http://host:port/dav/` |
 | rclone | `rclone lsf :webdav: --webdav-url http://host:port/dav/ --webdav-vendor other` |
-| davfs2 (Linux) | `mount -t davfs http://host:port/dav/ /mnt/dav -o ro` |
+| davfs2 (Linux) | `mount -t davfs http://host:port/dav/ /mnt/dav` |
 
-- **Read-only.** The mount allows OPTIONS, PROPFIND, GET and HEAD. Every write, such as PUT, DELETE or MKCOL, fails with 405, with or without `--write`.
-- **Tested on macOS Finder.** It mounts, lists and reads files. Windows Explorer is expected to work but hasn't been tested.
+- **Read-write for signed-in users who may write.** Everyone who can read can list and download. A signed-in user whose rules grant a write permission can also save files (`PUT`), make folders (`MKCOL`), delete, rename and move, copy (`COPY`) and lock. Each verb needs what its API twin needs: `upload` to save a new file, plus `delete` to replace one, `mkdir` for a folder, `delete`, `rename` at both ends of a move, and `read` on a source with `upload` or `mkdir` at the destination for a copy. A user with only `edit` can save text files. A `PUT` never creates missing folders, so clients make them first. Anonymous visitors never write over WebDAV, even with `--write` on localhost or a rule that gives `anyone` upload, and a user with no write permission sees the same read-only mount as before. The banner says which one you get.
+- **Per-folder permissions.** `OPTIONS` tells each user which verbs work where, so a user who may write only in `drop` gets a read-only mount at `/dav/` and a read-write one at `/dav/drop/`. Mount that folder's URL.
+- **Locks are in memory.** Finder and Office lock a file while it is open. serv keeps exclusive locks, up to an hour each, only until it restarts, and they stop other WebDAV writers: the browser and the API don't look at them. A lock belongs to the user who took it.
+- **Copy limits.** `COPY` copies at most a million entries, never follows symlinks, skips what the caller can't read, and answers `207` with the entries that failed when only some did. `PROPPATCH` is accepted and ignored: serv stores no properties.
+- **Tested on macOS Finder.** It mounts, lists and reads files. Saving, locking and copying are covered by serv's own tests but haven't been tried against Finder, and Windows Explorer, rclone and davfs2 writes are expected to work but haven't been tested either.
 - **Windows and Basic auth.** Windows allows Basic auth over plain HTTP only after you set the DWORD `HKLM\SYSTEM\CurrentControlSet\Services\WebClient\Parameters\BasicAuthLevel` to `2` and restart the WebClient service.
 - **Windows file size.** Windows refuses files over about 50 MB until you raise `FileSizeLimitInBytes` under the same registry key.
-- **Finder's probes.** Finder asks for names like `.DS_Store` and `._*` that serv always answers with 404, so the request log gets noisy.
+- **Finder's probes.** Finder asks for names like `.DS_Store` and `._*` that serv always answers with 404, so the request log gets noisy. They are never stored either: creating one is refused with 403, so a Finder copy of a file with extended attributes may complain about its `._*` sidecar.
 - **Flag conflicts.** `--webdav` can't be combined with `-d false`, because PROPFIND is a folder listing.
 - **A folder named `dav`.** While the flag is on, a `dav` folder in the root is shadowed at its regular URLs. The banner warns about it.
 
@@ -608,7 +611,7 @@ curl 'http://127.0.0.1:8080/__serv/download?path=/photos/&format=tar.gz' | tar x
 | `/a/?simple`        | The names in the folder, one per line |
 | `/a/file?download`  | The file as an attachment |
 | `/a/file?hash`      | The file's SHA-256, as hex |
-| `/dav/`             | The folder over read-only WebDAV, with `--webdav` |
+| `/dav/`             | The folder over WebDAV, read-write for users who may write, with `--webdav` |
 
 When a path matches nothing, serv tries these in order: the `--spa` file, the `-P` proxy, a root `404.html`, and then its own 404 page. serv's own login isn't forwarded to the proxy; see [Logins](#logins).
 
@@ -712,7 +715,7 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `--allow-delete[=DIR]`            | Allow deleting files and folders, everywhere or only under `DIR` | `SERV_ALLOW_DELETE` |
 | `--allow-edit[=DIR]`              | Allow editing text files and creating new ones in the browser, everywhere or only under `DIR`. Text only, up to 1 MiB | `SERV_ALLOW_EDIT` |
 | `--anonymous[=DIR]`               | Let visitors who aren't signed in read, everywhere or only under `DIR`. Needs at least one user | `SERV_ANONYMOUS` |
-| `--webdav`                        | Serve the folder over read-only WebDAV at `/dav/` | `SERV_WEBDAV` |
+| `--webdav`                        | Serve the folder over WebDAV at `/dav/`, read-write for users who may write | `SERV_WEBDAV` |
 | `--path-prefix <PREFIX>`          | Serve everything under this URL prefix, like `/files` | `SERV_PATH_PREFIX` |
 | `--random-route`                  | Serve everything under a [random URL path](#random-route) that is new on every start | `SERV_RANDOM_ROUTE` |
 | `--unsafe-open-write`             | Allow `--write` or any `--allow-*` flag on a non-loopback address without auth | `SERV_UNSAFE_OPEN_WRITE` |

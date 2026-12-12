@@ -145,8 +145,10 @@ when `can` holds any write operation. A folder outside the served folder, reache
 | `not_found`       | 404    | nothing there                                   |
 | `conflict`        | 409, 412 | the target exists, or a folder isn't empty (409); an edit's target is a symlink, over 1 MiB, not UTF-8 or has a precompressed copy (409); a resumable upload's `Upload-Offset` isn't what the server holds (409, with the real offset in an `Upload-Offset` header); an upload's or an edit's `If-Match`, `If-None-Match` or `If-Unmodified-Since` doesn't hold (412) |
 | `too_large`       | 413    | the upload exceeds `--max-upload`, an edit's text is over 1 MiB (or `--max-upload`), or a subtitle file is over 32 MiB |
-| `unsupported`     | 415    | an archive that is unreadable, encrypted, uses an unsupported compression method, or has more than 200,000 entries |
+| `unsupported`     | 415    | an archive that is unreadable, encrypted, uses an unsupported compression method, or has more than 200,000 entries; a WebDAV `MKCOL` with a body |
 | `write_disabled`  | 403    | a write route with no write operation on, or a failed write guard |
+| `locked`          | 423    | a WebDAV write meets a lock whose token the request doesn't carry, or another user holds it |
+| `too_many_locks`  | 507    | `LOCK` when 4096 locks are live |
 | `internal`        | 500    | unexpected server error                         |
 | `bad_gateway`     | 502    | proxy upstream unreachable                      |
 | `not_implemented` | 501    | the route isn't built yet; no v1 route returns it |
@@ -179,7 +181,8 @@ POST /__serv/api/fs/delete  {path, recursive}    -> {ok: true}
 GET  /__serv/livereload      text/event-stream (event: reload | css, data: root-relative path, no leading /)
 GET  /__serv/livereload.js
 GET  /__serv/assets/*file    embedded UI assets
-OPTIONS|PROPFIND|GET|HEAD /dav, /dav/, /dav/<path>   read-only WebDAV, with --webdav (see below)
+OPTIONS|PROPFIND|GET|HEAD /dav, /dav/, /dav/<path>   WebDAV, with --webdav (see below)
+PUT|MKCOL|DELETE|MOVE|COPY|LOCK|UNLOCK|PROPPATCH /dav/<path>   WebDAV writes, for signed-in callers who may write (else 405)
 GET|HEAD /<anything else>    raw files; ?view / ?browse -> UI; ?raw / ?simple -> plain folder listing; ?download -> attachment; ?hash -> SHA-256 hex
 PUT  /<path>                 upload to a file's own path, for curl -T: 201 + Location + ETag, or 204 when it replaces (see "PUT on a file's own path")
 PATCH /<path>                resumable upload to a file's own path, same door as PUT (see "Resumable uploads"); other methods are 405
@@ -548,8 +551,9 @@ rebinding to use: it is a 401 whatever the host.
 | Over `--max-upload` | 413 | `too_large` | From `Content-Length` before the body, or while it streams |
 | A precondition fails | 412 | `conflict` | See [Preconditions](#preconditions) |
 | The first segment, once decoded, is `__serv` (or `dav` with `--webdav`) | 403 | `forbidden` | `that name is reserved for serv`. The router shadows those folders, so a file saved there could never be read back; `/%5F%5Fserv/x.txt` is the same name. `upload` refuses them in `path` and `name` the same way |
-| `PUT /dav/...` with `--webdav` | 405 | `bad_request` | The WebDAV `Allow`. [WebDAV](#webdav) stays read-only |
 | The door is off | 405 | `bad_request` | `Allow: GET, HEAD` |
+
+`PUT /dav/...` with `--webdav` is not this door: `/dav` is [WebDAV](#webdav), whose `PUT` has its own rules (a missing parent is 409, locks apply).
 
 `onConflict` defaults to `overwrite` here (`PUT` means replace), which still acts as `fail` for a
 caller without `delete`. The query takes `fail` or `rename` as well. `overwrite=1` is not read.
@@ -608,7 +612,7 @@ HEAD   /<path>?upload                                the file's own path; the ba
   405 (`Allow: GET, HEAD`, or the `-P` proxy) and `?upload` is an ordinary query string, so `HEAD`
   answers for the file itself. `?upload=1` is an ordinary query string with the door on too. The raw
   door has no `DELETE`: its partials expire (see [Expiry](#expiry-and-cleanup)). `PATCH /dav/...`
-  stays 405.
+  is the 405 of [WebDAV](#webdav), which has no resumable uploads.
 
 Everything not listed here is exactly as for `upload` (API door) and a raw `PUT` (raw door): `path`,
 `name`, `onConflict`, `overwrite` needing `delete`, `mkdir` for new folders, [folder limits](#folder-limits),
@@ -734,21 +738,111 @@ filesystem `/INBOX` is the pinned folder `inbox` too.
 
 ## WebDAV
 
-With `--webdav`, `/dav`, `/dav/` and `/dav/<path>` are a read-only WebDAV (class 1) mount of the root folder: `/dav/a.txt` is `<root>/a.txt`. Without the flag none of this exists, and `/dav/...` is an ordinary file path. It follows the same rules as the rest of serv for path safety, auth, permissions, `--no-dotfiles`, `--hide` and symlinks. Errors are the JSON [Error](#error) bodies.
+With `--webdav`, `/dav`, `/dav/` and `/dav/<path>` are a WebDAV mount of the root folder, class 2 (`DAV: 1, 2`): `/dav/a.txt` is `<root>/a.txt`. Everyone who may read can list and download. A signed-in caller who may write can also create, save, rename, move, copy, delete and lock, so Finder, Windows, rclone and davfs2 work as a drive. Without the flag none of this exists, and `/dav/...` is an ordinary file path. It follows the same rules as the rest of serv for path safety, auth, permissions, `--no-dotfiles`, `--hide` and symlinks, and every write goes through the same code as the [write routes](#write-routes). Errors are the JSON [Error](#error) bodies; only a 207 has an XML body.
+
+### The write door
+
+The write verbs (`PUT`, `MKCOL`, `DELETE`, `MOVE`, `COPY`, `LOCK`, `UNLOCK`, `PROPPATCH`) are open to a caller when all of these hold:
+
+- Some rule grants a write operation, so serv is not read-only.
+- The caller is **signed in**. An anonymous caller never writes over WebDAV, even with no user defined and `--write` on localhost, and even where a rule gives `anyone` `upload`. With a user defined an anonymous request under `/dav` is a 401 anyway. This is the same line as the [raw `PUT`](#put-on-a-files-own-path) door.
+- The caller holds a write operation in some rule.
+
+For every other caller, and with write mode off, `/dav/` behaves exactly as a read-only mount: these methods are a 405 with `Allow: OPTIONS, GET, HEAD, PROPFIND` and `DAV: 1`.
+
+For a caller the door is open to, each write verb runs the guards of the raw `PUT` door, before it reads the body: signed in, the verb's operation held somewhere, the `Origin` the same as the host when sent, and `Sec-Fetch-Site` `same-origin` or `none` when sent (else 403 `write_disabled`). There is no `X-Serv-Write`, since WebDAV clients can't send it. `--cors` adds no headers under `/dav`, so a cross-origin page never gets a preflight approved.
 
 ### Methods
 
-| method | response |
-| ------ | -------- |
-| `OPTIONS` | 200 for any path under `/dav`, without touching the filesystem. `DAV: 1`, `Allow: OPTIONS, GET, HEAD, PROPFIND`, `MS-Author-Via: DAV` and `Content-Length: 0` |
-| `PROPFIND` | 207 `Multi-Status` with an XML body; see below |
-| `GET`, `HEAD` on a file | The raw file: `Range`, `ETag`, `Last-Modified` and conditional requests work as for [raw files](#raw-files) |
-| `GET`, `HEAD` on a folder | 302 to the same folder in the web UI, such as `/dav/a/` to `/a/` |
-| anything else | 405 `bad_request` with `Allow: OPTIONS, GET, HEAD, PROPFIND`. The request body is never read, and `--write` changes nothing |
+| method | needs | response |
+| ------ | ----- | -------- |
+| `OPTIONS` | nothing | 200 for any path under `/dav`, without touching the filesystem. `DAV`, `Allow` and `MS-Author-Via: DAV` depend on the caller, see [OPTIONS](#options). `Content-Length: 0` |
+| `PROPFIND` | `read` | 207 `Multi-Status` with an XML body; see [PROPFIND](#propfind) |
+| `GET`, `HEAD` on a file | `read` | The raw file: `Range`, `ETag`, `Last-Modified` and conditional requests work as for [raw files](#raw-files) |
+| `GET`, `HEAD` on a folder | `read` | 302 to the same folder in the web UI, such as `/dav/a/` to `/a/` |
+| `PUT` | `upload` in the folder, plus `delete` to replace a file; or `edit` | 201 new or 204 replaced, with the `ETag`; see [PUT](#put) |
+| `MKCOL` | `mkdir` | 201; see [MKCOL and DELETE](#mkcol-and-delete) |
+| `DELETE` | `delete` | 204; a folder goes with everything in it |
+| `MOVE` | `rename` at both ends, plus `delete` on a destination it replaces | 201 or 204; see [MOVE and COPY](#move-and-copy) |
+| `COPY` | `read` on the source, `upload` per destination file, `mkdir` per destination folder, plus `delete` on a destination it replaces | 201, 204 or 207; see [MOVE and COPY](#move-and-copy) |
+| `LOCK`, `UNLOCK` | any write operation at the path or in its folder | 200, 201 or 204; see [Locking](#locking) |
+| `PROPPATCH` | `read` on the path and any write operation at the path or in its folder | 207 where every property is refused; see [PROPPATCH](#proppatch) |
+| anything else | | 405 `bad_request`. The request body is never read, and `--write` changes nothing |
 
-`PUT` under `/dav` stays 405 even when [raw `PUT`](#put-on-a-files-own-path) is on. Upload to the plain path (`PUT /a.txt`, not `PUT /dav/a.txt`).
+Each permission is checked at the path as asked and at its real location after symlinks, as for the matching [write route](#write-routes), so a folder's own rule, a [pinned folder](#folder-limits) and `--hide` apply as they do there. A refused one is the same 401 or 403 as there.
+
+Every 405 under `/dav` carries the `Allow` of [OPTIONS](#options) for that caller and path.
 
 A path that doesn't exist is a 404 JSON error. It never falls through to `--spa`, `-P`, `404.html` or the built-in 404 page.
+
+### OPTIONS
+
+The answer depends on the caller and the path and never touches the disk. With the write door closed it is the read-only answer: `DAV: 1` and `Allow: OPTIONS, GET, HEAD, PROPFIND`.
+
+With the door open, serv looks at what the caller holds at the path as asked and in the folder above it, and lists:
+
+| verb | listed when |
+| ---- | ----------- |
+| `PUT` | `upload` or `edit` |
+| `MKCOL` | `mkdir` |
+| `DELETE` | `delete` |
+| `MOVE` | `rename` |
+| `COPY` | `upload` or `mkdir` anywhere, since the destination can be anywhere |
+| `LOCK`, `UNLOCK`, `PROPPATCH` | any write operation |
+
+`DAV: 1, 2` is sent exactly when `LOCK` is listed. So a caller who may write only in `/drop` gets `DAV: 1` at `/dav/`, which makes Finder mount the root read-only: mount `/dav/drop/` instead. Inside `/dav/drop/` the answer is `DAV: 1, 2`.
+
+### PUT
+
+`PUT /dav/<path>` saves the body as a file. It is the upload code of `fs/upload`, so `--upload-mode`, `--max-upload`, [folder limits](#folder-limits), hidden names and atomic placement are the same.
+
+- **Permission.** `upload` in the folder, and `delete` to replace an existing file. A caller who lacks `upload`, or lacks `delete` for a file that exists, but holds `edit` there saves it as an [`fs/edit`](#write-routes): the body must be UTF-8 text of at most 1 MiB, an existing target must be an editable text file, and the file keeps its mode. Without `edit`, the upload's own refusal is the answer.
+- **Empty files and locks.** Finder and Windows create an empty file first, then lock it and write the content. A `PUT` that carries the token of the caller's own lock on the file may replace a zero-byte regular file with `upload` alone.
+- **No folders are created.** A missing parent folder is 409; `MKCOL` it first.
+- **Query and headers.** `?onConflict=fail` or `?onConflict=rename` works as on the raw door (the default is `overwrite`, which acts as `fail` without `delete`). `If-Match`, `If-None-Match` and `If-Unmodified-Since` fail with 412. `Content-Range` is 400 `partial uploads are not supported`, and so is a URL ending in `/`. Without a `Content-Length`, `X-Expected-Entity-Length` (what Finder sends with a chunked body) counts as the declared size against `--max-upload`, which is a 413 before the body is read.
+- **Answer.** 201 for a new file, with `Location` (the `/dav` URL) and `ETag`, and an empty body; 204 for a replaced one, with `ETag`.
+- **Refused names.** A first segment of `__serv` or `dav`, and any `.serv-upload-*.part` name, is 403 `forbidden`, so `PUT /dav/dav/x` is refused though `GET /dav/dav/x` reads. macOS probe names are 403 too, see [Hidden files and symlinks](#hidden-files-and-symlinks).
+
+### MKCOL and DELETE
+
+- **`MKCOL`** creates one folder, as `fs/mkdir` does: 201 with `Location`. A name that exists, files included, is 405; a missing parent 409; a request body 415 `unsupported`; a reserved or probe name 403.
+- **`DELETE`** removes a file, or a folder with everything in it, as `fs/delete` with `recursive` on: 204. A symlink goes alone, never its target. A missing path is 404, the mount root 400, and a [pinned folder](#folder-limits) 403. `Depth` on a folder must be `infinity` or absent (else 400); on a file it is ignored. Locks on the path, and below it, are dropped.
+
+### MOVE and COPY
+
+Both take a `Destination` header with an absolute URI or an absolute path under this server's `/dav` (and its path prefix). A missing or unreadable header is 400, another host or a path outside `/dav` is 502 `bad_gateway`. The destination's folder must exist (409), a reserved or probe name is 403, and so is a destination that is the source. The `Overwrite` header is `T` (the default) or `F`, anything else is 400. With `F` an existing destination is 412 and nothing changes. With `T` the destination is replaced, which needs `delete` there: a file over a file is one atomic rename, anything else removes the destination first.
+
+**`MOVE`** is `fs/move` with a name of its own, so it renames, moves or both in one call (a case-only rename works). `rename` must hold at both ends, as asked and for real, and a [pinned folder](#folder-limits) is refused. `Depth` on a folder must be `infinity` or absent (else 400). It stays on one filesystem (400 across two). 201 when the destination is new, 204 when it replaced one. Locks on the source go with it, and so do those of a destination it replaced.
+
+**`COPY`** copies a file or a folder tree, built only from the upload and `mkdir` code, so every file is written to a `.serv-upload-*.part` file and moved into place, and the destination's rules, `--upload-mode` and `--max-upload` apply per file. A source needs `read`, as asked and for real. `Depth: 0` on a folder copies the folder alone, `infinity` or absent copies the tree, and `1` is 400.
+
+- **Walked like a listing.** Names that `--hide` or `--no-dotfiles` hide, macOS probe names, and folders the caller can't read are skipped silently, since reporting them would leak their names.
+- **Never follows symlinks.** A source that is a symlink is 403. A symlink inside the tree is a failed entry (403). A source outside the shared root is 403, and so is a destination that holds the source or lies inside it. A pinned destination folder can't be replaced (403).
+- **Caps.** A tree over 1,000,000 entries (files, folders and links) is refused up front with 403, and nothing is copied. A tree that grows past it while copying stops with a 507 entry. A file over `--max-upload` is a 413 entry. At most 1,000 failed entries are collected, then the copy stops. A client that disconnects stops it between entries.
+- **Answer.** 201 with `Location` when the destination is new, 204 when it replaced one, and when every entry copied. When some entries under the top one failed it is a `207` with one `<D:response>` per failure (an `href` and a status), the rest having been copied. The failure is reported at the source URL when the source failed (a symlink, the entry cap) and at the destination URL otherwise. A failure of the top entry itself is a plain error status.
+- **Locks** on a destination that is replaced stay on the path, since it keeps its name.
+
+### Locking
+
+Exclusive write locks only, in memory: they are lost when serv restarts. A `shared` scope or any lock type but `write` is 400.
+
+- **`LOCK`** takes a lock with a `lockinfo` body of at most 64 KiB (413). The answer is a `<D:prop><D:lockdiscovery>` body and a `Lock-Token: <opaquelocktoken:...>` header: 200 on an existing path, 201 on a missing one, which `LOCK` creates as an empty file through the `PUT` code (so it needs `upload`, or `edit`, in the folder; `mkdir` alone is 403, and a new file takes `--upload-mode`). A lock on an existing path needs only a write operation in its folder, no `read`, so an upload-only caller can finish a save. The owner is kept as text, at most 1024 bytes (else 400).
+- **Depth.** `0` locks the path, `infinity` (the default) also everything below it, and `1` is 400.
+- **Timeout.** `Timeout: Second-N` is honoured up to 3600 seconds, using the first usable entry. With no header the lock lasts 600 seconds, and `Infinite` is 3600. An expired lock is gone, and nothing leaks.
+- **Refresh.** `LOCK` with no body and the caller's own token in `If` restarts the clock: 200 and no `Lock-Token` header. With no `If` it is 400, and a token that isn't a live lock of the caller's on that path is 412.
+- **Limits.** At most 4096 live locks (then 507 `too_many_locks`). A path a lock already covers is 423, and so is a second `LOCK` by the same owner.
+- **`UNLOCK`** takes `Lock-Token: <token>` and answers 204. A missing or malformed header is 400, a token that names no lock on that path 409, and another user's lock 403.
+- **Whose token.** A token counts only for the caller who took it, so another user's write is 423 even with it. That matters because every token shows in `lockdiscovery`, which any reader of the path can ask for.
+- **Keys.** A lock is keyed by the path as asked, so a symlinked alias of a file is a second key.
+- **Scope.** Locks bind only the `/dav/` verbs. The `fs/*` routes and the raw `PUT` and `PATCH` doors ignore them.
+
+**What a request must prove.** Every write verb checks the locks that cover what it changes. A lock on the path itself matters to `PUT` and `PROPPATCH` on an existing file. A verb that creates or removes a member (`PUT` on a new name, `MKCOL`, `LOCK` on a missing path, `DELETE`, a `MOVE` source and destination, a `COPY` destination) also meets a lock on the folder directly above it. `DELETE` or `MOVE` of a folder meets every lock below it. Each lock found needs its token in the `If` header, else the answer is 423 `locked`.
+
+**`If` header.** The full RFC 4918 grammar is read: tagged and untagged lists, `Not`, state tokens and `[etag]` conditions. An untagged list is about the request URL, so a locked `MOVE` or `COPY` destination, or a locked file inside a folder being deleted or moved, needs a tagged list. A malformed header, or more than one `If` line, is 400. When no list holds, the answer is 412. Only then are the locks checked, and a missing token is 423.
+
+### PROPPATCH
+
+Properties are not stored. `PROPPATCH` answers 207 with one response for the path, where every property the body names gets a `403 Forbidden` propstat, so the answer never claims that anything was set. Windows sends one after every save and davfs2 for the executable bit, and a 405 there fails the save in some clients. It needs `read` on the path (404 when it is missing) and a write operation at the path or in its folder, so the Windows flow needs `read` and `upload`, while Finder's works with `upload` alone. The body is at most 64 KiB (413), and one that isn't a `propertyupdate` is 400. The lock gate applies to the path.
 
 ### PROPFIND
 
@@ -773,40 +867,48 @@ Malformed XML, any other structure, and any `DOCTYPE` (which also rules out enti
 | `getetag` | the same `ETag` GET sends | not reported |
 | `getlastmodified` | modification time, HTTP date | same |
 | `creationdate` | birth time, RFC 3339 UTC; where the filesystem has none, the earlier of ctime (Unix only) and mtime | same |
-| `supportedlock` | empty, so no locks | same |
-| `lockdiscovery` | empty | same |
+| `supportedlock` | one exclusive write `lockentry` when the caller could `LOCK` there (see [OPTIONS](#options)), else empty | same |
+| `lockdiscovery` | the live locks that cover the resource, taken on it or above it, with `locktoken`, `owner`, `depth`, `timeout` and `lockroot`. Empty when none | same |
 
-Any property the response can't give, such as an unknown name, another namespace, or `getcontentlength` on a folder, comes back in a second `propstat` with `HTTP/1.1 404 Not Found`. That includes names listed under `include`. `propname` lists only the properties that apply. A property of a different namespace is echoed as `<name xmlns="ns"/>`.
+A reader sees the locks that exist but an empty `supportedlock`. Any property the response can't give, such as an unknown name, another namespace, or `getcontentlength` on a folder, comes back in a second `propstat` with `HTTP/1.1 404 Not Found`. That includes names listed under `include`. `propname` lists only the properties that apply. A property of a different namespace is echoed as `<name xmlns="ns"/>`.
 
 **Response.** `207` with `Content-Type: application/xml; charset=utf-8`, `Cache-Control: no-cache` and `X-Content-Type-Options: nosniff`. A folder at Depth 1 is streamed, with no `Content-Length`, so memory doesn't grow with the folder size. A folder asked for without its trailing slash is answered, not redirected, with `Content-Location` set to the slash form. Conditional headers are ignored.
 
 ### Hrefs and names
 
-- Every `href` is absolute-path, starting with `/dav` (`/files/dav` under a path prefix, and so are `Content-Location` and the redirect to the UI), and percent-encoded per UTF-8 byte: everything except letters, digits, `-`, `_`, `.` and `~` is escaped. Folders end with `/`.
+- Every `href` is absolute-path, starting with `/dav` (`/files/dav` under a path prefix, and so are `Content-Location`, `Location` and the redirect to the UI), and percent-encoded per UTF-8 byte: everything except letters, digits, `-`, `_`, `.` and `~` is escaped. Folders end with `/`.
 - XML text is escaped, and characters XML can't hold are replaced with U+FFFD.
 - Names that aren't UTF-8 are left out of listings.
 
 ### Hidden files and symlinks
 
 - Dotfiles are served and listed by default, and hidden and refused (404) with `--no-dotfiles`. With `--hide`, names matching a pattern are hidden and refused (404) the same way. A symlink with a visible name that points into a hidden folder is still listed and served, and only its `linkTarget` is withheld.
-- **Permissions.** `GET`, `HEAD` and both `PROPFIND` depths need `read` on the path as asked and at its real location, as for [raw files](#raw-files). At Depth 1 a child folder the caller can't read, and a symlink whose target it can't read, is left out of the answer. Plain files are never filtered by rule. A missing path where the caller can't read is refused, not 404.
-- Symlinks follow the file server's rules: one that leaves the root is 403 on GET and left out of listings unless `--follow-external-symlinks` is on, and a broken one is 404 and left out.
-- Names that macOS probes for are always 404 on GET, HEAD and PROPFIND, and never listed: `.DS_Store`, `._*`, `.localized`, `.Spotlight-V100`, `.Trashes`, `.fseventsd`, `.TemporaryItems` and `.metadata_never_index*`. A folder with one of these names is unreachable too. Finder asks for them constantly, so the request log shows many harmless 404s. OPTIONS and the 405 methods skip this filter.
+- **Permissions.** `GET`, `HEAD` and both `PROPFIND` depths need `read` on the path as asked and at its real location, as for [raw files](#raw-files). At Depth 1 a child folder the caller can't read, and a symlink whose target it can't read, is left out of the answer. Plain files are never filtered by rule. A missing path where the caller can't read is refused, not 404. The write verbs' own permissions are in [Methods](#methods).
+- Symlinks follow the file server's rules: one that leaves the root is 403 on GET and left out of listings unless `--follow-external-symlinks` is on, and a broken one is 404 and left out. `DELETE` and `MOVE` act on the link, and `COPY` never follows one.
+- Names that macOS probes for never exist on the share: `.DS_Store`, `._*`, `.localized`, `.Spotlight-V100`, `.Trashes`, `.fseventsd`, `.TemporaryItems` and `.metadata_never_index*`. They are always 404 on GET, HEAD and PROPFIND, and never listed. A folder with one of these names is unreachable too. A verb that would create one (`PUT`, `MKCOL`, `LOCK` on a missing path, a `MOVE` or `COPY` destination) is 403 instead, and a `COPY` skips them. Finder asks for them constantly, so the request log shows many harmless 404s, and a Finder copy of a file with extended attributes may complain about its `._*` sidecar. OPTIONS and the 405 methods skip this filter.
 
 ### Status codes
 
 | status | when |
 | ------ | ---- |
-| 200 | `OPTIONS`; `GET` or `HEAD` on a file |
+| 200 | `OPTIONS`; `GET` or `HEAD` on a file; `LOCK` on an existing path, or a refresh |
+| 201 | `PUT`, `MKCOL`, `MOVE` or `COPY` made something new, with `Location`; `LOCK` created a file |
+| 204 | `PUT`, `MOVE` or `COPY` replaced something; `DELETE`; `UNLOCK` |
 | 206, 304, 416 | `GET` with `Range`, a matching `If-None-Match`, or an unsatisfiable `Range` |
-| 207 | `PROPFIND` |
+| 207 | `PROPFIND`; `PROPPATCH`; a `COPY` where some entries failed |
 | 302 | `GET` or `HEAD` on a folder |
-| 400 | a bad path, `Depth` header or PROPFIND body |
+| 400 | a bad path, `Depth`, `Overwrite`, `Destination`, `If` or `Lock-Token` header, a bad XML body, `Content-Range` on a `PUT`, a shared lock, `DELETE` or `MOVE` of a folder with a `Depth` other than `infinity` |
 | 401 | basic auth missing or wrong. With a user defined, any request under `/dav` without credentials is 401 with the challenge, `OPTIONS` included, even when the gate is open to anonymous callers, because WebDAV clients send credentials only after a challenge |
-| 403 | `Depth: infinity`; a symlink out of the root; a folder serv can't read; a rule that refuses a signed-in caller (`read is not allowed at <path>`), or an anonymous one when no user is defined |
+| 403 | `Depth: infinity` on a `PROPFIND`; a symlink out of the root; a folder serv can't read; a rule that refuses a signed-in caller (`read is not allowed at <path>`), or an anonymous one when no user is defined; a failed write guard (`write_disabled`); a pinned folder; a reserved or probe name; a `MOVE` or `COPY` onto the source or inside it; a `COPY` over the entry cap; `UNLOCK` of another user's lock |
 | 404 | nothing there, a probe name, a dotfile with `--no-dotfiles`, or a name matching `--hide` |
-| 405 | any other method |
-| 413 | a PROPFIND body over 64 KiB |
+| 405 | the write verbs for a caller the door is closed to; `MKCOL` on a name that exists; any other method |
+| 409 | a missing parent folder (`PUT`, `MKCOL`, `LOCK`, `MOVE`, `COPY`); the name is a folder; `onConflict=fail`; `UNLOCK` with a token that names no lock on the path |
+| 412 | an `If` header that doesn't hold; `If-Match`, `If-None-Match` or `If-Unmodified-Since` on a `PUT`; `Overwrite: F` on an existing destination; a refresh of a lock that isn't the caller's |
+| 413 | a PROPFIND, PROPPATCH or LOCK body over 64 KiB; a `PUT` over `--max-upload`; a `COPY` entry over it |
+| 415 | `MKCOL` with a body |
+| 423 | a lock covers a path the verb changes and its token isn't in `If`, or another user holds it; `LOCK` on a path a lock covers |
+| 502 | the `Destination` of a `MOVE` or `COPY` is on another host or outside `/dav` |
+| 507 | more than 4096 live locks; in a `COPY` 207, a tree that grew past the entry cap |
 
 ### What doesn't apply
 
@@ -822,7 +924,21 @@ Under `/dav`, these are ignored or off:
 ### Examples
 
 ```sh
-curl -i -X OPTIONS http://127.0.0.1:8080/dav/
-curl -X PROPFIND -H 'Depth: 1' http://127.0.0.1:8080/dav/
-curl -H 'Range: bytes=0-99' http://127.0.0.1:8080/dav/notes.txt
+curl -i -X OPTIONS -u me http://127.0.0.1:8080/dav/
+curl -X PROPFIND -u me -H 'Depth: 1' http://127.0.0.1:8080/dav/
+curl -u me -H 'Range: bytes=0-99' http://127.0.0.1:8080/dav/notes.txt
+
+# write (needs a login and a rule that grants the operation)
+curl -u me -T report.pdf http://127.0.0.1:8080/dav/inbox/report.pdf
+curl -u me -X MKCOL http://127.0.0.1:8080/dav/inbox/2026/
+curl -u me -X MOVE -H 'Destination: /dav/inbox/2026/report.pdf' http://127.0.0.1:8080/dav/inbox/report.pdf
+curl -u me -X COPY -H 'Destination: /dav/backup/inbox/' -H 'Overwrite: F' http://127.0.0.1:8080/dav/inbox/
+curl -u me -X DELETE http://127.0.0.1:8080/dav/inbox/2026/
+
+# lock, write under the lock, release
+curl -si -u me -X LOCK -H 'Timeout: Second-300' \
+  -d '<?xml version="1.0"?><D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>' \
+  http://127.0.0.1:8080/dav/inbox/notes.txt
+curl -u me -T notes.txt -H 'If: (<opaquelocktoken:TOKEN>)' http://127.0.0.1:8080/dav/inbox/notes.txt
+curl -u me -X UNLOCK -H 'Lock-Token: <opaquelocktoken:TOKEN>' http://127.0.0.1:8080/dav/inbox/notes.txt
 ```
