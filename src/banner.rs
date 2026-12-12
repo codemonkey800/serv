@@ -224,7 +224,14 @@ pub fn render(config: &Config, root: &Path, urls: &Urls, qr: bool) -> String {
     }
     if config.webdav {
         if let Some(base) = urls.lan.first().or(urls.local.first()) {
-            let _ = writeln!(out, "  WebDAV:   {} (read-only)", prefix.url(base, "/dav/"));
+            // Read-write needs a signed-in caller (the write door never opens for anonymous) and
+            // a rule that grants a write operation.
+            let mode = if config.has_auth() && config.access().is_ok_and(|a| a.any_write()) {
+                "read-write for signed-in users who may write"
+            } else {
+                "read-only"
+            };
+            let _ = writeln!(out, "  WebDAV:   {} ({mode})", prefix.url(base, "/dav/"));
         }
         if root.join("dav").exists() {
             let _ = writeln!(

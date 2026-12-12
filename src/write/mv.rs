@@ -1,19 +1,20 @@
 //! `POST move {path, dest}`: an entry goes into another folder, keeping its name and never
-//! replacing anything.
+//! replacing anything. WebDAV `MOVE` uses [`move_to`], which can also rename and replace.
 
 use std::fs;
 use std::io;
 use std::path::{Component, Path};
 
-use percent_encoding::percent_decode_str;
+use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 
-use super::{Ctx, WriteError, WriteResult, locate, sync_dir};
+use super::{Ctx, WriteError, WriteResult, is_the_source, locate, sync_dir};
 use crate::access::Op;
 use crate::api::list::Entry;
 use crate::safe_path::{self, PathError};
 
-const CLASH: &str = "the destination already has that name";
+pub(crate) const CLASH: &str = "the destination already has that name";
 const INTO_ITSELF: &str = "a folder can't be moved into itself";
+const ONTO_ANCESTOR: &str = "a folder can't replace the folder it is in, or one above it";
 const THROUGH_ITSELF: &str = "dest can't be the entry being moved, or inside it";
 
 /// The request path as decoded, non-empty segments. `.` and `..` stay, so they never match.
@@ -74,6 +75,26 @@ fn names_a_file(ctx: &Ctx, dest: &str) -> bool {
 /// without following its last component, so a symlink moves as the link itself; `dest` is
 /// resolved with the follow flag off, so it can't lead out of the root.
 pub fn move_entry(ctx: &Ctx, path: &str, dest: &str) -> WriteResult<Entry> {
+    move_to(ctx, path, dest, None, false).map(|(entry, _)| entry)
+}
+
+/// [`move_entry`] with the two things a WebDAV `MOVE` adds. With `new_name` the entry arrives
+/// under that name, so one call renames, moves, or both; in its own folder that is a plain
+/// rename (a case-only change included). With `overwrite`, an existing destination is replaced
+/// when the caller holds `delete` there, as asked and for real, and it isn't a pinned folder;
+/// without it a taken name is a [`CLASH`] conflict. Returns the entry at its new place and
+/// whether something was replaced.
+pub fn move_to(
+    ctx: &Ctx,
+    path: &str,
+    dest: &str,
+    new_name: Option<&str>,
+    overwrite: bool,
+) -> WriteResult<(Entry, bool)> {
+    if let Some(name) = new_name {
+        safe_path::validate_name(name)?;
+        ctx.check_new_name(name)?;
+    }
     // `rename` must hold where the entry is and where it goes, as asked and for real, so a
     // folder limit can't be dodged by moving. A folder with its own rule stays put.
     let src = locate(ctx, Op::Rename, path)?;
@@ -111,31 +132,89 @@ pub fn move_entry(ctx: &Ctx, path: &str, dest: &str) -> WriteResult<Entry> {
             return Err(WriteError::BadRequest(INTO_ITSELF));
         }
     }
-    if dir.fs_path == src.parent.fs_path {
+    let name = new_name.unwrap_or(&src.name);
+    let same_folder = dir.fs_path == src.parent.fs_path;
+    if same_folder && name == src.name {
         return Err(WriteError::Conflict("already in that folder"));
     }
-    let target = dir.fs_path.join(&src.name);
-    match fs::symlink_metadata(&target) {
-        Ok(_) => return Err(WriteError::Conflict(CLASH)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+    let target = dir.fs_path.join(name);
+    let replaced = match fs::symlink_metadata(&target) {
+        // A case-only rename on a case-insensitive filesystem sees the source itself.
+        Ok(m)
+            if same_folder
+                && is_the_source(&src.parent.fs_path, &src.lmeta, &src.name, name, &m) =>
+        {
+            None
+        }
+        Ok(_) if !overwrite => return Err(WriteError::Conflict(CLASH)),
+        Ok(m) => {
+            check_replaceable(ctx, dest, name)?;
+            // The destination is the source's own parent, or higher: replacing it would remove
+            // the source with it.
+            if src.path.starts_with(&target) {
+                return Err(WriteError::BadRequest(ONTO_ANCESTOR));
+            }
+            Some(m)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
+    };
+    match &replaced {
+        // A file over a file, or a link: one atomic rename.
+        Some(m) if src.lmeta.is_dir() || m.is_dir() => replace(&src.path, &target, m.is_dir())?,
+        _ => fs::rename(&src.path, &target).map_err(rename_error)?,
     }
-    fs::rename(&src.path, &target).map_err(|e| match e.kind() {
-        io::ErrorKind::CrossesDevices => WriteError::BadRequest("can't move between filesystems"),
-        // A folder that appeared at the target since the check above.
-        io::ErrorKind::DirectoryNotEmpty => WriteError::Conflict(CLASH),
-        // The kernel's own refusal of a folder into itself: a backstop for the check above.
-        io::ErrorKind::InvalidInput => WriteError::BadRequest(INTO_ITSELF),
-        _ => e.into(),
-    })?;
     sync_dir(&target);
     sync_dir(&src.path);
-    ctx.entry(&dir.rel, &src.name, &target)
+    let entry = ctx.entry(&dir.rel, name, &target)?;
+    Ok((entry, replaced.is_some()))
+}
+
+/// What the kernel's refusal of a rename means for the caller.
+fn rename_error(e: io::Error) -> WriteError {
+    match e.kind() {
+        io::ErrorKind::CrossesDevices => WriteError::BadRequest("can't move between filesystems"),
+        // A folder that appeared at the target since the check before it.
+        io::ErrorKind::DirectoryNotEmpty => WriteError::Conflict(CLASH),
+        // The kernel's own refusal of a folder into itself: a backstop for the check before it.
+        io::ErrorKind::InvalidInput => WriteError::BadRequest(INTO_ITSELF),
+        _ => e.into(),
+    }
+}
+
+/// The destination `name` in the folder `dest` is taken and is going to be removed: the caller
+/// must hold `delete` there, and a folder with a rule of its own (or below one) stays put.
+fn check_replaceable(ctx: &Ctx, dest: &str, name: &str) -> WriteResult<()> {
+    let path = format!(
+        "{}/{}",
+        dest.trim_end_matches('/'),
+        utf8_percent_encode(name, NON_ALPHANUMERIC)
+    );
+    let existing = locate(ctx, Op::Delete, &path)?;
+    ctx.check_pinned(&existing)
+}
+
+/// Puts `src` at `target`, which holds something that isn't a plain file under a plain file.
+/// That is moved aside first and removed only once `src` has landed, so a refused rename (a
+/// move between filesystems, say) leaves the destination as it was.
+fn replace(src: &Path, target: &Path, target_is_dir: bool) -> WriteResult<()> {
+    let aside = target.with_file_name(format!(".serv-upload-{:016x}.part", rand::random::<u64>()));
+    fs::rename(target, &aside)?;
+    if let Err(e) = fs::rename(src, target) {
+        let _ = fs::rename(&aside, target);
+        return Err(rename_error(e));
+    }
+    let _ = if target_is_dir {
+        fs::remove_dir_all(&aside)
+    } else {
+        fs::remove_file(&aside)
+    };
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
     use super::*;
@@ -175,6 +254,25 @@ mod tests {
 
     fn read(root: &Path, rel: &str) -> String {
         fs::read_to_string(root.join(rel)).unwrap()
+    }
+
+    #[test]
+    fn a_name_that_folds_onto_the_source_is_the_source_even_without_file_identity() {
+        // What Windows shows: the lookup of `B.txt` answers with `b.txt`'s own metadata, and the
+        // folder lists only `b.txt`. Another file's metadata stands in for a missing identity.
+        let (tmp, _) = setup();
+        write(tmp.path(), "b.txt", "src");
+        write(tmp.path(), "other.txt", "other");
+        let src = fs::symlink_metadata(tmp.path().join("b.txt")).unwrap();
+        let found = fs::symlink_metadata(tmp.path().join("other.txt")).unwrap();
+        assert!(is_the_source(tmp.path(), &src, "b.txt", "B.txt", &found));
+        // Not when the name does not fold to the source's, or the folder lists it as its own.
+        assert!(!is_the_source(tmp.path(), &src, "b.txt", "c.txt", &found));
+        // On a case-sensitive filesystem a real `B.txt` is listed, so it is another entry.
+        if !tmp.path().join("B.txt").exists() {
+            write(tmp.path(), "B.txt", "different");
+            assert!(!is_the_source(tmp.path(), &src, "b.txt", "B.txt", &found));
+        }
     }
 
     #[test]
@@ -552,5 +650,172 @@ mod tests {
             matches!(err, WriteError::Path(PathError::NotFound)),
             "{err:?}"
         );
+    }
+
+    /// A context that holds exactly `ops`.
+    fn ctx_with(dir: &Path, ops: Ops) -> Ctx {
+        let mut ctx = ctx_for(dir, true, false);
+        ctx.access = Arc::new(Access::from_flags(ops, &[], false));
+        ctx
+    }
+
+    #[test]
+    fn move_to_renames_in_place() {
+        let (tmp, ctx) = setup();
+        write(tmp.path(), "a.txt", "a");
+        let (e, replaced) = move_to(&ctx, "/a.txt", "/", Some("b.txt"), false).unwrap();
+        assert_eq!(e.path, "/b.txt");
+        assert!(!replaced);
+        assert!(!tmp.path().join("a.txt").exists());
+        assert_eq!(read(tmp.path(), "b.txt"), "a");
+        // The same name in the same folder is still nothing to do.
+        let err = move_to(&ctx, "/b.txt", "/", Some("b.txt"), true).unwrap_err();
+        assert!(matches!(err, WriteError::Conflict(_)), "{err:?}");
+    }
+
+    #[test]
+    fn move_to_moves_and_renames_at_once() {
+        let (tmp, ctx) = setup();
+        mkdir(tmp.path(), "d");
+        mkdir(tmp.path(), "src/inner");
+        write(tmp.path(), "a.txt", "a");
+        write(tmp.path(), "src/inner/f.txt", "f");
+        let (e, _) = move_to(&ctx, "/a.txt", "/d/", Some("z.txt"), false).unwrap();
+        assert_eq!(e.path, "/d/z.txt");
+        assert_eq!(read(tmp.path(), "d/z.txt"), "a");
+        let (e, _) = move_to(&ctx, "/src/", "/d", Some("moved"), false).unwrap();
+        assert!(e.is_dir);
+        assert_eq!(read(tmp.path(), "d/moved/inner/f.txt"), "f");
+        assert!(!tmp.path().join("src").exists());
+    }
+
+    #[test]
+    fn move_to_checks_the_new_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = ctx_for(tmp.path(), false, false);
+        write(tmp.path(), "a.txt", "a");
+        for bad in ["", "..", "x/y"] {
+            let err = move_to(&ctx, "/a.txt", "/", Some(bad), true).unwrap_err();
+            assert!(matches!(err, WriteError::Path(_)), "{bad:?}: {err:?}");
+        }
+        for hidden in [".dot", ".serv-upload-x.part"] {
+            let err = move_to(&ctx, "/a.txt", "/", Some(hidden), true).unwrap_err();
+            assert!(matches!(err, WriteError::Forbidden(_)), "{hidden}: {err:?}");
+        }
+        assert_eq!(read(tmp.path(), "a.txt"), "a");
+    }
+
+    #[test]
+    fn move_to_without_overwrite_refuses_a_taken_name() {
+        let (tmp, ctx) = setup();
+        write(tmp.path(), "a.txt", "a");
+        write(tmp.path(), "b.txt", "b");
+        let err = move_to(&ctx, "/a.txt", "/", Some("b.txt"), false).unwrap_err();
+        assert!(matches!(err, WriteError::Conflict(CLASH)), "{err:?}");
+        assert_eq!(read(tmp.path(), "a.txt"), "a");
+        assert_eq!(read(tmp.path(), "b.txt"), "b");
+    }
+
+    #[test]
+    fn move_to_replaces_a_file_with_a_file() {
+        let (tmp, ctx) = setup();
+        mkdir(tmp.path(), "d");
+        write(tmp.path(), "a.txt", "new");
+        write(tmp.path(), "d/a.txt", "old");
+        let (e, replaced) = move_to(&ctx, "/a.txt", "/d/", None, true).unwrap();
+        assert!(replaced);
+        assert_eq!(e.path, "/d/a.txt");
+        assert_eq!(read(tmp.path(), "d/a.txt"), "new");
+        assert!(!tmp.path().join("a.txt").exists());
+        // Nothing is left behind in the folder.
+        assert_eq!(fs::read_dir(tmp.path().join("d")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn move_to_replaces_folders_and_across_kinds() {
+        let (tmp, ctx) = setup();
+        mkdir(tmp.path(), "src");
+        mkdir(tmp.path(), "dst/x/deep");
+        write(tmp.path(), "src/f.txt", "f");
+        write(tmp.path(), "dst/x/deep/old.txt", "old");
+        // A folder over a non-empty folder.
+        let (_, replaced) = move_to(&ctx, "/src/", "/dst/", Some("x"), true).unwrap();
+        assert!(replaced);
+        assert_eq!(read(tmp.path(), "dst/x/f.txt"), "f");
+        assert!(!tmp.path().join("dst/x/deep").exists());
+        // A file over a folder, then a folder over a file.
+        write(tmp.path(), "file", "F");
+        let (_, replaced) = move_to(&ctx, "/file", "/dst/", Some("x"), true).unwrap();
+        assert!(replaced);
+        assert_eq!(read(tmp.path(), "dst/x"), "F");
+        mkdir(tmp.path(), "dir");
+        write(tmp.path(), "dir/in.txt", "i");
+        let (_, replaced) = move_to(&ctx, "/dir/", "/dst/", Some("x"), true).unwrap();
+        assert!(replaced);
+        assert_eq!(read(tmp.path(), "dst/x/in.txt"), "i");
+        assert_eq!(fs::read_dir(tmp.path().join("dst")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn move_to_replacing_needs_delete_at_the_destination() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = ctx_with(tmp.path(), Ops::of(Op::Rename));
+        write(tmp.path(), "a.txt", "new");
+        write(tmp.path(), "b.txt", "old");
+        let err = move_to(&ctx, "/a.txt", "/", Some("b.txt"), true).unwrap_err();
+        assert!(
+            matches!(err, WriteError::Denied { op: Op::Delete, .. }),
+            "{err:?}"
+        );
+        assert_eq!(read(tmp.path(), "a.txt"), "new");
+        assert_eq!(read(tmp.path(), "b.txt"), "old");
+        // With `delete` too it goes through; a free name never needed it.
+        let ctx = ctx_with(tmp.path(), Ops::of(Op::Rename).with(Op::Delete));
+        move_to(&ctx, "/a.txt", "/", Some("b.txt"), true).unwrap();
+        assert_eq!(read(tmp.path(), "b.txt"), "new");
+        let ctx = ctx_with(tmp.path(), Ops::of(Op::Rename));
+        move_to(&ctx, "/b.txt", "/", Some("c.txt"), true).unwrap();
+    }
+
+    #[test]
+    fn move_to_never_replaces_the_folder_it_comes_from() {
+        let (tmp, ctx) = setup();
+        mkdir(tmp.path(), "a/b");
+        write(tmp.path(), "a/b/f.txt", "f");
+        let err = move_to(&ctx, "/a/b/", "/", Some("a"), true).unwrap_err();
+        assert!(matches!(err, WriteError::BadRequest(_)), "{err:?}");
+        assert_eq!(read(tmp.path(), "a/b/f.txt"), "f");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_to_replacing_a_link_removes_the_link_only() {
+        use std::os::unix::fs::symlink;
+        let (tmp, ctx) = setup();
+        mkdir(tmp.path(), "real");
+        write(tmp.path(), "real/keep.txt", "k");
+        write(tmp.path(), "a.txt", "a");
+        symlink("real", tmp.path().join("alias")).unwrap();
+        let (_, replaced) = move_to(&ctx, "/a.txt", "/", Some("alias"), true).unwrap();
+        assert!(replaced);
+        assert_eq!(read(tmp.path(), "alias"), "a");
+        assert_eq!(read(tmp.path(), "real/keep.txt"), "k");
+    }
+
+    #[test]
+    fn move_to_refuses_a_pinned_destination_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = ctx_for(tmp.path(), true, false);
+        ctx.access = Arc::new(Access::from_flags(
+            Ops::WRITE,
+            &[(PathBuf::from("pin"), Ops::WRITE)],
+            false,
+        ));
+        mkdir(tmp.path(), "pin");
+        write(tmp.path(), "pin/f.txt", "f");
+        mkdir(tmp.path(), "plain");
+        let err = move_to(&ctx, "/plain/", "/", Some("pin"), true).unwrap_err();
+        assert!(matches!(err, WriteError::Forbidden(_)), "{err:?}");
+        assert_eq!(read(tmp.path(), "pin/f.txt"), "f");
     }
 }

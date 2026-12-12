@@ -9,6 +9,7 @@ use anyhow::{Context, Result};
 use crate::access::{Access, Users};
 use crate::archive::ZipCache;
 use crate::config::Config;
+use crate::dav::locks::Locks;
 use crate::files::hash::Hashes;
 use crate::layers::headers::ResponseHeaders;
 use crate::layers::log::AccessLog;
@@ -46,6 +47,8 @@ pub struct AppState {
     pub access: Arc<Access>,
     /// The partial files of resumable uploads, and their write locks.
     pub partials: Arc<Partials>,
+    /// The WebDAV write locks, in memory.
+    pub locks: Arc<Locks>,
 }
 
 impl AppState {
@@ -73,6 +76,7 @@ impl AppState {
             hashes: Arc::new(Hashes::new()),
             reload: Arc::new(Reload::new(&config, names.clone())),
             partials: Arc::new(Partials::default()),
+            locks: Arc::new(Locks::new()),
             config: Arc::new(config),
         })
     }

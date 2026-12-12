@@ -5,6 +5,21 @@ use std::path::Path;
 
 use serv::config::Config;
 
+/// Checks the answer to a request whose body the server refuses without reading it all: the
+/// status when it arrives, or a send error. A server that replies early and closes while the
+/// client is still writing makes Windows abort the send (os error 10053) before the reply is
+/// read, and Linux and macOS may do the same on a reset, so an error here is not a failure.
+/// What the refusal left behind is the caller's to check.
+pub fn assert_refused(
+    sent: Result<reqwest::Response, reqwest::Error>,
+    want: reqwest::StatusCode,
+    what: &str,
+) {
+    if let Ok(r) = sent {
+        assert_eq!(r.status(), want, "{what}");
+    }
+}
+
 pub struct TestServer {
     /// Base URL without a trailing slash, like `http://127.0.0.1:54321`.
     pub url: String,

@@ -261,7 +261,7 @@ pub struct Cli {
     #[arg(long, value_name = "DIR", env = "SERV_ANONYMOUS", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     pub anonymous: Option<String>,
 
-    /// Serve the folder over read-only WebDAV at /dav/.
+    /// Serve the folder over WebDAV at /dav/, read-write for signed-in users who may write.
     #[arg(long, env = "SERV_WEBDAV")]
     pub webdav: bool,
 

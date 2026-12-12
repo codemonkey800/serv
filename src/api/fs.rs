@@ -128,44 +128,11 @@ pub async fn edit(State(s): State<AppState>, req: Request) -> Response {
         Ok(up) => up,
         Err(e) => return write_error(&s, &asker, e),
     };
-    // The cap is 1 MiB, or `--max-upload` when that is smaller.
-    let cap = s
-        .config
-        .max_upload_bytes()
-        .map_or(write::EDIT_MAX_BYTES, |m| m.min(write::EDIT_MAX_BYTES));
-    let too_large = || {
-        if cap < write::EDIT_MAX_BYTES {
-            write_error(&s, &asker, WriteError::TooLarge)
-        } else {
-            super::error(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "too_large",
-                "text files over 1 MiB can't be edited here",
-            )
-        }
+    let declared = content_length(req.headers());
+    let text = match read_edit_body(&s, &asker, declared, req.into_body()).await {
+        Ok(t) => t,
+        Err(r) => return r,
     };
-    let declared = req
-        .headers()
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok());
-    if declared.is_some_and(|len| len > cap) {
-        return too_large();
-    }
-    let mut text = Vec::new();
-    let mut stream = req.into_body().into_data_stream();
-    while let Some(chunk) = stream.next().await {
-        let Ok(chunk) = chunk else {
-            return bad_request("the upload was interrupted");
-        };
-        if text.len() as u64 + chunk.len() as u64 > cap {
-            return too_large();
-        }
-        text.extend_from_slice(&chunk);
-    }
-    if std::str::from_utf8(&text).is_err() {
-        return bad_request("the body must be UTF-8 text");
-    }
     // `finish_upload` checks the preconditions again just before the rename.
     match stream_into_place(ctx, up, s.config.max_upload_bytes(), Body::from(text))
         .await
@@ -174,6 +141,59 @@ pub async fn edit(State(s): State<AppState>, req: Request) -> Response {
         Ok(placed) => upload_response(&placed),
         Err(r) => r,
     }
+}
+
+/// The request's `Content-Length`, when it is there and a number.
+pub(crate) fn content_length(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+}
+
+/// Reads the body of an edit (`PUT /__serv/api/fs/edit`, or a WebDAV `PUT` that runs as an
+/// edit): at most 1 MiB, or `--max-upload` when that is smaller, and UTF-8 text. `declared` is
+/// the length the client announced; one over the cap is refused before a byte is read. A failure
+/// is already the response to send.
+pub(crate) async fn read_edit_body(
+    s: &AppState,
+    asker: &Asker,
+    declared: Option<u64>,
+    body: Body,
+) -> Result<Vec<u8>, Response> {
+    let cap = s
+        .config
+        .max_upload_bytes()
+        .map_or(write::EDIT_MAX_BYTES, |m| m.min(write::EDIT_MAX_BYTES));
+    let too_large = || {
+        if cap < write::EDIT_MAX_BYTES {
+            write_error(s, asker, WriteError::TooLarge)
+        } else {
+            super::error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "too_large",
+                "text files over 1 MiB can't be edited here",
+            )
+        }
+    };
+    if declared.is_some_and(|len| len > cap) {
+        return Err(too_large());
+    }
+    let mut text = Vec::new();
+    let mut stream = body.into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        let Ok(chunk) = chunk else {
+            return Err(bad_request("the upload was interrupted"));
+        };
+        if text.len() as u64 + chunk.len() as u64 > cap {
+            return Err(too_large());
+        }
+        text.extend_from_slice(&chunk);
+    }
+    if std::str::from_utf8(&text).is_err() {
+        return Err(bad_request("the body must be UTF-8 text"));
+    }
+    Ok(text)
 }
 
 /// The answer of a finished API upload: 200 with the `Entry` and its `ETag`.
@@ -185,7 +205,7 @@ fn upload_response(placed: &write::Placed) -> Response {
 
 /// The request's `If-Match`, `If-None-Match` and `If-Unmodified-Since`. Repeated lists are
 /// joined, and a date that doesn't parse is ignored (RFC 9110 section 13.1.4).
-fn preconditions(headers: &HeaderMap) -> Preconditions {
+pub(crate) fn preconditions(headers: &HeaderMap) -> Preconditions {
     let list = |name| {
         let mut values = headers.get_all(name).iter();
         let first = values.next()?;
@@ -206,7 +226,7 @@ fn preconditions(headers: &HeaderMap) -> Preconditions {
     }
 }
 
-fn set_etag(res: &mut Response, etag: &str) {
+pub(crate) fn set_etag(res: &mut Response, etag: &str) {
     if let Ok(v) = header::HeaderValue::from_str(etag) {
         res.headers_mut().insert(header::ETAG, v);
     }
@@ -295,7 +315,10 @@ fn put_response(s: &AppState, placed: &write::Placed) -> Response {
 
 /// The `onConflict` query value: `default` when it isn't given, a 400 when it isn't `fail`,
 /// `overwrite` or `rename`. The last one given counts.
-fn on_conflict_param(query: Option<&str>, default: OnConflict) -> Result<OnConflict, Response> {
+pub(crate) fn on_conflict_param(
+    query: Option<&str>,
+    default: OnConflict,
+) -> Result<OnConflict, Response> {
     let mut found = None;
     for (key, raw) in raw_params(query) {
         if key == "onConflict" {
@@ -394,7 +417,7 @@ async fn do_upload(
 
 /// Runs the folder rules, the existence check and the preconditions for `op`, before any body is
 /// read. Nothing is written: the part file is only named.
-async fn prepare(
+pub(crate) async fn prepare(
     ctx: &Ctx,
     op: Op,
     path: String,
@@ -412,7 +435,7 @@ async fn prepare(
 
 /// Streams `body` into the part file of a prepared target, then moves it into place (which
 /// checks the preconditions again, just before the rename).
-async fn stream_into_place(
+pub(crate) async fn stream_into_place(
     ctx: Ctx,
     up: write::UploadTarget,
     max: Option<u64>,
@@ -500,7 +523,7 @@ pub async fn delete(State(s): State<AppState>, req: Request) -> Response {
     }
 }
 
-fn ctx(s: &AppState, caller: Caller) -> Ctx {
+pub(crate) fn ctx(s: &AppState, caller: Caller) -> Ctx {
     Ctx {
         root: s.root.clone(),
         access: s.access.clone(),
@@ -521,10 +544,11 @@ fn ctx(s: &AppState, caller: Caller) -> Ctx {
 /// Which route family a request came in by. The raw door has no `X-Serv-Write` header to
 /// lean on, so it holds a stricter line elsewhere (see [`guard`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Door {
+pub(crate) enum Door {
     /// `/__serv/api/fs/*`.
     Api,
-    /// `PUT` on a file's own path, see [`put`].
+    /// `PUT` on a file's own path, see [`put`]. It is also the door of the WebDAV write verbs
+    /// under `/dav/` (see [`crate::dav::door`]): those clients can't send `X-Serv-Write` either.
     RawPut,
 }
 
@@ -553,7 +577,7 @@ enum Door {
 /// location, against the folder rules. A refusal there is 401 or 403 the same way as in step 2.
 /// An upload's path is in the query (or, raw, the URL), so that check also runs before its body
 /// is read.
-fn guard(
+pub(crate) fn guard(
     s: &AppState,
     asker: &Asker,
     op: Op,
@@ -647,7 +671,7 @@ fn origin_allowed(headers: &HeaderMap, uri: &Uri) -> bool {
 }
 
 /// Whether `origin` (`scheme://host[:port]`) names the same host and port as `host`.
-fn origin_matches(origin: &str, host: &str) -> bool {
+pub(crate) fn origin_matches(origin: &str, host: &str) -> bool {
     let Some((scheme, authority)) = origin.split_once("://") else {
         return false;
     };
@@ -688,7 +712,7 @@ async fn guarded_json<T: DeserializeOwned>(
 }
 
 /// Runs blocking filesystem work off the async runtime.
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> WriteResult<T> + Send + 'static,
 ) -> WriteResult<T> {
     tokio::task::spawn_blocking(f)
@@ -709,7 +733,7 @@ fn bad_request(message: &str) -> Response {
     super::error(StatusCode::BAD_REQUEST, "bad_request", message)
 }
 
-fn write_error(s: &AppState, asker: &Asker, e: WriteError) -> Response {
+pub(crate) fn write_error(s: &AppState, asker: &Asker, e: WriteError) -> Response {
     match e {
         WriteError::Path(p) => super::path_error(p),
         WriteError::BadRequest(m) => bad_request(m),
@@ -743,15 +767,15 @@ fn write_error(s: &AppState, asker: &Asker, e: WriteError) -> Response {
 mod tests {
     use axum::http::{HeaderMap, HeaderValue, Uri, header};
 
-    use super::{
-        Door, fetch_site_allowed, guard, host_is_literal, open_part, origin_allowed, origin_matches,
-    };
+    use super::{Door, fetch_site_allowed, guard, host_is_literal, origin_allowed, origin_matches};
     use crate::access::{Caller, Op};
 
     #[cfg(unix)]
     #[tokio::test]
     async fn private_part_file_is_created_0600() {
         use std::os::unix::fs::PermissionsExt;
+
+        use super::open_part;
         let tmp = tempfile::tempdir().unwrap();
         let part = tmp.path().join(".serv-upload-test.part");
         let file = open_part(&part, true).await.unwrap();
