@@ -12,6 +12,11 @@ export function preloadedText(url: string): Promise<string> | undefined {
   return textCache.get(url);
 }
 
+/** Drops a preloaded body, once the file behind it has been saved. */
+export function forgetPreloaded(url: string) {
+  textCache.delete(url);
+}
+
 /** Test hook. */
 export function clearPreloads() {
   textCache.clear();

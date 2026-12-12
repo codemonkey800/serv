@@ -1,10 +1,13 @@
 import { fireEvent, render, screen } from '@solidjs/testing-library';
+import { Show } from '@solidjs/web';
 import { createSignal, flush } from 'solid-js';
+import { press } from '../../browser/testutil';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import type { Entry, EntryKind } from '../../api/types';
 import { theme } from '../../app/theme';
 import { clearPreloads } from '../../viewer/preload';
-import type { ViewerProps } from '../types';
+import type { EditProps, ViewerProps } from '../types';
+import { ToastHost } from '../../lib/toast';
 import CodeViewer, { MAX_BYTES, WRAP_KEY } from '.';
 import { clickRange, lineHash, parseLineHash, splitLines } from './lines';
 
@@ -24,8 +27,8 @@ function entry(name: string, kind: EntryKind, size: number): Entry {
   return { name, path: '/d/' + name, kind, mime: 'text/plain', size, mtime: 0, isDir: false, isSymlink: false, hidden: false };
 }
 
-function props(e: Entry): ViewerProps {
-  return { entry: e, src: '/d/' + e.name, siblings: [e], onEnded() {}, setActions() {} };
+function props(e: Entry, edit?: EditProps): ViewerProps {
+  return { entry: e, src: '/d/' + e.name, siblings: [e], onEnded() {}, setActions() {}, edit };
 }
 
 const numbered = (n: number) => Array.from({ length: n }, (_, i) => `let v${i + 1} = ${i + 1};`).join('\n') + '\n';
@@ -293,5 +296,128 @@ describe('code viewer, plain path', () => {
     expect(container.querySelector('.cl[data-line="20000"]')).toHaveClass('hi');
     expect(container.querySelector('.cl[data-line="1"]')).toBeNull();
     expect(scrollTo).toHaveBeenCalled();
+  });
+});
+
+describe('edit mode', () => {
+  /** Serves `body` for GET and answers a PUT with the text it carried, as the server would. */
+  function disk(body: string) {
+    const state = { body, gets: 0, puts: [] as string[] };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        if (init?.method === 'PUT') {
+          state.body = String(init.body);
+          state.puts.push(state.body);
+          const e = { ...entry('a.rs', 'code', state.body.length), mtime: 5 };
+          return new Response(JSON.stringify(e), { headers: { ETag: '"v2"', 'Content-Type': 'application/json' } });
+        }
+        state.gets++;
+        return new Response(state.body, { headers: { ETag: '"v1"' } });
+      }),
+    );
+    return state;
+  }
+  const editProps = (over: Partial<EditProps> = {}): EditProps => ({
+    maxBytes: 1024,
+    onSaved: vi.fn(),
+    setDirty: vi.fn(),
+    ...over,
+  });
+
+  it('has no Edit button without edit props', async () => {
+    serve('x\n');
+    render(() => <CodeViewer {...props(entry('a.rs', 'code', 2))} />);
+    await settle();
+    expect(document.querySelector('[data-action="edit"]')).toBeNull();
+  });
+
+  it('disables Edit over the cap, with the reason', async () => {
+    serve('x\n');
+    render(() => <CodeViewer {...props(entry('a.rs', 'code', 5000), editProps())} />);
+    await settle();
+    const b = document.querySelector('[data-action="edit"]') as HTMLButtonElement;
+    expect(b.disabled).toBe(true);
+    expect(b.title).toMatch(/read-only/);
+    press('e');
+    await settle();
+    expect(document.querySelector('[data-editor]')).toBeNull();
+  });
+
+  it('swaps the viewer for the editor, on the button and on E, and Done goes back', async () => {
+    disk('let a = 1;\n');
+    const { container } = render(() => <CodeViewer {...props(entry('a.rs', 'code', 11), editProps())} />);
+    await settle();
+    fireEvent.click(document.querySelector('[data-action="edit"]')!);
+    await vi.waitFor(() => expect(screen.getByLabelText('Edit a.rs')).toBeInTheDocument());
+    expect(container.querySelector('.cv')).toHaveAttribute('hidden');
+    fireEvent.click(document.querySelector('[data-action="done"]')!);
+    await settle();
+    expect(document.querySelector('[data-editor]')).toBeNull();
+    expect(container.querySelector('.cv')).not.toHaveAttribute('hidden');
+  });
+
+  it('opens on the E key', async () => {
+    disk('x\n');
+    render(() => <CodeViewer {...props(entry('a.rs', 'code', 2), editProps())} />);
+    await settle();
+    press('e');
+    await vi.waitFor(() => expect(screen.getByLabelText('Edit a.rs')).toBeInTheDocument());
+  });
+
+  it('shows the saved text on leaving, without fetching the file again, and clears the dirty lock', async () => {
+    const d = disk('old\n');
+    const [e, setE] = createSignal(entry('a.rs', 'code', 4));
+    const setDirty = vi.fn();
+    const onSaved = vi.fn((saved: Entry) => setE(saved));
+    const { container } = render(() => (
+      <>
+        <CodeViewer {...props(e(), editProps({ setDirty, onSaved }))} />
+        <ToastHost />
+      </>
+    ));
+    await settle();
+    expect(container.querySelector('.cl pre')?.textContent).toBe('old');
+    press('e');
+    const field = (await vi.waitFor(() => screen.getByLabelText('Edit a.rs'))) as HTMLTextAreaElement;
+    await settle();
+    fireEvent.input(field, { target: { value: 'brand new\n' } });
+    await settle();
+    expect(setDirty).toHaveBeenLastCalledWith(true);
+    fireEvent.click(document.querySelector('[data-action="save"]')!);
+    await settle();
+    expect(d.puts).toEqual(['brand new\n']);
+    expect(onSaved).toHaveBeenCalledTimes(1);
+    expect(setDirty).toHaveBeenLastCalledWith(false);
+    const getsAfterSave = d.gets;
+    fireEvent.click(document.querySelector('[data-action="done"]')!);
+    await settle();
+    expect(setDirty).toHaveBeenLastCalledWith(false);
+    expect(container.querySelector('.cl pre')?.textContent).toBe('brand new');
+    // Only the editor's own cache refresh read the file after the save; the viewer took the text.
+    expect(d.gets).toBe(getsAfterSave);
+    expect(container.querySelector('.meta')?.textContent).toContain('1 line');
+  });
+
+  it('clears the dirty lock when the editor goes away with unsaved changes', async () => {
+    disk('old\n');
+    const setDirty = vi.fn();
+    const [on, setOn] = createSignal(true);
+    render(() => (
+      <Show when={on()}>
+        <CodeViewer {...props(entry('a.rs', 'code', 4), editProps({ setDirty }))} />
+      </Show>
+    ));
+    await settle();
+    press('e');
+    const field = (await vi.waitFor(() => screen.getByLabelText('Edit a.rs'))) as HTMLTextAreaElement;
+    await settle();
+    fireEvent.input(field, { target: { value: 'changed\n' } });
+    await settle();
+    expect(setDirty).toHaveBeenLastCalledWith(true);
+    setOn(false);
+    flush();
+    await settle();
+    expect(setDirty).toHaveBeenLastCalledWith(false);
   });
 });

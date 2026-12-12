@@ -128,6 +128,8 @@ pub struct Config {
     pub allow_rename: bool,
     /// `--allow-delete` with no folder: allow deleting everywhere.
     pub allow_delete: bool,
+    /// `--allow-edit` with no folder: allow editing text files everywhere.
+    pub allow_edit: bool,
     /// The `--allow-*=DIR` forms, as written: the operation and the folder, relative to the
     /// served root. `access` checks them against the disk.
     pub allow_dirs: Vec<(Op, String)>,
@@ -217,7 +219,7 @@ impl Config {
         } else {
             bind::normalize(cli.address)
         };
-        let mut allow_bools = [false; 4];
+        let mut allow_bools = [false; 5];
         let mut allow_dirs = Vec::new();
         let mut allow_words = Vec::new();
         for (i, (value, op)) in [
@@ -225,6 +227,7 @@ impl Config {
             (cli.allow_mkdir, Op::Mkdir),
             (cli.allow_rename, Op::Rename),
             (cli.allow_delete, Op::Delete),
+            (cli.allow_edit, Op::Edit),
         ]
         .into_iter()
         .enumerate()
@@ -302,6 +305,7 @@ impl Config {
             allow_mkdir: allow_bools[1],
             allow_rename: allow_bools[2],
             allow_delete: allow_bools[3],
+            allow_edit: allow_bools[4],
             allow_dirs,
             allow_words,
             anonymous,
@@ -372,6 +376,7 @@ impl Config {
             allow_mkdir: false,
             allow_rename: false,
             allow_delete: false,
+            allow_edit: false,
             allow_dirs: Vec::new(),
             allow_words: Vec::new(),
             anonymous: false,
@@ -567,6 +572,7 @@ impl Config {
             || self.allow_mkdir
             || self.allow_rename
             || self.allow_delete
+            || self.allow_edit
             || !self.allow_dirs.is_empty()
         {
             bail!(
@@ -784,7 +790,7 @@ impl Config {
         Users::new(users.into_iter().map(|(_, u)| u).collect()).map_err(|e| anyhow!("{e}"))
     }
 
-    /// The write operations the flags turn on: all four with `--write`, else the `--allow-*`
+    /// The write operations the flags turn on: all five with `--write`, else the `--allow-*`
     /// flags that are set.
     pub fn write_ops(&self) -> Ops {
         if self.write {
@@ -795,6 +801,7 @@ impl Config {
             (self.allow_mkdir, Op::Mkdir),
             (self.allow_rename, Op::Rename),
             (self.allow_delete, Op::Delete),
+            (self.allow_edit, Op::Edit),
         ]
         .into_iter()
         .filter(|(on, _)| *on)
@@ -828,6 +835,7 @@ impl Config {
                     Op::Mkdir => ("allow_mkdir", "--allow-mkdir (or SERV_ALLOW_MKDIR)"),
                     Op::Rename => ("allow_rename", "--allow-rename (or SERV_ALLOW_RENAME)"),
                     Op::Delete => ("allow_delete", "--allow-delete (or SERV_ALLOW_DELETE)"),
+                    Op::Edit => ("allow_edit", "--allow-edit (or SERV_ALLOW_EDIT)"),
                     Op::Read => continue,
                 };
                 let source = self.named(id, flag);
@@ -935,6 +943,7 @@ impl Config {
                     ("allow_mkdir", "--allow-mkdir", self.allow_mkdir),
                     ("allow_rename", "--allow-rename", self.allow_rename),
                     ("allow_delete", "--allow-delete", self.allow_delete),
+                    ("allow_edit", "--allow-edit", self.allow_edit),
                     ("anonymous", "--anonymous", self.anonymous),
                 ];
                 if let Some((id, flag, _)) = on.iter().find(|(_, _, on)| *on) {
@@ -1006,6 +1015,7 @@ impl Config {
             (self.allow_mkdir, "--allow-mkdir"),
             (self.allow_rename, "--allow-rename"),
             (self.allow_delete, "--allow-delete"),
+            (self.allow_edit, "--allow-edit"),
         ] {
             if on {
                 flags.push(name.to_string());

@@ -51,6 +51,7 @@ pub fn routes(config: &Config) -> Router<AppState> {
                 .head(fs::resume::head)
                 .delete(fs::resume::delete),
         )
+        .route("/__serv/api/fs/edit", put(fs::edit))
         .route("/__serv/api/fs/mkdir", post(fs::mkdir))
         .route("/__serv/api/fs/rename", post(fs::rename))
         .route("/__serv/api/fs/move", post(fs::mv::handler))

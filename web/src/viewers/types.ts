@@ -18,6 +18,17 @@ export interface ViewerProps {
   onEnded: () => void;
   /** Toolbar buttons this viewer adds. */
   setActions: (a: ViewerAction[]) => void;
+  /** Present only when the file may be edited here: the caller holds `edit`, it is a real file. */
+  edit?: EditProps;
+}
+
+export interface EditProps {
+  /** The size cap in bytes (`info.maxEdit`). */
+  maxBytes: number;
+  /** Called after each save with the entry the server returned. */
+  onSaved: (e: Entry) => void;
+  /** Reports unsaved changes, so the frame can lock navigation. */
+  setDirty: (d: boolean) => void;
 }
 
 export interface ViewerAction {

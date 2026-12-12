@@ -56,12 +56,13 @@ fn flags_about_folders_are_accepted_on_a_file() {
 #[test]
 fn flags_that_need_a_folder_are_refused_on_a_file() {
     let (_d, file) = file_root();
-    let cases: [Case; 7] = [
+    let cases: [Case; 8] = [
         ("--write", |c| c.write = true),
         ("--allow-upload", |c| c.allow_upload = true),
         ("--allow-mkdir", |c| c.allow_mkdir = true),
         ("--allow-rename", |c| c.allow_rename = true),
         ("--allow-delete", |c| c.allow_delete = true),
+        ("--allow-edit", |c| c.allow_edit = true),
         ("--webdav", |c| c.webdav = true),
         ("--spa", |c| c.spa = Some("index.html".into())),
     ];
@@ -120,6 +121,7 @@ fn write_flags_with_a_folder_are_refused_on_a_file() {
         (Op::Mkdir, "--allow-mkdir=inbox"),
         (Op::Rename, "--allow-rename=inbox"),
         (Op::Delete, "--allow-delete=inbox"),
+        (Op::Edit, "--allow-edit=inbox"),
     ] {
         let mut c = Config::for_root(&file);
         c.allow_dirs = vec![(op, "inbox".into())];

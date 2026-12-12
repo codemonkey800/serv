@@ -124,7 +124,7 @@ field is listed here. All internal routes live under `/__serv/`; every other pat
 ```
 
 `parent` is `null` at the root, and below it when the caller can't read the parent folder, as asked or at its real location (a folder reached by URL under a closed one). `can` lists the operations the caller has in this folder, in the
-order `read`, `upload`, `mkdir`, `rename`, `delete`. It is per folder: with `--allow-upload=inbox`,
+order `read`, `upload`, `mkdir`, `rename`, `delete`, `edit`. It is per folder: with `--allow-upload=inbox`,
 `/inbox/` and the folders under it list `upload` and every other folder does not. It is what both
 [write path checks](#folder-limits) allow, so it is what a write to that folder can do: a symlink
 that leads to a folder with fewer operations lists only what both ends allow. `writable` is true
@@ -143,8 +143,8 @@ when `can` holds any write operation. A folder outside the served folder, reache
 | `unauthorized`    | 401    | basic auth missing or wrong, or an anonymous caller lacks a permission and a user is defined |
 | `forbidden`       | 403    | the path is outside what serv may serve, the operation isn't allowed (`--allow-*`), the operation isn't allowed in that folder, the folder is pinned, or a rule refuses a caller who can't sign in or is signed in (`read is not allowed at <path>`) |
 | `not_found`       | 404    | nothing there                                   |
-| `conflict`        | 409, 412 | the target exists, or a folder isn't empty (409); a resumable upload's `Upload-Offset` isn't what the server holds (409, with the real offset in an `Upload-Offset` header); an upload's `If-Match`, `If-None-Match` or `If-Unmodified-Since` doesn't hold (412) |
-| `too_large`       | 413    | the upload exceeds `--max-upload`, or a subtitle file is over 32 MiB |
+| `conflict`        | 409, 412 | the target exists, or a folder isn't empty (409); an edit's target is a symlink, over 1 MiB, not UTF-8 or has a precompressed copy (409); a resumable upload's `Upload-Offset` isn't what the server holds (409, with the real offset in an `Upload-Offset` header); an upload's or an edit's `If-Match`, `If-None-Match` or `If-Unmodified-Since` doesn't hold (412) |
+| `too_large`       | 413    | the upload exceeds `--max-upload`, an edit's text is over 1 MiB (or `--max-upload`), or a subtitle file is over 32 MiB |
 | `unsupported`     | 415    | an archive that is unreadable, encrypted, uses an unsupported compression method, or has more than 200,000 entries |
 | `write_disabled`  | 403    | a write route with no write operation on, or a failed write guard |
 | `internal`        | 500    | unexpected server error                         |
@@ -156,7 +156,7 @@ when `can` holds any write operation. A folder outside the served folder, reache
 ```
 GET|HEAD /__serv/health      text/plain "ok"; no login needed
 GET|HEAD /__serv?login&next=<path>   401 until signed in, then 303 to next (see below)
-GET  /__serv/api/info        {version, rootName, title?, file: Entry|null, writable, can, auth, user: string|null, signIn: string|null, tls, liveReload, thumbs, readme, ffmpeg, lanUrls[], maxUpload|null}
+GET  /__serv/api/info        {version, rootName, title?, file: Entry|null, writable, can, auth, user: string|null, signIn: string|null, tls, liveReload, thumbs, readme, ffmpeg, lanUrls[], maxUpload|null, maxEdit}
 GET  /__serv/api/list?path=&hidden=1   Listing  (also: GET /<dir>/ with Accept: application/json)
 GET  /__serv/api/search?q=&path=&limit=&hidden=1   {results:[{path,name,kind,isDir,score,indices[]}], truncated, indexing}
 GET  /__serv/api/size?path=          {bytes, files, partial}
@@ -171,6 +171,7 @@ PUT  /__serv/api/fs/upload?path=<dir>&name=<rel name>&onConflict=fail|overwrite|
 PATCH  /__serv/api/fs/upload?path=<dir>&name=<rel name>&onConflict=...   resumable upload: Upload-Offset + Upload-Length -> 204 + Upload-Offset, or the Entry when complete
 HEAD   /__serv/api/fs/upload?path=<dir>&name=<rel name>   204 + Upload-Offset: the bytes held for this upload
 DELETE /__serv/api/fs/upload?path=<dir>&name=<rel name>   204: drops the unfinished upload
+PUT  /__serv/api/fs/edit?path=<dir>&name=<name>&onConflict=fail|overwrite   UTF-8 text body -> Entry
 POST /__serv/api/fs/mkdir   {path, name}         -> Entry
 POST /__serv/api/fs/rename  {path, newName}      -> Entry
 POST /__serv/api/fs/move    {path, dest}         -> Entry
@@ -203,7 +204,7 @@ method returns 405 with code `bad_request`.
   `title` is the `--title` text, trimmed and not escaped. It is left out when the flag isn't set. It is a label only: `rootName`, download names and the WebDAV display name don't change.
   `writable` is true when the caller holds a write operation in any folder, even when `can` has none, so the UI loads its write layer when only a subfolder is writable. `can` lists the caller's operations at the root, in the same
   order as a Listing's `can`; each Listing's `can` gives them per folder.
-  `lanUrls` is the list the banner prints: IPv4 URLs first, then IPv6 ones when serv listens on IPv6. A Unix socket adds no URL, so the list is empty when serv listens only on sockets. `maxUpload` is in bytes, or `null` when unlimited.
+  `lanUrls` is the list the banner prints: IPv4 URLs first, then IPv6 ones when serv listens on IPv6. A Unix socket adds no URL, so the list is empty when serv listens only on sockets. `maxUpload` is in bytes, or `null` when unlimited. `maxEdit` is the most bytes a text file may hold to be edited with [`fs/edit`](#write-routes): 1 MiB, or `maxUpload` when that is smaller. `can` may hold `edit`, always last: `["read", "upload", "mkdir", "rename", "delete", "edit"]`.
   There is no README route. The UI picks the README from the `Listing` entries (so hidden-file and symlink rules apply) and fetches it as a raw file.
 - **list**: `path` defaults to `/` and must be a folder; a file gives 400 `bad_request`.
   Dotfiles are listed only with `hidden=1`, and never with `--no-dotfiles`. Names matching
@@ -287,7 +288,7 @@ method returns 405 with code `bad_request`.
 - `?download` adds `Content-Disposition: attachment`.
 - **Permissions on raw files.** The **Permissions** convention above applies to the file, to a folder page and to `?raw` and `?simple`. A signed-in caller sees what its rules allow, so two callers can get different answers at one URL.
   - **`Cache-Control: private`.** With `-c N` (a non-negative number), a response to a signed-in request is `private, max-age=N`, and an anonymous one is `max-age=N`, so a shared cache can't hand one caller's file to another. `no-cache` and `no-store` are unchanged.
-  - **`Content-Security-Policy: sandbox`.** A raw file under a folder where some caller holds `upload` and either holds fewer than every operation there or holds fewer, in some rule, than a caller who can read there is sent with `Content-Security-Policy: sandbox`, so a page planted by a caller who can only upload can't run script on serv's origin. It is judged at the path as asked and at the real location. It covers every status that carries the file's headers (200, 206, 304, `HEAD`), `index.html` served for a folder, the `-e` file, `.br` and `.gz` siblings, `?download`, WebDAV `GET`, the `--spa` file and `404.html` (at the root, so the root rule decides) and `zip/entry` (the rule of the zip file decides). It is not on `?hash` or on the UI shell. Two limits:
+  - **`Content-Security-Policy: sandbox`.** A raw file under a folder where some caller holds `upload` or `edit` and either holds fewer than every operation there or holds fewer, in some rule, than a caller who can read there is sent with `Content-Security-Policy: sandbox`, so a page planted by a caller who can only upload or edit can't run script on serv's origin. It is judged at the path as asked and at the real location. It covers every status that carries the file's headers (200, 206, 304, `HEAD`), `index.html` served for a folder, the `-e` file, `.br` and `.gz` siblings, `?download`, WebDAV `GET`, the `--spa` file and `404.html` (at the root, so the root rule decides) and `zip/entry` (the rule of the zip file decides). It is not on `?hash` or on the UI shell. Two limits:
     - **Uniform rights.** No header when every caller holds the same operations in every rule, such as `serv --allow-upload` with no users, because then an uploader gains nothing. Anonymous and signed-in callers who differ in any rule are not the same.
     - **Inert types.** No header on content that can't run script as a page: `image/*` except `image/svg+xml`, `audio/*`, `video/*`, `font/*` and `application/pdf` (Chrome won't show a PDF sent with `sandbox`).
     - What it turns off in such a folder: script in served pages, and with them live reload.
@@ -325,7 +326,7 @@ The `/__serv/api/fs/*` routes check these guards in order. Each failure is 403
 `write_disabled`, except step 2:
 
 1. A write operation must be on somewhere: `--write`, an `--allow-*` flag with or without a folder, or an `[[access]]` rule that grants a write operation.
-2. The caller must hold the route's own operation (`upload`, `mkdir`, `rename` or `delete`; `move`
+2. The caller must hold the route's own operation (`upload`, `edit`, `mkdir`, `rename` or `delete`; `move`
    needs `rename`) in some folder, else 403 `forbidden`, or 401 `unauthorized` for an anonymous
    caller when a user is defined. The check runs before the body is read.
    Which folder is checked next, under [Folder limits](#folder-limits).
@@ -393,6 +394,45 @@ At startup, `--write` or any `--allow-*` flag, with or without a folder, on a no
     `name`, and by `mkdir`, follow the umask. Without the flag the umask decides. If the mode
     can't be set, the answer is 500 `internal` and the file is not created; folders created from
     `name` stay.
+- **edit**: saves a text file, for the browser's editor and New file. It needs `edit` in the folder
+  and nothing else: no `upload`, `delete` or `mkdir`. `path` defaults to `/` and must be a folder.
+  `name` is required and is one name, with no `/`, so an edit never creates a folder. The body is
+  UTF-8 text of at most 1 MiB (or `--max-upload`, when smaller). It is read in full and checked
+  first, then goes through the upload code: a temp file moved into place when complete, the same
+  folder rules, guards and refused names. It is narrower than `upload` on purpose, so `edit`
+  alone is not a way to put arbitrary files on the disk. A `PUT` with no `If-Match` and the
+  default `onConflict=fail` is a New file.
+  - **`onConflict`** is `fail` (the default) or `overwrite`. `rename` is 400 `bad_request`
+    (`onConflict must be fail or overwrite`), and so is any other value. `overwrite` replaces
+    with `edit` alone, with no `delete`. A normal save is `overwrite` with `If-Match: <etag>`; a
+    forced save, such as after a 412, is `overwrite` with no `If-Match`, which also works when the
+    file was deleted meanwhile. `overwrite=1` is not read.
+  - **Answers** 200 with the `Entry` and an `ETag`, for a new file and a replaced one, so the
+    editor can use the tag for its next save.
+  - **Limits.** A `Content-Length` or a body over the cap is 413 `too_large`, before anything is
+    written. A body that isn't UTF-8 is 400 `bad_request`. A `name` that is missing or holds `/`
+    is 400 `bad_request`.
+  - **The target.** An existing name must be a regular file that is itself UTF-8 text of at most
+    1 MiB, else 409 `conflict` with a message that says which: a folder has the name, the file is
+    a symlink (a write never follows a link, so a save would turn it into a regular file), the
+    file is over 1 MiB, or the file isn't UTF-8. A symlink whose target is missing, or leaves the
+    served folder, is refused by the path checks as 403 `forbidden`, as for an upload. With
+    `--gzip` or `--brotli`, a file that has a precompressed sibling a `GET` could serve is
+    409 `conflict` too, because the editor would load the sibling's text and a saved file would
+    never show. The checks run before the preconditions, so a request that is a 409 anyway stays
+    409.
+  - **Preconditions.** `If-Match`, `If-None-Match` and `If-Unmodified-Since` are honoured as for
+    `upload`: 412 `conflict`. See [Preconditions](#preconditions).
+  - **File mode.** A replaced file keeps its permission bits (the low nine, so a script stays
+    executable; setuid, setgid and sticky are dropped), in place of `--upload-mode`. A new file
+    gets `--upload-mode`, or the umask decides. serv also tries to give the new file the old
+    file's owner and group (it can when it runs as root, or as a member of that group). When it
+    can't keep the group, the group permission bits are cleared and the owner and other bits stay,
+    so a `0660` file never ends up open to a group it wasn't meant for. The owner may still become
+    serv's user, and hard links break, as when an upload replaces a file. The part file is renamed
+    over the old one, so a crash never leaves half a file. Unix only.
+  - **Not the raw `PUT`.** A [`PUT` on a file's own path](#put-on-a-files-own-path) stays an
+    upload: it needs `upload`, and `edit` alone doesn't open it.
 - **mkdir**: `name` is a single segment. An existing name gives 409.
 - **rename**: within the same folder, never replacing anything: an existing `newName` gives
   409. A case-only rename works on case-insensitive filesystems.
@@ -518,10 +558,10 @@ A new file is the 201 with the `Entry` as its body, so a script can read the fin
 
 ##### Preconditions
 
-Both `upload` and a raw `PUT` honour the request's `If-Match`, `If-None-Match` and
+`upload`, `edit` and a raw `PUT` honour the request's `If-Match`, `If-None-Match` and
 `If-Unmodified-Since`, in the order of RFC 9110 (section 13.2.2: `If-Match` first, else
 `If-Unmodified-Since`, then `If-None-Match`). They are compared with the `ETag` a `GET` of the file
-sends, and both routes send it back: the `204` and `201` of a raw `PUT`, and the `200` of `upload`.
+sends, and each route sends it back: the `204` and `201` of a raw `PUT`, and the `200` of `upload` and `edit`.
 So a client can read a file, edit it and save it with `If-Match`, and use the returned `ETag` for
 the next save.
 
@@ -535,7 +575,7 @@ the next save.
 - `If-Unmodified-Since` compares whole seconds. An unparsable date is ignored.
 - A failure is 412 with the code `conflict`, and the message `the file changed, or the precondition
   doesn't hold`. The check runs after the other conflict checks (so a request that is a 409 anyway
-  stays 409) and before the body is read, and again just before the file moves into place. The
+  stays 409) and before the body is read (`edit` too: it runs these checks first, then buffers its small body), and again just before the file moves into place. The
   file is left as it was and no temp file remains.
 - `If-None-Match: *` is atomic: of two uploads racing for one free name, exactly one wins and the
   other gets the 412. `If-Match` is checked again just before the move, but a small window between
@@ -655,7 +695,7 @@ Overwrite, Skip and Keep both choices continue the same upload, but a page reloa
 
 #### Folder limits
 
-`--allow-upload=inbox` and the three other switches with a folder give each folder its own set of
+`--allow-upload=inbox` and the four other switches with a folder give each folder its own set of
 operations. The closest rule wins: a write in `/inbox/a/` follows the rule for `/inbox`, and one in
 `/other/` follows the rule for `/`. After guards 1 to 5 each route checks the folder it acts in
 twice, and both must allow the operation:
@@ -670,6 +710,7 @@ What each route needs:
 | Route | Operation, in which folder | Also |
 | ----- | -------------------------- | ---- |
 | `upload` (`PUT`, and `PATCH`, `HEAD` and `DELETE` of a [resumable upload](#resumable-uploads)) | `upload` in the target folder: `path` plus the folders in `name` | `mkdir` in the parent of each new folder. `onConflict=overwrite` acts as `fail` unless `delete` holds in the target folder. `rename` needs nothing more. All of it is checked before the body is read |
+| `edit` | `edit` in the target folder: `path` | Nothing else: no `upload`, `delete` or `mkdir`. Checked after the body is read, which is capped at 1 MiB. Only the caller's right to `edit` somewhere (guard 2) is checked before it |
 | `mkdir` | `mkdir` in the folder `path` | |
 | `rename` | `rename` in the folder that holds the entry | The pinned check below |
 | `move` | `rename` in the folder that holds the entry and in the folder `dest` | The pinned check below. Both folders are checked as asked and at their real location, so a limit can't be dodged by moving in or out |

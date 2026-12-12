@@ -1,5 +1,5 @@
 // The Upload button, in the header bar and as the mobile FAB. With a mouse it opens the file picker
-// straight away. On a touch device it opens a small menu: Choose files, Take photo, Record video or New paste.
+// straight away. On a touch device it opens a small menu: Choose files, Take photo, Record video, New paste or New file.
 import { Show } from '@solidjs/web';
 import { createEffect, createSignal, onCleanup, onSettled } from 'solid-js';
 import { Icon, type IconName } from '../lib/icons';
@@ -7,7 +7,7 @@ import { Icon, type IconName } from '../lib/icons';
 /** True when the primary pointer is a finger: phones and tablets, not a laptop with a touch screen. */
 export const isTouch = () => typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
 
-type Choice = 'files' | 'photo' | 'video' | 'paste';
+type Choice = 'files' | 'photo' | 'video' | 'paste' | 'newfile';
 
 // What a capture entry asks the camera for. Android Chrome opens the camera directly only when every
 // accepted type is an image, or every one is a video, so photo and video are separate entries.
@@ -19,6 +19,7 @@ const ENTRIES: { id: Choice; label: string; icon: IconName }[] = [
   { id: 'photo', label: 'Take photo', icon: 'camera' },
   { id: 'video', label: 'Record video', icon: 'play' },
   { id: 'paste', label: 'New paste', icon: 'paste' },
+  { id: 'newfile', label: 'New file', icon: 'fileplus' },
 ];
 
 export function UploadButton(props: {
@@ -28,6 +29,8 @@ export function UploadButton(props: {
   onFiles: () => void;
   onCamera: (accept: CaptureAccept) => void;
   onPaste: () => void;
+  /** Adds a "New file" row to the touch menu. Leave it out when the folder doesn't allow editing. */
+  onNewFile?: () => void;
 }) {
   const [open, setOpen] = createSignal(false, { ownedWrite: true });
   // Read when pressed, so it is always current and needs no change listener. The same value tells
@@ -51,6 +54,7 @@ export function UploadButton(props: {
     close();
     if (id === 'files') props.onFiles();
     else if (id === 'paste') props.onPaste();
+    else if (id === 'newfile') props.onNewFile?.();
     else props.onCamera(id === 'photo' ? 'image/*' : 'video/*');
   };
   const onDocPointer = (e: PointerEvent) => {
@@ -105,7 +109,7 @@ export function UploadButton(props: {
 
   const list = () => (
     <Show when={open()}>
-      <UploadMenu onChoose={choose} onBlur={close} />
+      <UploadMenu entries={ENTRIES.filter((e) => e.id !== 'newfile' || props.onNewFile)} onChoose={choose} onBlur={close} />
     </Show>
   );
 
@@ -123,14 +127,14 @@ export function UploadButton(props: {
 }
 
 /** The open menu. A child of the Show, so focusing the first item runs each time it opens. */
-function UploadMenu(props: { onChoose: (id: Choice) => void; onBlur: () => void }) {
+function UploadMenu(props: { entries: typeof ENTRIES; onChoose: (id: Choice) => void; onBlur: () => void }) {
   let el: HTMLDivElement | undefined;
   window.addEventListener('blur', props.onBlur);
   onCleanup(() => window.removeEventListener('blur', props.onBlur));
   onSettled(() => el?.querySelector<HTMLElement>('.mi')?.focus());
   return (
     <div class="menu upmenu" role="menu" aria-label="Upload" ref={(x: HTMLDivElement) => (el = x)}>
-      {ENTRIES.map((e) => (
+      {props.entries.map((e) => (
         <button class="mi" role="menuitem" onClick={() => props.onChoose(e.id)}>
           <Icon name={e.icon} />
           {e.label}

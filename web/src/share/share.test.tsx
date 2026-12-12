@@ -19,6 +19,7 @@ const baseInfo = {
   readme: true,
   ffmpeg: false,
   maxUpload: null,
+  maxEdit: 1048576,
   file: null,
 };
 

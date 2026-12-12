@@ -57,7 +57,18 @@ export function dir(): string {
   return p.endsWith('/') ? p : p.slice(0, p.lastIndexOf('/') + 1) || '/';
 }
 
+let navGuard: (() => boolean) | null = null;
+
+/**
+ * Installs a check that every in-app `navigate` runs first: when it returns false, the move does
+ * not happen. The viewer sets it while an editor holds unsaved changes. `null` removes it.
+ */
+export function setNavGuard(fn: (() => boolean) | null) {
+  navGuard = fn;
+}
+
 export function navigate(url: string, opts: { replace?: boolean } = {}) {
+  if (navGuard && !navGuard()) return;
   const target = new URL(url, location.href);
   if (target.origin !== location.origin) {
     location.assign(target.href);

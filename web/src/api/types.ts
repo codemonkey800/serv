@@ -36,7 +36,7 @@ export interface Entry {
 export type OnConflict = 'fail' | 'overwrite' | 'rename';
 
 /** One operation a caller can hold in a folder. The server lists them in this order. */
-export type Op = 'read' | 'upload' | 'mkdir' | 'rename' | 'delete';
+export type Op = 'read' | 'upload' | 'mkdir' | 'rename' | 'delete' | 'edit';
 
 export interface Listing {
   path: string;
@@ -68,6 +68,8 @@ export interface Info {
   ffmpeg: boolean;
   lanUrls: string[];
   maxUpload: number | null;
+  /** The largest text file the editor opens or saves, in bytes: the smaller of 1 MiB and `--max-upload`. */
+  maxEdit: number;
   /** The served file in single-file mode (path `/<name>`), `null` when serving a folder. */
   file: Entry | null;
 }

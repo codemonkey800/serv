@@ -170,3 +170,76 @@ export const move = (path: string, dest: string, signal?: AbortSignal) =>
 
 export const remove = (path: string, recursive = false, signal?: AbortSignal) =>
   writeJson<{ ok: true }>(servUrl('/api/fs/delete'), { path, recursive }, signal);
+
+/** Concatenates stream chunks into one array. */
+function concat(chunks: Uint8Array[], total: number): Uint8Array {
+  const out = new Uint8Array(total);
+  let at = 0;
+  for (const c of chunks) {
+    out.set(c, at);
+    at += c.length;
+  }
+  return out;
+}
+
+/**
+ * Fetches a raw file for the editor: always from the network (`cache: 'reload'`, which also
+ * refreshes the browser's cache entry), with its `ETag`. Stops reading past `max` bytes and
+ * answers `tooBig` with no bytes.
+ */
+export async function readForEdit(
+  path: string,
+  max: number,
+  signal?: AbortSignal,
+): Promise<{ bytes: Uint8Array; etag: string | null; tooBig: boolean }> {
+  const res = await send(withPrefix(encodePath(path)), { signal, cache: 'reload' });
+  const etag = res.headers.get('ETag');
+  const tooBig = () => {
+    void res.body?.cancel().catch(() => {});
+    return { bytes: new Uint8Array(0), etag, tooBig: true };
+  };
+  const length = res.headers.get('Content-Length');
+  if (length !== null && Number(length) > max) return tooBig();
+  if (!res.body) {
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    return bytes.length > max ? { bytes: new Uint8Array(0), etag, tooBig: true } : { bytes, etag, tooBig: false };
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > max) {
+      void reader.cancel().catch(() => {});
+      return { bytes: new Uint8Array(0), etag, tooBig: true };
+    }
+    chunks.push(value);
+  }
+  return { bytes: concat(chunks, total), etag, tooBig: false };
+}
+
+/**
+ * Creates or replaces a text file (`PUT /__serv/api/fs/edit`). `ifMatch` goes out as `If-Match`:
+ * a changed file is a 412 `ApiError`. A taken name with the default `onConflict: 'fail'` is a 409.
+ */
+export async function editFile(
+  dir: string,
+  name: string,
+  text: string | Blob,
+  opts: { onConflict?: 'fail' | 'overwrite'; ifMatch?: string } = {},
+  signal?: AbortSignal,
+): Promise<{ entry: Entry; etag: string | null }> {
+  const headers: Record<string, string> = {
+    ...WRITE,
+    'Content-Type': 'text/plain;charset=utf-8',
+    Accept: 'application/json',
+  };
+  if (opts.ifMatch) headers['If-Match'] = opts.ifMatch;
+  const res = await send(
+    servUrl('/api/fs/edit') + query({ path: dir, name, onConflict: opts.onConflict === 'overwrite' ? 'overwrite' : 'fail' }),
+    { method: 'PUT', signal, headers, body: text },
+  );
+  return { entry: (await res.json()) as Entry, etag: res.headers.get('ETag') };
+}

@@ -227,7 +227,7 @@ pub struct Cli {
     #[arg(long, env = "SERV_LIVE_RELOAD")]
     pub live_reload: bool,
 
-    /// Enable write mode: all of upload, mkdir, rename, move and delete.
+    /// Enable write mode: all of upload, mkdir, rename, move, delete and edit.
     #[arg(long, env = "SERV_WRITE")]
     pub write: bool,
 
@@ -249,6 +249,10 @@ pub struct Cli {
     /// Allow deleting files and folders, everywhere or only under `=DIR`.
     #[arg(long, value_name = "DIR", env = "SERV_ALLOW_DELETE", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     pub allow_delete: Option<String>,
+
+    /// Allow editing text files and creating new ones in the browser, everywhere or only under `=DIR`.
+    #[arg(long, value_name = "DIR", env = "SERV_ALLOW_EDIT", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    pub allow_edit: Option<String>,
 
     /// Let visitors who aren't signed in read, everywhere or only under `=DIR`. Needs at least one user.
     ///

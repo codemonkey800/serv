@@ -1,5 +1,5 @@
 import { flush } from 'solid-js';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setPrefixForTest, stripPrefix } from './prefix';
 import {
   browseUrl,
@@ -11,6 +11,7 @@ import {
   parseLocation,
   path,
   rawUrl,
+  setNavGuard,
   startRouter,
   syncRoute,
   viewUrl,
@@ -232,5 +233,34 @@ describe('under a path prefix', () => {
       expect(click('/other/')).toBe(false);
       expect(path()).toBe('/a/');
     });
+  });
+});
+
+describe('navigation guard', () => {
+  beforeEach(() => {
+    history.replaceState(null, '', '/a/');
+    syncRoute();
+    flush();
+  });
+  afterEach(() => setNavGuard(null));
+
+  it('blocks navigate while the guard says no, and lets it through once removed', () => {
+    const guard = vi.fn(() => false);
+    setNavGuard(guard);
+    navigate('/b/');
+    expect(guard).toHaveBeenCalledTimes(1);
+    expect(path()).toBe('/a/');
+    expect(location.pathname).toBe('/a/');
+    setNavGuard(null);
+    navigate('/b/');
+    flush();
+    expect(path()).toBe('/b/');
+  });
+
+  it('lets navigate through when the guard says yes', () => {
+    setNavGuard(() => true);
+    navigate('/c/');
+    flush();
+    expect(path()).toBe('/c/');
   });
 });

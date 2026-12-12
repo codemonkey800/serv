@@ -67,14 +67,23 @@ pub enum Op {
     Mkdir,
     Rename,
     Delete,
+    /// Create or replace a text file through the browser editor.
+    Edit,
 }
 
 impl Op {
     /// Every operation, in the order they are listed in JSON.
-    pub const ALL: [Op; 5] = [Op::Read, Op::Upload, Op::Mkdir, Op::Rename, Op::Delete];
+    pub const ALL: [Op; 6] = [
+        Op::Read,
+        Op::Upload,
+        Op::Mkdir,
+        Op::Rename,
+        Op::Delete,
+        Op::Edit,
+    ];
 
     /// The operations that change files: all but `Read`.
-    pub const WRITE: [Op; 4] = [Op::Upload, Op::Mkdir, Op::Rename, Op::Delete];
+    pub const WRITE: [Op; 5] = [Op::Upload, Op::Mkdir, Op::Rename, Op::Delete, Op::Edit];
 
     /// The lowercase name used in JSON, messages and flags.
     pub const fn name(self) -> &'static str {
@@ -84,6 +93,7 @@ impl Op {
             Op::Mkdir => "mkdir",
             Op::Rename => "rename",
             Op::Delete => "delete",
+            Op::Edit => "edit",
         }
     }
 
@@ -108,9 +118,12 @@ pub struct Ops(u8);
 impl Ops {
     pub const NONE: Ops = Ops(0);
     pub const READ: Ops = Ops::of(Op::Read);
-    /// The four write operations, without `read`.
-    pub const WRITE: Ops =
-        Ops(Op::Upload.bit() | Op::Mkdir.bit() | Op::Rename.bit() | Op::Delete.bit());
+    /// The five write operations, without `read`.
+    pub const WRITE: Ops = Ops(Op::Upload.bit()
+        | Op::Mkdir.bit()
+        | Op::Rename.bit()
+        | Op::Delete.bit()
+        | Op::Edit.bit());
     pub const ALL: Ops = Ops(Ops::READ.0 | Ops::WRITE.0);
 
     /// The set holding only `op`.
@@ -497,7 +510,7 @@ impl Access {
 
     /// Whether raw files at `path` (root-relative) are sent with `Content-Security-Policy:
     /// sandbox`: a page planted there would run with the credentials of whoever opens it. It
-    /// is true when some caller who can upload at `path` holds fewer than all five operations
+    /// is true when some caller who can upload at `path` holds fewer than all six operations
     /// there, or holds fewer, in some rule, than a caller who can read at `path` and so could
     /// open the page (holding everything here gains nothing when the viewer holds more
     /// elsewhere). With uniform rights nobody could gain by planting a page, so it is false.
@@ -506,7 +519,9 @@ impl Access {
             return false;
         }
         let kinds = self.caller_kinds();
-        let uploaders = kinds.iter().filter(|c| self.can(c, path, Op::Upload));
+        let uploaders = kinds
+            .iter()
+            .filter(|c| self.can(c, path, Op::Upload) || self.can(c, path, Op::Edit));
         let viewers = kinds
             .iter()
             .filter(|c| self.can(c, path, Op::Read))
