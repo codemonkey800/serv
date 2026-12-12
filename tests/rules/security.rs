@@ -12,7 +12,7 @@ use serde_json::Value;
 use serv::prefix::PathPrefix;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::{ALICE, BOB, common, common::TestServer, request_as, standard};
+use super::{ALICE, BOB, common, common::TestServer, request_as, rule, standard};
 
 type Who = Option<(&'static str, &'static str)>;
 
@@ -675,4 +675,109 @@ async fn a_response_for_one_caller_is_never_reused_for_another() {
         anon < alice,
         "anonymous {anon} must see less than alice {alice}"
     );
+}
+
+/// With `anyone = read` the gate is open and anonymous callers read, and `anyone = upload` lets
+/// the API take their uploads. A raw `PUT` is never an anonymous write: there
+/// is nothing that binds such a request to this origin, so it is a 401 with the challenge, and
+/// the UI's own calls get the 401 without the login dialog.
+#[tokio::test]
+async fn an_anonymous_raw_put_is_a_401_even_at_an_open_gate() {
+    // `anyone = upload` is what makes the refusal itself the only thing in the way: without it
+    // an anonymous `PUT` is a 401 for lack of the operation, whatever the door does.
+    let srv = super::spawn_with(
+        &[],
+        vec![rule(
+            "/",
+            &[("anyone", "read"), ("anyone", "upload"), ("alice", "all")],
+        )],
+        |_| {},
+    )
+    .await;
+    srv.write("a.txt", b"a");
+    // The open gate does let an anonymous read through.
+    assert_eq!(super::get_as(&srv, "/a.txt", None).await.status(), 200);
+
+    for path in ["/new.txt", "/a.txt", "/sub/deep/new.txt"] {
+        let r = request_as(&srv, Method::PUT, path, None)
+            .body("PWNED")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{path}");
+        assert_eq!(
+            r.headers()["www-authenticate"].to_str().unwrap(),
+            "Basic realm=\"serv\"",
+            "{path}"
+        );
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["error"], "unauthorized", "{path}");
+
+        let r = request_as(&srv, Method::PUT, path, None)
+            .header("X-Serv-UI", "1")
+            .body("PWNED")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{path} from the UI");
+        assert!(
+            !r.headers().contains_key("www-authenticate"),
+            "{path} from the UI"
+        );
+    }
+    assert_eq!(std::fs::read(srv.path("a.txt")).unwrap(), b"a");
+    assert!(!srv.path("new.txt").exists());
+    assert!(!srv.path("sub").exists());
+
+    // A signed-in caller is let in as usual.
+    let r = request_as(&srv, Method::PUT, "/new.txt", Some(ALICE))
+        .body("fine")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+}
+
+/// A rebinding page reaches an open gate as an anonymous caller with a hostname `Host`, a
+/// matching `Origin` and no `Sec-Fetch-Site` problem. It is still a 401.
+#[tokio::test]
+async fn an_anonymous_raw_put_with_a_rebound_host_is_a_401() {
+    // `anyone = upload` is what makes the refusal itself the only thing in the way: without it
+    // an anonymous `PUT` is a 401 for lack of the operation, whatever the door does.
+    let srv = super::spawn_with(
+        &[],
+        vec![rule(
+            "/",
+            &[("anyone", "read"), ("anyone", "upload"), ("alice", "all")],
+        )],
+        |_| {},
+    )
+    .await;
+    let addr = srv.url.trim_start_matches("http://").to_string();
+    let port = addr.rsplit(':').next().unwrap();
+    for host in [
+        "evil.example".to_string(),
+        format!("evil.example:{port}"),
+        format!("127.0.0.1.nip.io:{port}"),
+        // A literal host takes the other branch of the old guard. Still a 401.
+        addr.clone(),
+    ] {
+        let req = format!(
+            "PUT /rebound.txt HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\n\
+             Sec-Fetch-Site: same-origin\r\nConnection: close\r\nContent-Length: 5\r\n\r\nPWNED"
+        );
+        let mut s = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_secs(10), s.read_to_end(&mut buf)).await;
+        let text = String::from_utf8_lossy(&buf);
+        let status: u16 = text
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        assert_eq!(status, 401, "Host {host}: {text}");
+        assert!(!srv.path("rebound.txt").exists(), "Host {host}");
+    }
 }

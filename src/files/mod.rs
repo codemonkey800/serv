@@ -20,10 +20,10 @@ use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_enco
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
-use crate::access::{Caller, Op};
+use crate::access::{Access, Caller, Op};
 use crate::api::authz::{self, Asker, ReadError};
 use crate::prefix::PathPrefix;
-use crate::safe_path::{PathError, Resolved};
+use crate::safe_path::{PathError, Resolved, Root};
 use crate::state::AppState;
 
 use self::range::RangeOutcome;
@@ -117,6 +117,10 @@ struct Ctx {
 pub async fn handle(State(s): State<AppState>, req: Request) -> Response {
     let method = req.method().clone();
     let asker = Asker::of(&req);
+    let raw_put = crate::api::fs::raw_put_on(&s);
+    if method == Method::PUT && raw_put {
+        return crate::api::fs::put(&s, req).await;
+    }
     if method != Method::GET && method != Method::HEAD {
         // With `-P`, other methods on a missing path go to the proxy. Existing files never do,
         // and a path the caller may not read is refused rather than proxied.
@@ -134,8 +138,13 @@ pub async fn handle(State(s): State<AppState>, req: Request) -> Response {
             "bad_request",
             "method not allowed",
         );
+        let allow = if raw_put {
+            "GET, HEAD, PUT"
+        } else {
+            "GET, HEAD"
+        };
         res.headers_mut()
-            .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+            .insert(header::ALLOW, HeaderValue::from_static(allow));
         return res;
     }
     let query = req.uri().query().map(str::to_owned);
@@ -242,12 +251,17 @@ async fn serve_dir(s: &AppState, ctx: &Ctx, dir: Resolved, req: Request) -> Resp
     crate::ui::shell(s)
 }
 
+/// `segment` percent-encoded for a URL path (`Location`, redirects): `/` is escaped too.
+pub(crate) fn encode_segment(segment: &str) -> String {
+    utf8_percent_encode(segment, SEGMENT).to_string()
+}
+
 /// 301 to the folder's slash form, under the path prefix. Built from the resolved segments, so
 /// the target always stays on this origin.
 fn redirect_to_slash(prefix: &PathPrefix, rel: &str, query: Option<&str>) -> Response {
     let mut loc = String::from("/");
     for seg in rel.split('/').filter(|s| !s.is_empty()) {
-        loc.push_str(&utf8_percent_encode(seg, SEGMENT).to_string());
+        loc.push_str(&encode_segment(seg));
         loc.push('/');
     }
     if let Some(q) = query {
@@ -525,15 +539,26 @@ fn cache_control(cache: Option<i64>, signed_in: bool) -> String {
     }
 }
 
+/// Whether an `If-Match` / `If-None-Match` list holds `etag` (or `*`). `strong` is the
+/// comparison of `If-Match`: a weak (`W/`) tag in the list never matches. Otherwise (weak, for
+/// `If-None-Match`) the `W/` prefix is ignored on both sides.
+pub(crate) fn etag_in_list(list: &str, etag: &str, strong: bool) -> bool {
+    let ours = etag.trim_start_matches("W/");
+    list.split(',').map(str::trim).any(|t| {
+        t == "*"
+            || if strong {
+                !t.starts_with("W/") && t == etag
+            } else {
+                t.trim_start_matches("W/") == ours
+            }
+    })
+}
+
 /// `If-None-Match` wins over `If-Modified-Since`.
 fn not_modified(headers: &HeaderMap, etag: &str, mtime: SystemTime) -> bool {
     if let Some(inm) = headers.get(header::IF_NONE_MATCH) {
         let Ok(inm) = inm.to_str() else { return false };
-        let ours = etag.trim_start_matches("W/");
-        return inm
-            .split(',')
-            .map(str::trim)
-            .any(|t| t == "*" || t.trim_start_matches("W/") == ours);
+        return etag_in_list(inm, etag, false);
     }
     if let Some(ims) = headers
         .get(header::IF_MODIFIED_SINCE)
@@ -586,6 +611,48 @@ fn content_disposition(disposition: &str, name: &str) -> String {
     format!("{disposition}; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
 }
 
+/// The `<base>.<ext>` sibling (`ext` is `br` or `gz`) when it is a file inside the root that
+/// `caller` may read at its real location (a link into a closed folder is skipped). The one
+/// lookup behind both [`pick_sibling`] and [`sibling_etags`].
+fn sibling_file(
+    root: &Root,
+    access: &Access,
+    caller: &Caller,
+    follow: bool,
+    base: &std::path::Path,
+    ext: &str,
+) -> Option<(PathBuf, Metadata)> {
+    let mut p = base.to_path_buf().into_os_string();
+    p.push(".");
+    p.push(ext);
+    let canon = std::fs::canonicalize(PathBuf::from(p)).ok()?;
+    match root.rel_of(&canon) {
+        Some(real) if !access.can(caller, real, Op::Read) => return None,
+        Some(_) => {}
+        None if !follow => return None,
+        None => {}
+    }
+    let meta = std::fs::metadata(&canon).ok()?;
+    meta.is_file().then_some((canon, meta))
+}
+
+/// The `ETag` of every precompressed sibling (`exts`: `br`, `gz`) of `base` that a `GET` of it
+/// could serve to `caller`, whatever its `Accept-Encoding` says. A conditional upload accepts
+/// these next to the file's own tag, because `GET` sends a sibling's tag when it serves one.
+pub fn sibling_etags(
+    root: &Root,
+    access: &Access,
+    caller: &Caller,
+    follow: bool,
+    base: &std::path::Path,
+    exts: &[&str],
+) -> Vec<String> {
+    exts.iter()
+        .filter_map(|ext| sibling_file(root, access, caller, follow, base, ext))
+        .map(|(_, meta)| etag(meta.len(), meta.modified().unwrap_or(UNIX_EPOCH)))
+        .collect()
+}
+
 /// Finds an allowed `.br` (preferred) or `.gz` sibling that is a file inside the root. A sibling
 /// the caller may not read at its real location (a link into a closed folder) is skipped.
 async fn pick_sibling(
@@ -616,19 +683,9 @@ async fn pick_sibling(
     let follow = s.config.follow_external_symlinks;
     tokio::task::spawn_blocking(move || {
         wanted.into_iter().find_map(|(enc, ext)| {
-            let mut p = base.clone().into_os_string();
-            p.push(".");
-            p.push(ext);
-            let canon = std::fs::canonicalize(PathBuf::from(p)).ok()?;
-            match root.rel_of(&canon) {
-                Some(real) if !access.can(&caller, real, Op::Read) => return None,
-                Some(_) => {}
-                None if !follow => return None,
-                None => {}
-            }
-            let meta = std::fs::metadata(&canon).ok()?;
-            meta.is_file().then_some(Variant {
-                path: canon,
+            let (path, meta) = sibling_file(&root, &access, &caller, follow, &base, ext)?;
+            Some(Variant {
+                path,
                 meta,
                 encoding: Some(enc),
             })

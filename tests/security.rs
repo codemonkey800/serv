@@ -1314,6 +1314,8 @@ async fn basic_auth_guards_every_route() {
         (Method::GET, "/__serv/assets/immutable/x.js"),
         (Method::GET, "/__serv/nope"),
         (Method::PUT, "/__serv/api/fs/upload?path=/&name=up.txt"),
+        (Method::PUT, "/put-door.txt"),
+        (Method::PUT, "/sub/put-door.txt"),
         (Method::POST, "/__serv/api/fs/mkdir"),
         (Method::POST, "/__serv/api/fs/rename"),
         (Method::POST, "/__serv/api/fs/move"),
@@ -1412,6 +1414,7 @@ async fn basic_auth_guards_every_route_with_several_users() {
         (Method::GET, "/__serv/api/info"),
         (Method::POST, "/__serv/api/fs/mkdir"),
         (Method::POST, "/__serv/api/fs/move"),
+        (Method::PUT, "/put-door.txt"),
     ];
     let bad_creds = [
         None,
@@ -2031,6 +2034,542 @@ async fn webdav_writes_stay_closed_even_with_write_mode() {
         b"hello world"
     );
     assert!(!fx.root.join("moved.txt").exists());
+}
+
+// ---------------------------------------------------------------------------------------
+// Raw PUT uploads (`curl -T`)
+// ---------------------------------------------------------------------------------------
+
+/// The fixture with one user and `--write`: the raw `PUT` door is on.
+async fn put_fixture(f: impl FnOnce(&mut Config)) -> Fx {
+    fixture(|c| {
+        c.auth = vec![format!("{USER}:{PASS}")];
+        c.write = true;
+        f(c);
+    })
+    .await
+}
+
+fn auth_line() -> String {
+    format!("Authorization: {}\r\n", basic(USER, PASS))
+}
+
+/// A `PUT` on a raw path with a valid login. `extra` is whole header lines.
+async fn raw_put(fx: &Fx, target: &str, extra: &str, body: &[u8]) -> Raw {
+    raw(fx, "PUT", target, &format!("{}{extra}", auth_line()), body).await
+}
+
+fn error_code(res: &Raw) -> String {
+    let v: Value = serde_json::from_slice(&res.body)
+        .unwrap_or_else(|e| panic!("error JSON ({e}): {}", res.head));
+    v["error"].as_str().unwrap_or_default().to_string()
+}
+
+fn no_access_control(res: &Raw, what: &str) {
+    assert!(
+        !res.head.to_ascii_lowercase().contains("access-control-"),
+        "{what}: {}",
+        res.head
+    );
+}
+
+/// The raw `PUT` rides on browser-held credentials too, so a request a browser says is not
+/// same-origin is refused, and nothing is created or replaced.
+#[tokio::test]
+async fn raw_put_refuses_cross_site_requests() {
+    let fx = put_fixture(|_| {}).await;
+    let h = host(&fx);
+    let (ip, port) = h.rsplit_once(':').expect("host:port");
+    // The scheme of `Origin` is not compared, as in the API door's guard 4: serv can't tell
+    // whether a proxy in front of it terminates TLS, and one port serves one scheme.
+    let cases: Vec<(&str, String)> = vec![
+        ("foreign Origin", "Origin: http://evil.example\r\n".into()),
+        (
+            "foreign Origin, same port",
+            format!("Origin: http://evil.example:{port}\r\n"),
+        ),
+        (
+            "same host, other port",
+            format!("Origin: http://{ip}:1\r\n"),
+        ),
+        ("null Origin", "Origin: null\r\n".into()),
+        (
+            "Sec-Fetch-Site: cross-site",
+            "Sec-Fetch-Site: cross-site\r\n".into(),
+        ),
+        (
+            "Sec-Fetch-Site: same-site",
+            "Sec-Fetch-Site: same-site\r\n".into(),
+        ),
+        (
+            "Sec-Fetch-Site: nonsense",
+            "Sec-Fetch-Site: nonsense\r\n".into(),
+        ),
+        (
+            "cross-site next to a matching Origin",
+            format!("Origin: http://{h}\r\nSec-Fetch-Site: cross-site\r\n"),
+        ),
+        (
+            "same-site next to a matching Origin",
+            format!("Origin: http://{h}\r\nSec-Fetch-Site: same-site\r\n"),
+        ),
+        (
+            "cross-site next to a foreign Origin",
+            "Origin: http://evil.example\r\nSec-Fetch-Site: cross-site\r\n".into(),
+        ),
+    ];
+    for (i, (what, extra)) in cases.iter().enumerate() {
+        let new = format!("/new{i}.txt");
+        for target in [new.as_str(), "/ok.txt"] {
+            let res = raw_put(&fx, target, extra, b"PWNED").await;
+            assert_eq!(res.status, 403, "{what} {target}: {}", res.head);
+            assert_eq!(error_code(&res), "write_disabled", "{what} {target}");
+        }
+        assert!(!fx.root.join(&new[1..]).exists(), "{what}: file created");
+    }
+    assert_eq!(
+        std::fs::read(fx.root.join("ok.txt")).unwrap(),
+        b"hello world",
+        "an existing file was replaced"
+    );
+
+    // Not a browser, or a browser on this origin: allowed.
+    for (i, extra) in [
+        String::new(),
+        format!("Origin: http://{h}\r\n"),
+        format!("Origin: http://{h}\r\nSec-Fetch-Site: same-origin\r\n"),
+        "Sec-Fetch-Site: none\r\n".into(),
+        "Sec-Fetch-Site: Same-Origin\r\n".into(),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let res = raw_put(&fx, &format!("/fine{i}.txt"), extra, b"ok").await;
+        assert_eq!(res.status, 201, "{extra:?}: {}", res.head);
+        assert_eq!(
+            std::fs::read(fx.root.join(format!("fine{i}.txt"))).unwrap(),
+            b"ok"
+        );
+    }
+}
+
+/// serv never approves a preflight for a write, with or without `--cors`, and the `PUT`
+/// itself, refused or accepted, is never marked readable from another origin.
+#[tokio::test]
+async fn raw_put_never_gets_cors() {
+    type Setup = fn(&mut Config);
+    let setups: [(&str, Setup); 5] = [
+        ("no --cors", |_| {}),
+        ("--cors", |c| c.cors = Some(Vec::new())),
+        ("--cors=Authorization", |c| {
+            c.cors = Some(vec!["Authorization".into(), "X-Serv-Write".into()])
+        }),
+        ("--cors and --header ACAO", |c| {
+            c.cors = Some(Vec::new());
+            c.header = vec![
+                "Access-Control-Allow-Origin: *".into(),
+                "Access-Control-Allow-Methods: PUT".into(),
+            ];
+        }),
+        ("--header ACAO alone", |c| {
+            c.header = vec![
+                "Access-Control-Allow-Origin: *".into(),
+                "Access-Control-Allow-Methods: PUT".into(),
+            ];
+        }),
+    ];
+    for (what, setup) in setups {
+        let fx = put_fixture(setup).await;
+        let operator_headers = what.contains("--header");
+        let preflight = "Origin: http://evil.example\r\nAccess-Control-Request-Method: PUT\r\n\
+                         Access-Control-Request-Headers: authorization\r\n";
+        for target in ["/new.txt", "/ok.txt", "/sub/deep/new.txt"] {
+            // A browser sends no credentials with a preflight, and the gate refuses it. With a
+            // login, it gets past the gate and is still not approved.
+            for (login, expect) in [(false, 401), (true, 405)] {
+                let extra = if login {
+                    format!("{}{preflight}", auth_line())
+                } else {
+                    preflight.to_string()
+                };
+                let res = raw(&fx, "OPTIONS", target, &extra, b"").await;
+                assert_eq!(
+                    res.status, expect,
+                    "{what} {target} login={login}: {}",
+                    res.head
+                );
+                if !operator_headers {
+                    no_access_control(&res, &format!("{what} preflight {target}"));
+                }
+            }
+            // The preflight for another method on the same path is not special.
+            let res = raw_put(&fx, target, "Origin: http://evil.example\r\n", b"x").await;
+            assert_eq!(res.status, 403, "{what} {target}: {}", res.head);
+            if !operator_headers {
+                no_access_control(&res, &format!("{what} cross-origin PUT {target}"));
+            }
+        }
+        let res = raw_put(&fx, "/made.txt", "", b"x").await;
+        assert_eq!(res.status, 201, "{what}: {}", res.head);
+        if !operator_headers {
+            no_access_control(&res, &format!("{what} accepted PUT"));
+        }
+        let res = raw_put(&fx, "/made.txt", "", b"y").await;
+        assert_eq!(res.status, 204, "{what}: {}", res.head);
+        if !operator_headers {
+            no_access_control(&res, &format!("{what} replacing PUT"));
+        }
+        assert!(!fx.root.join("new.txt").exists(), "{what}");
+        assert!(!fx.root.join("sub/deep").exists(), "{what}");
+        assert_eq!(
+            std::fs::read(fx.root.join("ok.txt")).unwrap(),
+            b"hello world",
+            "{what}"
+        );
+
+        // Reads keep their CORS headers where `--cors` is on.
+        if what.starts_with("--cors") {
+            let res = raw(
+                &fx,
+                "GET",
+                "/ok.txt",
+                &format!("{}Origin: http://evil.example\r\n", auth_line()),
+                b"",
+            )
+            .await;
+            assert!(
+                res.header("access-control-allow-origin").is_some(),
+                "{what}: {}",
+                res.head
+            );
+        }
+    }
+}
+
+/// DNS rebinding: a page on `evil.example` that resolves to serv is same-origin, but a browser
+/// holds no login for that name, so the request is anonymous and the raw door never takes it.
+#[tokio::test]
+async fn raw_put_refuses_rebound_hosts_and_anonymous_callers() {
+    let fx = put_fixture(|_| {}).await;
+    let h = host(&fx);
+    let port = h.rsplit(':').next().unwrap().to_string();
+    for host_hdr in [
+        "evil.example".to_string(),
+        format!("evil.example:{port}"),
+        format!("127.0.0.1.evil.example:{port}"),
+        format!("127.0.0.1.nip.io:{port}"),
+        format!("localhost.evil.example:{port}"),
+    ] {
+        for origin in [None, Some(format!("http://{host_hdr}"))] {
+            let origin_line = origin
+                .as_ref()
+                .map(|o| format!("Origin: {o}\r\n"))
+                .unwrap_or_default();
+            let req = format!(
+                "PUT /rebound.txt HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\
+                 {origin_line}Content-Length: 5\r\n\r\nPWNED"
+            );
+            let res = raw_bytes(&h, req.as_bytes()).await;
+            assert_eq!(res.status, 401, "Host {host_hdr} {origin:?}: {}", res.head);
+            assert!(!fx.root.join("rebound.txt").exists(), "Host {host_hdr}");
+        }
+    }
+
+    // A cookie is not a login: nothing in serv turns one into a signed-in caller.
+    for cookie in [
+        "session=x",
+        "serv_session=abc; sid=1",
+        "Authorization=Basic",
+    ] {
+        let res = raw(
+            &fx,
+            "PUT",
+            "/cookie.txt",
+            &format!("Cookie: {cookie}\r\n"),
+            b"PWNED",
+        )
+        .await;
+        assert_eq!(res.status, 401, "{cookie}: {}", res.head);
+        assert!(res.header("www-authenticate").is_some(), "{cookie}");
+        assert!(!fx.root.join("cookie.txt").exists(), "{cookie}");
+    }
+
+    // A wrong password is not an anonymous caller either.
+    for bad in [basic(USER, "wrong"), basic("wrong", PASS), "Basic".into()] {
+        let res = raw(
+            &fx,
+            "PUT",
+            "/bad.txt",
+            &format!("Authorization: {bad}\r\n"),
+            b"PWNED",
+        )
+        .await;
+        assert_eq!(res.status, 401, "{bad}: {}", res.head);
+        assert!(!fx.root.join("bad.txt").exists(), "{bad}");
+    }
+}
+
+/// With no login on the server the door doesn't exist: the answer is the old 405.
+#[tokio::test]
+async fn raw_put_does_not_exist_without_a_login() {
+    let fx = fixture(|c| c.write = true).await;
+    for extra in [
+        "",
+        WRITE_HDR,
+        "Origin: http://evil.example\r\n",
+        "Authorization: Basic YWxpY2U6czNjcmV0\r\n",
+    ] {
+        let res = raw(&fx, "PUT", "/pwn.txt", extra, b"PWNED").await;
+        assert_eq!(res.status, 405, "{extra:?}: {}", res.head);
+        assert_eq!(res.header("allow").as_deref(), Some("GET, HEAD"));
+        assert!(!fx.root.join("pwn.txt").exists(), "{extra:?}");
+    }
+    let res = raw(&fx, "PUT", "/new/dir/pwn.txt", "", b"PWNED").await;
+    assert_eq!(res.status, 405);
+    assert!(!fx.root.join("new").exists());
+}
+
+/// The traversal and symlink payloads of the read and write suites, as raw `PUT` targets with
+/// a valid login. Whatever else they do (a name like `/etc/passwd` is an ordinary path inside
+/// the root), nothing outside the root changes, and every one that climbs out or goes through
+/// an escaping link is refused.
+#[tokio::test]
+async fn raw_put_never_leaves_the_root() {
+    for follow in [false, true] {
+        let fx = put_fixture(|c| c.follow_external_symlinks = follow).await;
+        let before = snapshot_outside(&fx.outer);
+        let must_refuse = |p: &str| {
+            let decoded = percent_encoding::percent_decode_str(p).decode_utf8_lossy();
+            decoded
+                .split(['/', '\\'])
+                .any(|seg| seg == ".." || seg.contains('\0'))
+        };
+        let symlinks = symlink_payloads();
+        let mut payloads = traversal_payloads(&fx.outer);
+        payloads.extend(symlinks.clone());
+        let mut failures = Vec::new();
+        for p in &payloads {
+            let res = raw_put(&fx, p, "", b"PWNED").await;
+            if res.status == 0 || res.status >= 500 {
+                failures.push(format!("PUT {p}: status {}", res.status));
+            }
+            // The escaping links exist only in the Unix fixture; on Windows these names are
+            // ordinary paths inside the root, so only the climbing payloads must be refused.
+            let refused = must_refuse(p) || (cfg!(unix) && symlinks.contains(p));
+            if refused && (200..300).contains(&res.status) {
+                failures.push(format!("PUT {p}: status {}", res.status));
+            }
+            if res.leaks() {
+                failures.push(format!("PUT {p}: leaked"));
+            }
+        }
+        assert!(failures.is_empty(), "follow={follow}: {failures:#?}");
+        assert_eq!(
+            std::fs::read(fx.outer.join("sentinel.txt")).unwrap(),
+            SENTINEL,
+            "follow={follow}"
+        );
+        assert_eq!(
+            snapshot_outside(&fx.outer),
+            before,
+            "follow={follow}: outside changed"
+        );
+        #[cfg(unix)]
+        {
+            for link in ["esc_file", "esc.png", "esc.zip", "video.en.srt"] {
+                assert!(
+                    fx.root.join(link).symlink_metadata().unwrap().is_symlink(),
+                    "follow={follow}: {link} was replaced"
+                );
+            }
+        }
+        // Without the links the same names are plain uploads, and they land inside the root.
+        #[cfg(windows)]
+        {
+            for name in [
+                "esc_file",
+                "esc.png",
+                "sub/up/sentinel.txt",
+                "sub/up/outside/secret.txt",
+            ] {
+                assert_eq!(
+                    std::fs::read(fx.root.join(name)).unwrap(),
+                    b"PWNED",
+                    "follow={follow}: {name} did not land inside the root"
+                );
+            }
+        }
+    }
+}
+
+/// `reqwest` normalises `..` away, so these go over a raw socket: the dot segments reach the
+/// server as written, and a raw `PUT` refuses them with a 400 before the body is read.
+#[tokio::test]
+async fn raw_put_dot_dot_targets_are_refused() {
+    let fx = put_fixture(|_| {}).await;
+    let before = snapshot_outside(&fx.outer);
+    for target in [
+        "/../pwn.txt",
+        "/../sentinel.txt",
+        "/%2e%2e/pwn.txt",
+        "/%2E%2E/pwn.txt",
+        "/.%2e/pwn.txt",
+        "/%2e./pwn.txt",
+        "/..%2fpwn.txt",
+        "/%2e%2e%2fpwn.txt",
+        "/sub/../../pwn.txt",
+        "/sub/%2e%2e/%2e%2e/pwn.txt",
+        "/sub/up/../../pwn.txt",
+        "/..\\pwn.txt",
+        "/..%5cpwn.txt",
+    ] {
+        let res = raw_put(&fx, target, "", b"PWNED").await;
+        assert_eq!(res.status, 400, "PUT {target}: {}", res.head);
+        assert_eq!(error_code(&res), "bad_request", "PUT {target}");
+        assert!(!fx.root.join("pwn.txt").exists(), "{target}");
+    }
+    assert_eq!(snapshot_outside(&fx.outer), before);
+    assert_eq!(
+        std::fs::read(fx.outer.join("sentinel.txt")).unwrap(),
+        SENTINEL
+    );
+}
+
+/// A refused request never gets `100 Continue`, so a client that sent `Expect: 100-continue`
+/// never sends the file.
+#[tokio::test]
+async fn raw_put_refuses_before_asking_for_the_body() {
+    let fx = put_fixture(|_| {}).await;
+    let h = host(&fx);
+    let cases = [
+        ("no credentials", String::new(), 401),
+        (
+            "wrong password",
+            format!("Authorization: {}\r\n", basic(USER, "wrong")),
+            401,
+        ),
+        (
+            "foreign Origin",
+            format!("{}Origin: http://evil.example\r\n", auth_line()),
+            403,
+        ),
+        (
+            "cross-site",
+            format!("{}Sec-Fetch-Site: cross-site\r\n", auth_line()),
+            403,
+        ),
+        (
+            "content-range",
+            format!("{}Content-Range: bytes 0-4/5\r\n", auth_line()),
+            400,
+        ),
+        ("a dot-dot name", auth_line(), 400),
+    ];
+    for (what, extra, status) in cases {
+        let target = if what == "a dot-dot name" {
+            "/%2e%2e/pwn.txt"
+        } else {
+            "/expect.txt"
+        };
+        // The head only: the body is never sent.
+        let req = format!(
+            "PUT {target} HTTP/1.1\r\nHost: {h}\r\nConnection: close\r\n{extra}\
+             Expect: 100-continue\r\nContent-Length: 5\r\n\r\n"
+        );
+        let res = raw_bytes_within(&h, req.as_bytes(), Duration::from_secs(5)).await;
+        assert_eq!(res.status, status, "{what}: {}", res.head);
+        assert!(!res.head.contains("100 Continue"), "{what}: {}", res.head);
+        assert!(!fx.root.join("expect.txt").exists(), "{what}");
+    }
+}
+
+/// `/dav` is read-only, even for a signed-in caller who may upload to the plain path.
+#[tokio::test]
+async fn raw_put_leaves_webdav_read_only() {
+    let fx = put_fixture(|_| {}).await;
+    for target in ["/dav/ok.txt", "/dav/new.txt", "/dav/sub/new.txt", "/dav/"] {
+        let res = raw_put(&fx, target, "", b"PWNED").await;
+        assert_eq!(res.status, 405, "{target}: {}", res.head);
+        assert_eq!(
+            res.header("allow").as_deref(),
+            Some("OPTIONS, GET, HEAD, PROPFIND"),
+            "{target}"
+        );
+    }
+    assert_eq!(
+        std::fs::read(fx.root.join("ok.txt")).unwrap(),
+        b"hello world"
+    );
+    assert!(!fx.root.join("new.txt").exists());
+    assert!(!fx.root.join("sub/new.txt").exists());
+    // The plain path takes the upload.
+    let res = raw_put(&fx, "/new.txt", "", b"fine").await;
+    assert_eq!(res.status, 201, "{}", res.head);
+}
+
+/// The internal prefix is the router's, never an upload.
+#[tokio::test]
+async fn raw_put_never_writes_under_the_internal_prefix() {
+    let fx = put_fixture(|_| {}).await;
+    for target in ["/__serv/x.txt", "/__serv/assets/x.txt", "/__serv/api/x.txt"] {
+        let res = raw_put(&fx, target, "", b"PWNED").await;
+        assert!(
+            res.status == 404 || res.status == 405,
+            "{target}: {}",
+            res.head
+        );
+        assert!(!fx.root.join("__serv").exists(), "{target}");
+    }
+    // An encoded name slips past the router and decodes to the same folder, which would hold
+    // files the internal routes shadow. It is refused (403) the way the API refuses the name.
+    for target in [
+        "/%5F%5Fserv/x.txt",
+        "/%5f%5fserv/assets/x.txt",
+        "/__%73erv/x.txt",
+        "/./%5F%5Fserv/x.txt",
+        "/a/../%5F%5Fserv/x.txt",
+        "//%5F%5Fserv/x.txt",
+    ] {
+        let res = raw_put(&fx, target, "", b"PWNED").await;
+        assert!(
+            res.status == 403 || (target.contains("..") && res.status == 400),
+            "{target}: {}",
+            res.head
+        );
+        assert!(!fx.root.join("__serv").exists(), "{target}");
+    }
+    // The mount's name is reserved the same way while WebDAV is on.
+    for target in ["/%64av/x.txt", "/dav%2Fx.txt", "/d%61v/sub/x.txt"] {
+        let res = raw_put(&fx, target, "", b"PWNED").await;
+        assert!(res.status == 403, "{target}: {}", res.head);
+    }
+    assert!(!fx.root.join("dav").exists());
+}
+
+/// The API door refuses the same names: `name` and `path` reach the same code.
+#[tokio::test]
+async fn api_upload_never_writes_under_the_internal_prefix() {
+    let fx = put_fixture(|_| {}).await;
+    for q in [
+        "path=/&name=__serv/x.txt",
+        "path=/&name=__serv/sub/x.txt",
+        "path=/__serv&name=x.txt",
+        "path=/__serv/&name=x.txt",
+        "path=/&name=dav/x.txt",
+    ] {
+        let res = raw(
+            &fx,
+            "PUT",
+            &format!("/__serv/api/fs/upload?{q}"),
+            &format!("{}{WRITE_HDR}", auth_line()),
+            b"PWNED",
+        )
+        .await;
+        assert_eq!(res.status, 403, "{q}: {}", res.head);
+        assert_eq!(error_code(&res), "forbidden", "{q}");
+    }
+    assert!(!fx.root.join("__serv").exists());
+    assert!(!fx.root.join("dav").exists());
 }
 
 // ---------------------------------------------------------------------------------------

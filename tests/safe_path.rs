@@ -639,3 +639,30 @@ fn rule_folder_refuses_symlinks_but_allows_a_root_behind_one() {
         );
     }
 }
+
+#[test]
+fn asked_file_joins_the_decoded_segments() {
+    use serv::safe_path::asked_file;
+    for (url, want) in [
+        ("/a/b.txt", "a/b.txt"),
+        ("/a//b.txt", "a/b.txt"),
+        ("/a/./b.txt", "a/b.txt"),
+        ("/a%2Fb.txt", "a/b.txt"),
+        ("/n%20m%C3%A9.txt", "n mé.txt"),
+        (".hidden", ".hidden"),
+    ] {
+        assert_eq!(asked_file(url).as_deref(), Ok(want), "{url}");
+    }
+    for url in [
+        "/",
+        "/dir/",
+        "",
+        "/a/..",
+        "/%2e%2e/x",
+        "/a/%2e%2e/x",
+        "/%00",
+        "/%ff",
+    ] {
+        assert_eq!(asked_file(url), Err(PathError::BadRequest), "{url}");
+    }
+}

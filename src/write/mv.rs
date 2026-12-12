@@ -153,6 +153,8 @@ mod tests {
             follow_external,
             mimetypes: None,
             upload_mode: None,
+            sibling_exts: Vec::new(),
+            webdav: false,
         }
     }
 
