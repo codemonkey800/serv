@@ -684,3 +684,36 @@ async fn a_malformed_if_header_is_400_and_an_unmet_one_412() {
     assert_eq!(res.status(), StatusCode::PRECONDITION_FAILED);
     assert_eq!(names(srv.root_path()), ["a.txt"]);
 }
+
+/// Sends `MOVE` with an absolute-form request target and no `Host` header, the shape HTTP/2's
+/// `:authority` takes once it reaches the handlers. Returns the status code.
+async fn move_without_host(srv: &TestServer, from: &str, destination: &str) -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let authority = srv.url.trim_start_matches("http://");
+    let request = format!(
+        "MOVE http://{authority}{from} HTTP/1.1\r\nauthorization: Basic YWxpY2U6cHcx\r\n\
+         destination: {destination}\r\nconnection: close\r\n\r\n"
+    );
+    let mut stream = tokio::net::TcpStream::connect(authority).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).await.unwrap();
+    reply
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or_else(|| panic!("no status line in {reply:?}"))
+}
+
+#[tokio::test]
+async fn a_full_url_destination_works_with_no_host_header() {
+    let srv = writable().await;
+    srv.write("a.txt", b"a");
+    let to = format!("{}/dav/b.txt", srv.url);
+    assert_eq!(move_without_host(&srv, "/dav/a.txt", &to).await, 201);
+    assert_eq!(read(&srv, "b.txt"), "a");
+    // Another host is still not ours.
+    let other = "http://other.example/dav/c.txt";
+    assert_eq!(move_without_host(&srv, "/dav/b.txt", other).await, 502);
+    assert_eq!(names(srv.root_path()), ["b.txt"]);
+}

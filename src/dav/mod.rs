@@ -87,10 +87,28 @@ pub async fn handle(State(s): State<AppState>, req: Request) -> Response {
     crate::files::serve_raw(&s, head, headers, resolved, &asker.caller).await
 }
 
+/// Gives a request that has no `Host` header the one its URI authority says. Over HTTP/2 the host
+/// travels in `:authority` and there is no `Host` (RFC 9113 section 8.3.1), and the `Destination`
+/// and `If` checks compare a full URL against the host the request was made to.
+fn fill_host(req: &mut Request) {
+    if req.headers().contains_key(header::HOST) {
+        return;
+    }
+    let Some(host) = req
+        .uri()
+        .authority()
+        .and_then(|a| HeaderValue::from_str(a.as_str()).ok())
+    else {
+        return;
+    };
+    req.headers_mut().insert(header::HOST, host);
+}
+
 /// A method other than the read ones: a write verb for a caller the door is open to, else the
 /// 405 of a read-only mount. Every 405 leaving here, a verb's own included, carries the `Allow`
 /// of [`allowed`] for the caller and path.
-async fn write_verb(s: &AppState, req: Request) -> Response {
+async fn write_verb(s: &AppState, mut req: Request) -> Response {
+    fill_host(&mut req);
     let method = req.method().clone();
     let asker = Asker::of(&req);
     let rest = door::rest(req.uri().path()).to_owned();
