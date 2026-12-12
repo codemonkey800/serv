@@ -1,0 +1,369 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { setPrefixForTest } from '../app/prefix';
+import {
+  BACKOFF_SECONDS,
+  resumableSender,
+  xhrWire,
+  type PatchArgs,
+  type ResumableRequest,
+  type Wire,
+  type WireResult,
+  type WireTarget,
+} from './resumable';
+
+const res = (status: number, offset: number | null = null, body = ''): WireResult => ({ status, body, offset });
+
+type Step = WireResult | 'hang' | ((a: PatchArgs, onSent: (n: number) => void) => WireResult | 'hang');
+
+/** A wire that answers from scripts, in order, and records what it was asked. */
+function scripted(patches: Step[], heads: (WireResult | 'hang')[] = []) {
+  const log: string[] = [];
+  const patched: PatchArgs[] = [];
+  const headed: WireTarget[] = [];
+  const deleted: WireTarget[] = [];
+  const run = (step: Step | undefined, a: PatchArgs | null, onSent: (n: number) => void) => {
+    let aborted!: () => void;
+    const gone = new Promise<WireResult>((ok) => (aborted = () => ok(res(-1))));
+    const r = typeof step === 'function' ? step(a!, onSent) : step;
+    if (!r) throw new Error('script ran out');
+    return { abort: aborted, done: r === 'hang' ? gone : Promise.resolve(r) };
+  };
+  const wire: Wire = {
+    patch(a, onSent) {
+      log.push(`PATCH ${a.offset}`);
+      patched.push(a);
+      return run(patches.shift(), a, onSent);
+    },
+    head(a) {
+      log.push('HEAD');
+      headed.push(a);
+      return run(heads.shift(), null, () => undefined);
+    },
+    async del(a) {
+      log.push('DELETE');
+      deleted.push(a);
+    },
+  };
+  return { wire, log, patched, headed, deleted };
+}
+
+const file = (text: string) => new Blob([text]);
+const request = (text = '0123456789', extra: Partial<ResumableRequest> = {}): ResumableRequest => ({
+  dir: '/in box/',
+  name: 'a b.txt',
+  onConflict: 'fail',
+  file: file(text),
+  token: 'tok',
+  ...extra,
+});
+const instant = () => vi.fn((_ms: number) => Promise.resolve());
+
+afterEach(() => {
+  vi.useRealTimers();
+  setPrefixForTest('');
+});
+
+describe('resumableSender', () => {
+  it('sends the whole file in one PATCH and no HEAD on the happy path', async () => {
+    const { wire, log, patched } = scripted([res(200, 10, '{"name":"a"}')]);
+    const send = resumableSender({ wire, sleep: instant() });
+    const t = send(request(), () => undefined);
+    expect(await t.done).toEqual({ status: 200, body: '{"name":"a"}' });
+    expect(log).toEqual(['PATCH 0']);
+    expect(patched[0]).toMatchObject({ offset: 0, length: 10, token: 'tok', dir: '/in box/', name: 'a b.txt' });
+    expect(await patched[0].body.text()).toBe('0123456789');
+  });
+
+  it('after a network error, asks with HEAD and PATCHes the right slice', async () => {
+    const { wire, log, patched, headed } = scripted([res(0), res(200, 10)], [res(204, 4)]);
+    const sleep = instant();
+    const send = resumableSender({ wire, sleep });
+    const t = send(request(), () => undefined);
+    expect(await t.done).toEqual({ status: 200, body: '' });
+    expect(log).toEqual(['PATCH 0', 'HEAD', 'PATCH 4']);
+    expect(sleep).toHaveBeenCalledWith(1000);
+    expect(patched[1]).toMatchObject({ offset: 4, length: 10 });
+    expect(await patched[1].body.text()).toBe('456789');
+    expect(headed[0]).toMatchObject({ dir: '/in box/', name: 'a b.txt', token: 'tok' });
+  });
+
+  it('reports progress as the offset plus the bytes sent, and flags resuming', async () => {
+    const progress = vi.fn();
+    const state = vi.fn();
+    const { wire } = scripted(
+      [
+        res(0),
+        (_a, onSent) => {
+          onSent(3);
+          return res(200, 10);
+        },
+      ],
+      [res(204, 4)],
+    );
+    const send = resumableSender({ wire, sleep: instant() });
+    await send(request(), progress, state).done;
+    expect(progress).toHaveBeenCalledWith(4);
+    expect(progress).toHaveBeenCalledWith(7);
+    expect(state.mock.calls).toEqual([[true], [false]]);
+  });
+
+  it('continues after a 204 below the size', async () => {
+    const { wire, log } = scripted([res(204, 6), res(200, 10)]);
+    const t = resumableSender({ wire, sleep: instant() })(request(), () => undefined);
+    expect((await t.done).status).toBe(200);
+    expect(log).toEqual(['PATCH 0', 'PATCH 6']);
+  });
+
+  it('re-syncs at once on a 409 with an offset', async () => {
+    const { wire, log, patched } = scripted([res(409, 7), res(200, 10)]);
+    const sleep = instant();
+    const t = resumableSender({ wire, sleep })(request(), () => undefined);
+    expect((await t.done).status).toBe(200);
+    expect(log).toEqual(['PATCH 0', 'PATCH 7']);
+    expect(await patched[1].body.text()).toBe('789');
+    expect(sleep).not.toHaveBeenCalled();
+  });
+
+  it('hands a 409 without an offset to the queue', async () => {
+    const { wire, log } = scripted([res(409, null, '{"message":"exists"}')]);
+    const t = resumableSender({ wire, sleep: instant() })(request(), () => undefined);
+    expect(await t.done).toEqual({ status: 409, body: '{"message":"exists"}' });
+    expect(log).toEqual(['PATCH 0']);
+  });
+
+  it('stops following 409 offsets after 5 in a row', async () => {
+    const { wire, log } = scripted(Array.from({ length: 6 }, () => res(409, 3)));
+    const t = resumableSender({ wire, sleep: instant() })(request(), () => undefined);
+    expect((await t.done).status).toBe(409);
+    expect(log).toHaveLength(6);
+  });
+
+  it('hands other errors straight to the queue', async () => {
+    for (const status of [400, 403, 413, 500]) {
+      const { wire, log } = scripted([res(status, null, 'x')]);
+      const t = resumableSender({ wire, sleep: instant() })(request(), () => undefined);
+      expect(await t.done).toEqual({ status, body: 'x' });
+      expect(log).toEqual(['PATCH 0']);
+    }
+  });
+
+  it('retries on 408, 429, 502, 503 and 504', async () => {
+    for (const status of [408, 429, 502, 503, 504]) {
+      const { wire, log } = scripted([res(status), res(200, 10)], [res(204, 0)]);
+      const t = resumableSender({ wire, sleep: instant() })(request(), () => undefined);
+      expect((await t.done).status).toBe(200);
+      expect(log).toEqual(['PATCH 0', 'HEAD', 'PATCH 0']);
+    }
+  });
+
+  it('backs off 1, 2, 4, 8, 15, 30, then 30 seconds', async () => {
+    const { wire } = scripted(
+      [...Array.from({ length: 9 }, () => res(0)), res(200, 10)],
+      Array.from({ length: 9 }, () => res(204, 0)),
+    );
+    const sleep = instant();
+    const t = resumableSender({ wire, sleep, maxFailures: 20 })(request(), () => undefined);
+    await t.done;
+    expect(BACKOFF_SECONDS).toEqual([1, 2, 4, 8, 15, 30]);
+    expect(sleep.mock.calls.map((c) => c[0])).toEqual([1, 2, 4, 8, 15, 30, 30, 30, 30].map((s) => s * 1000));
+  });
+
+  it('cuts the wait short when the browser comes back online', async () => {
+    const { wire, log } = scripted([res(0), res(200, 10)], [res(204, 0)]);
+    const sleep = vi.fn(() => new Promise<void>(() => undefined));
+    const t = resumableSender({ wire, sleep })(request(), () => undefined);
+    await vi.waitFor(() => expect(sleep).toHaveBeenCalledTimes(1));
+    expect(log).toEqual(['PATCH 0']);
+    window.dispatchEvent(new Event('online'));
+    expect((await t.done).status).toBe(200);
+    expect(log).toEqual(['PATCH 0', 'HEAD', 'PATCH 0']);
+  });
+
+  it('gives up after 10 failures in a row with no progress', async () => {
+    const { wire, log } = scripted(
+      Array.from({ length: 10 }, () => res(0)),
+      Array.from({ length: 9 }, () => res(204, 0)),
+    );
+    const state = vi.fn();
+    const t = resumableSender({ wire, sleep: instant() })(request(), () => undefined, state);
+    expect(await t.done).toEqual({ status: 0, body: '' });
+    expect(log.filter((l) => l.startsWith('PATCH'))).toHaveLength(10);
+    expect(state).toHaveBeenLastCalledWith(false);
+  });
+
+  it('resets the failure count when the offset advances', async () => {
+    const fails = Array.from({ length: 12 }, () => res(0));
+    const { wire } = scripted(
+      [...fails, res(200, 12)],
+      // Every HEAD finds two more bytes than before, so no run of failures reaches 10.
+      Array.from({ length: 12 }, (_, i) => res(204, (i + 1) * 1)),
+    );
+    const t = resumableSender({ wire, sleep: instant() })(request('x'.repeat(12)), () => undefined);
+    expect((await t.done).status).toBe(200);
+  });
+
+  it('starts with a HEAD when resume is set', async () => {
+    const { wire, log, patched } = scripted([res(200, 10)], [res(204, 6)]);
+    const t = resumableSender({ wire, sleep: instant() })(request('0123456789', { resume: true }), () => undefined);
+    expect((await t.done).status).toBe(200);
+    expect(log).toEqual(['HEAD', 'PATCH 6']);
+    expect(await patched[0].body.text()).toBe('6789');
+  });
+
+  it('sends an empty completing PATCH when HEAD reports the full size', async () => {
+    const { wire, log, patched } = scripted([res(200, 10, '{"name":"a"}')], [res(204, 10)]);
+    const t = resumableSender({ wire, sleep: instant() })(request('0123456789', { resume: true }), () => undefined);
+    expect(await t.done).toEqual({ status: 200, body: '{"name":"a"}' });
+    expect(log).toEqual(['HEAD', 'PATCH 10']);
+    expect(patched[0].body.size).toBe(0);
+    expect(patched[0]).toMatchObject({ offset: 10, length: 10 });
+  });
+
+  it('sends a zero-byte file as one empty PATCH', async () => {
+    const { wire, log } = scripted([res(200, 0)]);
+    const t = resumableSender({ wire, sleep: instant() })(request(''), () => undefined);
+    expect((await t.done).status).toBe(200);
+    expect(log).toEqual(['PATCH 0']);
+  });
+
+  it('hands a HEAD error to the queue', async () => {
+    const { wire } = scripted([], [res(403, null, 'no')]);
+    const t = resumableSender({ wire, sleep: instant() })(request('abc', { resume: true }), () => undefined);
+    expect(await t.done).toEqual({ status: 403, body: 'no' });
+  });
+
+  it('passes onConflict through', async () => {
+    const { wire, patched } = scripted([res(200, 3)]);
+    await resumableSender({ wire })(request('abc', { onConflict: 'rename' }), () => undefined).done;
+    expect(patched[0].onConflict).toBe('rename');
+  });
+
+  it('abort stops the request, sends DELETE and resolves with -1', async () => {
+    const { wire, log, deleted } = scripted(['hang']);
+    const t = resumableSender({ wire, sleep: instant() })(request(), () => undefined);
+    t.abort();
+    expect(await t.done).toEqual({ status: -1, body: '' });
+    expect(log).toEqual(['PATCH 0', 'DELETE']);
+    expect(deleted[0]).toMatchObject({ name: 'a b.txt', token: 'tok' });
+  });
+
+  it('abort during the wait stops the retry', async () => {
+    const { wire, log } = scripted([res(0)]);
+    const sleep = vi.fn(() => new Promise<void>(() => undefined));
+    const t = resumableSender({ wire, sleep })(request(), () => undefined);
+    await vi.waitFor(() => expect(sleep).toHaveBeenCalled());
+    t.abort();
+    expect(await t.done).toEqual({ status: -1, body: '' });
+    expect(log).toEqual(['PATCH 0', 'DELETE']);
+  });
+
+  it('aborts a PATCH that stalls while sending, then retries', async () => {
+    vi.useFakeTimers();
+    const { wire, log } = scripted(
+      [
+        (_a, onSent) => {
+          onSent(2);
+          return 'hang';
+        },
+        res(200, 10),
+      ],
+      [res(204, 0)],
+    );
+    const t = resumableSender({ wire, sleep: instant(), stallMs: 30_000 })(request(), () => undefined);
+    await vi.advanceTimersByTimeAsync(29_000);
+    expect(log).toEqual(['PATCH 0']);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect((await t.done).status).toBe(200);
+    expect(log).toEqual(['PATCH 0', 'HEAD', 'PATCH 0']);
+  });
+
+  it('does not run the watchdog once every byte is sent', async () => {
+    vi.useFakeTimers();
+    const { wire, log } = scripted([
+      (_a, onSent) => {
+        onSent(10);
+        return 'hang';
+      },
+    ]);
+    resumableSender({ wire, sleep: instant(), stallMs: 1000 })(request(), () => undefined);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(log).toEqual(['PATCH 0']);
+  });
+});
+
+describe('xhrWire', () => {
+  class FakeXhr {
+    static last: FakeXhr;
+    method = '';
+    url = '';
+    headers: Record<string, string> = {};
+    sent: unknown;
+    status = 0;
+    responseText = '';
+    reply: Record<string, string> = {};
+    upload: { onprogress?: (e: { loaded: number }) => void } = {};
+    onload?: () => void;
+    onerror?: () => void;
+    onabort?: () => void;
+    constructor() {
+      FakeXhr.last = this;
+    }
+    open(m: string, u: string) {
+      this.method = m;
+      this.url = u;
+    }
+    setRequestHeader(k: string, v: string) {
+      this.headers[k] = v;
+    }
+    getResponseHeader(k: string) {
+      return this.reply[k] ?? null;
+    }
+    send(b: unknown) {
+      this.sent = b;
+    }
+    abort() {
+      this.onabort?.();
+    }
+  }
+
+  it('builds the PATCH, HEAD and DELETE requests and reads Upload-Offset', async () => {
+    vi.stubGlobal('XMLHttpRequest', FakeXhr);
+    try {
+      setPrefixForTest('/files');
+      const body = new Blob(['xyz']);
+      const p = xhrWire.patch(
+        { dir: '/a b/', name: 'c&d.txt', onConflict: 'rename', token: 'T', offset: 5, length: 8, body },
+        () => undefined,
+      );
+      const x = FakeXhr.last;
+      expect(x.method).toBe('PATCH');
+      expect(x.url).toBe('/files/__serv/api/fs/upload?path=/a%20b/&name=c%26d.txt&onConflict=rename');
+      expect(x.headers).toMatchObject({
+        'X-Serv-Write': '1',
+        Accept: 'application/json',
+        'Upload-Offset': '5',
+        'Upload-Length': '8',
+        'Upload-Token': 'T',
+      });
+      expect(x.sent).toBe(body);
+      x.status = 204;
+      x.reply = { 'Upload-Offset': '8' };
+      x.onload?.();
+      expect(await p.done).toEqual({ status: 204, body: '', offset: 8 });
+
+      const h = xhrWire.head({ dir: '/a/', name: 'f' });
+      expect(FakeXhr.last.method).toBe('HEAD');
+      expect(FakeXhr.last.url).toBe('/files/__serv/api/fs/upload?path=/a/&name=f');
+      expect(FakeXhr.last.headers['Upload-Token']).toBeUndefined();
+      FakeXhr.last.onerror?.();
+      expect(await h.done).toEqual({ status: 0, body: '', offset: null });
+
+      const d = xhrWire.del({ dir: '/a/', name: 'f', token: 'T' });
+      expect(FakeXhr.last.method).toBe('DELETE');
+      FakeXhr.last.onload?.();
+      await d;
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
