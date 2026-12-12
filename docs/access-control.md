@@ -369,6 +369,7 @@ allow = { anyone = "upload", alice = "all" }
 
 - **`path`** is relative to the served root, like `DIR` in flags.
 - **A grant** is one operation, a list of them, or `write` or `all`.
+- **Upgrading from five operations:** `all` now includes `edit`, so a grant spelled out as exactly `read`, `upload`, `mkdir`, `rename`, `delete` is no longer `all`. Such a user can't edit, their uploaded pages get `Content-Security-Policy: sandbox` (see [uploaded active content](#uploaded-active-content)) and the startup banner stops showing `all`. Add `edit`, or write `write` or `all`, to keep full rights.
 - **Users** from `--auth`, `--auth-file` and the file are combined, in this order: the `--username` and `--password` pair, each `--auth` value, each auth file entry, each `[[user]]` entry. A name defined twice is an error.
 - **Flags and rules on the same folder are an error.** If the file has a rule for `/`, then `--write`, `--allow-*` or `--anonymous` aimed at `/` stops serv with a message naming both. Silent precedence either way would hide a grant.
 - **A flag with a folder can't be used with config rules.** `--allow-*=DIR` or `--anonymous=DIR` stops serv when the file has any `access` rule. A flag folder starts as a copy of the rule above it, so it could replace a stricter config rule for its subtree. With `/vault` locked to Alice, `--allow-upload=vault/in` would open `/vault/in` to every signed-in user. Write the rule in the file instead.

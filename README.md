@@ -419,6 +419,7 @@ allow = { anyone = "upload", alice = "all" }
 | `path` | A folder, relative to the served folder. It must exist, and neither it nor any folder on the way can be a symlink |
 | Operations | `read`, `upload`, `mkdir`, `rename`, `delete`, `edit`. `write` is the last five, and `all` is all six |
 | A grant | One operation, or a list of them: `alice = ["read", "upload"]` |
+| Upgrading | `all` now includes `edit`. A grant spelled out as exactly `read`, `upload`, `mkdir`, `rename`, `delete` is no longer `all`: that user can't edit, and their uploaded pages are sandboxed. Add `edit`, or write `write` or `all`, to keep full rights |
 | `anyone` | Everyone, including visitors who aren't signed in |
 | `users` | Everyone who is signed in |
 | A user's name | That one user. It must be defined, or serv refuses to start |
