@@ -141,6 +141,20 @@ fn sigterm_removes_the_unix_socket() {
     let arg = format!("unix:{}", sock.display());
     let mut serv = Serv::start(&["-a", &arg, "--no-qr"], dir.path());
     assert!(sock.exists(), "the socket is there while serv runs");
+    // The banner is printed before the server loop (and its SIGTERM handler) is running. A
+    // request answered over the socket proves it is.
+    let mut stream = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    write!(
+        stream,
+        "GET /__serv/health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
     serv.signal("TERM");
     let (status, _) = serv.wait_within(Duration::from_secs(3));
     assert_eq!(status.code(), Some(0), "{status:?}");
