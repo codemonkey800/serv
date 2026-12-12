@@ -44,6 +44,16 @@ pub struct Lock {
     pub expires: Instant,
 }
 
+/// What a lock is taken on.
+#[derive(Debug, Clone, Copy)]
+pub struct Spot<'a> {
+    pub path: &'a Path,
+    /// It is a folder, so the lock root's URL ends in `/`.
+    pub is_dir: bool,
+    /// `Depth: infinity`.
+    pub deep: bool,
+}
+
 impl Lock {
     /// Whether this lock covers `path`: its own path, or anything below it when `deep`.
     fn covers(&self, path: &Path) -> bool {
@@ -152,14 +162,13 @@ impl Locks {
     /// lock, when one sits anywhere below it.
     pub fn lock(
         &self,
-        path: &Path,
-        is_dir: bool,
-        deep: bool,
+        at: Spot<'_>,
         owner: Option<Owner>,
         caller: &Caller,
         timeout: Duration,
         now: Instant,
     ) -> Result<Lock, LockError> {
+        let Spot { path, is_dir, deep } = at;
         let mut table = guard(&self.table);
         prune(&mut table, now);
         let covered = path
@@ -336,7 +345,17 @@ mod tests {
         who: &Caller,
         now: Instant,
     ) -> Result<Lock, LockError> {
-        l.lock(&p(path), deep, deep, None, who, secs(60), now)
+        l.lock(
+            Spot {
+                path: &p(path),
+                is_dir: deep,
+                deep,
+            },
+            None,
+            who,
+            secs(60),
+            now,
+        )
     }
 
     #[test]
@@ -522,9 +541,11 @@ mod tests {
         let now = Instant::now();
         let lock = l
             .lock(
-                &p("f"),
-                false,
-                false,
+                Spot {
+                    path: &p("f"),
+                    is_dir: false,
+                    deep: false,
+                },
                 None,
                 &user("amy"),
                 secs(999_999),
@@ -761,9 +782,11 @@ mod tests {
         let now = Instant::now();
         let lock = l
             .lock(
-                &p("f"),
-                false,
-                false,
+                Spot {
+                    path: &p("f"),
+                    is_dir: false,
+                    deep: false,
+                },
                 Some(Owner::Href("https://amy".into())),
                 &user("amy"),
                 secs(5),

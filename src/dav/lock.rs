@@ -18,7 +18,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
 
 use super::door::{self, Depth, Touch, Verb};
-use super::locks::{self, LockError, UnlockError};
+use super::locks::{self, LockError, Spot, UnlockError};
 use super::xml::{self, LockInfo, LockScope, LockView, Owner};
 use crate::api::authz::{self, Asker};
 use crate::api::error as json_error;
@@ -237,15 +237,12 @@ async fn take(
         return r;
     }
     let now = Instant::now();
-    let lock = match s.locks.lock(
-        &key,
-        place.is_dir,
+    let spot = Spot {
+        path: &key,
+        is_dir: place.is_dir,
         deep,
-        info.owner,
-        &asker.caller,
-        timeout,
-        now,
-    ) {
+    };
+    let lock = match s.locks.lock(spot, info.owner, &asker.caller, timeout, now) {
         Ok(l) => l,
         Err(LockError::Locked) => return door::locked(),
         Err(LockError::Full) => {

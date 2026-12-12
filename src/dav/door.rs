@@ -767,9 +767,11 @@ mod tests {
     fn take(s: &AppState, caller: &Caller, path: &str, deep: bool) -> String {
         s.locks
             .lock(
-                Path::new(path),
-                deep,
-                deep,
+                crate::dav::locks::Spot {
+                    path: Path::new(path),
+                    is_dir: deep,
+                    deep,
+                },
                 None,
                 caller,
                 Duration::from_secs(60),
