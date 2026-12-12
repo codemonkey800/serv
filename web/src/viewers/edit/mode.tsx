@@ -21,12 +21,22 @@ export function dirOf(path: string): string {
  * without fetching the file again. Render `body()` next to the viewer's own content, hide that
  * content while `editing()`, and put `button()` in the toolbar.
  */
-export function createEditMode(props: ViewerProps, onText: (text: string, saved: Entry) => void) {
+export function createEditMode(
+  props: ViewerProps,
+  onText: (text: string, saved: Entry) => void,
+  /** The 1-based source line at the top of the viewer. Read when Edit opens, while the viewer still has layout. */
+  topLine?: () => number,
+) {
   const [editing, setEditing] = createSignal(false, { ownedWrite: true });
+  // The line the editor opens at. The hidden viewer has no layout, so it is read before `setEditing`.
+  let openLine = 1;
 
   const tooBig = () => !!props.edit && props.entry.size > props.edit.maxBytes;
   const enter = () => {
-    if (props.edit && !tooBig()) setEditing(true);
+    // Already editing: a second E must not re-read the (now hidden) viewer or move the caret.
+    if (!props.edit || tooBig() || untrack(editing)) return;
+    openLine = topLine?.() ?? 1;
+    setEditing(true);
   };
   useShortcut('e', enter, { scope: 'viewer' });
 
@@ -72,6 +82,7 @@ export function createEditMode(props: ViewerProps, onText: (text: string, saved:
       {(now) => {
         // Taken once: the editor's cleanup reports "clean" after the Show has let go of its value.
         const edit = untrack(now);
+        const line = openLine;
         return (
           <Loading fallback={<div class="vload" aria-busy="true" />}>
             <Editor
@@ -79,6 +90,7 @@ export function createEditMode(props: ViewerProps, onText: (text: string, saved:
               dir={dirOf(props.entry.path)}
               maxBytes={edit.maxBytes}
               wrap={props.entry.kind !== 'code'}
+              line={line}
               onSaved={(saved, text) => {
                 onText(text, saved);
                 edit.onSaved(saved);

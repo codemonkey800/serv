@@ -357,6 +357,64 @@ describe('edit mode', () => {
     expect(container.querySelector('.cv')).not.toHaveAttribute('hidden');
   });
 
+  describe('opens where the viewer was', () => {
+    const ROW = 20;
+    /** Lays the viewer's rows out at `ROW` px each, with `scrolled` px off the top of the scroller. */
+    function layout(scrolled: number) {
+      const scroller = document.querySelector('.code') as HTMLElement;
+      vi.spyOn(scroller, 'getBoundingClientRect').mockReturnValue({ top: 0, height: 400, width: 600, bottom: 400, left: 0, right: 600, x: 0, y: 0 } as DOMRect);
+      for (const row of scroller.querySelectorAll<HTMLElement>('.cl[data-line]')) {
+        const top = (Number(row.dataset.line) - 1) * ROW - scrolled;
+        vi.spyOn(row, 'getBoundingClientRect').mockReturnValue({ top, height: ROW, width: 600, bottom: top + ROW, left: 0, right: 600, x: 0, y: top } as DOMRect);
+      }
+    }
+    const text = numbered(40);
+    const lineStart = (n: number) => splitLines(text).slice(0, n - 1).reduce((a, l) => a + l.length + 1, 0);
+    const open = async (e: Entry, scrolled: number, how: 'click' | 'key') => {
+      disk(text);
+      render(() => <CodeViewer {...props(e, editProps({ maxBytes: 1 << 20 }))} />);
+      await settle();
+      layout(scrolled);
+      if (how === 'click') fireEvent.click(document.querySelector('[data-action="edit"]')!);
+      else press('e');
+      const field = (await vi.waitFor(() => screen.getByLabelText(`Edit ${e.name}`))) as HTMLTextAreaElement;
+      await settle();
+      return field;
+    };
+
+    it('puts the caret at the start of the top line, on the Edit button', async () => {
+      const field = await open(entry('a.rs', 'code', text.length), 4 * ROW, 'click');
+      expect(field.selectionStart).toBe(lineStart(5));
+      expect(field.selectionEnd).toBe(lineStart(5));
+    });
+
+    it('does the same on the E key', async () => {
+      const field = await open(entry('a.rs', 'code', text.length), 4 * ROW, 'key');
+      expect(field.selectionStart).toBe(lineStart(5));
+    });
+
+    it('opens at the start when the viewer is at the top', async () => {
+      const field = await open(entry('a.rs', 'code', text.length), 0, 'click');
+      expect(field.selectionStart).toBe(0);
+      expect(field.selectionEnd).toBe(0);
+    });
+
+    it('does the same for a text file', async () => {
+      const field = await open(entry('a.txt', 'text', text.length), 9 * ROW, 'click');
+      expect(field.selectionStart).toBe(lineStart(10));
+    });
+
+    it('does not move the caret when E is pressed again while editing', async () => {
+      const field = await open(entry('a.rs', 'code', text.length), 4 * ROW, 'click');
+      field.setSelectionRange(3, 3);
+      // The viewer is hidden now; its rows would measure as the top of the file.
+      layout(0);
+      press('e');
+      await settle();
+      expect(field.selectionStart).toBe(3);
+    });
+  });
+
   it('opens on the E key', async () => {
     disk('x\n');
     render(() => <CodeViewer {...props(entry('a.rs', 'code', 2), editProps())} />);
