@@ -32,3 +32,20 @@ docs/demo/stills/render.sh           # every still -> docs/images/<name>.png (or
 - `stills/compositions/<name>.html` is one held frame (`data-no-timeline`) at the image's final size, with the capture placed 1:1. `render.sh` renders it as a one-frame PNG sequence, so the capture is never resampled.
 - **House look:** the demo's ground (`#0a0d14` with brand purple rising from the top left and a faint blue from the bottom right), 128 px of padding at 2x, and the capture in a card with 28 px corners, a soft drop shadow and a 2 px hairline. No window chrome. Use it for every new still, and don't mix framed and raw shots in one README section.
 - `check` warns that each composition is not mounted from `index.html`. That is expected: each still renders on its own with `render -c`.
+
+## Resumable upload clip
+
+`docs/images/resume.webp` (the README's "Resumable uploads") is made the same way from `resume/`.
+
+```sh
+docs/demo/resume/capture.sh          # one real upload with a dropped connection -> resume/assets/capture/
+cd docs/demo/resume
+npx hyperframes render --quality delivery -o renders/resume.mp4
+ffmpeg -i renders/resume.mp4 -vf "fps=24,scale=1280:-1:flags=lanczos" \
+  -c:v libwebp_anim -lossless 0 -q:v 100 -compression_level 6 -loop 0 ../../images/resume.webp
+```
+
+- `capture.sh` serves a temp copy of `Documents/` with `--write`, clicks Upload and throttles the upload to 420 KB/s. Once serv holds about 45% of the file, it kills serv (the open request fails and the row shows **Resuming…**) and takes the page offline. Then it restarts serv on the same port and goes back online. The frames become `upload.mp4` (real time), `open.png` is the opening state, and `cues.json` records when each event happened and the `Upload-Offset` of every request.
+- `compositions/upload.html` cuts the recording into five pieces, speeds the upload up 1.6x and shortens the offline wait. The cue times in its comments come from `cues.json`, so a new capture needs them checked.
+- Encode at `-q:v 100`. At 80 to 95 the WebP encoder treats near-black pixels as unchanged, and the queue panel leaves faint blocks on the background after the camera pulls back.
+
