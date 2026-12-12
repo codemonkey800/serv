@@ -18,7 +18,9 @@ from `dist-workspace.toml`.
    ```
 
 A version with a pre-release suffix, like `0.2.0-rc.1`, makes a GitHub pre-release. The publish
-jobs skip pre-releases.
+jobs skip pre-releases, so no Docker image is pushed for one automatically. To push one by hand,
+run `gh workflow run publish-docker.yml -f tag=v0.2.0-rc.1`. It gets only its own version tag
+(`0.2.0-rc.1`), never `X.Y`, `X` or `latest`.
 
 ### What the workflow does
 
@@ -34,6 +36,7 @@ jobs skip pre-releases.
 | `custom-publish-aur` | Pushes `serv-cli-bin` and `serv-cli` to the AUR |
 | `custom-publish-winget` | Opens a `microsoft/winget-pkgs` PR with Komac |
 | `custom-publish-crates` | Publishes `serv-cli` to crates.io |
+| `custom-publish-docker` | Builds and smoke tests the Docker image from the musl archives on the release, then pushes `ghcr.io/codemonkey800/serv` (`linux/amd64` and `linux/arm64`) and attests it (`.github/workflows/publish-docker.yml`) |
 | `announce` | Runs last, once every job above succeeded or was skipped |
 
 ## Secrets and variables
@@ -49,6 +52,8 @@ missing.
 | `AUR_SSH_PRIVATE_KEY` | `custom-publish-aur` | The private half of an SSH key whose public half is on your AUR account. See [AUR](#aur). | The job skips |
 | `WINGET_TOKEN` | `custom-publish-winget` | A **classic** personal access token with the `public_repo` scope. Komac can't open the PR with a fine-grained token. The owner needs a fork of `microsoft/winget-pkgs` named `winget-pkgs`. | The job skips |
 | `CRATES_IO_PUBLISH` (variable) | `custom-publish-crates` | Set it to `true` after enabling Trusted Publishing. There is no stored token. | The job skips |
+
+The Docker job needs no secret: it pushes to GHCR with the run's `GITHUB_TOKEN` (`packages: write`).
 
 Set `HOMEBREW_TAP_TOKEN`, and create the tap repo, before the first tag.
 
@@ -151,6 +156,17 @@ See [`packaging/nix/README.md`](../packaging/nix/README.md). It covers filling i
 adding the maintainer entry and opening the PR. Later versions are updated by the nixpkgs
 update bot, or with `nix-update`.
 
+### Docker image (GHCR)
+
+The first push to `ghcr.io/codemonkey800/serv` very likely creates a **private** package. After
+the first release that publishes an image, do this once by hand (it can't be done from the workflow):
+
+1. Open the package's settings on github.com (your profile, Packages, `serv`, Package settings)
+   and set the visibility to Public.
+2. Check that the package is linked to the `codemonkey800/serv` repository (the
+   `org.opencontainers.image.source` label does this) and that the repo has Actions access.
+3. Check that `docker pull ghcr.io/codemonkey800/serv` works without logging in.
+
 ### Homebrew and Scoop
 
 Create the empty repos `codemonkey800/homebrew-tap` and `codemonkey800/scoop-bucket` and add
@@ -167,11 +183,12 @@ from the tap.
 
 ## Run one publish job by hand
 
-The AUR, Homebrew, Scoop and winget workflows can be started on their own with a tag. Use this after
+The AUR, Docker, Homebrew, Scoop and winget workflows can be started on their own with a tag. Use this after
 fixing a secret or when one job failed:
 
 ```sh
 gh workflow run publish-aur.yml -f tag=v0.2.0
+gh workflow run publish-docker.yml -f tag=v0.2.0
 gh workflow run publish-homebrew.yml -f tag=v0.2.0
 gh workflow run publish-scoop.yml -f tag=v0.2.0
 gh workflow run publish-winget.yml -f tag=v0.2.0
@@ -188,6 +205,14 @@ Re-publishing a release older than `--completions` and `--manpage` (such as `v0.
 - **AUR** checks out the tag and renders the PKGBUILDs from that tag's `packaging/aur` templates,
   not from the default branch. An old tag therefore gets its own old templates, which don't call
   the flags, and needs no gate.
+
+`publish-docker.yml` takes `-f push=false` for a dry run: it builds both images and smoke tests
+them but pushes and attests nothing. It also notes:
+
+- Only the repository's latest release moves `X.Y`, `X` and `latest`. Publishing an older tag
+  again, or a pre-release, pushes only its own version tag.
+- A release from before SIGTERM handling fails the smoke test at the `docker stop` check, so no
+  image is made for it (`v0.1.0` is one).
 
 `publish-crates.yml` has no `workflow_dispatch` trigger. Re-run it from the failed run's page
 with "Re-run failed jobs", or publish with `packaging/crate.sh publish`.
@@ -221,6 +246,8 @@ back to `"plan"` before merging.
 | `packaging/crate.sh check` | Packs the crate, builds it without pnpm and checks its contents and size. Needs a clean tree, or `SERV_CRATE_ALLOW_DIRTY=1` |
 | `packaging/build-musl.sh [outdir]` | Builds the static x86_64 musl binary in Docker (default `target/musl-local/serv`) |
 | `packaging/smoke.sh <path-to-serv>` | Runs the binary, then checks that it prints completions and a man page and serves the real web UI |
+| `packaging/docker/smoke.sh <image> [platform] [version]` | Runs the image in a container (on `127.0.0.1`, ephemeral port) and checks `--version`, health, a download, the web UI, the user, the health check, a clean `docker stop` and a read-only run as another user |
+| `packaging/docker/tags.sh <version> <latest-release-tag>` | Prints the image tags a release gets |
 | `packaging/linux/build-packages.sh <target> <serv-binary> <outdir> [host-serv]` | Builds the `.deb` and `.rpm`, which hold the bash, zsh and fish completions and the man page, printed by `host-serv` (default `<serv-binary>`; pass a runnable serv when the binary is for another CPU). Needs `cargo-deb` and `cargo-generate-rpm` on `PATH` |
 
 For example:
@@ -229,4 +256,12 @@ For example:
 packaging/build-musl.sh
 packaging/smoke.sh target/musl-local/serv
 packaging/linux/build-packages.sh x86_64-unknown-linux-musl target/musl-local/serv target/packages
+```
+
+To build and test the image for the host's CPU (no QEMU, so no arm64):
+
+```sh
+packaging/build-musl.sh target/docker-context/amd64
+docker build --platform linux/amd64 -f packaging/docker/Dockerfile -t serv:local-verify target/docker-context
+packaging/docker/smoke.sh serv:local-verify linux/amd64 0.1.0
 ```

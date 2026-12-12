@@ -1,0 +1,193 @@
+name: Publish Docker
+on:
+  workflow_call:
+    inputs:
+      plan:
+        required: true
+        type: string
+      push:
+        description: "Push the image (false builds and smoke tests only)"
+        required: false
+        default: true
+        type: boolean
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, e.g. v0.2.0"
+        required: true
+        type: string
+      push:
+        description: "Push the image (off builds and smoke tests only)"
+        required: false
+        default: true
+        type: boolean
+
+# contents: read checks out the repo and reads the release.
+# packages: write pushes the image to ghcr.io with GITHUB_TOKEN.
+# attestations: write and id-token: write sign and store the build attestation.
+# Keep these lines free of trailing comments: tests/release_workflow.rs compares the raw text.
+permissions:
+  contents: read
+  packages: write
+  attestations: write
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ inputs.tag || fromJson(inputs.plan).announcement_tag }}
+      IMAGE: ghcr.io/codemonkey800/serv
+      PUSH: ${{ inputs.push }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out serv
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve tags and labels
+        id: meta
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+.][0-9A-Za-z.+-]+)?$ ]]; then
+            echo "::error::Unexpected release tag: $TAG"
+            exit 1
+          fi
+          latest="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)"
+          revision="$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)"
+          created="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          tags=""
+          while IFS= read -r t; do
+            tags+="${IMAGE}:${t}"$'\n'
+          done < <(packaging/docker/tags.sh "$version" "$latest")
+          {
+            echo "version=$version"
+            echo "revision=$revision"
+            echo "created=$created"
+            echo "tags<<TAGS_END"
+            printf '%s' "$tags"
+            echo "TAGS_END"
+          } >> "$GITHUB_OUTPUT"
+          echo "Tags for $TAG (latest release is $latest):"
+          printf '%s' "$tags"
+
+      - name: Download the release archives
+        run: |
+          set -euo pipefail
+          mkdir release
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir release \
+            --pattern 'serv-cli-x86_64-unknown-linux-musl.tar.xz' \
+            --pattern 'serv-cli-aarch64-unknown-linux-musl.tar.xz' \
+            --pattern 'sha256.sum'
+          (cd release && sha256sum --check --ignore-missing sha256.sum)
+
+      - name: Extract the binaries
+        run: |
+          set -euo pipefail
+          for pair in amd64:x86_64 arm64:aarch64; do
+            arch="${pair%%:*}"
+            target="${pair##*:}-unknown-linux-musl"
+            mkdir -p "docker-context/${arch}"
+            tar -xJf "release/serv-cli-${target}.tar.xz" \
+              -C "docker-context/${arch}" --strip-components=1 --wildcards '*/serv'
+            test -x "docker-context/${arch}/serv"
+          done
+
+      # QEMU is needed to run the arm64 image in its smoke test.
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build the amd64 image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: docker-context
+          file: packaging/docker/Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: serv:smoke-amd64
+          provenance: false
+          sbom: false
+
+      - name: Smoke test the amd64 image
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: packaging/docker/smoke.sh serv:smoke-amd64 linux/amd64 "$VERSION"
+
+      - name: Build the arm64 image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: docker-context
+          file: packaging/docker/Dockerfile
+          platforms: linux/arm64
+          load: true
+          tags: serv:smoke-arm64
+          provenance: false
+          sbom: false
+
+      - name: Smoke test the arm64 image
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: packaging/docker/smoke.sh serv:smoke-arm64 linux/arm64 "$VERSION"
+
+      - name: Log in to ghcr.io
+        if: env.PUSH != 'false'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Push the multi-arch image
+        id: push
+        if: env.PUSH != 'false'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: docker-context
+          file: packaging/docker/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          provenance: false
+          sbom: false
+          labels: |
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
+            org.opencontainers.image.revision=${{ steps.meta.outputs.revision }}
+            org.opencontainers.image.created=${{ steps.meta.outputs.created }}
+          annotations: |
+            index:org.opencontainers.image.description=A fast, single-binary static file server with a built-in file browser and viewers
+            index:org.opencontainers.image.source=https://github.com/codemonkey800/serv
+            index:org.opencontainers.image.licenses=MIT
+            index:org.opencontainers.image.version=${{ steps.meta.outputs.version }}
+            index:org.opencontainers.image.revision=${{ steps.meta.outputs.revision }}
+
+      # Storage records are only for organization repositories, and serv is under a user account.
+      - name: Attest the image
+        if: env.PUSH != 'false'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ghcr.io/codemonkey800/serv
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Summary
+        if: env.PUSH != 'false'
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          {
+            echo "### Docker image pushed"
+            echo
+            echo "Digest: \`$DIGEST\`"
+            echo
+            echo "Tags:"
+            while IFS= read -r t; do
+              [[ -n "$t" ]] && echo "- \`$t\`"
+            done <<<"$TAGS"
+          } >> "$GITHUB_STEP_SUMMARY"

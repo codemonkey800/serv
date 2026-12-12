@@ -20,12 +20,13 @@ formula = "serv-cli"
 # Publish jobs to run in CI. dist still builds serv-cli.rb (installers, tap, formula), but it
 # can't add install steps to it, so ./publish-homebrew replaces dist's own homebrew job: it
 # patches the formula with packaging/homebrew/add-completions.sh before pushing it to the tap.
-publish-jobs = ["./publish-homebrew", "./publish-scoop", "./publish-aur", "./publish-winget", "./publish-crates"]
+publish-jobs = ["./publish-homebrew", "./publish-scoop", "./publish-aur", "./publish-winget", "./publish-crates", "./publish-docker"]
 # Global artifacts jobs to run in CI
 global-artifacts-jobs = ["./linux-packages"]
 github-build-setup = "../build-setup.yml"
-# publish-crates needs contents (checkout) and id-token (crates.io Trusted Publishing)
-github-custom-job-permissions = { "publish-crates" = { contents = "read", id-token = "write" } }
+# publish-crates needs contents (checkout) and id-token (crates.io Trusted Publishing).
+# publish-docker needs packages (push to ghcr.io), attestations and id-token (build attestation).
+github-custom-job-permissions = { "publish-crates" = { contents = "read", id-token = "write" }, "publish-docker" = { contents = "read", packages = "write", attestations = "write", id-token = "write" } }
 # Which actions to run on pull requests
 pr-run-mode = "plan"
 # Path that installers should place binaries in
