@@ -83,7 +83,7 @@ web/src/
   browser/          folder browser: list, grid, sorting, selection
   search/           search palette
   viewer/           shared viewer chrome and prev/next navigation
-  viewers/          one folder per viewer: image, video, pdf, markdown... `edit/` is the shared text editor the code, text and Markdown viewers open
+  viewers/          one folder per viewer: image, video, pdf, markdown... `edit/` is the shared text editor the code, text and Markdown viewers open; for code it re-highlights in chunks through `lib/highlight`
   write/            uploads, pastes, new files, dialogs and the upload queue
 tests/              Rust integration tests, one file per area
 docs/               API reference, design mockups and README images
