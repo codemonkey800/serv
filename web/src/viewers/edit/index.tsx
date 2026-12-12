@@ -2,7 +2,7 @@
 // ETag, edits it in a <textarea> and saves through PUT /__serv/api/fs/edit with If-Match, so a change
 // made elsewhere is a 412 and never a silent overwrite. Line endings and a BOM survive a save (D23).
 import { Show } from '@solidjs/web';
-import { createEffect, createMemo, createSignal, onCleanup, onSettled } from 'solid-js';
+import { createEffect, createMemo, createSignal, onCleanup, onSettled, untrack } from 'solid-js';
 import { editFile, readForEdit } from '../../api/client';
 import { isAbort, isApiError } from '../../api/error';
 import type { Entry } from '../../api/types';
@@ -11,7 +11,8 @@ import { Icon } from '../../lib/icons';
 import { useShortcut } from '../../lib/keys';
 import { toast } from '../../lib/toast';
 import { Scrim } from '../../write/Dialogs';
-import { byteLength, decode, encode, toLf, type Eol } from './text';
+import { placeCaret } from './place';
+import { byteLength, decode, encode, lineAt, lineStart, toLf, type Eol } from './text';
 import './edit.css';
 
 export interface EditorProps {
@@ -22,6 +23,8 @@ export interface EditorProps {
   maxBytes: number;
   /** Soft wrap: on for Markdown and plain text, off for code. */
   wrap: boolean;
+  /** The 1-based line to open at: the caret goes to its start and it scrolls to the top. Read once. Default 1. */
+  line?: number;
   /** Called after each successful save with the new entry and the text now on disk (without a BOM). */
   onSaved: (entry: Entry, text: string) => void;
   /** Leave edit mode. */
@@ -51,6 +54,8 @@ export default function Editor(props: EditorProps) {
   const [confirming, setConfirming] = createSignal(false, { ownedWrite: true });
   let field: HTMLTextAreaElement | undefined;
   let ctrl: AbortController | undefined;
+  // The line the field opens at. Reload moves it to the line the caret was on.
+  let openAt = untrack(() => props.line) ?? 1;
   // Signal writes are batched, so a second save in the same tick would still read `saving()` as false.
   let inFlight = false;
 
@@ -66,6 +71,7 @@ export default function Editor(props: EditorProps) {
   const away = (why: string) => setPhase({ kind: 'away', why });
 
   const load = async () => {
+    if (field?.isConnected) openAt = lineAt(field.value, field.selectionStart);
     ctrl?.abort();
     const mine = new AbortController();
     ctrl = mine;
@@ -264,7 +270,7 @@ export default function Editor(props: EditorProps) {
               <textarea
                 ref={(el: HTMLTextAreaElement) => {
                   field = el;
-                  queueMicrotask(() => el.focus());
+                  queueMicrotask(() => placeCaret(el, lineStart(el.value, openAt)));
                 }}
                 class={'field' + (tooLarge() ? ' err' : '')}
                 value={text()}

@@ -60,3 +60,25 @@ export function encode(text: string, eol: Eol, bom: boolean): string {
 export function byteLength(s: string): number {
   return new TextEncoder().encode(s).length;
 }
+
+/**
+ * The offset where 1-based `line` starts. A line below 1 is the first line; one past the end is the
+ * last line. A final line break does not open a line of its own, so a clamp never lands at the very end.
+ */
+export function lineStart(text: string, line: number): number {
+  let start = 0;
+  for (let n = 1; n < line; n++) {
+    const nl = text.indexOf('\n', start);
+    if (nl < 0 || nl + 1 >= text.length) break;
+    start = nl + 1;
+  }
+  return start;
+}
+
+/** The 1-based line holding `offset` (counted in `\n`-separated text). */
+export function lineAt(text: string, offset: number): number {
+  const end = Math.max(0, Math.min(offset, text.length));
+  let line = 1;
+  for (let i = text.indexOf('\n'); i >= 0 && i < end; i = text.indexOf('\n', i + 1)) line++;
+  return line;
+}
