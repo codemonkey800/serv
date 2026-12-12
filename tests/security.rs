@@ -1314,6 +1314,7 @@ async fn basic_auth_guards_every_route() {
         (Method::GET, "/__serv/assets/immutable/x.js"),
         (Method::GET, "/__serv/nope"),
         (Method::PUT, "/__serv/api/fs/upload?path=/&name=up.txt"),
+        (Method::PUT, "/__serv/api/fs/edit?path=/&name=ed.txt"),
         (Method::PUT, "/put-door.txt"),
         (Method::PUT, "/sub/put-door.txt"),
         (Method::POST, "/__serv/api/fs/mkdir"),

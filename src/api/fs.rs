@@ -5,6 +5,9 @@
 //! against the folder rules need the path, so they run in [`crate::write`]. Move lives in its
 //! own child module, [`mv`].
 //!
+//! [`edit`] saves a text file (`PUT /__serv/api/fs/edit`): the upload code under the `edit`
+//! operation, for one UTF-8 body of at most [`write::EDIT_MAX_BYTES`].
+//!
 //! A second door into the upload code is [`put`]: a raw `PUT` on a file's own path (`curl -T`).
 //! It is the same request as an API upload with `path=/&name=<the path>`, so [`place_upload`]
 //! and every rule behind it apply unchanged. Its guards differ from the API's only in
@@ -64,7 +67,111 @@ pub async fn upload(State(s): State<AppState>, req: Request) -> Response {
         return bad_request("name is required and must be UTF-8");
     };
     let preconditions = preconditions(req.headers());
-    match place_upload(&s, &asker, path, name, on_conflict, preconditions, req).await {
+    match place_upload(
+        &s,
+        &asker,
+        Op::Upload,
+        path,
+        name,
+        on_conflict,
+        preconditions,
+        req,
+    )
+    .await
+    {
+        Ok(placed) => {
+            let mut res = super::json_ok(&placed.entry);
+            set_etag(&mut res, &placed.etag);
+            res
+        }
+        Err(r) => r,
+    }
+}
+
+/// `PUT /__serv/api/fs/edit?path=<dir>&name=<name>&onConflict=fail|overwrite`: saves the body,
+/// UTF-8 text of at most 1 MiB (and `--max-upload`), as the file `name` in `path`. Needs `edit`
+/// there and nothing else. `onConflict` defaults to `fail`; `rename` is a 400. The body is
+/// buffered (the cap makes that safe), checked, then goes through the same code as an upload.
+/// Answers 200 with the `Entry` and its `ETag`, for a new file and a replaced one. Preconditions
+/// (`If-Match` and the others) are checked as for an upload: 412 `conflict`.
+pub async fn edit(State(s): State<AppState>, req: Request) -> Response {
+    let asker = Asker::of(&req);
+    if let Err(r) = guard(&s, &asker, Op::Edit, Door::Api, req.headers(), req.uri()) {
+        return r;
+    }
+    let mut path = String::from("/");
+    let mut name = None;
+    for (key, raw) in raw_params(req.uri().query()) {
+        match key.as_str() {
+            "path" => path = raw_path(raw),
+            "name" => name = decode_value(raw),
+            _ => {}
+        }
+    }
+    let on_conflict = match on_conflict_param(req.uri().query(), OnConflict::Fail) {
+        Ok(OnConflict::Rename) => return bad_request("onConflict must be fail or overwrite"),
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let Some(name) = name else {
+        return bad_request("name is required and must be UTF-8");
+    };
+    if name.contains('/') {
+        return bad_request("name must be a single file name");
+    }
+    let preconditions = preconditions(req.headers());
+    // The cap is 1 MiB, or `--max-upload` when that is smaller.
+    let cap = s
+        .config
+        .max_upload_bytes()
+        .map_or(write::EDIT_MAX_BYTES, |m| m.min(write::EDIT_MAX_BYTES));
+    let too_large = || {
+        if cap < write::EDIT_MAX_BYTES {
+            write_error(&s, &asker, WriteError::TooLarge)
+        } else {
+            super::error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "too_large",
+                "text files over 1 MiB can't be edited here",
+            )
+        }
+    };
+    let declared = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    if declared.is_some_and(|len| len > cap) {
+        return too_large();
+    }
+    let (parts, body) = req.into_parts();
+    let mut text = Vec::new();
+    let mut stream = body.into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        let Ok(chunk) = chunk else {
+            return bad_request("the upload was interrupted");
+        };
+        if text.len() as u64 + chunk.len() as u64 > cap {
+            return too_large();
+        }
+        text.extend_from_slice(&chunk);
+    }
+    if std::str::from_utf8(&text).is_err() {
+        return bad_request("the body must be UTF-8 text");
+    }
+    let req = Request::from_parts(parts, Body::from(text));
+    match place_upload(
+        &s,
+        &asker,
+        Op::Edit,
+        path,
+        name,
+        on_conflict,
+        preconditions,
+        req,
+    )
+    .await
+    {
         Ok(placed) => {
             let mut res = super::json_ok(&placed.entry);
             set_etag(&mut res, &placed.etag);
@@ -142,11 +249,21 @@ pub async fn put(s: &AppState, req: Request) -> Response {
         Err(r) => return r,
     };
     let preconditions = preconditions(req.headers());
-    let placed =
-        match place_upload(s, &asker, "/".into(), name, on_conflict, preconditions, req).await {
-            Ok(p) => p,
-            Err(r) => return r,
-        };
+    let placed = match place_upload(
+        s,
+        &asker,
+        Op::Upload,
+        "/".into(),
+        name,
+        on_conflict,
+        preconditions,
+        req,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
     let mut res = if placed.replaced {
         let mut res = Response::new(Body::empty());
         *res.status_mut() = StatusCode::NO_CONTENT;
@@ -194,10 +311,13 @@ fn on_conflict_param(query: Option<&str>, default: OnConflict) -> Result<OnConfl
 /// file and moves it into place. Nothing reads the body before the checks pass. `path` and
 /// `name` are as the API takes them (`name` may hold `/` to reach into subfolders). A failure is
 /// already the response to send. `preconditions` are checked with the target, before the body is
-/// read, and again just before the move (412 `conflict`).
+/// read, and again just before the move (412 `conflict`). `op` is `Upload`, or `Edit` for
+/// [`edit`], which has already read and checked its body.
+#[allow(clippy::too_many_arguments)]
 async fn place_upload(
     s: &AppState,
     asker: &Asker,
+    op: Op,
     path: String,
     name: String,
     on_conflict: OnConflict,
@@ -222,6 +342,7 @@ async fn place_upload(
     let ctx = ctx(s, asker.caller.clone());
     do_upload(
         ctx,
+        op,
         path,
         name,
         on_conflict,
@@ -248,8 +369,10 @@ async fn open_part(part: &std::path::Path, private: bool) -> std::io::Result<tok
     opts.open(part).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn do_upload(
     ctx: Ctx,
+    op: Op,
     path: String,
     name: String,
     on_conflict: OnConflict,
@@ -258,9 +381,14 @@ async fn do_upload(
     body: Body,
 ) -> WriteResult<write::Placed> {
     let c = ctx.clone();
-    let up = blocking(move || write::prepare_upload(&c, &path, &name, on_conflict, preconditions))
-        .await?;
-    let mut file = open_part(&up.part, ctx.upload_mode.is_some()).await?;
+    let up = blocking(move || match op {
+        Op::Edit => write::prepare_edit(&c, &path, &name, on_conflict, preconditions),
+        _ => write::prepare_upload(&c, &path, &name, on_conflict, preconditions),
+    })
+    .await?;
+    // The part file starts private when a mode will be set on it, so nobody can open it early.
+    let private = ctx.upload_mode.is_some() || up.permissions.is_some();
+    let mut file = open_part(&up.part, private).await?;
     let _guard = PartGuard(up.part.clone());
     let mut stream = body.into_data_stream();
     let mut written: u64 = 0;
@@ -273,8 +401,8 @@ async fn do_upload(
         file.write_all(&chunk).await?;
     }
     file.flush().await?;
-    // With an upload mode, `UploadMode::apply` syncs after setting the mode, so skip this one.
-    if ctx.upload_mode.is_none() {
+    // With a mode to set, `finish_upload` syncs after setting it, so skip this one.
+    if !private {
         file.sync_all().await?;
     }
     let file = file.into_std().await;

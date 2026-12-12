@@ -12,6 +12,7 @@ use crate::config::Config;
 use crate::files::mime;
 use crate::safe_path::Root;
 use crate::state::AppState;
+use crate::write::EDIT_MAX_BYTES;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -35,6 +36,8 @@ pub struct Info {
     pub ffmpeg: bool,
     pub lan_urls: Vec<String>,
     pub max_upload: Option<u64>,
+    /// The most bytes a text file may hold to be edited: 1 MiB, or `--max-upload` when smaller.
+    pub max_edit: u64,
     /// The served file (path `/<name>`) in single-file mode, `null` when serving a folder.
     pub file: Option<Entry>,
 }
@@ -77,6 +80,9 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
         ffmpeg: s.ffmpeg.is_some(),
         lan_urls,
         max_upload: c.max_upload_bytes(),
+        max_edit: c
+            .max_upload_bytes()
+            .map_or(EDIT_MAX_BYTES, |m| m.min(EDIT_MAX_BYTES)),
         file,
     };
     super::json_ok(&info)

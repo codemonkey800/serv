@@ -45,6 +45,7 @@ pub fn routes(config: &Config) -> Router<AppState> {
         .route("/__serv/vtt", get(subtitles::vtt))
         .route("/__serv/download", get(download::handler))
         .route("/__serv/api/fs/upload", put(fs::upload))
+        .route("/__serv/api/fs/edit", put(fs::edit))
         .route("/__serv/api/fs/mkdir", post(fs::mkdir))
         .route("/__serv/api/fs/rename", post(fs::rename))
         .route("/__serv/api/fs/move", post(fs::mv::handler))
