@@ -114,7 +114,7 @@ A missing value is `null`, not `-`. Header bytes that aren't UTF-8 are replaced 
 - **`default`** is written when serv answers, as it always has been. It has no status or size, so nothing else is needed.
 - **Every other format** is written when the response ends: the body has been sent, failed, or the client went away. That is when `$body_bytes_sent` and `$request_time` are known, and it is what nginx and Apache do.
 - **A request that ends before serv answers** (the client hung up first) logs `$status` as `499` and `$body_bytes_sent` as `0`. This is nginx's convention, and it keeps the field a number for parsers.
-- **A stream is logged when it closes.** The [live-reload](../README.md#live-reload) event stream stays open, so its line appears when the browser leaves.
+- **A stream is logged when it closes.** The [live-reload](configuration.md#live-reload) event stream stays open, so its line appears when the browser leaves.
 - **Bytes are the bytes on the wire.** serv counts the body as it goes out, after compression, so a compressed listing shows the compressed size. A `HEAD` request sends no body and logs `0`.
 
 ## Where lines go

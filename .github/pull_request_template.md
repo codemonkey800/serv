@@ -26,7 +26,7 @@
   pnpm --dir web test
   pnpm --dir web typecheck
   ```
-- [ ] Docs are updated when behavior changes: the README, its flag table for new flags, and [`docs/api.md`](https://github.com/codemonkey800/serv/blob/main/docs/api.md) for API changes
+- [ ] Docs are updated when behavior changes: the README and the guides in `docs/`, the [flag table](https://github.com/codemonkey800/serv/blob/main/docs/configuration.md#flags) for new flags, and [`docs/api.md`](https://github.com/codemonkey800/serv/blob/main/docs/api.md) for API changes
 
 ### If it applies
 

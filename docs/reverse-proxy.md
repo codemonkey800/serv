@@ -1,0 +1,105 @@
+# Behind a reverse proxy
+
+serv isn't hardened for the public internet. To expose it, put it behind a reverse proxy that terminates TLS, and turn on [logins](auth.md). Running serv in Docker? The Docker guide has [Compose examples for Traefik and Caddy](docker.md#behind-a-reverse-proxy), at the root of a host and under `/files`.
+
+## Serving under a subpath
+
+`--path-prefix` lets serv live at a subpath, such as `https://example.com/files/`. Bind serv to loopback and let the proxy handle TLS:
+
+```sh
+serv -a 127.0.0.1 --path-prefix /files ~/share
+```
+
+serv serves everything under `/files/` and answers 404 to any other path. That covers files, the web UI and its assets, the JSON API, `--webdav`, live reload, thumbnails, search, archives, redirects and the banner URLs.
+
+- **Spelling.** `files`, `/files` and `/files/` all mean the same prefix, and nested prefixes like `/a/b` work. Each segment may use only letters, digits, `-`, `.`, `_` and `~`.
+- **Matching.** Matching is byte-exact and case-sensitive, so a request that percent-encodes part of the prefix (`/%7Efiles/`) is a 404. A bare `/files` redirects to `/files/`.
+- **Don't strip the prefix at the proxy.** serv expects to receive `/files/a.txt` and removes `/files` itself. That is also why serv works the same with or without the proxy in front.
+
+### nginx
+
+```nginx
+location /files/ {
+    proxy_pass http://127.0.0.1:8080;   # no path after the port, so the prefix is kept
+    proxy_set_header Host $http_host;   # serv sees the host the browser used
+    proxy_http_version 1.1;
+    proxy_buffering off;                # live reload and streamed zip downloads
+    proxy_request_buffering off;        # uploads stream through
+    client_max_body_size 0;             # or match --max-upload
+}
+```
+
+### Caddy
+
+```caddyfile
+example.com {
+    redir /files /files/
+    reverse_proxy /files/* 127.0.0.1:8080
+}
+```
+
+Don't use `handle_path /files/*` in Caddy, or `proxy_pass http://127.0.0.1:8080/;` in nginx. Both strip the prefix, and every link and redirect will point at the wrong place.
+
+## What changes under a prefix
+
+- **WebDAV moves.** With `--webdav` the mount is at `https://example.com/files/dav/`.
+- **Write mode needs the `Host` header and auth.** serv checks the `Host` header of every write, `curl -T` included. Pass the original one on (`$http_host` in nginx; Caddy already does). Behind a proxy the host is a domain name, not an IP or `localhost`, so write mode also needs a login: `--auth`, or `--username` and `--password`.
+- **Your own pages need relative links.** serv doesn't rewrite HTML it serves. A page with `<link href="/style.css">` asks for `/style.css` outside the prefix. Use `style.css` or `../style.css`.
+- **`robots.txt` is at `/files/robots.txt`.** Crawlers only read the host's root, so set the site's `robots.txt` at the proxy. `-r` isn't useful here.
+- **`-P` proxy fallback.** The upstream sees the path inside the prefix (`/api/x`, not `/files/api/x`) plus an `X-Forwarded-Prefix: /files` header, and any `X-Forwarded-Prefix` the client sent is dropped. serv doesn't rewrite the upstream's responses, so a redirect like `Location: /login` points outside the prefix. The upstream has to honour `X-Forwarded-Prefix` or redirect with relative URLs.
+- **Paths in the JSON API don't change.** They stay root-relative. Only URLs that serv writes, like redirects, WebDAV hrefs and the live reload script, carry the prefix. See [`api.md`](api.md).
+- **Health check.** It moves to `/files/__serv/health`. See [Health check](configuration.md#health-check).
+- **Random route.** With `--random-route`, the route goes under the prefix. See [Random route](configuration.md#random-route).
+
+## Over a Unix socket
+
+To keep serv off the network entirely, listen on a Unix socket and point the proxy at it:
+
+```sh
+serv -a unix:/run/serv/serv.sock --path-prefix /files ~/share
+```
+
+### nginx
+
+```nginx
+location /files/ {
+    proxy_pass http://unix:/run/serv/serv.sock;   # no URI after the socket, so the prefix is kept
+    proxy_set_header Host $http_host;
+}
+```
+
+Use the other `location` settings from the [nginx example above](#nginx) as they are.
+
+### Caddy
+
+```caddyfile
+example.com {
+    redir /files /files/
+    reverse_proxy /files/* unix//run/serv/serv.sock
+}
+```
+
+Check it from the shell:
+
+```sh
+curl --unix-socket /run/serv/serv.sock http://localhost/__serv/health
+```
+
+To run it as a systemd service, see [Unix socket](systemd.md#unix-socket) in the systemd guide.
+
+### Rules for sockets
+
+- **Mode `0660`.** Only the socket's owner and group can connect. Run the proxy as that user, or put its user in that group. It also needs search permission (`x`) on the socket's parent folder.
+- **serv doesn't create the parent folder.** A missing folder is an error.
+- **Leftovers are replaced.** A socket left by an earlier run is removed at startup. A socket that a running server holds, or a path that is any other kind of file (a regular file, a folder, a symlink), is an error, and serv touches nothing.
+- **Cleanup.** serv removes the socket on Ctrl-C and on `SIGTERM`. After a `SIGKILL` the file stays, and the next start removes it as stale.
+- **Banner.** It shows one `Socket:` line per socket.
+- **Only sockets means no port.** `-p` is ignored, there is no QR code, and `-o` is skipped with a warning, because a browser can't open a socket. With IP addresses beside the socket, those work as usual.
+- **No `--tls`.** serv refuses `--tls` with a socket. Let the proxy terminate TLS.
+- **No client IP.** Requests over the socket have no client address, so `--log-ip` logs none and `-P` adds nothing to `X-Forwarded-For`. The proxy sets `X-Forwarded-For` itself.
+- **Write mode.** A Unix socket counts as local, like loopback, for the [write-mode login check](write-mode.md#safety-checks).
+- **Use an absolute path.** A relative path resolves against the working directory, also when it comes from the config file.
+- **Commas.** `-a` and `SERV_ADDRESS` split on commas, so a path with a comma needs the config file's `address` list.
+- **Path length.** The OS limits a socket path to about 100 bytes.
+- **Beside IP addresses.** A socket can share a server with IP addresses: `-a 127.0.0.1 -a unix:/run/serv/serv.sock`.
+- **Not supported.** Abstract sockets (`@name`), systemd socket activation, and Windows.

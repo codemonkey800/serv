@@ -1,0 +1,186 @@
+# Logins and permissions
+
+serv uses HTTP basic auth. This page covers how to add logins, how to keep passwords out of sight, and how to give people different rights per folder. The design behind it, with the reasons for each choice, is in [`access-control.md`](access-control.md). Routes and error codes are in [`api.md`](api.md).
+
+## Contents
+
+- [Logins](#logins)
+- [Where logins come from](#where-logins-come-from)
+- [Hashed passwords](#hashed-passwords)
+- [Usernames](#usernames)
+- [Logins and the rest of serv](#logins-and-the-rest-of-serv)
+- [Permissions](#permissions)
+- [Rules in the config file](#rules-in-the-config-file)
+- [What a caller without `read` sees](#what-a-caller-without-read-sees)
+- [Drop box](#drop-box)
+- [Limits of the rules](#limits-of-the-rules)
+- [Keeping passwords safe](#keeping-passwords-safe)
+- [Upgrading](#upgrading)
+
+## Logins
+
+Basic auth protects every route, including the API and WebDAV, except the [health check](configuration.md#health-check). With [`--anonymous`](#permissions) or an `[[access]]` rule that gives `anyone` something, visitors who aren't signed in can reach what the rules allow, and a wrong password is still a 401. Add one login per person:
+
+```sh
+serv --auth alice:pw1 --auth bob:pw2 ~/share
+```
+
+To keep a password off the command line, hash it first:
+
+```sh
+serv --hash-password                 # asks for the password, prints sha256:<hex>
+serv --auth alice:sha256:<hex> ~/share
+```
+
+To keep the logins in a file, which also keeps them out of the process list:
+
+```sh
+serv --auth-file ~/.config/serv/users ~/share
+```
+
+```text
+# the team's logins
+alice:pw1
+bob:sha256:<hex>
+```
+
+By default every user can do what any other can, and a write switch limited to a folder with `--allow-upload=DIR` holds for every user. To give people different rights, see [Permissions](#permissions).
+
+## Where logins come from
+
+- **`--auth USER:PASS`** adds a user. Repeat it for more. The name ends at the first `:`, so a password may hold more colons. `PASS` can be a [hash](#hashed-passwords).
+- **`SERV_AUTH`** holds the same `USER:PASS` values, one per line, and keeps the passwords out of the process list. `--auth` on the command line replaces it.
+- **`--auth-file FILE`** (or `SERV_AUTH_FILE`, or the `auth-file` config key) adds the users in a file, one `USER:PASS` per line, taken as `--auth` takes it.
+  - Blank lines and lines that start with `#` are skipped. There are no inline comments and nothing is trimmed, so a `#` or a space later in a line is part of the password. A name that starts with `#` has to be given with `--auth`.
+  - The file adds to `--auth`, the shorthand and `[[user]]` entries, and a name defined twice is an error.
+  - A bad line is reported with the file and line number, never the password.
+  - serv reads the file once at startup, so restart it after you edit the file.
+  - A file with no users stops serv, and so does a file inside the served folder, where `/users` would be downloadable.
+  - On Unix, serv warns when group or others can access the file: run `chmod 600` on it.
+- **`--username` and `--password`** are the shorthand for one user. They combine with `--auth`, and the shorthand user comes first. `SERV_USERNAME` and `SERV_PASSWORD` work too.
+- **`[[user]]` entries** in a [config file](configuration.md#config-file) add more users. They combine with the flags.
+
+An empty `SERV_USERNAME`, `SERV_PASSWORD`, `SERV_AUTH` or `SERV_AUTH_FILE` stops serv instead of starting without auth. See [Environment variables](configuration.md#environment-variables).
+
+## Hashed passwords
+
+Anywhere a password is accepted, you can give its SHA-256 or SHA-512 hash instead, as `sha256:<hex>` or `sha512:<hex>`. The password itself then stays out of the shell history, the process list and the config file.
+
+- **Where it works.** `--auth`, `SERV_AUTH`, the auth file, `--password`, `SERV_PASSWORD`, the `auth` and `password` config keys and `[[user]]` entries.
+- **Case.** The hex can be upper or lower case, and so can the scheme name.
+- **Making one.** `serv --hash-password` asks for the password twice without showing it, then prints `sha256:<hex>`. `--hash-password=sha512` prints a SHA-512 hash. `--hash-password` ignores the `SERV_*` variables.
+- **Scripting it.** When stdin is not a terminal, serv reads it to its end instead. Nothing is hidden then, and the input is one line (one trailing newline is allowed). An empty password, a second line or input that isn't UTF-8 is an error. So is a control character, such as a tab, in either mode.
+- **By hand.** Use `printf %s 'pw' | sha256sum | cut -d' ' -f1` (or `sha512sum`) and put `sha256:` (or `sha512:`) in front. Use `printf`, not `echo`: `echo` adds a newline, and the hash of `pw\n` is a different hash.
+- **A password that starts with `sha256:` or `sha512:` is always a hash.** If what follows isn't exactly 64 (or 128) hex characters, serv refuses to start rather than treat the text as a password. If your real password starts that way, give its hash instead. A hash can stand for any password.
+
+## Usernames
+
+A name can't be empty, can't contain `:` or control characters (a newline, say), can't be `anyone` or `users`, can't be `sha256` or `sha512` in any case, and can only be defined once. So `--auth sha256:<hex>` with the `USER:` part left out is refused, not read as the user `sha256`. `anyone` and `users` name groups of callers in [rules](#rules-in-the-config-file). Reserved names are case-sensitive, so `Anyone` is allowed. serv checks names at startup and exits with an error that names the user, never the password.
+
+## Logins and the rest of serv
+
+- **Without a login.** When no user is defined, serv ignores the `Authorization` header.
+- **The login isn't forwarded.** With a login defined, serv removes the `Authorization` header from a signed-in request before `-P` sends it upstream, so your users' passwords never reach the proxied app. With no login defined, the header goes through untouched, so an upstream's own bearer tokens still work.
+- **The request log shows who signed in.** The name comes after the IP, when `--log-ip` is on. A request that isn't signed in, including a failed login, gets no name. Lines are written when serv answers, not when the request arrives. Other [log formats](logging.md) name the user in `$remote_user`, and are written when the response ends.
+
+```text
+[Tue Dec 01 2026 18:00:00 GMT+0000] 10.0.0.2 alice "GET /a.txt" "curl/8"
+[Tue Dec 01 2026 18:00:01 GMT+0000] 10.0.0.2 "GET /a.txt" "curl/8"
+```
+
+## Permissions
+
+Use `--anonymous` to let anyone look while only signed-in users change things:
+
+```sh
+serv --auth me:pw --write --anonymous ~/share
+```
+
+Visitors who aren't signed in can browse and read everywhere. `me` can also upload, create, rename, move and delete.
+
+- **One public folder.** To open only one folder to visitors, give it with `=`: `--anonymous=pub` makes `/pub` public and keeps the rest behind the login. The folder is relative to the served folder, and the value needs the `=`, because `--anonymous pub` serves `pub`. `--anonymous` needs at least one user, and takes one folder.
+- **What a visitor gets.** A visitor holds only what a rule grants `anyone`. `--anonymous` grants `read`. Without it, every route needs the login.
+- **Sign in.** The header shows a **Sign in** link when you aren't signed in, and your name when you are. The link goes to `/__serv?login&next=/path`: the browser asks for a login, then lands on `next`. There is no sign-out: serv keeps no session, and the browser decides how long it remembers the login. Scripts and curl just send `-u me:pw` with any request. `/__serv?login` answers 404 when no user is defined.
+
+## Rules in the config file
+
+For more than one folder, or more than one kind of person, write `[[access]]` rules in a [config file](configuration.md#config-file). Each rule is a folder and a table of grants:
+
+```toml
+[[user]]
+name = "alice"
+password = "sha256:..."
+
+[[user]]
+name = "bob"
+password = "sha256:..."
+
+# Everyone can browse. Alice runs the place.
+[[access]]
+path = "/"
+allow = { anyone = "read", alice = "all" }
+
+# Each person's own folder. Nobody else gets in, visitors included.
+[[access]]
+path = "/people/bob"
+allow = { bob = "all", alice = "all" }
+
+# A blind drop box: anyone can add files through the API, only Alice sees them.
+[[access]]
+path = "/drop"
+allow = { anyone = "upload", alice = "all" }
+```
+
+| Part | What it is |
+| ---- | ---------- |
+| `path` | A folder, relative to the served folder. It must exist, and neither it nor any folder on the way can be a symlink |
+| Operations | `read`, `upload`, `mkdir`, `rename`, `delete`, `edit`. `write` is the last five, and `all` is all six |
+| A grant | One operation, or a list of them: `alice = ["read", "upload"]` |
+| `anyone` | Everyone, including visitors who aren't signed in |
+| `users` | Everyone who is signed in |
+| A user's name | That one user. It must be defined, or serv refuses to start |
+
+- **The closest rule wins, whole.** A request is judged by the rule with the longest matching folder, and only that rule. A deeper rule doesn't add to the one above it, it replaces it. So name your admin in every rule: a rule that leaves `alice` out locks her out.
+- **There is always a rule for `/`.** When the file has none, the flags build it: the default group gets `read`, `--write` and the `--allow-*` switches add their operations, and `--anonymous` adds `anyone = read`. A flag aimed at `/` and a `/` rule in the file is an error, and so is any flag with `=DIR` next to rules. Write that rule in the file.
+- **Global flags cap rules.** `--hide`, `--no-dotfiles`, `-d false` and `--follow-external-symlinks` apply on top.
+- **Mistakes stop serv.** A missing or symlinked folder, an undefined user, two rules on one folder, and a setup nobody could get into (no user, and no rule that gives `anyone` anything) are all startup errors. The banner prints the rule table.
+- **Pinned folders.** A folder with a rule can't be renamed, moved or deleted, and neither can a folder that holds one, because the change would move the folder a rule covers. A rule's folder and every folder above it are pinned.
+
+## What a caller without `read` sees
+
+- **Left out.** A folder the caller can't read is missing from listings (the browser, `?raw`, `?simple` and WebDAV), search, folder sizes, folder downloads (zip, tar and tar.gz) and live reload. A symlink is judged at its target.
+- **Refused when asked for directly.** The answer is 401 for a visitor when a login exists, and 403 for a signed-in user, with a message like `read is not allowed at /private/s.txt`. It is never a 404, so a browser still prompts on a link someone shared. A file that doesn't exist in such a folder is refused the same way, so the answer reveals nothing.
+- **Search.** Search never fails for its folder. It just returns no results for what the caller can't read.
+- **Checked twice.** `read` is checked on the path as asked and on the real location, so a symlink from a public folder into a private one doesn't open it.
+- **Caches.** With `-c`, a signed-in response gets `Cache-Control: private`, so a shared cache doesn't hand it to a visitor.
+- **WebDAV always asks for a login once a user is defined.** Clients mounting `/dav/` don't send credentials unasked, so an anonymous request under `/dav/` gets a 401 with a challenge, even when `anyone` can read. After signing in, a rule's `read` decides what a client lists and reads.
+
+## Drop box
+
+Give `anyone` `upload` and nothing else, and visitors can put files in a folder without seeing what is there (`/drop` above). Three limits apply:
+
+- **API only.** The folder page and the listing need `read`, so a visitor who opens `/drop/` gets a 401. Upload with `fs/upload`. `curl -T` needs a login, so it is not for visitors.
+- **Off loopback, it needs `--unsafe-open-write`.** A rule that gives `anyone` a write operation counts as an open write, so on the default addresses serv refuses to start without it.
+- **An IP address or `localhost` in the URL.** Writes that aren't signed in are refused for any other host name, whatever the rule says.
+
+A name that is taken answers 409, so a visitor can learn that a name exists. With `onConflict=rename` the answer is a numbered name, which tells them the same.
+
+## Limits of the rules
+
+- **Uploaded pages are sandboxed where a limited caller can upload or edit.** In a folder where some caller holds `upload` or `edit` without holding everything (or while someone who can open the page holds more somewhere else), raw files that can run script as a page (HTML, SVG and the like) are sent with `Content-Security-Policy: sandbox`. Scripts in those pages don't run, which includes the live-reload script. Images, audio, video, fonts and PDF are left alone, and so is a setup where every caller has the same rights, such as `--allow-upload` with no users. This keeps a planted page from acting with a signed-in visitor's login.
+- **Rules cover serv, not the disk.** Rules decide who may do what through serv. Hard links, and the targets of symlinks that `--follow-external-symlinks` lets out of the root, aren't checked.
+
+## Keeping passwords safe
+
+- **A password given as a flag is visible in the process list.** `--auth` and `--password` show up in `ps` for anyone on the machine. Prefer `SERV_AUTH`, `SERV_PASSWORD` or `--auth-file` where you can, or give a [hash](#hashed-passwords) instead of the password.
+- **A hash keeps the password out of sight, not out of reach.** With `sha256:` or `sha512:` in place of a password, the password itself never lands in `ps`, the shell history or a config file, and the hash can't be used to sign in. But the hash is unsalted and fast, so someone who gets it can guess a short or common password from it offline. Use a long random password.
+- **Basic auth over plain HTTP is clear text.** The password travels unencrypted with every request, which matters most when you mount WebDAV over a network you don't trust. Use `--tls` or a [TLS reverse proxy](reverse-proxy.md) there.
+- **Treat a config file with passwords as a secret.** See [Config file](configuration.md#config-file).
+
+## Upgrading
+
+Three changes can stop a setup that worked on an older release:
+
+- **`all` includes `edit`.** A grant spelled out as exactly `read`, `upload`, `mkdir`, `rename`, `delete` is not `all`: that user can't edit, and their uploaded pages are sandboxed. Add `edit`, or write `write` or `all`, to keep full rights.
+- **Passwords that start with `sha256:` or `sha512:`** are always read as a hash. Such a password used to work as plain text. Give its hash instead.
+- **`anyone` and `users` are reserved.** `--username anyone` and `--username users` used to work. They now stop serv, because those names stand for groups of callers.

@@ -1,0 +1,57 @@
+# WebDAV
+
+`serv --webdav` mounts the folder at `http://host:port/dav/`, so `/dav/a.txt` is `<root>/a.txt`. Add the flag, then mount it from your OS or rclone:
+
+| Client | Mount |
+| ------ | ----- |
+| macOS Finder | Go > Connect to Server (`Cmd-K`), then enter `http://host:port/dav/` |
+| Windows | `net use Z: http://host:port/dav/` |
+| rclone | `rclone lsf :webdav: --webdav-url http://host:port/dav/ --webdav-vendor other` |
+| davfs2 (Linux) | `mount -t davfs http://host:port/dav/ /mnt/dav` |
+
+With `--path-prefix /files`, the mount is at `/files/dav/`. The protocol details are in [`api.md`](api.md#webdav).
+
+## Who can write
+
+Everyone who can read can list and download. A signed-in user whose rules grant a write permission can also save files (`PUT`), make folders (`MKCOL`), delete, rename and move, copy (`COPY`) and lock. A user with no write permission gets a read-only mount. The banner says which one you get.
+
+Each verb needs what its API twin needs:
+
+| Verb | Needs |
+| --- | --- |
+| `PUT` a new file | `upload` |
+| `PUT` over an existing file | `upload` and `delete` |
+| `MKCOL` | `mkdir` |
+| `DELETE` | `delete` |
+| `MOVE` | `rename` at both ends |
+| `COPY` | `read` on the source, `upload` or `mkdir` at the destination |
+| `LOCK` | A write permission. A lock on a whole folder needs one in that folder itself |
+
+- **Text editors.** A user with only `edit` can save text files.
+- **Missing folders.** A `PUT` never creates missing folders, so clients make them first.
+- **No anonymous writes.** Anonymous visitors never write over WebDAV, even with `--write` on localhost or a rule that gives `anyone` upload.
+- **Login prompt.** Once a user is defined, an anonymous request under `/dav/` always gets a 401 with a challenge, even when `anyone` can read. See [Logins and permissions](auth.md#what-a-caller-without-read-sees).
+
+## Per-folder permissions
+
+`OPTIONS` tells each user which verbs work where, so a user who may write only in `drop` gets a read-only mount at `/dav/` and a read-write one at `/dav/drop/`. Mount that folder's URL. Rules are set as in [Logins and permissions](auth.md#rules-in-the-config-file).
+
+## Locks and copies
+
+- **Locks are in memory.** Finder and Office lock a file while it is open. serv keeps exclusive locks, up to an hour each, only until it restarts, and they stop other WebDAV writers: the browser and the API don't look at them. A lock belongs to the user who took it.
+- **Copy limits.** `COPY` copies at most a million entries, never follows symlinks, skips what the caller can't read, and answers `207` with the entries that failed when only some did.
+- **Properties.** `PROPPATCH` is accepted and ignored: serv stores no properties.
+
+## Clients
+
+- **Tested on macOS Finder.** It mounts, lists and reads files. Saving, locking and copying are covered by serv's own tests but haven't been tried against Finder. Windows Explorer, rclone and davfs2 writes are expected to work but haven't been tested either.
+- **Windows and Basic auth.** Windows allows Basic auth over plain HTTP only after you set the DWORD `HKLM\SYSTEM\CurrentControlSet\Services\WebClient\Parameters\BasicAuthLevel` to `2` and restart the WebClient service.
+- **Windows file size.** Windows refuses files over about 50 MB until you raise `FileSizeLimitInBytes` under the same registry key.
+- **Finder's probes.** Finder asks for names like `.DS_Store` and `._*` that serv always answers with 404, so the request log gets noisy. They are never stored either: creating one is refused with 403, so a Finder copy of a file with extended attributes may complain about its `._*` sidecar.
+- **Clear text.** Basic auth over plain HTTP sends the password unencrypted. On a network you don't trust, use `--tls` or a [TLS reverse proxy](reverse-proxy.md).
+
+## Limits
+
+- **Flag conflicts.** `--webdav` can't be combined with `-d false`, because PROPFIND is a folder listing. It can't be used when serving a [single file](configuration.md#serve-one-file) either.
+- **A folder named `dav`.** While the flag is on, a `dav` folder in the root is shadowed at its regular URLs. The banner warns about it.
+- **Original bytes.** `GET /dav/<path>` returns a file without the script that `--live-reload` adds to HTML. See [Upload from a script](write-mode.md#upload-from-a-script).

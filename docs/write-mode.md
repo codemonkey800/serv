@@ -1,0 +1,143 @@
+# Write mode
+
+`--write` turns the browser into a simple file manager. You can drag and drop files or pick them to upload, create folders, rename, move, and delete. To move something, drag a row onto a folder, or use "Move to…" in its menu. Uploads show live progress, speed and time left, and you can cancel them.
+
+```sh
+serv -a 127.0.0.1 --write ~/inbox
+```
+
+![Write mode with New folder, New file, New paste and Upload in the header, and an upload queue with one file done and three in progress](images/write-upload.png)
+
+On a network address, write mode needs a login. See [Safety checks](#safety-checks).
+
+> [!WARNING]
+> Delete is permanent. There is no trash and no undo. The browser asks before every delete, and deleting a folder removes everything in it.
+
+## Contents
+
+- [Choosing what's allowed](#choosing-whats-allowed)
+- [Limiting a switch to one folder](#limiting-a-switch-to-one-folder)
+- [Uploads from a phone](#uploads-from-a-phone)
+- [New paste](#new-paste)
+- [Editing in the browser](#editing-in-the-browser)
+- [Upload from a script](#upload-from-a-script)
+- [Resumable uploads](#resumable-uploads)
+- [Safety checks](#safety-checks)
+
+## Choosing what's allowed
+
+To allow only some of what `--write` does, use `--allow-upload`, `--allow-mkdir`, `--allow-rename`, `--allow-delete` and `--allow-edit` instead. `--write` is all five. For an upload-only drop box:
+
+```sh
+serv -a 127.0.0.1 --allow-upload ~/inbox
+```
+
+The browser hides the actions that aren't allowed, and the server refuses them with 403. Some actions need two switches:
+
+| Action | Needs |
+| --- | --- |
+| Upload a new file | `--allow-upload` |
+| Upload into folders that don't exist yet | `--allow-upload` and `--allow-mkdir` |
+| Replace an existing file with an upload | `--allow-upload` and `--allow-delete` |
+| Keep both files when a name is taken | `--allow-upload` |
+| Rename or move | `--allow-rename` (a move needs it in both folders) |
+| Edit a text file, or make a new one | `--allow-edit` |
+
+Every [safety check](#safety-checks) applies to each switch. To give each user different rights, see [Logins and permissions](auth.md#permissions).
+
+## Limiting a switch to one folder
+
+Give a switch a folder with `=`: `--allow-upload=inbox` lets callers upload under `/inbox` and nowhere else. The rest of the share stays read-only, and a write outside the folder gets 403 `forbidden`, with a message like `upload is not allowed in /`. Switches can differ by folder:
+
+```sh
+serv -a 127.0.0.1 --allow-upload --allow-delete=trash ~/share   # upload anywhere, delete only under /trash
+```
+
+- **Relative to the served folder.** An absolute path is not read from the disk's root.
+- **Write the `=`.** `--allow-upload inbox` serves `inbox` with uploads allowed everywhere.
+- **The folder must exist** when serv starts, and neither it nor any folder on the way to it can be a symlink.
+- **Pinned folders.** A folder named by a switch, and every folder above it, can't be renamed or deleted through serv by anyone, because that would change which folder the rule covers.
+- **Symlinks.** A switch with a folder never lets a write through a symlink that leads out of the folder. Rename and delete of a symlink itself are judged by the folder that holds it.
+- **`--write` has no folder form.**
+
+The rules for empty values, boolean words and two flags on one folder are in [`access-control.md`](access-control.md#new-and-changed-flags).
+
+## Uploads from a phone
+
+On a phone or tablet, Upload also offers **Take photo** and **Record video**. Each opens the camera and uploads the shot into the folder you're in. It needs only `--allow-upload`, and a shot whose name is taken is kept under a numbered name instead of replacing the old one. Scan the QR code in the startup banner to open the server on your phone.
+
+## New paste
+
+**New paste** saves text as a file without making one first. Paste or type into the box, name it or let serv name it by the time, and it is saved as a `.txt` file in the folder you're in and opened in the viewer. It is in the header, in the Upload menu on a phone, and on `Shift+P`. It needs only `--allow-upload`, and it never replaces a file: a taken name gets a numbered copy.
+
+## Editing in the browser
+
+**Edit** changes a code, text or Markdown file in place. Open the file in the viewer and press `E` or the Edit button, and the viewer becomes an editor. `mod+S` saves, and Esc leaves the field. A code file keeps its syntax highlighting and line numbers while you edit, and follows the viewer's Wrap switch. Text and Markdown files are edited as plain text.
+
+**New file** makes an empty or short text file with a name you choose. It is in the header, in the Upload menu on a phone, and on `Shift+F`.
+
+Both need only `--allow-edit`, with no `--allow-upload`, `--allow-delete` or `--allow-mkdir`, and both go through `PUT /__serv/api/fs/edit` ([`api.md`](api.md#write-routes)). The server enforces the limits below. They are not only hidden in the UI.
+
+- **UTF-8 text of at most 1 MiB**, or `--max-upload` when that is smaller. A file over the limit, a binary file, one that isn't UTF-8 and a symlink stay read-only, and the viewer says why. `--allow-edit` is not a way to upload a photo or replace a big file.
+- **No silent overwrite.** A save is checked against the version the editor loaded (`If-Match`). If the file changed meanwhile, the editor says so and offers **Reload** (drop your changes), **Overwrite** (save yours anyway) or **Keep editing**.
+- **Mode kept.** A saved file keeps its permission bits, so a script stays executable. The owner becomes serv's user, as with an upload that replaces a file.
+- **Line endings and BOM.** A file that is all CRLF is saved as CRLF, and a BOM stays. A file that mixes endings is saved as LF, and the editor warns first.
+- **Unsaved changes are guarded.** Closing the viewer, stepping to another file and leaving the page ask you to save or discard first. The browser's Back button is not intercepted.
+- **New file never replaces.** A taken name is refused with 409 `conflict`.
+- **Which files.** Editing is for the code, text and Markdown viewers. JSON, CSV and HTML files have no Edit button. With `--gzip` or `--brotli`, a file that has a precompressed copy can't be edited, because that copy is what visitors get.
+
+## Upload from a script
+
+A `PUT` on a file's own path saves the body as that file, so plain `curl -T` works, with no header to add:
+
+```sh
+curl -u me -T notes.txt http://192.168.1.20:8080/inbox/notes.txt
+curl -u me -T notes.txt http://192.168.1.20:8080/inbox/      # curl adds the file name
+curl -u me -T notes.txt -H 'If-None-Match: *' http://192.168.1.20:8080/inbox/notes.txt   # never replace
+```
+
+It is the same upload as the browser's, so every rule above applies: it needs a login and `--allow-upload`, plus `--allow-delete` to replace a file and `--allow-mkdir` for folders that don't exist yet.
+
+- **Answers.** A new file answers `201 Created` with a `Location` and an `ETag`, and a replaced one `204 No Content`.
+- **Taken names.** `?onConflict=fail` or `?onConflict=rename` changes what happens when the name is taken.
+- **Preconditions.** `If-Match`, `If-None-Match` (including `*`) and `If-Unmodified-Since` are honoured and fail with 412. With `--gzip` or `--brotli`, the `ETag` of a `GET` that got a precompressed sibling works in `If-Match` too.
+- **When it's on.** Only when a login is defined, some folder allows `upload`, there is no `-P`, and you serve a folder. There is no flag for it. Otherwise a `PUT` gets 405.
+- **WebDAV.** With `--webdav`, `PUT /dav/...` is the [WebDAV](webdav.md) one instead, with its own rules.
+
+Details are in [`api.md`](api.md#put-on-a-files-own-path).
+
+To read a file, edit it and save it back, mind `--live-reload`. It adds a script tag to the HTML that `GET` returns (and `?download` and `?raw` don't remove it), so a round trip would write the tag into your file. Fetch the original bytes from `/dav/<path>` with `--webdav` instead (`curl -u me http://192.168.1.20:8080/dav/inbox/page.html`), and save to the plain path.
+
+## Resumable uploads
+
+A large upload survives a flaky connection or a laptop that went to sleep. The browser does it by itself: when the connection drops, the row in the upload queue shows **Resuming…**, waits, asks serv how many bytes it already has and sends only the rest. Cancel, and Skip on a name conflict, free what was kept. Reloading the page starts the file again.
+
+From a script, send the file with `PATCH`, the position of the first byte in `Upload-Offset` and the file's whole size in `Upload-Length`. `HEAD` with `?upload` says how far serv got (curl needs `-I` for it):
+
+```sh
+size=$(stat -c %s big.iso)
+tok="$(stat -c %s-%Y big.iso)"   # size and mtime: another version of the file gets another upload
+off=$(curl -u me -sI -H "Upload-Token: $tok" 'http://192.168.1.20:8080/inbox/big.iso?upload' | awk 'tolower($1)=="upload-offset:"{print $2+0}')
+tail -c +$((off + 1)) big.iso | curl -u me -X PATCH -T - \
+  -H "Upload-Token: $tok" -H "Upload-Offset: $off" -H "Upload-Length: $size" http://192.168.1.20:8080/inbox/big.iso
+```
+
+Run the same two commands again after an interruption and it continues where it stopped.
+
+- **Where the bytes wait.** serv holds the bytes that arrived in a hidden `.serv-upload-<id>.part` file in the target folder, which is never listed, served, searched or downloaded, and moves it into place when the last byte is there.
+- **Same rules as an upload.** The permissions and the rules for a taken name are those of a normal upload.
+- **When it's on.** A `PATCH` on a file's own path is on in the same cases as `curl -T` (a login, `--allow-upload`, no `-P`). The browser's one also works for anonymous `--write` on localhost.
+- **Expiry.** An upload nobody finishes is deleted after `--upload-expiry`, `24h` by default (`30m`, `12h`, `7d`; also `SERV_UPLOAD_EXPIRY` and `upload-expiry` in the config file). Each chunk starts the time again.
+
+The wire format and the answer for every case are in [`api.md`](api.md#resumable-uploads).
+
+## Safety checks
+
+- **Root only.** Every write path is checked, so nothing lands outside the served folder. Writes never follow symlinks.
+- **Atomic uploads.** Uploads stream to a temp file and move into place only when complete. A resumable upload's temp file is hidden and kept until it is finished or expires.
+- **Cross-site protection.** Write requests to the API need an `X-Serv-Write: 1` header, which a form or link on another site can't send. A `PUT` on a file's own path needs a login instead, never serves a visitor who isn't signed in (even with `--anonymous`), and is refused with 403 when the browser's `Origin` or `Sec-Fetch-Site` says it came from another site. serv never approves a CORS preflight for it, even with `--cors`. When the browser sends `Origin`, it must match the host, on both. The `PUT` is off without a login and with `-P`.
+- **DNS rebinding protection.** For a request that isn't signed in, writes only work through an IP address, `localhost` or `*.localhost`.
+- **Auth on the network.** `--write` or any `--allow-*` flag on a non-loopback address won't start without a login: `--auth`, or `--username` and `--password`. The default addresses are every interface over IPv4 and IPv6 (`0.0.0.0` and `::`), so either add auth or bind with `-a 127.0.0.1`. A Unix socket counts as local, like loopback. `--unsafe-open-write` skips this check. Use it only on a network you trust.
+- **No silent overwrites.** Rename and move check that the name is free just before they rename, and never replace an existing name unless another request takes the name in that instant. Uploads ask before they overwrite, and can keep both files under a numbered name such as `photo (1).jpg`.
+- **Size limits.** `--max-upload` caps the size of each upload.
+- **File modes.** `--upload-mode 644` gives every uploaded file that mode, whatever the umask is, so another service can read it. Without the flag the umask decides. Folders always follow the umask. Unix only: on Windows serv stops with an error.

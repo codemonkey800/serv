@@ -1,0 +1,38 @@
+# Viewers
+
+Add `?view` to any file URL, or click a file in the browser, to open it in a viewer. The left and right arrow keys move to the previous and next file in the folder. Every file viewer, except for entries inside an archive, has a checksum button that shows the file's SHA-256 and copies it. `?hash` on a file URL returns the same checksum as hex.
+
+The code, text and Markdown viewers can also edit the file. See [Editing in the browser](write-mode.md#editing-in-the-browser).
+
+## Formats
+
+| Kind      | Formats | Notes |
+| --------- | ------- | ----- |
+| Image     | png, jpg, jpeg, gif, webp, avif, bmp, ico, svg, apng, tif, tiff, heic, heif | Zoom, rotate, EXIF info, slideshow. TIFF shows only in browsers that decode it, such as Safari |
+| Video     | mp4, m4v, webm, mov, mkv, ogv, avi | Subtitles from same-folder `.vtt` and `.srt` files, playback speed, picture in picture, resume |
+| Audio     | mp3, m4a, aac, ogg, oga, opus, wav, flac, weba | Plays the folder as a playlist |
+| PDF       | pdf | pdf.js, with find, outline, zoom, passwords and a dark-mode invert |
+| Markdown  | md, markdown, mdx | Rendered and sanitized, with Mermaid diagrams, footnotes and task lists |
+| Code      | rs, ts, js, py, go, c, sh, toml, yaml, css, sql and many more, plus Dockerfile and Makefile | Syntax highlighting for dozens of languages with Shiki, line wrap and copy |
+| Text      | txt, log, srt, vtt, plus README, LICENSE and CHANGELOG | The code viewer, without highlighting |
+| CSV       | csv, tsv | Virtualized table with a filter box |
+| JSON      | json, jsonc, geojson | Collapsible tree with a raw view |
+| Font      | ttf, otf, woff, woff2 | Sample text and glyphs |
+| Archive   | zip, cbz, jar | Browse and open entries without extracting |
+| HTML      | html, htm | Sandboxed preview |
+
+Anything else gets a card with download and raw-file links.
+
+The viewer keys are in [Keyboard shortcuts](keyboard-shortcuts.md).
+
+## Browser codecs
+
+Video and images play in your browser, so your browser decides what it can decode. serv never transcodes.
+
+- **HEIC and HEIF.** No browser decodes them reliably, so the image viewer shows a download card for them.
+- **HEVC (H.265).** Video plays only where the browser and OS support it, such as Safari. Elsewhere the viewer explains why and offers a download.
+- **`.mkv` and `.avi`.** The same applies to the codecs inside them.
+
+## Video thumbnails and metadata
+
+`ffmpeg` is optional. When it's on your `PATH`, serv adds video thumbnails in grid view and video metadata.

@@ -348,7 +348,7 @@ The two commands without users grant `anyone` a write operation, so off loopback
 
 ## Config file
 
-The config file ([#33](https://github.com/codemonkey800/serv/issues/33)) can write any rule. It is a TOML file, loaded with `--config FILE` or `SERV_CONFIG`. It has a key for every flag, the `[[user]]` list and the `[[access]]` rules ([#16](https://github.com/codemonkey800/serv/issues/16)). Passwords in the file can be plain text or `sha256:` and `sha512:` hashes ([#12](https://github.com/codemonkey800/serv/issues/12)); in the `sha256:...` values below, `...` stands for the hex digits. The README's [Config file](../README.md#config-file) section covers the whole file.
+The config file ([#33](https://github.com/codemonkey800/serv/issues/33)) can write any rule. It is a TOML file, loaded with `--config FILE` or `SERV_CONFIG`. It has a key for every flag, the `[[user]]` list and the `[[access]]` rules ([#16](https://github.com/codemonkey800/serv/issues/16)). Passwords in the file can be plain text or `sha256:` and `sha512:` hashes ([#12](https://github.com/codemonkey800/serv/issues/12)); in the `sha256:...` values below, `...` stands for the hex digits. [Config file](configuration.md#config-file) in the configuration reference covers the whole file.
 
 ```toml
 [[user]]
