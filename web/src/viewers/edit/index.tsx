@@ -8,6 +8,7 @@ import { isAbort, isApiError } from '../../api/error';
 import type { Entry } from '../../api/types';
 import { formatSize } from '../../lib/format';
 import { Icon } from '../../lib/icons';
+import { useShortcut } from '../../lib/keys';
 import { toast } from '../../lib/toast';
 import { Scrim } from '../../write/Dialogs';
 import { byteLength, decode, encode, toLf, type Eol } from './text';
@@ -164,12 +165,9 @@ export default function Editor(props: EditorProps) {
     setText(toLf(el.value));
   };
 
-  const onKeyDown = (e: KeyboardEvent) => {
-    if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 's') {
-      e.preventDefault();
-      void save();
-    }
-  };
+  // On the window, so Ctrl+S still saves after Esc has blurred the field or a click landed outside
+  // it, instead of opening the browser's Save Page dialog.
+  useShortcut('mod+s', () => void save(), { scope: 'viewer', inInput: true });
   const onFieldKeyDown = (e: KeyboardEvent) => {
     const el = e.currentTarget as HTMLTextAreaElement;
     if (e.key === 'Tab' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && !e.isComposing) {
@@ -182,7 +180,7 @@ export default function Editor(props: EditorProps) {
   };
 
   return (
-    <div class="edt" data-editor onKeyDown={onKeyDown}>
+    <div class="edt" data-editor>
       <div class="dtool">
         <span class="meta">Editing {props.entry.name}</span>
         <Show when={dirty()}>

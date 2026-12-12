@@ -191,6 +191,19 @@ describe('Editor: dirty flag and saving', () => {
     expect(srv.puts).toHaveLength(1);
   });
 
+  it('saves on Ctrl+S after Esc blurred the field, and keeps the browser from saving the page', async () => {
+    await mount();
+    await type('changed');
+    field().focus();
+    fireEvent.keyDown(field(), { key: 'Escape' });
+    expect(document.activeElement).not.toBe(field());
+    const ev = new KeyboardEvent('keydown', { key: 's', ctrlKey: true, bubbles: true, cancelable: true });
+    document.body.dispatchEvent(ev);
+    await settle();
+    expect(ev.defaultPrevented).toBe(true);
+    expect(srv.puts).toHaveLength(1);
+  });
+
   it('does nothing on Ctrl+S when clean', async () => {
     await mount();
     fireEvent.keyDown(field(), { key: 's', ctrlKey: true });
