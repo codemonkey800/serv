@@ -1,4 +1,4 @@
-import type { HighlighterCore, LanguageRegistration, ThemedToken } from 'shiki/core';
+import type { GrammarState, HighlighterCore, LanguageRegistration, ThemedToken } from 'shiki/core';
 
 type LangModule = { default: LanguageRegistration[] };
 
@@ -261,6 +261,52 @@ function tokenHtml(t: ThemedToken): string {
   if (fs & 4) css.push('text-decoration:underline');
   const text = escapeHtml(t.content);
   return css.length ? `<span style="${css.join(';')}">${text}</span>` : text;
+}
+
+const THEME_NAME = { light: 'github-light', dark: 'github-dark' } as const;
+
+/** Lines longer than this are not tokenized: they come back as one unstyled token. */
+const MAX_LINE = 2000;
+
+/** The grammar state after some lines. Opaque outside this module; undefined is the start of a file. */
+export type TokenState = GrammarState | undefined;
+
+export interface LineTokenizer {
+  /** Tokenizes `code` starting in `state`. One HTML fragment per line, as `highlight` gives, and the state after the last line. Synchronous. */
+  tokenize(code: string, state?: TokenState): { lines: string[]; state: TokenState };
+  /** Whether tokenizing from `a` or from `b` gives the same result. False when it can't tell. */
+  same(a: TokenState, b: TokenState): boolean;
+}
+
+/** Loads the highlighter and the grammar. Null for a null or unknown language. */
+export async function lineTokenizer(lang: string | null, theme: 'light' | 'dark'): Promise<LineTokenizer | null> {
+  if (!lang || !GRAMMARS[lang]) return null;
+  const h = await highlighter();
+  await loadLang(h, lang);
+  const themeName = THEME_NAME[theme];
+  return {
+    tokenize(code, state) {
+      const result = h.codeToTokens(code, {
+        lang,
+        theme: themeName,
+        grammarState: state,
+        tokenizeMaxLineLength: MAX_LINE,
+      });
+      return {
+        lines: result.tokens.map((line) => line.map(tokenHtml).join('')),
+        state: result.grammarState,
+      };
+    },
+    same(a, b) {
+      if (!a || !b) return !a && !b;
+      // getInternalStack is Shiki-internal (marked @internal) and may change shape. A missing stack or
+      // `equals` gives false, which is safe: the caller then just keeps re-tokenizing instead of stopping early.
+      const sa = a.getInternalStack(themeName);
+      const sb = b.getInternalStack(themeName);
+      if (!sa || !sb || typeof sa.equals !== 'function') return false;
+      return sa.equals(sb);
+    },
+  };
 }
 
 /**
