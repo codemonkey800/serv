@@ -415,9 +415,12 @@ At startup, `--write` or any `--allow-*` flag, with or without a folder, on a no
     `upload`: 412 `conflict`. See [Preconditions](#preconditions).
   - **File mode.** A replaced file keeps its permission bits (the low nine, so a script stays
     executable; setuid, setgid and sticky are dropped), in place of `--upload-mode`. A new file
-    gets `--upload-mode`, or the umask decides. The owner becomes serv's user and hard links
-    break, as when an upload replaces a file. The part file is renamed over the old one, so a
-    crash never leaves half a file. Unix only.
+    gets `--upload-mode`, or the umask decides. serv also tries to give the new file the old
+    file's owner and group (it can when it runs as root, or as a member of that group). When it
+    can't keep the group, the group permission bits are cleared and the owner and other bits stay,
+    so a `0660` file never ends up open to a group it wasn't meant for. The owner may still become
+    serv's user, and hard links break, as when an upload replaces a file. The part file is renamed
+    over the old one, so a crash never leaves half a file. Unix only.
   - **Not the raw `PUT`.** A [`PUT` on a file's own path](#put-on-a-files-own-path) stays an
     upload: it needs `upload`, and `edit` alone doesn't open it.
 - **mkdir**: `name` is a single segment. An existing name gives 409.
@@ -562,7 +565,7 @@ the next save.
 - `If-Unmodified-Since` compares whole seconds. An unparsable date is ignored.
 - A failure is 412 with the code `conflict`, and the message `the file changed, or the precondition
   doesn't hold`. The check runs after the other conflict checks (so a request that is a 409 anyway
-  stays 409) and before the body is read (`edit` buffers its small body first), and again just before the file moves into place. The
+  stays 409) and before the body is read (`edit` too: it runs these checks first, then buffers its small body), and again just before the file moves into place. The
   file is left as it was and no temp file remains.
 - `If-None-Match: *` is atomic: of two uploads racing for one free name, exactly one wins and the
   other gets the 412. `If-Match` is checked again just before the move, but a small window between

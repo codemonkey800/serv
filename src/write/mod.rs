@@ -460,6 +460,19 @@ pub struct UploadTarget {
     /// The permission bits of the file an edit replaces. [`finish_upload`] gives them to the part
     /// file in place of `--upload-mode`, so a saved script stays executable. Unix only.
     pub permissions: Option<fs::Permissions>,
+    /// The `(uid, gid)` of the file an edit replaces. [`finish_upload`] tries to give them to the
+    /// part file, and drops the group permission bits when it can't give the group, so a mode like
+    /// `0660` never reaches a group it wasn't meant for. Unix only.
+    pub owner: Option<(u32, u32)>,
+}
+
+/// The permission bits an edit keeps (the low nine, so setuid, setgid and sticky are dropped).
+/// When the file's group could not be kept (`group_kept` false) the group bits are cleared too:
+/// they would otherwise apply to serv's group, a different one from the group the original's
+/// bits were meant for. The owner and other bits stay.
+pub fn kept_mode(mode: u32, group_kept: bool) -> u32 {
+    let bits = mode & 0o777;
+    if group_kept { bits } else { bits & !0o070 }
 }
 
 /// Checks an upload against the folder rules, before the body is read.
@@ -566,6 +579,7 @@ fn prepare(
     let file_name = file_name.to_string();
     let current = ctx.current(&target);
     let mut permissions = None;
+    let mut owner = None;
     match fs::symlink_metadata(&target) {
         Ok(_) if on_conflict == OnConflict::Rename => {
             check_numbered_name(&file_name, 1)?;
@@ -574,7 +588,14 @@ fn prepare(
         Ok(_) if on_conflict != OnConflict::Overwrite => {
             return Err(WriteError::Conflict("the file already exists"));
         }
-        Ok(m) if editing => permissions = check_editable(&target, &m, current.as_ref())?,
+        Ok(m) if editing => {
+            permissions = check_editable(&target, &m, current.as_ref())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                owner = Some((m.uid(), m.gid()));
+            }
+        }
         _ => {}
     }
     if !preconditions.holds(current.as_ref()) {
@@ -607,6 +628,7 @@ fn prepare(
         on_conflict,
         preconditions,
         permissions,
+        owner,
     })
 }
 
@@ -775,8 +797,21 @@ pub struct Placed {
 /// date can only be re-checked by a stat, so a small window remains between that and the rename.
 pub fn finish_upload(ctx: &Ctx, up: &UploadTarget, part: fs::File) -> WriteResult<Placed> {
     if let Some(perms) = &up.permissions {
-        // An edit keeps the replaced file's mode, whatever `--upload-mode` says.
-        part.set_permissions(perms.clone())?;
+        // An edit keeps the replaced file's owner and group where it can, and its mode, whatever
+        // `--upload-mode` says. A group it can't keep loses its permission bits.
+        #[allow(unused_mut)]
+        let mut perms = perms.clone();
+        #[cfg(unix)]
+        if let Some((uid, gid)) = up.owner {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
+            if fchown(&part, Some(uid), Some(gid)).is_err() {
+                // Not allowed to give the owner away: keep at least the group, if it is ours to give.
+                let _ = fchown(&part, None, Some(gid));
+            }
+            let group_kept = part.metadata().is_ok_and(|m| m.gid() == gid);
+            perms = fs::Permissions::from_mode(kept_mode(perms.mode(), group_kept));
+        }
+        part.set_permissions(perms)?;
         part.sync_all()?;
     } else if let Some(mode) = ctx.upload_mode {
         mode.apply(&part).map_err(WriteError::Io)?;
@@ -1030,6 +1065,7 @@ mod tests {
             on_conflict,
             preconditions: Preconditions::default(),
             permissions: None,
+            owner: None,
         };
         finish_upload(ctx, &up, fs::File::open(&part_path).unwrap()).unwrap()
     }
@@ -1109,6 +1145,7 @@ mod tests {
             on_conflict,
             preconditions,
             permissions: None,
+            owner: None,
         };
         finish_upload(ctx, &up, fs::File::open(&part_path).unwrap())
     }
@@ -1164,5 +1201,14 @@ mod tests {
             fs::read_to_string(dir.path().join("f.txt")).unwrap(),
             "changed under us"
         );
+    }
+
+    #[test]
+    fn kept_mode_keeps_the_group_bits_only_when_the_group_is_kept() {
+        assert_eq!(kept_mode(0o660, true), 0o660);
+        assert_eq!(kept_mode(0o4755, true), 0o755);
+        assert_eq!(kept_mode(0o660, false), 0o600);
+        assert_eq!(kept_mode(0o2775, false), 0o705);
+        assert_eq!(kept_mode(0o070, false), 0);
     }
 }
