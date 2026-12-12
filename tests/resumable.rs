@@ -10,12 +10,9 @@ use common::{TestServer, spawn};
 use reqwest::{Method, StatusCode};
 use serde_json::Value;
 
-/// A server with `f` applied. The startup sweeper's first tick runs a moment after the server
-/// is up and forgets partials that have no file yet, so the tests start after it.
+/// A server with `f` applied.
 async fn server(f: impl FnOnce(&mut serv::config::Config)) -> TestServer {
-    let t = spawn(f).await;
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    t
+    spawn(f).await
 }
 
 async fn writable() -> TestServer {

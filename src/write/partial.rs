@@ -279,6 +279,22 @@ impl Partials {
         }
     }
 
+    /// Closes and forgets `slot` unless a [`Writer`] holds it. The check runs under the
+    /// registry lock, which [`Partials::slot`] also takes to hand the slot out, so a writer
+    /// can't pick it up between the check and the removal. The count is the registry's
+    /// reference plus the caller's.
+    fn forget_if_idle(&self, path: &Path, slot: &Arc<Slot>) -> bool {
+        let mut slots = lock(&self.slots);
+        let ours = slots.get(path).is_some_and(|s| Arc::ptr_eq(s, slot));
+        if ours && Arc::strong_count(slot) == 2 {
+            slot.close();
+            slots.remove(path);
+            true
+        } else {
+            false
+        }
+    }
+
     /// A writer for the partial at `path` (from [`part_path`] or [`locate`]). `private` creates
     /// the file 0600 on Unix, for when an upload mode is set.
     pub fn writer(self: &Arc<Self>, path: PathBuf, private: bool) -> Writer {
@@ -359,12 +375,19 @@ impl Partials {
                     .ok()
                     .and_then(|t| now.duration_since(t).ok())
                     .is_some_and(|age| age >= expiry),
-                // Gone, or not ours to touch: forget it.
+                // Gone, or not ours to touch: forget it. A writer that has not made its first
+                // write yet holds a slot with no file; closing that slot would refuse its
+                // first chunk, so it stays until the writer is dropped. A slot with an open
+                // handle whose path vanished is closed regardless: what it wrote is lost.
                 _ => {
-                    st.file = None;
-                    slot.close();
-                    drop(st);
-                    self.forget(&path, &slot);
+                    if st.file.is_none() {
+                        self.forget_if_idle(&path, &slot);
+                    } else {
+                        st.file = None;
+                        slot.close();
+                        drop(st);
+                        self.forget(&path, &slot);
+                    }
                     continue;
                 }
             };
@@ -1058,6 +1081,32 @@ mod tests {
         // The writer holding the removed partial's slot can't recreate it.
         assert!(matches!(w.append(3, b"x"), Err(AppendError::Offset(0))));
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn sweep_keeps_the_slot_of_a_writer_that_has_not_written_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = partials();
+        let path = dir.path().join(".serv-upload-n.part");
+        let w = p.writer(path.clone(), false);
+        let far = SystemTime::now() + Duration::from_secs(10 * 3600);
+        assert_eq!(p.sweep(far, Duration::from_secs(1)), 0);
+        assert!(registered(&p, &path));
+        // The first chunk still lands at offset 0.
+        assert_eq!(w.append(0, b"abc").unwrap(), 3);
+        assert_eq!(fs::read(&path).unwrap(), b"abc");
+        // A clone of the writer keeps the slot too, and a sweep with no file leaves it.
+        let p = partials();
+        let other = dir.path().join(".serv-upload-m.part");
+        let w = p.writer(other.clone(), false);
+        let w2 = w.clone();
+        drop(w);
+        assert_eq!(p.sweep(far, Duration::from_secs(1)), 0);
+        assert!(registered(&p, &other));
+        drop(w2);
+        // No writer holds it any more: now it is forgotten.
+        assert_eq!(p.sweep(far, Duration::from_secs(1)), 0);
+        assert!(!registered(&p, &other));
     }
 
     #[cfg(unix)]
