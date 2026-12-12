@@ -6,6 +6,7 @@ use serv::access::Scheme;
 use serv::cli::Cli;
 use serv::config::{Config, DEFAULT_ROBOTS, default_root_in, parse_size};
 use serv::layers::log::LogFormat;
+use serv::sort::{SortKey, SortOrder};
 
 /// Clap reads SERV_* env vars, so every parse holds this lock and env changes happen under it.
 static ENV: Mutex<()> = Mutex::new(());
@@ -268,6 +269,81 @@ fn title_flag_and_env() {
 fn empty_title_env_is_unset() {
     let c = try_parse_env(&[], &[("SERV_TITLE", "")]).unwrap();
     assert_eq!(c.title, None);
+}
+
+#[test]
+fn sort_is_name_ascending_by_default() {
+    let c = parse(&[]);
+    assert_eq!((c.sort.key, c.sort.order), (SortKey::Name, SortOrder::Asc));
+    assert!(c.sort.is_default());
+}
+
+#[test]
+fn sort_and_order_values_parse() {
+    for (word, key) in [
+        ("name", SortKey::Name),
+        ("size", SortKey::Size),
+        ("date", SortKey::Date),
+        ("kind", SortKey::Kind),
+    ] {
+        assert_eq!(parse(&["--sort", word]).sort.key, key, "{word}");
+    }
+    for (word, order) in [("asc", SortOrder::Asc), ("desc", SortOrder::Desc)] {
+        assert_eq!(parse(&["--order", word]).sort.order, order, "{word}");
+    }
+}
+
+#[test]
+fn order_defaults_to_the_keys_natural_direction() {
+    for (key, order) in [
+        ("name", SortOrder::Asc),
+        ("size", SortOrder::Desc),
+        ("date", SortOrder::Desc),
+        ("kind", SortOrder::Asc),
+    ] {
+        assert_eq!(parse(&["--sort", key]).sort.order, order, "--sort {key}");
+    }
+    let c = parse(&["--sort", "date", "--order", "asc"]);
+    assert_eq!((c.sort.key, c.sort.order), (SortKey::Date, SortOrder::Asc));
+}
+
+#[test]
+fn order_alone_applies_to_name() {
+    let c = parse(&["--order", "desc"]);
+    assert_eq!((c.sort.key, c.sort.order), (SortKey::Name, SortOrder::Desc));
+}
+
+#[test]
+fn sort_and_order_env() {
+    let c = try_parse_env(&[], &[("SERV_SORT", "size"), ("SERV_ORDER", "asc")]).unwrap();
+    assert_eq!((c.sort.key, c.sort.order), (SortKey::Size, SortOrder::Asc));
+    let c = try_parse_env(
+        &["--sort", "kind", "--order", "desc"],
+        &[("SERV_SORT", "size"), ("SERV_ORDER", "asc")],
+    )
+    .unwrap();
+    assert_eq!(
+        (c.sort.key, c.sort.order),
+        (SortKey::Kind, SortOrder::Desc),
+        "the flags beat the variables"
+    );
+}
+
+#[test]
+fn empty_sort_and_order_env_are_unset() {
+    let c = try_parse_env(&[], &[("SERV_SORT", ""), ("SERV_ORDER", "")]).unwrap();
+    assert!(c.sort.is_default());
+}
+
+#[test]
+fn bad_sort_and_order_values_fail() {
+    parse_err(&["--sort", "mtime"]);
+    parse_err(&["--sort", "Date"]);
+    parse_err(&["--sort", ""]);
+    parse_err(&["--order", "up"]);
+    parse_err(&["--order", "DESC"]);
+    assert!(try_parse_env(&[], &[("SERV_SORT", "bogus")]).is_err());
+    assert!(try_parse_env(&[], &[("SERV_ORDER", "bogus")]).is_err());
 }
 
 #[test]
@@ -823,6 +899,131 @@ fn help_lists_hash_password() {
     let out = serv_bin().arg("--help").output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("--hash-password"), "{stdout}");
+}
+
+const SHELLS: [&str; 5] = ["bash", "zsh", "fish", "elvish", "powershell"];
+
+fn plain_bin(args: &[&str]) -> Finished {
+    let mut cmd = serv_bin();
+    cmd.args(args);
+    run_with_deadline(cmd, b"")
+}
+
+#[test]
+fn completions_print_a_script_for_every_shell() {
+    for shell in SHELLS {
+        let out = plain_bin(&["--completions", shell]);
+        assert!(out.status.success(), "{shell}: {}", out.stderr);
+        assert_eq!(out.stderr, "", "{shell}");
+        assert!(out.stdout.contains("serv"), "{shell}: {}", out.stdout);
+        assert!(out.stdout.contains("port"), "{shell}: {}", out.stdout);
+    }
+    let out = plain_bin(&["--completions=zsh"]);
+    assert!(out.status.success(), "{}", out.stderr);
+    assert!(out.stdout.contains("--port"), "{}", out.stdout);
+    let out = plain_bin(&["--completions", "bash"]);
+    assert!(out.stdout.contains("--port"), "{}", out.stdout);
+}
+
+#[test]
+fn completions_need_a_known_shell() {
+    for args in [&["--completions"][..], &["--completions", "nope"][..]] {
+        let out = plain_bin(args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", out.stderr);
+        assert_eq!(out.stdout, "", "{args:?}");
+    }
+}
+
+#[test]
+fn manpage_prints_roff() {
+    let out = plain_bin(&["--manpage"]);
+    assert!(out.status.success(), "{}", out.stderr);
+    assert_eq!(out.stderr, "");
+    assert!(out.stdout.contains(".TH"), "{}", out.stdout);
+    assert!(out.stdout.contains("NAME"), "{}", out.stdout);
+    assert!(out.stdout.contains("SERV_PORT"), "{}", out.stdout);
+}
+
+/// The two actions ignore the environment and the config file, like `--hash-password`.
+#[test]
+fn completions_and_manpage_ignore_the_environment() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("nope.toml");
+    let envs: [(&str, &std::ffi::OsStr); 3] = [
+        ("SERV_PORT", "abc".as_ref()),
+        ("SERV_USERNAME", "".as_ref()),
+        ("SERV_CONFIG", missing.as_os_str()),
+    ];
+    for (var, value) in envs {
+        for args in [&["--completions", "bash"][..], &["--manpage"][..]] {
+            let mut cmd = serv_bin();
+            cmd.env(var, value).args(args);
+            let out = run_with_deadline(cmd, b"");
+            assert!(out.status.success(), "{var} {args:?}: {}", out.stderr);
+            assert!(!out.stdout.is_empty(), "{var} {args:?}");
+        }
+    }
+}
+
+/// The man page is the same whatever the build machine's environment holds, and never shows a
+/// value.
+#[test]
+fn manpage_does_not_depend_on_the_environment() {
+    let plain = plain_bin(&["--manpage"]).stdout;
+    let mut cmd = serv_bin();
+    cmd.env("SERV_PORT", "").arg("--manpage");
+    assert_eq!(run_with_deadline(cmd, b"").stdout, plain);
+
+    let mut cmd = serv_bin();
+    cmd.env("SERV_PASSWORD", "hunter2-secret-value")
+        .env("SERV_PORT", "9123")
+        .arg("--manpage");
+    let out = run_with_deadline(cmd, b"");
+    assert_eq!(out.stdout, plain);
+    assert!(!out.stdout.contains("hunter2-secret-value"));
+
+    let mut cmd = serv_bin();
+    cmd.env("SERV_PASSWORD", "hunter2-secret-value")
+        .args(["--completions", "fish"]);
+    assert!(
+        !run_with_deadline(cmd, b"")
+            .stdout
+            .contains("hunter2-secret")
+    );
+}
+
+/// A closed or full stdout is an error message and exit 1, not a panic.
+#[cfg(target_os = "linux")]
+#[test]
+fn completions_and_manpage_report_a_write_error() {
+    use std::process::Stdio;
+    for args in [&["--completions", "bash"][..], &["--manpage"][..]] {
+        let full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let out = serv_bin()
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(full))
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(
+            stderr.starts_with("serv: ") && stderr.contains("cannot write"),
+            "{args:?}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn help_lists_completions_and_manpage() {
+    let out = serv_bin().arg("--help").output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("--completions"), "{stdout}");
+    assert!(stdout.contains("--manpage"), "{stdout}");
 }
 
 /// Parses with the `ENV` lock held and the SERV_* variables cleared, like `try_parse_env`, but
@@ -1854,12 +2055,9 @@ fn every_arg_has_its_env_var() {
         if id == "version" || id == "help" {
             continue;
         }
-        if id == "hash_password" {
-            // A one-shot action: a variable would make every start print a hash and exit.
-            assert!(
-                arg.get_env().is_none(),
-                "--hash-password must have no env var"
-            );
+        if ["hash_password", "completions", "manpage"].contains(&id) {
+            // A one-shot action: a variable would make every start print and exit.
+            assert!(arg.get_env().is_none(), "--{id} must have no env var");
             continue;
         }
         let want = format!("SERV_{}", id.to_uppercase());

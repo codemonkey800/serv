@@ -10,6 +10,7 @@ use serv::cli::Cli;
 use serv::config::Config;
 use serv::config_file::FLAG_KEYS;
 use serv::layers::log::LogFormat;
+use serv::sort::{SortKey, SortOrder};
 
 /// Clap reads SERV_* env vars, so every parse holds this lock and env changes happen under it.
 static ENV: Mutex<()> = Mutex::new(());
@@ -92,7 +93,17 @@ fn every_arg_has_its_config_key() {
     let args: BTreeSet<String> = raw_command()
         .get_arguments()
         .map(|a| a.get_id().to_string())
-        .filter(|id| !["version", "help", "config", "hash_password"].contains(&id.as_str()))
+        .filter(|id| {
+            ![
+                "version",
+                "help",
+                "config",
+                "hash_password",
+                "completions",
+                "manpage",
+            ]
+            .contains(&id.as_str())
+        })
         .collect();
     let keys: BTreeSet<String> = FLAG_KEYS.iter().map(|k| k.to_string()).collect();
     let missing: Vec<_> = args.difference(&keys).collect();
@@ -133,6 +144,7 @@ fn every_key_works_under_its_kebab_case_name() {
         ("username", "\"alice\""),
         ("password", "\"pw\""),
         ("auth", "[\"bob:pw\", \"carol:pw\"]"),
+        ("auth_file", "\"users.txt\""),
         ("tls", "true"),
         ("cert", "\"c.pem\""),
         ("key", "\"k.pem\""),
@@ -156,6 +168,8 @@ fn every_key_works_under_its_kebab_case_name() {
         ("no_thumbs", "true"),
         ("no_readme", "true"),
         ("title", "\"Family photos\""),
+        ("sort", "\"date\""),
+        ("order", "\"asc\""),
         ("no_qr", "true"),
     ];
     let named: BTreeSet<&str> = values.iter().map(|(k, _)| *k).collect();
@@ -166,8 +180,10 @@ fn every_key_works_under_its_kebab_case_name() {
         .iter()
         .map(|(k, v)| format!("{} = {v}\n", k.replace('_', "-")))
         .collect();
-    let (dir, res) = with_config(&text, &[], &[]);
-    let c = res.unwrap_or_else(|e| panic!("{e}"));
+    // The auth file is read while parsing, so it has to exist next to the config file.
+    let (dir, file) = config(&text);
+    std::fs::write(dir.path().join("users.txt"), "dave:pw\n").unwrap();
+    let c = try_parse_env(&["--config", s(&file)], &[]).unwrap_or_else(|e| panic!("{e}"));
     let d = dir.path();
 
     assert_eq!(c.root, d.join("site"));
@@ -191,6 +207,10 @@ fn every_key_works_under_its_kebab_case_name() {
     assert_eq!(c.username.as_deref(), Some("alice"));
     assert_eq!(c.password.as_deref(), Some("pw"));
     assert_eq!(c.auth, ["bob:pw", "carol:pw"]);
+    assert_eq!(
+        c.auth_file.as_ref().map(|f| f.path.clone()),
+        Some(d.join("users.txt"))
+    );
     assert!(c.tls);
     assert_eq!(c.cert, d.join("c.pem"));
     assert_eq!(c.key, d.join("k.pem"));
@@ -207,6 +227,7 @@ fn every_key_works_under_its_kebab_case_name() {
     assert_eq!(c.cache_dir, d.join("cache"));
     assert!(!c.thumbs && !c.readme && !c.qr);
     assert_eq!(c.title.as_deref(), Some("Family photos"));
+    assert_eq!((c.sort.key, c.sort.order), (SortKey::Date, SortOrder::Asc));
 }
 
 fn patterns(c: &Config) -> Vec<String> {
@@ -422,6 +443,35 @@ fn log_format_and_log_file_keys_and_their_precedence() {
         msg.contains("serv.toml:1:") && msg.contains("can't be empty"),
         "{msg}"
     );
+}
+
+#[test]
+fn sort_and_order_keys_and_their_precedence() {
+    let c = load_ok("sort = \"size\"\n", &[], &[]);
+    assert_eq!((c.sort.key, c.sort.order), (SortKey::Size, SortOrder::Desc));
+    let c = load_ok("sort = \"size\"\norder = \"asc\"\n", &[], &[]);
+    assert_eq!((c.sort.key, c.sort.order), (SortKey::Size, SortOrder::Asc));
+
+    let text = "sort = \"size\"\norder = \"asc\"\n";
+    let c = load_ok(text, &[], &[("SERV_SORT", "kind"), ("SERV_ORDER", "desc")]);
+    assert_eq!((c.sort.key, c.sort.order), (SortKey::Kind, SortOrder::Desc));
+    let c = load_ok(
+        text,
+        &["--sort", "date", "--order", "desc"],
+        &[("SERV_SORT", "kind"), ("SERV_ORDER", "asc")],
+    );
+    assert_eq!((c.sort.key, c.sort.order), (SortKey::Date, SortOrder::Desc));
+
+    for bad in [
+        "sort = \"bogus\"\n",
+        "sort = 5\n",
+        "order = \"up\"\n",
+        "order = true\n",
+    ] {
+        let (_dir, res) = with_config(bad, &[], &[]);
+        let msg = res.unwrap_err().to_string();
+        assert!(msg.contains("serv.toml:1:"), "{bad:?}: {msg}");
+    }
 }
 
 #[test]
@@ -815,6 +865,7 @@ fn a_config_file_with_users_inside_the_root_is_refused() {
     assert!(msg.contains("serv.toml"), "{msg}");
     assert!(msg.contains("inside the served folder"), "{msg}");
     assert!(msg.contains("SERV_AUTH"), "{msg}");
+    assert!(msg.contains("--auth-file"), "{msg}");
     assert!(!msg.contains("a-pw"), "{msg}");
 }
 

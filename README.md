@@ -152,6 +152,8 @@ The Linux packages and archives are static builds for x86_64 and aarch64.
 
 The `.deb`, `.rpm` and AUR packages also install a `serv@.service` systemd unit. See [`docs/systemd.md`](docs/systemd.md).
 
+Homebrew and the Linux packages (`.deb`, `.rpm` and AUR) also install shell completions and the man page. For other installs, see [Shell completions and man page](#shell-completions-and-man-page).
+
 </details>
 
 `ffmpeg` is optional. When it's on your `PATH`, serv adds video thumbnails and video metadata.
@@ -169,6 +171,7 @@ serv -a 127.0.0.1 --write ~/inbox            # accept uploads, loopback only
 serv --auth alice:pw1 --auth bob:pw2 ~/share # two logins
 serv --config serv.toml                      # settings from a config file
 curl 'http://127.0.0.1:8080/?simple'         # list a folder from the shell
+curl -u me -T notes.txt http://127.0.0.1:8080/inbox/notes.txt   # upload from a script, with a login and --write
 ```
 
 <p align="center">
@@ -186,6 +189,8 @@ Folders open in a browser with list and grid views. Grid view shows thumbnails f
 A folder's README (`README.md`, `README.markdown`, `README.mdx`, `README.txt` or `README`) shows below the listing. Markdown is rendered and sanitized like the Markdown viewer, relative links and images resolve against the folder, and the panel collapses (serv remembers the choice). Use `--no-readme` to turn it off.
 
 `--title 'Family photos'` labels the share. The text replaces `serv` as the page title and in the browser's header, the banner prints it as a `Title:` line, and the plain listing (`?raw`) puts it before `Index of /path`. It is a label only, so download names and the WebDAV name stay the folder's name. An empty title (or one with nothing visible, like only zero-width characters), or one with a line break, another control character or a text-direction control, stops serv with an error. An empty `SERV_TITLE` is ignored, like every variable.
+
+`--sort date` opens every folder newest first. The values are `name` (the default), `size`, `date` and `kind`. `--order asc` or `--order desc` sets the direction. Without `--order`, `name` and `kind` run ascending and `size` and `date` run descending (largest and newest first), as when you pick that column in the browser; `--order` alone applies to `name`. This is only the starting order: any change in the sort menu (the column, the direction or the "Folders first" toggle) sets that visitor's order from then on, kept by their browser and shared by every page on that origin, and it wins over the flags. The plain listings (`?raw` and `?simple`) use the same order. Folders always stay first.
 
 ![serv's file browser in list view with the dark theme, with the folder's README below the listing](docs/images/browser-list-dark.png)
 
@@ -276,11 +281,25 @@ The folder must exist when serv starts, and neither it nor any folder on the way
 
 The browser hides the actions that aren't allowed, and the server refuses them with 403. Uploading into folders that don't exist yet also needs `--allow-mkdir`, and replacing an existing file also needs `--allow-delete`. Keeping both files when a name is taken needs only `--allow-upload`. Every safety check below applies to each switch.
 
+#### Upload from a script
+
+A `PUT` on a file's own path saves the body as that file, so plain `curl -T` works, with no header to add:
+
+```sh
+curl -u me -T notes.txt http://192.168.1.20:8080/inbox/notes.txt
+curl -u me -T notes.txt http://192.168.1.20:8080/inbox/      # curl adds the file name
+curl -u me -T notes.txt -H 'If-None-Match: *' http://192.168.1.20:8080/inbox/notes.txt   # never replace
+```
+
+It is the same upload as the browser's, so every rule above applies: it needs a login and `--allow-upload`, plus `--allow-delete` to replace a file and `--allow-mkdir` for folders that don't exist yet. A new file answers `201 Created` with a `Location` and an `ETag`, and a replaced one `204 No Content`. `?onConflict=fail` or `?onConflict=rename` changes what happens when the name is taken. `If-Match`, `If-None-Match` (including `*`) and `If-Unmodified-Since` are honoured and fail with 412. The door is on only when a login is defined, some folder allows `upload`, there is no `-P`, and you serve a folder. There is no flag for it, and without those it stays the usual 405. Details are in [`docs/api.md`](docs/api.md#put-on-a-files-own-path). `--webdav` stays read-only, and uploads go to the plain path. With `--gzip` or `--brotli`, the `ETag` of a `GET` that got a precompressed sibling works in `If-Match` too.
+
+To read a file, edit it and save it back, mind `--live-reload`: it adds a script tag to the HTML that `GET` returns (and `?download` and `?raw` don't remove it), so a round trip would write the tag into your file. Fetch the original bytes from `/dav/<path>` with `--webdav` instead (`curl -u me http://192.168.1.20:8080/dav/inbox/page.html`), and save to the plain path.
+
 Write mode is built to be safe by default:
 
 - **Root only.** Every write path is checked, so nothing lands outside the served folder. Writes never follow symlinks.
 - **Atomic uploads.** Uploads stream to a temp file and move into place only when complete.
-- **Cross-site protection.** Write requests need an `X-Serv-Write: 1` header, which a form or link on another site can't send. When the browser sends `Origin`, it must match the host.
+- **Cross-site protection.** Write requests to the API need an `X-Serv-Write: 1` header, which a form or link on another site can't send. A `PUT` on a file's own path needs a login instead, never serves a visitor who isn't signed in (even with `--anonymous`), and is refused with 403 when the browser's `Origin` or `Sec-Fetch-Site` says it came from another site. serv never approves a CORS preflight for it, even with `--cors`. When the browser sends `Origin`, it must match the host, on both. The `PUT` is off without a login and with `-P`.
 - **DNS rebinding protection.** For a request that isn't signed in, writes only work through an IP address, `localhost` or `*.localhost`.
 - **Auth on the network.** `--write` or any `--allow-*` flag on a non-loopback address won't start without a login: `--auth`, or `--username` and `--password`. The default addresses are every interface over IPv4 and IPv6 (`0.0.0.0` and `::`), so either add auth or bind with `-a 127.0.0.1`. A Unix socket counts as local, like loopback. `--unsafe-open-write` skips this check. Use it only on a network you trust.
 - **No silent overwrites.** Rename and move check that the name is free just before they rename, and never replace an existing name unless another request takes the name in that instant. Uploads ask before they overwrite, and can keep both files under a numbered name such as `photo (1).jpg`.
@@ -305,11 +324,24 @@ serv --hash-password                 # asks for the password, prints sha256:<hex
 serv --auth alice:sha256:<hex> ~/share
 ```
 
+To keep the logins in a file, which also keeps them out of the process list:
+
+```sh
+serv --auth-file ~/.config/serv/users ~/share
+```
+
+```text
+# the team's logins
+alice:pw1
+bob:sha256:<hex>
+```
+
 - **`--auth USER:PASS`** adds a user. Repeat it for more. The name ends at the first `:`, so a password may hold more colons. `PASS` can be a hash, as below.
 - **`SERV_AUTH`** holds the same `USER:PASS` values, one per line, and keeps the passwords out of the process list. `--auth` on the command line replaces it.
+- **`--auth-file FILE`** (or `SERV_AUTH_FILE`, or the `auth-file` config key) adds the users in a file, one `USER:PASS` per line, taken as `--auth` takes it. Blank lines and lines that start with `#` are skipped. There are no inline comments and nothing is trimmed, so a `#` or a space later in a line is part of the password. A name that starts with `#` has to be given with `--auth`. The file adds to `--auth`, the shorthand and `[[user]]` entries, and a name defined twice is an error. A bad line is reported with the file and line number, never the password. serv reads the file once at startup, so restart it after you edit the file. A file with no users stops serv, and so does a file inside the served folder, where `/users` would be downloadable. On Unix, serv warns when group or others can access the file: run `chmod 600` on it.
 - **`--username` and `--password`** are the shorthand for one user. They combine with `--auth`, and the shorthand user comes first.
 - **`[[user]]` entries** in a [config file](#config-file) add more users. They combine with the flags.
-- **Hashed passwords.** Anywhere a password is accepted, you can give its SHA-256 or SHA-512 hash instead, as `sha256:<hex>` or `sha512:<hex>`, so the password itself stays out of the shell history, the process list and the config file. It works in `--auth`, `SERV_AUTH`, `--password`, `SERV_PASSWORD`, the `auth` and `password` config keys and `[[user]]` entries. The hex can be upper or lower case, and so can the scheme name. `serv --hash-password` makes one: it asks for the password twice without showing it, then prints `sha256:<hex>`. `--hash-password=sha512` prints a SHA-512 hash. The scheme name is case-insensitive. When stdin is not a terminal, serv reads it to its end instead, which is how you script it. Nothing is hidden then, and the input is one line (one trailing newline is allowed). An empty password, a second line or input that isn't UTF-8 is an error. So is a control character, such as a tab, in either mode. `--hash-password` ignores the `SERV_*` variables. To hash by hand, use `printf %s 'pw' | sha256sum | cut -d' ' -f1` (or `sha512sum`) and put `sha256:` (or `sha512:`) in front. Use `printf`, not `echo`: `echo` adds a newline, and the hash of `pw\n` is a different hash.
+- **Hashed passwords.** Anywhere a password is accepted, you can give its SHA-256 or SHA-512 hash instead, as `sha256:<hex>` or `sha512:<hex>`, so the password itself stays out of the shell history, the process list and the config file. It works in `--auth`, `SERV_AUTH`, the auth file, `--password`, `SERV_PASSWORD`, the `auth` and `password` config keys and `[[user]]` entries. The hex can be upper or lower case, and so can the scheme name. `serv --hash-password` makes one: it asks for the password twice without showing it, then prints `sha256:<hex>`. `--hash-password=sha512` prints a SHA-512 hash. The scheme name is case-insensitive. When stdin is not a terminal, serv reads it to its end instead, which is how you script it. Nothing is hidden then, and the input is one line (one trailing newline is allowed). An empty password, a second line or input that isn't UTF-8 is an error. So is a control character, such as a tab, in either mode. `--hash-password` ignores the `SERV_*` variables. To hash by hand, use `printf %s 'pw' | sha256sum | cut -d' ' -f1` (or `sha512sum`) and put `sha256:` (or `sha512:`) in front. Use `printf`, not `echo`: `echo` adds a newline, and the hash of `pw\n` is a different hash.
 - **A password that starts with `sha256:` or `sha512:` is always a hash.** If what follows isn't exactly 64 (or 128) hex characters, serv refuses to start rather than treat the text as a password. This is a change: such a password used to work as plain text. If your real password starts that way, give its hash instead. A hash can stand for any password.
 - **Same rights for everyone, unless you set rules.** By default every user can do what any other can, and a write switch limited to a folder with `--allow-upload=DIR` holds for every user. To give people different rights, see [Permissions](#permissions).
 - **Username rules.** A name can't be empty, can't contain `:` or control characters (a newline, say), can't be `anyone` or `users`, can't be `sha256` or `sha512` in any case (so `--auth sha256:<hex>` with the `USER:` part left out is refused, not read as the user `sha256`), and can only be defined once. Reserved names are case-sensitive, so `Anyone` is allowed. serv checks them at startup and exits with an error that names the user, never the password.
@@ -391,7 +423,7 @@ allow = { anyone = "upload", alice = "all" }
 
 Give `anyone` `upload` and nothing else, and visitors can put files in a folder without seeing what is there (`/drop` above). Three limits apply:
 
-- **API only.** The folder page and the listing need `read`, so a visitor who opens `/drop/` gets a 401. Upload with `fs/upload`.
+- **API only.** The folder page and the listing need `read`, so a visitor who opens `/drop/` gets a 401. Upload with `fs/upload`. `curl -T` needs a login, so it is not for visitors.
 - **Off loopback, it needs `--unsafe-open-write`.** A rule that gives `anyone` a write operation counts as an open write, so on the default addresses serv refuses to start without it.
 - **An IP address or `localhost` in the URL.** Writes that aren't signed in are refused for any other host name, whatever the rule says.
 
@@ -566,7 +598,7 @@ serv --write --username me --password secret ~/share  # write mode on the LAN, w
 serv -S -C cert.pem -K key.pem .                      # HTTPS
 ```
 
-Set `SERV_PASSWORD` instead of `--password`, or `SERV_AUTH` instead of `--auth`, to keep the password out of the process list. Either one can hold a `sha256:` or `sha512:` [hash](#logins) instead of the password.
+Set `SERV_PASSWORD` instead of `--password`, `SERV_AUTH` instead of `--auth`, or put the logins in a file with `--auth-file`, to keep the password out of the process list. Each of them can hold a `sha256:` or `sha512:` [hash](#logins) instead of the password.
 
 ### Flags
 
@@ -598,6 +630,7 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `-P`, `--proxy <URL>`             | Proxy requests that resolve to nothing | `SERV_PROXY` |
 | `--spa[=FILE]`                    | Serve this root file, default `index.html`, for unknown extension-less HTML requests | `SERV_SPA` |
 | `--auth <USER:PASS>`              | Add a basic auth user. `PASS` can be a `sha256:` or `sha512:` hash. Repeat it for more users | `SERV_AUTH` |
+| `--auth-file <FILE>`              | Add basic auth users from a file, one `USER:PASS` per line | `SERV_AUTH_FILE` |
 | `--username <USER>`               | Basic auth user | `SERV_USERNAME` |
 | `--password <PASS>`               | Basic auth password, or its `sha256:` or `sha512:` hash | `SERV_PASSWORD` |
 | `--hash-password[=SCHEME]`        | Print the hash of a password, and exit. Asked for without echo on a terminal, else read from stdin (not hidden, one line). `SCHEME` is `sha256` (default) or `sha512` |  |
@@ -626,8 +659,12 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `--no-thumbs`                     | Turn off thumbnails | `SERV_NO_THUMBS` |
 | `--no-readme`                     | Don't show a folder's README below its listing | `SERV_NO_README` |
 | `--title <TEXT>`                  | Label for the share, shown as the page title, in the browser's header and in the banner | `SERV_TITLE` |
+| `--sort <KEY>`                    | Order the file browser starts in: `name` (default), `size`, `date` or `kind` | `SERV_SORT` |
+| `--order <ORDER>`                 | Direction of that order: `asc` or `desc`. Default: `asc` for `name` and `kind`, `desc` for `size` and `date` | `SERV_ORDER` |
 | `--no-qr`                         | Don't print a QR code in the banner | `SERV_NO_QR` |
 | `--config <FILE>`                 | Load settings from a [config file](#config-file) | `SERV_CONFIG` |
+| `--completions <SHELL>`           | Print a [completion script](#shell-completions-and-man-page) and exit. `SHELL` is `bash`, `zsh`, `fish`, `elvish` or `powershell` |  |
+| `--manpage`                       | Print the [man page](#shell-completions-and-man-page) (roff) and exit |  |
 | `-v`, `--version`                 | Print the version |  |
 | `-h`, `--help`                    | Print help |  |
 
@@ -635,7 +672,7 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 
 #### Environment variables
 
-Every flag except `-v`, `-h` and `--hash-password` also reads a variable. The name is `SERV_` plus the flag name in capitals, with `-` as `_`. `--follow-external-symlinks` is `SERV_FOLLOW_EXTERNAL_SYMLINKS`. A short-only flag uses its field name, as the table shows.
+Every flag except `-v`, `-h`, `--hash-password`, `--completions` and `--manpage` also reads a variable. The name is `SERV_` plus the flag name in capitals, with `-` as `_`. `--follow-external-symlinks` is `SERV_FOLLOW_EXTERNAL_SYMLINKS`. A short-only flag uses its field name, as the table shows.
 
 | Kind | Variable value | Example |
 | ---- | -------------- | ------- |
@@ -648,7 +685,7 @@ Every flag except `-v`, `-h` and `--hash-password` also reads a variable. The na
 | `--address`, `--hide` | Comma-separated | `SERV_ADDRESS=127.0.0.1,::1`, `SERV_HIDE='*.log,node_modules'` |
 
 - **Booleans.** `true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off`, `y`, `n`, `t` and `f`, in any case. Anything else stops serv with an error. For an `--allow-*` switch, a value like `yes` or `1` is the boolean, so a folder with such a name is written `./yes`; serv stops at startup if the folder exists and the plain word was used.
-- **Empty is unset.** `SERV_PORT=` is the same as no variable at all, so `SERV_LOG_FORMAT=off` is how the environment turns the request log off. The one exception is `SERV_USERNAME`, `SERV_PASSWORD` and `SERV_AUTH`: when one is set but empty (and its flag isn't given), serv stops with an error instead of starting without auth. Unset it or give it a value.
+- **Empty is unset.** `SERV_PORT=` is the same as no variable at all, so `SERV_LOG_FORMAT=off` is how the environment turns the request log off. The one exception is `SERV_USERNAME`, `SERV_PASSWORD`, `SERV_AUTH` and `SERV_AUTH_FILE`: when one is set but empty (and its flag isn't given), serv stops with an error instead of starting without auth. Unset it or give it a value.
 - **Precedence.** A flag beats its variable, a variable beats the [config file](#config-file), and the file beats the default. The exception is a switch: one turned on by its variable can't be turned off from the command line, because `--write=false` is rejected. Unset the variable instead. Optional-value flags (which now include the four `--allow-*` switches and `--anonymous`), `-d` and `-i` can be turned off with `=false`, so `--allow-upload=false` turns off a variable's `SERV_ALLOW_UPLOAD=inbox`.
 - **Kubernetes and Docker links.** `SERV_PORT` collides with the variables Kubernetes and Docker links inject for a service. A Service named `serv` sets `SERV_PORT=tcp://10.0.0.1:80`, which isn't a port. Name the Service something other than `serv`, or set `enableServiceLinks: false` on the pod.
 - **Optional values and `=`.** The boolean rule holds on the command line too, so `--spa=true` is the same as a bare `--spa`.
@@ -679,7 +716,7 @@ name = "bob"
 password = "sha256:93915a0a4bf8f634cb1856494dd4304472ad46b9827f541f76b6761c49cc55b0"
 ```
 
-The key is the flag's name without the dashes in front, so `--no-dotfiles` is `no-dotfiles`. As with variables, a short-only flag uses its field name, as the flag table shows: `show-dir`, `index`, `open` and `cache`. The folder is `path`. There is no key for `--config`, `-v`, `-h` or `--hash-password`.
+The key is the flag's name without the dashes in front, so `--no-dotfiles` is `no-dotfiles`. As with variables, a short-only flag uses its field name, as the flag table shows: `show-dir`, `index`, `open` and `cache`. The folder is `path`. There is no key for `--config`, `-v`, `-h`, `--hash-password`, `--completions` or `--manpage`.
 
 | Kind | TOML value | Example |
 | ---- | ---------- | ------- |
@@ -694,14 +731,43 @@ The key is the flag's name without the dashes in front, so `--no-dotfiles` is `n
 
 - **Precedence.** A flag beats its variable, a variable beats the file, and the file beats the default. A switch the file turns on can be turned off with its variable (`SERV_WRITE=false`), but not from the command line.
 - **Only `--config` or `SERV_CONFIG` loads a file.** serv never looks for `serv.toml` on its own.
-- **Relative paths** in the file (`path`, `cert`, `key`, `mimetypes`, `cache-dir`, `log-file`) are relative to the file's folder, not to where you start serv. `~` isn't expanded. The folder in `allow-upload = "inbox"` and its three siblings is the exception: it is relative to the served folder, as `--allow-upload=inbox` is.
+- **Relative paths** in the file (`path`, `cert`, `key`, `mimetypes`, `cache-dir`, `auth-file`, `log-file`) are relative to the file's folder, not to where you start serv. `~` isn't expanded. The folder in `allow-upload = "inbox"` and its three siblings is the exception: it is relative to the served folder, as `--allow-upload=inbox` is.
 - **Mistakes stop serv.** An unknown key, a wrong type or a syntax error is an error with the file, line and column. It never prints the line itself or a password.
 - **`upload-mode` is a string.** Write `upload-mode = "644"`. A bare number is refused, because TOML reads it as decimal.
 - **Put top-level keys before the first `[[user]]` or `[[access]]`.** TOML reads a key after either header as part of that table, so serv refuses it.
-- **Passwords can be hashes.** A `password` or `auth` value can be a `sha256:` or `sha512:` [hash](#logins), as `bob` is above. Hashed or not, treat the file as a secret: keep it out of version control and out of the served folder. serv refuses to start when a file with `[[user]]`, `auth` or `password` is inside the folder it serves, even if a flag overrides those keys. Move the file out, or give the passwords with `SERV_AUTH`. A file without passwords can sit in the folder, but it is served like any other file, so `/serv.toml` is downloadable.
+- **Passwords can be hashes.** A `password` or `auth` value can be a `sha256:` or `sha512:` [hash](#logins), as `bob` is above. Hashed or not, treat the file as a secret: keep it out of version control and out of the served folder. serv refuses to start when a file with `[[user]]`, `auth` or `password` is inside the folder it serves, even if a flag overrides those keys. Move the file out, give the passwords with `SERV_AUTH`, or move them to an `auth-file` outside the folder. A file without passwords can sit in the folder, but it is served like any other file, so `/serv.toml` is downloadable.
 - **Access rules** go in `[[access]]` tables: a `path` and an `allow` table of grants, such as `allow = { anyone = "read", alice = "all" }`. `path` is relative to the served folder, like the `DIR` in `--allow-upload=DIR`. They only work in a config file, and the flags `--allow-*=DIR` and `--anonymous=DIR` can't be combined with them. See [Permissions](#permissions).
 
 </details>
+
+### Shell completions and man page
+
+The Homebrew formula, the `.deb`, the `.rpm` and both AUR packages install completions for bash, zsh and fish, and the `serv(1)` man page. Nothing to do after those installs.
+
+For any other install, serv prints them. Both flags print on stdout and exit without starting the server, and they ignore the `SERV_*` variables.
+
+```sh
+# bash
+mkdir -p ~/.local/share/bash-completion/completions
+serv --completions bash > ~/.local/share/bash-completion/completions/serv
+
+# zsh: any folder on your fpath, then run compinit
+mkdir -p ~/.zfunc
+serv --completions zsh > ~/.zfunc/_serv
+
+# fish
+mkdir -p ~/.config/fish/completions
+serv --completions fish > ~/.config/fish/completions/serv.fish
+
+# PowerShell: add this to your $PROFILE
+serv --completions powershell | Out-String | Invoke-Expression
+
+# man page
+mkdir -p ~/.local/share/man/man1
+serv --manpage > ~/.local/share/man/man1/serv.1
+```
+
+For zsh, add `fpath+=~/.zfunc` before `compinit` in `~/.zshrc`. `--completions elvish` is also available. To read the man page without installing it, run `serv --manpage | man -l -`.
 
 ### Behind a reverse proxy
 
@@ -742,7 +808,7 @@ Don't use `handle_path /files/*` in Caddy, or `proxy_pass http://127.0.0.1:8080/
 Things to know:
 
 - **WebDAV moves.** With `--webdav` the mount is at `https://example.com/files/dav/`.
-- **Write mode needs the `Host` header and auth.** serv checks the `Host` header of every write. Pass the original one on (`$http_host` in nginx; Caddy already does). Behind a proxy the host is a domain name, not an IP or `localhost`, so write mode also needs a login: `--auth`, or `--username` and `--password`.
+- **Write mode needs the `Host` header and auth.** serv checks the `Host` header of every write, `curl -T` included. Pass the original one on (`$http_host` in nginx; Caddy already does). Behind a proxy the host is a domain name, not an IP or `localhost`, so write mode also needs a login: `--auth`, or `--username` and `--password`.
 - **Your own pages need relative links.** serv doesn't rewrite HTML it serves. A page with `<link href="/style.css">` asks for `/style.css` outside the prefix. Use `style.css` or `../style.css`.
 - **`robots.txt` is at `/files/robots.txt`.** Crawlers only read the host's root, so set the site's `robots.txt` at the proxy. `-r` isn't useful here.
 - **`-P` proxy fallback.** The upstream sees the path inside the prefix (`/api/x`, not `/files/api/x`) plus an `X-Forwarded-Prefix: /files` header, and any `X-Forwarded-Prefix` the client sent is dropped. serv doesn't rewrite the upstream's responses, so a redirect like `Location: /login` points outside the prefix. The upstream has to honour `X-Forwarded-Prefix` or redirect with relative URLs.
@@ -881,7 +947,7 @@ serv is built for your own machine and your local network. Keep these in mind be
 - **It isn't hardened for the public internet.** If you expose it, put it behind a reverse proxy with TLS and turn on basic auth. To serve it at a subpath, see [Behind a reverse proxy](#behind-a-reverse-proxy).
 - **Logins have the same rights unless you set rules.** By default every login can do what any other can. [`[[access]]` rules](#permissions) give each user, or `anyone`, their own rights per folder.
 - **Rules cover serv, not the disk.** They decide who may do what through serv. Hard links, and the targets of symlinks that `--follow-external-symlinks` lets out of the root, are not checked.
-- **A password given as a flag is visible in the process list.** `--auth` and `--password` show up in `ps` for anyone on the machine. Prefer `SERV_AUTH` or `SERV_PASSWORD` where you can, or give a [hash](#logins) instead of the password.
+- **A password given as a flag is visible in the process list.** `--auth` and `--password` show up in `ps` for anyone on the machine. Prefer `SERV_AUTH`, `SERV_PASSWORD` or `--auth-file` where you can, or give a [hash](#logins) instead of the password.
 - **A hash keeps the password out of sight, not out of reach.** With `sha256:` or `sha512:` in place of a password, the password itself never lands in `ps`, the shell history or a config file, and the hash can't be used to sign in. But the hash is unsalted and fast, so someone who gets it can guess a short or common password from it offline. Use a long random password. Basic auth over plain HTTP still sends the password itself.
 - **Write mode can delete files for good.** There is no trash or undo. See [Write mode](#write-mode) for the safety checks.
 - **Basic auth over plain HTTP is clear text.** The password travels unencrypted, which matters most when you mount WebDAV over a network you don't trust. Use `--tls` or a [TLS reverse proxy](#behind-a-reverse-proxy) there.

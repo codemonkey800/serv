@@ -8,8 +8,8 @@
 //! the `keys!` list in `src/config_file.rs`, named after its field; a test fails when it is
 //! missing. Precedence is flags, then env vars, then the file, then the defaults.
 //!
-//! `-v`, `-h` and `--hash-password` are actions, not settings: they have no variable and no config
-//! key. `--hash-password` returns before the config file is loaded.
+//! `-v`, `-h`, `--hash-password`, `--completions` and `--manpage` are actions, not settings: they
+//! have no variable and no config key. The last three return before the config file is loaded.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -20,11 +20,12 @@ use clap::error::ErrorKind;
 use clap::parser::ValueSource;
 use clap::{Arg, ArgAction, ArgMatches, Command, CommandFactory, FromArgMatches, Parser};
 
-use crate::access::{FileRule, Scheme, User};
+use crate::access::{AuthFile, FileRule, Scheme, User};
 use crate::bind::BindAddr;
 use crate::config_file::{self, LoadError};
 use crate::names::Pattern;
 use crate::prefix::PathPrefix;
+use crate::sort::{SortKey, SortOrder};
 use crate::write::UploadMode;
 
 #[derive(Debug, Clone, Parser)]
@@ -160,9 +161,21 @@ pub struct Cli {
     /// Add a basic auth user as `USER:PASS`. Repeat it for more users.
     ///
     /// `PASS` may be a hash, `sha256:<hex>` or `sha512:<hex>`. `--username` and `--password` are
-    /// shorthand for one more. `SERV_AUTH` takes one `USER:PASS` per line.
+    /// shorthand for one more. `SERV_AUTH` takes one `USER:PASS` per line. `--auth-file` reads
+    /// them from a file.
     #[arg(long, value_name = "USER:PASS", env = "SERV_AUTH")]
     pub auth: Vec<String>,
+
+    /// Read basic auth users from a file, one `USER:PASS` per line as `--auth` takes them.
+    ///
+    /// Blank lines and lines starting with `#` are skipped. The users are added to the other
+    /// sources, and the file is read once at startup.
+    #[arg(long, value_name = "FILE", env = "SERV_AUTH_FILE")]
+    pub auth_file: Option<PathBuf>,
+
+    /// The users read from `--auth-file`. Not a flag: `try_parse_from` fills it.
+    #[arg(skip)]
+    pub auth_file_loaded: Option<AuthFile>,
 
     /// Print the hash of a password and exit, for use as `PASS` in `--auth` or as `--password`.
     ///
@@ -280,6 +293,16 @@ pub struct Cli {
     #[arg(long, value_name = "TEXT", env = "SERV_TITLE")]
     pub title: Option<String>,
 
+    /// What the file browser sorts by at first: name, size, date or kind. Visitors can still
+    /// pick their own.
+    #[arg(long, value_name = "KEY", env = "SERV_SORT")]
+    pub sort: Option<SortKey>,
+
+    /// Which way the first sort runs: asc or desc. Default: the key's natural way, so name and
+    /// kind run asc, size and date run desc (newest first).
+    #[arg(long, value_name = "ORDER", env = "SERV_ORDER")]
+    pub order: Option<SortOrder>,
+
     /// Don't print a QR code in the banner.
     #[arg(long, env = "SERV_NO_QR")]
     pub no_qr: bool,
@@ -305,6 +328,16 @@ pub struct Cli {
     /// flag: [`config_file::File::apply`] fills it.
     #[arg(skip)]
     pub file_keys: Vec<&'static str>,
+
+    /// Print a shell completion script to stdout and exit. The `SERV_*` variables are ignored.
+    ///
+    /// SHELL is bash, elvish, fish, powershell or zsh.
+    #[arg(long, value_name = "SHELL")]
+    pub completions: Option<clap_complete::Shell>,
+
+    /// Print the man page (roff) to stdout and exit. The `SERV_*` variables are ignored.
+    #[arg(long)]
+    pub manpage: bool,
 
     /// Print version.
     #[arg(short = 'v', long, action = ArgAction::Version)]
@@ -347,15 +380,15 @@ impl Cli {
         T: Into<OsString> + Clone,
     {
         let args = join_open_path(args.into_iter().map(Into::into).collect());
-        // `--hash-password` is an action that never reads the environment, so a bad or empty
-        // `SERV_*` variable can't get in its way.
-        let hash_mode = asks_for_hash_password(&args);
+        // An action (`--hash-password`, `--completions`, `--manpage`) never reads the
+        // environment, so a bad or empty `SERV_*` variable can't get in its way.
+        let action_mode = asks_for_action(&args);
         let mut command = Cli::command();
-        if hash_mode {
+        if action_mode {
             command = command.mut_args(|arg| arg.env(Resettable::Reset));
         }
         let mut matches = command.try_get_matches_from(args)?;
-        if !hash_mode {
+        if !action_mode {
             reject_empty_credentials(&matches)?;
         }
         let explicit = explicit_ids(&matches);
@@ -369,7 +402,7 @@ impl Cli {
         if header_from_env {
             cli.header = split_env_lines(&cli.header);
         }
-        if cli.hash_password.is_some() {
+        if cli.hash_password.is_some() || cli.completions.is_some() || cli.manpage {
             return Ok(cli);
         }
         if let Some(path) = cli.config.clone() {
@@ -382,18 +415,28 @@ impl Cli {
             })?;
             file.apply(&mut cli, |id| explicit.contains(id));
         }
+        if let Some(path) = &cli.auth_file {
+            let loaded =
+                AuthFile::load(path).map_err(|e| Cli::command().error(ErrorKind::Io, e))?;
+            cli.auth_file_loaded = Some(loaded);
+        }
         Ok(cli)
     }
 }
 
-/// Whether `args` (program name first) hold `--hash-password` or `--hash-password=SCHEME` before
-/// any `--`.
-fn asks_for_hash_password(args: &[OsString]) -> bool {
+/// Whether `args` (program name first) hold `--hash-password`, `--completions`, `--manpage` or
+/// the `=VALUE` form of the first two before any `--`.
+fn asks_for_action(args: &[OsString]) -> bool {
     args.iter()
         .skip(1)
         .take_while(|a| *a != "--")
         .filter_map(|a| a.to_str())
-        .any(|a| a == "--hash-password" || a.starts_with("--hash-password="))
+        .any(|a| {
+            a == "--manpage"
+                || ["--hash-password", "--completions"]
+                    .iter()
+                    .any(|f| a == *f || a.strip_prefix(f).is_some_and(|r| r.starts_with('=')))
+        })
 }
 
 /// The ids of the args given as a flag or through their env var. The config file only fills in
@@ -423,14 +466,15 @@ fn split_env_lines(values: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// An empty `SERV_USERNAME`, `SERV_PASSWORD` or `SERV_AUTH` counts as unset like every other
-/// variable, which would silently start the server without auth. Fail instead, unless the flag
-/// was given.
+/// An empty `SERV_USERNAME`, `SERV_PASSWORD`, `SERV_AUTH` or `SERV_AUTH_FILE` counts as unset
+/// like every other variable, which would silently start the server without auth. Fail instead,
+/// unless the flag was given.
 fn reject_empty_credentials(matches: &ArgMatches) -> Result<(), clap::Error> {
     for (id, var) in [
         ("username", "SERV_USERNAME"),
         ("password", "SERV_PASSWORD"),
         ("auth", "SERV_AUTH"),
+        ("auth_file", "SERV_AUTH_FILE"),
     ] {
         let given = matches.value_source(id) == Some(ValueSource::CommandLine);
         if !given && std::env::var_os(var).is_some_and(|v| v.is_empty()) {

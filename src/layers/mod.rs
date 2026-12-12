@@ -27,6 +27,10 @@
 //! exception is `/__serv/health`, matched by exact path: it is answered without credentials
 //! and its `Authorization` header is ignored.
 //!
+//! CORS steps aside for the write routes under `/__serv/api/fs/`, for `/dav` under `--webdav`,
+//! and for a raw `PUT` on a file's own path and its preflight while that door is on
+//! (see [`crate::api::fs::raw_put_on`]): a write never gets CORS headers.
+//!
 //! With `--header`, one more layer, [`headers`], sits outside all of the above, so the 401 and
 //! the prefix layer's 404 and 301 carry the custom headers too. It isn't installed without them.
 
@@ -116,11 +120,16 @@ pub fn apply(router: Router, s: &AppState) -> Router {
     if let Some(extra) = &config.cors {
         let cors = Arc::new(cors_layer(extra));
         let webdav = config.webdav;
+        // Fixed for the life of the server.
+        let raw_put = crate::api::fs::raw_put_on(s);
         router = router.layer(middleware::from_fn(move |req: Request, next: Next| {
             let cors = cors.clone();
             async move {
                 let path = req.uri().path();
-                if path.starts_with(FS_PREFIX) || (webdav && crate::dav::is_dav_path(path)) {
+                if path.starts_with(FS_PREFIX)
+                    || (webdav && crate::dav::is_dav_path(path))
+                    || cors_skips_raw_put(raw_put, req.method(), req.headers(), path)
+                {
                     return next.run(req).await;
                 }
                 match cors.layer(next).oneshot(req).await {
@@ -176,6 +185,23 @@ pub fn apply(router: Router, s: &AppState) -> Router {
     router = headers::layer(router, &s.headers);
 
     router
+}
+
+/// Whether the CORS layer steps aside for a raw `PUT` (a write on a file's own path) or its
+/// preflight: an `OPTIONS` that asks about `PUT`. serv never approves a preflight for a write
+/// and never marks a write's response as readable from another origin. Only when `raw_put` is
+/// on; `/__serv/` paths are the API's, handled by their own skip.
+fn cors_skips_raw_put(raw_put: bool, method: &Method, headers: &HeaderMap, path: &str) -> bool {
+    if !raw_put || path.starts_with("/__serv/") {
+        return false;
+    }
+    match *method {
+        Method::PUT => true,
+        Method::OPTIONS => headers
+            .get(header::ACCESS_CONTROL_REQUEST_METHOD)
+            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"PUT")),
+        _ => false,
+    }
 }
 
 /// The `--cors` layer: any origin, GET/HEAD/OPTIONS, the default headers plus `extra`.
@@ -294,4 +320,42 @@ fn is_login_url(req: &Request) -> bool {
             q.split('&')
                 .any(|pair| pair.split('=').next() == Some("login"))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cors_steps_aside_for_a_raw_put_and_its_preflight() {
+        let mut preflight = HeaderMap::new();
+        preflight.insert(
+            header::ACCESS_CONTROL_REQUEST_METHOD,
+            header::HeaderValue::from_static("put"),
+        );
+        let none = HeaderMap::new();
+        assert!(cors_skips_raw_put(true, &Method::PUT, &none, "/a.txt"));
+        assert!(cors_skips_raw_put(
+            true,
+            &Method::OPTIONS,
+            &preflight,
+            "/a.txt"
+        ));
+        // Off, or not a write, or the API's own prefix: the layer decides as before.
+        assert!(!cors_skips_raw_put(false, &Method::PUT, &none, "/a.txt"));
+        assert!(!cors_skips_raw_put(true, &Method::OPTIONS, &none, "/a.txt"));
+        assert!(!cors_skips_raw_put(true, &Method::GET, &none, "/a.txt"));
+        assert!(!cors_skips_raw_put(true, &Method::PUT, &none, "/__serv/x"));
+        let mut get_pre = HeaderMap::new();
+        get_pre.insert(
+            header::ACCESS_CONTROL_REQUEST_METHOD,
+            header::HeaderValue::from_static("GET"),
+        );
+        assert!(!cors_skips_raw_put(
+            true,
+            &Method::OPTIONS,
+            &get_pre,
+            "/a.txt"
+        ));
+    }
 }

@@ -103,6 +103,67 @@ async fn the_route_goes_under_a_fixed_prefix() {
     }
 }
 
+/// A raw `PUT` (`curl -T`) is served under the random segment only: anywhere else is the 404
+/// every other path gets, before any login, and nothing is created.
+#[tokio::test]
+async fn a_raw_put_works_under_the_route_and_404s_without_it() {
+    for base in ["", "/files"] {
+        let (s, route) = spawn_routed(base, |c| {
+            c.auth = vec!["alice:s3cret".into()];
+            c.write = true;
+        })
+        .await;
+        let segment = route.rsplit('/').next().unwrap().to_string();
+        let other = if segment.starts_with('0') {
+            "1".repeat(32)
+        } else {
+            "0".repeat(32)
+        };
+        let put = |path: String, login: bool| {
+            let mut req = s.client.put(s.at(&path)).body("hello");
+            if login {
+                req = req.basic_auth("alice", Some("s3cret"));
+            }
+            req.send()
+        };
+
+        let mut outside = vec![
+            "/a.txt".to_string(),
+            format!("/{other}/a.txt"),
+            format!("{route}x/a.txt"),
+        ];
+        if !base.is_empty() {
+            outside.push(format!("{base}/a.txt"));
+        }
+        for path in &outside {
+            for login in [false, true] {
+                let res = put(path.clone(), login).await.unwrap();
+                assert_eq!(res.status(), StatusCode::NOT_FOUND, "{path} {login}");
+                assert!(res.headers().get("www-authenticate").is_none(), "{path}");
+                let body = res.text().await.unwrap();
+                assert!(!body.contains(&segment), "{path}: {body}");
+            }
+        }
+        assert!(!s.path("a.txt").exists(), "{base}");
+        assert!(!s.path(&format!("{other}/a.txt")).exists(), "{base}");
+        assert!(!s.path("x").exists(), "{base}");
+
+        let res = put(format!("{route}/a.txt"), false).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{base}");
+        assert!(!s.path("a.txt").exists());
+
+        let res = put(format!("{route}/a.txt"), true).await.unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED, "{base}");
+        assert_eq!(
+            res.headers()["location"].to_str().unwrap(),
+            format!("{route}/a.txt")
+        );
+        assert_eq!(std::fs::read(s.path("a.txt")).unwrap(), b"hello");
+        let res = put(format!("{route}/a.txt"), true).await.unwrap();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT, "{base}");
+    }
+}
+
 #[tokio::test]
 async fn health_moves_under_the_route() {
     let (s, route) = spawn_routed("", |c| c.auth = vec!["alice:s3cret".into()]).await;

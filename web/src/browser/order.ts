@@ -166,7 +166,10 @@ function ext(name: string): string {
   return i > 0 ? name.slice(i + 1).toUpperCase() : '';
 }
 
-/** `JPEG image`, `MP3 audio`, `PDF document`, `Folder`. */
+/**
+ * `JPEG image`, `MP3 audio`, `PDF document`, `Folder`. `kind::label` in `src/kind.rs` mirrors this
+ * for the plain `?raw` / `?simple` listings, so keep the two in step.
+ */
 export function kindLabel(e: Entry): string {
   if (e.isDir) return 'Folder';
   const fixed = KIND_FIXED[e.kind];
@@ -194,17 +197,46 @@ function save(key: string, v: string) {
   }
 }
 
-export function parseSort(raw: string | null): Sort {
+const META_SORT = 'serv-sort';
+const SERVER_KEY: Record<string, SortKey> = { name: 'name', size: 'size', date: 'mtime', kind: 'kind' };
+
+/**
+ * The order the server starts folders in (`--sort`, `--order`), read from the shell's
+ * `<meta name="serv-sort" content="date desc">` tag. Anything missing or malformed gives the
+ * built-in name order. `date` is the flag's word for the `mtime` key.
+ */
+export function defaultSort(): Sort {
+  if (typeof document === 'undefined') return { ...DEFAULT_SORT };
+  const content = document.querySelector(`meta[name="${META_SORT}"]`)?.getAttribute('content') ?? '';
+  const [word, order, ...rest] = content.split(' ');
+  const key = Object.hasOwn(SERVER_KEY, word) ? SERVER_KEY[word] : undefined;
+  if (!key || rest.length || (order !== 'asc' && order !== 'desc')) return { ...DEFAULT_SORT };
+  return { key, dir: order, foldersFirst: true };
+}
+
+/** Reads a saved sort. A missing or malformed one gives `fallback`, the server's default. */
+export function parseSort(raw: string | null, fallback: Sort = defaultSort()): Sort {
   try {
     const v = JSON.parse(raw ?? '') as Partial<Sort>;
-    if (!v || !SORT_KEYS.includes(v.key as SortKey)) return { ...DEFAULT_SORT };
+    if (!v || !SORT_KEYS.includes(v.key as SortKey)) return { ...fallback };
     return {
       key: v.key as SortKey,
       dir: v.dir === 'desc' ? 'desc' : 'asc',
       foldersFirst: v.foldersFirst !== false,
     };
   } catch {
-    return { ...DEFAULT_SORT };
+    return { ...fallback };
+  }
+}
+
+/** Tests only: sets the `serv-sort` meta tag (`null` removes it). Call `resetOrder` after. */
+export function setDefaultSortForTest(content: string | null): void {
+  document.querySelector(`meta[name="${META_SORT}"]`)?.remove();
+  if (content !== null) {
+    const m = document.createElement('meta');
+    m.name = META_SORT;
+    m.content = content;
+    document.head.appendChild(m);
   }
 }
 

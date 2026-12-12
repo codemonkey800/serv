@@ -26,6 +26,7 @@ use crate::bind::Addresses;
 use crate::cli::Cli;
 use crate::names::Patterns;
 use crate::prefix::PathPrefix;
+use crate::sort::{SortKey, SortOrder};
 use crate::write::UploadMode;
 
 /// Generates [`File`], [`FLAG_KEYS`], [`File::rebase`] and [`File::apply`] from one
@@ -114,6 +115,7 @@ keys! {
     username: String,
     password: Secret,
     auth: Secrets,
+    auth_file: FilePath,
     tls: bool,
     cert: FilePath,
     key: FilePath,
@@ -137,6 +139,8 @@ keys! {
     no_thumbs: bool,
     no_readme: bool,
     title: String,
+    sort: SortKey,
+    order: SortOrder,
     no_qr: bool,
 }
 
@@ -326,6 +330,8 @@ impl Rebase for Secret {}
 impl Rebase for Secrets {}
 impl Rebase for Patterns {}
 impl Rebase for UploadMode {}
+impl Rebase for SortKey {}
+impl Rebase for SortOrder {}
 impl Rebase for Vec<String> {}
 
 /// An optional-value flag's key: `true` (the bare flag), `false` or a string.

@@ -308,6 +308,77 @@ async fn existing_file_is_never_proxied() {
     assert_eq!(up.hits.load(Ordering::SeqCst), 0);
 }
 
+/// With `-P` the raw `PUT` door is off: a `PUT` on a missing path is the upstream's (an upload
+/// almost always targets a path that doesn't exist yet), and on an existing file it is the
+/// usual 405. Nothing is saved here, whatever the login and the write switch say.
+#[tokio::test]
+async fn a_raw_put_goes_upstream_with_a_proxy_and_never_saves_a_file() {
+    let up = upstream().await;
+    let url = up.url.clone();
+    let srv = spawn(|c| {
+        c.proxy = Some(url);
+        c.auth = vec!["alice:pw1".into()];
+        c.write = true;
+    })
+    .await;
+    srv.write("here.txt", b"local");
+
+    let res = srv
+        .client
+        .put(srv.at("/new.txt"))
+        .basic_auth("alice", Some("pw1"))
+        .body("uploaded")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 201);
+    assert_eq!(res.headers()["x-upstream"], "yes");
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["method"], "PUT");
+    assert_eq!(body["path"], "/new.txt");
+    assert_eq!(body["body"], "uploaded");
+    assert_eq!(up.hits.load(Ordering::SeqCst), 1);
+    assert!(!srv.path("new.txt").exists());
+
+    // A missing folder path goes upstream too, and creates no folder here.
+    let res = srv
+        .client
+        .put(srv.at("/deep/new.txt"))
+        .basic_auth("alice", Some("pw1"))
+        .body("uploaded")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.headers()["x-upstream"], "yes");
+    assert_eq!(up.hits.load(Ordering::SeqCst), 2);
+    assert!(!srv.path("deep").exists());
+
+    // An existing file is never proxied and never replaced.
+    let res = srv
+        .client
+        .put(srv.at("/here.txt"))
+        .basic_auth("alice", Some("pw1"))
+        .body("PWNED")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 405);
+    assert_eq!(res.headers()["allow"], "GET, HEAD");
+    assert_eq!(up.hits.load(Ordering::SeqCst), 2);
+    assert_eq!(std::fs::read(srv.path("here.txt")).unwrap(), b"local");
+
+    // The login is still required: a refused caller never reaches the upstream.
+    let res = srv
+        .client
+        .put(srv.at("/new.txt"))
+        .body("x")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 401);
+    assert_eq!(up.hits.load(Ordering::SeqCst), 2);
+}
+
 #[tokio::test]
 async fn root_404_html_is_served_with_404() {
     let srv = spawn(|_| {}).await;

@@ -11,6 +11,7 @@ pub mod config_file;
 pub mod dav;
 pub mod fallback;
 pub mod files;
+pub mod generate;
 pub mod hash_password;
 pub mod kind;
 pub mod layers;
@@ -21,6 +22,7 @@ pub mod prefix;
 pub mod safe_path;
 pub mod search;
 pub mod server;
+pub mod sort;
 pub mod state;
 pub mod thumbs;
 pub mod ui;
@@ -48,6 +50,10 @@ pub async fn run(mut config: Config) -> Result<()> {
     config.check_random_route()?;
     // A bad log file stops serv here, before it binds and prints the banner.
     layers::log::probe(&config)?;
+    if let Some(warning) = config.auth_file_warning() {
+        // Not `tracing`: a log filter or `--silent` must not hide a security warning.
+        eprintln!("serv: warning: {warning}");
+    }
     if config.random_route {
         config.path_prefix = config
             .path_prefix
