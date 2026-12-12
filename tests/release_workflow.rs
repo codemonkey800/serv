@@ -106,8 +106,10 @@ fn every_publish_job_is_wired_into_release_workflow() {
     let root = env!("CARGO_MANIFEST_DIR");
     let dist = std::fs::read_to_string(format!("{root}/dist-workspace.toml"))
         .expect("read dist-workspace.toml");
+    // Normalise CRLF (Windows checkouts with autocrlf) so the `\n`-anchored searches below match.
     let release = std::fs::read_to_string(format!("{root}/.github/workflows/release.yml"))
-        .expect("read release.yml");
+        .expect("read release.yml")
+        .replace("\r\n", "\n");
 
     let list = dist
         .lines()
