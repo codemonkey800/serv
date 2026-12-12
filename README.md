@@ -911,7 +911,7 @@ Rules for sockets:
 - **Mode `0660`.** Only the socket's owner and group can connect. Run the proxy as that user, or put its user in that group. It also needs search permission (`x`) on the socket's parent folder.
 - **serv doesn't create the parent folder.** A missing folder is an error.
 - **Leftovers are replaced.** A socket left by an earlier run is removed at startup. A socket that a running server holds, or a path that is any other kind of file (a regular file, a folder, a symlink), is an error, and serv touches nothing.
-- **Cleanup.** serv removes the socket on Ctrl-C. After a kill (`SIGTERM` or `SIGKILL`) the file stays, and the next start removes it as stale.
+- **Cleanup.** serv removes the socket on Ctrl-C and on `SIGTERM`. After a `SIGKILL` the file stays, and the next start removes it as stale.
 - **Banner.** It shows one `Socket:` line per socket.
 - **Only sockets means no port.** `-p` is ignored, there is no QR code, and `-o` is skipped with a warning, because a browser can't open a socket. With IP addresses beside the socket, those work as usual.
 - **No `--tls`.** serv refuses `--tls` with a socket. Let the proxy terminate TLS.

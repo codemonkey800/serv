@@ -29,9 +29,11 @@ pub mod ui;
 pub mod write;
 
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use axum::Router;
+use futures_util::FutureExt;
 use tokio::net::TcpListener;
 
 use crate::bind::{BindAddr, Listener};
@@ -44,7 +46,7 @@ pub fn app(state: AppState) -> Router {
     layers::apply(router, &state)
 }
 
-/// Validates, binds, prints the banner, opens the browser for `-o`, and serves until Ctrl-C.
+/// Validates, binds, prints the banner, opens the browser for `-o`, and serves until Ctrl-C or SIGTERM.
 pub async fn run(mut config: Config) -> Result<()> {
     config.validate()?;
     config.check_random_route()?;
@@ -120,13 +122,14 @@ fn first_tcp_addr(listeners: &[Listener]) -> std::io::Result<Option<SocketAddr>>
     Ok(None)
 }
 
-/// Serves on a pre-bound listener until Ctrl-C, then shuts down gracefully.
+/// Serves on a pre-bound listener until Ctrl-C or SIGTERM, then shuts down gracefully.
 pub async fn serve(listener: TcpListener, config: Config) -> Result<()> {
     serve_all(vec![listener], config).await
 }
 
-/// Serves on several pre-bound listeners (TCP or Unix socket) with one app until Ctrl-C, then
-/// shuts down gracefully. `AppState.local_addr` is the first TCP listener's address, or `None`
+/// Serves on several pre-bound listeners (TCP or Unix socket) with one app until Ctrl-C or
+/// SIGTERM, then shuts down gracefully: open requests get [`SHUTDOWN_GRACE`] to finish, then
+/// they are dropped. `AppState.local_addr` is the first TCP listener's address, or `None`
 /// when there are only sockets. A Unix socket is removed again on shutdown.
 pub async fn serve_all<L: Into<Listener>>(listeners: Vec<L>, mut config: Config) -> Result<()> {
     config.validate()?;
@@ -156,24 +159,38 @@ pub async fn serve_all<L: Into<Listener>>(listeners: Vec<L>, mut config: Config)
         ))
     });
     let app = app(state);
-    let servers = listeners.into_iter().map(|listener| {
+    // One signal future, cloned per listener, so the grace timer below starts on the same signal.
+    let signal = shutdown_signal().shared();
+    let grace_signal = signal.clone();
+    let servers = listeners.into_iter().map(move |listener| {
         let app = app.clone();
         let tls = tls.clone();
+        let signal = signal.clone();
         async move {
             match listener {
                 Listener::Tcp(listener) => {
                     if let Some(tls) = tls {
-                        server::serve_tls_with(listener, app, tls, shutdown_signal()).await
+                        server::serve_tls_with(listener, app, tls, signal).await
                     } else {
-                        server::serve_plain(listener, app, shutdown_signal()).await
+                        server::serve_plain(listener, app, signal).await
                     }
                 }
                 #[cfg(unix)]
-                Listener::Unix(socket) => socket.serve(app, shutdown_signal()).await,
+                Listener::Unix(socket) => socket.serve(app, signal).await,
             }
         }
     });
-    let served = futures_util::future::try_join_all(servers).await;
+    // Once the signal fires the servers stop accepting and drain. A stream that never ends (a
+    // live-reload tab, a slow download) must not hold the process up, so after the grace period
+    // the servers are dropped; that also removes a Unix socket (`SocketGuard`).
+    let grace = async move {
+        grace_signal.await;
+        tokio::time::sleep(SHUTDOWN_GRACE).await;
+    };
+    let served = tokio::select! {
+        served = futures_util::future::try_join_all(servers) => served,
+        () = grace => Ok(Vec::new()),
+    };
     if let Some(sweeper) = sweeper {
         sweeper.abort();
     }
@@ -181,7 +198,36 @@ pub async fn serve_all<L: Into<Listener>>(listeners: Vec<L>, mut config: Config)
     Ok(())
 }
 
+/// How long open requests get to finish after Ctrl-C or SIGTERM. Under Docker's 10 s stop
+/// timeout, so `docker stop` never has to escalate to SIGKILL.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+/// Resolves on Ctrl-C, or on Unix also on SIGTERM (what `docker stop`, `systemctl stop` and a
+/// Kubernetes pod delete send).
 async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    ctrl_c = tokio::signal::ctrl_c() => {
+                        if ctrl_c.is_err() {
+                            // No Ctrl-C handler: SIGTERM is still enough.
+                            term.recv().await;
+                        }
+                    }
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => wait_for_ctrl_c().await,
+        }
+    }
+    #[cfg(not(unix))]
+    wait_for_ctrl_c().await;
+}
+
+async fn wait_for_ctrl_c() {
     if tokio::signal::ctrl_c().await.is_err() {
         // No signal handler available: run until the process is killed.
         std::future::pending::<()>().await;
