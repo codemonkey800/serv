@@ -369,7 +369,7 @@ At startup, `--write` or any `--allow-*` flag, with or without a folder, on a no
     moves into place, so each upload gets its own file and none replaces another.
   - **The temp file** is `.serv-upload-<id>.part` in the target folder. It is never listed or
     served (see [Resumable uploads](#resumable-uploads)). If serv is killed mid-upload it stays, and
-    the next start removes it once it is older than `--upload-expiry`.
+    the next start removes it (whatever the rules grant) once it is older than `--upload-expiry`.
   - **Refused names.** A first segment of `__serv` (or `dav` with `--webdav`), in `path` or at the
     start of `name`, gives 403 `forbidden` (`that name is reserved for serv`), because those
     routes shadow the folder. A request with a `Content-Range` header gives 400 `bad_request`
@@ -588,7 +588,7 @@ Numbers are plain decimal bytes. A header is sent once: a repeated one is a 400.
 The partial belongs to the caller (anonymous, or one user), the folder, the final name and the token.
 Two users never share a partial. Without a token, one caller has one partial per name, so a second
 tab, or yesterday's abandoned upload of the same name, would be spliced onto it: send a random token
-for each upload (the web UI does), or leave it out only when one upload at a time is certain.
+for each upload (the web UI does), or leave it out only when one upload at a time is certain. A script that resumes by itself should derive the token from the file, for example its size and modification time (`stat -c %s-%Y big.iso`), so a changed file never continues the old bytes.
 
 ##### `PATCH` answers
 
@@ -598,7 +598,7 @@ for each upload (the web UI does), or leave it out only when one upload at a tim
 | Complete, API door | 200 | `Upload-Offset: <total>`, `ETag` | the [Entry](#entry) |
 | Complete, raw door, new file | 201 | `Upload-Offset: <total>`, `Location`, `ETag` | the Entry |
 | Complete, raw door, file replaced | 204 | `Upload-Offset: <total>`, `ETag` | none |
-| `Upload-Offset` is not what the server holds | 409 `conflict` | `Upload-Offset: <held>` | `the upload is at byte <held>`. Answered before the body is read, or when another request moved the offset while this body arrived |
+| `Upload-Offset` is not what the server holds | 409 `conflict` | `Upload-Offset: <held>` | `the upload is at byte <held>`. Answered before the body is read, or when another request moved the offset while this body arrived. A nonzero offset into a folder that doesn't exist yet is this 409 with `Upload-Offset: 0`, and creates no folder |
 | The name is taken, the folder has the name, or there are too many copies | 409 `conflict` | no `Upload-Offset` | As `upload`. Answered before the body is read, and again at completion when the name was taken meanwhile. The partial stays |
 | A precondition fails | 412 `conflict` | | As `upload`. Checked on every `PATCH` and again at completion |
 | `Upload-Offset` or `Upload-Length` missing, repeated or not a number (a sign or any other non-digit counts), a bad `Upload-Token`, `Upload-Offset` past `Upload-Length`, a body longer than `Upload-Length` allows, or a `Content-Range` | 400 `bad_request` | | A `Content-Length` that is too long is refused before the body is read. Without one, the first byte past `Upload-Length` is refused and never written |
@@ -631,23 +631,27 @@ With curl on the raw door (`-T -` streams the rest of the file from standard inp
 
 ```sh
 size=$(stat -c %s big.iso)
-off=$(curl -u me -sI 'http://192.168.1.20:8080/inbox/big.iso?upload' | awk 'tolower($1)=="upload-offset:"{print $2+0}')
+tok="$(stat -c %s-%Y big.iso)"   # size and mtime: another version of the file gets another upload
+off=$(curl -u me -sI -H "Upload-Token: $tok" 'http://192.168.1.20:8080/inbox/big.iso?upload' | awk 'tolower($1)=="upload-offset:"{print $2+0}')
 tail -c +$((off + 1)) big.iso | curl -u me -X PATCH -T - \
-  -H "Upload-Offset: $off" -H "Upload-Length: $size" http://192.168.1.20:8080/inbox/big.iso
+  -H "Upload-Token: $tok" -H "Upload-Offset: $off" -H "Upload-Length: $size" http://192.168.1.20:8080/inbox/big.iso
 ```
 
 Run it again after an interruption and it continues. The web UI does this on its own: it sends the rest
 of the file in one `PATCH` with a random token per queued file, starts each retry with a `HEAD`,
 retries a network error, 408, 429, 502, 503 and 504 after 1, 2, 4, 8, 15 and then 30 seconds (the
-`online` event cuts the wait short), re-syncs on a 409, and gives up after 10 failures in a row with no
-progress. The row shows `Resuming…` meanwhile. The token lives with the queue item, so Retry and the
+`online` event cuts the wait short and drops the request in flight), counts a request that gets no answer as a
+network error (30 seconds for a `HEAD`, 5 minutes once the last byte of a `PATCH` is sent, or 30 seconds without
+progress while sending), re-syncs on a 409 with an `Upload-Offset` (a 409 that keeps repeating with no progress
+is shown as a failure, never as a name conflict), frees the partial with a `DELETE` on Cancel and on Skip, and
+gives up after 10 failures in a row with no progress. The row shows `Resuming…` meanwhile. The token lives with the queue item, so Retry and the
 Overwrite, Skip and Keep both choices continue the same upload, but a page reload starts again.
 
 ##### Expiry and cleanup
 
 - **Where it lives.** The partial is `<target folder>/.serv-upload-<32 hex>.part`, next to where the file will land. It is never listed, served, searched, counted in a size, archived, sent in a [WebDAV](#webdav) listing or reported by live reload, whatever `hidden=1`, `--no-dotfiles` and `--hide` say. A request for its URL is a 404, and an `upload`, `mkdir` or `rename` to a name of that shape is a 403. A symlink with that name is never followed.
 - **Expiry.** `--upload-expiry <DURATION>` (`SERV_UPLOAD_EXPIRY`, config key `upload-expiry`) says how long an unfinished upload is kept. The default is `24h`. A duration is a whole number with an optional `s`, `m`, `h` or `d` (a bare number is seconds); `0` and `1.5h` are refused at startup. A partial is removed when it was last written that long ago, so every chunk starts the time again.
-- **The sweeper** runs when some rule grants `upload` and the root is a folder. At start it walks the root once, without following links and looking at no more than 1,000,000 entries, and registers every leftover `.serv-upload-*.part`. That includes the temp file of a one-shot upload that a killed serv left behind. It then checks the registered ones every quarter of the expiry (at least every 250 ms, at most every 60 s), skips one that is being written, and removes only regular files. A partial created while serv runs is registered as it is created.
+- **The sweeper** runs when the root is a folder. At start it walks the root once, without following links and looking at no more than 1,000,000 entries, registers every leftover `.serv-upload-*.part` (that includes the temp file of a one-shot upload that a killed serv left behind) and removes the expired ones, whatever the rules grant; an error, such as a read-only mount, is ignored. When some rule grants `upload`, it then checks the registered ones every quarter of the expiry (at least every 250 ms, at most every 60 s), skips one that is being written, and removes only regular files. A partial created while serv runs is registered as it is created.
 
 #### Folder limits
 
