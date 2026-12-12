@@ -330,25 +330,27 @@ async fn write_verbs_are_405() {
     }
 }
 
-/// Read-write WebDAV isn't planned, so a signed-in caller with the write switch still gets the
-/// WebDAV 405 on `/dav`, with the WebDAV `Allow`, while the plain path takes the upload.
+/// A `PUT` under `/dav/` writes only for a signed-in caller who may write: with write mode off,
+/// or for anonymous (even on loopback with `--write`), it is the 405 of a read-only mount and
+/// the disk is unchanged. The plain path takes the raw upload as before.
 #[tokio::test]
-async fn a_raw_put_never_writes_through_the_mount() {
+async fn a_dav_put_writes_only_for_a_signed_in_writer() {
+    let paths = [
+        "/dav/a.txt",
+        "/dav/missing.txt",
+        "/dav/sub/new.txt",
+        "/dav/",
+    ];
+    // Write mode off: a signed-in caller gets the 405.
     let srv = spawn(|c| {
         c.webdav = true;
-        c.write = true;
         c.auth = vec!["alice:pw1".into()];
     })
     .await;
     srv.write("a.txt", b"keep me");
     srv.write("sub/b.txt", b"and me");
     let before = snapshot(srv.root_path());
-    for path in [
-        "/dav/a.txt",
-        "/dav/missing.txt",
-        "/dav/sub/new.txt",
-        "/dav/",
-    ] {
+    for path in paths {
         let res = srv
             .client
             .put(srv.at(path))
@@ -361,6 +363,53 @@ async fn a_raw_put_never_writes_through_the_mount() {
         assert_eq!(res.headers()[header::ALLOW], ALLOW, "{path}");
     }
     assert_eq!(snapshot(srv.root_path()), before);
+
+    // `--write` with no user: anonymous never writes over DAV.
+    let srv = spawn(|c| {
+        c.webdav = true;
+        c.write = true;
+    })
+    .await;
+    srv.write("a.txt", b"keep me");
+    let before = snapshot(srv.root_path());
+    for path in paths {
+        let res = srv
+            .client
+            .put(srv.at(path))
+            .body("payload")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED, "{path}");
+        assert_eq!(res.headers()[header::ALLOW], ALLOW, "{path}");
+    }
+    assert_eq!(snapshot(srv.root_path()), before);
+
+    // A signed-in writer: the same PUT now saves.
+    let srv = spawn(|c| {
+        c.webdav = true;
+        c.write = true;
+        c.auth = vec!["alice:pw1".into()];
+    })
+    .await;
+    srv.write("a.txt", b"old");
+    srv.write("sub/b.txt", b"and me");
+    for (path, status) in [
+        ("/dav/a.txt", StatusCode::NO_CONTENT),
+        ("/dav/sub/new.txt", StatusCode::CREATED),
+    ] {
+        let res = srv
+            .client
+            .put(srv.at(path))
+            .basic_auth("alice", Some("pw1"))
+            .body("payload")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), status, "{path}");
+    }
+    assert_eq!(std::fs::read(srv.path("a.txt")).unwrap(), b"payload");
+    assert_eq!(std::fs::read(srv.path("sub/new.txt")).unwrap(), b"payload");
 
     let res = srv
         .client

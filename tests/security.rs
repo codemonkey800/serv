@@ -2484,10 +2484,14 @@ async fn raw_put_refuses_before_asking_for_the_body() {
     }
 }
 
-/// `/dav` is read-only, even for a signed-in caller who may upload to the plain path.
+/// `/dav` is read-only while write mode is off, even for a signed-in caller: the 405 of a
+/// read-only mount, whatever the plain path does.
 #[tokio::test]
-async fn raw_put_leaves_webdav_read_only() {
-    let fx = put_fixture(|_| {}).await;
+async fn raw_put_leaves_webdav_read_only_without_write_mode() {
+    let fx = fixture(|c| {
+        c.auth = vec![format!("{USER}:{PASS}")];
+    })
+    .await;
     for target in ["/dav/ok.txt", "/dav/new.txt", "/dav/sub/new.txt", "/dav/"] {
         let res = raw_put(&fx, target, "", b"PWNED").await;
         assert_eq!(res.status, 405, "{target}: {}", res.head);
@@ -2503,8 +2507,27 @@ async fn raw_put_leaves_webdav_read_only() {
     );
     assert!(!fx.root.join("new.txt").exists());
     assert!(!fx.root.join("sub/new.txt").exists());
+}
+
+/// With write mode on, a signed-in `PUT` under `/dav/` is the WebDAV `PUT`: it saves into the
+/// folder the URL names and never creates folders, while the plain path keeps its own door.
+#[tokio::test]
+async fn a_signed_in_put_under_dav_is_the_webdav_put() {
+    let fx = put_fixture(|_| {}).await;
+    let res = raw_put(&fx, "/dav/ok.txt", "", b"replaced").await;
+    assert_eq!(res.status, 204, "{}", res.head);
+    assert_eq!(std::fs::read(fx.root.join("ok.txt")).unwrap(), b"replaced");
+    let res = raw_put(&fx, "/dav/new.txt", "", b"fresh").await;
+    assert_eq!(res.status, 201, "{}", res.head);
+    assert_eq!(res.header("location").as_deref(), Some("/dav/new.txt"));
+    // No folders are created on the way.
+    let res = raw_put(&fx, "/dav/nope/new.txt", "", b"x").await;
+    assert_eq!(res.status, 409, "{}", res.head);
+    assert!(!fx.root.join("nope").exists());
+    let res = raw_put(&fx, "/dav/", "", b"x").await;
+    assert_eq!(res.status, 400, "{}", res.head);
     // The plain path takes the upload.
-    let res = raw_put(&fx, "/new.txt", "", b"fine").await;
+    let res = raw_put(&fx, "/plain.txt", "", b"fine").await;
     assert_eq!(res.status, 201, "{}", res.head);
 }
 

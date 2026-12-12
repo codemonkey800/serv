@@ -128,44 +128,11 @@ pub async fn edit(State(s): State<AppState>, req: Request) -> Response {
         Ok(up) => up,
         Err(e) => return write_error(&s, &asker, e),
     };
-    // The cap is 1 MiB, or `--max-upload` when that is smaller.
-    let cap = s
-        .config
-        .max_upload_bytes()
-        .map_or(write::EDIT_MAX_BYTES, |m| m.min(write::EDIT_MAX_BYTES));
-    let too_large = || {
-        if cap < write::EDIT_MAX_BYTES {
-            write_error(&s, &asker, WriteError::TooLarge)
-        } else {
-            super::error(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "too_large",
-                "text files over 1 MiB can't be edited here",
-            )
-        }
+    let declared = content_length(req.headers());
+    let text = match read_edit_body(&s, &asker, declared, req.into_body()).await {
+        Ok(t) => t,
+        Err(r) => return r,
     };
-    let declared = req
-        .headers()
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok());
-    if declared.is_some_and(|len| len > cap) {
-        return too_large();
-    }
-    let mut text = Vec::new();
-    let mut stream = req.into_body().into_data_stream();
-    while let Some(chunk) = stream.next().await {
-        let Ok(chunk) = chunk else {
-            return bad_request("the upload was interrupted");
-        };
-        if text.len() as u64 + chunk.len() as u64 > cap {
-            return too_large();
-        }
-        text.extend_from_slice(&chunk);
-    }
-    if std::str::from_utf8(&text).is_err() {
-        return bad_request("the body must be UTF-8 text");
-    }
     // `finish_upload` checks the preconditions again just before the rename.
     match stream_into_place(ctx, up, s.config.max_upload_bytes(), Body::from(text))
         .await
@@ -174,6 +141,59 @@ pub async fn edit(State(s): State<AppState>, req: Request) -> Response {
         Ok(placed) => upload_response(&placed),
         Err(r) => r,
     }
+}
+
+/// The request's `Content-Length`, when it is there and a number.
+pub(crate) fn content_length(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+}
+
+/// Reads the body of an edit (`PUT /__serv/api/fs/edit`, or a WebDAV `PUT` that runs as an
+/// edit): at most 1 MiB, or `--max-upload` when that is smaller, and UTF-8 text. `declared` is
+/// the length the client announced; one over the cap is refused before a byte is read. A failure
+/// is already the response to send.
+pub(crate) async fn read_edit_body(
+    s: &AppState,
+    asker: &Asker,
+    declared: Option<u64>,
+    body: Body,
+) -> Result<Vec<u8>, Response> {
+    let cap = s
+        .config
+        .max_upload_bytes()
+        .map_or(write::EDIT_MAX_BYTES, |m| m.min(write::EDIT_MAX_BYTES));
+    let too_large = || {
+        if cap < write::EDIT_MAX_BYTES {
+            write_error(s, asker, WriteError::TooLarge)
+        } else {
+            super::error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "too_large",
+                "text files over 1 MiB can't be edited here",
+            )
+        }
+    };
+    if declared.is_some_and(|len| len > cap) {
+        return Err(too_large());
+    }
+    let mut text = Vec::new();
+    let mut stream = body.into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        let Ok(chunk) = chunk else {
+            return Err(bad_request("the upload was interrupted"));
+        };
+        if text.len() as u64 + chunk.len() as u64 > cap {
+            return Err(too_large());
+        }
+        text.extend_from_slice(&chunk);
+    }
+    if std::str::from_utf8(&text).is_err() {
+        return Err(bad_request("the body must be UTF-8 text"));
+    }
+    Ok(text)
 }
 
 /// The answer of a finished API upload: 200 with the `Entry` and its `ETag`.
