@@ -105,14 +105,21 @@ async fn files_with_other_names_stay() {
 }
 
 #[tokio::test]
-async fn nothing_is_swept_without_an_upload_permission() {
+async fn without_an_upload_permission_only_the_start_sweeps() {
     let t = server("1s", false, |root| {
         fs::write(root.join(PART), b"old").unwrap();
         age(&root.join(PART), Duration::from_secs(48 * 3600));
+        // Fresh now, expired a second later: only a periodic sweep would take it.
+        fs::create_dir(root.join("sub")).unwrap();
+        fs::write(root.join("sub").join(PART), b"fresh").unwrap();
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(1200)).await;
-    assert!(t.path(PART).exists());
+    assert!(
+        gone(&t.path(PART)).await,
+        "a leftover from an earlier run must go at start"
+    );
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(t.path(&format!("sub/{PART}")).exists());
 }
 
 #[cfg(unix)]
