@@ -16,6 +16,18 @@ export function dirOf(path: string): string {
   return path.slice(0, path.lastIndexOf('/') + 1) || '/';
 }
 
+/** What a viewer tells the editor. All are read once, when Edit opens, while the viewer still has layout. */
+export interface EditModeOpts {
+  /** The 1-based source line at the top of the viewer. Default 1. */
+  topLine?: () => number;
+  /** The grammar to highlight with, or null for the plain editor. Default none. */
+  lang?: () => string | null;
+  /** Soft wrap. Default on, except for code. */
+  wrap?: () => boolean;
+  /** The viewer's highlighted lines, shown until the editor's own tokenizing catches up. Default none. */
+  seed?: () => { text: string; lines: string[] } | null;
+}
+
 /**
  * Edit mode for a viewer. `onText` takes the text on disk after each save, so the viewer shows it
  * without fetching the file again. Render `body()` next to the viewer's own content, hide that
@@ -24,18 +36,23 @@ export function dirOf(path: string): string {
 export function createEditMode(
   props: ViewerProps,
   onText: (text: string, saved: Entry) => void,
-  /** The 1-based source line at the top of the viewer. Read when Edit opens, while the viewer still has layout. */
-  topLine?: () => number,
+  opts: EditModeOpts = {},
 ) {
   const [editing, setEditing] = createSignal(false, { ownedWrite: true });
   // The line the editor opens at. The hidden viewer has no layout, so it is read before `setEditing`.
   let openLine = 1;
+  let openLang: string | null = null;
+  let openWrap = props.entry.kind !== 'code';
+  let openSeed: { text: string; lines: string[] } | null = null;
 
   const tooBig = () => !!props.edit && props.entry.size > props.edit.maxBytes;
   const enter = () => {
     // Already editing: a second E must not re-read the (now hidden) viewer or move the caret.
     if (!props.edit || tooBig() || untrack(editing)) return;
-    openLine = topLine?.() ?? 1;
+    openLine = opts.topLine?.() ?? 1;
+    openLang = opts.lang?.() ?? null;
+    openWrap = opts.wrap?.() ?? props.entry.kind !== 'code';
+    openSeed = opts.seed?.() ?? null;
     setEditing(true);
   };
   useShortcut('e', enter, { scope: 'viewer' });
@@ -83,14 +100,19 @@ export function createEditMode(
         // Taken once: the editor's cleanup reports "clean" after the Show has let go of its value.
         const edit = untrack(now);
         const line = openLine;
+        const lang = openLang;
+        const wrap = openWrap;
+        const seed = openSeed;
         return (
           <Loading fallback={<div class="vload" aria-busy="true" />}>
             <Editor
               entry={props.entry}
               dir={dirOf(props.entry.path)}
               maxBytes={edit.maxBytes}
-              wrap={props.entry.kind !== 'code'}
+              wrap={wrap}
               line={line}
+              lang={lang}
+              seed={seed}
               onSaved={(saved, text) => {
                 onText(text, saved);
                 edit.onSaved(saved);

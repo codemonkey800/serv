@@ -13,6 +13,7 @@ import { copyText } from '../../share';
 import { preloadedText } from '../../viewer/preload';
 import Fallback from '../fallback';
 import { createEditMode } from '../edit/mode';
+import { gutterWidth } from '../edit/sync';
 import { firstVisibleLine } from '../edit/topline';
 import type { ViewerProps } from '../types';
 import { clickRange, editorLine, parseLineHash, PLAIN_BYTES, PLAIN_LINES, splitLines, writeLineHash, type LineRange } from './lines';
@@ -195,7 +196,16 @@ export default function CodeViewer(props: ViewerProps) {
       saved = { src: props.src, size: e.size };
       setLoaded({ src: props.src, text, truncated: false });
     },
-    () => editorLine(lines(), firstVisibleLine(scrollEl, '.cl[data-line]')),
+    {
+      topLine: () => editorLine(lines(), firstVisibleLine(scrollEl, '.cl[data-line]')),
+      lang: () => (plain() ? null : lang()),
+      // The editor wraps like the viewer's switch; text files always wrap there, as before.
+      wrap: () => props.entry.kind !== 'code' || wrap(),
+      seed: () => {
+        const h = html();
+        return h && h.text === current()?.text ? h : null;
+      },
+    },
   );
 
   const current = () => {
@@ -328,7 +338,7 @@ export default function CodeViewer(props: ViewerProps) {
     toast((await copyText(location.href)) ? 'Copied the link' : "Couldn't copy");
   };
 
-  const gutter = () => `max(64px, calc(${String(Math.max(1, lines().length)).length}ch + 28px))`;
+  const gutter = () => gutterWidth(lines().length);
   const meta = () => {
     const n = lines().length;
     return `${n.toLocaleString()} ${n === 1 ? 'line' : 'lines'} · ${formatSize(props.entry.size)}`;

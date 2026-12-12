@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@solidjs/testing-library';
+import { cleanup, fireEvent, render, screen } from '@solidjs/testing-library';
 import { Show } from '@solidjs/web';
 import { createSignal, flush } from 'solid-js';
 import { press } from '../../browser/testutil';
@@ -9,7 +9,7 @@ import { clearPreloads } from '../../viewer/preload';
 import type { EditProps, ViewerProps } from '../types';
 import { ToastHost } from '../../lib/toast';
 import CodeViewer, { MAX_BYTES, WRAP_KEY } from '.';
-import { clickRange, editorLine, lineHash, parseLineHash, splitLines } from './lines';
+import { clickRange, editorLine, lineHash, parseLineHash, PLAIN_LINES, splitLines } from './lines';
 
 const hl = vi.hoisted(() => ({ calls: [] as { lang: string | null; theme: string }[] }));
 vi.mock('../../lib/highlight', async (orig) => {
@@ -440,6 +440,52 @@ describe('edit mode', () => {
       press('e');
       await settle();
       expect(field.selectionStart).toBe(3);
+    });
+  });
+
+  describe('hands the editor its language, wrap and highlighted lines', () => {
+    const edit = async (e: Entry, body: string) => {
+      disk(body);
+      render(() => <CodeViewer {...props(e, editProps({ maxBytes: 1 << 20 }))} />);
+      await settle();
+      fireEvent.click(document.querySelector('[data-action="edit"]')!);
+      const field = (await vi.waitFor(() => screen.getByLabelText(`Edit ${e.name}`))) as HTMLTextAreaElement;
+      await settle();
+      return field;
+    };
+
+    it('draws the backdrop for a highlighted code file', async () => {
+      const e = entry('a.rs', 'code', 9);
+      await edit(e, 'fn a() {}\n');
+      expect(document.querySelector('[data-editor] .hl')).not.toBeNull();
+      expect(document.querySelector('[data-editor] .pane')).toHaveClass('over');
+    });
+
+    it('keeps a text file as the bare field', async () => {
+      const e = entry('a.txt', 'text', 6);
+      await edit(e, 'hello\n');
+      expect(document.querySelector('[data-editor] .hl')).toBeNull();
+      expect(document.querySelector('[data-editor] .pane')).not.toHaveClass('over');
+    });
+
+    it('keeps a file over the line limit as the bare field', async () => {
+      const body = 'x\n'.repeat(PLAIN_LINES + 1);
+      const e = entry('big.rs', 'code', body.length);
+      await edit(e, body);
+      expect(document.querySelector('[data-editor] .hl')).toBeNull();
+    });
+
+    it('follows the Wrap switch for code and always wraps text', async () => {
+      localStorage.setItem(WRAP_KEY, '1');
+      const a = await edit(entry('a.rs', 'code', 2), 'x\n');
+      expect(a.getAttribute('wrap')).toBe('soft');
+      cleanup();
+      localStorage.setItem(WRAP_KEY, '0');
+      const b = await edit(entry('a.rs', 'code', 2), 'x\n');
+      expect(b.getAttribute('wrap')).toBe('off');
+      cleanup();
+      const t = await edit(entry('a.txt', 'text', 2), 'x\n');
+      expect(t.getAttribute('wrap')).toBe('soft');
     });
   });
 
