@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   downloadUrl,
+  editFile,
   fetchList,
   fileHash,
   mkdir,
   move,
+  readForEdit,
   remove,
   rename,
   search,
@@ -297,5 +299,123 @@ describe('under a path prefix', () => {
     const f = stubFetch(new Response('ab'.repeat(32)));
     await fileHash('/a b/c.iso');
     expect(lastUrl(f)).toBe('/files/a%20b/c.iso?hash');
+  });
+});
+
+describe('readForEdit', () => {
+  const stream = (chunks: string[]) => {
+    const enc = new TextEncoder();
+    return new ReadableStream<Uint8Array>({
+      start(c) {
+        for (const x of chunks) c.enqueue(enc.encode(x));
+        c.close();
+      },
+    });
+  };
+
+  it('fetches the raw URL fresh, with the UI header, and returns bytes and ETag', async () => {
+    const f = stubFetch(() => new Response(stream(['he', 'llo']), { headers: { ETag: '"abc"' } }));
+    setPrefixForTest('');
+    const r = await readForEdit('/a b/x#.txt', 100);
+    expect(lastUrl(f)).toBe('/a%20b/x%23.txt');
+    expect(lastInit(f).cache).toBe('reload');
+    expect((lastInit(f).headers as Record<string, string>)['X-Serv-UI']).toBe('1');
+    expect(new TextDecoder().decode(r.bytes)).toBe('hello');
+    expect(r.etag).toBe('"abc"');
+    expect(r.tooBig).toBe(false);
+  });
+
+  it('answers a null ETag when the header is absent', async () => {
+    stubFetch(() => new Response('x'));
+    expect((await readForEdit('/a.txt', 10)).etag).toBeNull();
+  });
+
+  it('stops and cancels the stream past max', async () => {
+    const cancel = vi.fn();
+    const body = new ReadableStream<Uint8Array>({
+      pull(c) {
+        c.enqueue(new Uint8Array(4));
+      },
+      cancel,
+    });
+    stubFetch(() => new Response(body, { headers: { ETag: '"e"' } }));
+    const r = await readForEdit('/big.txt', 10);
+    expect(r.tooBig).toBe(true);
+    expect(r.bytes.length).toBe(0);
+    expect(r.etag).toBe('"e"');
+    expect(cancel).toHaveBeenCalled();
+  });
+
+  it('reads a body of exactly max bytes', async () => {
+    stubFetch(() => new Response(stream(['12345'])));
+    const r = await readForEdit('/a.txt', 5);
+    expect(r.tooBig).toBe(false);
+    expect(r.bytes.length).toBe(5);
+  });
+
+  it('refuses early on a Content-Length over max', async () => {
+    stubFetch(() => new Response('x', { headers: { 'Content-Length': '999' } }));
+    expect((await readForEdit('/a.txt', 10)).tooBig).toBe(true);
+  });
+
+  it('passes the signal and maps errors', async () => {
+    const f = stubFetch(json({ error: 'not_found', message: 'gone' }, 404));
+    const ac = new AbortController();
+    const err = await readForEdit('/a.txt', 10, ac.signal).catch((e) => e);
+    expect(lastInit(f).signal).toBe(ac.signal);
+    expect(err).toBeInstanceOf(ApiError);
+    expect(err.status).toBe(404);
+  });
+});
+
+describe('editFile', () => {
+  const entry = { name: 'a.txt', path: '/d/a.txt' };
+  const ok = () => new Response(JSON.stringify(entry), { headers: { 'Content-Type': 'application/json', ETag: '"new"' } });
+  const hdr = (f: ReturnType<typeof stubFetch>) => lastInit(f).headers as Record<string, string>;
+
+  it('PUTs the text to fs/edit with the write and UI headers', async () => {
+    const f = stubFetch(ok);
+    setPrefixForTest('');
+    const ac = new AbortController();
+    const r = await editFile('/d/ e/', 'a b.txt', 'hello', { onConflict: 'overwrite' }, ac.signal);
+    expect(lastUrl(f)).toBe('/__serv/api/fs/edit?path=/d/%20e/&name=a%20b.txt&onConflict=overwrite');
+    expect(lastInit(f).method).toBe('PUT');
+    expect(lastInit(f).body).toBe('hello');
+    expect(lastInit(f).signal).toBe(ac.signal);
+    expect(hdr(f)['X-Serv-Write']).toBe('1');
+    expect(hdr(f)['X-Serv-UI']).toBe('1');
+    expect(hdr(f)['Content-Type']).toBe('text/plain;charset=utf-8');
+    expect(hdr(f)['If-Match']).toBeUndefined();
+    expect(r).toEqual({ entry, etag: '"new"' });
+  });
+
+  it('defaults onConflict to fail and sends If-Match when given', async () => {
+    const f = stubFetch(ok);
+    await editFile('/', 'n.txt', '');
+    expect(lastUrl(f)).toBe('/__serv/api/fs/edit?path=/&name=n.txt&onConflict=fail');
+    await editFile('/', 'n.txt', 'x', { onConflict: 'overwrite', ifMatch: '"v1"' });
+    expect(hdr(f)['If-Match']).toBe('"v1"');
+  });
+
+  it('takes a Blob and answers a null ETag when absent', async () => {
+    const f = stubFetch(() => json(entry));
+    const blob = new Blob(['x']);
+    expect((await editFile('/', 'n.txt', blob)).etag).toBeNull();
+    expect(lastInit(f).body).toBe(blob);
+  });
+
+  it('turns a 412 into a conflict ApiError with status 412', async () => {
+    stubFetch(json({ error: 'conflict', message: 'precondition failed' }, 412));
+    const err = await editFile('/', 'a.txt', 'x', { onConflict: 'overwrite', ifMatch: '"old"' }).catch((e) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect(err.status).toBe(412);
+    expect(err.code).toBe('conflict');
+  });
+
+  it('turns a taken name into a 409 ApiError', async () => {
+    stubFetch(json({ error: 'conflict', message: 'exists' }, 409));
+    const err = await editFile('/', 'a.txt', 'x').catch((e) => e);
+    expect(err.status).toBe(409);
+    expect(err.code).toBe('conflict');
   });
 });

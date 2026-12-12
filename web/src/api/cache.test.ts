@@ -92,6 +92,7 @@ describe('info()', () => {
     ffmpeg: false,
     lanUrls: [],
     maxUpload: null,
+    maxEdit: 1048576,
     file: null,
   };
   beforeEach(() => resetInfo());

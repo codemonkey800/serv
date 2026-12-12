@@ -25,6 +25,7 @@ export const INFO: Info = {
   ffmpeg: true,
   lanUrls: [],
   maxUpload: null,
+  maxEdit: 1048576,
   file: null,
 };
 
