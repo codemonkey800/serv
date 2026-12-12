@@ -1809,6 +1809,7 @@ async fn limited(dirs: &[&str], everywhere: &[Op], rules: &[(Op, &str)]) -> Test
                 Op::Mkdir => c.allow_mkdir = true,
                 Op::Rename => c.allow_rename = true,
                 Op::Delete => c.allow_delete = true,
+                Op::Edit => c.allow_edit = true,
                 Op::Read => {}
             }
         }

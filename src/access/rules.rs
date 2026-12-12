@@ -1,8 +1,8 @@
 //! The config file's `[[access]]` rules, as written.
 //!
 //! A rule is a `path` and an `allow` table that maps `anyone`, `users` or a username to a grant.
-//! A grant is one word or a list of words: `read`, `upload`, `mkdir`, `rename`, `delete`,
-//! `write` (the four write operations) or `all`. [`FileRule`] only reads the file. `Config`
+//! A grant is one word or a list of words: `read`, `upload`, `mkdir`, `rename`, `delete`, `edit`,
+//! `write` (the five write operations) or `all`. [`FileRule`] only reads the file. `Config`
 //! checks the folders and the names on disk and builds an [`Access`](super::Access) from them.
 
 use std::collections::BTreeMap;
@@ -14,7 +14,7 @@ use serde::{Deserialize, Deserializer};
 use super::{Grants, Op, Ops};
 
 /// The words a grant may use, for the error that lists them.
-const WORDS: &str = "read, upload, mkdir, rename, delete, write, all";
+const WORDS: &str = "read, upload, mkdir, rename, delete, edit, write, all";
 
 /// One `[[access]]` entry. Both keys are required and nothing else is allowed, so a top-level
 /// key written after an `[[access]]` header (which TOML reads as part of that rule) is an error.
@@ -68,6 +68,7 @@ fn word_ops(word: &str) -> Option<Ops> {
         "mkdir" => Ops::of(Op::Mkdir),
         "rename" => Ops::of(Op::Rename),
         "delete" => Ops::of(Op::Delete),
+        "edit" => Ops::of(Op::Edit),
         "write" => Ops::WRITE,
         "all" => Ops::ALL,
         _ => return None,
@@ -144,10 +145,10 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_word_lists_the_seven() {
-        let e = parse("path = \"/\"\nallow = { alice = \"edit\" }").unwrap_err();
+    fn an_unknown_word_lists_the_eight() {
+        let e = parse("path = \"/\"\nallow = { alice = \"move\" }").unwrap_err();
         let m = e.message();
-        assert!(m.contains("\"edit\""), "{m}");
+        assert!(m.contains("\"move\""), "{m}");
         assert!(m.contains(WORDS), "{m}");
         let e = parse("path = \"/\"\nallow = { alice = [\"read\", \"Read\"] }").unwrap_err();
         assert!(e.message().contains(WORDS), "{}", e.message());

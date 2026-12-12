@@ -2371,19 +2371,21 @@ mod allow_switches {
     use super::*;
     use serv::access::{Caller, Op, Ops};
 
-    const FLAGS: [(&str, &str); 4] = [
+    const FLAGS: [(&str, &str); 5] = [
         ("--allow-upload", "SERV_ALLOW_UPLOAD"),
         ("--allow-mkdir", "SERV_ALLOW_MKDIR"),
         ("--allow-rename", "SERV_ALLOW_RENAME"),
         ("--allow-delete", "SERV_ALLOW_DELETE"),
+        ("--allow-edit", "SERV_ALLOW_EDIT"),
     ];
 
-    fn fields(c: &Config) -> [bool; 4] {
+    fn fields(c: &Config) -> [bool; 5] {
         [
             c.allow_upload,
             c.allow_mkdir,
             c.allow_rename,
             c.allow_delete,
+            c.allow_edit,
         ]
     }
 
@@ -2394,7 +2396,7 @@ mod allow_switches {
     #[test]
     fn defaults_are_off() {
         let c = parse(&[]);
-        assert_eq!(fields(&c), [false; 4]);
+        assert_eq!(fields(&c), [false; 5]);
         assert!(c.write_ops().is_empty());
     }
 
@@ -2402,7 +2404,7 @@ mod allow_switches {
     fn each_flag_sets_only_its_field() {
         for (i, (flag, _)) in FLAGS.iter().enumerate() {
             let c = parse(&[flag]);
-            let mut want = [false; 4];
+            let mut want = [false; 5];
             want[i] = true;
             assert_eq!(fields(&c), want, "{flag}");
             assert!(!c.write, "{flag}");
@@ -2410,9 +2412,9 @@ mod allow_switches {
     }
 
     #[test]
-    fn write_leaves_the_fields_false_but_means_all_four() {
+    fn write_leaves_the_fields_false_but_means_all_five() {
         let c = parse(&["--write"]);
-        assert_eq!(fields(&c), [false; 4]);
+        assert_eq!(fields(&c), [false; 5]);
         assert_eq!(c.write_ops(), Ops::WRITE);
     }
 
@@ -2423,6 +2425,7 @@ mod allow_switches {
         assert_eq!(ops_of(&["--allow-mkdir"]), Ops::NONE.with(Op::Mkdir));
         assert_eq!(ops_of(&["--allow-rename"]), Ops::NONE.with(Op::Rename));
         assert_eq!(ops_of(&["--allow-delete"]), Ops::NONE.with(Op::Delete));
+        assert_eq!(ops_of(&["--allow-edit"]), Ops::NONE.with(Op::Edit));
         assert_eq!(
             ops_of(&["--allow-upload", "--allow-delete"]),
             Ops::NONE.with(Op::Upload).with(Op::Delete)
@@ -2433,7 +2436,8 @@ mod allow_switches {
                 "--allow-upload",
                 "--allow-mkdir",
                 "--allow-rename",
-                "--allow-delete"
+                "--allow-delete",
+                "--allow-edit"
             ]),
             Ops::WRITE
         );
@@ -2443,11 +2447,11 @@ mod allow_switches {
     fn env_vars_turn_a_switch_on_or_leave_it_off() {
         for (i, (_, var)) in FLAGS.iter().enumerate() {
             let on = try_parse_env(&[], &[(var, "true")]).unwrap();
-            let mut want = [false; 4];
+            let mut want = [false; 5];
             want[i] = true;
             assert_eq!(fields(&on), want, "{var}=true");
             let off = try_parse_env(&[], &[(var, "false")]).unwrap();
-            assert_eq!(fields(&off), [false; 4], "{var}=false");
+            assert_eq!(fields(&off), [false; 5], "{var}=false");
         }
     }
 
@@ -2455,7 +2459,7 @@ mod allow_switches {
     fn a_value_with_equals_is_a_folder() {
         let c = parse(&["--allow-upload=inbox"]);
         assert_eq!(c.root, default_root_in(std::path::Path::new(".")));
-        assert_eq!(fields(&c), [false; 4]);
+        assert_eq!(fields(&c), [false; 5]);
         assert_eq!(c.allow_dirs, vec![(Op::Upload, "inbox".to_string())]);
         assert!(c.write_ops().is_empty());
     }
@@ -2466,17 +2470,17 @@ mod allow_switches {
             let op = Op::WRITE[i];
             let c = parse(&[&format!("{flag}=inbox")]);
             assert_eq!(c.allow_dirs, vec![(op, "inbox".to_string())], "{flag}");
-            assert_eq!(fields(&c), [false; 4], "{flag}");
+            assert_eq!(fields(&c), [false; 5], "{flag}");
             let c = try_parse_env(&[], &[(var, "inbox")]).unwrap();
             assert_eq!(c.allow_dirs, vec![(op, "inbox".to_string())], "{var}");
-            assert_eq!(fields(&c), [false; 4], "{var}");
+            assert_eq!(fields(&c), [false; 5], "{var}");
         }
     }
 
     #[test]
     fn boolean_words_are_the_bare_flag_or_off() {
         for (i, (flag, _)) in FLAGS.iter().enumerate() {
-            let mut want = [false; 4];
+            let mut want = [false; 5];
             want[i] = true;
             for word in ["true", "1", "yes"] {
                 let c = parse(&[&format!("{flag}={word}")]);
@@ -2484,7 +2488,7 @@ mod allow_switches {
                 assert!(c.allow_dirs.is_empty(), "{flag}={word}");
             }
             let c = parse(&[&format!("{flag}=false")]);
-            assert_eq!(fields(&c), [false; 4]);
+            assert_eq!(fields(&c), [false; 5]);
             assert!(c.allow_dirs.is_empty());
         }
     }
@@ -2566,6 +2570,18 @@ mod allow_switches {
             Ops::READ.with(Op::Upload)
         );
         assert_eq!(folder_ops(&a, &anon, "trash"), Ops::READ);
+    }
+
+    #[test]
+    fn allow_edit_with_a_folder_builds_its_own_rule() {
+        let root = site();
+        let anon = Caller::Anonymous;
+        let c = with_root(&root, &["--allow-edit=inbox"]);
+        c.validate().unwrap();
+        let a = c.access().unwrap();
+        assert_eq!(folder_ops(&a, &anon, ""), Ops::READ);
+        assert_eq!(folder_ops(&a, &anon, "inbox"), Ops::READ.with(Op::Edit));
+        assert_eq!(c.write_ops(), Ops::NONE);
     }
 
     #[test]

@@ -133,10 +133,22 @@ fn render_names_the_write_operations_that_are_on() {
 
     c.allow_rename = true;
     assert!(
-        banner(&c).contains("Write mode is ON: visitors can upload, rename and delete files.\n"),
+        banner(&c).contains("visitors can upload, create folders, rename and delete.\n"),
         "{}",
         banner(&c)
     );
+
+    c.allow_edit = true;
+    assert!(
+        banner(&c)
+            .contains("Write mode is ON: visitors can upload, edit, rename and delete files.\n"),
+        "{}",
+        banner(&c)
+    );
+
+    let mut only_edit = cfg();
+    only_edit.allow_edit = true;
+    assert!(banner(&only_edit).contains("visitors can edit files.\n"));
 
     let mut only_rename = cfg();
     only_rename.allow_rename = true;

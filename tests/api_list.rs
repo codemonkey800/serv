@@ -659,7 +659,7 @@ async fn listing_can_follows_the_switches() {
     let (_, body) = list(&srv, "").await;
     assert_eq!(
         body["can"],
-        serde_json::json!(["read", "upload", "mkdir", "rename", "delete"])
+        serde_json::json!(["read", "upload", "mkdir", "rename", "delete", "edit"])
     );
     assert_eq!(body["writable"], true);
 }
@@ -691,7 +691,7 @@ async fn info_can_and_writable_follow_the_switches() {
     let body = info(&srv).await;
     assert_eq!(
         body["can"],
-        serde_json::json!(["read", "upload", "mkdir", "rename", "delete"])
+        serde_json::json!(["read", "upload", "mkdir", "rename", "delete", "edit"])
     );
     assert_eq!(body["writable"], true);
 }
@@ -856,7 +856,7 @@ async fn listing_can_is_read_only_in_an_external_folder() {
     let (_, body) = list(&srv, "").await;
     assert_eq!(
         body["can"],
-        serde_json::json!(["read", "upload", "mkdir", "rename", "delete"])
+        serde_json::json!(["read", "upload", "mkdir", "rename", "delete", "edit"])
     );
     let (status, body) = list(&srv, "?path=/outdir/").await;
     assert_eq!(status, 200);
