@@ -8,14 +8,43 @@ docs/demo/fixture.sh                 # demo folder in /tmp/serv-demo (Pictures/,
 docs/demo/capture.sh                 # banner, QR and 2x UI states -> video/assets/capture/
 cd docs/demo/video
 npx hyperframes preview              # optional: scrub and edit in the browser
-npx hyperframes render --quality looks -o renders/demo.mp4
-ffmpeg -i renders/demo.mp4 -vf "fps=24,scale=1280:-1:flags=lanczos" \
-  -c:v libwebp_anim -lossless 0 -q:v 80 -compression_level 6 -loop 0 ../../images/demo.webp
+./encode.sh                          # -> ../../images/demo.webp, then checks it for ghosting
 ```
 
 - `fixture.sh` needs ffmpeg and playwright-cli (for the PDF). Its output is seeded, so reruns match.
-- `capture.sh` needs playwright-cli, and bwrap so the banner reads `/home/you/Pictures`. `playwright.json` sets the viewport (1120x630 at 2x), the dark theme and reduced motion.
+- `capture.sh` needs playwright-cli, and bwrap so the banner reads `/home/you/Pictures`. `playwright.json` sets the viewport (1120x630 at 2x), the dark theme and reduced motion. `S=name` sets the playwright-cli session name (default `serv-demo-capture`).
 - `video/` holds one scene per file in `compositions/`: `terminal.html`, `browser.html` and `keys.html`. The key-cap times in `keys.html` line up with the cuts in `browser.html`.
+- `encode.sh` uses the shared encoder (see [Encoding](#encoding)) at quality 81 with a keyframe every 4-6 frames, then runs `check-webp.sh` and exits non-zero if a gate fails. It writes 2.96 MB, under the 3 MB budget. `OUT=file` writes somewhere else and `FRAMES=dir` keeps the rendered frames.
+- **Why not the edit clip's settings?** Quality 88 with 4-7 is about 3.6 MB here, over budget, and it still fails the check. Quality 81 with 4-6 is the highest quality that passes every gate and fits. Wider keyframe spacing (4-7, 5-7) let the ghost of a window persist into the holds that follow it.
+- **One exit is a cut.** The browser folds back toward the terminal's URL, still opaque, and `browser.html` hides it at 8.8 s (11.1 s in the film), about two thirds through the fold. Fading it out, or cutting after the fold ended, left a faint copy of the window on the dark ground. The terminal and the key caps still fade out; the check passes with them. If a retake fails the check, cut those next.
+
+## Encoding
+
+Every clip made with `docs/demo/encode.sh` (the hero and the edit clip) is encoded the same way. The phone and resume clips still use ffmpeg, as described below, and were not re-encoded.
+
+```sh
+docs/demo/encode.sh PROJECT OUT.webp [QUALITY KMIN KMAX]   # defaults: 88 4 7
+FRAMES=/tmp/frames docs/demo/encode.sh docs/demo/video /tmp/a.webp 84 4 7   # keeps the frames
+docs/demo/check-webp.sh /tmp/frames /tmp/a.webp
+```
+
+- `encode.sh` renders the project as a lossless 24 fps PNG sequence, scales it to 1280 wide with lanczos and pipes the pixels into `webpanim.c`, which encodes with libwebp's `WebPAnimEncoder`. It needs a C compiler, libwebp (with `libwebpmux`) and ffmpeg. `HF=...` overrides the pinned HyperFrames command.
+- A PNG source is lossless, so frames the film holds are identical and the encoder merges them. An H.264 render adds noise that stops that and costs bytes in every frame.
+- **Keyframes.** Between keyframes, the encoder keeps the previous picture wherever a pixel is within a tolerance of the new one, and the tolerance grows as quality drops. Faint residue of a moved or faded element can stay on the dark ground until the next keyframe. `KMIN KMAX` forces one every `KMIN` to `KMAX` frames (libwebp needs `KMAX > KMIN` and `KMIN >= KMAX / 2 + 1`). Closer keyframes clear residue sooner and cost bytes. Residue left by the last moving frame before a hold stays for the whole hold, so the frame that ends a fade matters most.
+- **Why not ffmpeg's `libwebp_anim`?** It can't set the keyframe interval or mixed lossy/lossless frames, and it never inserts a keyframe after frame 0, so residue lasts until the loop restarts. On the hero at `-q:v 80` it leaves a faint copy of earlier frames on the dark ground. That is the ghosting [#98](https://github.com/codemonkey800/serv/issues/98) fixed.
+- **`check-webp.sh FRAMES_DIR CLIP.webp`** decodes the clip with libwebp's `WebPAnimDecoder` and diffs it against the frames it was encoded from (`encode.sh --rgba` supplies them, so the source is the encoder's exact input). It looks only at flat dark areas, so lossy ringing around text doesn't count. `TSV=file` saves one row per source frame and `DECODED=file` saves the decoded RGBA frames, for making diff images. It exits 1 when a gate fails:
+
+| Gate | Limit |
+|---|---|
+| Structure | canvas size, loop forever, duration = source frames at 24 fps |
+| Held frames, largest error | 9 or less |
+| Held frames, pixels over 3 | fewer than 500 in any one frame |
+| Loop seam (last frame vs frame 0), largest error | 5 or less |
+| Loop seam, pixels over 3 | fewer than 500 |
+| Moving frames, largest error | reported only, a warning over 8 |
+
+- **Where the limits come from.** Errors are out of 255, in the largest channel. The first limits tried were 4 and 4, but the edit clip, accepted as clean in [#96](https://github.com/codemonkey800/serv/pull/96), failed them, so the held-frame and seam limits are the edit clip's own numbers. The pixel counts are the strict part: the edit clip's worst held frame has 177 pixels over 3, and the ghosting this check exists to catch has tens of thousands. ffmpeg's `libwebp_anim` at q80 on the hero fails with a held-frame error of 21, 224,389 pixels over 3 and a seam of 10.
+- **Fixing a failure.** In this order: shorten holds (a new clip only), lower the quality (but not below the point where the check fails), widen the keyframe spacing, then turn the exit that causes the ghost into a one-frame cut. Fade nothing out to the dark ground. `TSV=file` shows which frames fail.
 
 ## Stills
 
@@ -80,5 +109,5 @@ npx hyperframes preview              # optional: scrub and edit in the browser
 
 - `capture.sh` runs serv with `--allow-edit` on a copy of the fixture's `Documents/`, takes one screenshot per state (hover, selection, each typed key, saved, conflict) and writes the pointer's click targets to `targets.json`. Between the two saves it changes `server.rs` on disk, which is what makes the second save conflict.
 - `compositions/editor.html` holds the captures, the camera and the pointer; `keys.html` holds the ⌘S and ⌫ key caps. Each cut lands on the click or key that causes it.
-- `encode.sh` renders a PNG sequence and encodes it with `webpanim.c` (libwebp, q88, a keyframe every 4-7 frames, mixed lossy/lossless), not with ffmpeg's `libwebp_anim`. ffmpeg's encoder can't set the keyframe interval, and its frames left faint copies of zoomed-in text on the dark editor after camera moves, even at `-q:v 100`.
+- `encode.sh` is a wrapper over the shared encoder (see [Encoding](#encoding)) at quality 88 with a keyframe every 4-7 frames, and copies frame 188 (7.8 s) to `edit.png`. `IMAGES=dir` writes there instead of `docs/images`, and `FRAMES=dir` keeps the frames.
 - The clip ends on the window, still opaque, shrinking away, and the loop cuts to frame 0, the empty ground. A fade to the ground left a faint copy of the window at the loop seam. Fade nothing out to the dark ground: cut instead.
