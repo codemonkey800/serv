@@ -15,9 +15,9 @@ Stop it with Ctrl-C. The container removes itself (`--rm`).
 | Tag | Moves to |
 | --- | --- |
 | `X.Y.Z` (`0.2.0`) | Never. Pin this one in production |
-| `X.Y` (`0.2`) | The newest patch release of that minor version |
-| `X` (`0`) | The newest release of that major version |
-| `latest` | The newest release |
+| `X.Y` (`0.2`) | The newest patch release of that minor version, when it is also the repository's latest release |
+| `X` (`0`) | The newest release of that major version, when it is also the repository's latest release |
+| `latest` | The newest release (never a pre-release) |
 
 - **Platforms.** `linux/amd64` and `linux/arm64`. Docker picks the one for your CPU.
 - **Pre-releases** (`0.2.0-rc.1`) get only their exact tag, and never move `X.Y`, `X` or `latest`. They are pushed by hand, so not every pre-release has an image.
@@ -333,7 +333,7 @@ With `--path-prefix` the upstream sees paths inside the prefix plus an `X-Forwar
 
 ## Health check
 
-The image checks that serv answers, every 30 seconds (every second for the first few seconds, so a new container is `healthy` in about a second):
+The image checks that serv answers, every 30 seconds (every second for the first few seconds, so a new container is `healthy` in about a second on Docker Engine 25 or newer; older engines ignore the fast interval and first probe after 30 seconds):
 
 ```sh
 wget -q -T 2 -O /dev/null "http://127.0.0.1:${SERV_PORT:-8080}/__serv/health"
