@@ -6,7 +6,7 @@ import { encodePath, servUrl } from '../api/client';
 import type { Entry, OnConflict } from '../api/types';
 import { formatSize } from '../lib/format';
 import type { PickedFile } from './drop';
-import { resumableSender } from './resumable';
+import { resumableSender, xhrWire } from './resumable';
 
 export type UploadStatus = 'waiting' | 'uploading' | 'done' | 'failed' | 'canceled' | 'skipped' | 'conflict';
 export type Resolution = 'overwrite' | 'skip' | 'keep';
@@ -116,6 +116,12 @@ export interface QueueOptions {
   onDone?: (item: UploadItem) => void;
   /** After each failure, with the message shown on the item. */
   onError?: (item: UploadItem) => void;
+  /**
+   * Frees the partial an item left on the server: called, best effort, when an item that is not
+   * in flight is skipped or canceled. Defaults to the resumable sender's `DELETE`, and to nothing
+   * with a custom `send`.
+   */
+  discard?: (target: { dir: string; name: string; token: string }) => void | Promise<void>;
 }
 
 export interface QueueStats {
@@ -155,6 +161,18 @@ export class UploadQueue {
     const [v, setV] = createSignal(0, { ownedWrite: true });
     this.version = v;
     this.setVersion = setV;
+  }
+
+  /** Asks the server to drop what an item that isn't in flight left behind. Never throws. */
+  private discard(item: UploadItem) {
+    if (item.attempts === 0) return;
+    const target = { dir: item.dir, name: item.name, token: item.token };
+    try {
+      const done = this.opts.discard ? this.opts.discard(target) : this.opts.send ? undefined : xhrWire.del(target);
+      void Promise.resolve(done).catch(() => undefined);
+    } catch {
+      // best effort: the server expires it anyway
+    }
   }
 
   private bump() {
@@ -307,6 +325,7 @@ export class UploadQueue {
   private apply(item: UploadItem, r: Resolution) {
     if (r === 'skip') {
       item.status = 'skipped';
+      this.discard(item);
       return;
     }
     item.onConflict = r === 'overwrite' ? 'overwrite' : 'rename';
@@ -328,7 +347,8 @@ export class UploadQueue {
 
   cancel(id: number) {
     const item = this.items.find((i) => i.id === id);
-    if (!item || !OPEN.has(item.status)) return;
+    // A failed item can be canceled too: it frees what it left on the server.
+    if (!item || !(OPEN.has(item.status) || item.status === 'failed')) return;
     item.status = 'canceled';
     item.loaded = 0;
     item.resuming = false;
@@ -336,6 +356,8 @@ export class UploadQueue {
     if (t) {
       this.transfers.delete(id);
       t.abort();
+    } else {
+      this.discard(item);
     }
     this.pump();
     this.bump();
@@ -344,9 +366,11 @@ export class UploadQueue {
   cancelAll() {
     for (const i of this.items) {
       if (!OPEN.has(i.status)) continue;
+      const inFlight = this.transfers.has(i.id);
       i.status = 'canceled';
       i.loaded = 0;
       i.resuming = false;
+      if (!inFlight) this.discard(i);
     }
     const ts = [...this.transfers.values()];
     this.transfers.clear();
@@ -369,6 +393,7 @@ export class UploadQueue {
 
   /** Drops every finished item. Open ones stay. */
   clear() {
+    for (const i of this.items) if (i.status === 'failed') this.discard(i);
     this.items = this.items.filter((i) => OPEN.has(i.status));
     this.bump();
   }

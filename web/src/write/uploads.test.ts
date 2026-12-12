@@ -179,6 +179,48 @@ describe('UploadQueue conflicts', () => {
     expect(q.items[0].status).toBe('done');
   });
 
+  it('Skip, and cancelling a failed item, free the partial on the server', async () => {
+    const discard = vi.fn();
+    const { send, calls } = manualSender();
+    const q = new UploadQueue({ send, discard });
+    q.add(pick('photo.jpg', 'b.txt'), '/d/');
+    calls[0].reply(409, { error: 'conflict', message: 'exists' });
+    calls[1].reply(500, { message: 'boom' });
+    await tick();
+    expect(discard).not.toHaveBeenCalled();
+    q.resolve(q.items[0].id, 'skip');
+    expect(discard).toHaveBeenCalledTimes(1);
+    expect(discard).toHaveBeenLastCalledWith({ dir: '/d/', name: 'photo.jpg', token: q.items[0].token });
+    expect(q.items[1].status).toBe('failed');
+    q.cancel(q.items[1].id);
+    expect(q.items[1].status).toBe('canceled');
+    expect(discard).toHaveBeenLastCalledWith({ dir: '/d/', name: 'b.txt', token: q.items[1].token });
+  });
+
+  it('cancelling an item in conflict, and a queue-wide cancel, free the partial too', async () => {
+    const discard = vi.fn();
+    const { send, calls } = manualSender();
+    const q = new UploadQueue({ send, discard });
+    q.add(pick('a', 'b'), '/d/');
+    calls[0].reply(409, { error: 'conflict', message: 'exists' });
+    await tick();
+    expect(q.items[0].status).toBe('conflict');
+    q.cancelAll();
+    // `a` waited on an answer; `b` was in flight, and the sender deletes its own partial.
+    expect(discard).toHaveBeenCalledTimes(1);
+    expect(discard.mock.calls[0][0]).toMatchObject({ name: 'a' });
+    expect(calls[1].aborted).toBe(true);
+  });
+
+  it('never frees anything for an item that never started', () => {
+    const discard = vi.fn();
+    const { send } = manualSender();
+    const q = new UploadQueue({ send, limit: 1, discard });
+    q.add(pick('a', 'b'), '/d/');
+    q.cancel(q.items[1].id);
+    expect(discard).not.toHaveBeenCalled();
+  });
+
   it('Skip drops the file', async () => {
     const { q, send } = await conflicted();
     q.resolve(q.items[0].id, 'skip');
