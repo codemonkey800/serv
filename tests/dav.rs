@@ -1,5 +1,5 @@
-//! `--webdav`: the read-only mount at `/dav/`: OPTIONS, PROPFIND, GET, HEAD and 405 for the
-//! rest.
+//! `--webdav`: the mount at `/dav/` for a reader: OPTIONS, PROPFIND, GET, HEAD and 405 for the
+//! rest. (Callers who may write are covered by the `dav_*` files.)
 
 mod common;
 
@@ -967,6 +967,155 @@ async fn propfind_lock_properties_are_empty() {
             assert_eq!((p.text.as_str(), p.children), ("", 0), "{name} {path}");
         }
     }
+}
+
+/// Alice may do everything, bob only read.
+async fn lock_server() -> TestServer {
+    spawn(|c| {
+        c.webdav = true;
+        c.auth = vec!["alice:pw-alice".into(), "bob:pw-bob".into()];
+        c.file_access = vec![serv::access::FileRule::new(
+            "/",
+            &[("anyone", "read"), ("alice", "all")],
+        )];
+    })
+    .await
+}
+
+async fn propfind_as(
+    srv: &TestServer,
+    user: &str,
+    path: &str,
+    depth: &str,
+) -> (String, Vec<Entry>) {
+    let body = r#"<D:propfind xmlns:D="DAV:"><D:prop><D:supportedlock/><D:lockdiscovery/></D:prop></D:propfind>"#;
+    let res = srv
+        .client
+        .request(method("PROPFIND"), srv.at(path))
+        .basic_auth(user, Some(format!("pw-{user}")))
+        .header("Depth", depth)
+        .body(body)
+        .send()
+        .await
+        .expect("PROPFIND");
+    assert_eq!(res.status().as_u16(), 207, "{user} {path}");
+    let text = res.text().await.unwrap();
+    let entries = parse_multistatus(&text);
+    (text, entries)
+}
+
+/// `(supportedlock entries, lockdiscovery entries)` of the response for `href`.
+fn lock_counts(entries: &[Entry], href: &str) -> (usize, usize) {
+    let e = entries
+        .iter()
+        .find(|e| e.href == href)
+        .unwrap_or_else(|| panic!("{href} in {entries:?}"));
+    (
+        e.dav("supportedlock").expect("supportedlock").children,
+        e.dav("lockdiscovery").expect("lockdiscovery").children,
+    )
+}
+
+async fn take_lock(srv: &TestServer, path: &str, depth: &str) -> String {
+    let body = r#"<D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>"#;
+    let res = srv
+        .client
+        .request(method("LOCK"), srv.at(path))
+        .basic_auth("alice", Some("pw-alice"))
+        .header("Depth", depth)
+        .body(body)
+        .send()
+        .await
+        .expect("LOCK");
+    assert!(res.status().is_success(), "LOCK {path}: {}", res.status());
+    let token = res.headers()["lock-token"].to_str().unwrap();
+    token.trim_matches(['<', '>']).to_owned()
+}
+
+#[tokio::test]
+async fn propfind_lock_properties_for_a_writer_and_a_reader() {
+    let srv = lock_server().await;
+    srv.write("dir/a.txt", b"a");
+    srv.write("dir/b.txt", b"b");
+    srv.write("deep/x.txt", b"x");
+    srv.write("shallow/y.txt", b"y");
+    srv.write("top.txt", b"t");
+
+    // Nothing is locked yet: the writer is told about the lock type, the reader isn't.
+    let (_, e) = propfind_as(&srv, "alice", "/dav/top.txt", "0").await;
+    assert_eq!(lock_counts(&e, "/dav/top.txt"), (1, 0));
+    let (_, e) = propfind_as(&srv, "bob", "/dav/top.txt", "0").await;
+    assert_eq!(lock_counts(&e, "/dav/top.txt"), (0, 0));
+
+    let own = take_lock(&srv, "/dav/dir/a.txt", "0").await;
+    let deep = take_lock(&srv, "/dav/deep/", "infinity").await;
+    let shallow = take_lock(&srv, "/dav/shallow/", "0").await;
+
+    // The file's own lock, at Depth 0 and as a child at Depth 1; its sibling has none.
+    let (body, e) = propfind_as(&srv, "alice", "/dav/dir/a.txt", "0").await;
+    assert_eq!(lock_counts(&e, "/dav/dir/a.txt"), (1, 1));
+    assert!(body.contains(&own), "{body}");
+    assert!(
+        body.contains("<D:exclusive/>") && body.contains("<D:write/>"),
+        "{body}"
+    );
+    let (_, e) = propfind_as(&srv, "alice", "/dav/dir/", "1").await;
+    assert_eq!(lock_counts(&e, "/dav/dir/"), (1, 0));
+    assert_eq!(lock_counts(&e, "/dav/dir/a.txt"), (1, 1));
+    assert_eq!(lock_counts(&e, "/dav/dir/b.txt"), (1, 0));
+
+    // A Depth: infinity lock is inherited by everything below it.
+    let (body, e) = propfind_as(&srv, "alice", "/dav/deep/x.txt", "0").await;
+    assert_eq!(lock_counts(&e, "/dav/deep/x.txt"), (1, 1));
+    assert!(body.contains(&deep), "{body}");
+    let (_, e) = propfind_as(&srv, "alice", "/dav/deep/", "1").await;
+    assert_eq!(lock_counts(&e, "/dav/deep/"), (1, 1));
+    assert_eq!(lock_counts(&e, "/dav/deep/x.txt"), (1, 1));
+
+    // A Depth: 0 lock on a folder covers the folder only.
+    let (body, e) = propfind_as(&srv, "alice", "/dav/shallow/", "1").await;
+    assert_eq!(lock_counts(&e, "/dav/shallow/"), (1, 1));
+    assert_eq!(lock_counts(&e, "/dav/shallow/y.txt"), (1, 0));
+    assert!(body.contains(&shallow), "{body}");
+    let (_, e) = propfind_as(&srv, "alice", "/dav/shallow/y.txt", "0").await;
+    assert_eq!(lock_counts(&e, "/dav/shallow/y.txt"), (1, 0));
+
+    // The mount root lists the folders' locks only on the folders.
+    let (_, e) = propfind_as(&srv, "alice", "/dav/", "1").await;
+    assert_eq!(lock_counts(&e, "/dav/"), (1, 0));
+    assert_eq!(lock_counts(&e, "/dav/deep/"), (1, 1));
+    assert_eq!(lock_counts(&e, "/dav/dir/"), (1, 0));
+
+    // The reader still can't lock anything, and sees what is held.
+    let (_, e) = propfind_as(&srv, "bob", "/dav/deep/", "1").await;
+    assert_eq!(lock_counts(&e, "/dav/deep/"), (0, 1));
+    assert_eq!(lock_counts(&e, "/dav/deep/x.txt"), (0, 1));
+    let (_, e) = propfind_as(&srv, "bob", "/dav/dir/", "1").await;
+    assert_eq!(lock_counts(&e, "/dav/dir/b.txt"), (0, 0));
+}
+
+#[tokio::test]
+async fn propfind_supportedlock_follows_the_folder_a_caller_can_write_in() {
+    let srv = spawn(|c| {
+        std::fs::create_dir_all(c.root.join("drop")).unwrap();
+        c.webdav = true;
+        c.auth = vec!["bob:pw-bob".into()];
+        c.file_access = vec![
+            serv::access::FileRule::new("/", &[("anyone", "read")]),
+            serv::access::FileRule::new("/drop", &[("anyone", "read"), ("bob", "upload")]),
+        ];
+    })
+    .await;
+    srv.write("drop/a.txt", b"a");
+    srv.write("other.txt", b"o");
+    let (_, e) = propfind_as(&srv, "bob", "/dav/", "1").await;
+    assert_eq!(lock_counts(&e, "/dav/"), (0, 0));
+    assert_eq!(lock_counts(&e, "/dav/other.txt"), (0, 0));
+    // The folder itself is lockable through its own rule, and so is what is in it.
+    assert_eq!(lock_counts(&e, "/dav/drop/"), (1, 0));
+    let (_, e) = propfind_as(&srv, "bob", "/dav/drop/", "1").await;
+    assert_eq!(lock_counts(&e, "/dav/drop/"), (1, 0));
+    assert_eq!(lock_counts(&e, "/dav/drop/a.txt"), (1, 0));
 }
 
 #[tokio::test]

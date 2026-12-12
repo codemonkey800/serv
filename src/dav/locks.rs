@@ -234,6 +234,18 @@ impl Locks {
         covering_in(&table, path)
     }
 
+    /// The live locks strictly below `path`, at any depth. One call gives a `PROPFIND` listing its
+    /// snapshot, so the walk never touches the table.
+    pub fn below(&self, path: &Path, now: Instant) -> Vec<Lock> {
+        let mut table = guard(&self.table);
+        prune(&mut table, now);
+        table
+            .iter()
+            .filter(|(k, _)| k.as_path() != path && k.starts_with(path))
+            .map(|(_, l)| l.clone())
+            .collect()
+    }
+
     /// Whether some live lock stands in the way of a verb of `scope` at `path`: a lock that
     /// the caller has not proven with its own token (D23: the token alone is not enough).
     pub fn blocked(
@@ -321,6 +333,21 @@ mod tests {
         now: Instant,
     ) -> Result<Lock, LockError> {
         l.lock(&p(path), deep, None, who, secs(60), now)
+    }
+
+    #[test]
+    fn below_lists_locks_under_a_path_but_not_the_path_itself() {
+        let l = Locks::new();
+        let now = Instant::now();
+        take(&l, "a", false, &user("amy"), now).unwrap();
+        take(&l, "a/b", false, &user("amy"), now).unwrap();
+        take(&l, "a/c/d", true, &user("amy"), now).unwrap();
+        take(&l, "x", false, &user("amy"), now).unwrap();
+        let mut below: Vec<_> = l.below(&p("a"), now).into_iter().map(|l| l.path).collect();
+        below.sort();
+        assert_eq!(below, vec![p("a/b"), p("a/c/d")]);
+        assert_eq!(l.below(&p(""), now).len(), 4);
+        assert!(l.below(&p("a"), now + secs(61)).is_empty());
     }
 
     #[test]
