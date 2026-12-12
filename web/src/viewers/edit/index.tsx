@@ -14,9 +14,9 @@ import { useShortcut } from '../../lib/keys';
 import { toast } from '../../lib/toast';
 import { Scrim } from '../../write/Dialogs';
 import { PLAIN_BYTES, PLAIN_LINES } from '../code/lines';
-import Backdrop from './backdrop';
+import Backdrop, { type BackdropApi } from './backdrop';
 import { placeCaret } from './place';
-import { gutterWidth, scrollbarWidth, syncScroll } from './sync';
+import { gutterWidth, scrollbarWidth } from './sync';
 import { createRehighlighter } from './tokens';
 import { byteLength, decode, encode, lineAt, lineStart, toLf, type Eol } from './text';
 import './edit.css';
@@ -79,19 +79,45 @@ export default function Editor(props: EditorProps) {
   const tooLarge = () => size() > props.maxBytes;
 
   const lines = createMemo(() => text().split('\n'));
-  // The highlighted layer is on only while the viewer highlights the file and the text is within its limits.
-  const over = createMemo(
-    () => phase().kind === 'ready' && !!props.lang && lines().length <= PLAIN_LINES && text().length <= PLAIN_BYTES,
+  // The highlighted layer follows the viewer's limits: it counts lines without the empty one after a final newline
+  // (the viewer's `splitLines` drops it) and bytes as UTF-8.
+  const withinLimits = createMemo(
+    () => lines().length - (text().endsWith('\n') ? 1 : 0) <= PLAIN_LINES && size() <= PLAIN_BYTES,
   );
+  // Whether the text can be highlighted at all. Not tied to the phase, so a Reload keeps the tokenizer.
+  const highlighted = createMemo(() => !!props.lang && withinLimits());
+  // The highlighted layer is on while the field is up and the text can be highlighted.
+  const over = createMemo(() => phase().kind === 'ready' && highlighted());
   const [html, setHtml] = createSignal<string[]>([], { ownedWrite: true });
-  let rows: HTMLElement | undefined;
+  let backdrop: BackdropApi | undefined;
   let pane: HTMLElement | undefined;
-  /** Moves the layer with the field and keeps its width equal to the field's text column. */
-  const sync = () => {
-    if (!field) return;
-    if (rows) syncScroll(field, rows);
-    pane?.style.setProperty('--sbw', `${scrollbarWidth(field)}px`);
+  /** Puts the layer where the field is. `measure` also re-reads the scrollbar width, which makes the layer's text column. */
+  const sync = (measure = false) => {
+    if (!field || !backdrop || !over()) return;
+    backdrop.sync(field, measure);
+    if (measure) pane?.style.setProperty('--sbw', `${scrollbarWidth(field)}px`);
   };
+  // Typing and recolouring do not move the layer, so they ask for one sync per frame instead of a forced layout each.
+  const frame: (fn: () => void) => number =
+    typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (fn) => window.setTimeout(fn, 16);
+  const unframe: (id: number) => void = typeof cancelAnimationFrame === 'function' ? cancelAnimationFrame : clearTimeout;
+  let queued = 0;
+  let queuedMeasure = false;
+  const syncSoon = (measure = false) => {
+    queuedMeasure ||= measure;
+    if (queued) return;
+    queued = frame(() => {
+      queued = 0;
+      const m = queuedMeasure;
+      queuedMeasure = false;
+      sync(m);
+    });
+  };
+  let ro: ResizeObserver | undefined;
+  onCleanup(() => {
+    ro?.disconnect();
+    if (queued) unframe(queued);
+  });
   const rehl = createRehighlighter({ onChange: (h) => setHtml(h) });
   onCleanup(() => rehl.dispose());
   let seed = untrack(() => props.seed) ?? null;
@@ -113,7 +139,7 @@ export default function Editor(props: EditorProps) {
   );
 
   createEffect(
-    () => ({ lang: over() ? (props.lang ?? null) : null, theme: resolvedTheme() }),
+    () => ({ lang: highlighted() ? (props.lang ?? null) : null, theme: resolvedTheme() }),
     ({ lang, theme }) => {
       if (!lang) {
         rehl.setTokenizer(null);
@@ -132,8 +158,8 @@ export default function Editor(props: EditorProps) {
     },
   );
 
-  // After each change of the layer's rows, the layer may have a new height: put it where the field is.
-  createEffect(html, () => queueMicrotask(sync));
+  // A new line count changes the layer's height and may add or remove the field's scrollbar. Colouring does not.
+  createEffect(() => html().length, () => syncSoon(true));
 
   const away = (why: string) => setPhase({ kind: 'away', why });
 
@@ -344,9 +370,11 @@ export default function Editor(props: EditorProps) {
                 <Show when={over()}>
                   <Backdrop
                     html={html()}
-                    ref={(el) => {
-                      rows = el;
-                      queueMicrotask(sync);
+                    text={lines()}
+                    wrap={props.wrap}
+                    ref={(api) => {
+                      backdrop = api;
+                      queueMicrotask(() => sync(true));
                     }}
                   />
                 </Show>
@@ -355,12 +383,13 @@ export default function Editor(props: EditorProps) {
                     field = el;
                     queueMicrotask(() => {
                       placeCaret(el, lineStart(el.value, openAt));
-                      sync();
+                      sync(true);
                     });
+                    // One observer at a time: a Reload makes a new field, and the old one's observer must not linger.
+                    ro?.disconnect();
                     if (typeof ResizeObserver !== 'undefined') {
-                      const ro = new ResizeObserver(sync);
+                      ro = new ResizeObserver(() => syncSoon(true));
                       ro.observe(el);
-                      onCleanup(() => ro.disconnect());
                     }
                   }}
                   class={'field' + (tooLarge() ? ' err' : '')}
@@ -372,9 +401,9 @@ export default function Editor(props: EditorProps) {
                   autocapitalize="off"
                   onInput={(e: InputEvent) => {
                     setText(toLf((e.currentTarget as HTMLTextAreaElement).value));
-                    sync();
+                    syncSoon();
                   }}
-                  onScroll={sync}
+                  onScroll={() => sync()}
                   onKeyDown={onFieldKeyDown}
                 />
               </div>
