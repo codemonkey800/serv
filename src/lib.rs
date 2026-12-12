@@ -48,6 +48,8 @@ pub fn app(state: AppState) -> Router {
 pub async fn run(mut config: Config) -> Result<()> {
     config.validate()?;
     config.check_random_route()?;
+    // A bad log file stops serv here, before it binds and prints the banner.
+    layers::log::probe(&config)?;
     if let Some(warning) = config.auth_file_warning() {
         // Not `tracing`: a log filter or `--silent` must not hide a security warning.
         eprintln!("serv: warning: {warning}");

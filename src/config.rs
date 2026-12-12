@@ -13,6 +13,7 @@ use crate::access::{
 use crate::bind::{self, BindAddr};
 use crate::cli::Cli;
 use crate::layers::headers::{self, ResponseHeaders};
+use crate::layers::log::LogFormat;
 use crate::names::{Excluded, NameFilter, Pattern};
 use crate::prefix::PathPrefix;
 use crate::safe_path::{Root, rule_folder};
@@ -77,11 +78,16 @@ pub struct Config {
     pub cache: Option<i64>,
     pub utc: bool,
     pub log_ip: bool,
+    /// Raw `--log-format` value. Use [`Config::log_format`].
+    pub log_format: Option<String>,
+    /// `--log-file`: the request log goes here instead of stdout.
+    pub log_file: Option<PathBuf>,
     pub proxy: Option<String>,
     /// `--path-prefix`: the URL prefix serv is mounted under; empty means none.
     pub path_prefix: PathPrefix,
     /// `--random-route`: [`run`](crate::run) adds a random segment under `path_prefix` at
-    /// startup. `serve` and `serve_all` serve `path_prefix` as it is.
+    /// startup. `serve` and `serve_all` serve `path_prefix` as it is. When it is true at serve
+    /// time, the last segment of `path_prefix` is the secret, and the request log masks it.
     pub random_route: bool,
     /// `--spa`: root-relative fallback file.
     pub spa: Option<String>,
@@ -266,6 +272,8 @@ impl Config {
             cache: cli.cache,
             utc: cli.utc,
             log_ip: cli.log_ip,
+            log_format: cli.log_format,
+            log_file: cli.log_file,
             proxy: cli.proxy,
             path_prefix: cli.path_prefix.unwrap_or_default(),
             random_route: cli.random_route,
@@ -333,6 +341,8 @@ impl Config {
             cache: None,
             utc: false,
             log_ip: false,
+            log_format: None,
+            log_file: None,
             proxy: None,
             path_prefix: PathPrefix::default(),
             random_route: false,
@@ -477,6 +487,8 @@ impl Config {
         self.names()?;
         self.check_title()?;
         self.headers()?;
+        self.log_format()?;
+        self.check_log_file()?;
         let open_addrs: Vec<String> = self
             .address
             .iter()
@@ -676,7 +688,7 @@ impl Config {
 
     /// What to call a setting in an error: its `flag`, or its key and the file when the config
     /// file gave it.
-    fn named(&self, id: &str, flag: &str) -> String {
+    pub(crate) fn named(&self, id: &str, flag: &str) -> String {
         if self.file_keys.contains(&id) {
             format!("`{}` in {}", id.replace('_', "-"), self.config_file_name())
         } else {
@@ -1020,9 +1032,78 @@ impl Config {
         Ok(ResponseHeaders::new(pairs))
     }
 
+    /// The `--log-format` value, parsed. Unset is the default format. Errors name where the value
+    /// came from.
+    pub fn log_format(&self) -> Result<LogFormat> {
+        let Some(raw) = &self.log_format else {
+            return Ok(LogFormat::Default);
+        };
+        let source = self.named("log_format", "--log-format (or SERV_LOG_FORMAT)");
+        LogFormat::parse(raw).map_err(|e| anyhow!("{source}: {e}"))
+    }
+
+    /// Refuses a log file inside the served folder: any visitor could download it and read every
+    /// client's address and username, and with `--live-reload` each line would trigger a reload
+    /// that writes another line. Paths are compared canonical. Nothing is created, so this is
+    /// safe to run twice. A log format of `off` never opens the file, so it is not checked.
+    fn check_log_file(&self) -> Result<()> {
+        let Some(file) = self.log_file.as_deref() else {
+            return Ok(());
+        };
+        if matches!(self.log_format()?, LogFormat::Off) {
+            return Ok(());
+        }
+        let Ok(root_abs) = self.root.canonicalize() else {
+            return Ok(());
+        };
+        let Some(real) = resolve_for_log(file) else {
+            return Ok(());
+        };
+        let served = if self.root.is_file() {
+            real == root_abs
+        } else {
+            real.starts_with(&root_abs)
+        };
+        if served {
+            let flag = self.named("log_file", "--log-file (or SERV_LOG_FILE)");
+            bail!(
+                "{flag} is {}, inside the served folder {}, so anyone who can read the folder \
+                 could download the log. Put the log file outside the folder",
+                real.display(),
+                root_abs.display()
+            );
+        }
+        Ok(())
+    }
+
     pub fn scheme(&self) -> &'static str {
         if self.tls { "https" } else { "http" }
     }
+}
+
+/// Where a log file is, canonical: the file itself when it exists, else its canonical parent
+/// plus the file name. A symlink that dangles is followed to where opening it would create the
+/// file (a chain of them too, up to a limit), so a link outside the served folder can't hide a
+/// target inside it. `None` when that can't be resolved (a later open reports it).
+fn resolve_for_log(file: &Path) -> Option<PathBuf> {
+    const MAX_LINKS: usize = 40;
+    let mut file = file.to_path_buf();
+    for _ in 0..MAX_LINKS {
+        if let Ok(real) = file.canonicalize() {
+            return Some(real);
+        }
+        let dir = file.parent().filter(|d| !d.as_os_str().is_empty());
+        let dir = dir.unwrap_or(Path::new("."));
+        let is_link = std::fs::symlink_metadata(&file).is_ok_and(|m| m.file_type().is_symlink());
+        if is_link {
+            // Opening creates the link's target, so that is the file to check.
+            let target = std::fs::read_link(&file).ok()?;
+            file = dir.join(target);
+            continue;
+        }
+        return Some(dir.canonicalize().ok()?.join(file.file_name()?));
+    }
+    None
 }
 
 /// Parses sizes like `500`, `500K`, `500M`, `2G`, `1T`, `1.5G`, `10MB`, `10MiB`.

@@ -9,6 +9,7 @@ use clap::error::ErrorKind;
 use serv::cli::Cli;
 use serv::config::Config;
 use serv::config_file::FLAG_KEYS;
+use serv::layers::log::LogFormat;
 use serv::sort::{SortKey, SortOrder};
 
 /// Clap reads SERV_* env vars, so every parse holds this lock and env changes happen under it.
@@ -134,6 +135,8 @@ fn every_key_works_under_its_kebab_case_name() {
         ("cache", "-1"),
         ("utc", "true"),
         ("log_ip", "true"),
+        ("log_format", "\"combined\""),
+        ("log_file", "\"access.log\""),
         ("proxy", "\"http://upstream.test\""),
         ("spa", "\"app.html\""),
         ("path_prefix", "\"/files\""),
@@ -195,6 +198,8 @@ fn every_key_works_under_its_kebab_case_name() {
     assert_eq!(c.open.as_deref(), Some("/docs"));
     assert_eq!(c.cache, Some(-1));
     assert!(c.utc && c.log_ip);
+    assert_eq!(c.log_format.as_deref(), Some("combined"));
+    assert_eq!(c.log_file, Some(d.join("access.log")));
     assert_eq!(c.proxy.as_deref(), Some("http://upstream.test"));
     assert_eq!(c.spa.as_deref(), Some("app.html"));
     assert_eq!(c.path_prefix.as_str(), "/files");
@@ -405,6 +410,42 @@ fn title_key_and_its_precedence() {
 }
 
 #[test]
+fn log_format_and_log_file_keys_and_their_precedence() {
+    let c = load_ok("log-format = \"json\"\n", &[], &[]);
+    assert_eq!(c.log_format().unwrap(), LogFormat::Json);
+    let c = load_ok("log-format = \"json\"\n", &["--log-format", "default"], &[]);
+    assert_eq!(c.log_format().unwrap(), LogFormat::Default);
+    let c = load_ok(
+        "log-format = \"json\"\n",
+        &[],
+        &[("SERV_LOG_FORMAT", "off")],
+    );
+    assert_eq!(c.log_format().unwrap(), LogFormat::Off);
+
+    // An empty value turns the log off, as the flag does.
+    let c = load_ok("log-format = \"\"\n", &[], &[]);
+    assert_eq!(c.log_format().unwrap(), LogFormat::Off);
+
+    // A bad template names the key and the file.
+    let c = load_ok("log-format = \"$nope\"\n", &[], &[]);
+    let e = c.log_format().unwrap_err().to_string();
+    assert!(e.contains("`log-format` in serv.toml"), "{e}");
+    assert!(e.contains("$nope"), "{e}");
+
+    // `log-file` is a file path: relative to the file's folder, never empty, beaten by the flag.
+    let (dir, res) = with_config("log-file = \"logs/a.log\"\n", &[], &[]);
+    assert_eq!(res.unwrap().log_file, Some(dir.path().join("logs/a.log")));
+    let c = load_ok("log-file = \"a.log\"\n", &["--log-file", "mine.log"], &[]);
+    assert_eq!(c.log_file, Some(PathBuf::from("mine.log")));
+    let (_dir, res) = with_config("log-file = \"\"\n", &[], &[]);
+    let msg = res.unwrap_err().to_string();
+    assert!(
+        msg.contains("serv.toml:1:") && msg.contains("can't be empty"),
+        "{msg}"
+    );
+}
+
+#[test]
 fn sort_and_order_keys_and_their_precedence() {
     let c = load_ok("sort = \"size\"\n", &[], &[]);
     assert_eq!((c.sort.key, c.sort.order), (SortKey::Size, SortOrder::Desc));
@@ -507,7 +548,7 @@ fn bad_file_errors_do_not_echo_a_password() {
 #[test]
 fn relative_paths_resolve_against_the_files_folder() {
     let (dir, res) = with_config(
-        "path = \"site\"\ncert = \"certs/c.pem\"\nkey = \"k.pem\"\n",
+        "path = \"site\"\ncert = \"certs/c.pem\"\nkey = \"k.pem\"\nlog-file = \"logs/a.log\"\n",
         &[],
         &[],
     );
@@ -515,6 +556,7 @@ fn relative_paths_resolve_against_the_files_folder() {
     assert_eq!(c.root, dir.path().join("site"));
     assert_eq!(c.cert, dir.path().join("certs/c.pem"));
     assert_eq!(c.key, dir.path().join("k.pem"));
+    assert_eq!(c.log_file, Some(dir.path().join("logs/a.log")));
 }
 
 #[test]

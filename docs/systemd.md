@@ -25,6 +25,8 @@ journalctl -u "serv@$(systemd-escape --path /srv/files).service"
 
 The startup banner is in the journal, with the URLs. The QR code only prints on a terminal, so it isn't there.
 
+The request log goes to the journal too. For structured entries set `SERV_LOG_FORMAT=json` (see [Change the flags](#change-the-flags) and [logging](logging.md)). To log to a file instead, set `SERV_LOG_FILE` to a path the unit may write, such as `/var/log/serv/access.log` with `LogsDirectory=serv` or a `ReadWritePaths=` line. The file can't be inside the served folder.
+
 `systemd-escape` turns a path into an instance name. Quote the unit name in the shell, because escaped names hold backslashes and spaces.
 
 | Folder | Unit name |

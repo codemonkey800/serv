@@ -4,11 +4,18 @@
 //! The prefix is stripped before auth, so a request outside it gets its 404 without being
 //! asked for credentials, and everything inside it sees unprefixed paths.
 //!
-//! The request log writes its line when serv answers, with the signed-in user's name when
+//! The request log ([`log`]) writes one line per request, with the signed-in user's name when
 //! there is one. The log layer is outside the auth layer, so it puts a [`CallerSlot`] in the
 //! request extensions and the auth layer fills it on a good login. The line is written from
 //! a drop guard that reads the slot, so a request dropped before serv answers (stalled proxy,
 //! slow handler, panic) still names its user.
+//!
+//! Lines go to stdout, or to `--log-file` instead (append only, no colour). `--silent` silences
+//! the terminal only: a log file is still written. The `default` format is written when serv
+//! answers, as it always was. Every other format is written when the response body ends (or the
+//! client goes away), because the status, size and time are only known then; a request that
+//! ends before serv answers is logged as status 499. The `--random-route` secret is masked as
+//! `***` in every format, and `Authorization` is never read.
 //!
 //! The auth layer is the gate, always installed. It puts the [`Caller`] in the request
 //! extensions (and in the response's). With no users defined it ignores `Authorization` and
@@ -28,19 +35,19 @@
 //! the prefix layer's 404 and 301 carry the custom headers too. It isn't installed without them.
 
 pub mod headers;
+pub mod log;
 
-use std::io::Write;
-use std::net::SocketAddr;
+pub use log::{format_local, format_utc, log_line};
+
 use std::sync::{Arc, OnceLock};
 
 use axum::Router;
-use axum::extract::{ConnectInfo, Request};
+use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderName, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use base64::Engine;
-use chrono::{DateTime, Local, TimeZone, Utc};
 use tower::{Layer, ServiceExt};
 use tower_http::compression::CompressionLayer;
 use tower_http::compression::predicate::{NotForContentType, Predicate, SizeAbove};
@@ -48,7 +55,6 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use crate::access::{Caller, Users};
 use crate::api::authz::{self, Asker};
-use crate::config::Config;
 use crate::state::AppState;
 
 /// Where the auth layer reports the signed-in [`Caller`] to the log layer outside it.
@@ -173,43 +179,7 @@ pub fn apply(router: Router, s: &AppState) -> Router {
 
     router = crate::prefix::mount(router, &config.path_prefix);
 
-    if !config.silent {
-        let log = Arc::new(LogOpts::from_config(config));
-        router = router.layer(middleware::from_fn(move |mut req: Request, next: Next| {
-            let log = log.clone();
-            async move {
-                let ip = req
-                    .extensions()
-                    .get::<ConnectInfo<SocketAddr>>()
-                    .map(|ConnectInfo(addr)| addr.ip());
-                // The line is written when this guard drops, after serv answers, or when the
-                // request is dropped before that (client gone, handler panic).
-                let caller = CallerSlot::default();
-                req.extensions_mut().insert(caller.clone());
-                let entry = LogEntry {
-                    date: log.date(),
-                    ip: log.log_ip.then_some(ip).flatten(),
-                    caller,
-                    method: req.method().clone(),
-                    path: req
-                        .uri()
-                        .path_and_query()
-                        .map(|p| p.as_str())
-                        .unwrap_or("/")
-                        .to_owned(),
-                    user_agent: req
-                        .headers()
-                        .get(header::USER_AGENT)
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("")
-                        .to_owned(),
-                };
-                let res = next.run(req).await;
-                drop(entry);
-                res
-            }
-        }));
-    }
+    router = log::layer(router, &s.log);
 
     // Outermost, so the auth layer's 401 and the prefix layer's 404 and 301 get the headers too.
     router = headers::layer(router, &s.headers);
@@ -352,121 +322,9 @@ fn is_login_url(req: &Request) -> bool {
         })
 }
 
-struct LogOpts {
-    log_ip: bool,
-    utc: bool,
-}
-
-impl LogOpts {
-    fn from_config(config: &Config) -> LogOpts {
-        LogOpts {
-            log_ip: config.log_ip,
-            utc: config.utc,
-        }
-    }
-
-    /// The current time, read per request so daylight-saving changes are picked up.
-    fn date(&self) -> String {
-        if self.utc {
-            format_utc(&Utc::now())
-        } else {
-            format_local(&Local::now())
-        }
-    }
-}
-
-/// A request's log line, written to stdout when it drops.
-struct LogEntry {
-    date: String,
-    ip: Option<std::net::IpAddr>,
-    caller: CallerSlot,
-    method: Method,
-    path: String,
-    user_agent: String,
-}
-
-impl LogEntry {
-    /// The line as it stands now: the name is whatever the auth layer has filled in so far.
-    fn line(&self) -> String {
-        log_line(
-            &self.date,
-            self.ip,
-            self.caller.name(),
-            &self.method,
-            &self.path,
-            &self.user_agent,
-        )
-    }
-}
-
-impl Drop for LogEntry {
-    fn drop(&mut self) {
-        // `println!` panics on a closed stdout, and a panic while unwinding aborts.
-        let _ = writeln!(std::io::stdout().lock(), "{}", self.line());
-    }
-}
-
-/// One http-server-style request line: `[date] "GET /path" "ua"`, with the client IP after
-/// the date when given, then the signed-in user's name.
-pub fn log_line(
-    date: &str,
-    ip: Option<std::net::IpAddr>,
-    user: Option<&str>,
-    method: &Method,
-    path: &str,
-    user_agent: &str,
-) -> String {
-    let mut line = format!("[{date}] ");
-    if let Some(ip) = ip {
-        line.push_str(&format!("{ip} "));
-    }
-    if let Some(user) = user {
-        line.push_str(user);
-        line.push(' ');
-    }
-    line.push_str(&format!("\"{method} {path}\" \"{user_agent}\""));
-    line
-}
-
-/// `-U` dates, like JavaScript's `toUTCString()`: `Tue, 01 Dec 2026 18:00:00 GMT`.
-pub fn format_utc(t: &DateTime<Utc>) -> String {
-    t.format("%a, %d %b %Y %H:%M:%S GMT").to_string()
-}
-
-/// Local dates, like JavaScript's `Date` string: `Tue Dec 01 2026 10:00:00 GMT-0800`.
-/// Generic so tests can pass a fixed offset; the log passes `Local::now()`.
-pub fn format_local<Tz: TimeZone>(t: &DateTime<Tz>) -> String
-where
-    Tz::Offset: std::fmt::Display,
-{
-    t.format("%a %b %d %Y %H:%M:%S GMT%z").to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn entry(caller: CallerSlot) -> LogEntry {
-        LogEntry {
-            date: "D".into(),
-            ip: None,
-            caller,
-            method: Method::GET,
-            path: "/a".into(),
-            user_agent: "ua".into(),
-        }
-    }
-
-    /// The guard reads the slot when it writes, so a name filled in after the entry was made
-    /// (the auth layer runs inside the log layer) still reaches the line.
-    #[test]
-    fn log_entry_reads_the_name_from_the_slot() {
-        let slot = CallerSlot::default();
-        let e = entry(slot.clone());
-        assert_eq!(e.line(), "[D] \"GET /a\" \"ua\"");
-        slot.fill(Caller::User("alice".into()));
-        assert_eq!(e.line(), "[D] alice \"GET /a\" \"ua\"");
-    }
 
     #[test]
     fn cors_steps_aside_for_a_raw_put_and_its_preflight() {
@@ -499,12 +357,5 @@ mod tests {
             &get_pre,
             "/a.txt"
         ));
-    }
-
-    #[test]
-    fn anonymous_caller_adds_no_name() {
-        let slot = CallerSlot::default();
-        slot.fill(Caller::Anonymous);
-        assert_eq!(entry(slot).line(), "[D] \"GET /a\" \"ua\"");
     }
 }

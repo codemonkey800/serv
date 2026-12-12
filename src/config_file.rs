@@ -106,6 +106,8 @@ keys! {
     cache: i64,
     utc: bool,
     log_ip: bool,
+    log_format: String,
+    log_file: FilePath,
     proxy: String,
     spa: Flexible,
     path_prefix: PathPrefix,
@@ -686,7 +688,7 @@ mod tests {
 
     #[test]
     fn empty_paths_are_an_error_with_a_location() {
-        for key in ["path", "cert", "key", "mimetypes", "cache-dir"] {
+        for key in ["path", "cert", "key", "mimetypes", "cache-dir", "log-file"] {
             let msg = err(&format!("port = 1\n{key} = \"\"\n"));
             assert!(msg.starts_with("config file serv.toml:2:"), "{key}: {msg}");
             assert!(msg.contains("can't be empty"), "{key}: {msg}");
