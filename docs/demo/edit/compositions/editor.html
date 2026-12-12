@@ -145,12 +145,12 @@
     const K = 1600 / 1120; // view px per CSS px of the capture
 
     // Pointer targets in the capture's CSS px (docs/demo/edit/assets/capture/targets.json).
-    const T = { edit: [977, 142], ok: [385, 200], afterZ: [218, 200], overwrite: [924, 184] };
+    const T = { edit: [977, 142], ok: [433, 376], afterZ: [266, 376], overwrite: [924, 184] };
     const at = ([x, y]) => ({ x: x * K, y: y * K });
 
     // Framings: the CSS-px corner shown at the top left of the view, and the scale.
     const WIDE = { s: 1, x: 0, y: 0 };
-    const LINE = { s: 1.9, x: 0, y: 52 };        // the file's size, "unsaved changes" and the /healthz line
+    const LINE = { s: 1.7, x: 0, y: 60 };        // the file's size, "unsaved changes" and the /healthz line
     const BAR = { s: 1.9, x: 1120 - 1120 / 1.9, y: 52 }; // Save and the conflict bar's buttons
     const cam = (f) => ({ scale: f.s, x: -f.x * K * f.s, y: -f.y * K * f.s });
     const move = (f, t, d = 0.55) => tl.to("#e-cam", { ...cam(f), duration: d, ease: "power2.inOut" }, t);
