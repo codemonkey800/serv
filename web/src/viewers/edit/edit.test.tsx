@@ -1,0 +1,395 @@
+import { fireEvent, render, screen } from '@solidjs/testing-library';
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
+import type { Entry } from '../../api/types';
+import { setPrefixForTest } from '../../app/prefix';
+import { entry, settle } from '../../browser/testutil';
+import { dismissToast, ToastHost, toastItems } from '../../lib/toast';
+import Editor from './index';
+
+type Init = RequestInit & { headers?: Record<string, string> };
+
+interface Server {
+  /** Bytes the next GET returns. */
+  body: Uint8Array;
+  etag: string | null;
+  /** What the next PUT answers: a status, or 200 with the new ETag. */
+  put: { status: number; etag: string; message?: string };
+  gets: number;
+  puts: { url: string; headers: Record<string, string>; body: string }[];
+}
+
+const bytes = (s: string) => new TextEncoder().encode(s);
+const file: Entry = entry('/docs/', 'a.txt', 'text', { size: 5, mtime: 1 });
+
+let srv: Server;
+
+function stubServer() {
+  srv = { body: bytes('hello'), etag: '"v1"', put: { status: 200, etag: '"v2"' }, gets: 0, puts: [] };
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (url: string, init: Init = {}) => {
+      if (init.method === 'PUT') {
+        srv.puts.push({ url, headers: init.headers ?? {}, body: String(init.body) });
+        if (srv.put.status !== 200) {
+          return new Response(JSON.stringify({ error: 'conflict', message: srv.put.message ?? 'nope' }), {
+            status: srv.put.status,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        const e: Entry = { ...file, size: String(init.body).length, mtime: 2 };
+        return new Response(JSON.stringify(e), { status: 200, headers: { ETag: srv.put.etag, 'Content-Type': 'application/json' } });
+      }
+      srv.gets++;
+      const h: Record<string, string> = srv.etag ? { ETag: srv.etag } : {};
+      return new Response(srv.body.slice(), { headers: h });
+    }),
+  );
+}
+
+interface Spies {
+  onSaved: Mock<(entry: Entry, text: string) => void>;
+  onExit: Mock<() => void>;
+  onDirty: Mock<(dirty: boolean) => void>;
+}
+
+async function mount(over: { maxBytes?: number; wrap?: boolean } = {}): Promise<Spies> {
+  const spies: Spies = { onSaved: vi.fn<Spies['onSaved']>(), onExit: vi.fn<Spies['onExit']>(), onDirty: vi.fn<Spies['onDirty']>() };
+  render(() => (
+    <>
+      <Editor entry={file} dir="/docs/" maxBytes={over.maxBytes ?? 1024} wrap={over.wrap ?? false} {...spies} />
+      <ToastHost />
+    </>
+  ));
+  await settle();
+  return spies;
+}
+
+const field = () => screen.getByLabelText('Edit a.txt') as HTMLTextAreaElement;
+const btn = (name: string) => screen.getByRole('button', { name }) as HTMLButtonElement;
+const type = async (v: string) => {
+  fireEvent.input(field(), { target: { value: v } });
+  await settle();
+};
+
+beforeEach(() => {
+  setPrefixForTest('');
+  stubServer();
+});
+afterEach(() => {
+  vi.unstubAllGlobals();
+  for (const t of toastItems()) dismissToast(t.id);
+  document.body.innerHTML = '';
+});
+
+describe('Editor: loading', () => {
+  it('loads the file fresh and shows it in a labelled field', async () => {
+    await mount();
+    expect(field().value).toBe('hello');
+    expect((fetch as ReturnType<typeof vi.fn>).mock.calls[0][1].cache).toBe('reload');
+    expect(btn('Save').disabled).toBe(true);
+  });
+
+  it('wraps for markdown and text, not for code', async () => {
+    await mount({ wrap: true });
+    expect(field().getAttribute('wrap')).toBe('soft');
+  });
+
+  it('turns wrapping off for code', async () => {
+    await mount({ wrap: false });
+    expect(field().getAttribute('wrap')).toBe('off');
+  });
+});
+
+describe('Editor: read-only reasons', () => {
+  const expectReadOnly = (re: RegExp) => {
+    expect(screen.queryByLabelText('Edit a.txt')).toBeNull();
+    const note = document.querySelector('[data-readonly]');
+    expect(note?.getAttribute('role') ?? note?.closest('[role=status]')?.getAttribute('role')).toBe('status');
+    expect(note?.textContent).toMatch(re);
+    expect(screen.queryByRole('button', { name: 'Save' })).toBeNull();
+  };
+
+  it('a file over the cap', async () => {
+    srv.body = bytes('x'.repeat(2000));
+    await mount({ maxBytes: 1024 });
+    expectReadOnly(/over 1\.0 KB.*read-only/);
+  });
+
+  it('invalid UTF-8', async () => {
+    srv.body = new Uint8Array([0x68, 0xff, 0xfe]);
+    await mount();
+    expectReadOnly(/isn't valid UTF-8/);
+  });
+
+  it('a NUL byte', async () => {
+    srv.body = new Uint8Array([0x68, 0x00, 0x69]);
+    await mount();
+    expectReadOnly(/binary data/);
+  });
+
+  it('no ETag', async () => {
+    srv.etag = null;
+    await mount();
+    expectReadOnly(/no ETag/);
+  });
+
+  it('Back leaves edit mode', async () => {
+    srv.etag = null;
+    const s = await mount();
+    fireEvent.click(btn('Back'));
+    expect(s.onExit).toHaveBeenCalledOnce();
+  });
+});
+
+describe('Editor: dirty flag and saving', () => {
+  it('reports dirty on a change and clean when it is undone', async () => {
+    const s = await mount();
+    await type('hello!');
+    expect(s.onDirty).toHaveBeenLastCalledWith(true);
+    expect(btn('Save').disabled).toBe(false);
+    await type('hello');
+    expect(s.onDirty).toHaveBeenLastCalledWith(false);
+    expect(btn('Save').disabled).toBe(true);
+  });
+
+  it('saves with If-Match, overwrite and the new text, then goes clean and keeps the new ETag', async () => {
+    const s = await mount();
+    await type('hello world');
+    fireEvent.click(btn('Save'));
+    await settle();
+    const put = srv.puts[0];
+    expect(put.url).toBe('/__serv/api/fs/edit?path=/docs/&name=a.txt&onConflict=overwrite');
+    expect(put.headers['If-Match']).toBe('"v1"');
+    expect(put.body).toBe('hello world');
+    expect(s.onSaved).toHaveBeenCalledOnce();
+    expect(s.onSaved.mock.calls[0][1]).toBe('hello world');
+    expect(s.onDirty).toHaveBeenLastCalledWith(false);
+    expect(btn('Save').disabled).toBe(true);
+    expect(screen.getByText('Saved')).toBeTruthy();
+    // It stays in edit mode, and the next save carries the ETag from the last one.
+    expect(s.onExit).not.toHaveBeenCalled();
+    await type('hello world 2');
+    fireEvent.click(btn('Save'));
+    await settle();
+    expect(srv.puts[1].headers['If-Match']).toBe('"v2"');
+  });
+
+  it('refetches the raw URL after a save', async () => {
+    await mount();
+    const before = srv.gets;
+    await type('x');
+    fireEvent.click(btn('Save'));
+    await settle();
+    expect(srv.gets).toBe(before + 1);
+  });
+
+  it('saves on Ctrl+S', async () => {
+    await mount();
+    await type('changed');
+    fireEvent.keyDown(field(), { key: 's', ctrlKey: true });
+    await settle();
+    expect(srv.puts).toHaveLength(1);
+  });
+
+  it('does nothing on Ctrl+S when clean', async () => {
+    await mount();
+    fireEvent.keyDown(field(), { key: 's', ctrlKey: true });
+    await settle();
+    expect(srv.puts).toHaveLength(0);
+  });
+
+  it('shows another error inline and as a toast, and keeps the text', async () => {
+    srv.put = { status: 409, etag: '', message: 'a folder has that name' };
+    await mount();
+    await type('mine');
+    fireEvent.click(btn('Save'));
+    await settle();
+    expect(screen.getAllByText('a folder has that name').length).toBeGreaterThan(0);
+    expect(document.querySelector('[data-failure]')).toBeTruthy();
+    expect(field().value).toBe('mine');
+    expect(btn('Save').disabled).toBe(false);
+  });
+
+  it('disables Save and says why when the text is over the cap', async () => {
+    await mount({ maxBytes: 1024 });
+    await type('x'.repeat(1025));
+    expect(btn('Save').disabled).toBe(true);
+    expect(document.querySelector('[data-toolarge]')?.textContent).toMatch(/over the 1\.0 KB limit/);
+    fireEvent.keyDown(field(), { key: 's', ctrlKey: true });
+    await settle();
+    expect(srv.puts).toHaveLength(0);
+  });
+
+  it('counts bytes, not characters, against the cap', async () => {
+    await mount({ maxBytes: 1024 });
+    await type('é'.repeat(600));
+    expect(btn('Save').disabled).toBe(true);
+  });
+});
+
+describe('Editor: a 412', () => {
+  const conflict = async () => {
+    const s = await mount();
+    await type('mine');
+    srv.put = { status: 412, etag: '' };
+    fireEvent.click(btn('Save'));
+    await settle();
+    return s;
+  };
+
+  it('shows the bar with all three choices and keeps the text', async () => {
+    await conflict();
+    const bar = screen.getByRole('alert');
+    expect(bar.textContent).toMatch(/changed elsewhere/);
+    for (const n of ['Reload', 'Overwrite', 'Keep editing']) expect(btn(n)).toBeTruthy();
+    expect(field().value).toBe('mine');
+  });
+
+  it('Keep editing closes the bar and leaves the text dirty', async () => {
+    const s = await conflict();
+    fireEvent.click(btn('Keep editing'));
+    await settle();
+    expect(document.querySelector('[data-conflict]')).toBeNull();
+    expect(field().value).toBe('mine');
+    expect(s.onDirty).toHaveBeenLastCalledWith(true);
+  });
+
+  it('Reload drops my changes and loads the current file with its ETag', async () => {
+    const s = await conflict();
+    srv.body = bytes('theirs');
+    srv.etag = '"v9"';
+    fireEvent.click(btn('Reload'));
+    await settle();
+    expect(field().value).toBe('theirs');
+    expect(document.querySelector('[data-conflict]')).toBeNull();
+    expect(s.onDirty).toHaveBeenLastCalledWith(false);
+    // A save after the reload is checked against the reloaded ETag.
+    srv.put = { status: 200, etag: '"v10"' };
+    await type('theirs!');
+    fireEvent.click(btn('Save'));
+    await settle();
+    expect(srv.puts.at(-1)?.headers['If-Match']).toBe('"v9"');
+  });
+
+  it('Overwrite saves again without If-Match', async () => {
+    const s = await conflict();
+    srv.put = { status: 200, etag: '"v5"' };
+    fireEvent.click(btn('Overwrite'));
+    await settle();
+    const put = srv.puts.at(-1)!;
+    expect(put.headers['If-Match']).toBeUndefined();
+    expect(put.body).toBe('mine');
+    expect(put.url).toContain('onConflict=overwrite');
+    expect(document.querySelector('[data-conflict]')).toBeNull();
+    expect(s.onSaved).toHaveBeenCalledOnce();
+    expect(s.onDirty).toHaveBeenLastCalledWith(false);
+  });
+});
+
+describe('Editor: line endings and BOM', () => {
+  it('saves an all-CRLF file as CRLF', async () => {
+    srv.body = bytes('a\r\nb\r\n');
+    await mount();
+    expect(field().value).toBe('a\nb\n');
+    await type('a\nb\nc\n');
+    fireEvent.click(btn('Save'));
+    await settle();
+    expect(srv.puts[0].body).toBe('a\r\nb\r\nc\r\n');
+  });
+
+  it('puts a BOM back', async () => {
+    srv.body = new Uint8Array([0xef, 0xbb, 0xbf, ...bytes('hi')]);
+    await mount();
+    expect(field().value).toBe('hi');
+    await type('hi!');
+    fireEvent.click(btn('Save'));
+    await settle();
+    expect(srv.puts[0].body).toBe('﻿hi!');
+  });
+
+  it('warns about mixed endings, saves LF, and then drops the warning', async () => {
+    srv.body = bytes('a\r\nb\nc');
+    await mount();
+    expect(document.querySelector('[data-mixed]')?.textContent).toMatch(/mixes line endings/);
+    await type('a\nb\nc!');
+    fireEvent.click(btn('Save'));
+    await settle();
+    expect(srv.puts[0].body).toBe('a\nb\nc!');
+    expect(document.querySelector('[data-mixed]')).toBeNull();
+  });
+
+  it('has no warning for a plain LF file', async () => {
+    await mount();
+    expect(document.querySelector('[data-mixed]')).toBeNull();
+  });
+});
+
+describe('Editor: leaving', () => {
+  it('Done exits at once when clean', async () => {
+    const s = await mount();
+    fireEvent.click(btn('Done'));
+    expect(s.onExit).toHaveBeenCalledOnce();
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('Done with changes asks first; Keep editing stays', async () => {
+    const s = await mount();
+    await type('changed');
+    fireEvent.click(btn('Done'));
+    await settle();
+    expect(screen.getByRole('dialog', { name: 'Discard changes?' })).toBeTruthy();
+    fireEvent.click(btn('Keep editing'));
+    await settle();
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(s.onExit).not.toHaveBeenCalled();
+    expect(field().value).toBe('changed');
+  });
+
+  it('Discard exits', async () => {
+    const s = await mount();
+    await type('changed');
+    fireEvent.click(btn('Done'));
+    await settle();
+    fireEvent.click(btn('Discard'));
+    expect(s.onExit).toHaveBeenCalledOnce();
+  });
+
+  it('blocks beforeunload while dirty and not when clean', async () => {
+    await mount();
+    const clean = new Event('beforeunload', { cancelable: true });
+    window.dispatchEvent(clean);
+    expect(clean.defaultPrevented).toBe(false);
+    await type('changed');
+    const dirty = new Event('beforeunload', { cancelable: true });
+    window.dispatchEvent(dirty);
+    expect(dirty.defaultPrevented).toBe(true);
+  });
+});
+
+describe('Editor: keys', () => {
+  it('Tab inserts a tab character at the caret', async () => {
+    await mount();
+    field().setSelectionRange(2, 2);
+    const ev = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+    field().dispatchEvent(ev);
+    await settle();
+    expect(ev.defaultPrevented).toBe(true);
+    expect(field().value).toBe('he\tllo');
+  });
+
+  it('Shift+Tab is left to move focus', async () => {
+    await mount();
+    const ev = new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true });
+    field().dispatchEvent(ev);
+    expect(ev.defaultPrevented).toBe(false);
+  });
+
+  it('Esc blurs the field', async () => {
+    await mount();
+    await settle();
+    field().focus();
+    expect(document.activeElement).toBe(field());
+    fireEvent.keyDown(field(), { key: 'Escape' });
+    expect(document.activeElement).not.toBe(field());
+  });
+});
