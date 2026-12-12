@@ -131,11 +131,44 @@ describe('resumableSender', () => {
     expect(log).toEqual(['PATCH 0']);
   });
 
-  it('stops following 409 offsets after 5 in a row', async () => {
-    const { wire, log } = scripted(Array.from({ length: 6 }, () => res(409, 3)));
+  it('stops following 409 offsets after 5 in a row, and does not call that a name conflict', async () => {
+    const { wire, log } = scripted(Array.from({ length: 7 }, () => res(409, 3)));
     const t = resumableSender({ wire, sleep: instant() })(request(), () => undefined);
-    expect((await t.done).status).toBe(409);
-    expect(log).toHaveLength(6);
+    const r = await t.done;
+    expect(r.status).not.toBe(409);
+    expect(JSON.parse(r.body).message).toMatch(/out of step/);
+    expect(log).toHaveLength(7);
+  });
+
+  it('counts re-syncs only while the offset makes no progress', async () => {
+    // Eight 409s, each further along: more than 5 in all, none without progress.
+    const size = 20;
+    const patches = Array.from({ length: 8 }, (_, i) => res(409, i + 1));
+    patches.push(res(200, size));
+    const { wire, log } = scripted(patches);
+    const t = resumableSender({ wire, sleep: instant() })(request('x'.repeat(size)), () => undefined);
+    expect((await t.done).status).toBe(200);
+    expect(log).toHaveLength(9);
+  });
+
+  it('a HEAD that moves the offset clears the re-sync count', async () => {
+    const patches = [
+      ...Array.from({ length: 6 }, () => res(409, 1)),
+      res(0),
+      ...Array.from({ length: 5 }, () => res(409, 6)),
+      res(200, 10),
+    ];
+    const { wire } = scripted(patches, [res(204, 6)]);
+    const t = resumableSender({ wire, sleep: instant() })(request(), () => undefined);
+    expect((await t.done).status).toBe(200);
+  });
+
+  it('fails, not a name conflict, when a 409 offset is past the file', async () => {
+    const { wire } = scripted([res(409, 99)]);
+    const t = resumableSender({ wire, sleep: instant() })(request(), () => undefined);
+    const r = await t.done;
+    expect(r.status).not.toBe(409);
+    expect(JSON.parse(r.body).message).toMatch(/more bytes/);
   });
 
   it('hands other errors straight to the queue', async () => {
@@ -277,17 +310,51 @@ describe('resumableSender', () => {
     expect(log).toEqual(['PATCH 0', 'HEAD', 'PATCH 0']);
   });
 
-  it('does not run the watchdog once every byte is sent', async () => {
+  it('does not run the stall watchdog once every byte is sent, but waits responseMs for the answer', async () => {
     vi.useFakeTimers();
-    const { wire, log } = scripted([
-      (_a, onSent) => {
-        onSent(10);
-        return 'hang';
-      },
-    ]);
-    resumableSender({ wire, sleep: instant(), stallMs: 1000 })(request(), () => undefined);
-    await vi.advanceTimersByTimeAsync(60_000);
+    const { wire, log } = scripted(
+      [
+        (_a, onSent) => {
+          onSent(10);
+          return 'hang';
+        },
+        res(200, 10),
+      ],
+      [res(204, 10)],
+    );
+    const t = resumableSender({ wire, sleep: instant(), stallMs: 1000, responseMs: 120_000 })(
+      request(),
+      () => undefined,
+    );
+    await vi.advanceTimersByTimeAsync(119_000);
     expect(log).toEqual(['PATCH 0']);
+    await vi.advanceTimersByTimeAsync(2_000);
+    // The silent request was dropped as a network error: HEAD, then the empty completing PATCH.
+    expect((await t.done).status).toBe(200);
+    expect(log).toEqual(['PATCH 0', 'HEAD', 'PATCH 10']);
+  });
+
+  it('gives a HEAD that never answers headMs, then tries again', async () => {
+    vi.useFakeTimers();
+    const { wire, log } = scripted([res(200, 10)], ['hang', res(204, 0)]);
+    const t = resumableSender({ wire, sleep: instant(), headMs: 30_000 })(
+      request('0123456789', { resume: true }),
+      () => undefined,
+    );
+    await vi.advanceTimersByTimeAsync(29_000);
+    expect(log).toEqual(['HEAD']);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect((await t.done).status).toBe(200);
+    expect(log).toEqual(['HEAD', 'HEAD', 'PATCH 0']);
+  });
+
+  it('aborts the request in flight when the browser comes back online', async () => {
+    const { wire, log } = scripted([res(200, 10)], ['hang', res(204, 0)]);
+    const t = resumableSender({ wire, sleep: instant() })(request('0123456789', { resume: true }), () => undefined);
+    await vi.waitFor(() => expect(log).toEqual(['HEAD']));
+    window.dispatchEvent(new Event('online'));
+    expect((await t.done).status).toBe(200);
+    expect(log).toEqual(['HEAD', 'HEAD', 'PATCH 0']);
   });
 });
 

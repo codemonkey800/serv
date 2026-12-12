@@ -65,6 +65,10 @@ export interface ResumableOptions {
   sleep?: (ms: number) => Promise<void>;
   /** Abort a PATCH that has sent nothing for this long while bytes remain. Default 30 s. */
   stallMs?: number;
+  /** Abort a HEAD that gets no answer for this long. Default 30 s. */
+  headMs?: number;
+  /** Abort a PATCH whose body is all sent and that gets no answer for this long. Default 5 min. */
+  responseMs?: number;
   /** Failures in a row, with no progress, before the error goes to the queue. Default 10. */
   maxFailures?: number;
 }
@@ -72,8 +76,12 @@ export interface ResumableOptions {
 /** Seconds to wait after the 1st, 2nd, ... failure in a row; the last value repeats. */
 export const BACKOFF_SECONDS = [1, 2, 4, 8, 15, 30];
 export const STALL_MS = 30_000;
+/** How long a HEAD may go unanswered. */
+export const HEAD_MS = 30_000;
+/** How long the server may take to answer a PATCH whose body is all sent: it fsyncs a large file first. */
+export const RESPONSE_MS = 300_000;
 export const MAX_FAILURES = 10;
-/** Consecutive 409s with an offset the sender follows before it hands the 409 to the queue. */
+/** Consecutive 409s with an offset that moves nothing forward, followed before the sender gives up. */
 export const MAX_RESYNCS = 5;
 
 const TRANSIENT: ReadonlySet<number> = new Set([0, 408, 429, 502, 503, 504]);
@@ -146,6 +154,8 @@ export function resumableSender(opts: ResumableOptions = {}): ResumableSender {
   const wire = opts.wire ?? xhrWire;
   const sleep = opts.sleep ?? realSleep;
   const stallMs = opts.stallMs ?? STALL_MS;
+  const headMs = opts.headMs ?? HEAD_MS;
+  const responseMs = opts.responseMs ?? RESPONSE_MS;
   const maxFailures = opts.maxFailures ?? MAX_FAILURES;
 
   return (req, onProgress, onState) => {
@@ -165,9 +175,12 @@ export function resumableSender(opts: ResumableOptions = {}): ResumableSender {
       onState?.(v);
     };
 
-    /** Moves to the server's offset; progress made since the last failure clears the failure count. */
+    /** Moves to the server's offset; progress made since the last failure clears the failure and re-sync counts. */
     const advance = (to: number) => {
-      if (to > offset) failures = 0;
+      if (to > offset) {
+        failures = 0;
+        resyncs = 0;
+      }
       offset = to;
       onProgress(Math.min(offset, size));
     };
@@ -190,31 +203,45 @@ export function resumableSender(opts: ResumableOptions = {}): ResumableSender {
       });
     };
 
-    /** One request, with the watchdog for a PATCH that stalls while still sending. */
-    const call = async (start: (onSent: (n: number) => void) => WireCall, bodySize = 0): Promise<WireResult> => {
+    /**
+     * One request, with its watchdogs: a PATCH that stalls while still sending, and any request
+     * that gets no answer (a HEAD, or a PATCH whose body is all sent) within `waitMs`, which is
+     * what a half-open connection after a sleep looks like. An `online` event aborts it too: the
+     * connection it used is gone. All three come back as a network error (status 0).
+     */
+    const call = async (
+      start: (onSent: (n: number) => void) => WireCall,
+      bodySize = 0,
+      waitMs = headMs,
+    ): Promise<WireResult> => {
       let timer: ReturnType<typeof setTimeout> | undefined;
-      let stalled = false;
+      let lost = false;
       let sentAll = bodySize === 0;
-      const arm = () => {
+      const arm = (ms: number) => {
         clearTimeout(timer);
         timer = setTimeout(() => {
-          stalled = true;
+          lost = true;
           c.abort();
-        }, stallMs);
+        }, ms);
+      };
+      const onOnline = () => {
+        lost = true;
+        c.abort();
       };
       const c = start((sent) => {
         if (resuming && sent > 0) setResuming(false);
         sentAll = sent >= bodySize;
-        if (sentAll) clearTimeout(timer);
-        else arm();
+        arm(sentAll ? waitMs : stallMs);
         onProgress(Math.min(offset + sent, size));
       });
       current = c;
-      if (!sentAll) arm();
+      arm(sentAll ? waitMs : stallMs);
+      globalThis.addEventListener?.('online', onOnline);
       const r = await c.done;
+      globalThis.removeEventListener?.('online', onOnline);
       clearTimeout(timer);
       current = null;
-      return stalled && r.status === -1 ? { status: 0, body: '', offset: null } : r;
+      return lost && r.status === -1 ? { status: 0, body: '', offset: null } : r;
     };
 
     const run = async (): Promise<{ status: number; body: string }> => {
@@ -246,6 +273,7 @@ export function resumableSender(opts: ResumableOptions = {}): ResumableSender {
                 onSent,
               ),
             size - offset,
+            responseMs,
           );
           if (aborted) return { status: -1, body: '' };
           const held = r.offset;
@@ -255,16 +283,23 @@ export function resumableSender(opts: ResumableOptions = {}): ResumableSender {
               return { status: r.status, body: r.body };
             }
             if (held != null && held > offset && held < size) {
-              resyncs = 0;
               advance(held);
               setResuming(false);
               continue;
             }
             // A 2xx that stored nothing, or an offset that makes no sense: treat it as a failure.
             r = { status: 0, body: '', offset: null };
-          } else if (r.status === 409 && held != null && held <= size && resyncs < MAX_RESYNCS) {
-            resyncs++;
+          } else if (r.status === 409 && held != null) {
+            // An answer with an offset is about the offset, not about the name: follow it, and
+            // when it won't settle fail with a message of its own, never as a name conflict.
+            if (held > size) return fail('The server holds more bytes of this upload than the file has.');
+            if (resyncs >= MAX_RESYNCS) {
+              setResuming(false);
+              return fail('The upload kept going out of step with the server. Retry it.');
+            }
+            const progressed = held > offset;
             advance(held);
+            if (!progressed) resyncs++;
             continue;
           }
         }
