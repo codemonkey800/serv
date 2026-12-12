@@ -39,7 +39,8 @@ Work out what changed and what that made stale. Don't start editing until you ha
 
 | Doc or image | Stale because | Action |
 |---|---|---|
-| README → Highlights | `--anonymous` is new | add to the Static server bullet |
+| README → Also included | `--anonymous` is new | add one line linking to `docs/auth.md#permissions` |
+| `docs/auth.md` | `--anonymous` is new | add a Permissions section |
 | `docs/images/terminal.png` | banner gained a line | retake |
 | `docs/images/demo.webp` | terminal scene shows only Root + one URL, still valid | leave |
 
@@ -51,7 +52,10 @@ Where things live:
 
 | File | Holds |
 |---|---|
-| `README.md` | Highlights, Why serv (comparison table), Install, Quick start, Features (one `###` per feature), Usage (URLs, Flags, env vars, config file, reverse proxy), Keyboard shortcuts, Security and limits |
+| `README.md` | The pitch: hero, Features (one `###` per headline feature, each a one-line claim, a command and a picture), Also included (one line per smaller feature, linking to its doc), Install, Quick start (five commands at most), Why serv (the trimmed comparison table), Documentation (a table of links), Security and limits (about five bullets). Reference detail never goes here |
+| `docs/file-browser.md`, `docs/viewers.md`, `docs/write-mode.md`, `docs/auth.md`, `docs/webdav.md`, `docs/reverse-proxy.md`, `docs/keyboard-shortcuts.md` | user guides, one per area |
+| `docs/configuration.md` | the flag table, env vars, config file, URLs, single-file mode, random route, live reload, custom headers, health check, completions |
+| `docs/comparison.md` | the full comparison table. The README keeps only the rows where the tools differ most |
 | `docs/api.md` | the JSON API, routes and fields |
 | `docs/access-control.md`, `docs/architecture.md` | design docs. Each opens with a **Status:** line naming which issues are done and which are still proposed; update it |
 | `docs/systemd.md`, `docs/releasing.md`, `packaging/nix/README.md` | operations |
@@ -60,11 +64,12 @@ Where things live:
 
 Rules:
 
-- **Check against the binary, not memory.** Build it (`cargo build --release`). Diff the README flags table against `target/release/serv --help`. Run every command you add or change to an example, and paste real output, never invented output.
-- **Comparison table claims:** check each other tool's entry against that tool's current README or docs, and say in the PR which ones you checked.
+- **Check against the binary, not memory.** Build it (`cargo build --release`). Diff the flag table in `docs/configuration.md` against `target/release/serv --help`. Run every command you add or change to an example, and paste real output, never invented output.
+- **Comparison table claims:** the full table is in `docs/comparison.md`, and the README holds a subset of its rows; keep them in step. Check each other tool's entry against that tool's current README or docs, and say in the PR which ones you checked.
 - **Describe changes, not batches.** Never write "wave" (or "wave N", "this wave") in docs, commit messages, PR titles or PR bodies. Waves are how the work was scheduled, not something a reader cares about. Say what changed: "adds `--anonymous` for read access without a login", "the banner now prints IPv6 URLs". Refer to a change by its feature and its issue or PR link.
 - **Voice:** match the existing docs. Short plain sentences, present tense, the second person. Lead with what the user types. Link issues as `[#N](https://github.com/codemonkey800/serv/issues/N)`.
-- **Don't duplicate.** A detail lives in one place: the README for usage, `docs/` for design and the API. Link between them.
+- **Don't duplicate.** A detail lives in one place: the README sells and orients, the guides in `docs/` hold usage detail, and the design docs and `docs/api.md` hold the internals. Link between them.
+- **Keep the README short.** About 250 lines. A new feature gets one line in Also included, or a Features block if it's a headline. Its details go in the matching guide.
 - **Alt text:** every image gets alt text that says what the picture shows, such as "Upload queue showing four files in progress". Update it when the picture changes.
 
 ## 3. Screenshots (stills)

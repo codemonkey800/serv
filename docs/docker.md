@@ -1,6 +1,6 @@
 # Running serv in Docker
 
-The official image is `ghcr.io/codemonkey800/serv`. It holds the static serv binary on Alpine and adds no behavior of its own: every flag, `SERV_*` variable and config-file key works as in the [README](../README.md). This page covers what the image sets, how to configure it, and ready-made Compose, reverse proxy and Kubernetes setups.
+The official image is `ghcr.io/codemonkey800/serv`. It holds the static serv binary on Alpine and adds no behavior of its own: every flag, `SERV_*` variable and config-file key works as in the [configuration reference](configuration.md). This page covers what the image sets, how to configure it, and ready-made Compose, reverse proxy and Kubernetes setups.
 
 ## Quick start
 
@@ -50,14 +50,14 @@ Stop it with Ctrl-C. The container removes itself (`--rm`).
 | `SERV_*` variables | `docker run … -e SERV_NO_DOTFILES=1 -e SERV_TITLE="Team files" ghcr.io/codemonkey800/serv` |
 | A mounted config file | `docker run … -v "$PWD/serv.toml:/etc/serv/serv.toml:ro" -e SERV_CONFIG=/etc/serv/serv.toml ghcr.io/codemonkey800/serv` |
 
-The [README](../README.md#environment-variables) lists every variable and the rules for their values, and [Config file](../README.md#config-file) lists the keys.
+[Environment variables](configuration.md#environment-variables) lists every variable and the rules for their values, and [Config file](configuration.md#config-file) lists the keys.
 
 - **Precedence is the usual one.** A flag beats its variable, a variable beats the config file, and the file beats the default.
 - **The catch.** The image's own variables (`SERV_PATH`, `SERV_PORT`, `SERV_CACHE_DIR`) are variables, so they beat `path`, `port` and `cache-dir` in a config file. To let the file decide, clear the variable: `-e SERV_PORT=`. An empty variable counts as unset. The [health check](#health-check) then needs an override too, because it follows `SERV_PORT` and can't read the file.
 - **Usually you don't need that.** Map the port (`-p 9000:8080`) and mount the folder at `/data` instead of changing what is inside the container.
 - **Put the config file outside `/data`.** serv refuses to start when a file with passwords is inside the folder it serves, and a file without them would be downloadable. `/etc/serv/` is a good place. Relative paths in the file are relative to the file's folder.
 - **A flag in the command is a replacement, not an addition.** `docker run … ghcr.io/codemonkey800/serv -p 9000` makes serv listen on 9000 inside the container, and the `EXPOSE`, the `-p 8080:8080` mapping and the health check still say 8080. Leave the port alone and map it.
-- **Don't put passwords in the command.** `--auth` and `--password` show up in `ps` and `docker inspect`. Use an env file (`--env-file`), a [config file](../README.md#config-file) or `SERV_AUTH_FILE`. See [Logins](../README.md#logins).
+- **Don't put passwords in the command.** `--auth` and `--password` show up in `ps` and `docker inspect`. Use an env file (`--env-file`), a [config file](configuration.md#config-file) or `SERV_AUTH_FILE`. See [Logins](auth.md#logins).
 
 ## Nothing mounted
 
@@ -84,7 +84,7 @@ Don't take the last hint (`-a 127.0.0.1`) in a container: it binds the container
     ghcr.io/codemonkey800/serv --write
   ```
 
-  The password can be a `sha256:` hash: run `docker run --rm -it ghcr.io/codemonkey800/serv --hash-password` and paste what it prints. See [Logins](../README.md#logins).
+  The password can be a `sha256:` hash: run `docker run --rm -it ghcr.io/codemonkey800/serv --hash-password` and paste what it prints. See [Logins](auth.md#logins).
 
 - **Skip the check** with `--unsafe-open-write`, on a network you trust and with the port published only where you want it (`-p 127.0.0.1:8080:8080`). Anyone who can reach the port can change and delete files.
 
@@ -156,7 +156,7 @@ services:
 
 ## Behind a reverse proxy
 
-Put serv and the proxy on one Compose network and point the proxy at the service name, so serv needs no published port. The rules from the [README](../README.md#behind-a-reverse-proxy) apply unchanged:
+Put serv and the proxy on one Compose network and point the proxy at the service name, so serv needs no published port. The rules in [Behind a reverse proxy](reverse-proxy.md) apply unchanged:
 
 - **Don't strip the prefix.** serv expects `/files/a.txt` and removes `/files` itself.
 - **Pass the original `Host` header on.** Both examples below do.
@@ -329,7 +329,7 @@ services:
     image: your-api:latest
 ```
 
-With `--path-prefix` the upstream sees paths inside the prefix plus an `X-Forwarded-Prefix` header; see [Behind a reverse proxy](../README.md#behind-a-reverse-proxy). `PUT` uploads are off while `-P` is set.
+With `--path-prefix` the upstream sees paths inside the prefix plus an `X-Forwarded-Prefix` header; see [Behind a reverse proxy](reverse-proxy.md). `PUT` uploads are off while `-P` is set.
 
 ## Health check
 
@@ -339,7 +339,7 @@ The image checks that serv answers, every 30 seconds (every second for the first
 wget -q -T 2 -O /dev/null "http://127.0.0.1:${SERV_PORT:-8080}/__serv/health"
 ```
 
-`/__serv/health` answers 200 `ok`, needs no login and reveals nothing else. See [Health check](../README.md#health-check). `docker ps` shows the result, and `docker inspect -f '{{.State.Health.Status}}' <container>` prints it.
+`/__serv/health` answers 200 `ok`, needs no login and reveals nothing else. See [Health check](configuration.md#health-check). `docker ps` shows the result, and `docker inspect -f '{{.State.Health.Status}}' <container>` prints it.
 
 The probe follows `SERV_PORT` only. It can't know about a port from a flag or config file, `--path-prefix`, `--tls` or `--random-route`, so those setups need an override, or the container is marked `unhealthy` (the container keeps running; Docker doesn't restart it, but proxies like Traefik and `depends_on: condition: service_healthy` act on it).
 
@@ -438,7 +438,7 @@ spec:
       targetPort: 8080
 ```
 
-- **Don't name the Service `serv`.** Kubernetes injects `SERV_PORT=tcp://10.0.0.1:80` into pods for a Service named `serv`. That replaces the image's `SERV_PORT=8080`, and serv stops because `tcp://…` isn't a port. Name the Service something else (`serv-files` above), or set `enableServiceLinks: false` on the pod, as above. See [Environment variables](../README.md#environment-variables).
+- **Don't name the Service `serv`.** Kubernetes injects `SERV_PORT=tcp://10.0.0.1:80` into pods for a Service named `serv`. That replaces the image's `SERV_PORT=8080`, and serv stops because `tcp://…` isn't a port. Name the Service something else (`serv-files` above), or set `enableServiceLinks: false` on the pod, as above. See [Environment variables](configuration.md#environment-variables).
 - **`runAsNonRoot`** works because the image's user is the number `1000`. `fsGroup: 1000` makes a writable volume writable for serv.
 - **`readOnlyRootFilesystem`** needs the `emptyDir` at `/var/cache/serv`. Without it, serv still starts but every thumbnail is a 404.
 - **Write mode** needs a login (a `Secret` exposed as `SERV_USERNAME` and `SERV_PASSWORD`, or `SERV_AUTH_FILE` pointing at a mounted secret) and a writable volume. See [Write mode](#write-mode).
@@ -489,7 +489,7 @@ The entrypoint, the variables and the health check stay as they are. If you over
 `docker stop`, `docker compose down`, a Kubernetes pod delete and `systemctl stop` all send SIGTERM. serv stops accepting connections, lets requests that are still open run for up to 5 seconds, then exits with code 0. That is well inside Docker's 10-second default, so `docker stop` returns promptly, with no SIGKILL. Ctrl-C (SIGINT) behaves the same.
 
 - **No `--init` needed.** serv handles SIGTERM itself as PID 1, and it starts no child processes (except `ffmpeg` when you add it, which exits on its own).
-- **A long download or a live-reload tab** that is still open after 5 seconds is cut off. A resumable upload keeps the part that arrived, and the browser or `curl` can continue it. See [Resumable uploads](../README.md#resumable-uploads).
+- **A long download or a live-reload tab** that is still open after 5 seconds is cut off. A resumable upload keeps the part that arrived, and the browser or `curl` can continue it. See [Resumable uploads](write-mode.md#resumable-uploads).
 - **Unix sockets** are removed on a clean stop.
 
 ## Flags that mean little in a container

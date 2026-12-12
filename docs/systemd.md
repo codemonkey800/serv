@@ -52,7 +52,7 @@ One instance serves one folder. To serve another folder, enable another instance
 
 The service starts after `network-online.target`. It also waits for the mount of the folder (`RequiresMountsFor=`), so a folder on a NAS or a USB disk works.
 
-For monitoring, probe the [health check](../README.md#health-check): `curl -fsS http://127.0.0.1:3000/__serv/health` answers `ok` without a login. Fix the port with `SERV_PORT` first, since the default moves to the next free port. With `--random-route` (`SERV_RANDOM_ROUTE`) the health check moves under the random route, so a fixed probe URL can't reach it; don't use the random route for a monitored unit.
+For monitoring, probe the [health check](configuration.md#health-check): `curl -fsS http://127.0.0.1:3000/__serv/health` answers `ok` without a login. Fix the port with `SERV_PORT` first, since the default moves to the next free port. With `--random-route` (`SERV_RANDOM_ROUTE`) the health check moves under the random route, so a fixed probe URL can't reach it; don't use the random route for a monitored unit.
 
 ## File permissions
 
@@ -70,7 +70,7 @@ User=alice
 
 ## Change the flags
 
-Every flag has a `SERV_*` variable. The [README](../README.md#environment-variables) lists them and the rules for their values. Set them in a drop-in:
+Every flag has a `SERV_*` variable. [Environment variables](configuration.md#environment-variables) lists them and the rules for their values. Set them in a drop-in:
 
 ```sh
 sudo systemctl edit "serv@$(systemd-escape --path /srv/files).service"
@@ -122,7 +122,7 @@ bob:pw2"
 
 ### Config file
 
-A [config file](../README.md#config-file) works too. Set `SERV_CONFIG` to it. Unlike an `EnvironmentFile=`, which systemd reads as root, serv reads the config file itself, as the service user. A file only root can read stops serv with `cannot read config file`, and a file the throwaway user can read is readable by every other user too.
+A [config file](configuration.md#config-file) works too. Set `SERV_CONFIG` to it. Unlike an `EnvironmentFile=`, which systemd reads as root, serv reads the config file itself, as the service user. A file only root can read stops serv with `cannot read config file`, and a file the throwaway user can read is readable by every other user too.
 
 A `password` in the file can be a `sha256:` hash from `serv --hash-password` too. When the file holds passwords (`[[user]]` or `auth`), hashed or not, hand it over as a credential. systemd reads it as root and gives this instance alone a private copy, under a path that `%d` stands for:
 
@@ -162,7 +162,7 @@ AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 ```
 
-If you can, put a reverse proxy in front and keep serv off the network: bind it to loopback (`SERV_ADDRESS=127.0.0.1`, or `SERV_ADDRESS=127.0.0.1,::1` for IPv4 and IPv6), or have it listen on a [Unix socket](#unix-socket). See [Behind a reverse proxy](../README.md#behind-a-reverse-proxy).
+If you can, put a reverse proxy in front and keep serv off the network: bind it to loopback (`SERV_ADDRESS=127.0.0.1`, or `SERV_ADDRESS=127.0.0.1,::1` for IPv4 and IPv6), or have it listen on a [Unix socket](#unix-socket). See [Behind a reverse proxy](reverse-proxy.md).
 
 ## Unix socket
 
@@ -181,7 +181,7 @@ Group=www-data
 - The runtime directory has mode `0755` (`RuntimeDirectoryMode=` changes it), so the proxy can reach the socket in it.
 - With `SERV_ADDRESS` set to only a socket, serv opens no TCP port and `SERV_PORT` is ignored. `--tls` isn't allowed with a socket.
 
-Probe the [health check](../README.md#health-check) over the socket:
+Probe the [health check](configuration.md#health-check) over the socket:
 
 ```sh
 curl -fsS --unix-socket /run/serv-files/serv.sock http://localhost/__serv/health
@@ -189,7 +189,7 @@ curl -fsS --unix-socket /run/serv-files/serv.sock http://localhost/__serv/health
 
 With `--random-route` (`SERV_RANDOM_ROUTE`) the health check moves under the random route, so a fixed probe URL can't reach it; don't use the random route for a monitored unit.
 
-Point the proxy at `/run/serv-files/serv.sock`. The README shows the [nginx and Caddy settings](../README.md#over-a-unix-socket).
+Point the proxy at `/run/serv-files/serv.sock`. [Behind a reverse proxy](reverse-proxy.md#over-a-unix-socket) shows the nginx and Caddy settings.
 
 ## Write mode
 
@@ -203,7 +203,7 @@ The unit is read-only on purpose. Three things have to be true for write mode:
 
 The last row is not optional. A dynamic user owns nothing, so it can't write to your folder. Don't `chmod` the folder to open it up either: a dynamic user's number is recycled, so files it creates would end up owned by whoever gets that number next. Use the real owner.
 
-Write mode, or any `SERV_ALLOW_*` switch, on a non-loopback address won't start without a login. See the safety checks in the [README](../README.md#write-mode). Put the login in an `EnvironmentFile=` as shown above:
+Write mode, or any `SERV_ALLOW_*` switch, on a non-loopback address won't start without a login. See the [safety checks](write-mode.md#safety-checks). Put the login in an `EnvironmentFile=` as shown above:
 
 ```ini
 [Service]
