@@ -1,0 +1,208 @@
+<template>
+  <style>
+    @font-face {
+      font-family: "Geist Mono";
+      src: url("assets/fonts/GeistMono-Regular.woff2") format("woff2");
+      font-weight: 400;
+    }
+    @font-face {
+      font-family: "Geist Mono";
+      src: url("assets/fonts/GeistMono-Medium.woff2") format("woff2");
+      font-weight: 500;
+    }
+    #root {
+      position: absolute;
+      inset: 0;
+    }
+    /* The camera: the window and the pointer move together, so the pointer stays on the page. */
+    #cam {
+      position: absolute;
+      inset: 0;
+      transform-origin: 0 0;
+    }
+    /* The hero demo's browser frame around a real 2x capture (1120x630 CSS px shown at 1600x900). */
+    #b-win {
+      position: absolute;
+      left: 160px;
+      top: 70px;
+      width: 1600px;
+      height: 940px;
+      border-radius: 14px;
+      border: 1px solid #263049;
+      background: #0a0d14;
+      box-shadow: 0 40px 90px rgba(0, 0, 0, 0.55), 0 4px 14px rgba(0, 0, 0, 0.4);
+      overflow: hidden;
+    }
+    #b-bar {
+      position: relative;
+      height: 40px;
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      padding: 0 18px;
+      background: #121726;
+      border-bottom: 1px solid #1f2638;
+    }
+    .b-dot {
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      background: #313b52;
+    }
+    #b-url {
+      position: absolute;
+      left: 50%;
+      top: 7px;
+      width: 520px;
+      margin-left: -260px;
+      height: 26px;
+      line-height: 26px;
+      border-radius: 7px;
+      background: #0a0d14;
+      text-align: center;
+      font: 15px "Geist Mono", monospace;
+      color: #b3bbc8;
+    }
+    #b-view {
+      position: absolute;
+      left: 0;
+      top: 40px;
+      width: 1600px;
+      height: 900px;
+      overflow: hidden;
+    }
+    #b-view video,
+    #b-view img {
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 1600px;
+      height: 900px;
+      object-fit: contain;
+    }
+    /* The pointer, its tip at (0, 0) of the wrapper. 56 px tall: about 5% of the frame. */
+    #ptr {
+      position: absolute;
+      left: 1513px;
+      top: 204px;
+      width: 0;
+      height: 0;
+    }
+    #ptr svg {
+      position: absolute;
+      left: -4px;
+      top: -3px;
+      width: 40px;
+      height: 56px;
+      filter: drop-shadow(0 6px 10px rgba(0, 0, 0, 0.5));
+      transform-origin: 4px 3px;
+    }
+    /* Captions naming what happened to the connection, in the hero's key-cap style. */
+    .chip {
+      position: absolute;
+      left: 875px;
+      top: 462px;
+      height: 72px;
+      display: flex;
+      align-items: center;
+      gap: 18px;
+      padding: 0 28px 0 24px;
+      border-radius: 14px;
+      border: 1.5px solid #313b52;
+      background: #171d2e;
+      color: #e9edf3;
+      font: 500 34px/1 "Geist Mono", monospace;
+      box-shadow: 0 18px 40px rgba(0, 0, 0, 0.55);
+    }
+    .chip i {
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+    }
+    #c-lost i {
+      background: #f87171;
+      box-shadow: 0 0 0 6px rgba(248, 113, 113, 0.18);
+    }
+    #c-back i {
+      background: #34d399;
+      box-shadow: 0 0 0 6px rgba(52, 211, 153, 0.18);
+    }
+  </style>
+  <div id="root" data-composition-id="upload" data-width="1920" data-height="1080">
+    <div id="cam">
+      <div id="b-win">
+        <div id="b-bar">
+          <span class="b-dot"></span><span class="b-dot"></span><span class="b-dot"></span>
+          <div id="b-url">192.168.1.117:8080/docs/</div>
+        </div>
+        <div id="b-view">
+          <!--
+            One real recording (assets/capture/upload.mp4), cut into five pieces. Recording times:
+            click 1.09, queue shows 1.13, serv killed -> "Resuming…" 4.93, online 8.20,
+            bytes flow again 8.33, done 12.80 (see assets/capture/cues.json).
+          -->
+          <!-- The click on Upload; the queue appears at 0.83. -->
+          <video id="v-click" class="clip" src="assets/capture/upload.mp4" muted playsinline
+            data-start="0" data-duration="1.3" data-media-start="0.3" data-track-index="0"></video>
+          <!-- Uploading at 1.6x; the row flips to Resuming… at 3.38. -->
+          <video id="v-up" class="clip" src="assets/capture/upload.mp4" muted playsinline
+            data-start="1.3" data-duration="2.125" data-media-start="1.6" data-playback-rate="1.6" data-track-index="0"></video>
+          <!-- Offline: the row holds at 1.6 MB with the grey bar. -->
+          <video id="v-off" class="clip" src="assets/capture/upload.mp4" muted playsinline
+            data-start="3.425" data-duration="1.9" data-media-start="5" data-track-index="0"></video>
+          <!-- Back online at 5.58; bytes flow from the same offset at 5.66; done at 8.45. -->
+          <video id="v-resume" class="clip" src="assets/capture/upload.mp4" muted playsinline
+            data-start="5.325" data-duration="3.1875" data-media-start="7.8" data-playback-rate="1.6" data-track-index="0"></video>
+          <!-- Done, and the new file in the list. -->
+          <video id="v-done" class="clip" src="assets/capture/upload.mp4" muted playsinline
+            data-start="8.5125" data-duration="2.3875" data-media-start="12.9" data-track-index="0"></video>
+          <!-- The loop seam: the opening state comes back over the last 0.3 s. -->
+          <img id="i-open" class="clip" src="assets/capture/open.png" alt=""
+            data-start="10.6" data-duration="0.3" data-track-index="1" />
+        </div>
+      </div>
+      <div id="ptr">
+        <svg viewBox="0 0 20 28" aria-hidden="true">
+          <path d="M2 1.5 L2 22.5 L7.2 17.6 L10.6 25.6 L14 24.1 L10.7 16.3 L17.6 16.3 Z"
+            fill="#ffffff" stroke="#0a0d14" stroke-width="1.4" stroke-linejoin="round" />
+        </svg>
+      </div>
+    </div>
+    <div id="c-lost" class="clip chip" data-start="3.38" data-duration="2.195" data-track-index="2"><i></i>connection lost</div>
+    <div id="c-back" class="clip chip" data-start="5.575" data-duration="1.6" data-track-index="2"><i></i>back online</div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+    const ptr = "#ptr svg";
+
+    // The pointer comes in from the bottom right, lands on Upload and clicks; the queue shows on the rebound.
+    tl.fromTo(ptr, { x: 520, y: 760 }, { x: 0, y: 0, duration: 0.6, ease: "power3.out" }, 0.08);
+    tl.to(ptr, { scale: 0.86, duration: 0.07, ease: "power2.in" }, 0.76);
+    tl.to(ptr, { scale: 1, duration: 0.14, ease: "power2.out" }, 0.83);
+    tl.to(ptr, { x: -30, y: 46, duration: 0.5, ease: "power2.out" }, 0.97);
+    // It leaves with the push-in, so the closing frame matches the opening one (no pointer).
+    tl.to(ptr, { opacity: 0, duration: 0.2, ease: "power2.in" }, 1.2);
+
+    // Punch in on the queue: the row lands at 1.8x, right of centre with the list above it.
+    const zoom = { scale: 1.8, x: -1328, y: -798 };
+    tl.fromTo("#cam", { scale: 1, x: 0, y: 0 }, { ...zoom, duration: 0.6, ease: "power2.inOut" }, 1.0);
+
+    // Captions: each lands on the frame its change happens, then leaves before the next.
+    const chipIn = (sel, t) => tl.fromTo(sel, { opacity: 0, y: 12, filter: "blur(6px)" },
+      { opacity: 1, y: 0, filter: "blur(0px)", duration: 0.18, ease: "expo.out" }, t);
+    const chipOut = (sel, t) => tl.to(sel, { opacity: 0, filter: "blur(6px)", duration: 0.12, ease: "power2.in" }, t);
+    chipIn("#c-lost", 3.38);
+    chipOut("#c-lost", 5.45);
+    chipIn("#c-back", 5.575);
+    chipOut("#c-back", 7.05);
+
+    // Pull back to the whole window: the queue says Done and the file is in the list.
+    tl.to("#cam", { scale: 1, x: 0, y: 0, duration: 0.6, ease: "power2.inOut" }, 9.0);
+
+    // Loop seam: the finished state blur-swaps back to the opening state, then holds it.
+    tl.fromTo("#i-open", { opacity: 0, filter: "blur(8px)" },
+      { opacity: 1, filter: "blur(0px)", duration: 0.2, ease: "power2.out" }, 10.6);
+
+    window.__timelines["upload"] = tl;
+  </script>
+</template>

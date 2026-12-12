@@ -323,6 +323,11 @@ To read a file, edit it and save it back, mind `--live-reload`: it adds a script
 
 A large upload survives a flaky connection or a laptop that went to sleep. The browser does it by itself: when the connection drops, the row in the upload queue shows **Resuming…**, waits, asks serv how many bytes it already has and sends only the rest. Cancel, and Skip on a name conflict, free what was kept. Reloading the page starts the file again.
 
+<picture>
+  <source type="image/webp" srcset="docs/images/resume.webp">
+  <img src="docs/images/resume.png" alt="Demo: Upload sends launch-video.mp4 into the docs folder. Partway through, the connection drops and the queue row shows 1.6 MB of 3.4 MB, Resuming… with a grey bar. The connection comes back, the bar turns blue and carries on from the same point, the row says Done and the file appears in the list">
+</picture>
+
 From a script, send the file with `PATCH`, the position of the first byte in `Upload-Offset` and the file's whole size in `Upload-Length`. `HEAD` with `?upload` says how far serv got (curl needs `-I` for it):
 
 ```sh

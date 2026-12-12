@@ -48,3 +48,19 @@ ffmpeg -i renders/phone.mp4 -vf "fps=24,scale=1280:-1:flags=lanczos" \
 - `capture-phone.sh` serves a copy of the fixture's `Pictures/` with `--write --auth you:pw`, since write mode on a network address needs a login. `playwright-phone.json` sets a 390x844 touch screen at 2x (so the app shows its touch Upload menu), the dark theme and the login.
 - Every tap is a real Playwright tap. Take photo opens the camera input, and the script hands it `image.jpg`, uploaded at 96 KB/s so the queue shows progress. `taps.txt` records where each tap landed; `compositions/phone.html` draws its touch dots there.
 - The clip is encoded at `-q:v 90`: at 80, the lossy encoder leaves faint ghost blocks on the dark ground after slow fades and camera moves. Exits in the clip end on a one-frame cut for the same reason.
+
+## Resumable upload clip
+
+`docs/images/resume.webp` (the README's "Resumable uploads") is made the same way from `resume/`.
+
+```sh
+docs/demo/resume/capture.sh          # one real upload with a dropped connection -> resume/assets/capture/
+cd docs/demo/resume
+npx hyperframes render --quality delivery -o renders/resume.mp4
+ffmpeg -i renders/resume.mp4 -vf "fps=24,scale=1280:-1:flags=lanczos" \
+  -c:v libwebp_anim -lossless 0 -q:v 100 -compression_level 6 -loop 0 ../../images/resume.webp
+```
+
+- `capture.sh` serves a temp copy of `Documents/` with `--write`, clicks Upload and throttles the upload to 420 KB/s. Once serv holds about 45% of the file, it kills serv (the open request fails and the row shows **Resuming…**) and takes the page offline. Then it restarts serv on the same port and goes back online. The frames become `upload.mp4` (real time), `open.png` is the opening state, and `cues.json` records when each event happened and the `Upload-Offset` of every request.
+- `compositions/upload.html` cuts the recording into five pieces, speeds the upload up 1.6x and shortens the offline wait. The cue times in its comments come from `cues.json`, so a new capture needs them checked.
+- Encode at `-q:v 100`. At 80 to 95 the WebP encoder treats near-black pixels as unchanged, and the queue panel leaves faint blocks on the background after the camera pulls back.
