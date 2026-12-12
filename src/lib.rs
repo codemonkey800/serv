@@ -48,6 +48,9 @@ pub fn app(state: AppState) -> Router {
 
 /// Validates, binds, prints the banner, opens the browser for `-o`, and serves until Ctrl-C or SIGTERM.
 pub async fn run(mut config: Config) -> Result<()> {
+    // Before anything is bound or printed: a signal sent right after the banner must be a clean
+    // stop, so the handlers can't wait for the server loop to start.
+    let shutdown = Shutdown::install();
     config.validate()?;
     config.check_random_route()?;
     // A bad log file stops serv here, before it binds and prints the banner.
@@ -87,7 +90,7 @@ pub async fn run(mut config: Config) -> Result<()> {
             ),
         }
     }
-    serve_all(listeners, config).await
+    serve_with_shutdown(listeners, config, shutdown).await
 }
 
 /// The URL `-o` opens: the first local or network URL plus `path`, or `None` when no TCP port is
@@ -131,7 +134,16 @@ pub async fn serve(listener: TcpListener, config: Config) -> Result<()> {
 /// SIGTERM, then shuts down gracefully: open requests get [`SHUTDOWN_GRACE`] to finish, then
 /// they are dropped. `AppState.local_addr` is the first TCP listener's address, or `None`
 /// when there are only sockets. A Unix socket is removed again on shutdown.
-pub async fn serve_all<L: Into<Listener>>(listeners: Vec<L>, mut config: Config) -> Result<()> {
+pub async fn serve_all<L: Into<Listener>>(listeners: Vec<L>, config: Config) -> Result<()> {
+    serve_with_shutdown(listeners, config, Shutdown::install()).await
+}
+
+/// [`serve_all`] with the signal handlers already installed by the caller.
+async fn serve_with_shutdown<L: Into<Listener>>(
+    listeners: Vec<L>,
+    mut config: Config,
+    shutdown: Shutdown,
+) -> Result<()> {
     config.validate()?;
     let listeners: Vec<Listener> = listeners.into_iter().map(Into::into).collect();
     anyhow::ensure!(!listeners.is_empty(), "no listener to serve on");
@@ -160,7 +172,7 @@ pub async fn serve_all<L: Into<Listener>>(listeners: Vec<L>, mut config: Config)
     });
     let app = app(state);
     // One signal future, cloned per listener, so the grace timer below starts on the same signal.
-    let signal = shutdown_signal().shared();
+    let signal = shutdown.wait().shared();
     let grace_signal = signal.clone();
     let servers = listeners.into_iter().map(move |listener| {
         let app = app.clone();
@@ -202,35 +214,57 @@ pub async fn serve_all<L: Into<Listener>>(listeners: Vec<L>, mut config: Config)
 /// timeout, so `docker stop` never has to escalate to SIGKILL.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
-/// Resolves on Ctrl-C, or on Unix also on SIGTERM (what `docker stop`, `systemctl stop` and a
-/// Kubernetes pod delete send).
-async fn shutdown_signal() {
+/// The signals that stop serv: Ctrl-C, and on Unix also SIGTERM (what `docker stop`, `systemctl
+/// stop` and a Kubernetes pod delete send).
+///
+/// [`Shutdown::install`] registers the handlers at once, and a signal that arrives before
+/// [`Shutdown::wait`] is polled is remembered, so there is no window where SIGTERM still kills
+/// serv with status 143.
+struct Shutdown {
     #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        match signal(SignalKind::terminate()) {
-            Ok(mut term) => {
-                tokio::select! {
-                    ctrl_c = tokio::signal::ctrl_c() => {
-                        if ctrl_c.is_err() {
-                            // No Ctrl-C handler: SIGTERM is still enough.
-                            term.recv().await;
-                        }
-                    }
-                    _ = term.recv() => {}
-                }
-            }
-            Err(_) => wait_for_ctrl_c().await,
-        }
-    }
-    #[cfg(not(unix))]
-    wait_for_ctrl_c().await;
+    int: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    term: Option<tokio::signal::unix::Signal>,
 }
 
-async fn wait_for_ctrl_c() {
-    if tokio::signal::ctrl_c().await.is_err() {
-        // No signal handler available: run until the process is killed.
-        std::future::pending::<()>().await;
+impl Shutdown {
+    /// Must run inside the tokio runtime. A handler that can't be installed is skipped; with none
+    /// at all, [`Shutdown::wait`] never resolves and serv runs until it is killed.
+    fn install() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            Shutdown {
+                int: signal(SignalKind::interrupt()).ok(),
+                term: signal(SignalKind::terminate()).ok(),
+            }
+        }
+        #[cfg(not(unix))]
+        Shutdown {}
+    }
+
+    /// Resolves on the first stop signal.
+    async fn wait(self) {
+        #[cfg(unix)]
+        {
+            async fn recv(signal: Option<tokio::signal::unix::Signal>) {
+                match signal {
+                    Some(mut signal) => {
+                        signal.recv().await;
+                    }
+                    None => std::future::pending().await,
+                }
+            }
+            tokio::select! {
+                () = recv(self.int) => {}
+                () = recv(self.term) => {}
+            }
+        }
+        #[cfg(not(unix))]
+        if tokio::signal::ctrl_c().await.is_err() {
+            // No signal handler available: run until the process is killed.
+            std::future::pending::<()>().await;
+        }
     }
 }
 
