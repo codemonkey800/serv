@@ -13,16 +13,16 @@ import { copyText } from '../../share';
 import { preloadedText } from '../../viewer/preload';
 import Fallback from '../fallback';
 import { createEditMode } from '../edit/mode';
+import { gutterWidth } from '../edit/sync';
 import { firstVisibleLine } from '../edit/topline';
 import type { ViewerProps } from '../types';
-import { clickRange, editorLine, parseLineHash, splitLines, writeLineHash, type LineRange } from './lines';
+import { clickRange, editorLine, parseLineHash, PLAIN_BYTES, PLAIN_LINES, splitLines, writeLineHash, type LineRange } from './lines';
 import './code.css';
 
 /** Files over this are fetched with a Range header for their first 10 MB. */
 export const MAX_BYTES = 10 * 1024 * 1024;
-/** Files over either limit skip highlighting and render plain, virtualized lines. */
-export const PLAIN_BYTES = 1024 * 1024;
-export const PLAIN_LINES = 20_000;
+// Files over either limit skip highlighting and render plain, virtualized lines (see `./lines`).
+export { PLAIN_BYTES, PLAIN_LINES };
 export const WRAP_KEY = 'serv:wrap';
 const ROW_H = 24;
 const PAD = 12;
@@ -180,7 +180,7 @@ function PlainLines(props: {
 export default function CodeViewer(props: ViewerProps) {
   const [loaded, setLoaded] = createSignal<Loaded | null>(null, { ownedWrite: true });
   const [failed, setFailed] = createSignal<string | null>(null, { ownedWrite: true });
-  const [html, setHtml] = createSignal<{ text: string; lines: string[] } | null>(null, { ownedWrite: true });
+  const [html, setHtml] = createSignal<{ text: string; lines: string[]; theme: string } | null>(null, { ownedWrite: true });
   const [range, setRange] = createSignal<LineRange | null>(null, { ownedWrite: true });
   const [wrap, setWrapSignal] = createSignal(loadWrap(), { ownedWrite: true });
   // Bumped to ask for a scroll to the range: on load and on hashchange.
@@ -196,7 +196,16 @@ export default function CodeViewer(props: ViewerProps) {
       saved = { src: props.src, size: e.size };
       setLoaded({ src: props.src, text, truncated: false });
     },
-    () => editorLine(lines(), firstVisibleLine(scrollEl, '.cl[data-line]')),
+    {
+      topLine: () => editorLine(lines(), firstVisibleLine(scrollEl, '.cl[data-line]')),
+      lang: () => (plain() ? null : lang()),
+      // The editor wraps like the viewer's switch; text files always wrap there, as before.
+      wrap: () => props.entry.kind !== 'code' || wrap(),
+      seed: () => {
+        const h = html();
+        return h && h.text === current()?.text ? h : null;
+      },
+    },
   );
 
   const current = () => {
@@ -246,21 +255,26 @@ export default function CodeViewer(props: ViewerProps) {
   window.addEventListener('hashchange', readHash);
   onCleanup(() => window.removeEventListener('hashchange', readHash));
 
-  // Highlight, and again whenever the theme changes. Plain files and text kinds skip it.
+  // Highlight, and again whenever the theme changes. Plain files and text kinds skip it, and so does a viewer
+  // hidden behind the editor: a save would otherwise start a whole-file pass (seconds on 1 MiB) under the
+  // user's typing. It runs when editing ends.
   createEffect(
     () => {
       const l = current();
-      return { text: l && !plain() ? l.text : null, lang: lang(), theme: resolvedTheme() };
+      return { text: l && !plain() && !editor.editing() ? l.text : null, lang: lang(), theme: resolvedTheme() };
     },
     ({ text, lang, theme }) => {
       if (text == null || !lang) return;
+      // Back from an edit that changed nothing: what is shown is still right.
+      const shown = untrack(html);
+      if (shown && shown.text === text && shown.theme === theme) return;
       let stale = false;
       highlight(text, lang, theme).then(
         (out) => {
           if (stale) return;
           const ls = splitLines(out);
           // A grammar that splits lines differently from the source is ignored.
-          if (ls.length === splitLines(text).length) setHtml({ text, lines: ls });
+          if (ls.length === splitLines(text).length) setHtml({ text, lines: ls, theme });
         },
         () => {},
       );
@@ -329,7 +343,7 @@ export default function CodeViewer(props: ViewerProps) {
     toast((await copyText(location.href)) ? 'Copied the link' : "Couldn't copy");
   };
 
-  const gutter = () => `max(64px, calc(${String(Math.max(1, lines().length)).length}ch + 28px))`;
+  const gutter = () => gutterWidth(lines().length);
   const meta = () => {
     const n = lines().length;
     return `${n.toLocaleString()} ${n === 1 ? 'line' : 'lines'} · ${formatSize(props.entry.size)}`;

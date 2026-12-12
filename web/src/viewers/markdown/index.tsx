@@ -99,7 +99,7 @@ export default function MarkdownViewer(props: ViewerProps) {
       saved = { src: props.src, size: e.size };
       setLoaded({ src: props.src, text, truncated: false });
     },
-    () => (raw() ? rawTopLine(scroller, rawPre) : renderedTopLine(scroller, article)),
+    { topLine: () => (raw() ? rawTopLine(scroller, rawPre) : renderedTopLine(scroller, article)) },
   );
 
   const current = () => {
