@@ -48,7 +48,7 @@ serv turns a folder, or a single file, into a web app. Point it at one and you g
 - **Write mode.** Uploads, new folders, rename, move, delete and text editing with one flag, or one switch each, which can be limited to one folder. Guarded by safety checks. An upload whose name is taken can keep both files. On a phone, Upload can take a photo or record a video straight into the folder. **New paste** saves text as a file, **New file** and **Edit** create and change text files in the browser, and scripts can upload with plain `curl -T`. A big upload [resumes](#resumable-uploads) after a dropped connection instead of starting again.
 - **Per-folder permissions.** Let anyone look and only signed-in users change things, or give each person a folder. Logins can live in a file with `--auth-file`.
 - **Read-only WebDAV.** `--webdav` mounts the folder in Finder, Windows, rclone or davfs2.
-- **Ready for a server.** A TOML config file, a hardened systemd unit in the Linux packages, a health check endpoint, JSON or custom request logs written to a file, shell completions and a man page, and `--path-prefix /files` or a Unix socket to run behind a reverse proxy.
+- **Ready for a server.** A TOML config file, a hardened systemd unit in the Linux packages, a health check endpoint, an official Docker image, JSON or custom request logs written to a file, shell completions and a man page, and `--path-prefix /files` or a Unix socket to run behind a reverse proxy.
 - **A complete static server, too.** IPv4 and IPv6 out of the box, SPA mode, proxy fallback, live reload, compression, CORS, HTTPS, custom response headers, multiple logins with hashed passwords, and `--hide` to keep names like `*.key` or `node_modules` out of sight.
 
 ## Why serv
@@ -105,6 +105,12 @@ curl --proto '=https' --tlsv1.2 -LsSf https://github.com/codemonkey800/serv/rele
 ```sh
 cargo binstall serv-cli
 cargo install serv-cli
+```
+
+**Docker** (`linux/amd64` and `linux/arm64`). Serves the current folder, read-only, on <http://localhost:8080>. Tags, Compose, reverse proxy and Kubernetes setups are in [`docs/docker.md`](docs/docker.md).
+
+```sh
+docker run --rm -p 8080:8080 -v "$PWD:/data:ro" ghcr.io/codemonkey800/serv
 ```
 
 <details>
@@ -568,13 +574,15 @@ The headers go on every response serv sends: files, the file browser and its ass
 - With `--path-prefix /files` it is `/files/__serv/health`. With `--tls`, probe `https://` and tell the probe to accept a self-signed certificate.
 - With `--random-route` the check is under the random route too, so a fixed probe URL can't reach it, and `/__serv/health` is a 404. Don't combine the flag with a health probe.
 - Probes show up in the request log like any other request. `-s` turns the log off on the terminal, and `--log-format off` turns it off everywhere.
-- Pin the port in Docker, because without `-p` serv moves to the next free port. `wget -qO- …` works the same in images without curl.
+- **The official Docker image has this check built in.** It probes `/__serv/health` on `SERV_PORT`. A setup with `--path-prefix`, `--tls` or a port from a flag needs an override; see [Health check](docs/docker.md#health-check) in the Docker guide.
+- **In an image of your own,** an image based on the official one (`FROM ghcr.io/codemonkey800/serv`) keeps the check. Any other image needs its own. Pin the port, because without `-p` serv moves to the next free port, and probe with `wget`, which busybox-based images have and minimal images often lack `curl`:
 
 ```dockerfile
-STOPSIGNAL SIGINT
 CMD ["serv", "-p", "8080", "/data"]
-HEALTHCHECK --interval=30s --timeout=3s CMD curl -fsS http://127.0.0.1:8080/__serv/health || exit 1
+HEALTHCHECK --interval=30s --timeout=3s CMD wget -q -T 2 -O /dev/null http://127.0.0.1:8080/__serv/health || exit 1
 ```
+
+serv stops cleanly on SIGTERM, so the image needs no `STOPSIGNAL`.
 
 ### JSON API
 
@@ -744,7 +752,7 @@ Every flag except `-v`, `-h`, `--hash-password`, `--completions` and `--manpage`
 - **Booleans.** `true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off`, `y`, `n`, `t` and `f`, in any case. Anything else stops serv with an error. For an `--allow-*` switch, a value like `yes` or `1` is the boolean, so a folder with such a name is written `./yes`; serv stops at startup if the folder exists and the plain word was used.
 - **Empty is unset.** `SERV_PORT=` is the same as no variable at all, so `SERV_LOG_FORMAT=off` is how the environment turns the request log off. The one exception is `SERV_USERNAME`, `SERV_PASSWORD`, `SERV_AUTH` and `SERV_AUTH_FILE`: when one is set but empty (and its flag isn't given), serv stops with an error instead of starting without auth. Unset it or give it a value.
 - **Precedence.** A flag beats its variable, a variable beats the [config file](#config-file), and the file beats the default. The exception is a switch: one turned on by its variable can't be turned off from the command line, because `--write=false` is rejected. Unset the variable instead. Optional-value flags (which now include the five `--allow-*` switches and `--anonymous`), `-d` and `-i` can be turned off with `=false`, so `--allow-upload=false` turns off a variable's `SERV_ALLOW_UPLOAD=inbox`.
-- **Kubernetes and Docker links.** `SERV_PORT` collides with the variables Kubernetes and Docker links inject for a service. A Service named `serv` sets `SERV_PORT=tcp://10.0.0.1:80`, which isn't a port. Name the Service something other than `serv`, or set `enableServiceLinks: false` on the pod.
+- **Kubernetes and Docker links.** `SERV_PORT` collides with the variables Kubernetes and Docker links inject for a service. A Service named `serv` sets `SERV_PORT=tcp://10.0.0.1:80`, which isn't a port. Name the Service something other than `serv`, or set `enableServiceLinks: false` on the pod. The [Kubernetes section](docs/docker.md#kubernetes) of the Docker guide has a complete Deployment.
 - **Optional values and `=`.** The boolean rule holds on the command line too, so `--spa=true` is the same as a bare `--spa`.
 - **Help.** `serv --help` lists the variable of every flag as `[env: SERV_…]`. It never prints their values.
 
@@ -862,6 +870,8 @@ example.com {
 ```
 
 Don't use `handle_path /files/*` in Caddy, or `proxy_pass http://127.0.0.1:8080/;` in nginx. Both strip the prefix, and every link and redirect will point at the wrong place.
+
+Running serv in Docker? The Docker guide has [Compose examples for Traefik and Caddy](docs/docker.md#behind-a-reverse-proxy), at the root of a host and under `/files`.
 
 Things to know:
 
