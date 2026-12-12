@@ -90,7 +90,10 @@ jobs:
         run: |
           set -euo pipefail
           for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
-            packaging/linux/build-packages.sh "$target" "bin/${target}/serv" packages
+            # The arm64 binary cannot run on this x86_64 runner. The completions
+            # and man page are text and identical, so the x86_64 binary prints them.
+            packaging/linux/build-packages.sh "$target" "bin/${target}/serv" packages \
+              bin/x86_64-unknown-linux-musl/serv
           done
           ls -la packages
 
@@ -120,6 +123,44 @@ jobs:
             echo "== $f"
             rpm -qip "$f"
             rpm -qlp "$f"
+          done
+
+      - name: Check the completions and man page are packaged
+        if: steps.find.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v rpm >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends rpm
+          fi
+          shopt -s nullglob
+          debs=(packages/*.deb)
+          rpms=(packages/*.rpm)
+          [[ ${#debs[@]} -gt 0 && ${#rpms[@]} -gt 0 ]] || { echo "::error::no packages found"; exit 1; }
+          deb_paths=(
+            /usr/share/bash-completion/completions/serv
+            /usr/share/zsh/vendor-completions/_serv
+            /usr/share/fish/vendor_completions.d/serv.fish
+            /usr/share/man/man1/serv.1.gz
+          )
+          rpm_paths=(
+            /usr/share/bash-completion/completions/serv
+            /usr/share/zsh/site-functions/_serv
+            /usr/share/fish/vendor_completions.d/serv.fish
+            /usr/share/man/man1/serv.1.gz
+          )
+          for f in "${debs[@]}"; do
+            listing="$(dpkg-deb --contents "$f" | awk '{print $NF}' | sed 's|^\./|/|')"
+            for p in "${deb_paths[@]}"; do
+              grep -qxF "$p" <<<"$listing" || { echo "::error::$f is missing $p"; exit 1; }
+            done
+          done
+          for f in "${rpms[@]}"; do
+            listing="$(rpm -qlp "$f")"
+            for p in "${rpm_paths[@]}"; do
+              grep -qxF "$p" <<<"$listing" || { echo "::error::$f is missing $p"; exit 1; }
+            done
           done
 
       - name: Upload packages

@@ -29,7 +29,7 @@ jobs skip pre-releases.
 | `build-global-artifacts` | Builds `serv-cli-installer.sh`, `serv-cli-installer.ps1`, `source.tar.gz`, the Homebrew formula and `sha256.sum` |
 | `custom-linux-packages` | Wraps the musl archives into `.deb` and `.rpm` packages (`.github/workflows/linux-packages.yml`) |
 | `host` | Creates the GitHub release and uploads every artifact |
-| `publish-homebrew-formula` | Pushes `serv-cli.rb` to `codemonkey800/homebrew-tap` |
+| `custom-publish-homebrew` | Adds the completions and man page lines to `serv-cli.rb` with `packaging/homebrew/add-completions.sh`, then pushes it to `codemonkey800/homebrew-tap` |
 | `custom-publish-scoop` | Updates `bucket/serv-cli.json` in `codemonkey800/scoop-bucket` |
 | `custom-publish-aur` | Pushes `serv-cli-bin` and `serv-cli` to the AUR |
 | `custom-publish-winget` | Opens a `microsoft/winget-pkgs` PR with Komac |
@@ -38,13 +38,13 @@ jobs skip pre-releases.
 
 ## Secrets and variables
 
-Set these under Settings, Secrets and variables, Actions. The Scoop, AUR, winget and crates.io jobs
-print a notice and succeed without publishing when their secret or variable is missing. The
-Homebrew job is dist's own and doesn't do that.
+Set these under Settings, Secrets and variables, Actions. The Homebrew, Scoop, AUR, winget and
+crates.io jobs print a notice and succeed without publishing when their secret or variable is
+missing.
 
 | Name | Used by | How to create it | When missing |
 | --- | --- | --- | --- |
-| `HOMEBREW_TAP_TOKEN` | `publish-homebrew-formula` | A token with write access to `codemonkey800/homebrew-tap` (a fine-grained token with Contents: read and write on that repo). The repo must exist. | The job fails (the checkout of the tap has no credentials), and `announce` doesn't run. The GitHub release and its files already exist by then |
+| `HOMEBREW_TAP_TOKEN` | `custom-publish-homebrew` | A token with write access to `codemonkey800/homebrew-tap` (a fine-grained token with Contents: read and write on that repo). The repo must exist. | The job skips |
 | `SCOOP_BUCKET_TOKEN` | `custom-publish-scoop` | A token with write access to `codemonkey800/scoop-bucket` (fine-grained, Contents: read and write). | The job skips |
 | `AUR_SSH_PRIVATE_KEY` | `custom-publish-aur` | The private half of an SSH key whose public half is on your AUR account. See [AUR](#aur). | The job skips |
 | `WINGET_TOKEN` | `custom-publish-winget` | A **classic** personal access token with the `public_repo` scope. Komac can't open the PR with a fine-grained token. The owner needs a fork of `microsoft/winget-pkgs` named `winget-pkgs`. | The job skips |
@@ -156,22 +156,41 @@ update bot, or with `nix-update`.
 Create the empty repos `codemonkey800/homebrew-tap` and `codemonkey800/scoop-bucket` and add
 their tokens. Nothing else is needed: the jobs write the formula and the manifest.
 
+dist still builds `serv-cli.rb` (`installers`, `tap` and `formula` in `dist-workspace.toml`) and
+attaches it to the release, but it can't add install steps to the formula. So `publish-jobs`
+lists `./publish-homebrew` instead of dist's own `homebrew` job. That job downloads the release's
+`serv-cli.rb`, runs `packaging/homebrew/add-completions.sh` on it (it adds the completions and man
+page lines, and fails if dist's template no longer has the line it anchors on), and pushes the
+result to the tap. The patch is skipped when the release's own binary lacks `--completions` or
+`--manpage`. The `serv-cli.rb` attached to the release stays as dist made it; users install
+from the tap.
+
 ## Run one publish job by hand
 
-The AUR, Scoop and winget workflows can be started on their own with a tag. Use this after
+The AUR, Homebrew, Scoop and winget workflows can be started on their own with a tag. Use this after
 fixing a secret or when one job failed:
 
 ```sh
-gh workflow run publish-aur.yml -f tag=v0.1.0
-gh workflow run publish-scoop.yml -f tag=v0.1.0
-gh workflow run publish-winget.yml -f tag=v0.1.0
+gh workflow run publish-aur.yml -f tag=v0.2.0
+gh workflow run publish-homebrew.yml -f tag=v0.2.0
+gh workflow run publish-scoop.yml -f tag=v0.2.0
+gh workflow run publish-winget.yml -f tag=v0.2.0
 ```
 
 The workflow file runs from the branch you pick (the default branch if you don't pass `--ref`),
 and the tag must already have a GitHub release.
 
-`publish-crates.yml` and the Homebrew job have no `workflow_dispatch` trigger. Re-run them from
-the failed run's page with "Re-run failed jobs", or publish with `packaging/crate.sh publish`.
+Re-publishing a release older than `--completions` and `--manpage` (such as `v0.1.0`) is safe:
+
+- **Homebrew** downloads the release's Linux x86_64 binary and runs `serv --completions bash` and
+  `serv --manpage` first. If either fails, the job pushes dist's formula as it is and prints a
+  notice, because a formula that runs those flags would fail to install.
+- **AUR** checks out the tag and renders the PKGBUILDs from that tag's `packaging/aur` templates,
+  not from the default branch. An old tag therefore gets its own old templates, which don't call
+  the flags, and needs no gate.
+
+`publish-crates.yml` has no `workflow_dispatch` trigger. Re-run it from the failed run's page
+with "Re-run failed jobs", or publish with `packaging/crate.sh publish`.
 
 ## Update dist
 
@@ -201,8 +220,8 @@ back to `"plan"` before merging.
 | --- | --- |
 | `packaging/crate.sh check` | Packs the crate, builds it without pnpm and checks its contents and size. Needs a clean tree, or `SERV_CRATE_ALLOW_DIRTY=1` |
 | `packaging/build-musl.sh [outdir]` | Builds the static x86_64 musl binary in Docker (default `target/musl-local/serv`) |
-| `packaging/smoke.sh <path-to-serv>` | Runs the binary, then checks that it serves the real web UI |
-| `packaging/linux/build-packages.sh <target> <serv-binary> <outdir>` | Builds the `.deb` and `.rpm`. Needs `cargo-deb` and `cargo-generate-rpm` on `PATH` |
+| `packaging/smoke.sh <path-to-serv>` | Runs the binary, then checks that it prints completions and a man page and serves the real web UI |
+| `packaging/linux/build-packages.sh <target> <serv-binary> <outdir> [host-serv]` | Builds the `.deb` and `.rpm`, which hold the bash, zsh and fish completions and the man page, printed by `host-serv` (default `<serv-binary>`; pass a runnable serv when the binary is for another CPU). Needs `cargo-deb` and `cargo-generate-rpm` on `PATH` |
 
 For example:
 

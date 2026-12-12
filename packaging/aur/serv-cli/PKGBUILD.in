@@ -30,6 +30,12 @@ build() {
   pnpm --dir web run build
   # SERV_WEB_PREBUILT makes build.rs embed the web/dist built above instead of running pnpm itself.
   SERV_WEB_PREBUILT=1 cargo build --frozen --release
+  # Each file is a redirect, not a pipe, so a failing serv fails the build instead of installing
+  # an empty file.
+  target/release/serv --completions bash > serv.bash
+  target/release/serv --completions zsh > _serv
+  target/release/serv --completions fish > serv.fish
+  target/release/serv --manpage > serv.1
 }
 
 # check() is skipped on purpose: the integration tests open sockets, which is not
@@ -38,6 +44,11 @@ build() {
 package() {
   cd "$srcdir/serv-cli-$_ver"
   install -Dm755 target/release/serv "$pkgdir/usr/bin/serv"
+  install -Dm644 serv.bash "$pkgdir/usr/share/bash-completion/completions/serv"
+  install -Dm644 _serv "$pkgdir/usr/share/zsh/site-functions/_serv"
+  install -Dm644 serv.fish "$pkgdir/usr/share/fish/vendor_completions.d/serv.fish"
+  # makepkg compresses man pages itself (the default `zipman` option).
+  install -Dm644 serv.1 "$pkgdir/usr/share/man/man1/serv.1"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
   install -Dm644 'packaging/systemd/serv@.service' "$pkgdir/usr/lib/systemd/system/serv@.service"

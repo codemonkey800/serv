@@ -51,9 +51,11 @@ jobs:
               - 'Cargo.lock'
             web:
               - 'web/**'
-            # tests/release_workflow.rs reads release.yml and the workflows it calls.
+            # tests/release_workflow.rs reads release.yml and the workflows it calls;
+            # tests/homebrew_formula.rs runs packaging/homebrew/add-completions.sh.
             workflows:
               - '.github/workflows/**'
+              - 'packaging/homebrew/**'
             crate:
               - 'packaging/crate.sh'
       - name: Plan the jobs

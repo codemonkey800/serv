@@ -20,9 +20,24 @@ sha256sums=('@SHA256_UNIT@')
 sha256sums_x86_64=('@SHA256_X86_64@')
 sha256sums_aarch64=('@SHA256_AARCH64@')
 
+build() {
+  cd "$srcdir/serv-cli-$CARCH-unknown-linux-musl"
+  # The prebuilt binary matches $CARCH, so it runs here. Each file is a redirect, not a pipe, so a
+  # failing serv fails the build instead of installing an empty file.
+  ./serv --completions bash > serv.bash
+  ./serv --completions zsh > _serv
+  ./serv --completions fish > serv.fish
+  ./serv --manpage > serv.1
+}
+
 package() {
   cd "$srcdir/serv-cli-$CARCH-unknown-linux-musl"
   install -Dm755 serv "$pkgdir/usr/bin/serv"
+  install -Dm644 serv.bash "$pkgdir/usr/share/bash-completion/completions/serv"
+  install -Dm644 _serv "$pkgdir/usr/share/zsh/site-functions/_serv"
+  install -Dm644 serv.fish "$pkgdir/usr/share/fish/vendor_completions.d/serv.fish"
+  # makepkg compresses man pages itself (the default `zipman` option).
+  install -Dm644 serv.1 "$pkgdir/usr/share/man/man1/serv.1"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
   install -Dm644 "$srcdir/serv-cli-$_ver-serv@.service" "$pkgdir/usr/lib/systemd/system/serv@.service"
