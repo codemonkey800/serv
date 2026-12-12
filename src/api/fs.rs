@@ -12,6 +12,7 @@
 //! check. See [`guard`] and [`raw_put_on`].
 
 pub mod mv;
+pub mod resume;
 
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -65,13 +66,16 @@ pub async fn upload(State(s): State<AppState>, req: Request) -> Response {
     };
     let preconditions = preconditions(req.headers());
     match place_upload(&s, &asker, path, name, on_conflict, preconditions, req).await {
-        Ok(placed) => {
-            let mut res = super::json_ok(&placed.entry);
-            set_etag(&mut res, &placed.etag);
-            res
-        }
+        Ok(placed) => upload_response(&placed),
         Err(r) => r,
     }
+}
+
+/// The answer of a finished API upload: 200 with the `Entry` and its `ETag`.
+fn upload_response(placed: &write::Placed) -> Response {
+    let mut res = super::json_ok(&placed.entry);
+    set_etag(&mut res, &placed.etag);
+    res
 }
 
 /// The request's `If-Match`, `If-None-Match` and `If-Unmodified-Since`. Repeated lists are
@@ -147,6 +151,12 @@ pub async fn put(s: &AppState, req: Request) -> Response {
             Ok(p) => p,
             Err(r) => return r,
         };
+    put_response(s, &placed)
+}
+
+/// The answer of a finished raw upload: 201 with `Location`, `ETag` and the `Entry` for a new
+/// file, 204 with `ETag` for a replaced one.
+fn put_response(s: &AppState, placed: &write::Placed) -> Response {
     let mut res = if placed.replaced {
         let mut res = Response::new(Body::empty());
         *res.status_mut() = StatusCode::NO_CONTENT;
