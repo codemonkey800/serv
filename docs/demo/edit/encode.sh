@@ -1,22 +1,23 @@
 #!/usr/bin/env bash
-# Renders the clip and encodes docs/images/edit.webp and its still fallback, docs/images/edit.png.
+# Renders the clip, encodes docs/images/edit.webp and its still fallback, docs/images/edit.png, and checks the
+# clip for ghosting. Both files are written only when the check passes.
 #
 #   docs/demo/edit/encode.sh
 #
-# Renders a lossless PNG sequence at 24 fps (an MP4's noise in the dark gradient costs bytes in every frame),
-# then encodes it with webpanim.c: q88, a keyframe every 4-7 frames, mixed lossy/lossless. Needs a C compiler
-# and libwebp. The still is the conflict bar at 7.8 s.
+# Uses the shared encoder, docs/demo/encode.sh: a lossless 24 fps PNG sequence, q88, a keyframe every 4-7
+# frames. The still is the conflict bar at 7.8 s. IMAGES=dir writes there instead of docs/images, and
+# FRAMES=dir keeps the rendered frames (REUSE=1 encodes the ones already there; see the shared script).
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
-IMAGES=$HERE/../../images
-HF=${HF:-npx --yes hyperframes@0.10.14}
+IMAGES=${IMAGES:-$HERE/../../images}
 WORK=$(mktemp -d /tmp/serv-demo-edit-encode.XXXXXX)
 trap 'rm -rf "$WORK"' EXIT
+mkdir -p "$IMAGES"
+export FRAMES=${FRAMES:-$WORK/frames}
 
-cc -O2 -o "$WORK/webpanim" "$HERE/webpanim.c" -lwebpmux -lwebp
-(cd "$HERE" && $HF render --format png-sequence --fps 24 --quality looks -o "$WORK/frames" >/dev/null)
-ffmpeg -loglevel error -framerate 24 -i "$WORK/frames/frame_%06d.png" -vf "scale=1280:-1:flags=lanczos,format=rgba" -f rawvideo - |
-  "$WORK/webpanim" 1280 720 24 88 4 7 "$IMAGES/edit.webp"
-cp "$WORK/frames/frame_000188.png" "$IMAGES/edit.png"   # 7.8 s
+"$HERE/../encode.sh" "$HERE" "$WORK/edit.webp" 88 4 7
+"$HERE/../check-webp.sh" "$FRAMES" "$WORK/edit.webp"
+mv "$WORK/edit.webp" "$IMAGES/edit.webp"
+cp "$FRAMES/frame_000188.png" "$IMAGES/edit.png"   # 7.8 s
 ls -l "$IMAGES/edit.webp" "$IMAGES/edit.png"

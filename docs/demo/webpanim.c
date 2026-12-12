@@ -5,7 +5,7 @@
 // ffmpeg's libwebp_anim can't set the keyframe interval or mixed mode, and its sub-frames leave faint copies
 // of moved and faded UI on the dark ground. Here every KMIN..KMAX frames is a keyframe, and each frame may be
 // lossy or lossless (allow_mixed), which clears that residue at about the same size.
-// Build: cc -O2 -o webpanim webpanim.c -lwebpmux -lwebp
+// Build: cc -O2 -o webpanim docs/demo/webpanim.c -lwebpmux -lwebp   (docs/demo/encode.sh does this)
 #include <stdio.h>
 #include <stdlib.h>
 #include <webp/encode.h>

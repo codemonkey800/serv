@@ -125,8 +125,11 @@
     whip("#b-md-img", "#b-code-img", 7.0);
     whip("#b-code-img", "#b-pdf-img", 7.7);
 
-    // Out: the window folds back toward the terminal's URL.
-    tl.to("#b-win", { scale: 0.26, opacity: 0, filter: "blur(10px)", duration: 0.45, ease: "power3.in" }, 8.5);
+    // Out: the window folds back toward the terminal's URL, still opaque, and cuts away at 8.8 s (11.1 s in the
+    // film), about two thirds of the way. A fade to the dark ground, or a cut once the window is tiny, leaves a
+    // faint copy of it in the WebP.
+    tl.to("#b-win", { scale: 0.26, filter: "blur(10px)", duration: 0.45, ease: "power3.in" }, 8.5);
+    tl.set("#b-win", { opacity: 0 }, 8.8);
 
     window.__timelines["browser"] = tl;
   </script>

@@ -97,15 +97,15 @@ These are short films of the real app, made in HyperFrames with real motion desi
 - **A new feature clip:** make a new project under `docs/demo/<feature>/` with the same structure. Keep it to one idea in 6–12 s. The real UI does the action: the cursor causes each change on the same frame, and there are punch-ins on the control that matters. No title cards over dimmed screenshots and no invented dashboards. Bring the acting element forward at 1.6–2× and keep text at least 26 px at 1080p after a push.
 - **Loop it.** A README WebP loops forever, so make the last frame hand off to the first: return to the opening state or cut on matching motion. Hold the result for about 1 s before the loop.
 - **Silent.** A WebP has no audio, so skip music and sound even though `/hyperframes` suggests them for films.
-- **Work loop:** follow `/hyperframes`: `check`, then `snapshot --review` at the midpoint of every scene, then `npx hyperframes preview --background` and give the user the link. Render when they approve: `npx hyperframes render --quality delivery -o renders/<name>.mp4`.
-- **Encode:**
+- **Work loop:** follow `/hyperframes`: `check`, then `snapshot --review` at the midpoint of every scene, then `npx hyperframes preview --background` and give the user the link. Render and encode when they approve (see Encode). Check every encode with `docs/demo/check-webp.sh` before you read frames by eye.
+- **Encode** with the shared encoder, not ffmpeg's `libwebp_anim`: it can't set the keyframe interval and leaves faint copies of earlier frames on the dark ground.
 
   ```sh
-  ffmpeg -i renders/<name>.mp4 -vf "fps=24,scale=1280:-1:flags=lanczos" \
-    -c:v libwebp_anim -lossless 0 -q:v 80 -compression_level 6 -loop 0 docs/images/<name>.webp
+  FRAMES=/tmp/<name>-frames docs/demo/encode.sh docs/demo/<feature> docs/images/<name>.webp   # quality 88, keyframe every 4-7
+  docs/demo/check-webp.sh /tmp/<name>-frames docs/images/<name>.webp                         # exits 1 on ghosting
   ```
 
-  Budget about 3 MB, the size of `demo.webp`. If it's over, shorten holds, then try `-q:v 70`, then `fps=20`. Don't go below 1120 px wide.
+  `encode.sh` takes optional `QUALITY KMIN KMAX` after the output path. `FRAMES=dir` renders into `dir` (clearing its `frame_*.png` first); add `REUSE=1` to encode the frames already there instead, to try other settings from one render, and leave it off after any edit to the composition, or the check passes against stale frames. It renders a lossless 24 fps PNG sequence and encodes it with `docs/demo/webpanim.c`. Give the clip a `docs/demo/<feature>/encode.sh` wrapper that holds its settings and runs the check, as `docs/demo/video/encode.sh` does. Budget about 3 MB, the size of `demo.webp`. If it's over budget, in this order: shorten holds (a new clip only), lower the quality (not below the point where the check fails; the hero is q81), widen the keyframe spacing, and turn any exit that ghosts into a one-frame cut. If the check fails instead, go the other way: raise the quality or tighten `KMIN`/`KMAX`, then cut the exit that ghosts. Never fade an element out to the dark ground. Don't go below 1120 px wide. `docs/demo/README.md` ("Encoding") explains the gates.
 - **Embed** it the way the README hero does: a `<picture>` with the WebP as the `<source>` and a still `<img>` fallback with alt text that narrates the clip.
 
 ## 5. Review
@@ -113,7 +113,7 @@ These are short films of the real app, made in HyperFrames with real motion desi
 Look at everything you made before you call it done.
 
 - **Stills:** Read every new PNG and compare it with the old one (`git show HEAD:docs/images/<name>.png > /tmp/old.png`). Check what changed, what didn't, that the text is sharp, and that no real paths or hostnames show.
-- **WebP:** pull frames and read them with `ffmpeg -i docs/images/<name>.webp -vf "select='not(mod(n\,24))'" -vsync 0 /tmp/f%03d.png`. Check the first and last frames for the loop seam. Confirm the frame count and duration with `ffprobe`.
+- **WebP:** run `docs/demo/check-webp.sh <frames-dir> docs/images/<name>.webp` and fix any failed gate first. Then pull frames and read them with `ffmpeg -i docs/images/<name>.webp -vf "select='not(mod(n\,24))'" -vsync 0 /tmp/f%03d.png`. Check the first and last frames for the loop seam. Confirm the frame count and duration with `ffprobe`.
 - **Text:** read each edited section rendered (the PR's rich diff on GitHub). Check that links resolve and that the image paths and dimensions in `<img width=…>` still fit.
 - Offer to copy the media to `/storage/files` so the user can review it at `https://files.lilnas.io/<path>`.
 
