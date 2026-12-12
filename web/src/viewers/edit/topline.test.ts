@@ -65,6 +65,37 @@ describe('firstVisibleLine', () => {
     expect(firstVisibleLine(el)).toBe(1);
   });
 
+  it('is a row that fills the viewer even when its middle is above the edge', () => {
+    // A wrapped row 900px tall (the viewer is 400): cut 500px at the top, so its middle is above the
+    // edge, but it runs past the bottom, so the next row is never on screen.
+    const el = document.createElement('div');
+    vi.spyOn(el, 'getBoundingClientRect').mockReturnValue(rect(100, 400));
+    const tops = [[1, -420, 20], [2, -400, 900], [3, 500, 20]];
+    for (const [n, top, h] of tops) {
+      const row = document.createElement('div');
+      row.className = 'cl';
+      row.dataset.line = String(n);
+      vi.spyOn(row, 'getBoundingClientRect').mockReturnValue(rect(top, h));
+      el.append(row);
+    }
+    document.body.append(el);
+    expect(firstVisibleLine(el)).toBe(2);
+  });
+
+  it('still rounds a tall row that ends inside the viewer', () => {
+    // 300px row cut 200px at the top: its middle is above the edge and it ends in view, so the next row.
+    const el = document.createElement('div');
+    vi.spyOn(el, 'getBoundingClientRect').mockReturnValue(rect(100, 400));
+    for (const [n, top, h] of [[1, -100, 300], [2, 200, 20]]) {
+      const row = document.createElement('div');
+      row.dataset.line = String(n);
+      vi.spyOn(row, 'getBoundingClientRect').mockReturnValue(rect(top, h));
+      el.append(row);
+    }
+    document.body.append(el);
+    expect(firstVisibleLine(el)).toBe(2);
+  });
+
   it('is the last row when every row is above the edge', () => {
     expect(firstVisibleLine(scroller(5, 1000))).toBe(5);
   });
