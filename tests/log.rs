@@ -450,3 +450,63 @@ async fn the_random_route_is_masked_in_every_format() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_user_from_the_auth_file_is_logged_as_remote_user() {
+    let l = logged(Some("$remote_user $status"), |c| {
+        c.auth_file = Some(serv::access::AuthFile::parse(
+            Path::new("users.txt"),
+            "filed:pw-filed\n",
+        ));
+    })
+    .await;
+    l.s.write("a.txt", b"x");
+    let res =
+        l.s.client
+            .get(l.s.at("/a.txt"))
+            .header("authorization", basic("filed", "pw-filed"))
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    res.bytes().await.unwrap();
+    assert_eq!(wait_for_lines(&l.file, 1).await, ["filed 200"]);
+}
+
+#[tokio::test]
+async fn a_raw_put_under_the_random_route_is_masked() {
+    for format in [None, Some("combined"), Some("json")] {
+        let prefix = PathPrefix::parse("")
+            .unwrap()
+            .with_random_segment()
+            .unwrap();
+        let route = prefix.as_str().to_owned();
+        let segment = route.trim_start_matches('/').to_owned();
+        let l = logged(format, move |c| {
+            c.path_prefix = prefix;
+            c.random_route = true;
+            alice(c);
+            c.write = true;
+        })
+        .await;
+        let res =
+            l.s.client
+                .put(l.s.at(&format!("{route}/up.txt")))
+                .header("authorization", basic("alice", "pw1"))
+                .header("referer", format!("http://h{route}/"))
+                .body("hello")
+                .send()
+                .await
+                .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED, "{format:?}");
+        res.bytes().await.unwrap();
+        let lines = wait_for_lines(&l.file, 1).await;
+        let text = lines.join("\n");
+        assert!(text.contains("PUT"), "{format:?}: {text}");
+        assert!(
+            !text.to_ascii_lowercase().contains(&segment),
+            "{format:?}: {text}"
+        );
+        assert!(text.contains("***/up.txt"), "{format:?}: {text}");
+    }
+}
