@@ -1,0 +1,3 @@
+# Build output and caches; regenerate with `hyperframes render`. The captures (capture.sh) are kept.
+renders/
+.hyperframes/

@@ -1,0 +1,42 @@
+{
+  "size": 3565428,
+  "drop": "dropped at 1605632 bytes",
+  "frames": 229,
+  "cues": {
+    "click": 1.091,
+    "resuming": 4.928,
+    "resumingText": "1.6 MB of 3.4 MB \u00b7 Resuming\u2026",
+    "offline": 4.929,
+    "offlineText": "1.6 MB of 3.4 MB \u00b7 Resuming\u2026",
+    "online": 8.195,
+    "done": 12.794,
+    "end": 15.327
+  },
+  "requests": [
+    {
+      "t": 1.098,
+      "method": "PATCH",
+      "offset": "0"
+    },
+    {
+      "t": 5.927,
+      "method": "HEAD",
+      "offset": null
+    },
+    {
+      "t": 7.928,
+      "method": "HEAD",
+      "offset": null
+    },
+    {
+      "t": 8.196,
+      "method": "HEAD",
+      "offset": null
+    },
+    {
+      "t": 8.198,
+      "method": "PATCH",
+      "offset": "1605632"
+    }
+  ]
+}

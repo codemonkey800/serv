@@ -76,6 +76,8 @@ There are plenty of good file servers. serv is for when you want to *look at* wh
 | Multiple users or per-path permissions | ✅ | Multiple users | ✅ | — |
 | Limit writes to a folder | ✅ | Uploads only | ✅ | — |
 | Upload with `curl -T` | ✅ | Multipart form only | ✅ | — |
+| Resume an interrupted upload | ✅ Automatic in the browser, or `PATCH` | — | ✅ `PATCH` append | — |
+| Edit text files in the browser | ✅ With a conflict check | — | ✅ | — |
 | Custom response headers | ✅ | ✅ | CORS only | — |
 | Request log format | Presets, JSON or a template, to a file | On or off | Template or JSON, to a file | Fixed |
 | Hashed passwords | SHA-256 or SHA-512 | SHA-256 or SHA-512 | SHA-512 crypt | — |
@@ -186,6 +188,11 @@ curl -u me -T notes.txt http://127.0.0.1:8080/inbox/notes.txt   # upload from a 
 
 When you don't give a port, serv tries 8080 and then each port up to 8100. If you do give one and it's busy, serv exits with an error. The banner lists a URL for every address serv listens on, IPv4 first, then IPv6. The QR code is for the first network URL, so you can open it on your phone.
 
+<picture>
+  <source type="image/webp" srcset="docs/images/phone.webp">
+  <img src="docs/images/phone.jpg" alt="Demo: serv --write --auth you:pw ~/Pictures prints a URL and QR code, then a phone opens the folder as a grid, taps Upload and Take photo, the upload queue fills, and image.jpg appears first in the grid">
+</picture>
+
 ## Features
 
 ### File browser
@@ -280,7 +287,12 @@ On a phone or tablet, Upload also offers **Take photo** and **Record video**. Ea
 
 Editing is for the code, text and Markdown viewers. JSON, CSV and HTML files have no Edit button. With `--gzip` or `--brotli`, a file that has a precompressed copy can't be edited, because that copy is what visitors get.
 
-![Write mode with New folder, New paste and Upload in the header, and an upload queue with one file done and three in progress](docs/images/write-upload.png)
+<picture>
+  <source type="image/webp" srcset="docs/images/edit.webp">
+  <img src="docs/images/edit.png" alt="Edit in place: server.rs is open in the code viewer, and a click on Edit turns it into a text editor. The view zooms in on the /healthz route, where a double-click selects &quot;ok&quot;, &quot;healthy&quot; is typed over it and &quot;unsaved changes&quot; appears. ⌘S saves: the file size changes from 742 B to 747 B, the note clears and a Saved toast appears. The file then changes on disk, and the next edit and ⌘S show a red bar, &quot;This file changed elsewhere since you opened it&quot;, with Reload, Overwrite and Keep editing. A click on Overwrite saves anyway.">
+</picture>
+
+![Write mode with New folder, New file, New paste and Upload in the header, and an upload queue with one file done and three in progress](docs/images/write-upload.png)
 
 To allow only some of that, use `--allow-upload`, `--allow-mkdir`, `--allow-rename`, `--allow-delete` and `--allow-edit` instead. `--write` is all five. For an upload-only drop box:
 
@@ -315,6 +327,11 @@ To read a file, edit it and save it back, mind `--live-reload`: it adds a script
 #### Resumable uploads
 
 A large upload survives a flaky connection or a laptop that went to sleep. The browser does it by itself: when the connection drops, the row in the upload queue shows **Resuming…**, waits, asks serv how many bytes it already has and sends only the rest. Cancel, and Skip on a name conflict, free what was kept. Reloading the page starts the file again.
+
+<picture>
+  <source type="image/webp" srcset="docs/images/resume.webp">
+  <img src="docs/images/resume.png" alt="Demo: Upload sends launch-video.mp4 into the docs folder. Partway through, the connection drops and the queue row shows 1.6 MB of 3.4 MB, Resuming… with a grey bar. The connection comes back, the bar turns blue and carries on from the same point, the row says Done and the file appears in the list">
+</picture>
 
 From a script, send the file with `PATCH`, the position of the first byte in `Upload-Offset` and the file's whole size in `Upload-Length`. `HEAD` with `?upload` says how far serv got (curl needs `-I` for it):
 
