@@ -268,6 +268,8 @@ fn write(out: &mut String, href: &str, f: &Facts, prop: &PropRequest) {
         created: f.created,
         content_type: &f.content_type,
         etag: &f.etag,
+        lockable: false,
+        locks: &[],
     };
     xml::write_response(out, &res, prop);
 }
