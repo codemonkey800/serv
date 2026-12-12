@@ -66,7 +66,7 @@ pub async fn handle(s: &AppState, req: Request) -> Response {
 /// (the mount is on). The segment is compared decoded, as the file server resolves it.
 /// So is the new `name` when it is one of serv's upload temp files (`.serv-upload-*.part`): the
 /// lock gate's path check would answer a 404 for it, and a refused create is a 403.
-fn refuse_reserved(rest: &str, name: &str) -> Result<(), Response> {
+pub(super) fn refuse_reserved(rest: &str, name: &str) -> Result<(), Response> {
     let key = door::lock_key(rest).unwrap_or_default();
     let first = key.components().next().map(|c| c.as_os_str());
     if is_upload_temp(name) || first.is_some_and(|f| f == "__serv" || f == "dav") {
