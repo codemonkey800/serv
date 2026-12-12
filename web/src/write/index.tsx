@@ -16,6 +16,8 @@ import { MoveDialog } from './MoveDialog';
 import { dragTarget, MoveDrag } from './MoveDrag';
 import { filesFromDrop, filesFromInput, type PickedFile } from './drop';
 import { nameError, stemLength, touchedDirs } from './names';
+import { NewFileDialog } from './NewFileDialog';
+import { createFile } from './newfile';
 import { NewPasteDialog } from './PasteDialog';
 import { savePaste } from './paste';
 import { createFolder, deleteEntry, moveEntry, renameEntry } from './ops';
@@ -30,6 +32,7 @@ export { nameError } from './names';
 
 type Dialog =
   | { type: 'mkdir' }
+  | { type: 'newfile'; dir: string }
   | { type: 'paste'; dir: string }
   | { type: 'rename'; entry: Entry }
   | { type: 'move'; entry: Entry }
@@ -63,6 +66,7 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
   const canMkdir = () => h.can().includes('mkdir');
   const canRename = () => h.can().includes('rename');
   const canDelete = () => h.can().includes('delete');
+  const canEdit = () => h.can().includes('edit');
 
   // ---- uploads ----
   let refreshing = false;
@@ -121,7 +125,8 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
     camera.click();
   };
   const openMkdir = () => browsing() && canMkdir() && setDialog({ type: 'mkdir' });
-  // The folder is fixed when the dialog opens: the user may navigate while typing.
+  // The folder is fixed when a dialog opens: the user may navigate while typing.
+  const openNewFile = () => browsing() && canEdit() && !dialog() && setDialog({ type: 'newfile', dir: h.dir() });
   const openPaste = () => browsing() && canUpload() && !dialog() && setDialog({ type: 'paste', dir: h.dir() });
   const startRename = (e: Entry | undefined) => {
     if (!e || !browsing() || !canRename()) return;
@@ -144,6 +149,7 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
 
   const opts = { scope: 'browser' as const };
   useShortcut('shift+n', openMkdir, opts);
+  useShortcut('shift+f', openNewFile, opts);
   useShortcut('shift+p', openPaste, opts);
   useShortcut('F2', () => startRename(h.selected()), opts);
   useShortcut('Delete', () => askDelete(h.selected()), opts);
@@ -261,12 +267,19 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
           New folder
         </button>
       </Show>
+      <Show when={canEdit()}>
+        {/* Without upload there is no FAB to carry it on a phone, so it stays in the header. */}
+        <button class={canUpload() ? 'btn hide-sm' : 'btn'} onClick={openNewFile} title="New file (Shift+F)">
+          <Icon name="fileplus" />
+          New file
+        </button>
+      </Show>
       <Show when={canUpload()}>
         <button class="btn hide-sm" onClick={openPaste} title="New paste (Shift+P)">
           <Icon name="paste" />
           New paste
         </button>
-        <UploadButton variant="bar" dir={h.dir()} onFiles={() => picker?.click()} onCamera={takeCapture} onPaste={openPaste} />
+        <UploadButton variant="bar" dir={h.dir()} onFiles={() => picker?.click()} onCamera={takeCapture} onPaste={openPaste} onNewFile={canEdit() ? openNewFile : undefined} />
       </Show>
     </span>
   );
@@ -301,14 +314,21 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
           }}
         />
       </Show>
-      <Show when={browsing() && (canUpload() || canMkdir())}>
+      <Show when={browsing() && (canUpload() || canMkdir() || canEdit())}>
         <Show when={actionsMount()} fallback={buttons()}>
           {(m) => <Portal mount={m()}>{buttons()}</Portal>}
         </Show>
       </Show>
       <Show when={browsing() && canUpload()}>
         <Portal mount={h.root}>
-          <UploadButton variant="fab" dir={h.dir()} onFiles={() => picker?.click()} onCamera={takeCapture} onPaste={openPaste} />
+          <UploadButton
+            variant="fab"
+            dir={h.dir()}
+            onFiles={() => picker?.click()}
+            onCamera={takeCapture}
+            onPaste={openPaste}
+            onNewFile={canEdit() ? openNewFile : undefined}
+          />
         </Portal>
       </Show>
       <Show when={drag()}>
@@ -353,6 +373,16 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
           const close = () => setDialog((cur) => (cur === v ? null : cur));
           if (v.type === 'mkdir')
             return <NewFolderDialog dir={h.dir()} siblings={siblings()} onCreate={(n) => createFolder(h, n)} onClose={close} />;
+          if (v.type === 'newfile')
+            return (
+              <NewFileDialog
+                dir={v.dir}
+                siblings={h.dir() === v.dir ? siblings() : []}
+                maxEdit={currentInfo()?.maxEdit}
+                onSave={(n, t) => createFile(h, v.dir, n, t, () => dialog() === v)}
+                onClose={close}
+              />
+            );
           if (v.type === 'paste')
             return (
               <NewPasteDialog
