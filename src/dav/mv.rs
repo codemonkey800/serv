@@ -98,19 +98,20 @@ pub async fn handle(s: &AppState, req: Request) -> Response {
                 door::created(&door::href(s, &entry.path, entry.is_dir))
             }
         }
-        Err(e) => failed(s, &asker, e, overwrite, &dest_parent).await,
+        Err(e) => failed(s, &asker, e, overwrite, &src, &dest_parent).await,
     }
 }
 
 /// The response for a failed move. `Destination` and `Overwrite` give three answers of their
 /// own: a taken name with `Overwrite: F` is a 412, a destination folder that isn't there a 409
-/// (`move_to` reports a missing source the same way, so the folder is looked at), and a
-/// destination that is the source a 403.
+/// (`move_to` reports a missing source the same way, so the source is looked at first, then the
+/// folder), and a destination that is the source a 403.
 async fn failed(
     s: &AppState,
     asker: &Asker,
     e: WriteError,
     overwrite: bool,
+    src: &str,
     dest_parent: &str,
 ) -> Response {
     match e {
@@ -122,10 +123,13 @@ async fn failed(
         WriteError::Conflict("already in that folder") => same_place(),
         WriteError::BadRequest("dest must be a folder") => missing_parent(),
         WriteError::Path(crate::safe_path::PathError::NotFound) => {
-            let parent_there = authz::resolve_quiet(s, &asker.caller, dest_parent)
-                .await
-                .is_some_and(|r| r.is_dir());
-            let verb = if parent_there {
+            // A source that isn't there is a 404 whatever the folder is.
+            let src_there = authz::resolve_quiet(s, &asker.caller, src).await.is_some();
+            let parent_there = src_there
+                && authz::resolve_quiet(s, &asker.caller, dest_parent)
+                    .await
+                    .is_some_and(|r| r.is_dir());
+            let verb = if !src_there || parent_there {
                 Verb::Other
             } else {
                 Verb::Destination

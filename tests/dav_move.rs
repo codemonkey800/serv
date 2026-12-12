@@ -279,6 +279,21 @@ async fn a_missing_source_is_404() {
 }
 
 #[tokio::test]
+async fn a_missing_source_is_404_even_when_the_destination_folder_is_missing_too() {
+    let srv = writable().await;
+    srv.mkdir("d");
+    for (from, to) in [
+        ("/dav/nope.txt", "/dav/nodir/x"),
+        ("/dav/d/nope", "/dav/x/y/z"),
+        ("/dav/nodir/x", "/dav/nodir2/x"),
+    ] {
+        let res = mv(&srv, from, to).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "{from} -> {to}");
+    }
+    assert_eq!(names(srv.root_path()), ["d"]);
+}
+
+#[tokio::test]
 async fn a_missing_destination_folder_is_409() {
     let srv = writable().await;
     srv.write("a.txt", b"a");
