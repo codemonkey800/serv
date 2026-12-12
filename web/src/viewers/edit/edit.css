@@ -10,12 +10,31 @@
 .edt .note .btn{height:26px;padding:0 10px}
 .edt .note.err{color:var(--c-danger);background:var(--c-danger-soft)}
 .edt .note.warn{color:var(--c-warn)}
+.edt .pane{flex:1;min-height:0;display:flex;position:relative;background:var(--c-code-bg)}
 .edt .field{flex:1;min-height:0;display:block;width:100%;resize:none;padding:var(--s-3) var(--s-4);border:1px solid var(--c-border-strong);border-width:0;background:var(--c-code-bg);color:var(--c-text);font:var(--fw-regular) var(--fs-sm)/1.7 var(--font-mono);tab-size:4;transition:box-shadow var(--dur)}
 .edt .field:focus{outline:0;box-shadow:inset 0 0 0 2px var(--c-accent)}
 .edt .field[wrap=off]{overflow-x:auto;white-space:pre}
 .edt .field.err{box-shadow:inset 0 0 0 2px var(--c-danger)}
 .edt .away{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:var(--s-3);padding:var(--s-6);text-align:center;color:var(--c-text-2)}
 .edt .away p{max-width:44ch}
+/* The highlighted layer: rows drawn under a transparent field, which stays the scroller (D1-D3). */
+.edt .pane.over{overflow:hidden;font:var(--fw-regular) var(--fs-sm)/1.7 var(--font-mono);tab-size:4;color:var(--c-text)}
+.edt .pane.over .field{position:relative;font:inherit;padding:var(--s-3) var(--s-5) var(--s-3) var(--gw,64px);background:transparent;color:transparent;-webkit-text-fill-color:transparent;caret-color:var(--c-text)}
+.edt .pane.over .field::selection{background:color-mix(in srgb,var(--c-accent) 30%,transparent);color:transparent;-webkit-text-fill-color:transparent}
+.edt .hl{position:absolute;inset:0 var(--sbw,0px) 0 0;overflow:hidden;pointer-events:none}
+.edt .hl .rows{padding:var(--s-3) 0;counter-reset:ln;will-change:transform}
+.edt .hl .cl{display:grid;grid-template-columns:var(--gw,64px) minmax(0,1fr);counter-increment:ln;min-width:max-content}
+.edt .hl .ln{text-align:right;padding-right:var(--s-4);color:var(--c-text-3);user-select:none}
+.edt .hl .ln::before{content:counter(ln)}
+.edt .hl pre{font:inherit;margin:0;padding-right:var(--s-5);min-height:1.7em;white-space:pre}
+.edt .hl .cl pre span{font-weight:inherit!important}
+.edt .pane.over.wrap .hl .cl{min-width:0}
+.edt .pane.over.wrap .hl pre,.edt .pane.over.wrap .field{white-space:pre-wrap;overflow-wrap:break-word;word-break:normal}
+@media (forced-colors:active){
+  .edt .hl pre{visibility:hidden}
+  .edt .pane.over .field{color:CanvasText;-webkit-text-fill-color:CanvasText}
+}
 @media (max-width:700px){
   .edt .field{font-size:16px}
+  .edt .pane.over{font-size:16px}
 }
