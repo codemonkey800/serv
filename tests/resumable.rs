@@ -911,3 +911,59 @@ async fn path_and_name_are_checked() {
     assert_eq!(r.status(), StatusCode::BAD_REQUEST, "name is required");
     assert!(part_files(t.root_path()).is_empty());
 }
+
+/// The open files of this process that are partials under `root`.
+#[cfg(target_os = "linux")]
+fn open_parts(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let Ok(rd) = std::fs::read_dir("/proc/self/fd") else {
+        return Vec::new();
+    };
+    rd.filter_map(|e| std::fs::read_link(e.ok()?.path()).ok())
+        .filter(|p| p.starts_with(root) && p.extension().is_some_and(|e| e == "part"))
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_unfinished_upload_holds_no_file_descriptor() {
+    let t = writable().await;
+    let root = std::fs::canonicalize(t.root_path()).unwrap();
+    let body = data(3000);
+    for i in 0..3 {
+        let q = format!("path=/&name=fd{i}.bin");
+        let r = patch(&t, &q, 0, 3000, body[..1000].to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    }
+    assert_eq!(part_files(t.root_path()).len(), 3);
+    // The handle is let go once the request ends, which is just after the answer is sent.
+    wait_until(|| open_parts(&root).is_empty()).await;
+
+    // And the upload goes on from where it was.
+    let r = patch(&t, "path=/&name=fd0.bin", 1000, 3000, body[1000..].to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(std::fs::read(t.path("fd0.bin")).unwrap(), body);
+    wait_until(|| open_parts(&root).is_empty()).await;
+}
+
+#[tokio::test]
+async fn an_offset_409_creates_no_folders() {
+    let t = writable().await;
+    let q = "path=/&name=new/deep/f.bin";
+    let r = patch(&t, q, 10, 100, data(20)).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+    assert_eq!(offset_of(&r), 0);
+    assert_eq!(error_code(r).await, "conflict");
+    assert!(!t.path("new").exists(), "a refused offset makes no folder");
+
+    // From 0 it works and makes the folders.
+    let body = data(100);
+    let r = patch(&t, q, 0, 100, body.clone()).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(std::fs::read(t.path("new/deep/f.bin")).unwrap(), body);
+}

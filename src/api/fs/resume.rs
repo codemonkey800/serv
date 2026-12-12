@@ -272,37 +272,61 @@ pub(super) async fn patch_with(
     }
     let ctx = ctx(s, asker.caller.clone());
 
-    // A finished upload whose answer was lost: an empty `PATCH` at the end gets it again.
-    if offset == length && token.is_some() {
+    // Before anything is created: where the partial would be. A folder that isn't there has no
+    // partial, so any offset but 0 is out of step, and nothing gets made for it. A finished
+    // upload whose answer was lost shows up here too: an empty `PATCH` at the end gets it again.
+    let replayable = offset == length && token.is_some();
+    let mut located = None;
+    if offset > 0 || replayable {
         let (c, p, n, t) = (ctx.clone(), path.clone(), name.clone(), token.clone());
         match blocking(move || partial::locate(&c, &p, &n, t.as_deref())).await {
             Ok(Some(part)) => {
-                if let Some(done) = s.partials.recall(&part)
+                if replayable
+                    && let Some(done) = s.partials.recall(&part)
                     && done.total == length
                 {
                     return finished(s, door, &done.placed, length);
                 }
+                located = Some(part);
             }
+            Ok(None) if offset > 0 => return offset_conflict(0),
             Ok(None) => {}
             Err(e) => return write_error(s, asker, e),
         }
     }
+    // The answer a concurrent request that is finishing this very upload leaves, found once it
+    // is done: the empty `PATCH` that comes after a `HEAD` saw the file whole.
+    let replay = |res: Response| async {
+        if let (true, Some(part)) = (replayable, &located) {
+            let (partials, part) = (s.partials.clone(), part.clone());
+            let waited = part.clone();
+            let _ = tokio::task::spawn_blocking(move || partials.settle(&waited)).await;
+            if let Some(done) = s.partials.recall(&part)
+                && done.total == length
+            {
+                return finished(s, door, &done.placed, length);
+            }
+        }
+        res
+    };
 
     let pre: Preconditions = preconditions(req.headers());
     let mut up = {
         let c = ctx.clone();
         match blocking(move || write::prepare_upload(&c, &path, &name, on_conflict, pre)).await {
             Ok(up) => up,
-            Err(e) => return write_error(s, asker, e),
+            Err(e) => return replay(write_error(s, asker, e)).await,
         }
     };
     up.part = partial::part_path(&ctx, &up, token.as_deref());
     let writer = s
         .partials
         .writer(up.part.clone(), ctx.upload_mode.is_some());
+    // Whatever way this request ends, the handle it opened is let go.
+    let _release = Release(writer.clone());
     let check = writer.clone();
     if let Err(e) = run(move || check.check(offset)).await {
-        return append_error(s, asker, e);
+        return replay(append_error(s, asker, e)).await;
     }
 
     let mut stream = req.into_body().into_data_stream();
@@ -332,7 +356,23 @@ pub(super) async fn patch_with(
     let w = writer.clone();
     match run(move || w.finish(&ctx, &up, length, remember)).await {
         Ok(placed) => finished(s, door, &placed, length),
-        Err(e) => append_error(s, asker, e),
+        Err(e) => replay(append_error(s, asker, e)).await,
+    }
+}
+
+/// Lets go of a partial's open handle when dropped, off the async runtime (the partial's lock may
+/// be held by a write or a completion that is still running).
+struct Release(partial::Writer);
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        let w = self.0.clone();
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => {
+                rt.spawn_blocking(move || w.release());
+            }
+            Err(_) => w.release(),
+        }
     }
 }
 

@@ -223,9 +223,12 @@ pub fn sweep_interval(expiry: Duration) -> Duration {
 }
 
 /// The background task that deletes abandoned partials: one capped scan of `root` (blocking, on
-/// the blocking pool), then a cheap tick every [`sweep_interval`] over the registered paths.
-/// It never returns; the caller spawns it and drops it with the runtime.
-pub async fn run_sweeper(partials: Arc<Partials>, root: PathBuf, expiry: Duration) {
+/// the blocking pool), one sweep of what it found, and, with `periodic`, a cheap tick every
+/// [`sweep_interval`] over the registered paths after that. Without `periodic` (no rule grants
+/// `upload`, so nothing new can appear) it returns after the first sweep: leftovers of an earlier
+/// run still go. Errors, a read-only mount among them, are ignored. With `periodic` it never
+/// returns; the caller spawns it and drops it with the runtime.
+pub async fn run_sweeper(partials: Arc<Partials>, root: PathBuf, expiry: Duration, periodic: bool) {
     let scanner = partials.clone();
     let scan = tokio::task::spawn_blocking(move || scanner.scan(&root, SCAN_CAP)).await;
     match scan {
@@ -240,13 +243,18 @@ pub async fn run_sweeper(partials: Arc<Partials>, root: PathBuf, expiry: Duratio
         }
         Err(e) => debug!("upload scan failed: {e}"),
     }
+    let sweep = |partials: Arc<Partials>| {
+        tokio::task::spawn_blocking(move || partials.sweep(SystemTime::now(), expiry))
+    };
+    if !periodic {
+        let _ = sweep(partials).await;
+        return;
+    }
     let mut tick = tokio::time::interval(sweep_interval(expiry));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
-        let partials = partials.clone();
-        let _ =
-            tokio::task::spawn_blocking(move || partials.sweep(SystemTime::now(), expiry)).await;
+        let _ = sweep(partials.clone()).await;
     }
 }
 
@@ -407,6 +415,15 @@ impl Partials {
         removed
     }
 
+    /// Waits for whatever is writing or completing the partial at `path` right now. Registers
+    /// nothing: a path with no slot has no one to wait for.
+    pub fn settle(&self, path: &Path) {
+        let slot = lock(&self.slots).get(path).cloned();
+        if let Some(slot) = slot {
+            drop(lock(&slot.state));
+        }
+    }
+
     /// Remembers that the upload at `path` finished with `total` bytes and answered `placed`.
     pub fn remember(&self, path: &Path, total: u64, placed: Placed) {
         self.remember_at(path, total, placed, Instant::now());
@@ -475,6 +492,13 @@ impl Writer {
             Some(f) => Ok(f.metadata()?.len()),
             None => Ok(held(&self.path)?),
         }
+    }
+
+    /// Lets go of the open append handle, so a partial that waits for its next chunk holds no file
+    /// descriptor. The next [`Writer::append`] opens it again. Takes the partial's lock, so it
+    /// waits for a write or a completion in flight.
+    pub fn release(&self) {
+        lock(&self.slot.state).file = None;
     }
 
     /// Whether a chunk at `offset` would be stored, before the body is read. Creates nothing.
@@ -551,12 +575,14 @@ impl Writer {
             file.sync_all()?;
         }
         let placed = finish_upload(ctx, up, file)?;
-        self.slot.close();
-        drop(st);
-        self.partials.forget(&self.path, &self.slot);
+        // The answer is kept before the slot closes, and under the lock, so a request that
+        // finds the slot closed or the lock free also finds the answer.
         if remember {
             self.partials.remember(&self.path, total, placed.clone());
         }
+        self.slot.close();
+        drop(st);
+        self.partials.forget(&self.path, &self.slot);
         Ok(placed)
     }
 }
@@ -722,6 +748,45 @@ mod tests {
         assert_eq!(w.append(5, b" world").unwrap(), 11);
         assert_eq!(fs::read(&path).unwrap(), b"hello world");
         assert_eq!(w.held().unwrap(), 11);
+    }
+
+    #[test]
+    fn release_drops_the_handle_and_the_next_chunk_continues() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".serv-upload-a.part");
+        let w = partials().writer(path.clone(), false);
+        w.append(0, b"hello").unwrap();
+        assert!(lock(&w.slot.state).file.is_some());
+        w.release();
+        assert!(lock(&w.slot.state).file.is_none());
+        // The length still comes from the file, and the partial still grows.
+        assert_eq!(w.held().unwrap(), 5);
+        w.check(5).unwrap();
+        assert_eq!(w.append(5, b" world").unwrap(), 11);
+        assert_eq!(fs::read(&path).unwrap(), b"hello world");
+    }
+
+    #[test]
+    fn finish_keeps_its_answer_before_the_slot_closes() {
+        // `settle` waits for the lock `finish` holds, so what it sees afterwards is the memo.
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let ctx = ctx(&root);
+        let up = target(&ctx, "big.bin", OnConflict::Fail);
+        let p = partials();
+        let w = p.writer(up.part.clone(), false);
+        w.append(0, b"hello").unwrap();
+        let (p2, part) = (p.clone(), up.part.clone());
+        let waiter = std::thread::spawn(move || {
+            p2.settle(&part);
+            p2.recall(&part).map(|d| d.total)
+        });
+        w.finish(&ctx, &up, 5, true).unwrap();
+        let seen = waiter.join().unwrap();
+        // Either the waiter ran before `finish` took the lock (no memo yet) or after (memo).
+        assert!(seen.is_none() || seen == Some(5));
+        p.settle(&up.part);
+        assert_eq!(p.recall(&up.part).map(|d| d.total), Some(5));
     }
 
     #[test]
