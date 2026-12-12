@@ -3,8 +3,6 @@
 
 mod common;
 
-use std::time::Duration;
-
 use common::{TestServer, spawn};
 use reqwest::{Method, StatusCode};
 use serde_json::Value;
@@ -14,15 +12,12 @@ const PASS: &str = "pw-me";
 
 /// One user and `--write`, then whatever `f` changes.
 async fn server(f: impl FnOnce(&mut serv::config::Config)) -> TestServer {
-    let t = spawn(|c| {
+    spawn(|c| {
         c.auth = vec![format!("{USER}:{PASS}")];
         c.write = true;
         f(c);
     })
-    .await;
-    // The partial sweeper's first pass can close a slot opened right at startup.
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    t
+    .await
 }
 
 /// `len` bytes that are easy to tell apart when they land in the wrong place.
