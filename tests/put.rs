@@ -464,7 +464,7 @@ async fn other_methods_say_what_the_path_accepts() {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED, "{m}");
-        assert_eq!(header(&r, "allow"), "GET, HEAD, PUT", "{m}");
+        assert_eq!(header(&r, "allow"), "GET, HEAD, PUT, PATCH", "{m}");
     }
     assert!(t.path("a.txt").exists());
 }

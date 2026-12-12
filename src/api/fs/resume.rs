@@ -26,6 +26,7 @@ use super::{
 };
 use crate::access::Op;
 use crate::api::authz::Asker;
+use crate::safe_path;
 use crate::state::AppState;
 use crate::write::partial::{self, AppendError};
 use crate::write::{self, OnConflict, Placed};
@@ -75,6 +76,46 @@ pub async fn delete(State(s): State<AppState>, req: Request) -> Response {
         Err(r) => return r,
     };
     delete_with(&s, &asker, path, name, req.headers()).await
+}
+
+/// `PATCH /<path>`, the raw door: the file's own path names the target, `onConflict` defaults to
+/// `overwrite` as on a raw `PUT`, and a finished upload answers like one (201 with `Location`, or
+/// 204), plus `Upload-Offset`.
+pub async fn raw_patch(s: &AppState, req: Request) -> Response {
+    let asker = Asker::of(&req);
+    let uri = req.uri().clone();
+    if let Err(r) = guard(s, &asker, Op::Upload, Door::RawPut, req.headers(), &uri) {
+        return r;
+    }
+    let name = match safe_path::asked_file(uri.path()) {
+        Ok(n) => n,
+        Err(e) => return crate::api::path_error(e),
+    };
+    let on_conflict = match on_conflict_param(uri.query(), OnConflict::Overwrite) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    patch_with(s, &asker, Door::RawPut, "/".into(), name, on_conflict, req).await
+}
+
+/// `HEAD /<path>?upload`, the raw door: where the upload of this file stands.
+pub async fn raw_head(s: &AppState, req: Request) -> Response {
+    let asker = Asker::of(&req);
+    if let Err(r) = guard(
+        s,
+        &asker,
+        Op::Upload,
+        Door::RawPut,
+        req.headers(),
+        req.uri(),
+    ) {
+        return r;
+    }
+    let name = match safe_path::asked_file(req.uri().path()) {
+        Ok(n) => n,
+        Err(e) => return crate::api::path_error(e),
+    };
+    head_with(s, &asker, "/".into(), name, req.headers()).await
 }
 
 /// The `path` and `name` query values of the API door.
