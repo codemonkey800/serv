@@ -1,0 +1,1261 @@
+//! The store behind resumable uploads: hidden partial files that grow by `PATCH` and become the
+//! real file only when every byte is there.
+//!
+//! A partial is `<target folder>/.serv-upload-<32 hex>.part`, next to where the file will land,
+//! so completion is one atomic move on the same filesystem. The name is a hash of the caller, the
+//! file name and the optional `Upload-Token`, so each caller's upload of one name is its own
+//! file. [`crate::names::is_upload_temp`] hides these names everywhere.
+//!
+//! Everything here is blocking; the handlers call it from `spawn_blocking`.
+//!
+//! Writes are compare-and-append: a chunk is stored only when the offset the client names is the
+//! number of bytes held, checked and written under one lock per partial. A zombie handler whose
+//! connection died holds nothing between chunks, so at most one writer advances a partial and the
+//! loser learns the real offset ([`AppendError::Offset`]) and re-syncs.
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
+
+use sha2::{Digest, Sha256};
+use walkdir::WalkDir;
+
+use super::{Ctx, Placed, UploadTarget, WriteError, WriteResult, finish_upload};
+use crate::access::{Caller, Op};
+use crate::names::is_upload_temp;
+use crate::safe_path::{self, PathError};
+
+/// How long a finished upload with a token is remembered.
+pub const DONE_TTL: Duration = Duration::from_secs(600);
+/// The most finished uploads remembered at once.
+pub const DONE_CAP: usize = 1024;
+/// The most entries the startup scan looks at.
+pub const SCAN_CAP: usize = 1_000_000;
+
+/// Why a [`Writer`] call didn't do its work.
+#[derive(Debug)]
+pub enum AppendError {
+    /// The offset the client named is not what the server holds. Carries the bytes held.
+    Offset(u64),
+    Write(WriteError),
+}
+
+impl From<WriteError> for AppendError {
+    fn from(e: WriteError) -> Self {
+        AppendError::Write(e)
+    }
+}
+
+impl From<io::Error> for AppendError {
+    fn from(e: io::Error) -> Self {
+        AppendError::Write(e.into())
+    }
+}
+
+impl From<PathError> for AppendError {
+    fn from(e: PathError) -> Self {
+        AppendError::Write(e.into())
+    }
+}
+
+/// Whether `token` is a valid `Upload-Token`: `[A-Za-z0-9._-]{1,64}`.
+pub fn valid_token(token: &str) -> bool {
+    (1..=64).contains(&token.len())
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// The partial's file name for this caller, final file name and token. Stable across restarts, so
+/// a resumed upload finds its bytes.
+pub fn part_name(caller: &Caller, file_name: &str, token: Option<&str>) -> String {
+    let mut h = Sha256::new();
+    h.update(b"serv-partial-v1\0");
+    match caller.name() {
+        None => h.update(b"a"),
+        Some(user) => {
+            h.update(b"u:");
+            h.update(user.as_bytes());
+        }
+    }
+    h.update(b"\0");
+    h.update(file_name.as_bytes());
+    h.update(b"\0");
+    h.update(token.unwrap_or("").as_bytes());
+    let digest: [u8; 32] = h.finalize().into();
+    let mut name = String::from(".serv-upload-");
+    for b in &digest[..16] {
+        let _ = write!(name, "{b:02x}");
+    }
+    name.push_str(".part");
+    name
+}
+
+/// The path of the partial for an upload prepared by [`super::prepare_upload`]: in the same
+/// (canonical) folder as the target. Use it in place of `up.part`.
+pub fn part_path(ctx: &Ctx, up: &UploadTarget, token: Option<&str>) -> PathBuf {
+    let name = part_name(&ctx.caller, &up.file_name, token);
+    match up.target.parent() {
+        Some(dir) => dir.join(name),
+        None => PathBuf::from(name),
+    }
+}
+
+/// The bytes held at `path`: 0 when there is no partial. Anything but a regular file (a symlink,
+/// a folder) is refused, so a partial is never read or written through a link.
+pub fn held(path: &Path) -> WriteResult<u64> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => Ok(m.len()),
+        Ok(_) => Err(WriteError::Path(PathError::Forbidden)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Where the partial of an upload is, for `HEAD` and `DELETE`, which create nothing.
+///
+/// Runs the checks of [`super::prepare_upload`] in the same order, up to the real-location check:
+/// the names, the folder rule as asked, the folder, the real location and its rule. `None` when
+/// the target folder doesn't exist yet (so there is no partial). An invalid `token` is a 400.
+pub fn locate(
+    ctx: &Ctx,
+    path: &str,
+    rel_name: &str,
+    token: Option<&str>,
+) -> WriteResult<Option<PathBuf>> {
+    if token.is_some_and(|t| !valid_token(t)) {
+        return Err(WriteError::BadRequest("Upload-Token is not valid"));
+    }
+    safe_path::validate_rel_name(rel_name)?;
+    ctx.check_new_name(rel_name)?;
+    let (subdirs, file_name) = rel_name.rsplit_once('/').unwrap_or(("", rel_name));
+    let subdirs: Vec<&str> = subdirs.split('/').filter(|n| !n.is_empty()).collect();
+
+    let asked_base = safe_path::asked(path, &ctx.names)?;
+    ctx.check_reserved(&asked_base, rel_name)?;
+    let mut asked_dir = asked_base;
+    asked_dir.extend(&subdirs);
+    ctx.check_asked(Op::Upload, &asked_dir)?;
+
+    match ctx.folder(path) {
+        Ok(_) => {}
+        Err(WriteError::Path(PathError::NotFound)) => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let target = safe_path::resolve_new(&ctx.root, path, rel_name)?;
+    let Some(target_dir) = target.parent() else {
+        return Err(WriteError::BadRequest("invalid name"));
+    };
+    let real_dir = safe_path::real_of_new(&ctx.root, target_dir)?;
+    ctx.check_real(Op::Upload, &asked_dir, &real_dir)?;
+
+    // No folder is created here: a folder that isn't there has no partial.
+    let canon = match fs::canonicalize(target_dir) {
+        Ok(c) => c,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if ctx.root.rel_of(&canon) != Some(real_dir.as_path()) {
+        return Err(WriteError::Path(PathError::Forbidden));
+    }
+    Ok(Some(canon.join(part_name(&ctx.caller, file_name, token))))
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// One partial's write lock. `closed` is set under the lock once the partial is placed, deleted
+/// or expired; a [`Writer`] still holding the slot then refuses to write.
+#[derive(Default)]
+struct Slot {
+    state: Mutex<State>,
+    closed: AtomicBool,
+}
+
+#[derive(Default)]
+struct State {
+    /// The open append handle, from the first write.
+    file: Option<File>,
+}
+
+impl Slot {
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+}
+
+/// What a finished upload answered, kept briefly so a client that missed the answer can ask
+/// again.
+#[derive(Debug, Clone)]
+pub struct Done {
+    pub total: u64,
+    pub placed: Placed,
+}
+
+struct Memo {
+    at: Instant,
+    done: Done,
+}
+
+/// What [`Partials::scan`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Scan {
+    /// Partial files registered.
+    pub registered: usize,
+    /// The walk stopped at its entry cap.
+    pub capped: bool,
+}
+
+/// Every partial the server knows about, with its write lock, and the memo of finished uploads.
+#[derive(Default)]
+pub struct Partials {
+    slots: Mutex<HashMap<PathBuf, Arc<Slot>>>,
+    done: Mutex<HashMap<PathBuf, Memo>>,
+}
+
+impl Partials {
+    /// The slot for `path`, a new one when there is none or the old one is closed.
+    fn slot(&self, path: &Path) -> Arc<Slot> {
+        let mut slots = lock(&self.slots);
+        match slots.get(path) {
+            Some(s) if !s.is_closed() => s.clone(),
+            _ => {
+                let s = Arc::new(Slot::default());
+                slots.insert(path.to_path_buf(), s.clone());
+                s
+            }
+        }
+    }
+
+    /// Drops the registry entry of `path` if it is still `slot`.
+    fn forget(&self, path: &Path, slot: &Arc<Slot>) {
+        let mut slots = lock(&self.slots);
+        if slots.get(path).is_some_and(|s| Arc::ptr_eq(s, slot)) {
+            slots.remove(path);
+        }
+    }
+
+    /// A writer for the partial at `path` (from [`part_path`] or [`locate`]). `private` creates
+    /// the file 0600 on Unix, for when an upload mode is set.
+    pub fn writer(self: &Arc<Self>, path: PathBuf, private: bool) -> Writer {
+        Writer {
+            partials: self.clone(),
+            slot: self.slot(&path),
+            path,
+            private,
+        }
+    }
+
+    /// Deletes the partial at `path` if it is a regular file, and closes its slot so a writer
+    /// still holding it can't write again. Nothing else is touched: a link or a folder stays.
+    pub fn discard(&self, path: &Path) -> WriteResult<()> {
+        let slot = self.slot(path);
+        let mut st = lock(&slot.state);
+        st.file = None;
+        let removed = match fs::symlink_metadata(path) {
+            Ok(m) if m.is_file() => match fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(WriteError::from(e)),
+            },
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(WriteError::from(e)),
+        };
+        slot.close();
+        drop(st);
+        self.forget(path, &slot);
+        lock(&self.done).remove(path);
+        removed
+    }
+
+    /// Registers every leftover partial under `root`, found with one walk that follows no link
+    /// and looks at no more than `max_entries` entries.
+    pub fn scan(&self, root: &Path, max_entries: usize) -> Scan {
+        let mut scan = Scan {
+            registered: 0,
+            capped: false,
+        };
+        let mut seen = 0usize;
+        for entry in WalkDir::new(root).follow_links(false) {
+            let Ok(entry) = entry else { continue };
+            seen += 1;
+            if seen > max_entries {
+                scan.capped = true;
+                break;
+            }
+            if entry.file_type().is_file() && entry.file_name().to_str().is_some_and(is_upload_temp)
+            {
+                let mut slots = lock(&self.slots);
+                slots.entry(entry.into_path()).or_default();
+                scan.registered += 1;
+            }
+        }
+        scan
+    }
+
+    /// Deletes the registered partials last written `expiry` or more before `now`, and returns
+    /// how many it removed. A partial that is being written (its lock is taken) is skipped. A
+    /// registered path that is gone, or is no longer a regular file, is forgotten and left alone.
+    pub fn sweep(&self, now: SystemTime, expiry: Duration) -> usize {
+        let slots: Vec<(PathBuf, Arc<Slot>)> = lock(&self.slots)
+            .iter()
+            .map(|(p, s)| (p.clone(), s.clone()))
+            .collect();
+        let mut removed = 0;
+        for (path, slot) in slots {
+            let mut st = match slot.state.try_lock() {
+                Ok(st) => st,
+                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => continue,
+            };
+            let expired = match fs::symlink_metadata(&path) {
+                Ok(m) if m.is_file() => m
+                    .modified()
+                    .ok()
+                    .and_then(|t| now.duration_since(t).ok())
+                    .is_some_and(|age| age >= expiry),
+                // Gone, or not ours to touch: forget it.
+                _ => {
+                    st.file = None;
+                    slot.close();
+                    drop(st);
+                    self.forget(&path, &slot);
+                    continue;
+                }
+            };
+            if !expired {
+                continue;
+            }
+            st.file = None;
+            if fs::remove_file(&path).is_ok() || !path.exists() {
+                slot.close();
+                drop(st);
+                self.forget(&path, &slot);
+                lock(&self.done).remove(&path);
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    /// Remembers that the upload at `path` finished with `total` bytes and answered `placed`.
+    pub fn remember(&self, path: &Path, total: u64, placed: Placed) {
+        self.remember_at(path, total, placed, Instant::now());
+    }
+
+    fn remember_at(&self, path: &Path, total: u64, placed: Placed, now: Instant) {
+        let mut done = lock(&self.done);
+        done.retain(|_, m| now.saturating_duration_since(m.at) < DONE_TTL);
+        if done.len() >= DONE_CAP && !done.contains_key(path) {
+            let oldest = done
+                .iter()
+                .min_by_key(|(_, m)| m.at)
+                .map(|(p, _)| p.clone());
+            if let Some(oldest) = oldest {
+                done.remove(&oldest);
+            }
+        }
+        done.insert(
+            path.to_path_buf(),
+            Memo {
+                at: now,
+                done: Done { total, placed },
+            },
+        );
+    }
+
+    /// The remembered answer of a finished upload at `path`, if it is still fresh.
+    pub fn recall(&self, path: &Path) -> Option<Done> {
+        self.recall_at(path, Instant::now())
+    }
+
+    fn recall_at(&self, path: &Path, now: Instant) -> Option<Done> {
+        let done = lock(&self.done);
+        let memo = done.get(path)?;
+        (now.saturating_duration_since(memo.at) < DONE_TTL).then(|| memo.done.clone())
+    }
+}
+
+/// Appends to one partial. Cheap to clone; clones share the lock and the file handle.
+#[derive(Clone)]
+pub struct Writer {
+    partials: Arc<Partials>,
+    slot: Arc<Slot>,
+    path: PathBuf,
+    private: bool,
+}
+
+impl Writer {
+    /// The partial's path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The bytes held now.
+    pub fn held(&self) -> WriteResult<u64> {
+        let st = lock(&self.slot.state);
+        match self.held_in(&st) {
+            Ok(n) => Ok(n),
+            Err(AppendError::Write(e)) => Err(e),
+            Err(AppendError::Offset(n)) => Ok(n),
+        }
+    }
+
+    fn held_in(&self, st: &State) -> Result<u64, AppendError> {
+        match &st.file {
+            Some(f) => Ok(f.metadata()?.len()),
+            None => Ok(held(&self.path)?),
+        }
+    }
+
+    /// Whether a chunk at `offset` would be stored, before the body is read. Creates nothing.
+    pub fn check(&self, offset: u64) -> Result<(), AppendError> {
+        let st = lock(&self.slot.state);
+        let have = self.held_in(&st)?;
+        if self.slot.is_closed() || have != offset {
+            return Err(AppendError::Offset(have));
+        }
+        Ok(())
+    }
+
+    /// Stores `data` when `offset` is the number of bytes held, and returns the bytes held after.
+    /// The check and the write are one step under the lock. An empty `data` stores nothing and
+    /// creates nothing.
+    pub fn append(&self, offset: u64, data: &[u8]) -> Result<u64, AppendError> {
+        let mut st = lock(&self.slot.state);
+        let have = self.held_in(&st)?;
+        if self.slot.is_closed() || have != offset {
+            return Err(AppendError::Offset(have));
+        }
+        if data.is_empty() {
+            return Ok(have);
+        }
+        if st.file.is_none() {
+            let file = open_append(&self.path, self.private)?;
+            let len = file.metadata()?.len();
+            if len != offset {
+                return Err(AppendError::Offset(len));
+            }
+            st.file = Some(file);
+        }
+        let Some(file) = st.file.as_mut() else {
+            return Ok(have);
+        };
+        if let Err(e) = file.write_all(data) {
+            // How much of the chunk landed is unknown: the next call reads the length afresh.
+            st.file = None;
+            return Err(e.into());
+        }
+        drop(st);
+        lock(&self.partials.done).remove(&self.path);
+        Ok(offset + data.len() as u64)
+    }
+
+    /// Completes the upload: when exactly `total` bytes are held, and the path still is the file
+    /// written (same device and inode on Unix), moves it into place with [`finish_upload`]. `up`
+    /// must be the target of this partial, with `up.part` set to [`Writer::path`]. On success the
+    /// slot is closed and forgotten and, with `remember`, the answer is kept for
+    /// [`Partials::recall`]. On failure (a name conflict, a failed precondition) the partial
+    /// stays, and so does what the client sent.
+    pub fn finish(
+        &self,
+        ctx: &Ctx,
+        up: &UploadTarget,
+        total: u64,
+        remember: bool,
+    ) -> Result<Placed, AppendError> {
+        if up.part != self.path {
+            return Err(WriteError::Forbidden("the upload names another partial").into());
+        }
+        let mut st = lock(&self.slot.state);
+        let have = self.held_in(&st)?;
+        if self.slot.is_closed() || have != total {
+            return Err(AppendError::Offset(have));
+        }
+        let file = match st.file.take() {
+            Some(f) => f,
+            // Nothing was written in this process (a restart, or a zero-byte file).
+            None => open_append(&self.path, self.private)?,
+        };
+        check_same_file(&self.path, &file, total)?;
+        if ctx.upload_mode.is_none() {
+            file.sync_all()?;
+        }
+        let placed = finish_upload(ctx, up, file)?;
+        self.slot.close();
+        drop(st);
+        self.partials.forget(&self.path, &self.slot);
+        if remember {
+            self.partials.remember(&self.path, total, placed.clone());
+        }
+        Ok(placed)
+    }
+}
+
+/// Opens the partial for appending, creating it when it isn't there. An existing file is opened
+/// without `create`, a missing one with `create_new`, which never follows a link, and the handle
+/// must be the very file at the path.
+fn open_append(path: &Path, private: bool) -> Result<File, AppendError> {
+    let mut opts = OpenOptions::new();
+    opts.append(true);
+    match opts.open(path) {
+        Ok(file) => {
+            let meta = fs::symlink_metadata(path)?;
+            if !meta.is_file() || !same_file(&meta, &file.metadata()?) {
+                return Err(WriteError::Path(PathError::Forbidden).into());
+            }
+            Ok(file)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let mut opts = OpenOptions::new();
+            opts.append(true).create_new(true);
+            #[cfg(unix)]
+            if private {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            #[cfg(not(unix))]
+            let _ = private;
+            match opts.open(path) {
+                Ok(file) => Ok(file),
+                // Something appeared meanwhile: report what is held now.
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    Err(AppendError::Offset(held(path)?))
+                }
+                Err(e) => Err(e.into()),
+            }
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Fails unless `path` is a regular file of `total` bytes that is `file` itself.
+fn check_same_file(path: &Path, file: &File, total: u64) -> Result<(), AppendError> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.len() != total || !same_file(&meta, &file.metadata()?) {
+        return Err(WriteError::Conflict("the partial upload changed on disk").into());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(not(unix))]
+fn same_file(_a: &fs::Metadata, _b: &fs::Metadata) -> bool {
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::access::{Access, Ops};
+    use crate::names::NameFilter;
+    use crate::safe_path::Root;
+    use crate::write::{OnConflict, Preconditions, prepare_upload};
+
+    fn ctx_for(root: &Path, caller: Caller) -> Ctx {
+        Ctx {
+            root: Arc::new(Root::new(root).unwrap()),
+            access: Arc::new(Access::from_flags(Ops::ALL, &[], false)),
+            caller,
+            names: Arc::new(NameFilter::default()),
+            show_dir: true,
+            follow_external: false,
+            mimetypes: None,
+            upload_mode: None,
+            sibling_exts: Vec::new(),
+            webdav: false,
+        }
+    }
+
+    fn ctx(root: &Path) -> Ctx {
+        ctx_for(root, Caller::Anonymous)
+    }
+
+    fn user(name: &str) -> Caller {
+        Caller::User(Arc::from(name))
+    }
+
+    fn target(ctx: &Ctx, name: &str, on_conflict: OnConflict) -> UploadTarget {
+        let mut up = prepare_upload(ctx, "/", name, on_conflict, Preconditions::default()).unwrap();
+        up.part = part_path(ctx, &up, Some("t"));
+        up
+    }
+
+    fn partials() -> Arc<Partials> {
+        Arc::new(Partials::default())
+    }
+
+    fn registered(p: &Partials, path: &Path) -> bool {
+        lock(&p.slots).contains_key(path)
+    }
+
+    fn placed(ctx: &Ctx, dir: &Path) -> Placed {
+        let file = dir.join("memo.txt");
+        fs::write(&file, "x").unwrap();
+        let entry = ctx.entry("/", "memo.txt", &file).unwrap();
+        Placed {
+            entry,
+            replaced: false,
+            etag: "\"x\"".into(),
+        }
+    }
+
+    #[test]
+    fn name_is_stable_and_differs_by_caller_name_and_token() {
+        let anon = Caller::Anonymous;
+        let a = part_name(&anon, "f.bin", None);
+        assert_eq!(a, part_name(&anon, "f.bin", None));
+        assert!(crate::names::is_upload_temp(&a));
+        assert_eq!(a.len(), ".serv-upload-".len() + 32 + ".part".len());
+        assert_ne!(a, part_name(&user("a"), "f.bin", None));
+        assert_ne!(
+            part_name(&user("a"), "f.bin", None),
+            part_name(&user("b"), "f.bin", None)
+        );
+        assert_ne!(a, part_name(&anon, "g.bin", None));
+        assert_ne!(a, part_name(&anon, "f.bin", Some("t")));
+        assert_ne!(
+            part_name(&anon, "f.bin", Some("t")),
+            part_name(&anon, "f.bin", Some("u"))
+        );
+        // A user called `a` is not the anonymous caller.
+        assert_ne!(a, part_name(&user(""), "f.bin", None));
+    }
+
+    #[test]
+    fn tokens() {
+        assert!(valid_token("abc-DEF_1.2"));
+        assert!(valid_token(&"a".repeat(64)));
+        assert!(!valid_token(""));
+        assert!(!valid_token(&"a".repeat(65)));
+        assert!(!valid_token("a b"));
+        assert!(!valid_token("a/b"));
+        assert!(!valid_token("é"));
+    }
+
+    #[test]
+    fn append_refuses_a_wrong_offset_and_reports_the_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".serv-upload-a.part");
+        let w = partials().writer(path.clone(), false);
+        assert!(matches!(w.append(5, b"x"), Err(AppendError::Offset(0))));
+        assert!(!path.exists(), "a refused chunk creates nothing");
+        assert_eq!(w.append(0, b"hello").unwrap(), 5);
+        assert!(matches!(w.append(0, b"x"), Err(AppendError::Offset(5))));
+        assert!(matches!(w.append(9, b"x"), Err(AppendError::Offset(5))));
+        assert!(matches!(w.check(4), Err(AppendError::Offset(5))));
+        w.check(5).unwrap();
+        assert_eq!(w.append(5, b" world").unwrap(), 11);
+        assert_eq!(fs::read(&path).unwrap(), b"hello world");
+        assert_eq!(w.held().unwrap(), 11);
+    }
+
+    #[test]
+    fn an_empty_chunk_stores_and_creates_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".serv-upload-a.part");
+        let w = partials().writer(path.clone(), false);
+        assert_eq!(w.append(0, b"").unwrap(), 0);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_new_writer_continues_a_partial_from_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".serv-upload-a.part");
+        fs::write(&path, "abc").unwrap();
+        let w = partials().writer(path.clone(), false);
+        assert!(matches!(w.append(0, b"x"), Err(AppendError::Offset(3))));
+        assert_eq!(w.append(3, b"def").unwrap(), 6);
+        assert_eq!(fs::read(&path).unwrap(), b"abcdef");
+    }
+
+    #[test]
+    fn two_writers_on_one_partial_never_interleave() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".serv-upload-a.part");
+        let p = partials();
+        let mut threads = Vec::new();
+        for letter in *b"ABCD" {
+            let w = p.writer(path.clone(), false);
+            threads.push(std::thread::spawn(move || {
+                let chunk = [letter; 16];
+                let mut stored = 0;
+                while stored < 20 {
+                    let at = w.held().unwrap();
+                    match w.append(at, &chunk) {
+                        Ok(_) => stored += 1,
+                        Err(AppendError::Offset(_)) => {}
+                        Err(AppendError::Write(e)) => panic!("{e:?}"),
+                    }
+                }
+            }));
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(bytes.len(), 4 * 20 * 16);
+        for block in bytes.chunks(16) {
+            assert!(
+                block.iter().all(|b| *b == block[0]),
+                "interleaved: {block:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn two_writers_at_one_offset_store_one_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".serv-upload-a.part");
+        let p = partials();
+        let (a, b) = (p.writer(path.clone(), false), p.writer(path.clone(), false));
+        let ra = a.append(0, b"AAAA");
+        let rb = b.append(0, b"BBBB");
+        assert!(matches!(ra, Ok(4)));
+        assert!(matches!(rb, Err(AppendError::Offset(4))));
+        assert_eq!(fs::read(&path).unwrap(), b"AAAA");
+    }
+
+    #[test]
+    fn a_closed_slot_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".serv-upload-a.part");
+        let p = partials();
+        let w = p.writer(path.clone(), false);
+        w.append(0, b"abc").unwrap();
+        p.discard(&path).unwrap();
+        assert!(!path.exists());
+        assert!(matches!(w.append(0, b"x"), Err(AppendError::Offset(0))));
+        assert!(matches!(w.check(0), Err(AppendError::Offset(0))));
+        assert!(!path.exists());
+        // A writer made after the discard starts a new partial.
+        let w2 = p.writer(path.clone(), false);
+        assert_eq!(w2.append(0, b"new").unwrap(), 3);
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+    }
+
+    #[test]
+    fn discard_removes_only_a_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = partials();
+        let missing = dir.path().join(".serv-upload-none.part");
+        p.discard(&missing).unwrap();
+        p.discard(&missing).unwrap();
+
+        let folder = dir.path().join(".serv-upload-dir.part");
+        fs::create_dir(&folder).unwrap();
+        p.discard(&folder).unwrap();
+        assert!(folder.is_dir());
+
+        #[cfg(unix)]
+        {
+            let victim = dir.path().join("victim.txt");
+            fs::write(&victim, "keep").unwrap();
+            let link = dir.path().join(".serv-upload-link.part");
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+            p.discard(&link).unwrap();
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
+            assert!(fs::symlink_metadata(&link).is_ok());
+        }
+    }
+
+    #[test]
+    fn finish_places_the_file_and_forgets_the_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let ctx = ctx(&root);
+        let up = target(&ctx, "big.bin", OnConflict::Fail);
+        let p = partials();
+        let w = p.writer(up.part.clone(), false);
+        w.append(0, b"hello ").unwrap();
+        // Not all there yet.
+        assert!(matches!(
+            w.finish(&ctx, &up, 11, true),
+            Err(AppendError::Offset(6))
+        ));
+        assert!(!root.join("big.bin").exists());
+        w.append(6, b"world").unwrap();
+        let placed = w.finish(&ctx, &up, 11, true).unwrap();
+        assert_eq!(placed.entry.name, "big.bin");
+        assert_eq!(fs::read(root.join("big.bin")).unwrap(), b"hello world");
+        assert!(!up.part.exists());
+        assert!(!registered(&p, &up.part));
+        // The slot is closed for the writer still holding it.
+        assert!(matches!(w.append(11, b"x"), Err(AppendError::Offset(0))));
+        // With `remember`, the answer is kept.
+        let done = p.recall(&up.part).unwrap();
+        assert_eq!(done.total, 11);
+        assert_eq!(done.placed.entry.name, "big.bin");
+    }
+
+    #[test]
+    fn finish_without_remember_keeps_no_memo() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let ctx = ctx(&root);
+        let up = target(&ctx, "f.txt", OnConflict::Fail);
+        let p = partials();
+        let w = p.writer(up.part.clone(), false);
+        w.append(0, b"abc").unwrap();
+        w.finish(&ctx, &up, 3, false).unwrap();
+        assert!(p.recall(&up.part).is_none());
+    }
+
+    #[test]
+    fn finish_makes_a_zero_byte_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let ctx = ctx(&root);
+        let up = target(&ctx, "empty", OnConflict::Fail);
+        let w = partials().writer(up.part.clone(), false);
+        w.finish(&ctx, &up, 0, false).unwrap();
+        assert_eq!(fs::read(root.join("empty")).unwrap(), b"");
+        assert!(!up.part.exists());
+    }
+
+    #[test]
+    fn finish_after_a_restart_uses_the_file_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let ctx = ctx(&root);
+        let up = target(&ctx, "f.txt", OnConflict::Fail);
+        fs::write(&up.part, "stored before").unwrap();
+        let w = partials().writer(up.part.clone(), false);
+        w.finish(&ctx, &up, 13, false).unwrap();
+        assert_eq!(fs::read(root.join("f.txt")).unwrap(), b"stored before");
+    }
+
+    #[test]
+    fn a_name_conflict_at_finish_keeps_the_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let ctx = ctx(&root);
+        let up = target(&ctx, "f.txt", OnConflict::Fail);
+        let w = partials().writer(up.part.clone(), false);
+        w.append(0, b"new").unwrap();
+        fs::write(root.join("f.txt"), "old").unwrap();
+        let err = w.finish(&ctx, &up, 3, true).unwrap_err();
+        assert!(matches!(err, AppendError::Write(WriteError::Conflict(_))));
+        assert_eq!(fs::read(root.join("f.txt")).unwrap(), b"old");
+        assert_eq!(fs::read(&up.part).unwrap(), b"new");
+        // Still usable: the same bytes complete under another name.
+        let mut again = target(&ctx, "f.txt", OnConflict::Rename);
+        again.part = up.part.clone();
+        let placed = w.finish(&ctx, &again, 3, true).unwrap();
+        assert_eq!(placed.entry.name, "f (1).txt");
+        assert_eq!(fs::read(root.join("f (1).txt")).unwrap(), b"new");
+        assert!(!up.part.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finish_refuses_when_the_path_is_another_file_than_the_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let ctx = ctx(&root);
+        let up = target(&ctx, "f.txt", OnConflict::Fail);
+        let w = partials().writer(up.part.clone(), false);
+        w.append(0, b"abc").unwrap();
+        // Another file with the same name and size takes the path.
+        fs::remove_file(&up.part).unwrap();
+        fs::write(&up.part, "xyz").unwrap();
+        let err = w.finish(&ctx, &up, 3, false).unwrap_err();
+        assert!(
+            matches!(err, AppendError::Write(WriteError::Conflict(_))),
+            "{err:?}"
+        );
+        assert!(!root.join("f.txt").exists());
+        assert_eq!(fs::read(&up.part).unwrap(), b"xyz");
+    }
+
+    #[test]
+    fn finish_refuses_the_wrong_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let ctx = ctx(&root);
+        let up = target(&ctx, "f.txt", OnConflict::Fail);
+        let w = partials().writer(root.join(".serv-upload-other.part"), false);
+        assert!(matches!(
+            w.finish(&ctx, &up, 0, false),
+            Err(AppendError::Write(WriteError::Forbidden(_)))
+        ));
+        assert!(!root.join("f.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn held_refuses_a_symlink_and_a_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside.txt");
+        fs::write(&outside, "secret").unwrap();
+        let link = dir.path().join(".serv-upload-l.part");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(matches!(
+            held(&link),
+            Err(WriteError::Path(PathError::Forbidden))
+        ));
+        let folder = dir.path().join(".serv-upload-d.part");
+        fs::create_dir(&folder).unwrap();
+        assert!(matches!(
+            held(&folder),
+            Err(WriteError::Path(PathError::Forbidden))
+        ));
+        assert_eq!(held(&dir.path().join(".serv-upload-none.part")).unwrap(), 0);
+
+        // A writer never writes through the link.
+        let w = partials().writer(link.clone(), false);
+        assert!(matches!(
+            w.append(0, b"x"),
+            Err(AppendError::Write(WriteError::Path(PathError::Forbidden)))
+        ));
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "secret");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_link_at_the_partial_creates_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("created-by-attack");
+        let link = dir.path().join(".serv-upload-l.part");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        // The race the check in `held` can't see: the link appears after it.
+        let err = open_append(&link, false).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                AppendError::Write(WriteError::Path(PathError::Forbidden))
+            ),
+            "{err:?}"
+        );
+        assert!(!outside.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_partial_is_created_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".serv-upload-a.part");
+        partials()
+            .writer(path.clone(), true)
+            .append(0, b"x")
+            .unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn sweep_removes_only_expired_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = partials();
+        let old = dir.path().join(".serv-upload-old.part");
+        let gone = dir.path().join(".serv-upload-gone.part");
+        let folder = dir.path().join(".serv-upload-dir.part");
+        let other = dir.path().join("plain.txt");
+        fs::write(&old, "x").unwrap();
+        fs::write(&other, "keep").unwrap();
+        fs::create_dir(&folder).unwrap();
+        for path in [&old, &gone, &folder] {
+            p.writer(path.clone(), false);
+        }
+        let hour = Duration::from_secs(3600);
+        let now = SystemTime::now();
+        // Not old enough.
+        assert_eq!(p.sweep(now, hour), 0);
+        assert!(old.exists());
+        assert!(registered(&p, &old));
+        // Gone and non-regular paths are forgotten at once, and the folder is left alone.
+        assert!(!registered(&p, &gone));
+        assert!(!registered(&p, &folder));
+        assert!(folder.is_dir());
+        // Old enough.
+        assert_eq!(p.sweep(now + 2 * hour, hour), 1);
+        assert!(!old.exists());
+        assert!(!registered(&p, &old));
+        assert_eq!(fs::read_to_string(&other).unwrap(), "keep");
+        assert_eq!(p.sweep(now + 2 * hour, hour), 0);
+    }
+
+    #[test]
+    fn sweep_uses_the_age_at_the_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = partials();
+        let path = dir.path().join(".serv-upload-a.part");
+        fs::write(&path, "x").unwrap();
+        let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        p.writer(path.clone(), false);
+        let hour = Duration::from_secs(3600);
+        assert_eq!(p.sweep(mtime + hour - Duration::from_secs(1), hour), 0);
+        assert_eq!(p.sweep(mtime + hour, hour), 1);
+    }
+
+    #[test]
+    fn sweep_skips_a_busy_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = partials();
+        let path = dir.path().join(".serv-upload-a.part");
+        let w = p.writer(path.clone(), false);
+        w.append(0, b"abc").unwrap();
+        let far = SystemTime::now() + Duration::from_secs(10 * 3600);
+        let guard = lock(&w.slot.state);
+        assert_eq!(p.sweep(far, Duration::from_secs(1)), 0);
+        assert!(path.exists());
+        drop(guard);
+        assert_eq!(p.sweep(far, Duration::from_secs(1)), 1);
+        assert!(!path.exists());
+        // The writer holding the removed partial's slot can't recreate it.
+        assert!(matches!(w.append(3, b"x"), Err(AppendError::Offset(0))));
+        assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sweep_leaves_a_link_and_its_target_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = partials();
+        let victim = dir.path().join("victim.txt");
+        fs::write(&victim, "keep").unwrap();
+        let link = dir.path().join(".serv-upload-l.part");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        p.writer(link.clone(), false);
+        let far = SystemTime::now() + Duration::from_secs(10 * 3600);
+        assert_eq!(p.sweep(far, Duration::from_secs(1)), 0);
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
+        assert!(fs::symlink_metadata(&link).is_ok());
+        assert!(!registered(&p, &link));
+    }
+
+    #[test]
+    fn scan_registers_only_matching_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        let deep = root.join("a/b/.serv-upload-0123456789abcdef.part");
+        let top = root.join(".serv-upload-0123456789abcdef0123456789abcdef.part");
+        let plain = root.join("a/notes.part");
+        let wrong_ext = root.join(".serv-upload-x.tmp");
+        let folder = root.join(".serv-upload-folder.part");
+        for f in [&deep, &top, &plain, &wrong_ext] {
+            fs::write(f, "x").unwrap();
+        }
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join(".serv-upload-inner.part"), "x").unwrap();
+        #[cfg(unix)]
+        {
+            let victim = root.join("victim.txt");
+            fs::write(&victim, "keep").unwrap();
+            std::os::unix::fs::symlink(&victim, root.join(".serv-upload-link.part")).unwrap();
+            // A link to a folder holding a partial isn't walked.
+            let elsewhere = tempfile::tempdir().unwrap();
+            fs::write(elsewhere.path().join(".serv-upload-out.part"), "x").unwrap();
+            std::os::unix::fs::symlink(elsewhere.path(), root.join("out")).unwrap();
+            let p = partials();
+            let scan = p.scan(root, SCAN_CAP);
+            assert!(!scan.capped);
+            assert_eq!(scan.registered, 3);
+            assert!(!registered(&p, &root.join(".serv-upload-link.part")));
+            assert!(!registered(
+                &p,
+                &elsewhere.path().join(".serv-upload-out.part")
+            ));
+            assert!(!registered(&p, &root.join("out/.serv-upload-out.part")));
+        }
+        #[cfg(not(unix))]
+        {
+            let p = partials();
+            assert_eq!(p.scan(root, SCAN_CAP).registered, 3);
+        }
+        let p = partials();
+        p.scan(root, SCAN_CAP);
+        assert!(registered(&p, &deep));
+        assert!(registered(&p, &top));
+        assert!(registered(&p, &folder.join(".serv-upload-inner.part")));
+        assert!(!registered(&p, &plain));
+        assert!(!registered(&p, &wrong_ext));
+        assert!(!registered(&p, &folder));
+    }
+
+    #[test]
+    fn scan_stops_at_its_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..20 {
+            fs::write(dir.path().join(format!(".serv-upload-{i}.part")), "x").unwrap();
+        }
+        let p = partials();
+        let scan = p.scan(dir.path(), 5);
+        assert!(scan.capped);
+        assert!(scan.registered < 5);
+        let all = partials().scan(dir.path(), 100);
+        assert!(!all.capped);
+        assert_eq!(all.registered, 20);
+    }
+
+    #[test]
+    fn a_scanned_partial_expires() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".serv-upload-0123456789abcdef.part");
+        fs::write(&path, "x").unwrap();
+        let p = partials();
+        p.scan(dir.path(), SCAN_CAP);
+        let far = SystemTime::now() + Duration::from_secs(10 * 3600);
+        assert_eq!(p.sweep(far, Duration::from_secs(3600)), 1);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn the_memo_expires_and_is_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let ctx = ctx(&root);
+        let p = partials();
+        let pl = placed(&ctx, &root);
+        let start = Instant::now();
+        let key = |i: usize| PathBuf::from(format!("/x/.serv-upload-{i}.part"));
+
+        p.remember_at(&key(0), 7, pl.clone(), start);
+        assert_eq!(p.recall_at(&key(0), start).unwrap().total, 7);
+        assert!(
+            p.recall_at(&key(0), start + DONE_TTL - Duration::from_secs(1))
+                .is_some()
+        );
+        assert!(p.recall_at(&key(0), start + DONE_TTL).is_none());
+        assert!(p.recall_at(&key(1), start).is_none());
+
+        // Expired entries go when another is added.
+        p.remember_at(&key(1), 1, pl.clone(), start + DONE_TTL);
+        assert_eq!(lock(&p.done).len(), 1);
+
+        // At the cap the oldest goes.
+        let p = partials();
+        for i in 0..DONE_CAP + 10 {
+            p.remember_at(
+                &key(i),
+                1,
+                pl.clone(),
+                start + Duration::from_millis(i as u64),
+            );
+        }
+        assert_eq!(lock(&p.done).len(), DONE_CAP);
+        assert!(p.recall_at(&key(0), start).is_none());
+        assert!(p.recall_at(&key(DONE_CAP + 9), start).is_some());
+    }
+
+    #[test]
+    fn writing_again_forgets_the_memo() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let ctx = ctx(&root);
+        let p = partials();
+        let path = root.join(".serv-upload-a.part");
+        p.remember(&path, 3, placed(&ctx, &root));
+        assert!(p.recall(&path).is_some());
+        p.writer(path.clone(), false).append(0, b"new").unwrap();
+        assert!(p.recall(&path).is_none());
+    }
+
+    #[test]
+    fn locate_finds_the_partial_next_to_the_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir_all(root.join("inbox/sub")).unwrap();
+        let ctx = ctx(&root);
+        let at = |path, name, token| locate(&ctx, path, name, token);
+
+        let p = at("/inbox", "f.bin", Some("tok")).unwrap().unwrap();
+        assert_eq!(
+            p,
+            root.join("inbox")
+                .join(part_name(&Caller::Anonymous, "f.bin", Some("tok")))
+        );
+        // The same place `prepare_upload` and `part_path` give.
+        let up = prepare_upload(
+            &ctx,
+            "/inbox",
+            "f.bin",
+            OnConflict::Fail,
+            Preconditions::default(),
+        )
+        .unwrap();
+        assert_eq!(part_path(&ctx, &up, Some("tok")), p);
+
+        let nested = at("/inbox", "sub/f.bin", None).unwrap().unwrap();
+        assert_eq!(nested.parent().unwrap(), root.join("inbox/sub"));
+        assert_ne!(nested.file_name(), p.file_name());
+
+        // A folder that isn't there has no partial, and nothing is created for the question.
+        assert!(at("/inbox", "new/deeper/f.bin", None).unwrap().is_none());
+        assert!(at("/nope", "f.bin", None).unwrap().is_none());
+        assert!(!root.join("inbox/new").exists());
+        assert!(!root.join("nope").exists());
+    }
+
+    #[test]
+    fn locate_applies_the_upload_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir(root.join("inbox")).unwrap();
+        fs::write(root.join("file.txt"), "x").unwrap();
+        let ctx = ctx(&root);
+        let at = |path: &str, name: &str, token| locate(&ctx, path, name, token);
+        assert!(at("/", "../x", None).is_err());
+        assert!(at("/", "a/../x", None).is_err());
+        assert!(at("/..", "x", None).is_err());
+        assert!(at("/", "/x", None).is_err());
+        assert!(at("/", "", None).is_err());
+        assert!(at("/", ".serv-upload-abc.part", None).is_err());
+        assert!(matches!(
+            at("/__serv", "x", None),
+            Err(WriteError::Forbidden(_))
+        ));
+        assert!(matches!(
+            at("/", "f", Some("bad token")),
+            Err(WriteError::BadRequest(_))
+        ));
+        assert!(matches!(
+            at("/file.txt", "x", None),
+            Err(WriteError::BadRequest(_))
+        ));
+
+        // A folder without `upload` is refused, and an unreadable name leaks nothing.
+        let mut denied = ctx.clone();
+        denied.access = Arc::new(Access::from_flags(Ops::READ, &[], false));
+        assert!(matches!(
+            locate(&denied, "/inbox", "f", None),
+            Err(WriteError::Denied { op: Op::Upload, .. })
+        ));
+        assert!(matches!(
+            locate(&denied, "/missing", "f", None),
+            Err(WriteError::Denied { op: Op::Upload, .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn locate_refuses_a_folder_link_leaving_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("out")).unwrap();
+        let ctx = ctx(&root);
+        assert!(locate(&ctx, "/out", "f", None).is_err());
+        assert!(locate(&ctx, "/", "out/f", None).is_err());
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+    }
+}
