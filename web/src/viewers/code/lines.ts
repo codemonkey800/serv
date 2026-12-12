@@ -39,3 +39,15 @@ export function splitLines(text: string): string[] {
   if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
   return lines;
 }
+
+/**
+ * The editor's line for viewer line `line`. The viewer numbers rows by `splitLines` (`\n` and `\r\n`),
+ * the editor's text has every lone `\r` as a line break too, so each one in the rows above counts.
+ */
+export function editorLine(lines: string[], line: number): number {
+  let n = line;
+  for (let i = 0; i < line - 1 && i < lines.length; i++) {
+    for (const c of lines[i]) if (c === '\r') n++;
+  }
+  return n;
+}

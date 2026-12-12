@@ -9,7 +9,7 @@ import { clearPreloads } from '../../viewer/preload';
 import type { EditProps, ViewerProps } from '../types';
 import { ToastHost } from '../../lib/toast';
 import CodeViewer, { MAX_BYTES, WRAP_KEY } from '.';
-import { clickRange, lineHash, parseLineHash, splitLines } from './lines';
+import { clickRange, editorLine, lineHash, parseLineHash, splitLines } from './lines';
 
 const hl = vi.hoisted(() => ({ calls: [] as { lang: string | null; theme: string }[] }));
 vi.mock('../../lib/highlight', async (orig) => {
@@ -299,6 +299,19 @@ describe('code viewer, plain path', () => {
   });
 });
 
+describe('editorLine', () => {
+  it('is the line itself without lone CRs', () => {
+    expect(editorLine(splitLines('a\r\nb\nc\n'), 3)).toBe(3);
+  });
+
+  it('adds each lone CR in the rows above', () => {
+    // Rows: "a\rb" (two editor lines), "c", "d".
+    expect(editorLine(splitLines('a\rb\nc\nd\n'), 1)).toBe(1);
+    expect(editorLine(splitLines('a\rb\nc\nd\n'), 2)).toBe(3);
+    expect(editorLine(splitLines('a\rb\nc\nd\n'), 3)).toBe(4);
+  });
+});
+
 describe('edit mode', () => {
   /** Serves `body` for GET and answers a PUT with the text it carried, as the server would. */
   function disk(body: string) {
@@ -402,6 +415,21 @@ describe('edit mode', () => {
     it('does the same for a text file', async () => {
       const field = await open(entry('a.txt', 'text', text.length), 9 * ROW, 'click');
       expect(field.selectionStart).toBe(lineStart(10));
+    });
+
+    it('counts lone CR line endings as lines, as the editor does', async () => {
+      const crText = Array.from({ length: 12 }, (_, i) => `r${i + 1}`).join('\r\n').replace('r4\r\n', 'r4\r').replace('r6\r\n', 'r6\r') + '\n';
+      disk(crText);
+      const e = entry('a.rs', 'code', crText.length);
+      render(() => <CodeViewer {...props(e, editProps({ maxBytes: 1 << 20 }))} />);
+      await settle();
+      // The viewer's row 6 is "r8"; the two lone CRs above it make it line 8 of the editor's text.
+      expect(splitLines(crText)[5]).toBe('r8');
+      layout(5 * ROW);
+      fireEvent.click(document.querySelector('[data-action="edit"]')!);
+      const field = (await vi.waitFor(() => screen.getByLabelText('Edit a.rs'))) as HTMLTextAreaElement;
+      await settle();
+      expect(field.value.slice(field.selectionStart).startsWith('r8')).toBe(true);
     });
 
     it('does not move the caret when E is pressed again while editing', async () => {

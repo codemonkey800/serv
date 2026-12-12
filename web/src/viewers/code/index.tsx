@@ -15,7 +15,7 @@ import Fallback from '../fallback';
 import { createEditMode } from '../edit/mode';
 import { firstVisibleLine } from '../edit/topline';
 import type { ViewerProps } from '../types';
-import { clickRange, parseLineHash, splitLines, writeLineHash, type LineRange } from './lines';
+import { clickRange, editorLine, parseLineHash, splitLines, writeLineHash, type LineRange } from './lines';
 import './code.css';
 
 /** Files over this are fetched with a Range header for their first 10 MB. */
@@ -196,7 +196,7 @@ export default function CodeViewer(props: ViewerProps) {
       saved = { src: props.src, size: e.size };
       setLoaded({ src: props.src, text, truncated: false });
     },
-    () => firstVisibleLine(scrollEl, '.cl[data-line]'),
+    () => editorLine(lines(), firstVisibleLine(scrollEl, '.cl[data-line]')),
   );
 
   const current = () => {
