@@ -197,7 +197,7 @@ The unit is read-only on purpose. Three things have to be true for write mode:
 
 | Part | Setting |
 | --- | --- |
-| serv is told to write | `Environment=SERV_WRITE=1`, or only the operations you want: `SERV_ALLOW_UPLOAD=1`, `SERV_ALLOW_MKDIR=1`, `SERV_ALLOW_RENAME=1`, `SERV_ALLOW_DELETE=1` |
+| serv is told to write | `Environment=SERV_WRITE=1`, or only the operations you want: `SERV_ALLOW_UPLOAD=1`, `SERV_ALLOW_MKDIR=1`, `SERV_ALLOW_RENAME=1`, `SERV_ALLOW_DELETE=1`, `SERV_ALLOW_EDIT=1` |
 | The sandbox allows writes to that one folder | `ReadWritePaths=%f` (`%f` is the folder path) |
 | The service user can write to the folder | `User=` set to the folder's owner, with `DynamicUser=no` |
 

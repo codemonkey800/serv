@@ -74,7 +74,7 @@ src/
   dav/              read-only WebDAV: OPTIONS, PROPFIND, GET
   archive/          zip browsing and streamed folder downloads
   media/            EXIF, video probing and subtitles
-  write/            upload (also for a raw PUT), preconditions, mkdir, rename, move and delete
+  write/            upload (also for a raw PUT), edit (`fs/edit`: a UTF-8 text file of at most 1 MiB, keeping the replaced file's mode), preconditions, mkdir, rename, move and delete
   livereload/       file watcher, SSE and HTML injection
   ui.rs             embedded web UI assets
 web/src/
@@ -82,8 +82,8 @@ web/src/
   browser/          folder browser: list, grid, sorting, selection
   search/           search palette
   viewer/           shared viewer chrome and prev/next navigation
-  viewers/          one folder per viewer: image, video, pdf, markdown...
-  write/            uploads, pastes, dialogs and the upload queue
+  viewers/          one folder per viewer: image, video, pdf, markdown... `edit/` is the shared text editor the code, text and Markdown viewers open
+  write/            uploads, pastes, new files, dialogs and the upload queue
 tests/              Rust integration tests, one file per area
 docs/               API reference, design mockups and README images
 ```

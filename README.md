@@ -45,7 +45,7 @@ serv turns a folder, or a single file, into a web app. Point it at one and you g
 - **Fuzzy search.** Press `/` to search the folder you're in, or everything under the root.
 - **Share one file.** `serv report.pdf` serves that file, with its viewer one `?view` away, and nothing else in its folder.
 - **Links nobody can guess.** `--random-route` puts the share under a random path that is new on every start.
-- **Write mode.** Uploads, new folders, rename, move and delete with one flag, or one switch each, which can be limited to one folder. Guarded by safety checks. An upload whose name is taken can keep both files. On a phone, Upload can take a photo or record a video straight into the folder. **New paste** saves text as a file, and scripts can upload with plain `curl -T`.
+- **Write mode.** Uploads, new folders, rename, move, delete and text editing with one flag, or one switch each, which can be limited to one folder. Guarded by safety checks. An upload whose name is taken can keep both files. On a phone, Upload can take a photo or record a video straight into the folder. **New paste** saves text as a file, **New file** and **Edit** create and change text files in the browser, and scripts can upload with plain `curl -T`.
 - **Per-folder permissions.** Let anyone look and only signed-in users change things, or give each person a folder. Logins can live in a file with `--auth-file`.
 - **Read-only WebDAV.** `--webdav` mounts the folder in Finder, Windows, rclone or davfs2.
 - **Ready for a server.** A TOML config file, a hardened systemd unit in the Linux packages, a health check endpoint, JSON or custom request logs written to a file, shell completions and a man page, and `--path-prefix /files` or a Unix socket to run behind a reverse proxy.
@@ -269,9 +269,20 @@ On a phone or tablet, Upload also offers **Take photo** and **Record video**. Ea
 
 **New paste** saves text as a file without making one first. Paste or type into the box, name it or let serv name it by the time, and it is saved as a `.txt` file in the folder you're in and opened in the viewer. It is in the header, in the Upload menu on a phone, and on `Shift+P`. It needs only `--allow-upload`, and it never replaces a file: a taken name gets a numbered copy.
 
+**Edit** changes a code, text or Markdown file in place. Open the file in the viewer and press `E` or the Edit button, and the viewer becomes an editor; `mod+S` saves, and Esc leaves the field. **New file** makes an empty or short text file with a name you choose, and is in the header, in the Upload menu on a phone, and on `Shift+F`. Both need only `--allow-edit`, with no `--allow-upload`, `--allow-delete` or `--allow-mkdir`, and both go through `PUT /__serv/api/fs/edit` ([`docs/api.md`](docs/api.md#write-routes)). The limits are enforced by the server, not just hidden in the UI:
+
+- **UTF-8 text of at most 1 MiB**, or `--max-upload` when that is smaller. A file over the limit, a binary file, one that isn't UTF-8 and a symlink stay read-only, and the viewer says why. `--allow-edit` is not a way to upload a photo or replace a big file.
+- **No silent overwrite.** A save is checked against the version the editor loaded (`If-Match`). If the file changed meanwhile, the editor says so and offers **Reload** (drop your changes), **Overwrite** (save yours anyway) or **Keep editing**.
+- **Mode kept.** A saved file keeps its permission bits, so a script stays executable. The owner becomes serv's user, as with an upload that replaces a file.
+- **Line endings and BOM.** A file that is all CRLF is saved as CRLF, and a BOM stays. A file that mixes endings is saved as LF, and the editor warns first.
+- **Unsaved changes are guarded.** Closing the viewer, stepping to another file and leaving the page ask you to save or discard first. The browser's Back button is not intercepted.
+- **New file never replaces.** A taken name is refused with 409 `conflict`.
+
+Editing is for the code, text and Markdown viewers. JSON, CSV and HTML files have no Edit button. With `--gzip` or `--brotli`, a file that has a precompressed copy can't be edited, because that copy is what visitors get.
+
 ![Write mode with New folder, New paste and Upload in the header, and an upload queue with one file done and three in progress](docs/images/write-upload.png)
 
-To allow only some of that, use `--allow-upload`, `--allow-mkdir`, `--allow-rename` and `--allow-delete` instead. `--write` is all four. For an upload-only drop box:
+To allow only some of that, use `--allow-upload`, `--allow-mkdir`, `--allow-rename`, `--allow-delete` and `--allow-edit` instead. `--write` is all five. For an upload-only drop box:
 
 ```sh
 serv -a 127.0.0.1 --allow-upload ~/inbox
@@ -406,7 +417,7 @@ allow = { anyone = "upload", alice = "all" }
 | Part | What it is |
 | ---- | ---------- |
 | `path` | A folder, relative to the served folder. It must exist, and neither it nor any folder on the way can be a symlink |
-| Operations | `read`, `upload`, `mkdir`, `rename`, `delete`. `write` is the last four, and `all` is all five |
+| Operations | `read`, `upload`, `mkdir`, `rename`, `delete`, `edit`. `write` is the last five, and `all` is all six |
 | A grant | One operation, or a list of them: `alice = ["read", "upload"]` |
 | `anyone` | Everyone, including visitors who aren't signed in |
 | `users` | Everyone who is signed in |
@@ -438,7 +449,7 @@ A name that is taken answers 409, so a visitor can learn that a name exists. Wit
 #### Other things to know
 
 - **Folders with a rule can't be renamed, moved or deleted.** That includes a folder that holds one, because the change would move the folder a rule covers. A rule's folder and every folder above it are pinned.
-- **Uploaded pages are sandboxed where a limited caller can upload.** In a folder where some caller holds `upload` without holding everything (or while someone who can open the page holds more somewhere else), raw files that can run script as a page (HTML, SVG and the like) are sent with `Content-Security-Policy: sandbox`. Scripts in those pages don't run, which includes the live-reload script. Images, audio, video, fonts and PDF are left alone, and so is a setup where every caller has the same rights, such as `--allow-upload` with no users. This keeps a planted page from acting with a signed-in visitor's login.
+- **Uploaded pages are sandboxed where a limited caller can upload or edit.** In a folder where some caller holds `upload` or `edit` without holding everything (or while someone who can open the page holds more somewhere else), raw files that can run script as a page (HTML, SVG and the like) are sent with `Content-Security-Policy: sandbox`. Scripts in those pages don't run, which includes the live-reload script. Images, audio, video, fonts and PDF are left alone, and so is a setup where every caller has the same rights, such as `--allow-upload` with no users. This keeps a planted page from acting with a signed-in visitor's login.
 - **WebDAV always asks for a login once a user is defined.** Clients mounting `/dav/` don't send credentials unasked, so an anonymous request under `/dav/` gets a 401 with a challenge, even when `anyone` can read. After signing in, a rule's `read` decides what a client lists and reads.
 - **Not covered.** Rules decide who may do what through serv. Hard links and the targets of `--follow-external-symlinks` links aren't checked.
 
@@ -582,7 +593,7 @@ Everything else in the folder is a 404, whichever way it's asked for: raw paths,
 
 | Flag | With a file |
 | ---- | ----------- |
-| `--write`, `--allow-upload`, `--allow-mkdir`, `--allow-rename`, `--allow-delete`, with or without `=DIR` | serv refuses to start. An upload would add files to the folder, and renaming, moving or deleting the file would end the share |
+| `--write`, `--allow-upload`, `--allow-mkdir`, `--allow-rename`, `--allow-delete`, `--allow-edit`, with or without `=DIR` | serv refuses to start. An upload would add files to the folder, editing would change the one you share, and renaming, moving or deleting the file would end the share |
 | `--anonymous=DIR`, an `[[access]]` rule for any folder but `/`, and a rule that grants a write operation | serv refuses to start. There is no folder to scope to, and writes are refused already. A bare `--anonymous` works |
 | `--webdav` | serv refuses to start, because a WebDAV mount is a folder |
 | `--spa` | serv refuses to start, because there is no other file to fall back to |
@@ -650,11 +661,12 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `--hide <GLOBS>`                  | Hide and refuse names matching these patterns, like `*.log,node_modules`. Repeat it, or separate patterns with commas | `SERV_HIDE` |
 | `--mimetypes <FILE>`              | Extra MIME mappings in Apache `.types` format | `SERV_MIMETYPES` |
 | `--live-reload`                   | Reload open pages when files change | `SERV_LIVE_RELOAD` |
-| `--write`                         | Write mode: all of upload, new folder, rename, move, delete | `SERV_WRITE` |
+| `--write`                         | Write mode: all of upload, new folder, rename, move, delete, edit | `SERV_WRITE` |
 | `--allow-upload[=DIR]`            | Allow uploading new files, everywhere or only under `DIR`. Replacing one also needs `--allow-delete` | `SERV_ALLOW_UPLOAD` |
 | `--allow-mkdir[=DIR]`             | Allow new folders, including the ones an upload creates, everywhere or only under `DIR` | `SERV_ALLOW_MKDIR` |
 | `--allow-rename[=DIR]`            | Allow renaming and moving files and folders, everywhere or only under `DIR` (a move needs it in both folders) | `SERV_ALLOW_RENAME` |
 | `--allow-delete[=DIR]`            | Allow deleting files and folders, everywhere or only under `DIR` | `SERV_ALLOW_DELETE` |
+| `--allow-edit[=DIR]`              | Allow editing text files and creating new ones in the browser, everywhere or only under `DIR`. Text only, up to 1 MiB | `SERV_ALLOW_EDIT` |
 | `--anonymous[=DIR]`               | Let visitors who aren't signed in read, everywhere or only under `DIR`. Needs at least one user | `SERV_ANONYMOUS` |
 | `--webdav`                        | Serve the folder over read-only WebDAV at `/dav/` | `SERV_WEBDAV` |
 | `--path-prefix <PREFIX>`          | Serve everything under this URL prefix, like `/files` | `SERV_PATH_PREFIX` |
@@ -694,7 +706,7 @@ Every flag except `-v`, `-h`, `--hash-password`, `--completions` and `--manpage`
 
 - **Booleans.** `true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off`, `y`, `n`, `t` and `f`, in any case. Anything else stops serv with an error. For an `--allow-*` switch, a value like `yes` or `1` is the boolean, so a folder with such a name is written `./yes`; serv stops at startup if the folder exists and the plain word was used.
 - **Empty is unset.** `SERV_PORT=` is the same as no variable at all, so `SERV_LOG_FORMAT=off` is how the environment turns the request log off. The one exception is `SERV_USERNAME`, `SERV_PASSWORD`, `SERV_AUTH` and `SERV_AUTH_FILE`: when one is set but empty (and its flag isn't given), serv stops with an error instead of starting without auth. Unset it or give it a value.
-- **Precedence.** A flag beats its variable, a variable beats the [config file](#config-file), and the file beats the default. The exception is a switch: one turned on by its variable can't be turned off from the command line, because `--write=false` is rejected. Unset the variable instead. Optional-value flags (which now include the four `--allow-*` switches and `--anonymous`), `-d` and `-i` can be turned off with `=false`, so `--allow-upload=false` turns off a variable's `SERV_ALLOW_UPLOAD=inbox`.
+- **Precedence.** A flag beats its variable, a variable beats the [config file](#config-file), and the file beats the default. The exception is a switch: one turned on by its variable can't be turned off from the command line, because `--write=false` is rejected. Unset the variable instead. Optional-value flags (which now include the five `--allow-*` switches and `--anonymous`), `-d` and `-i` can be turned off with `=false`, so `--allow-upload=false` turns off a variable's `SERV_ALLOW_UPLOAD=inbox`.
 - **Kubernetes and Docker links.** `SERV_PORT` collides with the variables Kubernetes and Docker links inject for a service. A Service named `serv` sets `SERV_PORT=tcp://10.0.0.1:80`, which isn't a port. Name the Service something other than `serv`, or set `enableServiceLinks: false` on the pod.
 - **Optional values and `=`.** The boolean rule holds on the command line too, so `--spa=true` is the same as a bare `--spa`.
 - **Help.** `serv --help` lists the variable of every flag as `[env: SERV_…]`. It never prints their values.
@@ -730,7 +742,7 @@ The key is the flag's name without the dashes in front, so `--no-dotfiles` is `n
 | ---- | ---------- | ------- |
 | Switch, `show-dir`, `index` | A boolean | `write = true` |
 | `port`, `cache` | An integer | `port = 3000` |
-| Optional value (`cors`, `open`, `spa`, `robots`, `allow-upload`, `allow-mkdir`, `allow-rename`, `allow-delete`, `anonymous`) | A boolean, or a string. `true` is the bare flag | `spa = "app.html"`, `allow-upload = "inbox"` |
+| Optional value (`cors`, `open`, `spa`, `robots`, `allow-upload`, `allow-mkdir`, `allow-rename`, `allow-delete`, `allow-edit`, `anonymous`) | A boolean, or a string. `true` is the bare flag | `spa = "app.html"`, `allow-upload = "inbox"` |
 | `max-upload` | An integer (bytes), or a string | `max-upload = "500M"` |
 | Everything else | A string | `path-prefix = "/files"` |
 | `address`, `hide` | A string, or a list of strings | `address = ["127.0.0.1", "::1"]`, `hide = ["*.log", "node_modules"]` |
@@ -739,7 +751,7 @@ The key is the flag's name without the dashes in front, so `--no-dotfiles` is `n
 
 - **Precedence.** A flag beats its variable, a variable beats the file, and the file beats the default. A switch the file turns on can be turned off with its variable (`SERV_WRITE=false`), but not from the command line.
 - **Only `--config` or `SERV_CONFIG` loads a file.** serv never looks for `serv.toml` on its own.
-- **Relative paths** in the file (`path`, `cert`, `key`, `mimetypes`, `cache-dir`, `auth-file`, `log-file`) are relative to the file's folder, not to where you start serv. `~` isn't expanded. The folder in `allow-upload = "inbox"` and its three siblings is the exception: it is relative to the served folder, as `--allow-upload=inbox` is.
+- **Relative paths** in the file (`path`, `cert`, `key`, `mimetypes`, `cache-dir`, `auth-file`, `log-file`) are relative to the file's folder, not to where you start serv. `~` isn't expanded. The folder in `allow-upload = "inbox"` and its four siblings is the exception: it is relative to the served folder, as `--allow-upload=inbox` is.
 - **Mistakes stop serv.** An unknown key, a wrong type or a syntax error is an error with the file, line and column. It never prints the line itself or a password.
 - **`upload-mode` is a string.** Write `upload-mode = "644"`. A bare number is refused, because TOML reads it as decimal.
 - **Put top-level keys before the first `[[user]]` or `[[access]]`.** TOML reads a key after either header as part of that table, so serv refuses it.
@@ -890,6 +902,7 @@ Rules for sockets:
 | `Backspace`, `h`       | Go to the parent folder |
 | `Shift+N`              | New folder, in write mode |
 | `Shift+P`              | New paste, in write mode |
+| `Shift+F`              | New file, in write mode |
 | `F2`                   | Rename the selected entry, in write mode |
 | `Delete`, `mod+Backspace` | Delete the selected entry, in write mode |
 
@@ -909,6 +922,7 @@ Rules for sockets:
 | ---------- | ------ |
 | `←` / `→`  | Previous or next file in the folder |
 | `Esc`      | Close the viewer, or the open menu or dialog first |
+| `E`        | Edit the file, in the code, text and Markdown viewers, with `--allow-edit` |
 
 **Image**
 
@@ -942,6 +956,8 @@ Rules for sockets:
 | `0`                   | Fit width |
 | `mod+F`               | Find. Works from a field |
 | `Enter`, `Shift+Enter`| Next or previous match, in the find box |
+
+**Editor**: `mod+S` saves, `Tab` inserts a tab, and `Esc` leaves the field. These work while typing.
 
 **CSV**: `Esc` in the filter box clears it.
 
