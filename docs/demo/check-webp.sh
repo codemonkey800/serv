@@ -39,9 +39,9 @@ WORK=$(mktemp -d /tmp/serv-demo-check.XXXXXX)
 trap 'rm -rf "$WORK"' EXIT
 
 cc -O2 -o "$WORK/webpcheck" "$HERE/webpcheck.c" -lwebpdemux -lwebp
-SIZE=$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x "$FRAMES/frame_000001.png")
-W=1280
-H=$(( ($(echo "$SIZE" | cut -dx -f2) * W * 2 + $(echo "$SIZE" | cut -dx -f1)) / (2 * $(echo "$SIZE" | cut -dx -f1)) ))
+SIZE=$("$HERE/encode.sh" --size "$FRAMES")
+W=${SIZE%x*}
+H=${SIZE#*x}
 
 status=0
 "$HERE/encode.sh" --rgba "$FRAMES" | "$WORK/webpcheck" "$W" "$H" "$FPS" "$CLIP" ${DECODED:+"$DECODED"} >"$WORK/rows.tsv" || status=$?
