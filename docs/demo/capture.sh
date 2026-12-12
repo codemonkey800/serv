@@ -34,13 +34,14 @@ python3 "$HERE/qr-svg.py" "$OUT/banner.txt" "$OUT/qr.svg" >/dev/null
 echo "banner -> $OUT/banner.txt, $OUT/qr.svg"
 
 # --- browser states --------------------------------------------------------
-log=$(mktemp)
-"$SERV" -a 127.0.0.1 -p 0 --no-qr -s "$FIXTURE" >"$log" 2>&1 &
-serv_pid=$!
 # playwright-cli writes .playwright-cli/ into its working directory, so run it from a temp one.
 WORK=$(mktemp -d)
+log=$(mktemp)
+serv_pid=
+trap '[[ -n "$serv_pid" ]] && kill "$serv_pid" 2>/dev/null; playwright-cli -s=$S close >/dev/null 2>&1 || true; rm -rf "$WORK"; rm -f "$log"' EXIT
 cd "$WORK"
-trap 'kill $serv_pid 2>/dev/null; playwright-cli -s=$S close >/dev/null 2>&1 || true; rm -rf "$WORK"' EXIT
+"$SERV" -a 127.0.0.1 -p 0 --no-qr -s "$FIXTURE" >"$log" 2>&1 &
+serv_pid=$!
 # -s hides the banner, so read the port from the socket table.
 for _ in $(seq 50); do
   port=$(ss -ltnp 2>/dev/null | grep "pid=$serv_pid," | grep -o '127.0.0.1:[0-9]*' | cut -d: -f2 || true)
