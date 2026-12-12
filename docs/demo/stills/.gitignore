@@ -1,0 +1,3 @@
+# Build output and caches; regenerate with ../capture-stills.sh and `hyperframes render`.
+renders/
+.hyperframes/
