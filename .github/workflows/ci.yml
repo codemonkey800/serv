@@ -31,6 +31,7 @@ jobs:
       lint: ${{ steps.plan.outputs.lint }}
       web: ${{ steps.plan.outputs.web }}
       crate: ${{ steps.plan.outputs.crate }}
+      docker: ${{ steps.plan.outputs.docker }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -51,13 +52,23 @@ jobs:
               - 'Cargo.lock'
             web:
               - 'web/**'
-            # tests/release_workflow.rs reads release.yml and the workflows it calls;
-            # tests/homebrew_formula.rs runs packaging/homebrew/add-completions.sh.
+            # tests/release_workflow.rs reads release.yml, the workflows it calls and
+            # dist-workspace.toml;
+            # tests/homebrew_formula.rs runs packaging/homebrew/add-completions.sh;
+            # tests/docker_tags.rs runs packaging/docker/tags.sh.
             workflows:
               - '.github/workflows/**'
+              - 'dist-workspace.toml'
               - 'packaging/homebrew/**'
+              - 'packaging/docker/**'
             crate:
               - 'packaging/crate.sh'
+            # The image is built from the musl binary, so a change to the Rust code alone does
+            # not run the docker job; the publish workflow still smoke tests every release.
+            docker:
+              - 'packaging/docker/**'
+              - 'packaging/build-musl.sh'
+              - '.github/workflows/publish-docker.yml'
       - name: Plan the jobs
         id: plan
         shell: bash
@@ -67,6 +78,7 @@ jobs:
           WEB: ${{ steps.filter.outputs.web }}
           WORKFLOWS: ${{ steps.filter.outputs.workflows }}
           CRATE: ${{ steps.filter.outputs.crate }}
+          DOCKER: ${{ steps.filter.outputs.docker }}
         run: |
           set -euo pipefail
           any() { for v in "$@"; do [[ "$v" == true ]] && return 0; done; return 1; }
@@ -86,6 +98,7 @@ jobs:
           flag lint "$CI_CHANGED" "$RUST"
           flag web "$CI_CHANGED" "$WEB"
           flag crate "$CI_CHANGED" "$RUST" "$WEB" "$CRATE"
+          flag docker "$CI_CHANGED" "$DOCKER"
           cat "$GITHUB_OUTPUT"
 
   test:
@@ -191,10 +204,42 @@ jobs:
       - name: Check the crates.io package (builds the UI, then builds the package without pnpm)
         run: packaging/crate.sh check
 
+  # Builds the amd64 image the way a release does (static musl binary, then the Dockerfile) and
+  # runs its smoke test. Publishing to ghcr.io happens only in publish-docker.yml.
+  docker:
+    needs: changes
+    if: needs.changes.outputs.docker == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 12
+          cache: true
+          cache_dependency_path: web/pnpm-lock.yaml
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+      # Builds the web UI on the host, then compiles the binary in an Alpine container.
+      - name: Build the musl binary
+        run: packaging/build-musl.sh target/musl-local
+      - name: Build the image
+        run: |
+          mkdir -p docker-context/amd64
+          cp target/musl-local/serv docker-context/amd64/serv
+          docker buildx build --platform linux/amd64 --load \
+            -f packaging/docker/Dockerfile -t serv:smoke docker-context
+      - name: Smoke test the image
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)"
+          packaging/docker/smoke.sh serv:smoke linux/amd64 "$version"
+
   # One check that is green when every job passed or was skipped by the path filters. Make this
   # the required check if main gets branch protection; a skipped job never reports on its own.
   ci-ok:
-    needs: [changes, test, lint, web, crate]
+    needs: [changes, test, lint, web, crate, docker]
     if: always()
     runs-on: ubuntu-latest
     steps:

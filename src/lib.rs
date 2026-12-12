@@ -29,9 +29,11 @@ pub mod ui;
 pub mod write;
 
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use axum::Router;
+use futures_util::FutureExt;
 use tokio::net::TcpListener;
 
 use crate::bind::{BindAddr, Listener};
@@ -44,8 +46,11 @@ pub fn app(state: AppState) -> Router {
     layers::apply(router, &state)
 }
 
-/// Validates, binds, prints the banner, opens the browser for `-o`, and serves until Ctrl-C.
+/// Validates, binds, prints the banner, opens the browser for `-o`, and serves until Ctrl-C or SIGTERM.
 pub async fn run(mut config: Config) -> Result<()> {
+    // Before anything is bound or printed: a signal sent right after the banner must be a clean
+    // stop, so the handlers can't wait for the server loop to start.
+    let shutdown = Shutdown::install();
     config.validate()?;
     config.check_random_route()?;
     // A bad log file stops serv here, before it binds and prints the banner.
@@ -85,7 +90,7 @@ pub async fn run(mut config: Config) -> Result<()> {
             ),
         }
     }
-    serve_all(listeners, config).await
+    serve_with_shutdown(listeners, config, shutdown).await
 }
 
 /// The URL `-o` opens: the first local or network URL plus `path`, or `None` when no TCP port is
@@ -120,15 +125,25 @@ fn first_tcp_addr(listeners: &[Listener]) -> std::io::Result<Option<SocketAddr>>
     Ok(None)
 }
 
-/// Serves on a pre-bound listener until Ctrl-C, then shuts down gracefully.
+/// Serves on a pre-bound listener until Ctrl-C or SIGTERM, then shuts down gracefully.
 pub async fn serve(listener: TcpListener, config: Config) -> Result<()> {
     serve_all(vec![listener], config).await
 }
 
-/// Serves on several pre-bound listeners (TCP or Unix socket) with one app until Ctrl-C, then
-/// shuts down gracefully. `AppState.local_addr` is the first TCP listener's address, or `None`
+/// Serves on several pre-bound listeners (TCP or Unix socket) with one app until Ctrl-C or
+/// SIGTERM, then shuts down gracefully: open requests get [`SHUTDOWN_GRACE`] to finish, then
+/// they are dropped. `AppState.local_addr` is the first TCP listener's address, or `None`
 /// when there are only sockets. A Unix socket is removed again on shutdown.
-pub async fn serve_all<L: Into<Listener>>(listeners: Vec<L>, mut config: Config) -> Result<()> {
+pub async fn serve_all<L: Into<Listener>>(listeners: Vec<L>, config: Config) -> Result<()> {
+    serve_with_shutdown(listeners, config, Shutdown::install()).await
+}
+
+/// [`serve_all`] with the signal handlers already installed by the caller.
+async fn serve_with_shutdown<L: Into<Listener>>(
+    listeners: Vec<L>,
+    mut config: Config,
+    shutdown: Shutdown,
+) -> Result<()> {
     config.validate()?;
     let listeners: Vec<Listener> = listeners.into_iter().map(Into::into).collect();
     anyhow::ensure!(!listeners.is_empty(), "no listener to serve on");
@@ -156,24 +171,38 @@ pub async fn serve_all<L: Into<Listener>>(listeners: Vec<L>, mut config: Config)
         ))
     });
     let app = app(state);
-    let servers = listeners.into_iter().map(|listener| {
+    // One signal future, cloned per listener, so the grace timer below starts on the same signal.
+    let signal = shutdown.wait().shared();
+    let grace_signal = signal.clone();
+    let servers = listeners.into_iter().map(move |listener| {
         let app = app.clone();
         let tls = tls.clone();
+        let signal = signal.clone();
         async move {
             match listener {
                 Listener::Tcp(listener) => {
                     if let Some(tls) = tls {
-                        server::serve_tls_with(listener, app, tls, shutdown_signal()).await
+                        server::serve_tls_with(listener, app, tls, signal).await
                     } else {
-                        server::serve_plain(listener, app, shutdown_signal()).await
+                        server::serve_plain(listener, app, signal).await
                     }
                 }
                 #[cfg(unix)]
-                Listener::Unix(socket) => socket.serve(app, shutdown_signal()).await,
+                Listener::Unix(socket) => socket.serve(app, signal).await,
             }
         }
     });
-    let served = futures_util::future::try_join_all(servers).await;
+    // Once the signal fires the servers stop accepting and drain. A stream that never ends (a
+    // live-reload tab, a slow download) must not hold the process up, so after the grace period
+    // the servers are dropped; that also removes a Unix socket (`SocketGuard`).
+    let grace = async move {
+        grace_signal.await;
+        tokio::time::sleep(SHUTDOWN_GRACE).await;
+    };
+    let served = tokio::select! {
+        served = futures_util::future::try_join_all(servers) => served,
+        () = grace => Ok(Vec::new()),
+    };
     if let Some(sweeper) = sweeper {
         sweeper.abort();
     }
@@ -181,16 +210,112 @@ pub async fn serve_all<L: Into<Listener>>(listeners: Vec<L>, mut config: Config)
     Ok(())
 }
 
-async fn shutdown_signal() {
-    if tokio::signal::ctrl_c().await.is_err() {
-        // No signal handler available: run until the process is killed.
-        std::future::pending::<()>().await;
+/// How long open requests get to finish after Ctrl-C or SIGTERM. Under Docker's 10 s stop
+/// timeout, so `docker stop` never has to escalate to SIGKILL.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+/// How long [`block_on`] waits for blocking tasks once the future is done. They can't be
+/// cancelled (a search index build over a huge tree, say), and a runtime that is simply dropped
+/// waits for them without limit, which would void [`SHUTDOWN_GRACE`].
+const BLOCKING_TASK_GRACE: Duration = Duration::from_secs(1);
+
+/// Runs `future` to completion on a new multi-threaded runtime, then shuts the runtime down
+/// without waiting more than [`BLOCKING_TASK_GRACE`] for blocking tasks still running. What is
+/// left is cut off when the process exits, so serv stops within [`SHUTDOWN_GRACE`] plus a second.
+pub fn block_on<F: std::future::Future>(future: F) -> std::io::Result<F::Output> {
+    block_on_with_grace(future, BLOCKING_TASK_GRACE)
+}
+
+fn block_on_with_grace<F: std::future::Future>(
+    future: F,
+    grace: Duration,
+) -> std::io::Result<F::Output> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let output = runtime.block_on(future);
+    runtime.shutdown_timeout(grace);
+    Ok(output)
+}
+
+/// The signals that stop serv: Ctrl-C, and on Unix also SIGTERM (what `docker stop`, `systemctl
+/// stop` and a Kubernetes pod delete send).
+///
+/// [`Shutdown::install`] registers the handlers at once, and a signal that arrives before
+/// [`Shutdown::wait`] is polled is remembered, so there is no window where SIGTERM still kills
+/// serv with status 143.
+struct Shutdown {
+    #[cfg(unix)]
+    int: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    term: Option<tokio::signal::unix::Signal>,
+}
+
+impl Shutdown {
+    /// Must run inside the tokio runtime. A handler that can't be installed is skipped; with none
+    /// at all, [`Shutdown::wait`] never resolves and serv runs until it is killed.
+    fn install() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            Shutdown {
+                int: signal(SignalKind::interrupt()).ok(),
+                term: signal(SignalKind::terminate()).ok(),
+            }
+        }
+        #[cfg(not(unix))]
+        Shutdown {}
+    }
+
+    /// Resolves on the first stop signal.
+    async fn wait(self) {
+        #[cfg(unix)]
+        {
+            async fn recv(signal: Option<tokio::signal::unix::Signal>) {
+                match signal {
+                    Some(mut signal) => {
+                        signal.recv().await;
+                    }
+                    None => std::future::pending().await,
+                }
+            }
+            tokio::select! {
+                () = recv(self.int) => {}
+                () = recv(self.term) => {}
+            }
+        }
+        #[cfg(not(unix))]
+        if tokio::signal::ctrl_c().await.is_err() {
+            // No signal handler available: run until the process is killed.
+            std::future::pending::<()>().await;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_on_does_not_wait_for_a_blocking_task_that_never_ends() {
+        let start = std::time::Instant::now();
+        let output = block_on_with_grace(
+            async {
+                // Detached and uncancellable, like the search index build.
+                tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_secs(30)));
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                7
+            },
+            Duration::from_millis(200),
+        )
+        .unwrap();
+        assert_eq!(output, 7);
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+    }
 
     #[tokio::test]
     async fn bound_addrs_lists_what_the_listeners_are_bound_to() {

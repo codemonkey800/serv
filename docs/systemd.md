@@ -176,7 +176,7 @@ Group=www-data
 ```
 
 - `%t` is the runtime directory root, `/run` for a system service. `Environment=` lines accept specifiers.
-- `ProtectSystem=strict` makes `/run` read-only, so the socket needs a `RuntimeDirectory=`. systemd creates `/run/serv-files` for the service user and deletes it, socket included, when the instance stops. That is also what cleans up after `systemctl stop`, which sends SIGTERM (serv only removes its socket itself on SIGINT). Give each instance its own directory name.
+- `ProtectSystem=strict` makes `/run` read-only, so the socket needs a `RuntimeDirectory=`. systemd creates `/run/serv-files` for the service user and deletes it, socket included, when the instance stops. serv also removes its socket itself on `systemctl stop` (SIGTERM) and on Ctrl-C, so the directory is the safety net for a crash or `SIGKILL`. Give each instance its own directory name.
 - The socket's mode is `0660`, so the proxy must be in its group. Set `Group=` to the proxy's group: `www-data` on Debian and Ubuntu, `nginx` on Fedora and RHEL, `http` on Arch, `caddy` for Caddy. With `DynamicUser=yes`, systemd uses a group that already exists in the system's group database as it is. A name that doesn't exist becomes a dynamic group.
 - The runtime directory has mode `0755` (`RuntimeDirectoryMode=` changes it), so the proxy can reach the socket in it.
 - With `SERV_ADDRESS` set to only a socket, serv opens no TCP port and `SERV_PORT` is ignored. `--tls` isn't allowed with a socket.
@@ -218,7 +218,7 @@ For an upload-only drop box, use `Environment=SERV_ALLOW_UPLOAD=1` in place of `
 
 Deleting is permanent. There is no trash and no undo.
 
-serv only cleans up on SIGINT, and systemd stops a service with SIGTERM. `systemctl stop` or `restart` during an upload can leave a `.serv-upload-<id>.part` file in the served folder. serv never lists or serves it, and the next start finds it and removes it (even when no rule grants `upload`) once it is older than `--upload-expiry` (`SERV_UPLOAD_EXPIRY`, `24h` by default). That is also how an unfinished [resumable upload](api.md#resumable-uploads) survives a restart: its client continues from where the file stopped, until the expiry passes. The service needs write access to the served folder for this, which `ReadWritePaths=%f` above gives it.
+`systemctl stop` and `restart` send SIGTERM, and serv treats it like Ctrl-C: it stops accepting connections and gives open requests 5 seconds to finish, then exits with status 0. An upload still running after that is cut off. A one-shot `PUT` removes its temporary file when it is cut off, but an upload that was killed (`SIGKILL`, a crash or the stop timeout) or a [resumable upload](api.md#resumable-uploads) leaves a `.serv-upload-<id>.part` file in the served folder. serv never lists or serves it, and the next start finds it and removes it (even when no rule grants `upload`) once it is older than `--upload-expiry` (`SERV_UPLOAD_EXPIRY`, `24h` by default). That is also how an unfinished resumable upload survives a restart: its client continues from where the file stopped, until the expiry passes. The service needs write access to the served folder for this, which `ReadWritePaths=%f` above gives it.
 
 ## What the sandbox does
 

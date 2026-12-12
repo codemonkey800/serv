@@ -1,4 +1,6 @@
-//! Guards against dist's invalid `uses: $/.github/...` output in release.yml.
+//! Guards against dist's invalid `uses: $/.github/...` output in release.yml, and checks that
+//! every publish job in `dist-workspace.toml` is wired into release.yml by hand (it is patched
+//! with `allow-dirty = ["ci"]`, so a listed job can otherwise be silently missing).
 
 #[test]
 fn release_workflow_local_jobs_use_valid_paths() {
@@ -95,4 +97,69 @@ fn called_workflows_do_not_exceed_caller_permissions() {
         checked += 1;
     }
     assert!(checked > 0, "no local reusable workflow calls found");
+}
+
+/// Every `publish-jobs` entry in `dist-workspace.toml` has a workflow file, a `custom-<name>` job
+/// in release.yml that calls it, and a place in `announce` (its `needs` and its `if`).
+#[test]
+fn every_publish_job_is_wired_into_release_workflow() {
+    let root = env!("CARGO_MANIFEST_DIR");
+    let dist = std::fs::read_to_string(format!("{root}/dist-workspace.toml"))
+        .expect("read dist-workspace.toml");
+    // Normalise CRLF (Windows checkouts with autocrlf) so the `\n`-anchored searches below match.
+    let release = std::fs::read_to_string(format!("{root}/.github/workflows/release.yml"))
+        .expect("read release.yml")
+        .replace("\r\n", "\n");
+
+    let list = dist
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("publish-jobs"))
+        .expect("publish-jobs in dist-workspace.toml");
+    let list = list
+        .split_once('[')
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .expect("publish-jobs is a one-line array")
+        .0;
+    let names: Vec<&str> = list
+        .split(',')
+        .map(|s| s.trim().trim_matches('"'))
+        .filter(|s| !s.is_empty())
+        .map(|s| s.strip_prefix("./").expect("publish job starts with ./"))
+        .collect();
+    assert!(!names.is_empty(), "no publish jobs found");
+
+    // The `announce` job: from its key to the end of the file.
+    let announce = release
+        .split("\n  announce:\n")
+        .nth(1)
+        .expect("announce job in release.yml");
+    let (needs, rest) = announce
+        .split_once("\n    if:")
+        .expect("announce has an `if`");
+    let condition = rest.lines().next().unwrap_or("");
+
+    for name in names {
+        let file = format!("{root}/.github/workflows/{name}.yml");
+        assert!(
+            std::path::Path::new(&file).is_file(),
+            "publish job `{name}` has no .github/workflows/{name}.yml"
+        );
+        let job = format!("custom-{name}");
+        assert!(
+            release.contains(&format!("\n  {job}:\n")),
+            "release.yml has no `{job}` job"
+        );
+        assert!(
+            release.contains(&format!("uses: ./.github/workflows/{name}.yml")),
+            "release.yml `{job}` does not call {name}.yml"
+        );
+        assert!(
+            needs.contains(&format!("- {job}\n")),
+            "release.yml `announce` does not list `{job}` in `needs`"
+        );
+        assert!(
+            condition.contains(&format!("needs.{job}.result")),
+            "release.yml `announce` `if` does not check `{job}`"
+        );
+    }
 }
