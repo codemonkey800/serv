@@ -45,7 +45,7 @@ serv turns a folder, or a single file, into a web app. Point it at one and you g
 - **Fuzzy search.** Press `/` to search the folder you're in, or everything under the root.
 - **Share one file.** `serv report.pdf` serves that file, with its viewer one `?view` away, and nothing else in its folder.
 - **Links nobody can guess.** `--random-route` puts the share under a random path that is new on every start.
-- **Write mode.** Uploads, new folders, rename, move and delete with one flag, or one switch each, which can be limited to one folder. Guarded by safety checks. An upload whose name is taken can keep both files. On a phone, Upload can take a photo or record a video straight into the folder. **New paste** saves text as a file, and scripts can upload with plain `curl -T`.
+- **Write mode.** Uploads, new folders, rename, move and delete with one flag, or one switch each, which can be limited to one folder. Guarded by safety checks. An upload whose name is taken can keep both files. On a phone, Upload can take a photo or record a video straight into the folder. **New paste** saves text as a file, and scripts can upload with plain `curl -T`. A big upload [resumes](#resumable-uploads) after a dropped connection instead of starting again.
 - **Per-folder permissions.** Let anyone look and only signed-in users change things, or give each person a folder. Logins can live in a file with `--auth-file`.
 - **Read-only WebDAV.** `--webdav` mounts the folder in Finder, Windows, rclone or davfs2.
 - **Ready for a server.** A TOML config file, a hardened systemd unit in the Linux packages, a health check endpoint, JSON or custom request logs written to a file, shell completions and a man page, and `--path-prefix /files` or a Unix socket to run behind a reverse proxy.
@@ -301,10 +301,27 @@ It is the same upload as the browser's, so every rule above applies: it needs a 
 
 To read a file, edit it and save it back, mind `--live-reload`: it adds a script tag to the HTML that `GET` returns (and `?download` and `?raw` don't remove it), so a round trip would write the tag into your file. Fetch the original bytes from `/dav/<path>` with `--webdav` instead (`curl -u me http://192.168.1.20:8080/dav/inbox/page.html`), and save to the plain path.
 
+#### Resumable uploads
+
+A large upload survives a flaky connection or a laptop that went to sleep. The browser does it by itself: when the connection drops, the row in the upload queue shows **Resuming…**, waits, asks serv how many bytes it already has and sends only the rest. Cancel frees what was kept. Reloading the page starts the file again.
+
+From a script, send the file with `PATCH`, the position of the first byte in `Upload-Offset` and the file's whole size in `Upload-Length`. `HEAD` with `?upload` says how far serv got (curl needs `-I` for it):
+
+```sh
+size=$(stat -c %s big.iso)
+off=$(curl -u me -sI 'http://192.168.1.20:8080/inbox/big.iso?upload' | awk 'tolower($1)=="upload-offset:"{print $2+0}')
+tail -c +$((off + 1)) big.iso | curl -u me -X PATCH -T - \
+  -H "Upload-Offset: $off" -H "Upload-Length: $size" http://192.168.1.20:8080/inbox/big.iso
+```
+
+Run the same two commands again after an interruption and it continues where it stopped. serv holds the bytes that arrived in a hidden `.serv-upload-<id>.part` file in the target folder, which is never listed, served, searched or downloaded, and moves it into place when the last byte is there. The permissions and the rules for a taken name are those of a normal upload. A `PATCH` on a file's own path is on in the same cases as `curl -T` (a login, `--allow-upload`, no `-P`), and the browser's one also works for anonymous `--write` on localhost.
+
+An upload nobody finishes is deleted after `--upload-expiry`, `24h` by default (`30m`, `12h`, `7d`; also `SERV_UPLOAD_EXPIRY` and `upload-expiry` in the config file). Each chunk starts the time again. The wire format, the answers for every case and the details are in [`docs/api.md`](docs/api.md#resumable-uploads).
+
 Write mode is built to be safe by default:
 
 - **Root only.** Every write path is checked, so nothing lands outside the served folder. Writes never follow symlinks.
-- **Atomic uploads.** Uploads stream to a temp file and move into place only when complete.
+- **Atomic uploads.** Uploads stream to a temp file and move into place only when complete. A resumable upload's temp file is hidden and kept until it is finished or expires.
 - **Cross-site protection.** Write requests to the API need an `X-Serv-Write: 1` header, which a form or link on another site can't send. A `PUT` on a file's own path needs a login instead, never serves a visitor who isn't signed in (even with `--anonymous`), and is refused with 403 when the browser's `Origin` or `Sec-Fetch-Site` says it came from another site. serv never approves a CORS preflight for it, even with `--cors`. When the browser sends `Origin`, it must match the host, on both. The `PUT` is off without a login and with `-P`.
 - **DNS rebinding protection.** For a request that isn't signed in, writes only work through an IP address, `localhost` or `*.localhost`.
 - **Auth on the network.** `--write` or any `--allow-*` flag on a non-loopback address won't start without a login: `--auth`, or `--username` and `--password`. The default addresses are every interface over IPv4 and IPv6 (`0.0.0.0` and `::`), so either add auth or bind with `-a 127.0.0.1`. A Unix socket counts as local, like loopback. `--unsafe-open-write` skips this check. Use it only on a network you trust.

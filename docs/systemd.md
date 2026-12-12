@@ -218,7 +218,7 @@ For an upload-only drop box, use `Environment=SERV_ALLOW_UPLOAD=1` in place of `
 
 Deleting is permanent. There is no trash and no undo.
 
-serv only cleans up on SIGINT, and systemd stops a service with SIGTERM. `systemctl stop` or `restart` during an upload can leave a `.serv-upload-<id>.part` file in the served folder. Delete it by hand.
+serv only cleans up on SIGINT, and systemd stops a service with SIGTERM. `systemctl stop` or `restart` during an upload can leave a `.serv-upload-<id>.part` file in the served folder. serv never lists or serves it, and the next start finds it and removes it once it is older than `--upload-expiry` (`SERV_UPLOAD_EXPIRY`, `24h` by default). That is also how an unfinished [resumable upload](api.md#resumable-uploads) survives a restart: its client continues from where the file stopped, until the expiry passes. The service needs write access to the served folder for this, which `ReadWritePaths=%f` above gives it.
 
 ## What the sandbox does
 
