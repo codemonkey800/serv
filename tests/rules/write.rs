@@ -26,6 +26,19 @@ async fn upload(srv: &TestServer, query: &str, who: Who) -> reqwest::Response {
     .expect("PUT")
 }
 
+async fn edit(srv: &TestServer, query: &str, who: Who) -> reqwest::Response {
+    write_req(
+        srv,
+        Method::PUT,
+        &format!("/__serv/api/fs/edit?{query}"),
+        who,
+    )
+    .body("x")
+    .send()
+    .await
+    .expect("PUT")
+}
+
 async fn post(srv: &TestServer, op: &str, body: Value, who: Who) -> reqwest::Response {
     write_req(srv, Method::POST, &format!("/__serv/api/fs/{op}"), who)
         .json(&body)
@@ -339,4 +352,74 @@ async fn raw_put_through_a_link_into_a_closed_folder_is_refused() {
     let r = raw_put(&srv, "/people/bob/in/n.txt", Some(BOB)).await;
     assert_eq!(r.status(), StatusCode::FORBIDDEN);
     assert!(!srv.path("private/n.txt").exists());
+}
+
+// ---- `PUT /__serv/api/fs/edit` ----
+
+/// A per-user `edit` grant works for that user, in that folder, and for nobody else.
+#[tokio::test]
+async fn a_per_user_edit_grant_works_for_that_user_only() {
+    let srv = spawn_with(
+        &["notes"],
+        vec![
+            rule("/", &[("anyone", "read"), ("alice", "all")]),
+            rule("/notes", &[("anyone", "read"), ("bob", "edit")]),
+        ],
+        |_| {},
+    )
+    .await;
+    // Bob holds `edit` and nothing else in /notes: he creates, then replaces.
+    let r = edit(&srv, "path=/notes&name=n.txt", Some(BOB)).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let r = edit(
+        &srv,
+        "path=/notes&name=n.txt&onConflict=overwrite",
+        Some(BOB),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    // Only in /notes.
+    let r = edit(&srv, "path=/&name=n.txt", Some(BOB)).await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    let (code, message) = error_of(r).await;
+    assert_eq!(code, "forbidden");
+    assert_eq!(message, "edit is not allowed in /");
+    assert!(!srv.path("n.txt").exists());
+    // Not for a caller who isn't signed in, who could sign in.
+    let r = edit(&srv, "path=/notes&name=anon.txt", None).await;
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    assert!(!srv.path("notes/anon.txt").exists());
+    // Alice holds everything.
+    let r = edit(&srv, "path=/&name=a.txt", Some(ALICE)).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(std::fs::read(srv.path("a.txt")).unwrap(), b"x");
+}
+
+/// The raw door stays an upload: `edit` alone doesn't open it.
+#[tokio::test]
+async fn edit_alone_does_not_open_the_raw_put_door() {
+    let srv = spawn_with(
+        &[],
+        vec![rule("/", &[("anyone", "read"), ("alice", "edit")])],
+        |_| {},
+    )
+    .await;
+    let r = raw_put(&srv, "/n.txt", Some(ALICE)).await;
+    assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert!(!srv.path("n.txt").exists());
+    let r = edit(&srv, "path=/&name=n.txt", Some(ALICE)).await;
+    assert_eq!(r.status(), StatusCode::OK);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_edit_through_a_link_into_a_folder_without_edit_is_refused() {
+    let srv = standard(|_| {}).await;
+    std::os::unix::fs::symlink(srv.path("private"), srv.path("people/bob/in")).unwrap();
+    let r = edit(&srv, "path=/people/bob/in&name=n.txt", Some(BOB)).await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert!(!srv.path("private/n.txt").exists());
+    // The same name in Bob's own folder works.
+    let r = edit(&srv, "path=/people/bob&name=n.txt", Some(BOB)).await;
+    assert_eq!(r.status(), StatusCode::OK);
 }

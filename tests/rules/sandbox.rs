@@ -321,6 +321,27 @@ async fn a_drop_box_beside_signed_in_only_rights_is_sandboxed() {
 }
 
 #[tokio::test]
+async fn a_folder_where_a_limited_caller_holds_only_edit_is_sandboxed() {
+    let srv = spawn_with(
+        &["notes"],
+        vec![
+            rule("/", &[("anyone", "read")]),
+            rule("/notes", &[("anyone", "read"), ("users", "edit")]),
+        ],
+        |_| {},
+    )
+    .await;
+    srv.write("notes/x.html", b"<script>1</script>");
+    srv.write("x.html", b"<script>1</script>");
+    let r = get_as(&srv, "/notes/x.html", None).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(sandbox(&r), Some("sandbox"));
+    // Where nobody can edit or upload, nothing can be planted.
+    let r = get_as(&srv, "/x.html", None).await;
+    assert_eq!(sandbox(&r), None);
+}
+
+#[tokio::test]
 async fn a_folder_where_anyone_holds_everything_is_sandboxed_when_others_hold_more_elsewhere() {
     let srv = spawn_with(
         &["inbox"],

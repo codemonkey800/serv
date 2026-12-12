@@ -1,4 +1,4 @@
-//! Write mode: upload, mkdir, rename, move, delete.
+//! Write mode: upload, edit, mkdir, rename, move, delete.
 //!
 //! [`crate::api::fs`] checks that the caller holds an operation in some rule. The per-path
 //! checks live here, because the path is only known once the request is read: each write is
@@ -441,6 +441,10 @@ pub enum OnConflict {
 /// The most numbered copies of one name an upload will look through.
 const MAX_COPIES: u32 = 9999;
 
+/// The largest text file `edit` writes or replaces: the size of the code viewer's highlighting
+/// limit, so "small enough to highlight" and "small enough to edit" are one rule.
+pub const EDIT_MAX_BYTES: u64 = 1024 * 1024;
+
 /// Where an upload lands, worked out before the body is read.
 #[derive(Debug)]
 pub struct UploadTarget {
@@ -453,6 +457,22 @@ pub struct UploadTarget {
     pub on_conflict: OnConflict,
     /// Checked again by [`finish_upload`], just before the move.
     pub preconditions: Preconditions,
+    /// The permission bits of the file an edit replaces. [`finish_upload`] gives them to the part
+    /// file in place of `--upload-mode`, so a saved script stays executable. Unix only.
+    pub permissions: Option<fs::Permissions>,
+    /// The `(uid, gid)` of the file an edit replaces. [`finish_upload`] tries to give them to the
+    /// part file, and drops the group permission bits when it can't give the group, so a mode like
+    /// `0660` never reaches a group it wasn't meant for. Unix only.
+    pub owner: Option<(u32, u32)>,
+}
+
+/// The permission bits an edit keeps (the low nine, so setuid, setgid and sticky are dropped).
+/// When the file's group could not be kept (`group_kept` false) the group bits are cleared too:
+/// they would otherwise apply to serv's group, a different one from the group the original's
+/// bits were meant for. The owner and other bits stay.
+pub fn kept_mode(mode: u32, group_kept: bool) -> u32 {
+    let bits = mode & 0o777;
+    if group_kept { bits } else { bits & !0o070 }
 }
 
 /// Checks an upload against the folder rules, before the body is read.
@@ -473,6 +493,44 @@ pub fn prepare_upload(
     on_conflict: OnConflict,
     preconditions: Preconditions,
 ) -> WriteResult<UploadTarget> {
+    prepare(ctx, Op::Upload, path, rel_name, on_conflict, preconditions)
+}
+
+/// Checks an edit (`PUT /__serv/api/fs/edit`) the way [`prepare_upload`] checks an upload, with
+/// the folder rules asking for `edit` instead of `upload`, and narrower:
+///
+/// - `name` is one name, no `/`, so an edit never creates a folder (`mkdir` never comes up).
+/// - `Overwrite` needs only `edit`, not `delete`. `Rename` is a bad request.
+/// - An existing target must be a regular file, at most [`EDIT_MAX_BYTES`], holding UTF-8 text,
+///   with no precompressed sibling `GET` could serve in its place: else a conflict, before the
+///   preconditions are looked at. The target's permission bits are kept (see
+///   [`UploadTarget::permissions`]).
+pub fn prepare_edit(
+    ctx: &Ctx,
+    path: &str,
+    name: &str,
+    on_conflict: OnConflict,
+    preconditions: Preconditions,
+) -> WriteResult<UploadTarget> {
+    if name.contains('/') {
+        return Err(WriteError::BadRequest("name must be a single file name"));
+    }
+    if on_conflict == OnConflict::Rename {
+        return Err(WriteError::BadRequest("an edit can't be renamed"));
+    }
+    prepare(ctx, Op::Edit, path, name, on_conflict, preconditions)
+}
+
+/// The one body of [`prepare_upload`] and [`prepare_edit`]. `op` is `Upload` or `Edit`.
+fn prepare(
+    ctx: &Ctx,
+    op: Op,
+    path: &str,
+    rel_name: &str,
+    on_conflict: OnConflict,
+    preconditions: Preconditions,
+) -> WriteResult<UploadTarget> {
+    let editing = op == Op::Edit;
     // The names are checked first, so a `..` never reaches the rule lookup.
     safe_path::validate_rel_name(rel_name)?;
     ctx.check_new_name(rel_name)?;
@@ -483,7 +541,7 @@ pub fn prepare_upload(
     ctx.check_reserved(&asked_base, rel_name)?;
     let mut asked_dir = asked_base.clone();
     asked_dir.extend(&subdirs);
-    ctx.check_asked(Op::Upload, &asked_dir)?;
+    ctx.check_asked(op, &asked_dir)?;
 
     let dir = ctx.folder(path)?;
     let target = safe_path::resolve_new(&ctx.root, path, rel_name)?;
@@ -491,7 +549,7 @@ pub fn prepare_upload(
         return Err(WriteError::BadRequest("invalid name"));
     };
     let real_dir = safe_path::real_of_new(&ctx.root, target_dir)?;
-    ctx.check_real(Op::Upload, &asked_dir, &real_dir)?;
+    ctx.check_real(op, &asked_dir, &real_dir)?;
 
     // Every folder the upload has to create needs `mkdir` in its parent.
     let mut creating = false;
@@ -511,11 +569,17 @@ pub fn prepare_upload(
         cur_asked.push(name);
     }
 
+    // An edit replaces with `edit` alone; an upload needs `delete` to replace.
     let on_conflict = match on_conflict {
-        OnConflict::Overwrite if !ctx.holds(Op::Delete, &asked_dir, &real_dir) => OnConflict::Fail,
+        OnConflict::Overwrite if !editing && !ctx.holds(Op::Delete, &asked_dir, &real_dir) => {
+            OnConflict::Fail
+        }
         other => other,
     };
     let file_name = file_name.to_string();
+    let current = ctx.current(&target);
+    let mut permissions = None;
+    let mut owner = None;
     match fs::symlink_metadata(&target) {
         Ok(_) if on_conflict == OnConflict::Rename => {
             check_numbered_name(&file_name, 1)?;
@@ -524,9 +588,17 @@ pub fn prepare_upload(
         Ok(_) if on_conflict != OnConflict::Overwrite => {
             return Err(WriteError::Conflict("the file already exists"));
         }
+        Ok(m) if editing => {
+            permissions = check_editable(&target, &m, current.as_ref())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                owner = Some((m.uid(), m.gid()));
+            }
+        }
         _ => {}
     }
-    if !preconditions.holds(ctx.current(&target).as_ref()) {
+    if !preconditions.holds(current.as_ref()) {
         return Err(WriteError::Precondition);
     }
     if creating {
@@ -542,7 +614,7 @@ pub fn prepare_upload(
     if real_now != real_dir {
         return Err(WriteError::Path(PathError::Forbidden));
     }
-    ctx.check_real(Op::Upload, &asked_dir, real_now)?;
+    ctx.check_real(op, &asked_dir, real_now)?;
     let mut dir_rel = dir.rel;
     if !subdirs.is_empty() {
         dir_rel.push_str(&subdirs.join("/"));
@@ -555,7 +627,60 @@ pub fn prepare_upload(
         file_name,
         on_conflict,
         preconditions,
+        permissions,
+        owner,
     })
+}
+
+/// Whether the existing `target` (with `lmeta` from `symlink_metadata`) may be replaced by an
+/// edit: a regular file, no larger than [`EDIT_MAX_BYTES`], holding UTF-8 text, with no
+/// precompressed sibling. Gives the permission bits to keep (Unix; `None` elsewhere).
+fn check_editable(
+    target: &Path,
+    lmeta: &fs::Metadata,
+    current: Option<&Current>,
+) -> WriteResult<Option<fs::Permissions>> {
+    use io::Read;
+    if lmeta.file_type().is_symlink() {
+        return Err(WriteError::Conflict(
+            "the file is a symlink, which can't be edited",
+        ));
+    }
+    if !lmeta.is_file() {
+        return Err(WriteError::Conflict("the target isn't a regular file"));
+    }
+    if lmeta.len() > EDIT_MAX_BYTES {
+        return Err(WriteError::Conflict(
+            "the file is over 1 MiB, too big to edit",
+        ));
+    }
+    if current.is_some_and(|c| !c.alt_etags.is_empty()) {
+        return Err(WriteError::Conflict(
+            "a precompressed copy of the file is served in its place, so it can't be edited",
+        ));
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(target)?
+        .take(EDIT_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > EDIT_MAX_BYTES {
+        return Err(WriteError::Conflict(
+            "the file is over 1 MiB, too big to edit",
+        ));
+    }
+    if std::str::from_utf8(&bytes).is_err() {
+        return Err(WriteError::Conflict("the file isn't UTF-8 text"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Only the permission bits: setuid, setgid and sticky are not carried over.
+        Ok(Some(fs::Permissions::from_mode(
+            lmeta.permissions().mode() & 0o777,
+        )))
+    }
+    #[cfg(not(unix))]
+    Ok(None)
 }
 
 /// The refusal for an upload that needs a new folder in `parent` (as asked). Without `mkdir`
@@ -671,7 +796,24 @@ pub struct Placed {
 /// uploads exactly one wins and the other is a [`WriteError::Precondition`]. `If-Match` and the
 /// date can only be re-checked by a stat, so a small window remains between that and the rename.
 pub fn finish_upload(ctx: &Ctx, up: &UploadTarget, part: fs::File) -> WriteResult<Placed> {
-    if let Some(mode) = ctx.upload_mode {
+    if let Some(perms) = &up.permissions {
+        // An edit keeps the replaced file's owner and group where it can, and its mode, whatever
+        // `--upload-mode` says. A group it can't keep loses its permission bits.
+        #[allow(unused_mut)]
+        let mut perms = perms.clone();
+        #[cfg(unix)]
+        if let Some((uid, gid)) = up.owner {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
+            if fchown(&part, Some(uid), Some(gid)).is_err() {
+                // Not allowed to give the owner away: keep at least the group, if it is ours to give.
+                let _ = fchown(&part, None, Some(gid));
+            }
+            let group_kept = part.metadata().is_ok_and(|m| m.gid() == gid);
+            perms = fs::Permissions::from_mode(kept_mode(perms.mode(), group_kept));
+        }
+        part.set_permissions(perms)?;
+        part.sync_all()?;
+    } else if let Some(mode) = ctx.upload_mode {
         mode.apply(&part).map_err(WriteError::Io)?;
     }
     // Closed before the move, as before.
@@ -922,6 +1064,8 @@ mod tests {
             part: part_path.clone(),
             on_conflict,
             preconditions: Preconditions::default(),
+            permissions: None,
+            owner: None,
         };
         finish_upload(ctx, &up, fs::File::open(&part_path).unwrap()).unwrap()
     }
@@ -1000,6 +1144,8 @@ mod tests {
             part: part_path.clone(),
             on_conflict,
             preconditions,
+            permissions: None,
+            owner: None,
         };
         finish_upload(ctx, &up, fs::File::open(&part_path).unwrap())
     }
@@ -1055,5 +1201,14 @@ mod tests {
             fs::read_to_string(dir.path().join("f.txt")).unwrap(),
             "changed under us"
         );
+    }
+
+    #[test]
+    fn kept_mode_keeps_the_group_bits_only_when_the_group_is_kept() {
+        assert_eq!(kept_mode(0o660, true), 0o660);
+        assert_eq!(kept_mode(0o4755, true), 0o755);
+        assert_eq!(kept_mode(0o660, false), 0o600);
+        assert_eq!(kept_mode(0o2775, false), 0o705);
+        assert_eq!(kept_mode(0o070, false), 0);
     }
 }

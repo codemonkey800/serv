@@ -12,6 +12,7 @@ import { observeElementRect } from '@tanstack/virtual-core';
 import { copyText } from '../../share';
 import { preloadedText } from '../../viewer/preload';
 import Fallback from '../fallback';
+import { createEditMode } from '../edit/mode';
 import type { ViewerProps } from '../types';
 import { clickRange, parseLineHash, splitLines, writeLineHash, type LineRange } from './lines';
 import './code.css';
@@ -185,6 +186,13 @@ export default function CodeViewer(props: ViewerProps) {
   const [scrollReq, setScrollReq] = createSignal(0, { ownedWrite: true });
   let anchor: number | null = null;
   let scrollEl: HTMLDivElement | undefined;
+  // The text an edit just saved, which the viewer already holds: the new size must not refetch it.
+  let saved: { src: string; size: number } | null = null;
+
+  const editor = createEditMode(props, (text, e) => {
+    saved = { src: props.src, size: e.size };
+    setLoaded({ src: props.src, text, truncated: false });
+  });
 
   const current = () => {
     const l = loaded();
@@ -210,6 +218,9 @@ export default function CodeViewer(props: ViewerProps) {
   createEffect(
     () => ({ src: props.src, size: props.entry.size }),
     ({ src, size }) => {
+      const known = saved;
+      saved = null;
+      if (known && known.src === src && known.size === size && untrack(loaded)?.src === src) return;
       const ctrl = new AbortController();
       setFailed(null);
       loadText(src, size, ctrl.signal).then(
@@ -324,7 +335,8 @@ export default function CodeViewer(props: ViewerProps) {
       when={failed() !== props.src}
       fallback={<Fallback {...props} reason={`Couldn't load ${props.entry.name}`} detail="Try again, or download the file." />}
     >
-      <div class={{ cv: true, wrap: wrap() }} data-viewer="code" style={{ '--gw': gutter() }}>
+      {editor.body()}
+      <div class={{ cv: true, wrap: wrap() }} data-viewer="code" style={{ '--gw': gutter() }} hidden={editor.editing()}>
         <div class="dtool">
           <span class="chip">{langLabel(lang())}</span>
           <Show when={current()}>
@@ -335,6 +347,7 @@ export default function CodeViewer(props: ViewerProps) {
             <i />
             <span>Wrap</span>
           </button>
+          {editor.button()}
           <button class="ibtn lbl" aria-label="Copy file" data-action="copy" disabled={!current()} onClick={copyFile}>
             <Icon name="copy" />
             <span class="hide-sm">Copy</span>

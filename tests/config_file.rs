@@ -158,6 +158,7 @@ fn every_key_works_under_its_kebab_case_name() {
         ("allow_mkdir", "true"),
         ("allow_rename", "true"),
         ("allow_delete", "true"),
+        ("allow_edit", "true"),
         ("anonymous", "true"),
         ("webdav", "true"),
         ("unsafe_open_write", "true"),
@@ -219,7 +220,7 @@ fn every_key_works_under_its_kebab_case_name() {
     assert_eq!(patterns(&c), ["*.log", "node_modules"]);
     assert_eq!(c.mimetypes, Some(d.join("m.types")));
     assert!(c.live_reload && c.write && c.webdav && c.unsafe_open_write);
-    assert!(c.allow_upload && c.allow_mkdir && c.allow_rename && c.allow_delete);
+    assert!(c.allow_upload && c.allow_mkdir && c.allow_rename && c.allow_delete && c.allow_edit);
     assert!(c.anonymous && c.anonymous_dir.is_none());
     assert_eq!(c.max_upload.as_deref(), Some("2G"));
     assert_eq!(c.upload_mode.map(|m| m.bits()), Some(0o640));
@@ -1330,11 +1331,11 @@ mod access_rules {
 
     #[test]
     fn parse_errors_carry_the_file_and_line() {
-        let m = parse_error("[[access]]\npath = \"/\"\nallow = { anyone = \"edit\" }\n");
+        let m = parse_error("[[access]]\npath = \"/\"\nallow = { anyone = \"move\" }\n");
         assert!(m.contains("serv.toml:3:"), "{m}");
-        assert!(m.contains("unknown operation \"edit\""), "{m}");
+        assert!(m.contains("unknown operation \"move\""), "{m}");
         assert!(
-            m.contains("read, upload, mkdir, rename, delete, write, all"),
+            m.contains("read, upload, mkdir, rename, delete, edit, write, all"),
             "{m}"
         );
 

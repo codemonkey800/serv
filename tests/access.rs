@@ -142,9 +142,15 @@ fn debug_never_prints_the_password() {
 #[test]
 fn op_names_and_order() {
     let names: Vec<_> = Op::ALL.iter().map(|op| op.name()).collect();
-    assert_eq!(names, ["read", "upload", "mkdir", "rename", "delete"]);
+    assert_eq!(
+        names,
+        ["read", "upload", "mkdir", "rename", "delete", "edit"]
+    );
     assert_eq!(Op::Mkdir.to_string(), "mkdir");
-    assert_eq!(Op::WRITE, [Op::Upload, Op::Mkdir, Op::Rename, Op::Delete]);
+    assert_eq!(
+        Op::WRITE,
+        [Op::Upload, Op::Mkdir, Op::Rename, Op::Delete, Op::Edit]
+    );
 }
 
 #[test]
@@ -197,7 +203,7 @@ fn ops_serialize_as_names() {
     assert_eq!(json(Ops::NONE), serde_json::json!([]));
     assert_eq!(
         json(Ops::ALL),
-        serde_json::json!(["read", "upload", "mkdir", "rename", "delete"])
+        serde_json::json!(["read", "upload", "mkdir", "rename", "delete", "edit"])
     );
 }
 

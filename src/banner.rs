@@ -122,11 +122,11 @@ pub fn primary_url(config: &Config, port: u16) -> String {
         .unwrap_or_default()
 }
 
-/// What visitors can do with the write operations in `ops`. All four keeps the long-standing
+/// What visitors can do with the write operations in `ops`. All five keeps one fixed
 /// wording; a subset names each operation.
 fn write_actions(ops: Ops) -> String {
     if ops == Ops::WRITE {
-        return "upload, rename and delete files".to_string();
+        return "upload, edit, rename and delete files".to_string();
     }
     let names: Vec<&str> = ops
         .iter()
@@ -135,6 +135,7 @@ fn write_actions(ops: Ops) -> String {
             Op::Mkdir => Some("create folders"),
             Op::Rename => Some("rename"),
             Op::Delete => Some("delete"),
+            Op::Edit => Some("edit files"),
             Op::Read => None,
         })
         .collect();
@@ -145,7 +146,7 @@ fn write_actions(ops: Ops) -> String {
     }
 }
 
-/// One grant list as the banner shows it: `read`, or `read, upload`; all five is `all`.
+/// One grant list as the banner shows it: `read`, or `read, upload`; all six is `all`.
 fn ops_words(ops: Ops) -> String {
     if ops == Ops::ALL {
         return "all".to_string();

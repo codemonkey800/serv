@@ -1,23 +1,24 @@
 import { dynamic, For, Loading, Show } from '@solidjs/web';
 import { createEffect, createMemo, createSignal, onCleanup, runWithOwner, untrack, type Component } from 'solid-js';
-import { list, listings } from '../api/cache';
+import { invalidate, list, listings } from '../api/cache';
 import { zipEntryUrl, zipList } from '../api/client';
 import { isAbort } from '../api/error';
 import { currentInfo, info } from '../api/info';
-import type { Entry, ZipEntry } from '../api/types';
-import { browseUrl, dir, entry as zipEntryParam, navigate, path, rawUrl, viewUrl } from '../app/router';
+import type { Entry, Listing, Op, ZipEntry } from '../api/types';
+import { browseUrl, dir, entry as zipEntryParam, navigate, path, rawUrl, setNavGuard, viewUrl } from '../app/router';
 import { single } from '../app/single';
+import { browserHandle } from '../browser/hooks';
 import { browserOrder, kindLabel, showHidden, sortEntries } from '../browser/order';
 import { formatRelativeTime, formatSize } from '../lib/format';
 import { Icon, KindIcon } from '../lib/icons';
 import { useShortcut } from '../lib/keys';
 import { toast } from '../lib/toast';
 import { viewerFor } from '../viewers/registry';
-import type { ViewerAction, ViewerProps } from '../viewers/types';
+import type { EditProps, ViewerAction, ViewerProps } from '../viewers/types';
 import { Checksum } from './checksum';
 import { IconExt, IconSwipe } from './icons';
 import { synthEntry } from './kind';
-import { preload } from './preload';
+import { forgetPreloaded, preload } from './preload';
 import { folderSiblings, sameTypeFilter, stepIndex, zipPrefix, zipToEntry } from './siblings';
 import './viewer.css';
 
@@ -71,17 +72,19 @@ async function loadZip(archive: string, prefix: string, signal: AbortSignal): Pr
 }
 
 /** The folder's listing, falling back to the hidden-inclusive one when the file is a dotfile. */
-async function loadFolder(d: string, hidden: boolean, p: string, signal: AbortSignal): Promise<Entry[]> {
+async function loadFolder(d: string, hidden: boolean, p: string, signal: AbortSignal): Promise<Listing> {
   const l = await list(d, { hidden }, signal);
-  if (hidden || l.entries.some((e) => e.path === p)) return l.entries;
+  if (hidden || l.entries.some((e) => e.path === p)) return l;
   const h = await list(d, { hidden: true }, signal).catch(() => null);
-  return h && h.entries.some((e) => e.path === p) ? h.entries : l.entries;
+  return h && h.entries.some((e) => e.path === p) ? h : l;
 }
 
 interface Loaded {
   /** Folder, or archive and prefix, the entries belong to. */
   scope: string;
   entries: Entry[];
+  /** The caller's operations in that folder. Empty for an archive. */
+  can: Op[];
 }
 
 /** The file viewer: chrome, sibling stepping, swipe, preload, and the kind's viewer. */
@@ -110,12 +113,12 @@ export function ViewerFrame() {
   );
   createEffect(req, ({ sc, a, d, hidden, p }) => {
     const ctrl = new AbortController();
-    const done = (entries: Entry[]) => {
-      if (!ctrl.signal.aborted) setLoaded({ scope: sc, entries });
+    const done = (entries: Entry[], can: Op[] = []) => {
+      if (!ctrl.signal.aborted) setLoaded({ scope: sc, entries, can });
     };
     const failed = (e: unknown) => {
       if (isAbort(e) || ctrl.signal.aborted) return;
-      setLoaded({ scope: sc, entries: [] });
+      setLoaded({ scope: sc, entries: [], can: [] });
     };
     if (a != null) {
       loadZip(a, zipPrefix(p), ctrl.signal).then((z) => done(z.map(zipToEntry)), failed);
@@ -124,8 +127,8 @@ export function ViewerFrame() {
       // `current` comes from `info.file`.
     } else {
       const hit = listings.get(d, hidden);
-      if (hit && hit.entries.some((e) => e.path === p)) done(hit.entries);
-      else loadFolder(d, hidden, p, ctrl.signal).then(done, failed);
+      if (hit && hit.entries.some((e) => e.path === p)) done(hit.entries, hit.can);
+      else loadFolder(d, hidden, p, ctrl.signal).then((l) => done(l.entries, l.can), failed);
     }
     return () => ctrl.abort();
   });
@@ -171,8 +174,47 @@ export function ViewerFrame() {
   const src = createMemo(() => srcFor(current()));
   const downloadHref = () => (archive() != null ? src() : src() + '?download');
 
+  // ---- editing ----
+  // An editor with unsaved changes locks the frame: stepping, closing and in-app navigation say so
+  // and do nothing. Browser Back and Forward are not intercepted.
+  const [dirty, setDirty] = createSignal(false, { ownedWrite: true });
+  const locked = () => {
+    if (!dirty()) return false;
+    toast('Save or discard your changes first.');
+    return true;
+  };
+  createEffect(dirty, (d) => {
+    if (!d) return;
+    setNavGuard(() => !locked());
+    return () => setNavGuard(null);
+  });
+  onCleanup(() => setNavGuard(null));
+
+  const editable = (): EditProps | undefined => {
+    const max = currentInfo()?.maxEdit;
+    const e = current();
+    if (max == null || archive() != null || single() || e.isDir || e.isSymlink) return undefined;
+    if (!entries() || !loaded()?.can.includes('edit')) return undefined;
+    return {
+      maxBytes: max,
+      setDirty: (d) => {
+        setDirty(d);
+      },
+      onSaved: (saved) => {
+        const dirPath = dir();
+        invalidate(dirPath);
+        forgetPreloaded(rawUrl(saved.path));
+        setLoaded((l) => (l ? { ...l, entries: l.entries.map((x) => (x.path === saved.path ? saved : x)) } : l));
+        void browserHandle()?.refresh();
+      },
+    };
+  };
+  // Ask for the server's limits once the viewer is up; until they arrive nothing is editable.
+  if (!single()) info().catch(() => {});
+
   // ---- navigation ----
   const step = (delta: number) => {
+    if (locked()) return;
     const sibs = siblings();
     const n = sibs.length;
     if (n <= 1) return;
@@ -184,7 +226,7 @@ export function ViewerFrame() {
   // siblings, but an archive entry still steps and closes inside its zip.
   const nav = () => !single() || archive() != null;
   const close = () => {
-    if (!nav()) return;
+    if (!nav() || locked()) return;
     const a = archive();
     // A zip entry closes to its archive; a file closes to its folder with the file selected.
     if (a != null) navigate(viewUrl(a));
@@ -369,6 +411,7 @@ export function ViewerFrame() {
               siblings={siblings()}
               onEnded={() => step(1)}
               setActions={setActions}
+              edit={editable()}
             />
           </Loading>
           <Show when={siblings().length > 1}>
