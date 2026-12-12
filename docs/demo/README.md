@@ -16,3 +16,19 @@ ffmpeg -i renders/demo.mp4 -vf "fps=24,scale=1280:-1:flags=lanczos" \
 - `fixture.sh` needs ffmpeg and playwright-cli (for the PDF). Its output is seeded, so reruns match.
 - `capture.sh` needs playwright-cli, and bwrap so the banner reads `/home/you/Pictures`. `playwright.json` sets the viewport (1120x630 at 2x), the dark theme and reduced motion.
 - `video/` holds one scene per file in `compositions/`: `terminal.html`, `browser.html` and `keys.html`. The key-cap times in `keys.html` line up with the cuts in `browser.html`.
+
+## Stills
+
+The README screenshots are real captures, finished in HyperFrames so they share one look.
+
+```sh
+cargo build --release
+docs/demo/fixture.sh                 # demo folder in /tmp/serv-demo
+docs/demo/capture-stills.sh          # 2x captures -> stills/assets/capture/
+docs/demo/stills/render.sh           # every still -> docs/images/<name>.png (or name some)
+```
+
+- `capture-stills.sh` takes each shot with playwright-cli. `write-upload` uses `playwright-light.json` (1440x810 at 2x, light theme) and throttles uploads to 64 KB/s, so the queue shows real progress.
+- `stills/compositions/<name>.html` is one held frame (`data-no-timeline`) at the image's final size, with the capture placed 1:1. `render.sh` renders it as a one-frame PNG sequence, so the capture is never resampled.
+- **House look:** the demo's ground (`#0a0d14` with brand purple rising from the top left and a faint blue from the bottom right), 128 px of padding at 2x, and the capture in a card with 28 px corners, a soft drop shadow and a 2 px hairline. No window chrome. Use it for every new still, and don't mix framed and raw shots in one README section.
+- `check` warns that each composition is not mounted from `index.html`. That is expected: each still renders on its own with `render -c`.

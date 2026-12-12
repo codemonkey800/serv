@@ -40,15 +40,16 @@ serv turns a folder, or a single file, into a web app. Point it at one and you g
 ## Highlights
 
 - **One binary, no runtime.** The web UI is compiled into the executable. There is nothing else to install or ship.
-- **A real file browser.** List and grid views with thumbnails, sorting and filters, the folder's README underneath, and folder downloads as zip, tar or tar.gz, or as a `curl` or `wget` command to copy. It stays smooth past 10,000 entries. curl, lynx and `wget -r` get plain listings.
+- **A real file browser.** List and grid views with thumbnails, sorting and filters, the folder's README underneath, a default sort and a title of your choosing, and folder downloads as zip, tar or tar.gz, or as a `curl` or `wget` command to copy. It stays smooth past 10,000 entries. curl, lynx and `wget -r` get plain listings.
 - **Viewers for most file types.** Images, video, audio, PDF, Markdown, code, CSV, JSON, fonts, zip archives and HTML, each with a SHA-256 checksum button.
 - **Fuzzy search.** Press `/` to search the folder you're in, or everything under the root.
 - **Share one file.** `serv report.pdf` serves that file, with its viewer one `?view` away, and nothing else in its folder.
-- **Write mode.** Uploads, new folders, rename, move and delete with one flag, or one switch each, which can be limited to one folder. Guarded by safety checks. An upload whose name is taken can keep both files. On a phone, Upload can take a photo or record a video straight into the folder.
-- **Per-folder permissions.** Let anyone look and only signed-in users change things, or give each person a folder.
+- **Links nobody can guess.** `--random-route` puts the share under a random path that is new on every start.
+- **Write mode.** Uploads, new folders, rename, move and delete with one flag, or one switch each, which can be limited to one folder. Guarded by safety checks. An upload whose name is taken can keep both files. On a phone, Upload can take a photo or record a video straight into the folder. **New paste** saves text as a file, and scripts can upload with plain `curl -T`.
+- **Per-folder permissions.** Let anyone look and only signed-in users change things, or give each person a folder. Logins can live in a file with `--auth-file`.
 - **Read-only WebDAV.** `--webdav` mounts the folder in Finder, Windows, rclone or davfs2.
-- **Ready for a server.** A TOML config file, a hardened systemd unit in the Linux packages, a health check endpoint, and `--path-prefix /files` or a Unix socket to run behind a reverse proxy.
-- **A complete static server, too.** IPv4 and IPv6 out of the box, SPA mode, proxy fallback, live reload, compression, CORS, HTTPS, multiple logins with hashed passwords, and `--hide` to keep names like `*.key` or `node_modules` out of sight.
+- **Ready for a server.** A TOML config file, a hardened systemd unit in the Linux packages, a health check endpoint, JSON or custom request logs written to a file, shell completions and a man page, and `--path-prefix /files` or a Unix socket to run behind a reverse proxy.
+- **A complete static server, too.** IPv4 and IPv6 out of the box, SPA mode, proxy fallback, live reload, compression, CORS, HTTPS, custom response headers, multiple logins with hashed passwords, and `--hide` to keep names like `*.key` or `node_modules` out of sight.
 
 ## Why serv
 
@@ -67,12 +68,16 @@ There are plenty of good file servers. serv is for when you want to *look at* wh
 | Hide names by pattern | Hidden and refused | — | Hidden, still downloadable | — |
 | SPA and proxy fallback | Both | SPA | SPA | — |
 | Serve under a subpath | ✅ | ✅ | ✅ | — |
+| Random, unguessable URL path | ✅ | ✅ | — | — |
 | Unix socket | ✅ | — | ✅ | — |
 | Precompressed `.gz`/`.br` files | ✅ | — | — | — |
 | QR code for your phone | ✅ | ✅ | — | — |
 | WebDAV | Read-only | Read-only | ✅ | — |
 | Multiple users or per-path permissions | ✅ | Multiple users | ✅ | — |
 | Limit writes to a folder | ✅ | Uploads only | ✅ | — |
+| Upload with `curl -T` | ✅ | Multipart form only | ✅ | — |
+| Custom response headers | ✅ | ✅ | CORS only | — |
+| Request log format | Presets, JSON or a template, to a file | On or off | Template or JSON, to a file | Fixed |
 | Hashed passwords | SHA-256 or SHA-512 | SHA-256 or SHA-512 | SHA-512 crypt | — |
 
 Need read-write WebDAV? dufs is a better fit. Need only a quick listing with nothing to install? `python -m http.server` is already on most machines. Comparison checked against miniserve 0.35.0, dufs 0.47.0 and Python 3.15, in December 2026.
@@ -169,6 +174,7 @@ serv dist --spa                              # single-page app: unknown routes g
 serv --live-reload site                      # reload open pages when files change
 serv -a 127.0.0.1 --write ~/inbox            # accept uploads, loopback only
 serv --auth alice:pw1 --auth bob:pw2 ~/share # two logins
+serv --random-route ~/share                  # share under a random path that is new on every start
 serv --config serv.toml                      # settings from a config file
 curl 'http://127.0.0.1:8080/?simple'         # list a folder from the shell
 curl -u me -T notes.txt http://127.0.0.1:8080/inbox/notes.txt   # upload from a script, with a login and --write
@@ -263,7 +269,7 @@ On a phone or tablet, Upload also offers **Take photo** and **Record video**. Ea
 
 **New paste** saves text as a file without making one first. Paste or type into the box, name it or let serv name it by the time, and it is saved as a `.txt` file in the folder you're in and opened in the viewer. It is in the header, in the Upload menu on a phone, and on `Shift+P`. It needs only `--allow-upload`, and it never replaces a file: a taken name gets a numbered copy.
 
-![Upload queue showing four files in progress](docs/images/write-upload.png)
+![Write mode with New folder, New paste and Upload in the header, and an upload queue with one file done and three in progress](docs/images/write-upload.png)
 
 To allow only some of that, use `--allow-upload`, `--allow-mkdir`, `--allow-rename` and `--allow-delete` instead. `--write` is all four. For an upload-only drop box:
 
@@ -596,6 +602,8 @@ serv -a unix:/run/serv/serv.sock dist                 # a Unix socket, for a rev
 serv -P http://localhost:5000 .                       # proxy anything that isn't a file
 serv --write --username me --password secret ~/share  # write mode on the LAN, with auth
 serv -S -C cert.pem -K key.pem .                      # HTTPS
+serv --header 'X-Frame-Options: DENY' dist            # add a header to every response
+serv --log-format json --log-file access.log dist     # JSON request log in a file
 ```
 
 Set `SERV_PASSWORD` instead of `--password`, `SERV_AUTH` instead of `--auth`, or put the logins in a file with `--auth-file`, to keep the password out of the process list. Each of them can hold a `sha256:` or `sha512:` [hash](#logins) instead of the password.
