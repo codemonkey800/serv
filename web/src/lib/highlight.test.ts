@@ -101,4 +101,10 @@ describe('lineTokenizer', () => {
     expect(lines[0]).toContain('&lt;1&gt;');
     expect(lines[1]).toMatch(/<span style="color:#[0-9A-Fa-f]{6}">const<\/span>/);
   });
+
+  it('colours a very long line the same in highlight() and in the line tokenizer', async () => {
+    const tok = (await lineTokenizer('typescript', 'light'))!;
+    const code = `const ${'x'.repeat(2500)} = <1>;\nconst y = 1;`;
+    expect((await highlight(code, 'typescript', 'light')).split('\n')).toEqual(tok.tokenize(code).lines);
+  });
 });

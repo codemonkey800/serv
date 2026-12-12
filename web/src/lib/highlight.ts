@@ -321,6 +321,8 @@ export async function highlight(code: string, lang: string | null, theme: 'light
   const { tokens } = h.codeToTokens(code, {
     lang,
     theme: theme === 'dark' ? 'github-dark' : 'github-light',
+    // The same limit as `lineTokenizer`, so the viewer and the editor colour a very long line the same way.
+    tokenizeMaxLineLength: MAX_LINE,
   });
   return tokens.map((line) => line.map(tokenHtml).join('')).join('\n');
 }
