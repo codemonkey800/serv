@@ -9,6 +9,7 @@ use clap::error::ErrorKind;
 use serv::cli::Cli;
 use serv::config::Config;
 use serv::config_file::FLAG_KEYS;
+use serv::sort::{SortKey, SortOrder};
 
 /// Clap reads SERV_* env vars, so every parse holds this lock and env changes happen under it.
 static ENV: Mutex<()> = Mutex::new(());
@@ -163,6 +164,8 @@ fn every_key_works_under_its_kebab_case_name() {
         ("no_thumbs", "true"),
         ("no_readme", "true"),
         ("title", "\"Family photos\""),
+        ("sort", "\"date\""),
+        ("order", "\"asc\""),
         ("no_qr", "true"),
     ];
     let named: BTreeSet<&str> = values.iter().map(|(k, _)| *k).collect();
@@ -212,6 +215,7 @@ fn every_key_works_under_its_kebab_case_name() {
     assert_eq!(c.cache_dir, d.join("cache"));
     assert!(!c.thumbs && !c.readme && !c.qr);
     assert_eq!(c.title.as_deref(), Some("Family photos"));
+    assert_eq!((c.sort.key, c.sort.order), (SortKey::Date, SortOrder::Asc));
 }
 
 fn patterns(c: &Config) -> Vec<String> {
@@ -391,6 +395,35 @@ fn title_key_and_its_precedence() {
     let (_dir, res) = with_config("title = 5\n", &[], &[]);
     let msg = res.unwrap_err().to_string();
     assert!(msg.contains("serv.toml:1:"), "{msg}");
+}
+
+#[test]
+fn sort_and_order_keys_and_their_precedence() {
+    let c = load_ok("sort = \"size\"\n", &[], &[]);
+    assert_eq!((c.sort.key, c.sort.order), (SortKey::Size, SortOrder::Desc));
+    let c = load_ok("sort = \"size\"\norder = \"asc\"\n", &[], &[]);
+    assert_eq!((c.sort.key, c.sort.order), (SortKey::Size, SortOrder::Asc));
+
+    let text = "sort = \"size\"\norder = \"asc\"\n";
+    let c = load_ok(text, &[], &[("SERV_SORT", "kind"), ("SERV_ORDER", "desc")]);
+    assert_eq!((c.sort.key, c.sort.order), (SortKey::Kind, SortOrder::Desc));
+    let c = load_ok(
+        text,
+        &["--sort", "date", "--order", "desc"],
+        &[("SERV_SORT", "kind"), ("SERV_ORDER", "asc")],
+    );
+    assert_eq!((c.sort.key, c.sort.order), (SortKey::Date, SortOrder::Desc));
+
+    for bad in [
+        "sort = \"bogus\"\n",
+        "sort = 5\n",
+        "order = \"up\"\n",
+        "order = true\n",
+    ] {
+        let (_dir, res) = with_config(bad, &[], &[]);
+        let msg = res.unwrap_err().to_string();
+        assert!(msg.contains("serv.toml:1:"), "{bad:?}: {msg}");
+    }
 }
 
 #[test]

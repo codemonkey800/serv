@@ -41,6 +41,8 @@ The same way, the shell carries `<meta name="serv-single-file" content="1" />` o
 
 With `--title`, `ui.rs` writes the text into the shell's `<title>`, and the header reads `info.title`, falling back to the page's `<title>` until info loads, so there is no flash.
 
+The default sort travels the same way. With `--sort` or `--order`, `ui.rs` adds `<meta name="serv-sort" content="date desc" />` (the resolved key and order) unless it is `name asc`. `web/src/browser/order.ts` reads it when it creates the sort state, so the first listing is already in order and doesn't jump when `info` arrives. A sort saved in the visitor's `localStorage` (`serv:sort`) wins over the tag; the tag only replaces the built-in default when nothing valid is saved.
+
 The heavier features keep work off the request path:
 
 - **Search** builds a recursive index the first time you search, scores matches with `nucleo-matcher` on a blocking thread, and rebuilds in the background when the index goes stale.
