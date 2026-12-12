@@ -32,3 +32,19 @@ docs/demo/stills/render.sh           # every still -> docs/images/<name>.png (or
 - `stills/compositions/<name>.html` is one held frame (`data-no-timeline`) at the image's final size, with the capture placed 1:1. `render.sh` renders it as a one-frame PNG sequence, so the capture is never resampled.
 - **House look:** the demo's ground (`#0a0d14` with brand purple rising from the top left and a faint blue from the bottom right), 128 px of padding at 2x, and the capture in a card with 28 px corners, a soft drop shadow and a 2 px hairline. No window chrome. Use it for every new still, and don't mix framed and raw shots in one README section.
 - `check` warns that each composition is not mounted from `index.html`. That is expected: each still renders on its own with `render -c`.
+
+## Phone clip
+
+`docs/images/phone.webp` (in Quick start) shows the banner's QR code handing off to a phone, which takes a photo straight into the folder.
+
+```sh
+docs/demo/capture-phone.sh           # banner, QR and 2x phone screens -> phone/assets/capture/
+cd docs/demo/phone
+npx hyperframes render --quality delivery -o renders/phone.mp4
+ffmpeg -i renders/phone.mp4 -vf "fps=24,scale=1280:-1:flags=lanczos" \
+  -c:v libwebp_anim -lossless 0 -q:v 90 -compression_level 6 -loop 0 ../../images/phone.webp
+```
+
+- `capture-phone.sh` serves a copy of the fixture's `Pictures/` with `--write --auth you:pw`, since write mode on a network address needs a login. `playwright-phone.json` sets a 390x844 touch screen at 2x (so the app shows its touch Upload menu), the dark theme and the login.
+- Every tap is a real Playwright tap. Take photo opens the camera input, and the script hands it `image.jpg`, uploaded at 96 KB/s so the queue shows progress. `taps.txt` records where each tap landed; `compositions/phone.html` draws its touch dots there.
+- The clip is encoded at `-q:v 90`: at 80, the lossy encoder leaves faint ghost blocks on the dark ground after slow fades and camera moves. Exits in the clip end on a one-frame cut for the same reason.

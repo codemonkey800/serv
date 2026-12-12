@@ -186,6 +186,11 @@ curl -u me -T notes.txt http://127.0.0.1:8080/inbox/notes.txt   # upload from a 
 
 When you don't give a port, serv tries 8080 and then each port up to 8100. If you do give one and it's busy, serv exits with an error. The banner lists a URL for every address serv listens on, IPv4 first, then IPv6. The QR code is for the first network URL, so you can open it on your phone.
 
+<picture>
+  <source type="image/webp" srcset="docs/images/phone.webp">
+  <img src="docs/images/phone.jpg" alt="Demo: serv --write --auth you:pw ~/Pictures prints a URL and QR code, then a phone opens the folder as a grid, taps Upload and Take photo, the upload queue fills, and image.jpg appears first in the grid">
+</picture>
+
 ## Features
 
 ### File browser
