@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::io;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 
@@ -96,6 +96,27 @@ pub fn move_to(
     new_name: Option<&str>,
     overwrite: bool,
 ) -> WriteResult<(Entry, bool)> {
+    prepare_move(ctx, path, dest, new_name, overwrite)?.execute(ctx)
+}
+
+/// A checked move that has yet to make any filesystem changes.
+pub(crate) struct PreparedMove {
+    source: PathBuf,
+    target: PathBuf,
+    dest_rel: String,
+    name: String,
+    source_is_dir: bool,
+    replaced: Option<fs::Metadata>,
+}
+
+/// Validate a move, including authorization for both ends and any replacement.
+pub(crate) fn prepare_move(
+    ctx: &Ctx,
+    path: &str,
+    dest: &str,
+    new_name: Option<&str>,
+    overwrite: bool,
+) -> WriteResult<PreparedMove> {
     if let Some(name) = new_name {
         safe_path::validate_name(name)?;
         ctx.check_new_name(name)?;
@@ -201,15 +222,30 @@ pub fn move_to(
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
     };
-    match &replaced {
-        // A file over a file, or a link: one atomic rename.
-        Some(m) if src.lmeta.is_dir() || m.is_dir() => replace(&src.path, &target, m.is_dir())?,
-        _ => fs::rename(&src.path, &target).map_err(rename_error)?,
+    Ok(PreparedMove {
+        source: src.path,
+        target,
+        dest_rel: dir.rel,
+        name: name.to_owned(),
+        source_is_dir: src.lmeta.is_dir(),
+        replaced,
+    })
+}
+
+impl PreparedMove {
+    pub(crate) fn execute(self, ctx: &Ctx) -> WriteResult<(Entry, bool)> {
+        match &self.replaced {
+            // A file over a file, or a link: one atomic rename.
+            Some(m) if self.source_is_dir || m.is_dir() => {
+                replace(&self.source, &self.target, m.is_dir())?;
+            }
+            _ => fs::rename(&self.source, &self.target).map_err(rename_error)?,
+        }
+        sync_dir(&self.target);
+        sync_dir(&self.source);
+        let entry = ctx.entry(&self.dest_rel, &self.name, &self.target)?;
+        Ok((entry, self.replaced.is_some()))
     }
-    sync_dir(&target);
-    sync_dir(&src.path);
-    let entry = ctx.entry(&dir.rel, name, &target)?;
-    Ok((entry, replaced.is_some()))
 }
 
 /// What the kernel's refusal of a rename means for the caller.
