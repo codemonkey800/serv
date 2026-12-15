@@ -131,6 +131,24 @@ async fn move_moves_a_file_to_another_folder() {
 }
 
 #[tokio::test]
+async fn move_treats_a_destination_starting_with_slash_as_a_path() {
+    let srv = writable().await;
+    srv.write("source.txt", b"content");
+    #[cfg(unix)]
+    srv.mkdir("x:");
+
+    let res = mv(&srv, "/dav/source.txt", "/dav/x://y.txt").await;
+    if cfg!(windows) {
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert!(exists(&srv, "source.txt"));
+    } else {
+        assert_eq!(res.status(), StatusCode::CREATED);
+        assert_eq!(read(&srv, "x:/y.txt"), "content");
+        assert!(!exists(&srv, "source.txt"));
+    }
+}
+
+#[tokio::test]
 async fn move_moves_and_renames_at_once() {
     let srv = writable().await;
     srv.write("a.txt", b"a");

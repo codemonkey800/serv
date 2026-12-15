@@ -1,9 +1,10 @@
 //! `PUT` under `/dav/`: saves the body as a file (upload or edit, D4 to D8).
 //!
 //! The refusals come first and none of them reads the body, so an `Expect: 100-continue` client
-//! never sends the file: [`door::guard`], the probe names, `Content-Range`, the lock gate, the
-//! declared length against `--max-upload`, then [`write::prepare_dav_put`] (the folder rules,
-//! the target check and the preconditions). Only then does the body stream into a part file
+//! never sends the file: [`door::guard`], the probe names, `Content-Range`, the rule for the
+//! requested folder, the lock gate, the declared length against `--max-upload`, then
+//! [`write::prepare_dav_put`] (the resolved folder rules, the target check and the preconditions).
+//! Only then does the body stream into a part file
 //! (an `upload`) or get buffered and checked as UTF-8 text (an `edit`, D5), and move into place.
 //!
 //! A `PUT` never creates folders (D7): a missing parent is a 409. 201 for a new file, 204 for a
@@ -76,6 +77,25 @@ pub async fn handle(s: &AppState, req: Request) -> Response {
         Ok(c) => c,
         Err(r) => return r,
     };
+
+    // Check the folder as asked before consulting the filesystem or the lock table.
+    let asked = match door::lock_key(&parent) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let ops = s.access.ops(&asker.caller, &asked);
+    if !ops.contains(Op::Upload) && !ops.contains(Op::Edit) {
+        let mut folder = String::from("/");
+        for part in &asked {
+            folder.push_str(&part.to_string_lossy());
+            folder.push('/');
+        }
+        let e = write::WriteError::Denied {
+            op: Op::Upload,
+            folder,
+        };
+        return door::error(s, &asker, e, Verb::Put);
+    }
 
     // A new file changes its folder, so a lock on the folder itself counts too (D25).
     let ctx = api_fs::ctx(s, asker.caller.clone());

@@ -169,7 +169,7 @@ pub fn destination(s: &AppState, headers: &HeaderMap) -> Result<String, Response
 /// this server's `/dav`, else `None`.
 fn local_rest(s: &AppState, headers: &HeaderMap, target: &str) -> Option<String> {
     let path = match target.split_once("://") {
-        Some((scheme, tail)) => {
+        Some((scheme, tail)) if !target.starts_with('/') => {
             let (authority, path) = match tail.find('/') {
                 Some(i) => tail.split_at(i),
                 None => (tail, ""),
@@ -181,7 +181,7 @@ fn local_rest(s: &AppState, headers: &HeaderMap, target: &str) -> Option<String>
             }
             path
         }
-        None => target,
+        _ => target,
     };
     let path = path.split(['?', '#']).next().unwrap_or(path);
     let inside = match s.config.path_prefix.strip(path) {
