@@ -70,6 +70,8 @@ pub struct Config {
     pub silent: bool,
     /// `--cors`: `None` = off, `Some(extra allowed headers)` = on.
     pub cors: Option<Vec<String>>,
+    /// `--allowed-hosts`: `None` = off, `Some` adds these names to the built-in hosts.
+    pub allowed_hosts: Option<Vec<String>>,
     /// Raw `--header NAME: VALUE` values, in order. Use [`Config::headers`].
     pub header: Vec<String>,
     /// `-o`: path to open in the browser after start.
@@ -272,6 +274,7 @@ impl Config {
             ext,
             silent: cli.silent,
             cors,
+            allowed_hosts: cli.allowed_hosts,
             header: cli.header,
             open: optional_value(cli.open, "/"),
             cache: cli.cache,
@@ -343,6 +346,7 @@ impl Config {
             ext: "html".into(),
             silent: true,
             cors: None,
+            allowed_hosts: None,
             header: Vec::new(),
             open: None,
             cache: None,
@@ -424,6 +428,16 @@ impl Config {
             bail!("{} does not exist", self.root.display());
         } else {
             bail!("{} is not a folder or a regular file", self.root.display());
+        }
+        for entry in self.allowed_hosts.iter().flatten() {
+            let name = entry.strip_prefix("*.").unwrap_or(entry);
+            let name = name.strip_suffix('.').unwrap_or(name);
+            if !crate::layers::valid_hostname(name) {
+                bail!(
+                    "{} entry {entry:?} must be a hostname with an optional '*.' prefix",
+                    self.named("allowed_hosts", "--allowed-hosts")
+                );
+            }
         }
         self.check_config_file_is_not_served()?;
         self.check_auth_file_is_not_served()?;

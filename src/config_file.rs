@@ -101,6 +101,7 @@ keys! {
     ext: String,
     silent: bool,
     cors: Flexible,
+    allowed_hosts: Vec<String>,
     header: Vec<String>,
     open: Flexible,
     cache: i64,

@@ -169,6 +169,161 @@ async fn no_compress_turns_compression_off() {
 }
 
 #[tokio::test]
+async fn allowed_hosts_refuses_foreign_host() {
+    let s = common::spawn(|c| c.allowed_hosts = Some(vec!["files.example".into()])).await;
+    let res = s
+        .client
+        .get(s.at("/__serv/api/info"))
+        .header(header::HOST, "evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        res.json::<serde_json::Value>().await.unwrap()["error"],
+        "host_not_allowed"
+    );
+}
+
+#[tokio::test]
+async fn allowed_hosts_is_off_by_default() {
+    let s = common::spawn(|_| {}).await;
+    let res = s
+        .client
+        .get(s.at("/__serv/api/info"))
+        .header(header::HOST, "evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn allowed_hosts_matches_exact_wildcard_and_builtin_names() {
+    for (entry, cases) in [
+        (
+            "files.example",
+            &[
+                ("files.example:8080", StatusCode::OK),
+                ("FILES.EXAMPLE", StatusCode::OK),
+                ("files.example.", StatusCode::OK),
+                ("sub.files.example", StatusCode::FORBIDDEN),
+                ("127.0.0.1:8080", StatusCode::OK),
+                ("[::1]", StatusCode::OK),
+                ("localhost", StatusCode::OK),
+                ("app.localhost", StatusCode::OK),
+            ][..],
+        ),
+        (
+            "*.FILES.EXAMPLE",
+            &[
+                ("a.files.example", StatusCode::OK),
+                ("b.a.files.example", StatusCode::OK),
+                ("files.example", StatusCode::FORBIDDEN),
+                ("notfiles.example", StatusCode::FORBIDDEN),
+            ][..],
+        ),
+    ] {
+        let s = common::spawn(|c| c.allowed_hosts = Some(vec![entry.into()])).await;
+        for &(host, status) in cases {
+            let res = s
+                .client
+                .get(s.at("/__serv/api/info"))
+                .header(header::HOST, host)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), status, "{entry} with {host}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn allowed_hosts_covers_router_and_fallback_before_auth() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = Config::for_root(root.path());
+    config.cache_dir = root.path().join(".cache");
+    config.allowed_hosts = Some(vec!["files.example".into()]);
+    config.username = Some("alice".into());
+    config.password = Some("pw".into());
+    config.webdav = true;
+    config.proxy = Some("http://127.0.0.1:1".into());
+    config.header = vec!["X-Test: present".into()];
+    let state = AppState::new(config, None).unwrap();
+    let router = serv::app(state);
+    for (method, uri, host, status) in [
+        (
+            "GET",
+            "/__serv/api/info",
+            Some("evil.example"),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "GET",
+            "/file.txt",
+            Some("evil.example"),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "PROPFIND",
+            "/dav/",
+            Some("evil.example"),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "GET",
+            "/upstream",
+            Some("evil.example"),
+            StatusCode::FORBIDDEN,
+        ),
+        ("GET", "/", None, StatusCode::FORBIDDEN),
+        (
+            "GET",
+            "https://files.example:8080/",
+            None,
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "GET",
+            "https://files.example/",
+            Some("evil.example"),
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let mut request = axum::http::Request::builder().method(method).uri(uri);
+        if let Some(host) = host {
+            request = request.header(header::HOST, host);
+        }
+        let response = router
+            .clone()
+            .oneshot(request.body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{method} {uri} with {host:?}");
+        assert_eq!(response.headers()["x-test"], "present");
+    }
+}
+
+#[test]
+fn allowed_hosts_validates_entries() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = Config::for_root(root.path());
+    for bad in [
+        "",
+        "*",
+        "files.*",
+        "https://files.example",
+        "files.example:8080",
+        "files.example/path",
+        "a..example",
+    ] {
+        config.allowed_hosts = Some(vec![bad.into()]);
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("--allowed-hosts"), "{bad:?}: {err}");
+    }
+}
+
+#[tokio::test]
 async fn cors_headers_on_and_off() {
     let off = common::spawn(|_| {}).await;
     let res = off

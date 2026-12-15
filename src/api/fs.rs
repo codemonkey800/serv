@@ -31,6 +31,7 @@ use tokio::io::AsyncWriteExt;
 use super::authz::{self, Asker};
 use super::search::{raw_params, raw_path};
 use crate::access::{Caller, Op};
+use crate::layers::{host_is_literal, request_host};
 use crate::safe_path;
 use crate::state::AppState;
 use crate::write::{self, Ctx, OnConflict, PartGuard, Preconditions, WriteError, WriteResult};
@@ -631,40 +632,13 @@ fn fetch_site_allowed(headers: &HeaderMap) -> bool {
     }
 }
 
-/// True when the request's host (the `Host` header, else the URI authority) is an IP
-/// literal, `localhost` or a `*.localhost` name. Those can't be DNS-rebound to serv.
-fn host_is_literal(headers: &HeaderMap, uri: &Uri) -> bool {
-    let host = match headers.get(header::HOST) {
-        Some(h) => h.to_str().ok(),
-        None => uri.authority().map(|a| a.as_str()),
-    };
-    let Some(host) = host else { return false };
-    let name = if let Some(rest) = host.strip_prefix('[') {
-        // `[v6]` or `[v6]:port`.
-        match rest.split_once(']') {
-            Some((v6, _)) => return v6.parse::<std::net::Ipv6Addr>().is_ok(),
-            None => return false,
-        }
-    } else {
-        host.rsplit_once(':').map_or(host, |(name, _)| name)
-    };
-    let name = name.trim_end_matches('.').to_ascii_lowercase();
-    name.parse::<std::net::Ipv4Addr>().is_ok()
-        || name == "localhost"
-        || name.ends_with(".localhost")
-}
-
 /// True when no `Origin` is sent, or it matches the request's host: the `Host` header, else
 /// the URI authority (HTTP/2 sends `:authority` and no `Host`).
 fn origin_allowed(headers: &HeaderMap, uri: &Uri) -> bool {
     let Some(origin) = headers.get(header::ORIGIN) else {
         return true;
     };
-    let host = match headers.get(header::HOST) {
-        Some(h) => h.to_str().ok(),
-        None => uri.authority().map(|a| a.as_str()),
-    };
-    match (origin.to_str().ok(), host) {
+    match (origin.to_str().ok(), request_host(headers, uri)) {
         (Some(origin), Some(host)) => origin_matches(origin, host),
         _ => false,
     }

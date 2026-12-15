@@ -1,6 +1,7 @@
-//! Middleware stack: compression, CORS, basic auth, path prefix, request log, robots.
+//! Middleware stack: compression, CORS, basic auth, path prefix, allowed hosts, request log, robots.
 //!
-//! Outermost first: request log, path prefix, basic auth, CORS, compression, then the router.
+//! Outermost first: request log, host allowlist, path prefix, basic auth, CORS, compression,
+//! then the router.
 //! The prefix is stripped before auth, so a request outside it gets its 404 without being
 //! asked for credentials, and everything inside it sees unprefixed paths.
 //!
@@ -33,7 +34,7 @@
 //! (see [`crate::api::fs::raw_put_on`]): a write never gets CORS headers.
 //!
 //! With `--header`, one more layer, [`headers`], sits outside all of the above, so the 401 and
-//! the prefix layer's 404 and 301 carry the custom headers too. It isn't installed without them.
+//! the host layer's 403 and the prefix layer's 404 and 301 carry the custom headers too.
 
 pub mod headers;
 pub mod log;
@@ -46,7 +47,7 @@ use std::time::Instant;
 
 use axum::Router;
 use axum::extract::Request;
-use axum::http::{HeaderMap, HeaderName, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, Method, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -192,12 +193,94 @@ pub fn apply(router: Router, s: &AppState) -> Router {
 
     router = crate::prefix::mount(router, &config.path_prefix);
 
+    if let Some(entries) = &config.allowed_hosts {
+        let entries: Arc<[String]> = entries
+            .iter()
+            .map(|name| name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase())
+            .collect();
+        router = router.layer(middleware::from_fn(move |req: Request, next: Next| {
+            let entries = Arc::clone(&entries);
+            async move {
+                let allowed = request_host(req.headers(), req.uri())
+                    .and_then(host_name)
+                    .is_some_and(|host| literal_host_name(host) || listed_host(host, &entries));
+                if !allowed {
+                    return crate::api::error(
+                        StatusCode::FORBIDDEN,
+                        "host_not_allowed",
+                        "request host is not allowed",
+                    );
+                }
+                next.run(req).await
+            }
+        }));
+    }
+
     router = log::layer(router, &s.log);
 
-    // Outermost, so the auth layer's 401 and the prefix layer's 404 and 301 get the headers too.
+    // Outermost, so refusals and redirects from the layers above get the headers too.
     router = headers::layer(router, &s.headers);
 
     router
+}
+
+/// The `Host` header takes precedence over the URI authority (used by HTTP/2).
+pub(crate) fn request_host<'a>(headers: &'a HeaderMap, uri: &'a Uri) -> Option<&'a str> {
+    match headers.get(header::HOST) {
+        Some(host) => host.to_str().ok(),
+        None => uri.authority().map(|authority| authority.as_str()),
+    }
+}
+
+/// Drops the port, keeping IPv6 brackets so the literal check can tell the address family.
+fn host_name(host: &str) -> Option<&str> {
+    if host.starts_with('[') {
+        let close = host.find(']')?;
+        Some(&host[..=close])
+    } else {
+        Some(host.rsplit_once(':').map_or(host, |(name, _)| name))
+    }
+}
+
+/// Whether an anonymous write is using an IP literal, localhost or a subdomain of localhost.
+pub(crate) fn host_is_literal(headers: &HeaderMap, uri: &Uri) -> bool {
+    request_host(headers, uri)
+        .and_then(host_name)
+        .is_some_and(literal_host_name)
+}
+
+fn literal_host_name(name: &str) -> bool {
+    if let Some(v6) = name
+        .strip_prefix('[')
+        .and_then(|name| name.strip_suffix(']'))
+    {
+        return v6.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    name.parse::<std::net::Ipv4Addr>().is_ok()
+        || name == "localhost"
+        || name.ends_with(".localhost")
+}
+
+/// A hostname consists of nonempty ASCII labels with optional interior hyphens.
+pub(crate) fn valid_hostname(name: &str) -> bool {
+    name.split('.').all(|label| {
+        let bytes = label.as_bytes();
+        bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+            && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+            && bytes
+                .iter()
+                .all(|&b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+fn listed_host(host: &str, entries: &[String]) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+    valid_hostname(&host)
+        && entries.iter().any(|entry| match entry.strip_prefix('*') {
+            Some(suffix) => host.len() > suffix.len() && host.ends_with(suffix),
+            None => host == *entry,
+        })
 }
 
 /// Whether the CORS layer steps aside for a raw `PUT` or `PATCH` (a write on a file's own path),

@@ -14,6 +14,7 @@ Every setting is a flag, an environment variable and a config file key. This pag
 - [Serve one file](#serve-one-file)
 - [Random route](#random-route)
 - [Live reload](#live-reload)
+- [Allowed hosts](#allowed-hosts)
 - [Custom headers](#custom-headers)
 - [Health check](#health-check)
 - [Shell completions and man page](#shell-completions-and-man-page)
@@ -98,6 +99,7 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `-e`, `--ext <EXT>`               | Extension tried for extension-less paths. Default `html` | `SERV_EXT` |
 | `-s`, `--silent`                  | No banner and no request log on the terminal. A `--log-file` is still written | `SERV_SILENT` |
 | `--cors[=HEADERS]`                | Enable CORS, optionally with extra allowed headers | `SERV_CORS` |
+| `--allowed-hosts <HOST>[,<HOST>...]` | Protect against DNS rebinding by allowing only literal IPs, localhost names, and [listed hostnames](#allowed-hosts) | `SERV_ALLOWED_HOSTS` |
 | `--header <NAME: VALUE>`          | Add a [header](#custom-headers) to every response, like `--header 'X-Frame-Options: DENY'`. Repeat it for more. It never replaces a header serv sets | `SERV_HEADER` |
 | `-o[=PATH]`                       | Open the browser after starting | `SERV_OPEN` |
 | `-c <SECS>`                       | Cache-Control max-age. `-1` sends `no-store`. Unset sends `no-cache` with an ETag | `SERV_CACHE` |
@@ -203,6 +205,7 @@ The key is the flag's name without the dashes in front, so `--no-dotfiles` is `n
 | Everything else | A string | `path-prefix = "/files"` |
 | `address`, `hide` | A string, or a list of strings | `address = ["127.0.0.1", "::1"]`, `hide = ["*.log", "node_modules"]` |
 | `auth` | A list of strings | `auth = ["alice:pw1"]` |
+| `allowed-hosts` | A list of hostnames | `allowed-hosts = ["files.example", "*.files.example"]` |
 | `header` | A list of strings | `header = ["X-Frame-Options: DENY"]` |
 
 - **Only `--config` or `SERV_CONFIG` loads a file.** serv never looks for `serv.toml` on its own.
@@ -296,6 +299,15 @@ The banner URLs, the QR code and `-o` carry the route. Every other path is a 404
 - **CSS in place.** When only `.css` files change, stylesheets reload in place. Any other change reloads the page.
 - **Batched.** Changes are batched for 100 ms, so a build that writes many files causes one reload.
 - **Hidden names.** Changes to names hidden by `--hide`, or to dotfiles with `--no-dotfiles`, cause no reload.
+
+## Allowed hosts
+
+Set `--allowed-hosts 'files.example,*.files.example'` to enable the Host check. Hostnames match
+case-insensitively, and serv ignores the request port and an optional final DNS dot. A wildcard
+matches subdomains at any depth and excludes the apex.
+IP literals, `localhost` and subdomains of `localhost` always pass the check. When enabled, a
+missing host or a host outside the allowlist receives HTTP 403. A config file with
+`allowed-hosts = []` enables the check with only the built-in hosts.
 
 ## Custom headers
 

@@ -91,6 +91,16 @@ pub struct Cli {
     #[arg(long, value_name = "HEADERS", env = "SERV_CORS", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     pub cors: Option<String>,
 
+    /// Restrict request hosts to IPs, localhost names and these comma-separated hostnames.
+    /// A leading "*." allows subdomains of a name.
+    #[arg(
+        long,
+        value_name = "HOST",
+        env = "SERV_ALLOWED_HOSTS",
+        value_delimiter = ','
+    )]
+    pub allowed_hosts: Option<Vec<String>>,
+
     /// Add a header to every response, like `--header 'X-Frame-Options: DENY'`. Repeat it for more.
     ///
     /// A header serv or a `-P` upstream already set on a response is never replaced. The same name
