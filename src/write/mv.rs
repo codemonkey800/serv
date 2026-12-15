@@ -316,12 +316,7 @@ fn check_move(
     safe_path::check_cache_target(&ctx.root, &ctx.names, &target)?;
     let (replaced, case_only) = match fs::symlink_metadata(&target) {
         // A case-only rename on a case-insensitive filesystem sees the source itself.
-        Ok(m)
-            if same_folder
-                && is_the_source(&src.parent.fs_path, &src.lmeta, &src.name, name, &m) =>
-        {
-            (None, true)
-        }
+        Ok(m) if same_folder && is_the_source(&src, name, &m) => (None, true),
         Ok(_) if !overwrite => return Err(WriteError::Conflict(CLASH)),
         Ok(m) => {
             check_replaceable(ctx, dest, name)?;
@@ -579,20 +574,19 @@ mod tests {
 
     #[test]
     fn a_name_that_folds_onto_the_source_is_the_source_even_without_file_identity() {
+        use super::super::has_case_alias;
+
         // What Windows shows: the lookup of `B.txt` answers with `b.txt`'s own metadata, and the
-        // folder lists only `b.txt`. Another file's metadata stands in for a missing identity.
+        // folder lists `b.txt` under its actual spelling.
         let (tmp, _) = setup();
         write(tmp.path(), "b.txt", "src");
-        write(tmp.path(), "other.txt", "other");
-        let src = fs::symlink_metadata(tmp.path().join("b.txt")).unwrap();
-        let found = fs::symlink_metadata(tmp.path().join("other.txt")).unwrap();
-        assert!(is_the_source(tmp.path(), &src, "b.txt", "B.txt", &found));
+        assert!(has_case_alias(tmp.path(), "b.txt", "B.txt"));
         // Not when the name does not fold to the source's, or the folder lists it as its own.
-        assert!(!is_the_source(tmp.path(), &src, "b.txt", "c.txt", &found));
+        assert!(!has_case_alias(tmp.path(), "b.txt", "c.txt"));
         // On a case-sensitive filesystem a real `B.txt` is listed, so it is another entry.
         if !tmp.path().join("B.txt").exists() {
             write(tmp.path(), "B.txt", "different");
-            assert!(!is_the_source(tmp.path(), &src, "b.txt", "B.txt", &found));
+            assert!(!has_case_alias(tmp.path(), "b.txt", "B.txt"));
         }
     }
 
@@ -639,6 +633,35 @@ mod tests {
             "SOURCE"
         );
         assert_eq!(read(tmp.path(), "SOURCE"), "original");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn rename_refuses_a_separately_named_hard_link() {
+        let (tmp, ctx) = setup();
+        write(tmp.path(), "source", "original");
+        fs::hard_link(tmp.path().join("source"), tmp.path().join("target")).unwrap();
+
+        let result = super::super::rename(&ctx, "/source", "target");
+        assert!(matches!(result, Err(WriteError::Conflict(_))), "{result:?}");
+        assert_eq!(read(tmp.path(), "source"), "original");
+        assert_eq!(read(tmp.path(), "target"), "original");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn move_without_overwrite_refuses_a_separately_named_hard_link() {
+        let (tmp, ctx) = setup();
+        write(tmp.path(), "source", "original");
+        fs::hard_link(tmp.path().join("source"), tmp.path().join("target")).unwrap();
+
+        let result = move_to(&ctx, "/source", "/", Some("target"), false);
+        assert!(
+            matches!(result, Err(WriteError::Conflict(CLASH))),
+            "{result:?}"
+        );
+        assert_eq!(read(tmp.path(), "source"), "original");
+        assert_eq!(read(tmp.path(), "target"), "original");
     }
 
     #[test]

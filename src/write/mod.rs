@@ -475,10 +475,7 @@ pub fn rename(ctx: &Ctx, path: &str, new_name: &str) -> WriteResult<Entry> {
     safe_path::check_cache_target(&ctx.root, &ctx.names, &dst)?;
     match fs::symlink_metadata(&dst) {
         // A case-only rename on a case-insensitive filesystem sees the source itself.
-        Ok(m)
-            if new_name != src.name
-                && is_the_source(&src.parent.fs_path, &src.lmeta, &src.name, new_name, &m) =>
-        {
+        Ok(m) if is_the_source(&src, new_name, &m) => {
             fs::rename(&src.path, &dst)?;
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -670,22 +667,27 @@ fn same_file(_a: &fs::Metadata, _b: &fs::Metadata) -> bool {
     false
 }
 
-/// Whether `name` in `dir`, which was found as `found`, is the entry `src` called `src_name`
-/// seen under another case: a case-only rename on a case-insensitive filesystem (Windows, and
-/// macOS by default) finds the source itself at its new name. Where file identity is known
-/// that settles it. Elsewhere the name must fold to the source's own and the folder must list
-/// the source's name but not the asked one: a lookup that is answered while the folder holds no
-/// such name was answered by the source, and a different entry would be listed under its name.
-fn is_the_source(
-    dir: &Path,
-    src: &fs::Metadata,
-    src_name: &str,
-    name: &str,
-    found: &fs::Metadata,
-) -> bool {
-    if same_file(src, found) {
-        return true;
-    }
+/// Whether the destination lookup in the same parent found the source under another spelling.
+#[cfg(unix)]
+fn is_the_source(src: &Existing, name: &str, found: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    // An inode can identify multiple directory entries when a non-directory has hard links.
+    // Refuse the alias exception when either lookup observed multiple links.
+    src.name != name
+        && same_file(&src.lmeta, found)
+        && (src.lmeta.is_dir() || (src.lmeta.nlink() == 1 && found.nlink() == 1))
+}
+
+#[cfg(not(unix))]
+fn is_the_source(src: &Existing, name: &str, _found: &fs::Metadata) -> bool {
+    has_case_alias(&src.parent.fs_path, &src.name, name)
+}
+
+/// Where file identity is unavailable, check that a successful lookup uses a case variant of
+/// the listed source name and that the destination spelling has no entry of its own.
+#[cfg(any(not(unix), test))]
+fn has_case_alias(dir: &Path, src_name: &str, name: &str) -> bool {
     if src_name.to_lowercase() != name.to_lowercase() {
         return false;
     }
@@ -693,7 +695,10 @@ fn is_the_source(
         return false;
     };
     let (mut has_src, mut has_name) = (false, false);
-    for entry in entries.flatten() {
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
         let listed = entry.file_name();
         has_src |= listed == src_name;
         has_name |= listed == name;
