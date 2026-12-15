@@ -165,14 +165,14 @@ async fn serve_with_shutdown<L: Into<Listener>>(
     if let Some(warning) = banner::plain_http_auth_warning(&state.config) {
         tracing::warn!("{warning}");
     }
-    // Leftover partials of an earlier run go whatever the rules say; the periodic sweep, for
-    // partials made while serv runs, only matters where some rule grants `upload`.
+    // Leftovers of an earlier run go whatever the rules say. Writes can leave partial uploads
+    // or displaced folders, so a writable tree also needs periodic sweeps.
     let sweeper = state.root.file.is_none().then(|| {
         tokio::spawn(write::partial::run_sweeper(
             state.partials.clone(),
             state.root.canon.clone(),
             state.config.upload_expiry(),
-            state.access.any_upload(),
+            state.access.any_write(),
         ))
     });
     let app = app(state);

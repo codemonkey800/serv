@@ -317,6 +317,8 @@ fn status_of(e: &WriteError) -> StatusCode {
         }
         WriteError::Precondition => StatusCode::PRECONDITION_FAILED,
         WriteError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+        WriteError::BodyIdle => StatusCode::REQUEST_TIMEOUT,
+        WriteError::Busy => StatusCode::SERVICE_UNAVAILABLE,
         WriteError::Io(e) => {
             tracing::warn!("COPY failed: {e}");
             StatusCode::INTERNAL_SERVER_ERROR
@@ -866,6 +868,8 @@ mod tests {
         Ctx {
             root: Arc::new(Root::new(dir).unwrap()),
             target_locks: Arc::default(),
+            partials: Arc::default(),
+            body_idle_timeout: crate::server::BODY_IDLE_TIMEOUT,
             access: Arc::new(Access::from_flags(Ops::WRITE, &[], false)),
             caller: Caller::Anonymous,
             names: Arc::new(NameFilter::new(true, &[]).unwrap()),

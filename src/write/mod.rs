@@ -50,6 +50,8 @@ pub enum WriteError {
     /// An `If-Match`, `If-None-Match` or `If-Unmodified-Since` of an upload doesn't hold: 412.
     Precondition,
     TooLarge,
+    BodyIdle,
+    Busy,
     Io(io::Error),
 }
 
@@ -134,6 +136,8 @@ impl Drop for TargetLockCleanup<'_> {
 pub struct Ctx {
     pub root: Arc<Root>,
     pub target_locks: Arc<TargetLocks>,
+    pub partials: Arc<Partials>,
+    pub body_idle_timeout: std::time::Duration,
     /// The folder rules, checked against every write path.
     pub access: Arc<Access>,
     pub caller: Caller,
@@ -481,6 +485,9 @@ pub fn rename(ctx: &Ctx, path: &str, new_name: &str) -> WriteResult<Entry> {
         }
         Ok(_) => return Err(WriteError::Conflict("the new name already exists")),
         Err(e) => return Err(e.into()),
+    }
+    if src.lmeta.is_dir() {
+        ctx.partials.rekey(&src.path, &dst);
     }
     ctx.entry(&src.parent.rel, new_name, &dst)
 }
@@ -1223,6 +1230,16 @@ pub struct Placed {
 /// covers both the checks and placement across serv uploads. Local filesystem changes can
 /// still occur between a stat and the rename.
 pub fn finish_upload(ctx: &Ctx, up: &UploadTarget, part: fs::File) -> WriteResult<Placed> {
+    let mutation = MOVE_GATE.read().unwrap_or_else(PoisonError::into_inner);
+    finish_upload_locked(ctx, up, part, &mutation)
+}
+
+fn finish_upload_locked(
+    ctx: &Ctx,
+    up: &UploadTarget,
+    part: fs::File,
+    _mutation: &std::sync::RwLockReadGuard<'_, ()>,
+) -> WriteResult<Placed> {
     if let Some(perms) = &up.permissions {
         // An edit keeps the replaced file's owner and group where it can, and its mode, whatever
         // `--upload-mode` says. A group it can't keep loses its permission bits.
@@ -1245,7 +1262,6 @@ pub fn finish_upload(ctx: &Ctx, up: &UploadTarget, part: fs::File) -> WriteResul
     }
     // Closed before the move, as before.
     drop(part);
-    let _mutation = MOVE_GATE.read().unwrap_or_else(PoisonError::into_inner);
     ctx.target_locks
         .with_lock(&up.target, || place_upload(ctx, up))
         .map_err(|e| e.hide_target_details(up.can_read))
@@ -1615,6 +1631,8 @@ mod tests {
         Ctx {
             root: Arc::new(Root::new(root).unwrap()),
             target_locks: Arc::default(),
+            partials: Arc::default(),
+            body_idle_timeout: crate::server::BODY_IDLE_TIMEOUT,
             access: Arc::new(Access::from_flags(crate::access::Ops::NONE, &[], false)),
             caller: Caller::Anonymous,
             names: Arc::new(NameFilter::default()),

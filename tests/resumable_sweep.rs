@@ -151,3 +151,33 @@ async fn a_symlink_named_like_a_partial_is_neither_followed_nor_touched() {
     assert!(fs::symlink_metadata(t.path(PART)).unwrap().is_symlink());
     assert!(fs::symlink_metadata(t.path(ONE_SHOT)).unwrap().is_symlink());
 }
+
+#[tokio::test]
+async fn a_stale_partial_folder_is_swept() {
+    let t = server("1s", true, |root| {
+        let dir = root.join(".serv-upload-x.part");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("old.txt"), b"old").unwrap();
+    })
+    .await;
+    assert!(gone(&t.path(".serv-upload-x.part")).await);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_partial_folder_symlink_is_left_alone() {
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("keep.txt"), b"keep").unwrap();
+    let t = server("1s", true, |root| {
+        std::os::unix::fs::symlink(outside.path(), root.join(".serv-upload-x.part")).unwrap();
+        fs::write(root.join(PART), b"old").unwrap();
+    })
+    .await;
+    assert!(gone(&t.path(PART)).await);
+    assert!(
+        fs::symlink_metadata(t.path(".serv-upload-x.part"))
+            .unwrap()
+            .is_symlink()
+    );
+    assert!(outside.path().join("keep.txt").exists());
+}

@@ -3765,12 +3765,11 @@ async fn resumable_upload_limits_hold_before_and_during_the_body() {
     );
 }
 
-/// The sweeper removes expired regular `.serv-upload-*.part` files inside the root and nothing
-/// else: not a file elsewhere, not a link (nor what it points at), not a folder named like a
-/// partial, not a name that only looks similar, and not a link swapped in for a partial it knew.
+/// The sweeper removes expired `.serv-upload-*.part` files and folders inside the root.
+/// Files elsewhere, symlinks and their targets, and similar names stay intact.
 #[cfg(unix)]
 #[tokio::test]
-async fn the_sweeper_removes_only_regular_partials_inside_the_root() {
+async fn the_sweeper_removes_only_real_partials_inside_the_root() {
     use std::fs::File;
     const PART: &str = ".serv-upload-0123456789abcdef0123456789abcdef.part";
     const LINK: &str = ".serv-upload-fedcba9876543210fedcba9876543210.part";
@@ -3839,8 +3838,12 @@ async fn the_sweeper_removes_only_regular_partials_inside_the_root() {
     symlink(&fx.outer.join("outside/victim.txt"), &swapped);
 
     // The abandoned partials go...
+    let aside = fx.root.join(".serv-upload-dir.part");
     for _ in 0..160 {
-        if !fx.root.join(PART).exists() && !fx.root.join("walked/deeper").join(PART).exists() {
+        if !fx.root.join(PART).exists()
+            && !fx.root.join("walked/deeper").join(PART).exists()
+            && !aside.exists()
+        {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -3874,10 +3877,7 @@ async fn the_sweeper_removes_only_regular_partials_inside_the_root() {
     ] {
         assert_eq!(std::fs::read(fx.root.join(f)).unwrap(), b"keep", "{f}");
     }
-    assert_eq!(
-        std::fs::read(fx.root.join(".serv-upload-dir.part/inner.txt")).unwrap(),
-        b"inner"
-    );
+    assert!(!aside.exists(), "the sweeper left a displaced folder");
     for link in [LINK, "lnk"] {
         assert!(
             fx.root.join(link).symlink_metadata().unwrap().is_symlink(),

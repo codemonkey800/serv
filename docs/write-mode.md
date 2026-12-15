@@ -136,7 +136,8 @@ Run the same two commands again after an interruption and it continues where it 
 - **Where the bytes wait.** serv holds the bytes that arrived in a hidden `.serv-upload-<id>.part` file in the target folder, which is never listed, served, searched or downloaded, and moves it into place when the last byte is there.
 - **Same rules as an upload.** The permissions and the rules for a taken name are those of a normal upload.
 - **When it's on.** A `PATCH` on a file's own path is on in the same cases as `curl -T` (a login, `--allow-upload`, no `-P`). The browser's one also works for anonymous `--write` on localhost.
-- **Expiry.** An upload nobody finishes is deleted after `--upload-expiry`, `24h` by default (`30m`, `12h`, `7d`; also `SERV_UPLOAD_EXPIRY` and `upload-expiry` in the config file). Each chunk starts the time again.
+- **Capacity.** serv tracks up to 4,096 partial uploads and displaced folders. When the registry is full, a resumable upload that needs a new slot gets HTTP 503 (`busy`) with `Retry-After: 1`. An upload that already has a slot can continue. A folder replacement that needs to reserve space for cleanup can also receive 503.
+- **Expiry.** An upload nobody finishes is deleted after `--upload-expiry`, `24h` by default (`30m`, `12h`, `7d`; also `SERV_UPLOAD_EXPIRY` and `upload-expiry` in the config file). Each chunk starts the time again. The sweeper also removes expired folders left behind by replacements.
 
 The wire format and the answer for every case are in [`api.md`](api.md#resumable-uploads).
 
@@ -148,5 +149,6 @@ The wire format and the answer for every case are in [`api.md`](api.md#resumable
 - **DNS rebinding protection.** For a request that isn't signed in, writes only work through an IP address, `localhost` or `*.localhost`.
 - **Auth on the network.** `--write` or any `--allow-*` flag on a non-loopback address won't start without a login: `--auth`, or `--username` and `--password`. The default addresses are every interface over IPv4 and IPv6 (`0.0.0.0` and `::`), so either add auth or bind with `-a 127.0.0.1`. A Unix socket counts as local, like loopback. `--unsafe-open-write` skips this check. Use it only on a network you trust.
 - **No silent overwrites.** Rename and move check that the name is free just before they rename, and never replace an existing name unless another request takes the name in that instant. Uploads ask before they overwrite, and can keep both files under a numbered name such as `photo (1).jpg`.
+- **Idle bodies.** An upload that sends no body bytes for 60 seconds gets HTTP 408. A one-shot upload's temporary file is removed. A resumable upload can continue from the bytes already stored.
 - **Size limits.** `--max-upload` caps the size of each upload.
 - **File modes.** `--upload-mode 644` gives every uploaded file that mode, whatever the umask is, so another service can read it. Without the flag the umask decides. Folders always follow the umask. Unix only: on Windows serv stops with an error.

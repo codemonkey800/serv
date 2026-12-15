@@ -1043,3 +1043,105 @@ async fn an_offset_409_creates_no_folders() {
     assert_eq!(r.status(), StatusCode::OK);
     assert_eq!(std::fs::read(t.path("new/deep/f.bin")).unwrap(), body);
 }
+
+#[tokio::test]
+async fn a_full_partial_registry_refuses_new_uploads() {
+    let t = server(|c| {
+        c.write = true;
+        c.conn_limits.max_partial_slots = 1;
+    })
+    .await;
+    let first = "path=/&name=first.bin";
+    let second = "path=/&name=second.bin";
+    assert_eq!(
+        patch(&t, first, 0, 3, vec![1])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    let response = patch(&t, second, 0, 2, vec![2]).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(response.headers().contains_key("retry-after"));
+    assert_eq!(error_code(response).await, "busy");
+    assert_eq!(part_files(t.root_path()).len(), 1);
+    assert_eq!(
+        patch(&t, first, 1, 3, vec![2, 3])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        patch(&t, second, 0, 2, vec![2])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+}
+
+#[tokio::test]
+async fn a_stalled_chunk_times_out_and_keeps_received_bytes() {
+    let t = server(|c| {
+        c.write = true;
+        c.conn_limits.body_idle_timeout = Duration::from_millis(300);
+    })
+    .await;
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(1);
+    tx.send(Ok(b"abc".to_vec())).await.unwrap();
+    let query = "path=/&name=idle.bin";
+    let response = req(&t, Method::PATCH, query)
+        .header("Upload-Offset", "0")
+        .header("Upload-Length", "4")
+        .body(reqwest::Body::wrap_stream(tokio_stream(rx)))
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+        .expect("server must answer while the chunk is stalled");
+    assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+    drop(tx);
+    assert_eq!(offset_of(&head(&t, query).await), 3);
+    assert_eq!(
+        patch(&t, query, 3, 4, b"d".to_vec())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(std::fs::read(t.path("idle.bin")).unwrap(), b"abcd");
+}
+
+#[tokio::test]
+async fn sweep_expires_partials_after_a_folder_rename() {
+    let t = server(|c| {
+        c.write = true;
+        c.upload_expiry = Some("1s".into());
+    })
+    .await;
+    t.mkdir("original");
+    let query = "path=/original/&name=idle.bin";
+    assert_eq!(
+        patch(&t, query, 0, 2, vec![1])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    let rename = t
+        .client
+        .post(t.at("/__serv/api/fs/rename"))
+        .header("X-Serv-Write", "1")
+        .json(&serde_json::json!({"path": "/original/", "newName": "renamed"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rename.status(), 200);
+    assert_eq!(part_files(&t.path("renamed")).len(), 1);
+    wait_until(|| part_files(&t.path("renamed")).is_empty()).await;
+}

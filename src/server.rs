@@ -209,6 +209,8 @@ pub async fn bind_first_free(
 const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum time to keep a persistent connection open between requests.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Maximum time an upload body may go without delivering bytes.
+pub(crate) const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Maximum open connections across the server's listeners, including TLS handshakes.
 const MAX_CONNECTIONS: usize = 4096;
 
@@ -218,6 +220,8 @@ pub struct ConnLimits {
     pub header_timeout: Duration,
     pub idle_timeout: Duration,
     pub max_connections: usize,
+    pub body_idle_timeout: Duration,
+    pub max_partial_slots: usize,
 }
 
 impl Default for ConnLimits {
@@ -226,6 +230,8 @@ impl Default for ConnLimits {
             header_timeout: HEADER_TIMEOUT,
             idle_timeout: IDLE_TIMEOUT,
             max_connections: MAX_CONNECTIONS,
+            body_idle_timeout: BODY_IDLE_TIMEOUT,
+            max_partial_slots: crate::write::partial::MAX_SLOTS,
         }
     }
 }

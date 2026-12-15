@@ -17,7 +17,6 @@ use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::Response;
-use futures_util::StreamExt;
 
 use super::{
     Door, Preconditions, WriteError, WriteResult, bad_request, blocking, ctx, decode_value, guard,
@@ -329,9 +328,13 @@ pub(super) async fn patch_with(
         }
     };
     up.part = partial::part_path(&ctx, &up, token.as_deref());
-    let writer = s
+    let writer = match s
         .partials
-        .writer(up.part.clone(), ctx.upload_mode.is_some());
+        .writer(up.part.clone(), ctx.upload_mode.is_some())
+    {
+        Ok(writer) => writer,
+        Err(e) => return write_error(s, asker, e),
+    };
     // Whatever way this request ends, the handle it opened is let go.
     let _release = Release(writer.clone());
     let check = writer.clone();
@@ -341,13 +344,13 @@ pub(super) async fn patch_with(
 
     let mut stream = req.into_body().into_data_stream();
     let mut pos = offset;
-    while let Some(chunk) = stream.next().await {
-        let Ok(chunk) = chunk else {
-            return bad_request("the upload was interrupted");
+    loop {
+        let chunk = match super::next_upload_chunk(&mut stream, ctx.body_idle_timeout).await {
+            Ok(Some(Ok(chunk))) => chunk,
+            Ok(Some(Err(_))) => return bad_request("the upload was interrupted"),
+            Ok(None) => break,
+            Err(e) => return write_error(s, asker, e),
         };
-        if chunk.is_empty() {
-            continue;
-        }
         // The extra bytes are never written.
         if chunk.len() as u64 > length - pos {
             return bad_request("the body is longer than Upload-Length allows");

@@ -19,7 +19,7 @@ pub mod resume;
 
 use axum::body::Body;
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::Response;
 use futures_util::StreamExt;
 use percent_encoding::percent_decode_str;
@@ -182,7 +182,10 @@ pub(crate) async fn read_edit_body(
     }
     let mut text = Vec::new();
     let mut stream = body.into_data_stream();
-    while let Some(chunk) = stream.next().await {
+    while let Some(chunk) = next_upload_chunk(&mut stream, s.config.conn_limits.body_idle_timeout)
+        .await
+        .map_err(|e| write_error(s, asker, e))?
+    {
         let Ok(chunk) = chunk else {
             return Err(bad_request("the upload was interrupted"));
         };
@@ -444,11 +447,12 @@ pub(crate) async fn stream_into_place(
 ) -> WriteResult<write::Placed> {
     // The part file starts private when a mode will be set on it, so nobody can open it early.
     let private = ctx.upload_mode.is_some() || up.permissions.is_some();
-    let mut file = open_part(&up.part, private).await?;
+    let file = open_part(&up.part, private).await?;
     let _guard = PartGuard(up.part.clone());
+    let mut file = file;
     let mut stream = body.into_data_stream();
     let mut written: u64 = 0;
-    while let Some(chunk) = stream.next().await {
+    while let Some(chunk) = next_upload_chunk(&mut stream, ctx.body_idle_timeout).await? {
         let chunk = chunk.map_err(|_| WriteError::BadRequest("the upload was interrupted"))?;
         written += chunk.len() as u64;
         if max.is_some_and(|m| written > m) {
@@ -463,6 +467,22 @@ pub(crate) async fn stream_into_place(
     }
     let file = file.into_std().await;
     blocking(move || write::finish_upload(&ctx, &up, file)).await
+}
+
+async fn next_upload_chunk(
+    stream: &mut axum::body::BodyDataStream,
+    idle: std::time::Duration,
+) -> WriteResult<Option<Result<bytes::Bytes, axum::Error>>> {
+    tokio::time::timeout(idle, async {
+        loop {
+            match stream.next().await {
+                Some(Ok(chunk)) if chunk.is_empty() => continue,
+                next => return next,
+            }
+        }
+    })
+    .await
+    .map_err(|_| WriteError::BodyIdle)
 }
 
 #[derive(Deserialize)]
@@ -528,6 +548,8 @@ pub(crate) fn ctx(s: &AppState, caller: Caller) -> Ctx {
     Ctx {
         root: s.root.clone(),
         target_locks: s.target_locks.clone(),
+        partials: s.partials.clone(),
+        body_idle_timeout: s.config.conn_limits.body_idle_timeout,
         access: s.access.clone(),
         caller,
         names: s.names.clone(),
@@ -758,6 +780,23 @@ pub(crate) fn write_error(s: &AppState, asker: &Asker, e: WriteError) -> Respons
             "too_large",
             "the upload exceeds --max-upload",
         ),
+        WriteError::BodyIdle => super::error(
+            StatusCode::REQUEST_TIMEOUT,
+            "timeout",
+            "the upload body stopped sending bytes",
+        ),
+        WriteError::Busy => {
+            let mut response = super::error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "busy",
+                "the partial upload registry is full",
+            );
+            response.headers_mut().insert(
+                header::RETRY_AFTER,
+                HeaderValue::from_static(write::partial::SLOT_RETRY_AFTER),
+            );
+            response
+        }
         WriteError::Io(e) => {
             tracing::warn!("write failed: {e}");
             super::error(

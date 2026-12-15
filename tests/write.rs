@@ -2598,3 +2598,28 @@ async fn upload_conflict_is_409_before_a_precondition() {
     let r = upload_if(&t, "path=/&name=a.txt", ("If-None-Match", "*"), b"new").await;
     assert_eq!(r.status(), StatusCode::CONFLICT);
 }
+
+#[tokio::test]
+async fn a_stalled_upload_times_out_and_leaves_nothing() {
+    let t = spawn(|c| {
+        c.write = true;
+        c.conn_limits.body_idle_timeout = Duration::from_millis(300);
+    })
+    .await;
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(1);
+    tx.send(Ok(b"started".to_vec())).await.unwrap();
+    let response = req(
+        &t,
+        Method::PUT,
+        "/__serv/api/fs/upload?path=/&name=idle.bin",
+    )
+    .body(reqwest::Body::wrap_stream(tokio_stream(rx)))
+    .timeout(Duration::from_secs(3))
+    .send()
+    .await
+    .expect("server must answer while the upload body is stalled");
+    assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+    drop(tx);
+    assert!(part_files(t.root_path()).is_empty());
+    assert!(!t.path("idle.bin").exists());
+}

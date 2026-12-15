@@ -107,7 +107,7 @@ impl AppState {
             archive_streams: Arc::new(Semaphore::new(MAX_STREAMS)),
             hashes: Arc::new(Hashes::new()),
             reload: Arc::new(Reload::new(&config, names.clone())),
-            partials: Arc::new(Partials::default()),
+            partials: Arc::new(Partials::new(config.conn_limits.max_partial_slots)),
             target_locks: Arc::default(),
             locks: Arc::new(Locks::new()),
             config: Arc::new(config),

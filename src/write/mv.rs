@@ -4,10 +4,11 @@
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{PoisonError, RwLockWriteGuard};
+use std::sync::{Arc, PoisonError, RwLockWriteGuard};
 
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 
+use super::partial::{Slot, remove_folder};
 use super::{
     Ctx, Existing, MOVE_GATE, WriteError, WriteResult, is_the_source, locate, rename_no_replace,
     sync_dir,
@@ -374,16 +375,20 @@ impl PreparedMove {
 impl CheckedMove {
     fn commit(self, ctx: &Ctx, mutation: RwLockWriteGuard<'_, ()>) -> WriteResult<(Entry, bool)> {
         let displaced = commit_move(
+            ctx,
             &self.source,
             self.id,
             &self.target,
             self.replaced.as_ref(),
             self.case_only,
         )?;
+        if self.source.lmeta.is_dir() {
+            ctx.partials.rekey(&self.source.path, &self.target);
+        }
         drop(mutation);
         let entry = ctx.entry(&self.dest_rel, &self.name, &self.target);
         if let Some(displaced) = displaced {
-            displaced.remove();
+            displaced.remove(ctx);
         }
         sync_dir(&self.target);
         sync_dir(&self.source.path);
@@ -392,6 +397,7 @@ impl CheckedMove {
 }
 
 fn commit_move(
+    ctx: &Ctx,
     src: &Existing,
     id: SourceId,
     target: &Path,
@@ -401,7 +407,7 @@ fn commit_move(
     verify_source(src, id)?;
     match (replaced, case_only) {
         (Some(m), _) if src.lmeta.is_dir() || m.is_dir() => {
-            replace(&src.path, target, m.is_dir()).map(Some)
+            replace(ctx, &src.path, target, m.is_dir()).map(Some)
         }
         // A file over a file or link, or a case-only rename of the source itself.
         (Some(_), _) | (None, true) => {
@@ -461,38 +467,59 @@ fn check_replaceable(ctx: &Ctx, dest: &str, name: &str) -> WriteResult<()> {
 /// Puts `src` at `target`, which holds something that isn't a plain file under a plain file.
 /// Moves the old target aside and restores it if the source rename fails. On success, the
 /// caller can remove the reserved entry after releasing the move gate.
-fn replace(src: &Path, target: &Path, target_is_dir: bool) -> WriteResult<Displaced> {
+fn replace(ctx: &Ctx, src: &Path, target: &Path, target_is_dir: bool) -> WriteResult<Displaced> {
     let aside = target.with_file_name(format!(".serv-upload-{:016x}.part", rand::random::<u64>()));
-    fs::rename(target, &aside)?;
+    // Reserve the folder while its path is still stable under the move gate. A later ancestor
+    // move can then re-key it even if immediate cleanup has not started.
+    let slot = target_is_dir
+        .then(|| ctx.partials.slot(&aside, true))
+        .transpose()?;
+    if let Err(e) = fs::rename(target, &aside) {
+        if let Some(slot) = &slot {
+            ctx.partials.forget(&aside, slot);
+        }
+        return Err(e.into());
+    }
     if let Err(e) = fs::rename(src, target) {
-        let _ = fs::rename(&aside, target);
+        if fs::rename(&aside, target).is_ok() {
+            if let Some(slot) = &slot {
+                ctx.partials.forget(&aside, slot);
+            }
+        } else if target_is_dir {
+            ctx.partials.rekey(target, &aside);
+        }
         return Err(rename_error(e));
     }
-    Ok(Displaced {
-        path: aside,
-        is_dir: target_is_dir,
-    })
+    if target_is_dir {
+        ctx.partials.rekey(target, &aside);
+    }
+    Ok(Displaced { path: aside, slot })
 }
 
 #[derive(Debug)]
 struct Displaced {
     path: PathBuf,
-    is_dir: bool,
+    slot: Option<Arc<Slot>>,
 }
 
 impl Displaced {
-    fn remove(self) {
+    fn remove(self, ctx: &Ctx) {
         #[cfg(test)]
         tests::BEFORE_REPLACE_CLEANUP.with(|hook| {
             if let Some(hook) = hook.take() {
                 hook(&self.path);
             }
         });
-        let _ = if self.is_dir {
-            fs::remove_dir_all(&self.path)
+        if let Some(slot) = &self.slot {
+            // A shared guard keeps the verified parent stable during removal and allows mkdir
+            // and upload placement to proceed. A rename may already have re-keyed the slot.
+            let _mutation = MOVE_GATE.read().unwrap_or_else(PoisonError::into_inner);
+            if ctx.partials.is_registered(&self.path, slot) && remove_folder(&self.path).is_ok() {
+                ctx.partials.forget(&self.path, slot);
+            }
         } else {
-            fs::remove_file(&self.path)
-        };
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -517,6 +544,8 @@ mod tests {
         Ctx {
             root: Arc::new(Root::new(dir).unwrap()),
             target_locks: Arc::default(),
+            partials: Arc::default(),
+            body_idle_timeout: crate::server::BODY_IDLE_TIMEOUT,
             access: Arc::new(Access::from_flags(Ops::WRITE, &[], false)),
             caller: Caller::Anonymous,
             names: Arc::new(NameFilter::new(dotfiles, &[]).unwrap()),
@@ -620,7 +649,7 @@ mod tests {
         let (src, id) = move_source(&ctx, "/source").unwrap();
         let target = tmp.path().join("target");
 
-        let result = commit_move(&src, id, &target, None, false);
+        let result = commit_move(&ctx, &src, id, &target, None, false);
         assert!(
             matches!(result, Err(WriteError::Conflict(CLASH))),
             "{result:?}"
@@ -639,7 +668,7 @@ mod tests {
 
         let target = tmp.path().join("d/source");
         let assert_conflict = || {
-            let result = commit_move(&src, id, &target, None, false);
+            let result = commit_move(&ctx, &src, id, &target, None, false);
             assert!(
                 matches!(result, Err(WriteError::Conflict(SOURCE_CHANGED))),
                 "{result:?}"
@@ -673,6 +702,30 @@ mod tests {
         );
         assert_eq!(read(tmp.path(), "source"), "replacement");
         assert!(!tmp.path().join("d/target").exists());
+    }
+
+    #[test]
+    fn sweep_finds_an_aside_after_its_ancestor_is_renamed_before_cleanup() {
+        use std::time::{Duration, SystemTime};
+
+        let (tmp, ctx) = setup();
+        mkdir(tmp.path(), "parent/dst");
+        mkdir(tmp.path(), "src");
+        write(tmp.path(), "parent/dst/old.txt", "old");
+        let rename_ctx = ctx.clone();
+        BEFORE_REPLACE_CLEANUP.set(Some(Box::new(move |_| {
+            super::super::rename(&rename_ctx, "/parent/", "renamed").unwrap();
+        })));
+        move_to(&ctx, "/src/", "/parent/", Some("dst"), true).unwrap();
+        let parent = tmp.path().join("renamed");
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 2);
+        let expiry = Duration::from_secs(60);
+        assert_eq!(
+            ctx.partials.sweep(SystemTime::now() + 2 * expiry, expiry),
+            1
+        );
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+        assert!(parent.join("dst").is_dir());
     }
 
     #[test]
