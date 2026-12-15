@@ -205,6 +205,27 @@ async fn a_missing_hidden_or_probe_path_is_404() {
 }
 
 #[tokio::test]
+async fn proppatch_caps_property_names() {
+    let srv = writable().await;
+    srv.write("a.txt", b"x");
+    for (count, status) in [
+        (10, StatusCode::MULTI_STATUS),
+        (1_000, StatusCode::BAD_REQUEST),
+    ] {
+        let names: String = (0..count).map(|i| format!("<p{i}/>")).collect();
+        let body = format!(
+            "<propertyupdate xmlns=\"DAV:\"><set><prop>{names}</prop></set></propertyupdate>"
+        );
+        let res = patch(&srv, "/dav/a.txt", &body).await;
+        assert_eq!(res.status(), status, "{count} property names");
+        if status == StatusCode::BAD_REQUEST {
+            let error: serde_json::Value = res.json().await.unwrap();
+            assert_eq!(error["message"], "too many property names (maximum 256)");
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_malformed_body_is_400() {
     let srv = writable().await;
     srv.write("a.txt", b"x");

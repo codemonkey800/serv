@@ -15,6 +15,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use chrono::{DateTime, SecondsFormat, Utc};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
+use self::BadXml::Malformed;
+
 /// The `DAV:` namespace.
 const DAV_NS: &str = "DAV:";
 /// Bound to the `xml` prefix without a declaration.
@@ -23,6 +25,8 @@ const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
 const MAX_DEPTH: usize = 64;
 /// Cap on live `xmlns` declarations, so prefix lookups stay cheap on hostile input.
 const MAX_BINDINGS: usize = 256;
+/// Maximum number of property names listed in a PROPFIND or PROPPATCH body, including repeats.
+const MAX_PROPS: usize = 256;
 /// The last second `httpdate` can format (year 9999).
 const MAX_HTTP_SECS: u64 = 253_402_300_799;
 
@@ -74,10 +78,22 @@ pub enum PropRequest {
     Props(Vec<PropName>),
 }
 
-/// The body isn't a PROPFIND document this server accepts.
+/// The body isn't a WebDAV XML document this server accepts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("malformed PROPFIND body")]
-pub struct BadXml;
+pub enum BadXml {
+    #[error("malformed PROPFIND body")]
+    Malformed,
+    #[error("too many property names (maximum {})", MAX_PROPS)]
+    TooManyProperties,
+}
+
+fn count_property(count: &mut usize) -> Result<(), BadXml> {
+    if *count == MAX_PROPS {
+        return Err(BadXml::TooManyProperties);
+    }
+    *count += 1;
+    Ok(())
+}
 
 /// Reads a PROPFIND body. An empty body means `allprop`, as RFC 4918 says.
 pub fn parse_propfind(body: &[u8]) -> Result<PropRequest, BadXml> {
@@ -149,9 +165,9 @@ trait Grammar {
 
 /// Runs `grammar` over `body` and hands it back once the document is complete.
 fn scan<G: Grammar>(body: &[u8], grammar: G) -> Result<G, BadXml> {
-    let src = std::str::from_utf8(body).map_err(|_| BadXml)?;
+    let src = std::str::from_utf8(body).map_err(|_| Malformed)?;
     if !src.chars().all(is_xml_char) {
-        return Err(BadXml);
+        return Err(Malformed);
     }
     Parser::new(src, grammar).run()
 }
@@ -196,7 +212,7 @@ impl<'a, G: Grammar> Parser<'a, G> {
                 self.cdata()?;
             } else if rest.starts_with("<!") {
                 // `<!DOCTYPE`, and with it every way to declare an entity.
-                return Err(BadXml);
+                return Err(Malformed);
             } else if rest.starts_with("<?") {
                 self.processing_instruction()?;
             } else if rest.starts_with("</") {
@@ -208,7 +224,7 @@ impl<'a, G: Grammar> Parser<'a, G> {
             }
         }
         if !self.stack.is_empty() || !self.root_done {
-            return Err(BadXml);
+            return Err(Malformed);
         }
         Ok(self.grammar)
     }
@@ -216,7 +232,7 @@ impl<'a, G: Grammar> Parser<'a, G> {
     /// Moves past `terminator`, searching from `skip` bytes after the current position.
     fn skip_until(&mut self, skip: usize, terminator: &str) -> Result<(), BadXml> {
         let from = self.pos + skip;
-        let at = self.src[from..].find(terminator).ok_or(BadXml)?;
+        let at = self.src[from..].find(terminator).ok_or(Malformed)?;
         self.pos = from + at + terminator.len();
         Ok(())
     }
@@ -224,7 +240,7 @@ impl<'a, G: Grammar> Parser<'a, G> {
     /// `<![CDATA[...]]>`: character data, passed to the grammar as it is.
     fn cdata(&mut self) -> Result<(), BadXml> {
         let from = self.pos + 9;
-        let at = self.src[from..].find("]]>").ok_or(BadXml)?;
+        let at = self.src[from..].find("]]>").ok_or(Malformed)?;
         let content = &self.src[from..from + at];
         self.grammar.text(self.stack.len(), content, true)?;
         self.pos = from + at + 3;
@@ -239,7 +255,7 @@ impl<'a, G: Grammar> Parser<'a, G> {
             .find(|c: char| is_ws_char(c) || c == '?')
             .unwrap_or(rest.len());
         if !valid_name(&rest[..len]) {
-            return Err(BadXml);
+            return Err(Malformed);
         }
         self.skip_until(2 + len, "?>")
     }
@@ -255,12 +271,12 @@ impl<'a, G: Grammar> Parser<'a, G> {
         let mut p = start + len;
         p = skip_ws(src, p);
         if !src[p..].starts_with('>') {
-            return Err(BadXml);
+            return Err(Malformed);
         }
         self.pos = p + 1;
         match self.stack.last() {
             Some(open) if open.raw == name => {}
-            _ => return Err(BadXml),
+            _ => return Err(Malformed),
         }
         self.pop_frame();
         Ok(())
@@ -279,16 +295,16 @@ impl<'a, G: Grammar> Parser<'a, G> {
     fn start_tag(&mut self) -> Result<(), BadXml> {
         let src = self.src;
         if self.root_done || self.stack.len() >= MAX_DEPTH {
-            return Err(BadXml);
+            return Err(Malformed);
         }
         let name_start = self.pos + 1;
         let name_end = name_start
             + src[name_start..]
                 .find(|c: char| is_ws_char(c) || c == '/' || c == '>')
-                .ok_or(BadXml)?;
+                .ok_or(Malformed)?;
         let name = &src[name_start..name_end];
         if !valid_name(name) {
-            return Err(BadXml);
+            return Err(Malformed);
         }
 
         let mut p = name_end;
@@ -298,7 +314,7 @@ impl<'a, G: Grammar> Parser<'a, G> {
             p = skip_ws(src, p);
             let spaced = p > before;
             match src.as_bytes().get(p) {
-                None => return Err(BadXml),
+                None => return Err(Malformed),
                 Some(b'>') => {
                     p += 1;
                     break false;
@@ -308,35 +324,35 @@ impl<'a, G: Grammar> Parser<'a, G> {
                         p += 2;
                         break true;
                     }
-                    return Err(BadXml);
+                    return Err(Malformed);
                 }
                 Some(_) => {}
             }
             // Attributes are separated by whitespace.
             if !spaced {
-                return Err(BadXml);
+                return Err(Malformed);
             }
             let an_len = src[p..]
                 .find(|c: char| is_ws_char(c) || matches!(c, '=' | '/' | '>' | '"' | '\'' | '<'))
-                .ok_or(BadXml)?;
+                .ok_or(Malformed)?;
             let attr = &src[p..p + an_len];
             if !valid_name(attr) {
-                return Err(BadXml);
+                return Err(Malformed);
             }
             p = skip_ws(src, p + an_len);
             if src.as_bytes().get(p) != Some(&b'=') {
-                return Err(BadXml);
+                return Err(Malformed);
             }
             p = skip_ws(src, p + 1);
             let quote = match src.as_bytes().get(p) {
                 Some(&q @ (b'"' | b'\'')) => q as char,
-                _ => return Err(BadXml),
+                _ => return Err(Malformed),
             };
             p += 1;
-            let close = src[p..].find(quote).ok_or(BadXml)?;
+            let close = src[p..].find(quote).ok_or(Malformed)?;
             let raw_value = &src[p..p + close];
             if raw_value.contains('<') {
-                return Err(BadXml);
+                return Err(Malformed);
             }
             attrs.push((attr, decode_entities(raw_value)?));
             p += close + 1;
@@ -347,20 +363,20 @@ impl<'a, G: Grammar> Parser<'a, G> {
         let mut raw_seen: HashSet<&str> = HashSet::new();
         for &(attr, ref value) in &attrs {
             if !raw_seen.insert(attr) {
-                return Err(BadXml);
+                return Err(Malformed);
             }
             if attr == "xmlns" {
                 self.bindings.push(("", value.clone()));
             } else if let Some(prefix) = attr.strip_prefix("xmlns:") {
                 // A prefix can't be undeclared, and `xmlns` itself can't be bound.
                 if prefix == "xmlns" || value.is_empty() {
-                    return Err(BadXml);
+                    return Err(Malformed);
                 }
                 self.bindings.push((prefix, value.clone()));
             }
         }
         if self.bindings.len() > MAX_BINDINGS {
-            return Err(BadXml);
+            return Err(Malformed);
         }
 
         // Two attributes may not expand to the same name through different prefixes.
@@ -370,7 +386,7 @@ impl<'a, G: Grammar> Parser<'a, G> {
                 continue;
             }
             if !expanded.insert(self.resolve(attr, false)?) {
-                return Err(BadXml);
+                return Err(Malformed);
             }
         }
 
@@ -401,7 +417,7 @@ impl<'a, G: Grammar> Parser<'a, G> {
                 let ns = if prefix == "xml" {
                     XML_NS.to_owned()
                 } else {
-                    lookup(prefix).ok_or(BadXml)?
+                    lookup(prefix).ok_or(Malformed)?
                 };
                 Ok((ns, local.to_owned()))
             }
@@ -438,6 +454,7 @@ struct PropfindGrammar {
     /// The child of `<propfind>` we are inside, if any.
     section: Option<Kind>,
     seen_include: bool,
+    property_count: usize,
     seen: HashSet<(String, String)>,
     names: Vec<PropName>,
     include: Vec<PropName>,
@@ -451,7 +468,7 @@ impl PropfindGrammar {
             }),
             Some(Kind::PropName) => Ok(PropRequest::PropName),
             Some(Kind::Prop) => Ok(PropRequest::Props(self.names)),
-            _ => Err(BadXml),
+            _ => Err(Malformed),
         }
     }
 }
@@ -463,29 +480,29 @@ impl Grammar for PropfindGrammar {
                 if ns == DAV_NS && local == "propfind" {
                     Ok(())
                 } else {
-                    Err(BadXml)
+                    Err(Malformed)
                 }
             }
             1 => {
                 if ns != DAV_NS {
-                    return Err(BadXml);
+                    return Err(Malformed);
                 }
                 let kind = match local.as_str() {
                     "allprop" => Kind::AllProp,
                     "propname" => Kind::PropName,
                     "prop" => Kind::Prop,
                     "include" => Kind::Include,
-                    _ => return Err(BadXml),
+                    _ => return Err(Malformed),
                 };
                 if kind == Kind::Include {
                     // Only after `allprop`, and only once.
                     if self.mode != Some(Kind::AllProp) || self.seen_include {
-                        return Err(BadXml);
+                        return Err(Malformed);
                     }
                     self.seen_include = true;
                 } else {
                     if self.mode.is_some() {
-                        return Err(BadXml);
+                        return Err(Malformed);
                     }
                     self.mode = Some(kind);
                 }
@@ -494,6 +511,7 @@ impl Grammar for PropfindGrammar {
             }
             2 => match self.section {
                 Some(kind @ (Kind::Prop | Kind::Include)) => {
+                    count_property(&mut self.property_count)?;
                     if self.seen.insert((ns.clone(), local.clone())) {
                         let name = PropName { ns, local };
                         if kind == Kind::Prop {
@@ -505,7 +523,7 @@ impl Grammar for PropfindGrammar {
                     Ok(())
                 }
                 // `allprop` and `propname` are empty.
-                _ => Err(BadXml),
+                _ => Err(Malformed),
             },
             // Inside a requested property: skipped.
             _ => Ok(()),
@@ -521,7 +539,7 @@ impl Grammar for PropfindGrammar {
     fn text(&mut self, depth: usize, text: &str, cdata: bool) -> Result<(), BadXml> {
         // Only the children of a requested property may hold text.
         if depth < 3 && (cdata || !text.bytes().all(is_ws)) {
-            return Err(BadXml);
+            return Err(Malformed);
         }
         Ok(())
     }
@@ -553,7 +571,7 @@ struct LockinfoGrammar {
 impl LockinfoGrammar {
     fn finish(self) -> Result<LockInfo, BadXml> {
         if !self.seen_type {
-            return Err(BadXml);
+            return Err(Malformed);
         }
         let owner = match self.href_text {
             Some(href) => Some(Owner::Href(href.trim().to_owned())),
@@ -563,7 +581,7 @@ impl LockinfoGrammar {
             }
         };
         Ok(LockInfo {
-            scope: self.scope.ok_or(BadXml)?,
+            scope: self.scope.ok_or(Malformed)?,
             owner,
         })
     }
@@ -576,12 +594,12 @@ impl Grammar for LockinfoGrammar {
                 if ns == DAV_NS && local == "lockinfo" {
                     Ok(())
                 } else {
-                    Err(BadXml)
+                    Err(Malformed)
                 }
             }
             (1, _) => {
                 if ns != DAV_NS {
-                    return Err(BadXml);
+                    return Err(Malformed);
                 }
                 match local.as_str() {
                     "lockscope" if self.scope.is_none() => self.part = Some(LockPart::Scope),
@@ -590,18 +608,18 @@ impl Grammar for LockinfoGrammar {
                         self.seen_owner = true;
                         self.part = Some(LockPart::Owner);
                     }
-                    _ => return Err(BadXml),
+                    _ => return Err(Malformed),
                 }
                 Ok(())
             }
             (2, Some(LockPart::Scope)) => {
                 if ns != DAV_NS || self.scope.is_some() {
-                    return Err(BadXml);
+                    return Err(Malformed);
                 }
                 self.scope = Some(match local.as_str() {
                     "exclusive" => LockScope::Exclusive,
                     "shared" => LockScope::Shared,
-                    _ => return Err(BadXml),
+                    _ => return Err(Malformed),
                 });
                 Ok(())
             }
@@ -611,7 +629,7 @@ impl Grammar for LockinfoGrammar {
                     self.seen_type = true;
                     Ok(())
                 } else {
-                    Err(BadXml)
+                    Err(Malformed)
                 }
             }
             (2, Some(LockPart::Owner)) => {
@@ -624,7 +642,7 @@ impl Grammar for LockinfoGrammar {
             // Anything inside `<owner>` is flattened to text; `<exclusive/>` and `<write/>`
             // are empty.
             (_, Some(LockPart::Owner)) => Ok(()),
-            _ => Err(BadXml),
+            _ => Err(Malformed),
         }
     }
 
@@ -647,7 +665,7 @@ impl Grammar for LockinfoGrammar {
             return Ok(());
         }
         if cdata || !text.bytes().all(is_ws) {
-            return Err(BadXml);
+            return Err(Malformed);
         }
         Ok(())
     }
@@ -660,6 +678,7 @@ struct PropertyupdateGrammar {
     /// Inside a `set` or `remove`.
     section: bool,
     seen_section: bool,
+    property_count: usize,
     seen: HashSet<(String, String)>,
     names: Vec<PropName>,
 }
@@ -669,7 +688,7 @@ impl PropertyupdateGrammar {
         if self.seen_section {
             Ok(self.names)
         } else {
-            Err(BadXml)
+            Err(Malformed)
         }
     }
 }
@@ -681,7 +700,7 @@ impl Grammar for PropertyupdateGrammar {
                 if ns == DAV_NS && local == "propertyupdate" {
                     Ok(())
                 } else {
-                    Err(BadXml)
+                    Err(Malformed)
                 }
             }
             1 => {
@@ -690,17 +709,18 @@ impl Grammar for PropertyupdateGrammar {
                     self.seen_section = true;
                     Ok(())
                 } else {
-                    Err(BadXml)
+                    Err(Malformed)
                 }
             }
             2 => {
                 if ns == DAV_NS && local == "prop" {
                     Ok(())
                 } else {
-                    Err(BadXml)
+                    Err(Malformed)
                 }
             }
             3 => {
+                count_property(&mut self.property_count)?;
                 if self.seen.insert((ns.clone(), local.clone())) {
                     self.names.push(PropName { ns, local });
                 }
@@ -720,7 +740,7 @@ impl Grammar for PropertyupdateGrammar {
     fn text(&mut self, depth: usize, text: &str, cdata: bool) -> Result<(), BadXml> {
         // Only a property's value may hold text.
         if depth < 4 && (cdata || !text.bytes().all(is_ws)) {
-            return Err(BadXml);
+            return Err(Malformed);
         }
         Ok(())
     }
@@ -776,7 +796,7 @@ fn decode_entities(s: &str) -> Result<String, BadXml> {
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         let after = &rest[at + 1..];
-        let end = after.find(';').ok_or(BadXml)?;
+        let end = after.find(';').ok_or(Malformed)?;
         let name = &after[..end];
         match name {
             "amp" => out.push('&'),
@@ -785,20 +805,20 @@ fn decode_entities(s: &str) -> Result<String, BadXml> {
             "quot" => out.push('"'),
             "apos" => out.push('\''),
             _ => {
-                let digits = name.strip_prefix('#').ok_or(BadXml)?;
+                let digits = name.strip_prefix('#').ok_or(Malformed)?;
                 let (digits, radix) = match digits.strip_prefix('x') {
                     Some(hex) => (hex, 16),
                     None => (digits, 10),
                 };
                 // `from_str_radix` would accept a leading `+`.
                 if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
-                    return Err(BadXml);
+                    return Err(Malformed);
                 }
                 let c = u32::from_str_radix(digits, radix)
                     .ok()
                     .and_then(char::from_u32)
                     .filter(|&c| is_xml_char(c))
-                    .ok_or(BadXml)?;
+                    .ok_or(Malformed)?;
                 out.push(c);
             }
         }
@@ -1459,7 +1479,7 @@ mod tests {
             r#"<propfind xmlns="DAV:"><prop>{}</prop></propfind>"#,
             "<a/>".repeat(10_000)
         );
-        assert!(parse(&wide).is_ok());
+        assert_eq!(parse(&wide), Err(BadXml::TooManyProperties));
         let many_ns = format!(
             r#"<propfind xmlns="DAV:" {}><allprop/></propfind>"#,
             (0..1000)
@@ -2034,26 +2054,49 @@ mod tests {
             ("unknown entity", lock_body("<D:owner>&x;</D:owner>")),
             ("two roots", format!("{ok}{ok}")),
         ] {
-            assert_eq!(lockinfo(&body), Err(BadXml), "{why}");
+            assert_eq!(lockinfo(&body), Err(Malformed), "{why}");
         }
-        assert_eq!(parse_lockinfo(b"<D:lockinfo \xff/>"), Err(BadXml));
+        assert_eq!(parse_lockinfo(b"<D:lockinfo \xff/>"), Err(Malformed));
     }
 
     #[test]
     fn lockinfo_bounds_nesting_and_bindings() {
         let deep = "<a>".repeat(MAX_DEPTH + 1);
         let owner = format!("<D:owner>{deep}</D:owner>");
-        assert_eq!(lockinfo(&lock_body(&owner)), Err(BadXml));
+        assert_eq!(lockinfo(&lock_body(&owner)), Err(Malformed));
 
         let decls: String = (0..=MAX_BINDINGS)
             .map(|i| format!(" xmlns:p{i}=\"urn:{i}\""))
             .collect();
         let body = lock_body("").replacen("<D:lockscope>", &format!("<D:lockscope{decls}>"), 1);
-        assert_eq!(lockinfo(&body), Err(BadXml));
+        assert_eq!(lockinfo(&body), Err(Malformed));
     }
 
     fn update(body: &str) -> Result<Vec<PropName>, BadXml> {
         parse_propertyupdate(body.as_bytes())
+    }
+
+    #[test]
+    fn property_name_limit_counts_duplicates_across_sections() {
+        let names = "<p><value/></p>".repeat(256);
+        let body =
+            format!("<propfind xmlns=\"DAV:\"><allprop/><include>{names}</include></propfind>");
+        assert_eq!(
+            parse(&body).unwrap(),
+            PropRequest::AllProp {
+                include: vec![prop(NS, "p")]
+            }
+        );
+        let body = body.replace("</include>", "<p/></include>");
+        assert_eq!(parse(&body), Err(BadXml::TooManyProperties));
+
+        let start = format!("<propertyupdate xmlns=\"DAV:\"><set><prop>{names}</prop></set>");
+        assert_eq!(
+            update(&format!("{start}</propertyupdate>")).unwrap(),
+            [prop(NS, "p")]
+        );
+        let body = format!("{start}<remove><prop><p/></prop></remove></propertyupdate>");
+        assert_eq!(update(&body), Err(BadXml::TooManyProperties));
     }
 
     #[test]
@@ -2143,13 +2186,13 @@ mod tests {
                 "<propertyupdate xmlns=\"DAV:\"><set><prop><z:p/></prop></set></propertyupdate>",
             ),
         ] {
-            assert_eq!(update(body), Err(BadXml), "{why}");
+            assert_eq!(update(body), Err(Malformed), "{why}");
         }
         let deep = "<a>".repeat(MAX_DEPTH);
         let body = format!(
             "<propertyupdate xmlns=\"DAV:\"><set><prop><p>{deep}</p></prop></set></propertyupdate>"
         );
-        assert_eq!(update(&body), Err(BadXml));
+        assert_eq!(update(&body), Err(Malformed));
     }
 
     // ---- lock writers ----

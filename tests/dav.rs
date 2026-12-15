@@ -1183,6 +1183,25 @@ async fn propfind_bad_bodies() {
 }
 
 #[tokio::test]
+async fn propfind_caps_property_names() {
+    let srv = dav_server().await;
+    srv.write("a.txt", b"abc");
+    for (count, status) in [
+        (10, StatusCode::MULTI_STATUS),
+        (1_000, StatusCode::BAD_REQUEST),
+    ] {
+        let names: String = (0..count).map(|i| format!("<p{i}/>")).collect();
+        let body = format!("<propfind xmlns=\"DAV:\"><prop>{names}</prop></propfind>");
+        let res = propfind_raw(&srv, "/dav/a.txt", Some("0"), &body).await;
+        assert_eq!(res.status(), status, "{count} property names");
+        if status == StatusCode::BAD_REQUEST {
+            let error: serde_json::Value = res.json().await.unwrap();
+            assert_eq!(error["message"], "too many property names (maximum 256)");
+        }
+    }
+}
+
+#[tokio::test]
 async fn propfind_conditional_headers_are_ignored() {
     let srv = dav_server().await;
     srv.write("a.txt", b"abc");

@@ -184,17 +184,13 @@ async fn read_body(req: Request) -> Result<PropRequest, Response> {
     let bytes = match Limited::new(req.into_body(), MAX_BODY).collect().await {
         Ok(c) => c.to_bytes(),
         Err(e) if e.downcast_ref::<LengthLimitError>().is_some() => return Err(too_large()),
-        Err(_) => return Err(bad_body()),
+        Err(_) => return Err(bad_body(xml::BadXml::Malformed)),
     };
-    xml::parse_propfind(&bytes).map_err(|_| bad_body())
+    xml::parse_propfind(&bytes).map_err(bad_body)
 }
 
-fn bad_body() -> Response {
-    crate::api::error(
-        StatusCode::BAD_REQUEST,
-        "bad_request",
-        "malformed PROPFIND body",
-    )
+fn bad_body(error: xml::BadXml) -> Response {
+    crate::api::error(StatusCode::BAD_REQUEST, "bad_request", error.to_string())
 }
 
 /// The root folder's name for `/`, else the last requested segment.

@@ -86,19 +86,20 @@ async fn read_body(req: Request) -> Result<Vec<PropName>, Response> {
     if api_fs::content_length(req.headers()).is_some_and(|n| n > MAX_BODY as u64) {
         return Err(too_large());
     }
-    let bad_body = || {
-        json_error(
-            StatusCode::BAD_REQUEST,
-            "bad_request",
-            "malformed PROPPATCH body",
-        )
-    };
     let bytes = match Limited::new(req.into_body(), MAX_BODY).collect().await {
         Ok(body) => body.to_bytes(),
         Err(e) if e.downcast_ref::<LengthLimitError>().is_some() => return Err(too_large()),
-        Err(_) => return Err(bad_body()),
+        Err(_) => return Err(bad_body(xml::BadXml::Malformed)),
     };
-    xml::parse_propertyupdate(&bytes).map_err(|_| bad_body())
+    xml::parse_propertyupdate(&bytes).map_err(bad_body)
+}
+
+fn bad_body(error: xml::BadXml) -> Response {
+    let message = match error {
+        xml::BadXml::Malformed => "malformed PROPPATCH body".into(),
+        xml::BadXml::TooManyProperties => error.to_string(),
+    };
+    json_error(StatusCode::BAD_REQUEST, "bad_request", message)
 }
 
 /// The real, root-relative location of the folder `asked`, `None` when it can't be told.
