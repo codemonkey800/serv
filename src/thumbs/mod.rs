@@ -15,7 +15,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use dashmap::DashMap;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use tokio::io::AsyncReadExt;
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Mutex, Semaphore, SemaphorePermit};
 
 use crate::config::Config;
 use crate::kind::{Kind, classify};
@@ -99,6 +99,11 @@ impl Thumbs {
     /// False with `--no-thumbs`.
     pub fn enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// Shares the video subprocess budget with metadata requests.
+    pub(crate) async fn ffmpeg_permit(&self) -> Option<SemaphorePermit<'_>> {
+        self.ffmpeg.acquire().await.ok()
     }
 
     /// The folder thumbnails are cached in.
@@ -206,7 +211,7 @@ impl Thumbs {
             }
             Source::Video => {
                 let ffmpeg = ffmpeg?;
-                let _permit = self.ffmpeg.acquire().await.ok()?;
+                let _permit = self.ffmpeg_permit().await?;
                 match video_thumb(ffmpeg, ffprobe, &src.fs_path, size).await {
                     Ok(bytes) => (bytes, Ext::Jpg),
                     Err(e) => {

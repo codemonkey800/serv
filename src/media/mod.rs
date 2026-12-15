@@ -3,9 +3,10 @@
 //! Everything here except [`probe_video`] is synchronous; async callers wrap it in
 //! `spawn_blocking`.
 
-use std::io::BufReader;
+use std::io::{Cursor, Read};
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use exif::{In, Tag, Value};
@@ -13,6 +14,28 @@ use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use serde::Serialize;
 use serde_json::{Map, Value as Json};
 use tokio::io::AsyncReadExt;
+use tokio::sync::Semaphore;
+
+/// Maximum number of concurrent blocking subtitle conversions.
+const SRT_CONCURRENCY: usize = 2;
+/// Maximum number of concurrent blocking image metadata reads.
+const EXIF_CONCURRENCY: usize = 2;
+
+/// Shared limits for blocking media work.
+#[derive(Clone)]
+pub struct Media {
+    pub(crate) srt: Arc<Semaphore>,
+    pub(crate) exif: Arc<Semaphore>,
+}
+
+impl Default for Media {
+    fn default() -> Self {
+        Self {
+            srt: Arc::new(Semaphore::new(SRT_CONCURRENCY)),
+            exif: Arc::new(Semaphore::new(EXIF_CONCURRENCY)),
+        }
+    }
+}
 
 /// How long ffprobe may run before it is killed.
 pub const FFPROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -61,6 +84,9 @@ pub fn encode_path(rel: &str) -> String {
 // Image metadata
 // ---------------------------------------------------------------------------------------------
 
+/// Maximum source size for EXIF extraction. Dimensions are still reported when available.
+const MAX_EXIF_BYTES: u64 = 16 * 1024 * 1024;
+
 /// `{width?, height?, exif: {label: value}|null, orientation?}` for an image file.
 pub fn image_meta(path: &Path) -> Map<String, Json> {
     let mut out = Map::new();
@@ -69,8 +95,14 @@ pub fn image_meta(path: &Path) -> Map<String, Json> {
         out.insert("height".into(), h.into());
     }
     let exif = std::fs::File::open(path).ok().and_then(|f| {
+        if f.metadata().ok()?.len() > MAX_EXIF_BYTES {
+            return None;
+        }
+        // Bound the actual read even if the opened file grows after the size check.
+        let mut bytes = Vec::new();
+        Read::take(f, MAX_EXIF_BYTES).read_to_end(&mut bytes).ok()?;
         exif::Reader::new()
-            .read_from_container(&mut BufReader::new(f))
+            .read_from_container(&mut Cursor::new(bytes))
             .ok()
     });
     match exif {
@@ -245,8 +277,12 @@ pub struct VideoMeta {
     pub duration_ms: Option<u64>,
 }
 
+/// Maximum stdout size accepted from a metadata probe.
+const MAX_PROBE_BYTES: usize = 1024 * 1024;
+
 /// Runs ffprobe on `path` and returns the first video stream's codec and size, plus the
-/// container duration. `None` when ffprobe fails, times out, or finds no video stream.
+/// container duration. `None` when ffprobe fails, times out, exceeds the output limit, or
+/// finds no video stream.
 pub async fn probe_video(ffprobe: &Path, path: &Path) -> Option<VideoMeta> {
     let mut cmd = tokio::process::Command::new(ffprobe);
     cmd.args([
@@ -264,12 +300,15 @@ pub async fn probe_video(ffprobe: &Path, path: &Path) -> Option<VideoMeta> {
     .stderr(Stdio::null())
     .kill_on_drop(true);
     let mut child = cmd.spawn().ok()?;
-    let mut stdout = child.stdout.take()?;
+    let mut stdout = child.stdout.take()?.take(MAX_PROBE_BYTES as u64 + 1);
     let work = async {
         let mut out = Vec::new();
-        let (read, status) = tokio::join!(stdout.read_to_end(&mut out), child.wait());
-        read.ok()?;
-        status.ok()?.success().then_some(out)
+        stdout.read_to_end(&mut out).await.ok()?;
+        if out.len() > MAX_PROBE_BYTES {
+            // Returning drops and kills the child, even if it is still writing.
+            return None;
+        }
+        child.wait().await.ok()?.success().then_some(out)
     };
     let out = match tokio::time::timeout(FFPROBE_TIMEOUT, work).await {
         Ok(out) => out?,
@@ -483,12 +522,16 @@ pub fn decode_text(bytes: &[u8]) -> String {
     }
 }
 
+/// Maximum UTF-8 input bytes kept per SRT line, before WebVTT escaping.
+const MAX_SRT_LINE_BYTES: usize = 8 * 1024;
+
 /// Converts SRT bytes to a WebVTT document.
 pub fn srt_to_vtt(bytes: &[u8]) -> String {
     let text = decode_text(bytes).replace("\r\n", "\n").replace('\r', "\n");
     let mut out = String::from("WEBVTT\n\n");
     let mut blank_run = true;
     for line in text.split('\n') {
+        let line = &line[..line.floor_char_boundary(MAX_SRT_LINE_BYTES)];
         let trimmed = line.trim_end();
         if trimmed.trim().is_empty() {
             if !blank_run {
@@ -555,23 +598,23 @@ fn normalize_timestamp(ts: &str) -> Option<String> {
 fn clean_cue_text(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
+    // A successful search consumes its delimiter. A failed one rules out that delimiter
+    // for the rest of the line.
+    let mut can_close_override = true;
+    let mut can_close_tag = true;
     while let Some(c) = rest.chars().next() {
-        if c == '{'
-            && rest[1..].starts_with('\\')
-            && let Some(end) = rest.find('}')
-        {
-            rest = &rest[end + 1..];
-            continue;
+        if c == '{' && can_close_override && rest[1..].starts_with('\\') {
+            if let Some(end) = rest.find('}') {
+                rest = &rest[end + 1..];
+                continue;
+            }
+            can_close_override = false;
         }
         if c == '<' {
-            if let Some(end) = rest.find('>') {
-                let inner = &rest[1..end];
-                let name = inner.strip_prefix('/').unwrap_or(inner);
-                let is_tag = name
-                    .chars()
-                    .next()
-                    .is_some_and(|ch| ch.is_ascii_alphabetic());
-                if is_tag {
+            let inner = &rest[1..];
+            let name = inner.strip_prefix('/').unwrap_or(inner);
+            if can_close_tag && name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
+                if let Some((name, suffix)) = name.split_once('>') {
                     let lower = name.to_ascii_lowercase();
                     if matches!(lower.as_str(), "i" | "b" | "u") {
                         out.push('<');
@@ -581,9 +624,10 @@ fn clean_cue_text(line: &str) -> String {
                         out.push_str(&lower);
                         out.push('>');
                     }
-                    rest = &rest[end + 1..];
+                    rest = suffix;
                     continue;
                 }
+                can_close_tag = false;
             }
             out.push_str("&lt;");
             rest = &rest[1..];
@@ -607,12 +651,19 @@ fn clean_cue_text(line: &str) -> String {
 
 /// Whether `s` (starting at `&`) begins an HTML character reference like `&amp;` or `&#233;`.
 fn starts_with_entity(s: &str) -> bool {
+    /// Maximum bytes between the ampersand and semicolon of a recognized reference.
+    const MAX_ENTITY_NAME_BYTES: usize = 10;
+
     let body = &s[1..];
-    let Some(end) = body.find(';') else {
+    let Some(end) = body
+        .bytes()
+        .take(MAX_ENTITY_NAME_BYTES + 1)
+        .position(|byte| byte == b';')
+    else {
         return false;
     };
     let name = &body[..end];
-    (1..=10).contains(&name.len())
+    !name.is_empty()
         && (name.bytes().all(|b| b.is_ascii_alphanumeric())
             || name
                 .strip_prefix('#')
@@ -622,6 +673,42 @@ fn starts_with_entity(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_video_rejects_oversized_stdout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let probe = dir.path().join("probe");
+        std::fs::write(&probe, "#!/bin/sh\nfor path do :; done\ncat \"$path\"\n").unwrap();
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("report.json");
+        let mut report = br#"{"streams":[{"codec_type":"video","width":64}]}"#.to_vec();
+        std::fs::write(&path, &report).unwrap();
+        assert_eq!(probe_video(&probe, &path).await.unwrap().width, Some(64));
+
+        // Trailing JSON whitespace keeps the report valid at either size.
+        report.resize(1024 * 1024 + 1, b' ');
+        std::fs::write(&path, report).unwrap();
+        assert_eq!(probe_video(&probe, &path).await, None);
+    }
+
+    #[test]
+    fn srt_caps_long_cue_lines() {
+        let srt = format!(
+            "1\n00:00:01,000 --> 00:00:02,000\n{}\n",
+            "<{".repeat(512 * 1024)
+        );
+        let start = std::time::Instant::now();
+        let vtt = srt_to_vtt(srt.as_bytes());
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "conversion took {:?}",
+            start.elapsed()
+        );
+        assert_eq!(vtt.lines().nth(4).unwrap().len(), 5 * 4096);
+    }
 
     #[test]
     fn timestamps() {

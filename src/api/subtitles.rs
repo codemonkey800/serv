@@ -165,6 +165,14 @@ pub async fn vtt(State(s): State<AppState>, req: Request) -> Response {
             "subtitle file is too large",
         );
     }
+    let srt_permit = if format == SubFormat::Srt {
+        match s.media.srt.clone().acquire_owned().await {
+            Ok(permit) => Some(permit),
+            Err(_) => return super::path_error(PathError::NotFound),
+        }
+    } else {
+        None
+    };
     let bytes = match tokio::fs::read(&resolved.fs_path).await {
         Ok(b) => b,
         Err(e) => {
@@ -172,10 +180,15 @@ pub async fn vtt(State(s): State<AppState>, req: Request) -> Response {
             return super::path_error(PathError::NotFound);
         }
     };
-    let body = match format {
-        SubFormat::Vtt => Body::from(bytes),
-        SubFormat::Srt => {
-            match tokio::task::spawn_blocking(move || media::srt_to_vtt(&bytes)).await {
+    let body = match srt_permit {
+        None => Body::from(bytes),
+        Some(permit) => {
+            match tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                media::srt_to_vtt(&bytes)
+            })
+            .await
+            {
                 Ok(text) => Body::from(text),
                 Err(_) => return super::path_error(PathError::NotFound),
             }

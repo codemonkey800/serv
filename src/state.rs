@@ -14,6 +14,7 @@ use crate::files::hash::Hashes;
 use crate::layers::headers::ResponseHeaders;
 use crate::layers::log::AccessLog;
 use crate::livereload::Reload;
+use crate::media::Media;
 use crate::names::NameFilter;
 use crate::safe_path::{ResolveOpts, Root};
 use crate::search::Search;
@@ -36,6 +37,7 @@ pub struct AppState {
     pub local_addr: Option<SocketAddr>,
     pub ffmpeg: Option<PathBuf>,
     pub ffprobe: Option<PathBuf>,
+    pub media: Media,
     pub thumbs: Arc<Thumbs>,
     pub search: Arc<Search>,
     pub zip: Arc<ZipCache>,
@@ -70,6 +72,7 @@ impl AppState {
             local_addr: local_addr.into(),
             ffmpeg: which::which("ffmpeg").ok(),
             ffprobe: which::which("ffprobe").ok(),
+            media: Media::default(),
             thumbs: Arc::new(Thumbs::new(&config)),
             search: Arc::new(Search::new(&config, names.clone())),
             zip: Arc::new(ZipCache::new(&config)),

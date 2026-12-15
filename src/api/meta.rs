@@ -28,14 +28,23 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
     let mut out = Map::new();
     match kind {
         Kind::Image => {
+            let Ok(permit) = s.media.exif.clone().acquire_owned().await else {
+                return super::json_ok(&Value::Object(out));
+            };
             let fs_path = resolved.fs_path.clone();
-            match tokio::task::spawn_blocking(move || media::image_meta(&fs_path)).await {
+            match tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                media::image_meta(&fs_path)
+            })
+            .await
+            {
                 Ok(m) => out = m,
                 Err(e) => tracing::warn!("image metadata task failed: {e}"),
             }
         }
         Kind::Video => {
             if let Some(ffprobe) = s.ffprobe.as_deref()
+                && let Some(_permit) = s.thumbs.ffmpeg_permit().await
                 && let Some(video) = media::probe_video(ffprobe, &resolved.fs_path).await
                 && let Ok(v) = serde_json::to_value(video)
             {
