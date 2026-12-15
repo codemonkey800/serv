@@ -160,6 +160,11 @@ fn cache_location(path: &Path) -> io::Result<PathBuf> {
                 return Ok(real);
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // A trailing separator makes symlink_metadata follow the final symlink.
+                #[cfg(unix)]
+                if let Some(name) = path.file_name() {
+                    path = path.with_file_name(name);
+                }
                 match fs::symlink_metadata(&path) {
                     Ok(_) => {
                         if links == MAX_CACHE_SYMLINKS {

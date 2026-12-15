@@ -646,21 +646,26 @@ async fn in_root_cache_and_its_alias_are_hidden_at_the_real_location() {
 #[cfg(unix)]
 #[tokio::test]
 async fn in_root_cache_is_reserved_before_its_symlink_target_exists() {
-    let s = spawn(|c| {
-        c.cache_dir = c.root.join("cache-alias");
-        std::os::unix::fs::symlink("private-cache", &c.cache_dir).unwrap();
-    })
-    .await;
-    assert_eq!(s.get("/__serv/api/list").await.status(), StatusCode::OK);
-    assert!(!s.path("private-cache").exists());
-    s.mkdir("private-cache");
+    for spelling in ["cache-alias", "cache-alias/"] {
+        let s = spawn(|c| {
+            std::os::unix::fs::symlink("private-cache", c.root.join("cache-alias")).unwrap();
+            c.cache_dir = c.root.join(spelling);
+        })
+        .await;
+        assert_eq!(s.get("/__serv/api/list").await.status(), StatusCode::OK);
+        assert!(!s.path("private-cache").exists());
+        s.mkdir("private-cache");
 
-    let body: serde_json::Value = s.get("/__serv/api/list").await.json().await.unwrap();
-    assert!(body["entries"].as_array().unwrap().is_empty(), "{body}");
+        let body: serde_json::Value = s.get("/__serv/api/list").await.json().await.unwrap();
+        assert!(
+            body["entries"].as_array().unwrap().is_empty(),
+            "{spelling}: {body}"
+        );
 
-    s.write("visible.png", &encoded(&rgb(50, 50), ImageFormat::Png));
-    fetch(&s, "/visible.png", 128).await;
-    assert_eq!(cached(&s.path("private-cache")).len(), 1);
+        s.write("visible.png", &encoded(&rgb(50, 50), ImageFormat::Png));
+        fetch(&s, "/visible.png", 128).await;
+        assert_eq!(cached(&s.path("private-cache")).len(), 1);
+    }
 }
 
 #[tokio::test]
