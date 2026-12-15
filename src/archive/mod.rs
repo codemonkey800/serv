@@ -13,6 +13,7 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::num::NonZeroUsize;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -36,8 +37,14 @@ pub const MAX_ENTRIES: usize = 200_000;
 const MAX_NAME_SEGMENTS: usize = 64;
 /// Maximum byte length of an archive entry name.
 const MAX_NAME_BYTES: usize = 4 * 1024;
-/// Per-archive budget for central directory reads and the retained folder index.
+/// Per-archive budget for central directory reads, ZIP metadata and the folder index.
 const MAX_INDEX_BYTES: usize = 64 * 1024 * 1024;
+/// Allowance per central entry for ZIP metadata, its key, and index map spare capacity.
+const ZIP_ENTRY_INDEX_BYTES: usize = 384;
+/// Allowance for physical hash buckets per folder, including spare capacity.
+const FOLDER_BUCKETS_PER_ENTRY: usize = 3;
+/// Allowance for row vector capacity, including the minimum allocation for a single row.
+const ROW_SLOTS_PER_ITEM: usize = 4;
 /// Maximum number of remembered refusals.
 const REFUSAL_CACHE_SIZE: usize = 32;
 /// Maximum number of archives being parsed across all keys in the cache.
@@ -89,6 +96,7 @@ struct SharedFile {
     len: u64,
     pos: u64,
     parse_budget: Arc<AtomicUsize>,
+    central_comment: Option<Range<u64>>,
 }
 
 impl Read for SharedFile {
@@ -109,6 +117,47 @@ impl Read for SharedFile {
         self.pos += n as u64;
         Ok(n)
     }
+
+    fn read_exact(&mut self, buf: &mut [u8]) -> io::Result<()> {
+        let start = self.pos;
+        (&mut *self).take(buf.len() as u64).read_exact(buf)?;
+        let remaining = self.parse_budget.load(Relaxed);
+        let Some(comment) = &mut self.central_comment else {
+            return Ok(());
+        };
+        if remaining == usize::MAX {
+            return Ok(());
+        }
+        // zip reads each fixed central header in one read_exact, followed by
+        // the name, extras, and comment. Only inspect headers, since the payload
+        // can itself contain the signature.
+        let bytes = if start >= comment.end
+            && buf.len() == CENTRAL_HEADER_SIZE
+            && buf.starts_with(b"PK\x01\x02")
+        {
+            let name_len = u16::from_le_bytes([buf[28], buf[29]]) as usize;
+            let extra_len = u16::from_le_bytes([buf[30], buf[31]]) as usize;
+            let comment_len = u16::from_le_bytes([buf[32], buf[33]]) as usize;
+            let comment_start = self.pos.saturating_add((name_len + extra_len) as u64);
+            *comment = comment_start..comment_start.saturating_add(comment_len as u64);
+            // The read charge covers the original bytes. Extras may keep a
+            // second copy of Unicode names or comments, and each field (at
+            // least four bytes on disk) has a parsed slot.
+            ZIP_ENTRY_INDEX_BYTES + extra_len + extra_len / 4 * size_of::<zip::ExtraField>()
+        } else if start == comment.start && self.pos == comment.end && !buf.is_ascii() {
+            // A legacy or lossy UTF-8 comment can retain both the original
+            // bytes and up to three decoded bytes per input byte.
+            3 * buf.len()
+        } else {
+            return Ok(());
+        };
+        if bytes >= remaining {
+            self.parse_budget.store(0, Relaxed);
+            return Err(io::Error::other("zip index budget exhausted"));
+        }
+        self.parse_budget.fetch_sub(bytes, Relaxed);
+        Ok(())
+    }
 }
 
 impl Seek for SharedFile {
@@ -120,6 +169,11 @@ impl Seek for SharedFile {
         };
         match next {
             Some(n) => {
+                if n != self.pos
+                    && let Some(comment) = &mut self.central_comment
+                {
+                    *comment = 0..0;
+                }
                 self.pos = n;
                 Ok(n)
             }
@@ -159,6 +213,8 @@ const EOCD_SIZE: usize = 22;
 const ZIP64_LOCATOR_SIZE: usize = 20;
 /// Fixed length of the ZIP64 end record before any extensible data.
 const ZIP64_EOCD_SIZE: usize = 56;
+/// Fixed length of a central-directory entry header, including its signature.
+const CENTRAL_HEADER_SIZE: usize = 46;
 
 /// Checks every complete footer in the ZIP search window. The ZIP reader can
 /// fall back to an earlier footer when a later candidate fails to parse.
@@ -263,11 +319,10 @@ fn check_zip64_record(
     let cd_offset = u64::from_le_bytes(header[48..56].try_into().unwrap());
     // The ZIP reader checks the disk fields and space for the fixed entry headers
     // before selecting a ZIP64 record. Continue if it might select another record.
-    const CENTRAL_HEADER_SIZE: u64 = 46;
     Ok(header[16..20] == [0; 4]
         && &header[20..24] == disk
         && header[24..32] == header[32..40]
-        && pos >= cd_offset.saturating_add(count * CENTRAL_HEADER_SIZE))
+        && pos >= cd_offset.saturating_add(count * CENTRAL_HEADER_SIZE as u64))
 }
 
 fn check_count(count: u64) -> Result<(), ArchiveError> {
@@ -296,8 +351,9 @@ fn index_dir(
     if !tree.contains_key(child) {
         charge_index(
             remaining,
-            size_of::<(String, Children)>()
-                + size_of::<(String, ZipItem)>()
+            FOLDER_BUCKETS_PER_ENTRY * (size_of::<(String, Children)>() + 1)
+                + size_of::<String>()
+                + ROW_SLOTS_PER_ITEM * size_of::<ZipItem>()
                 + 2 * (child.len() + name.len()),
         )?;
         tree.insert(child.to_owned(), Children::default());
@@ -333,11 +389,14 @@ impl ZipIndex {
             len,
             pos: 0,
             parse_budget: Arc::clone(&parse_budget),
+            central_comment: None,
         };
         // Limit library reads too. The declared directory size is advisory to
         // the ZIP reader, and entry comments and extra fields also cost memory.
-        let archive = check_entry_count(&mut reader)
-            .and_then(|()| ZipArchive::new(reader).map_err(ArchiveError::from));
+        let archive = check_entry_count(&mut reader).and_then(|()| {
+            reader.central_comment = Some(0..0);
+            ZipArchive::new(reader).map_err(ArchiveError::from)
+        });
         let mut remaining = parse_budget.swap(usize::MAX, Relaxed);
         if remaining == 0 {
             return Err(ArchiveError::IndexTooLarge);
@@ -347,6 +406,10 @@ impl ZipIndex {
             return Err(ArchiveError::TooManyEntries);
         }
         let mut tree: HashMap<String, Children> = HashMap::new();
+        charge_index(
+            &mut remaining,
+            FOLDER_BUCKETS_PER_ENTRY * (size_of::<(String, Children)>() + 1),
+        )?;
         tree.entry(String::new()).or_default();
         for i in 0..archive.len() {
             let e = archive.by_index_data(i)?;
@@ -400,7 +463,12 @@ impl ZipIndex {
             } else {
                 charge_index(
                     &mut remaining,
-                    size_of::<ZipItem>() + name.len() + raw.len(),
+                    ROW_SLOTS_PER_ITEM * size_of::<ZipItem>()
+                        + name.capacity()
+                        + match &raw {
+                            std::borrow::Cow::Borrowed(name) => name.len(),
+                            std::borrow::Cow::Owned(name) => name.capacity(),
+                        },
                 )?;
                 let item = ZipItem {
                     kind: kind::classify(&name, false),
@@ -795,6 +863,45 @@ mod tests {
                 Err(ArchiveError::EntryNameTooLarge)
             ));
         }
+    }
+
+    #[test]
+    fn index_budget_rejects_expanded_entry_comments() {
+        use std::io::Cursor;
+        use zip::write::FullFileOptions;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("comments.zip");
+        let placeholder = "~".repeat(65_000);
+        let options = FullFileOptions::default()
+            .compression_method(CompressionMethod::Stored)
+            .with_file_comment(placeholder.as_str());
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for i in 0..280 {
+            zip.start_file(format!("{i}.txt"), options.clone()).unwrap();
+        }
+        let mut bytes = zip.finish().unwrap().into_inner();
+        assert!(bytes.len() < MAX_INDEX_BYTES);
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(ZipIndex::parse(&path).unwrap().len(), 280);
+
+        // Replace the ASCII comments with CP437 box-drawing characters. ZIP
+        // keeps these original bytes plus three UTF-8 bytes per character.
+        let mut rest = bytes.as_mut_slice();
+        for _ in 0..280 {
+            let start = rest
+                .windows(placeholder.len())
+                .position(|window| window == placeholder.as_bytes())
+                .unwrap();
+            let (comment, next) = rest[start..].split_at_mut(placeholder.len());
+            comment.fill(0xb3);
+            rest = next;
+        }
+        std::fs::write(&path, bytes).unwrap();
+        assert!(matches!(
+            ZipIndex::parse(&path),
+            Err(ArchiveError::IndexTooLarge)
+        ));
     }
 
     #[test]
