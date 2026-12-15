@@ -360,12 +360,15 @@ impl PreparedMove {
 
 impl CheckedMove {
     fn commit(self, ctx: &Ctx, mutation: RwLockWriteGuard<'_, ()>) -> WriteResult<(Entry, bool)> {
-        commit_move(&self.source, self.id, &self.target, self.replaced.as_ref())?;
+        let displaced = commit_move(&self.source, self.id, &self.target, self.replaced.as_ref())?;
         drop(mutation);
+        let entry = ctx.entry(&self.dest_rel, &self.name, &self.target);
+        if let Some(displaced) = displaced {
+            displaced.remove();
+        }
         sync_dir(&self.target);
         sync_dir(&self.source.path);
-        let entry = ctx.entry(&self.dest_rel, &self.name, &self.target)?;
-        Ok((entry, self.replaced.is_some()))
+        Ok((entry?, self.replaced.is_some()))
     }
 }
 
@@ -374,12 +377,17 @@ fn commit_move(
     id: SourceId,
     target: &Path,
     replaced: Option<&fs::Metadata>,
-) -> WriteResult<()> {
+) -> WriteResult<Option<Displaced>> {
     verify_source(src, id)?;
     match replaced {
         // A file over a file, or a link: one atomic rename.
-        Some(m) if src.lmeta.is_dir() || m.is_dir() => replace(&src.path, target, m.is_dir()),
-        _ => fs::rename(&src.path, target).map_err(rename_error),
+        Some(m) if src.lmeta.is_dir() || m.is_dir() => {
+            replace(&src.path, target, m.is_dir()).map(Some)
+        }
+        _ => {
+            fs::rename(&src.path, target).map_err(rename_error)?;
+            Ok(None)
+        }
     }
 }
 
@@ -425,21 +433,41 @@ fn check_replaceable(ctx: &Ctx, dest: &str, name: &str) -> WriteResult<()> {
 }
 
 /// Puts `src` at `target`, which holds something that isn't a plain file under a plain file.
-/// That is moved aside first and removed only once `src` has landed, so a refused rename (a
-/// move between filesystems, say) leaves the destination as it was.
-fn replace(src: &Path, target: &Path, target_is_dir: bool) -> WriteResult<()> {
+/// Moves the old target aside and restores it if the source rename fails. On success, the
+/// caller can remove the reserved entry after releasing the move gate.
+fn replace(src: &Path, target: &Path, target_is_dir: bool) -> WriteResult<Displaced> {
     let aside = target.with_file_name(format!(".serv-upload-{:016x}.part", rand::random::<u64>()));
     fs::rename(target, &aside)?;
     if let Err(e) = fs::rename(src, target) {
         let _ = fs::rename(&aside, target);
         return Err(rename_error(e));
     }
-    let _ = if target_is_dir {
-        fs::remove_dir_all(&aside)
-    } else {
-        fs::remove_file(&aside)
-    };
-    Ok(())
+    Ok(Displaced {
+        path: aside,
+        is_dir: target_is_dir,
+    })
+}
+
+#[derive(Debug)]
+struct Displaced {
+    path: PathBuf,
+    is_dir: bool,
+}
+
+impl Displaced {
+    fn remove(self) {
+        #[cfg(test)]
+        tests::BEFORE_REPLACE_CLEANUP.with(|hook| {
+            if let Some(hook) = hook.take() {
+                hook(&self.path);
+            }
+        });
+        let _ = if self.is_dir {
+            fs::remove_dir_all(&self.path)
+        } else {
+            fs::remove_file(&self.path)
+        };
+    }
 }
 
 #[cfg(test)]
@@ -451,6 +479,13 @@ mod tests {
     use crate::access::{Access, Caller, Ops};
     use crate::names::NameFilter;
     use crate::safe_path::{PathError, Root};
+
+    type CleanupHook = Box<dyn FnOnce(&Path)>;
+
+    thread_local! {
+        pub(super) static BEFORE_REPLACE_CLEANUP: std::cell::Cell<Option<CleanupHook>> =
+            const { std::cell::Cell::new(None) };
+    }
 
     fn ctx_for(dir: &Path, dotfiles: bool, follow_external: bool) -> Ctx {
         Ctx {
@@ -562,6 +597,51 @@ mod tests {
         );
         assert_eq!(read(tmp.path(), "source"), "replacement");
         assert!(!tmp.path().join("d/target").exists());
+    }
+
+    #[test]
+    fn an_unrelated_mkdir_finishes_during_webdav_move_cleanup() {
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let (tmp, ctx) = setup();
+        let root = tmp.path();
+        mkdir(root, "src");
+        mkdir(root, "dst");
+        mkdir(root, "unrelated");
+        write(root, "src/new.txt", "new");
+        write(root, "dst/old.txt", "old");
+        let prepared = prepare_move(&ctx, "/src", "/", Some("dst"), true).unwrap();
+
+        thread::scope(|scope| {
+            let (cleanup_started, started) = mpsc::channel();
+            let (resume_cleanup, resume) = mpsc::channel::<()>();
+            let ctx = &ctx;
+            let mover = scope.spawn(move || {
+                BEFORE_REPLACE_CLEANUP.set(Some(Box::new(move |aside| {
+                    cleanup_started.send(aside.to_owned()).unwrap();
+                    let _ = resume.recv();
+                })));
+                prepared.execute(ctx).unwrap()
+            });
+            let timeout = Duration::from_secs(5);
+            let aside = started.recv_timeout(timeout).unwrap();
+            assert_eq!(read(root, "dst/new.txt"), "new");
+            assert_eq!(read(&aside, "old.txt"), "old");
+
+            let (mkdir_done, done) = mpsc::channel();
+            scope.spawn(move || {
+                let _ = mkdir_done.send(super::super::mkdir(ctx, "/unrelated", "new"));
+            });
+            let result = done.recv_timeout(timeout);
+            drop(resume_cleanup);
+            assert!(mover.join().unwrap().1);
+            assert!(!aside.exists());
+            let entry = result
+                .expect("mkdir waited for replacement cleanup")
+                .unwrap();
+            assert_eq!(entry.path, "/unrelated/new/");
+            assert!(root.join("unrelated/new").is_dir());
+        });
     }
 
     #[test]
