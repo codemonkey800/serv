@@ -298,6 +298,50 @@ async fn replacing_a_folder_clears_its_locks() {
 }
 
 #[tokio::test]
+async fn a_reserved_destination_refusal_preserves_the_file_and_lock() {
+    let srv = writable(|_| {}).await;
+    srv.write("src/a.txt", b"new");
+    srv.write("DaV", b"old");
+    let path = "/dav/DaV";
+
+    let res = srv
+        .client
+        .request(Method::from_bytes(b"LOCK").unwrap(), srv.at(path))
+        .basic_auth("alice", Some("pw1"))
+        .header("Depth", "0")
+        .body(concat!(
+            r#"<lockinfo xmlns="DAV:"><lockscope><exclusive/></lockscope>"#,
+            "<locktype><write/></locktype></lockinfo>",
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let token = res.headers()["lock-token"].to_str().unwrap();
+    let conditions = format!("<{}> ({token})", srv.at(path));
+
+    let refused = alice_copy(
+        &srv,
+        "/dav/src",
+        path,
+        &[("Overwrite", "F"), ("If", &conditions)],
+    )
+    .await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert_eq!(read(&srv, "DaV"), "old");
+
+    let unlocked = srv
+        .client
+        .request(Method::from_bytes(b"UNLOCK").unwrap(), srv.at(path))
+        .basic_auth("alice", Some("pw1"))
+        .header("Lock-Token", token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unlocked.status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
 async fn depth_zero_copies_the_folder_only_and_depth_one_is_400() {
     let srv = writable(|_| {}).await;
     srv.write("src/a.txt", b"a");

@@ -357,6 +357,7 @@ fn preflight(ctx: &Ctx, op: Op, parent_raw: &str, name: &str) -> WriteResult<Par
         None => {}
     }
     let asked = safe_path::asked(parent_raw, &ctx.names)?;
+    ctx.check_reserved(&asked, name)?;
     if !ctx.access.can(&ctx.caller, &asked, op) {
         return Err(denied(op, &asked));
     }
@@ -912,6 +913,29 @@ mod tests {
 
     fn read(root: &Path, rel: &str) -> String {
         fs::read_to_string(root.join(rel)).unwrap()
+    }
+
+    #[test]
+    fn preflight_refuses_reserved_root_names_regardless_of_ascii_case() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = ctx_for(tmp.path());
+        fs::create_dir(tmp.path().join("nested")).unwrap();
+
+        for op in [Op::Mkdir, Op::Upload] {
+            for name in ["DaV", "__SeRv"] {
+                assert!(
+                    matches!(
+                        preflight(&ctx, op, "/", name),
+                        Err(WriteError::Forbidden("that name is reserved for serv"))
+                    ),
+                    "{op:?} should refuse the root name {name}"
+                );
+                assert!(preflight(&ctx, op, "/nested", name).is_ok());
+            }
+        }
+
+        ctx.webdav = false;
+        assert!(preflight(&ctx, Op::Mkdir, "/", "DaV").is_ok());
     }
 
     #[test]

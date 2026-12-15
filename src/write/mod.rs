@@ -295,7 +295,7 @@ impl Ctx {
     /// encoded `%5F%5Fserv` slips past the router and decodes to the same name, so this compares
     /// the decoded path without regard to ASCII case. `asked_base` is the folder as asked,
     /// `rel_name` the new name under it.
-    fn check_reserved(&self, asked_base: &Path, rel_name: &str) -> WriteResult<()> {
+    pub(crate) fn check_reserved(&self, asked_base: &Path, rel_name: &str) -> WriteResult<()> {
         let first = match asked_base.components().next() {
             Some(c) => c.as_os_str().to_string_lossy(),
             None => rel_name.split('/').next().unwrap_or_default().into(),
