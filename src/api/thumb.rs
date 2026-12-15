@@ -64,7 +64,7 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
     let mut res = Body::from(bytes).into_response();
     let h = res.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(thumb.mime));
-    cache_headers(h, &thumb.key);
+    thumbnail_headers(h, &thumb.key);
     res
 }
 
@@ -91,10 +91,14 @@ fn etag_matches(headers: &HeaderMap, key: &str) -> bool {
         .any(|t| t == "*" || t == tag || t.strip_prefix("W/") == Some(tag.as_str()))
 }
 
-fn cache_headers(h: &mut HeaderMap, key: &str) {
+fn thumbnail_headers(h: &mut HeaderMap, key: &str) {
     h.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static(CACHE_CONTROL),
+    );
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
     );
     if let Ok(v) = HeaderValue::from_str(&etag(key)) {
         h.insert(header::ETAG, v);
@@ -103,7 +107,7 @@ fn cache_headers(h: &mut HeaderMap, key: &str) {
 
 fn not_modified(key: &str) -> Response {
     let mut res = StatusCode::NOT_MODIFIED.into_response();
-    cache_headers(res.headers_mut(), key);
+    thumbnail_headers(res.headers_mut(), key);
     res
 }
 

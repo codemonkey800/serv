@@ -567,11 +567,21 @@ pub fn etag(len: u64, mtime: SystemTime) -> String {
     format!("\"{len:x}-{nanos:x}\"")
 }
 
-/// `private` keeps a shared cache from handing a signed-in response to someone else.
-fn cache_control(cache: Option<i64>, signed_in: bool) -> String {
+/// Applies the file cache directives to subtitle and ZIP entry responses.
+pub(crate) fn set_media_cache_control(s: &AppState, headers: &mut HeaderMap) {
+    let private = !s.config.file_access.is_empty() || !s.users.is_empty();
+    set(
+        headers,
+        header::CACHE_CONTROL,
+        &cache_control(s.config.cache, private),
+    );
+}
+
+/// `private` keeps a shared cache from handing a restricted response to someone else.
+fn cache_control(cache: Option<i64>, private: bool) -> String {
     match cache {
         None => "no-cache".into(),
-        Some(n) if n >= 0 && signed_in => format!("private, max-age={n}"),
+        Some(n) if n >= 0 && private => format!("private, max-age={n}"),
         Some(n) if n >= 0 => format!("max-age={n}"),
         Some(_) => "no-store".into(),
     }

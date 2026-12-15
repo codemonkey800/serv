@@ -11,6 +11,7 @@ use serde_json::json;
 
 use super::authz::{self, Asker};
 use crate::access::{Access, Caller, Op};
+use crate::files::set_media_cache_control;
 use crate::media::{self, SubFormat};
 use crate::prefix::PathPrefix;
 use crate::safe_path::{self, PathError, ResolveOpts, Resolved, Root};
@@ -195,8 +196,16 @@ pub async fn vtt(State(s): State<AppState>, req: Request) -> Response {
         }
     };
     let mut res = body.into_response();
-    res.headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static(VTT_TYPE));
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(VTT_TYPE));
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    if authz::sandbox_file(&s, &resolved, VTT_TYPE) {
+        authz::add_sandbox(h);
+    }
+    set_media_cache_control(&s, h);
     res
 }
 

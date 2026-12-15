@@ -10,7 +10,7 @@ use serde_json::json;
 
 use super::authz::{self, Asker};
 use crate::archive::{self, ArchiveError, ZipIndex};
-use crate::files::mime;
+use crate::files::{mime, set_media_cache_control};
 use crate::safe_path::Resolved;
 use crate::state::AppState;
 
@@ -77,6 +77,7 @@ pub async fn entry(State(s): State<AppState>, req: Request) -> Response {
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    set_media_cache_control(&s, h);
     res
 }
 

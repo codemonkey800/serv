@@ -237,19 +237,26 @@ method returns 405 with code `bad_request`.
   for srt, or the raw file URL for vtt. Under a path prefix `src` starts with it
   (`/files/__serv/vtt?path=/v/a.srt`), while `path` and the `path=` value stay root-relative.
 - **vtt**: `path` must end in `.srt` or `.vtt` (400 otherwise). Files over 32 MiB give 413
-  `too_large`.
+  `too_large`. A successful response sends `Content-Type: text/vtt; charset=utf-8` and
+  `X-Content-Type-Options: nosniff`. It applies the raw-file `Content-Security-Policy: sandbox`
+  check to the subtitle path. It uses the same `Cache-Control` policy as `zip/entry`.
 - **zip/list**: one level under `prefix` (default the archive root). A `prefix` that isn't a
   folder in the archive gives 404. `entry` is the exact name to pass to `zip/entry`. `mtime`
   is `null` when the archive has no time for the entry. Both ZIP browsing endpoints return
   415 `unsupported` when an archive declares more than 200,000 entries, an entry name exceeds
   4 KiB or 64 nonempty path segments, or the archive exceeds the 64 MiB index budget.
-- **zip/entry**: `entry` is required. Sends `Content-Length` and `Accept-Ranges: none`.
+- **zip/entry**: `entry` is required. A successful response sends `Content-Length`,
+  `Accept-Ranges: none`, and `X-Content-Type-Options: nosniff`. The ZIP file's folder rule
+  determines whether an entry's content type gets `Content-Security-Policy: sandbox`.
+  Both `zip/entry` and `vtt` send `Cache-Control: no-cache` by default, `no-store` with
+  a negative `-c` value, and `max-age=N` with `-c N` for `N >= 0`. With access
+  rules or authentication configured, they send `private, max-age=N` for `N >= 0`.
   ZIP entry streams and folder downloads share 16 concurrent stream slots per server.
   When all slots are in use, either endpoint returns a JSON error with status 503,
   code `busy` and `Retry-After: 1`.
 - **thumb**: any other `size` gives 400. With `--no-thumbs`, every request gets 404.
-  Responses carry an `ETag` and `Cache-Control: private, max-age=86400`; a matching
-  `If-None-Match` gets 304.
+  Thumbnail responses carry an `ETag`, `Cache-Control: private, max-age=86400`, and
+  `X-Content-Type-Options: nosniff`. A matching `If-None-Match` gets 304 with the same headers.
 - **download**:
   - `path` must be a folder.
   - `format` defaults to `zip`. It is `zip`, `tar` or `tar.gz`, in lowercase. Any other value,
