@@ -76,7 +76,9 @@ impl AppState {
             match cache_location(&config.cache_dir) {
                 Ok(cache) => {
                     if let Some(real) = root.rel_of(&cache) {
-                        names.hide_cache(real.to_path_buf());
+                        let case_insensitive_root =
+                            cache_is_case_insensitive(&cache).then_some(root.canon.as_path());
+                        names.hide_cache(real.to_path_buf(), case_insensitive_root);
                     }
                     // Keep using the resolved location if the configured link changes later.
                     config.cache_dir = cache;
@@ -95,7 +97,10 @@ impl AppState {
             && let Ok(real) = safe_path::real_of_new(&root, &cache)
             && !names.hides_real(&real)
         {
-            names.hide_cache(real);
+            let cache = root.canon.join(&real);
+            let case_insensitive_root =
+                cache_is_case_insensitive(&cache).then_some(root.canon.as_path());
+            names.hide_cache(real, case_insensitive_root);
         }
         if names.has_hidden_cache() {
             tracing::info!("thumbnail cache is inside the served folder and is hidden");
@@ -175,5 +180,84 @@ fn cache_location(path: &Path) -> io::Result<PathBuf> {
             }
             Err(error) => return Err(error),
         }
+    }
+}
+
+/// Probe lookup in the deepest existing parent without creating the cache. A child of that
+/// parent gives the right answer even when the parent is a mount point or has its own case mode.
+fn cache_is_case_insensitive(cache: &Path) -> bool {
+    let Some(parent) = cache.ancestors().skip(1).find(|path| path.is_dir()) else {
+        return false;
+    };
+    for entry in fs::read_dir(parent).into_iter().flatten().flatten() {
+        if let Some(insensitive) = alternate_case_resolves(&entry.path()) {
+            return insensitive;
+        }
+    }
+    // An empty parent can have different lookup rules from its own parent. Probe inside it
+    // when writable and fall back to its own spelling for read-only directories.
+    let probe = parent.join(format!(".serv-case-probe-{:032x}", rand::random::<u128>()));
+    if let Ok(file) = fs::File::create_new(&probe) {
+        drop(file);
+        let insensitive = alternate_case_resolves(&probe);
+        if let Err(error) = fs::remove_file(&probe) {
+            tracing::warn!(path = %probe.display(), %error, "cannot remove cache case probe");
+        }
+        if let Some(insensitive) = insensitive {
+            return insensitive;
+        }
+    }
+    parent
+        .ancestors()
+        .find_map(alternate_case_resolves)
+        .unwrap_or(cfg!(windows))
+}
+
+fn alternate_case_resolves(path: &Path) -> Option<bool> {
+    let name = path.file_name()?;
+    let mut alternate = name.to_os_string();
+    alternate.make_ascii_uppercase();
+    if alternate == name {
+        alternate.make_ascii_lowercase();
+    }
+    if alternate == name {
+        return None;
+    }
+    let original = fs::symlink_metadata(path).ok()?;
+    if original.is_symlink() {
+        return None;
+    }
+    let alternate = path.with_file_name(alternate);
+    match fs::symlink_metadata(&alternate) {
+        Ok(other) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if original.dev() == other.dev() && original.ino() == other.ino() {
+                    return Some(true);
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                if other.is_symlink() {
+                    return Some(false);
+                }
+                if fs::canonicalize(path).ok()? == fs::canonicalize(&alternate).ok()? {
+                    return Some(true);
+                }
+            }
+            // Some virtual filesystems assign different identities to alternate spellings.
+            // A successful lookup without its own directory entry is still an alias.
+            let alternate_name = alternate.file_name()?;
+            let entries = fs::read_dir(path.parent()?).ok()?;
+            for entry in entries {
+                if entry.ok()?.file_name() == alternate_name {
+                    return Some(false);
+                }
+            }
+            Some(true)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
     }
 }

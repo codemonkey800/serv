@@ -7,6 +7,7 @@
 //! the same basename remain visible.
 
 use std::fmt;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -130,7 +131,62 @@ pub enum Excluded {
 pub struct NameFilter {
     dotfiles: bool,
     hide: GlobSet,
-    cache: Vec<PathBuf>,
+    cache: Vec<CacheReservation>,
+}
+
+#[derive(Debug, Clone)]
+struct CacheReservation {
+    real: PathBuf,
+    case_insensitive_root: Option<PathBuf>,
+}
+
+impl CacheReservation {
+    fn starts_with(&self, path: &Path, prefix: &Path) -> bool {
+        if path.starts_with(prefix) {
+            return true;
+        }
+        let Some(root) = &self.case_insensitive_root else {
+            return false;
+        };
+        let prefix_len = prefix.components().count();
+        let Some(extra) = path.components().count().checked_sub(prefix_len) else {
+            return false;
+        };
+        let candidate = path.ancestors().nth(extra).expect("prefix length checked");
+        if candidate
+            .components()
+            .zip(prefix.components())
+            .all(|(a, b)| {
+                let a = a.as_os_str();
+                let b = b.as_os_str();
+                a.eq_ignore_ascii_case(b)
+                    || a.to_str()
+                        .zip(b.to_str())
+                        .is_some_and(|(a, b)| a.to_lowercase() == b.to_lowercase())
+            })
+        {
+            return true;
+        }
+        // For existing names the filesystem can recognize additional Unicode equivalences.
+        (!candidate.as_os_str().as_encoded_bytes().is_ascii()
+            || !prefix.as_os_str().as_encoded_bytes().is_ascii())
+            && directories_match(&root.join(candidate), &root.join(prefix))
+    }
+}
+
+fn directories_match(a: &Path, b: &Path) -> bool {
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(meta_a), Ok(meta_b)) if meta_a.is_dir() && meta_b.is_dir() => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                meta_a.dev() == meta_b.dev() && meta_a.ino() == meta_b.ino()
+            }
+            #[cfg(not(unix))]
+            fs::canonicalize(a).is_ok_and(|a| fs::canonicalize(b).is_ok_and(|b| a == b))
+        }
+        _ => false,
+    }
 }
 
 // Not derived: a derived default has `dotfiles: false`, which would refuse every dotfile.
@@ -159,8 +215,11 @@ impl NameFilter {
     }
 
     /// Reserves the cache at its real root-relative location.
-    pub(crate) fn hide_cache(&mut self, real: PathBuf) {
-        self.cache.push(real);
+    pub(crate) fn hide_cache(&mut self, real: PathBuf, case_insensitive_root: Option<&Path>) {
+        self.cache.push(CacheReservation {
+            real,
+            case_insensitive_root: case_insensitive_root.map(Path::to_path_buf),
+        });
     }
 
     pub(crate) fn has_hidden_cache(&self) -> bool {
@@ -169,12 +228,16 @@ impl NameFilter {
 
     /// Whether a directory at a root-relative location holds a reserved cache.
     pub(crate) fn contains_cache(&self, real: &Path) -> bool {
-        self.cache.iter().any(|cache| cache.starts_with(real))
+        self.cache
+            .iter()
+            .any(|cache| cache.starts_with(&cache.real, real))
     }
 
     /// Whether a root-relative location is in the reserved cache.
     pub(crate) fn hides_real(&self, real: &Path) -> bool {
-        self.cache.iter().any(|cache| real.starts_with(cache))
+        self.cache
+            .iter()
+            .any(|cache| cache.starts_with(real, &cache.real))
     }
 
     /// Whether an absolute location is in the reserved cache. Pass the real location
@@ -260,6 +323,22 @@ mod tests {
         assert!(f.dotfiles());
         assert!(!f.excludes(".env"));
         assert!(!f.excludes("a.txt"));
+    }
+
+    #[test]
+    fn cache_reservation_matches_equivalent_case_by_component() {
+        let mut f = NameFilter::default();
+        let root = tempfile::tempdir().unwrap();
+        f.hide_cache(PathBuf::from("Media/Client-Cache"), Some(root.path()));
+        f.hide_cache(PathBuf::from("Media/Other-Cache"), None);
+        assert!(f.hides_real(Path::new("media/CLIENT-CACHE/thumbs/image.jpg")));
+        assert!(f.contains_cache(Path::new("MEDIA/client-cache")));
+        assert!(f.contains_cache(Path::new("media")));
+        assert!(!f.hides_real(Path::new("media/Client-Cache-old")));
+        assert!(!f.contains_cache(Path::new("MEDIA/client-cache/thumbs")));
+        assert!(f.hides_real(Path::new("Media/Other-Cache/thumbs/image.jpg")));
+        assert!(!f.hides_real(Path::new("Media/OTHER-CACHE/thumbs/image.jpg")));
+        assert!(!f.contains_cache(Path::new("Media/OTHER-CACHE")));
     }
 
     #[test]

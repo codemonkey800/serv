@@ -522,6 +522,66 @@ async fn in_root_cache_is_omitted_from_folder_zip() {
 }
 
 #[tokio::test]
+async fn in_root_cache_created_with_other_case_is_omitted_from_folder_zip() {
+    use serv::access::FileRule;
+
+    let s = spawn(|c| {
+        c.cache_dir = c.root.join("private-cache");
+        std::fs::create_dir(c.root.join("CaseProbe")).unwrap();
+        std::fs::create_dir(c.root.join("private")).unwrap();
+        c.auth = vec!["alice:pw-a".to_owned()];
+        c.file_access = vec![
+            FileRule::new("/", &[("anyone", "read")]),
+            FileRule::new("/private", &[("alice", "read")]),
+        ];
+    })
+    .await;
+    if !s.path("caseprobe").is_dir() {
+        eprintln!("skipping alternate-case cache test: the temp filesystem is case-sensitive");
+        return;
+    }
+    // Complete a request so the server has reserved the location before it exists.
+    assert_eq!(s.get("/__serv/api/list").await.status(), StatusCode::OK);
+    assert!(!s.path("private-cache").exists());
+    s.mkdir("PRIVATE-CACHE");
+    s.write("visible.txt", b"public");
+    s.write(
+        "private/photo.png",
+        &encoded(&rgb(50, 50), ImageFormat::Png),
+    );
+    assert_eq!(
+        s.get("/private/photo.png").await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let res = s
+        .client
+        .get(s.at("/__serv/thumb?path=/private/photo.png&size=128"))
+        .basic_auth("alice", Some("pw-a"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(!res.bytes().await.unwrap().is_empty());
+    assert_eq!(cached(&s.path("PRIVATE-CACHE")).len(), 1);
+
+    let res = s.get("/__serv/download?path=/&format=zip").await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let bytes = res.bytes().await.unwrap();
+    let zip = zip::ZipArchive::new(Cursor::new(bytes.to_vec())).unwrap();
+    let names: Vec<_> = zip.file_names().map(|n| n.unwrap().into_owned()).collect();
+    assert!(
+        names.iter().any(|n| n.ends_with("visible.txt")),
+        "{names:?}"
+    );
+    assert!(
+        names
+            .iter()
+            .all(|n| !n.to_ascii_lowercase().starts_with("private-cache/")),
+        "{names:?}"
+    );
+}
+
+#[tokio::test]
 async fn in_root_cache_is_omitted_from_propfind() {
     let s = in_root_cache().await;
     let res = s
