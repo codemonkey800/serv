@@ -6,11 +6,11 @@
 //! file itself are dropped.
 //! Each batch is published after a quiet period or a maximum wait. Each subscriber keeps only
 //! the paths it may read and receives a `css` event for CSS-only changes, or a full `reload`
-//! when any path is non-CSS or the batch overflowed. Upload temp files (`.serv-upload-*.part`)
-//! and paths with a name the [`NameFilter`] excludes are filtered before batching.
+//! when any readable path is non-CSS or the subscriber's batch overflowed. Upload temp files
+//! (`.serv-upload-*.part`) and paths excluded by the [`NameFilter`] are filtered before batching.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -18,6 +18,7 @@ use notify::event::ModifyKind;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::broadcast;
 
+use crate::access::ReadFilter;
 use crate::config::Config;
 use crate::names::NameFilter;
 use crate::prefix::PathPrefix;
@@ -29,8 +30,11 @@ pub const DEBOUNCE: Duration = Duration::from_millis(100);
 /// Maximum time to collect a batch after its first eligible path.
 const MAX_BATCH_WAIT: Duration = Duration::from_secs(1);
 
-/// Maximum number of eligible paths retained for one batch.
+/// Maximum number of readable paths in a subscriber's batch before it needs a full reload.
 const MAX_BATCH_PATHS: usize = 10_000;
+
+/// Number of published changes buffered for a subscriber.
+const SUBSCRIBER_BUFFER: usize = 64;
 
 /// The tag inserted into served HTML. The script URL carries the path prefix, and the script
 /// finds its event stream from that URL.
@@ -50,38 +54,69 @@ pub struct Change {
     pub path: String,
 }
 
-/// One published batch of changed paths, root-relative with `/` separators and no leading slash.
-/// An overflowed batch retains up to [`MAX_BATCH_PATHS`] paths for subscriber access checks.
-///
-/// When the watcher follows links, an event can arrive under a link (`pub/link/name`) for a
-/// change in the folder it points at (`private/name`). `reals` holds each path's real location,
-/// in the same order: `None` when it is outside the root. A subscriber needs to be able to
-/// read a path both as given and at its real location.
-#[derive(Debug, Clone)]
-pub struct Batch {
-    pub paths: Arc<[String]>,
-    pub reals: Arc<[Option<String>]>,
-    overflowed: bool,
+#[derive(Default)]
+struct Subscribers(Mutex<Vec<Subscriber>>);
+
+struct Subscriber {
+    filter: ReadFilter,
+    tx: broadcast::Sender<Change>,
+    count: usize,
+    change: Option<Change>,
 }
 
-impl Batch {
-    /// The paths `allow` accepts, as given and at their real location.
-    pub fn readable(&self, allow: impl Fn(&str) -> bool) -> Vec<String> {
-        self.paths
-            .iter()
-            .zip(self.reals.iter())
-            .filter(|(p, real)| allow(p) && real.as_deref().is_none_or(&allow))
-            .map(|(p, _)| p.clone())
-            .collect()
+impl Subscribers {
+    fn subscribe(&self, filter: ReadFilter) -> broadcast::Receiver<Change> {
+        let (tx, rx) = broadcast::channel(SUBSCRIBER_BUFFER);
+        let mut subscribers = self.0.lock().unwrap();
+        subscribers.retain(|s| s.tx.receiver_count() != 0);
+        subscribers.push(Subscriber {
+            filter,
+            tx,
+            count: 0,
+            change: None,
+        });
+        rx
     }
 
-    /// The event for paths this subscriber can read, with a full reload on overflow.
-    pub fn change_for(&self, readable_paths: &[String]) -> Option<Change> {
-        let mut change = change_for(readable_paths, |_| true)?;
-        if self.overflowed {
-            change.event = "reload";
+    /// Count paths after both access checks. Keep only the event and its representative path.
+    fn record(&self, path: &str, real: Option<&str>) {
+        let path_for_filter = format!("/{path}");
+        let real_for_filter = real.filter(|r| *r != path).map(|r| format!("/{r}"));
+        for subscriber in self.0.lock().unwrap().iter_mut() {
+            let allowed = subscriber.filter.uniform().unwrap_or_else(|| {
+                subscriber.filter.allows(&path_for_filter)
+                    && real_for_filter
+                        .as_deref()
+                        .is_none_or(|r| subscriber.filter.allows(r))
+            });
+            if !allowed {
+                continue;
+            }
+            let change = subscriber.change.get_or_insert_with(|| Change {
+                event: "css",
+                path: String::new(),
+            });
+            if subscriber.count == MAX_BATCH_PATHS {
+                change.event = "reload";
+                continue;
+            }
+            subscriber.count += 1;
+            if !is_css(path) {
+                change.event = "reload";
+            }
+            change.path.clear();
+            change.path.push_str(path);
         }
-        Some(change)
+    }
+
+    fn publish(&self) {
+        self.0.lock().unwrap().retain_mut(|subscriber| {
+            subscriber.count = 0;
+            match subscriber.change.take() {
+                Some(change) => subscriber.tx.send(change).is_ok(),
+                None => subscriber.tx.receiver_count() != 0,
+            }
+        });
     }
 }
 
@@ -91,7 +126,7 @@ pub struct Reload {
 }
 
 struct Inner {
-    tx: broadcast::Sender<Batch>,
+    subscribers: Arc<Subscribers>,
     /// Kept alive for the watch; dropping it stops the debounce thread too.
     _watcher: Option<RecommendedWatcher>,
 }
@@ -109,14 +144,14 @@ impl Reload {
         if !config.live_reload {
             return Reload { inner: None };
         }
-        let (tx, _) = broadcast::channel(64);
+        let subscribers = Arc::new(Subscribers::default());
         let root = std::fs::canonicalize(&config.root).unwrap_or_else(|_| config.root.clone());
         let watcher = match start_watcher(
             &root,
             &config.root,
             config.follow_external_symlinks,
             names,
-            tx.clone(),
+            subscribers.clone(),
         ) {
             Ok(w) => Some(w),
             Err(e) => {
@@ -126,7 +161,7 @@ impl Reload {
         };
         Reload {
             inner: Some(Inner {
-                tx,
+                subscribers,
                 _watcher: watcher,
             }),
         }
@@ -136,9 +171,9 @@ impl Reload {
         self.inner.is_some()
     }
 
-    /// A receiver for future changes, or `None` when live reload is off.
-    pub fn subscribe(&self) -> Option<broadcast::Receiver<Batch>> {
-        self.inner.as_ref().map(|i| i.tx.subscribe())
+    /// A receiver for readable changes recorded after subscribing, or `None` when disabled.
+    pub fn subscribe(&self, filter: ReadFilter) -> Option<broadcast::Receiver<Change>> {
+        self.inner.as_ref().map(|i| i.subscribers.subscribe(filter))
     }
 }
 
@@ -147,7 +182,7 @@ fn start_watcher(
     given: &Path,
     follow_external_symlinks: bool,
     names: Arc<NameFilter>,
-    tx: broadcast::Sender<Batch>,
+    subscribers: Arc<Subscribers>,
 ) -> notify::Result<RecommendedWatcher> {
     let (raw_tx, raw_rx) = mpsc::channel::<PathBuf>();
     let roots = vec![canon.to_path_buf(), given.to_path_buf()];
@@ -177,7 +212,7 @@ fn start_watcher(
     }
     std::thread::Builder::new()
         .name("serv-livereload".into())
-        .spawn(move || debounce_loop(raw_rx, &roots, &names, &tx))
+        .spawn(move || debounce_loop(raw_rx, &roots, &names, &subscribers))
         .map_err(|e| notify::Error::generic(&e.to_string()))?;
     Ok(watcher)
 }
@@ -203,17 +238,20 @@ fn debounce_loop(
     rx: mpsc::Receiver<PathBuf>,
     roots: &[PathBuf],
     names: &NameFilter,
-    tx: &broadcast::Sender<Batch>,
+    subscribers: &Subscribers,
 ) {
+    let record = |rel: &str, path: &Path| {
+        let real = roots.first().and_then(|root| real_rel(path, root));
+        subscribers.record(rel, real.as_deref());
+    };
     while let Ok(first) = rx.recv() {
         let Some(rel) = eligible_relative(&first, roots, names) else {
             continue;
         };
-        let mut batch = vec![(rel, first)];
-        let mut overflowed = false;
         let start = Instant::now();
         let deadline = start + MAX_BATCH_WAIT;
         let mut quiet_until = start + DEBOUNCE;
+        record(&rel, &first);
         while let Some(wait) = deadline
             .min(quiet_until)
             .checked_duration_since(Instant::now())
@@ -225,33 +263,10 @@ fn debounce_loop(
                 continue;
             };
             quiet_until = Instant::now() + DEBOUNCE;
-            if batch.len() < MAX_BATCH_PATHS {
-                batch.push((rel, path));
-            } else {
-                overflowed = true;
-            }
+            record(&rel, &path);
         }
-        publish(batch, roots, overflowed, tx);
+        subscribers.publish();
     }
-}
-
-/// Sends the batch's paths to every subscriber. No subscribers is fine.
-fn publish(
-    batch: Vec<(String, PathBuf)>,
-    roots: &[PathBuf],
-    overflowed: bool,
-    tx: &broadcast::Sender<Batch>,
-) {
-    let canon = roots.first().map(PathBuf::as_path);
-    let (paths, reals): (Vec<_>, Vec<_>) = batch
-        .into_iter()
-        .map(|(rel, abs)| (rel, canon.and_then(|c| real_rel(&abs, c))))
-        .unzip();
-    let _ = tx.send(Batch {
-        paths: paths.into(),
-        reals: reals.into(),
-        overflowed,
-    });
 }
 
 /// The real location of `abs` relative to the canonical root, with `/` separators. `abs` may
@@ -381,24 +396,43 @@ fn rfind_ci(hay: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::access::{Access, Caller, Grants, Ops, Rule};
+
+    fn anonymous_filter(rules: &[(&str, Ops)]) -> ReadFilter {
+        Access::from_rules(
+            rules
+                .iter()
+                .map(|(folder, ops)| Rule {
+                    folder: PathBuf::from(folder),
+                    grants: Grants::anyone(*ops),
+                })
+                .collect(),
+        )
+        .read_filter(&Caller::Anonymous)
+    }
 
     #[test]
     fn debounce_overflow_sends_one_full_reload() {
         let roots = [PathBuf::from("root")];
         let names = NameFilter::default();
         let (raw_tx, raw_rx) = mpsc::channel();
-        let (tx, mut rx) = broadcast::channel(2);
+        let subscribers = Subscribers::default();
+        let mut rx = subscribers.subscribe(ReadFilter::all());
+        let mut denied = subscribers.subscribe(anonymous_filter(&[("", Ops::NONE)]));
         for i in 0..10_001 {
             raw_tx.send(roots[0].join(format!("{i}.css"))).unwrap();
         }
         drop(raw_tx);
 
-        debounce_loop(raw_rx, &roots, &names, &tx);
+        debounce_loop(raw_rx, &roots, &names, &subscribers);
 
-        let batch = rx.try_recv().unwrap();
-        assert!(batch.paths.len() <= 10_000);
-        assert_eq!(batch.change_for(&batch.paths).unwrap().event, "reload");
-        assert!(batch.change_for(&batch.readable(|_| false)).is_none());
+        let change = rx.try_recv().unwrap();
+        assert_eq!(change.event, "reload");
+        assert_eq!(change.path, format!("{}.css", MAX_BATCH_PATHS - 1));
+        assert!(matches!(
+            denied.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
         assert!(matches!(
             rx.try_recv(),
             Err(broadcast::error::TryRecvError::Empty)
@@ -406,11 +440,49 @@ mod tests {
     }
 
     #[test]
+    fn private_changes_do_not_count_toward_public_overflow() {
+        let root = tempfile::tempdir().unwrap();
+        let roots = [root.path().canonicalize().unwrap()];
+        let names = NameFilter::default();
+        let public = "pub/site.css";
+        let expected = Some(Change {
+            event: "css",
+            path: public.to_owned(),
+        });
+
+        let changes = [true, false].map(|public_first| {
+            let (raw_tx, raw_rx) = mpsc::channel();
+            let subscribers = Subscribers::default();
+            let mut rx =
+                subscribers.subscribe(anonymous_filter(&[("", Ops::NONE), ("pub", Ops::READ)]));
+            let private = (0..=MAX_BATCH_PATHS).map(|i| format!("private/{i}.css"));
+            let mut paths: Vec<_> = private.collect();
+            let public_index = if public_first { 0 } else { paths.len() };
+            paths.insert(public_index, public.to_owned());
+            for path in paths {
+                raw_tx.send(roots[0].join(path)).unwrap();
+            }
+            drop(raw_tx);
+
+            debounce_loop(raw_rx, &roots, &names, &subscribers);
+
+            let change = rx.try_recv().ok();
+            assert!(matches!(
+                rx.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            ));
+            change
+        });
+        assert_eq!(changes, [expected.clone(), expected]);
+    }
+
+    #[test]
     fn ignored_paths_do_not_count_toward_the_batch_cap() {
         let roots = [PathBuf::from("root")];
         let names = NameFilter::new(false, &["hidden".parse().unwrap()]).unwrap();
         let (raw_tx, raw_rx) = mpsc::channel();
-        let (tx, mut rx) = broadcast::channel(2);
+        let subscribers = Subscribers::default();
+        let mut rx = subscribers.subscribe(ReadFilter::all());
         for i in 0..MAX_BATCH_PATHS {
             raw_tx.send(roots[0].join(format!("{i}.css"))).unwrap();
         }
@@ -419,18 +491,19 @@ mod tests {
         }
         drop(raw_tx);
 
-        debounce_loop(raw_rx, &roots, &names, &tx);
+        debounce_loop(raw_rx, &roots, &names, &subscribers);
 
-        let batch = rx.try_recv().unwrap();
-        assert_eq!(batch.paths.len(), MAX_BATCH_PATHS);
-        assert_eq!(batch.change_for(&batch.paths).unwrap().event, "css");
+        let change = rx.try_recv().unwrap();
+        assert_eq!(change.path, format!("{}.css", MAX_BATCH_PATHS - 1));
+        assert_eq!(change.event, "css");
     }
 
     #[tokio::test]
     async fn debounce_flushes_during_continuous_activity() {
         let roots = [PathBuf::from("root")];
         let (raw_tx, raw_rx) = mpsc::channel();
-        let (tx, mut rx) = broadcast::channel(2);
+        let subscribers = Subscribers::default();
+        let mut rx = subscribers.subscribe(ReadFilter::all());
         let path = roots[0].join("site.css");
         raw_tx.send(path.clone()).unwrap();
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
@@ -445,15 +518,15 @@ mod tests {
             }
         });
         let worker = std::thread::spawn(move || {
-            debounce_loop(raw_rx, &roots, &NameFilter::default(), &tx);
+            debounce_loop(raw_rx, &roots, &NameFilter::default(), &subscribers);
         });
 
         let result = tokio::time::timeout(Duration::from_millis(1500), rx.recv()).await;
         drop(stop_tx);
         producer.join().unwrap();
         worker.join().unwrap();
-        let batch = result.expect("flush while writes continue").unwrap();
-        assert_eq!(change_for(&batch.paths, |_| true).unwrap().event, "css");
+        let change = result.expect("flush while writes continue").unwrap();
+        assert_eq!(change.event, "css");
     }
 
     #[test]
