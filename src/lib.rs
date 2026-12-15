@@ -159,6 +159,8 @@ async fn serve_with_shutdown<L: Into<Listener>>(
     } else {
         None
     };
+    let limits = config.conn_limits;
+    let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(limits.max_connections));
     let state = AppState::new(config, local_addr)?;
     // Leftover partials of an earlier run go whatever the rules say; the periodic sweep, for
     // partials made while serv runs, only matters where some rule grants `upload`.
@@ -178,17 +180,16 @@ async fn serve_with_shutdown<L: Into<Listener>>(
         let app = app.clone();
         let tls = tls.clone();
         let signal = signal.clone();
+        let slots = slots.clone();
         async move {
             match listener {
                 Listener::Tcp(listener) => {
-                    if let Some(tls) = tls {
-                        server::serve_tls_with(listener, app, tls, signal).await
-                    } else {
-                        server::serve_plain(listener, app, signal).await
-                    }
+                    server::serve_tcp(listener, app, tls, limits, slots, signal).await
                 }
                 #[cfg(unix)]
-                Listener::Unix(socket) => socket.serve(app, signal).await,
+                Listener::Unix(socket) => {
+                    socket.serve_with_limits(app, limits, slots, signal).await
+                }
             }
         }
     });

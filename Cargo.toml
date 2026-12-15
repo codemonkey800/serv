@@ -41,7 +41,7 @@ http-body-util = "0.1.5"
 httpdate = "1.0.3"
 hyper = "1.13.0"
 hyper-rustls = "0.27.10"
-hyper-util = { version = "0.1.21", features = ["client-legacy", "http1", "http2", "tokio"] }
+hyper-util = { version = "0.1.21", features = ["client-legacy", "server-auto", "tokio"] }
 if-addrs = "0.15.0"
 ignore = "0.4.35"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff", "ico"] }

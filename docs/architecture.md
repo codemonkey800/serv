@@ -55,6 +55,14 @@ The heavier features keep work off the request path:
 - **Hashes** (`?hash`) are computed on a blocking thread that reads the file through one fixed 1 MiB buffer, so a large file never sits in memory. At most two files are hashed at once. Digests are cached in memory, keyed by path, size and modification time. A request whose client disconnects stops reading between chunks.
 - **Live reload** uses a file watcher feeding a debounce thread, which broadcasts one event per batch of changes over Server-Sent Events. The batch carries every path, and each subscriber is sent only the changes under folders it can read. For a single file the watcher is on its folder, and events for any other path are dropped before the debounce, so a busy sibling never delays a reload.
 
+## Connection limits
+
+Plain TCP, TLS and Unix listeners share a cap of 4,096 accepted connections, including connections still negotiating TLS. At capacity, serv pauses accepting so pending connections wait in the operating system's listener backlog.
+
+A TLS handshake and the first HTTP request's headers each have a 30-second deadline. Later HTTP/1 requests have 30 seconds once a socket read starts delivering their headers. A persistent connection can wait 60 seconds between requests. The idle clock starts after the handler and its streaming bodies finish, or after the last active stream finishes for HTTP/2. Active uploads, downloads and live-reload streams can run across these deadlines.
+
+HTTP/2 uses the first-request and idle deadlines at the connection level. Hyper's HTTP/1 header timer observes new socket reads, so partial pipelined headers already buffered by Hyper are bounded by the connection idle timeout until another read delivers header bytes.
+
 ## Project layout
 
 ```text

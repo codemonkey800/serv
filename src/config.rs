@@ -17,6 +17,7 @@ use crate::layers::log::LogFormat;
 use crate::names::{Excluded, NameFilter, Pattern};
 use crate::prefix::PathPrefix;
 use crate::safe_path::{Root, rule_folder};
+use crate::server::ConnLimits;
 use crate::sort::Sort;
 use crate::write::UploadMode;
 
@@ -52,6 +53,8 @@ pub struct Config {
     /// `None` walks 8080..=8100 for a free port. `Some(0)` is ephemeral.
     pub port: Option<u16>,
     pub address: Vec<BindAddr>,
+    /// Transport limits shared by all listeners.
+    pub conn_limits: ConnLimits,
     /// No address was given, so `address` is the default list. Only then is a failing
     /// IPv6 listener skipped instead of fatal.
     pub address_is_default: bool,
@@ -266,6 +269,7 @@ impl Config {
             port: cli.port,
             address,
             address_is_default,
+            conn_limits: ConnLimits::default(),
             show_dir: cli.show_dir,
             index: cli.index,
             gzip: cli.gzip,
@@ -338,6 +342,7 @@ impl Config {
             port: Some(0),
             address: vec![Ipv4Addr::LOCALHOST.into()],
             address_is_default: false,
+            conn_limits: ConnLimits::default(),
             show_dir: true,
             index: true,
             gzip: false,
