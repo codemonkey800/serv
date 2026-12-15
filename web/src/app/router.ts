@@ -19,9 +19,13 @@ function decodeSegment(s: string): string {
   }
 }
 
+function collapseSlashes(pathname: string): string {
+  return pathname.replace(/\/{2,}/g, '/');
+}
+
 /** Parses a pathname, search string and hash into the route signals' values. */
 export function parseLocation(pathname: string, search: string, hash: string): Route {
-  const path = pathname.split('/').map(decodeSegment).join('/') || '/';
+  const path = collapseSlashes(pathname).split('/').map(decodeSegment).join('/') || '/';
   const params = new URLSearchParams(search);
   return {
     path,
@@ -32,7 +36,14 @@ export function parseLocation(pathname: string, search: string, hash: string): R
   };
 }
 
-const read = (): Route => parseLocation(stripPrefix(location.pathname), location.search, location.hash);
+function read(): Route {
+  const { pathname, search, hash } = location;
+  const collapsed = collapseSlashes(pathname);
+  if (collapsed !== pathname) {
+    history.replaceState(history.state, '', collapsed + search + hash);
+  }
+  return parseLocation(stripPrefix(collapsed), search, hash);
+}
 
 const initial = read();
 const [path, setPath] = createSignal(initial.path);

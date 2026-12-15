@@ -28,6 +28,14 @@ describe('parseLocation', () => {
     expect(parseLocation('/a/', '?browse', '').mode).toBe('browse');
   });
 
+  it.each([
+    ['//up/pic.gif', '/up/pic.gif'],
+    ['/a//b/', '/a/b/'],
+    ['/', '/'],
+  ])('parses %s as %s', (pathname, expected) => {
+    expect(parseLocation(pathname, '', '').path).toBe(expected);
+  });
+
   it('decodes unicode and keeps a malformed escape literal', () => {
     expect(parseLocation('/caf%C3%A9/%E6%97%A5%E6%9C%AC.txt', '', '').path).toBe('/café/日本.txt');
     expect(parseLocation('/100%/x', '', '').path).toBe('/100%/x');
@@ -101,6 +109,21 @@ describe('navigation', () => {
     flush();
     expect(path()).toBe('/two/');
     expect(mode()).toBe('view');
+  });
+
+  it('replaces a repeated-slash pathname and preserves the rest of the history entry', () => {
+    const state = { index: 1 };
+    history.pushState(state, '', `${location.origin}//up//pic.gif?view&entry=a//b#c//d`);
+    const len = history.length;
+    window.dispatchEvent(new PopStateEvent('popstate'));
+    flush();
+
+    expect(location.pathname).toBe('/up/pic.gif');
+    expect(location.search).toBe('?view&entry=a//b');
+    expect(location.hash).toBe('#c//d');
+    expect(history.state).toEqual(state);
+    expect(history.length).toBe(len);
+    expect(rawUrl(path())).toBe('/up/pic.gif');
   });
 
   function click(a: HTMLAnchorElement, init: MouseEventInit = {}) {
