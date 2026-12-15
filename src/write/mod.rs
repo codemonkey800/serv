@@ -1155,6 +1155,7 @@ fn check_numbered_name(name: &str, n: u32) -> WriteResult<String> {
 }
 
 /// Renames `from` to `to` unless `to` exists. `Ok(false)` means the name is taken.
+#[cfg(not(windows))]
 fn rename_no_replace(from: &Path, to: &Path) -> io::Result<bool> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     match rename_no_replace_platform(from, to) {
@@ -1169,8 +1170,7 @@ fn rename_no_replace(from: &Path, to: &Path) -> io::Result<bool> {
     }
 
     // The upload placement fallback applies to regular files. Keep check-then-rename
-    // for other entry types, and for all entries on Windows.
-    #[cfg(not(windows))]
+    // for other entry types on filesystems without native support.
     if fs::symlink_metadata(from)?.is_file() {
         return place_no_replace(from, to);
     }
@@ -1178,6 +1178,46 @@ fn rename_no_replace(from: &Path, to: &Path) -> io::Result<bool> {
         Ok(_) => Ok(false),
         Err(e) if e.kind() == io::ErrorKind::NotFound => fs::rename(from, to).map(|()| true),
         Err(e) => Err(e),
+    }
+}
+
+/// Renames `from` to `to` unless `to` exists. `Ok(false)` means the name is taken.
+#[cfg(windows)]
+fn rename_no_replace(from: &Path, to: &Path) -> io::Result<bool> {
+    match rename_no_replace_platform(from, to) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(windows)]
+fn rename_no_replace_platform(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+    }
+
+    let wide_path = |path: &Path| -> io::Result<Vec<u16>> {
+        // The write paths are built from canonical parent directories, which already
+        // carry the extended-length prefix on Windows.
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"));
+        }
+        wide.push(0);
+        Ok(wide)
+    };
+    let from = wide_path(from)?;
+    let to = wide_path(to)?;
+    // SAFETY: Both buffers are NUL-terminated and live throughout the call.
+    // Zero flags forbid both destination replacement and a cross-volume copy.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
     }
 }
 
@@ -1562,6 +1602,26 @@ mod tests {
         let p = dir.join(".serv-upload-test.part");
         fs::write(&p, body).unwrap();
         p
+    }
+
+    #[test]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    fn rename_placement_preserves_a_late_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = fs::canonicalize(dir.path()).unwrap();
+        let from = parent.join("from");
+        let to = parent.join("to");
+        fs::write(&from, "source").unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&to).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        fs::write(&to, "destination").unwrap();
+
+        let result = rename_no_replace_platform(&from, &to);
+        assert_eq!(fs::read_to_string(&to).unwrap(), "destination");
+        assert_eq!(fs::read_to_string(&from).unwrap(), "source");
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
     }
 
     #[test]
