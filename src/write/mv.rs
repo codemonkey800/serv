@@ -637,6 +637,67 @@ mod tests {
         assert_eq!(read(tmp.path(), "SOURCE"), "original");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn case_only_rename_works_with_another_hard_link() {
+        let (tmp, ctx) = setup();
+        write(tmp.path(), "source", "original");
+        mkdir(tmp.path(), "other");
+        fs::hard_link(tmp.path().join("source"), tmp.path().join("other/link")).unwrap();
+
+        let (src, _) = move_source(&ctx, "/source").unwrap();
+        let found = fs::symlink_metadata(tmp.path().join("Source")).unwrap_or_else(|err| {
+            assert_eq!(err.kind(), io::ErrorKind::NotFound);
+            // On a case-sensitive test volume, supply the metadata an alias lookup would return.
+            fs::symlink_metadata(&src.path).unwrap()
+        });
+        assert!(is_the_source(&src, "Source", &found));
+
+        let entry = super::super::rename(&ctx, "/source", "Source").unwrap();
+        assert_eq!(entry.name, "Source");
+        let (entry, replaced) = move_to(&ctx, "/Source", "/", Some("SOURCE"), false).unwrap();
+        assert_eq!(entry.name, "SOURCE");
+        assert!(!replaced);
+        assert!(
+            fs::read_dir(tmp.path())
+                .unwrap()
+                .any(|entry| { entry.unwrap().file_name() == "SOURCE" })
+        );
+        let renamed = fs::symlink_metadata(tmp.path().join("SOURCE")).unwrap();
+        let link = fs::symlink_metadata(tmp.path().join("other/link")).unwrap();
+        assert_eq!(
+            super::super::file_id(&renamed),
+            super::super::file_id(&link)
+        );
+        assert_eq!(read(tmp.path(), "other/link"), "original");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn case_variant_that_is_a_separate_hard_link_conflicts() {
+        let (tmp, ctx) = setup();
+        write(tmp.path(), "source", "original");
+        let target = tmp.path().join("Source");
+        // Only a case-sensitive volume can store both spellings as separate entries.
+        if target.exists() {
+            return;
+        }
+        fs::hard_link(tmp.path().join("source"), &target).unwrap();
+
+        let renamed = super::super::rename(&ctx, "/source", "Source");
+        assert!(
+            matches!(renamed, Err(WriteError::Conflict(_))),
+            "{renamed:?}"
+        );
+        let moved = move_to(&ctx, "/source", "/", Some("Source"), false);
+        assert!(
+            matches!(moved, Err(WriteError::Conflict(CLASH))),
+            "{moved:?}"
+        );
+        assert_eq!(read(tmp.path(), "source"), "original");
+        assert_eq!(read(tmp.path(), "Source"), "original");
+    }
+
     #[test]
     #[cfg(unix)]
     fn rename_refuses_a_separately_named_hard_link() {

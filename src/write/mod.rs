@@ -638,11 +638,12 @@ fn same_file(_a: &fs::Metadata, _b: &fs::Metadata) -> bool {
 fn is_the_source(src: &Existing, name: &str, found: &fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
 
-    // An inode can identify multiple directory entries when a non-directory has hard links.
-    // Refuse the alias exception when either lookup observed multiple links.
+    // With multiple hard links, confirm the destination spelling has no entry of its own.
     src.name != name
         && same_file(&src.lmeta, found)
-        && (src.lmeta.is_dir() || (src.lmeta.nlink() == 1 && found.nlink() == 1))
+        && (src.lmeta.is_dir()
+            || (src.lmeta.nlink() == 1 && found.nlink() == 1)
+            || has_case_alias(&src.parent.fs_path, &src.name, name))
 }
 
 #[cfg(not(unix))]
@@ -650,9 +651,8 @@ fn is_the_source(src: &Existing, name: &str, _found: &fs::Metadata) -> bool {
     has_case_alias(&src.parent.fs_path, &src.name, name)
 }
 
-/// Where file identity is unavailable, check that a successful lookup uses a case variant of
-/// the listed source name and that the destination spelling has no entry of its own.
-#[cfg(any(not(unix), test))]
+/// Check that a successful destination lookup uses a case variant of the listed source name
+/// and that the destination spelling has no entry of its own.
 fn has_case_alias(dir: &Path, src_name: &str, name: &str) -> bool {
     if src_name.to_lowercase() != name.to_lowercase() {
         return false;
