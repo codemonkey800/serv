@@ -1,3 +1,5 @@
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -1140,4 +1142,38 @@ fn sandboxed_looks_at_the_closest_rule() {
     assert!(a.sandboxed(Path::new("drop")));
     assert!(a.sandboxed(Path::new("drop/d.txt")));
     assert!(!a.sandboxed(Path::new("dropbox")));
+}
+
+#[tokio::test]
+async fn failed_sign_ins_throttle_credentials_at_an_open_gate() {
+    use reqwest::{StatusCode, header};
+
+    let srv = common::spawn(|c| {
+        c.auth = vec!["alice:pw1".into()];
+        c.anonymous = true;
+    })
+    .await;
+    srv.write("a.txt", b"a");
+
+    let request = |password| {
+        srv.client
+            .get(srv.at("/a.txt"))
+            .basic_auth("alice", Some(password))
+    };
+    for attempt in 1..=10 {
+        let res = request("wrong").send().await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "attempt {attempt}");
+    }
+    for password in ["wrong", "pw1"] {
+        let res = request(password).send().await.unwrap();
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(res.headers()[header::RETRY_AFTER], "1");
+        let body: serde_json::Value = res.json().await.unwrap();
+        assert_eq!(body["error"], "too_many_attempts");
+        assert!(body["message"].is_string());
+    }
+
+    let res = srv.get("/a.txt").await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.text().await.unwrap(), "a");
 }

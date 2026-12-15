@@ -21,7 +21,8 @@
 //! extensions (and in the response's). With no users defined it ignores `Authorization` and
 //! every caller is anonymous. With users defined, a request with a good login is that user
 //! and its `Authorization` header is removed before it goes inward, so serv's credentials
-//! never reach a `-P` proxy upstream. A request with a bad login is a 401, never anonymous.
+//! never reach a `-P` proxy upstream. A bad login is a 401 and counts toward a lockout. During a lockout,
+//! the gate returns 429 for requests with credentials before verifying them.
 //! A request with no login passes as anonymous only when some access rule grants `anyone`
 //! something, and each route then checks its own path; otherwise it is a 401. The one
 //! exception is `/__serv/health`, matched by exact path: it is answered without credentials
@@ -36,10 +37,12 @@
 
 pub mod headers;
 pub mod log;
+mod throttle;
 
 pub use log::{format_local, format_utc, log_line};
 
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use axum::Router;
 use axum::extract::Request;
@@ -56,6 +59,8 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use crate::access::{Caller, Users};
 use crate::api::authz::{self, Asker};
 use crate::state::AppState;
+
+use throttle::Throttle;
 
 /// Where the auth layer reports the signed-in [`Caller`] to the log layer outside it.
 ///
@@ -150,10 +155,12 @@ pub fn apply(router: Router, s: &AppState) -> Router {
     // `Authorization`: `-P` proxy setups send their own bearer tokens upstream. The health
     // check is answered without a login, for its exact path only. See [`gate`].
     let users = s.users.clone();
+    let throttle = Arc::new(Throttle::new());
     let access = s.access.clone();
     let webdav = config.webdav;
     router = router.layer(middleware::from_fn(move |mut req: Request, next: Next| {
         let users = users.clone();
+        let throttle = throttle.clone();
         let access = access.clone();
         async move {
             // WebDAV clients don't send credentials unasked, so under `/dav` an anonymous
@@ -165,7 +172,7 @@ pub fn apply(router: Router, s: &AppState) -> Router {
             {
                 return authz::unauthorized(true);
             }
-            let caller = match gate(&users, access.open_to_anyone(), &req) {
+            let caller = match gate(&users, &throttle, access.open_to_anyone(), &req) {
                 Ok(caller) => caller,
                 Err(res) => return res,
             };
@@ -302,6 +309,7 @@ fn sign_in(users: &Users, headers: &HeaderMap) -> Option<Caller> {
 /// | --- | --- |
 /// | `/__serv/health` | Anonymous, whatever it carries. |
 /// | No user defined | Anonymous. `Authorization` is ignored. |
+/// | `Authorization` present and client locked out | 429 with `Retry-After`. |
 /// | `Authorization` valid | That user. |
 /// | `Authorization` present and not valid | 401 with the challenge. Never anonymous. |
 /// | No `Authorization`, and no rule grants `anyone` anything | 401. |
@@ -309,12 +317,36 @@ fn sign_in(users: &Users, headers: &HeaderMap) -> Option<Caller> {
 ///
 /// A 401 carries the challenge unless the request is the UI's own or a sub-resource's (see
 /// [`Asker`]), except for `GET /__serv?login`, which exists to start one.
-fn gate(users: &Users, open_to_anyone: bool, req: &Request) -> Result<Caller, Response> {
+fn gate(
+    users: &Users,
+    throttle: &Throttle,
+    open_to_anyone: bool,
+    req: &Request,
+) -> Result<Caller, Response> {
     if users.is_empty() || req.uri().path() == crate::api::health::PATH {
         return Ok(Caller::Anonymous);
     }
     if req.headers().contains_key(header::AUTHORIZATION) {
-        return sign_in(users, req.headers()).ok_or_else(|| refused(req));
+        let key = Throttle::key_of(req);
+        let _attempt = throttle.lock_client(&key);
+        if let Err(remaining) = throttle.check(&key, Instant::now()) {
+            let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
+            let mut res = crate::api::error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_attempts",
+                "Too many failed sign-ins. Try again after the lockout.",
+            );
+            res.headers_mut()
+                .insert(header::RETRY_AFTER, header::HeaderValue::from(seconds));
+            return Err(res);
+        }
+
+        if let Some(caller) = sign_in(users, req.headers()) {
+            throttle.succeeded(&key);
+            return Ok(caller);
+        }
+        throttle.failed(&key, Instant::now());
+        return Err(refused(req));
     }
     if open_to_anyone {
         Ok(Caller::Anonymous)

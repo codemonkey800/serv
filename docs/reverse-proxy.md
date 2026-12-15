@@ -2,6 +2,8 @@
 
 serv isn't hardened for the public internet. To expose it, put it behind a reverse proxy that terminates TLS, and turn on [logins](auth.md). Running serv in Docker? The Docker guide has [Compose examples for Traefik and Caddy](docker.md#behind-a-reverse-proxy), at the root of a host and under `/files`.
 
+Clients reaching serv from the same proxy address share its [failed sign-in limit](auth.md#failed-sign-in-limits). All clients connecting over a Unix socket share one limit too. The sign-in gate uses the connection address and ignores `X-Forwarded-For`. Configure per-client rate limiting at the proxy.
+
 ## Serving under a subpath
 
 `--path-prefix` lets serv live at a subpath, such as `https://example.com/files/`. Bind serv to loopback and let the proxy handle TLS:

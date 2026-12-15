@@ -5,6 +5,7 @@ serv uses HTTP basic auth. This page covers how to add logins, how to keep passw
 ## Contents
 
 - [Logins](#logins)
+- [Failed sign-in limits](#failed-sign-in-limits)
 - [Where logins come from](#where-logins-come-from)
 - [Hashed passwords](#hashed-passwords)
 - [Usernames](#usernames)
@@ -19,7 +20,7 @@ serv uses HTTP basic auth. This page covers how to add logins, how to keep passw
 
 ## Logins
 
-Basic auth protects every route, including the API and WebDAV, except the [health check](configuration.md#health-check). With [`--anonymous`](#permissions) or an `[[access]]` rule that gives `anyone` something, visitors who aren't signed in can reach what the rules allow, and a wrong password is still a 401. Add one login per person:
+Basic auth protects every route, including the API and WebDAV, except the [health check](configuration.md#health-check). With [`--anonymous`](#permissions) or an `[[access]]` rule that gives `anyone` something, visitors who aren't signed in can reach what the rules allow. Requests with invalid credentials are subject to the [failed sign-in limits](#failed-sign-in-limits). Add one login per person:
 
 ```sh
 serv --auth alice:pw1 --auth bob:pw2 ~/share
@@ -45,6 +46,12 @@ bob:sha256:<hex>
 ```
 
 By default every user can do what any other can, and a write switch limited to a folder with `--allow-upload=DIR` holds for every user. To give people different rights, see [Permissions](#permissions).
+
+## Failed sign-in limits
+
+The first ten failed sign-ins from a client address return 401. The tenth starts a one-second lockout. Each further failed sign-in after a lockout doubles the delay, up to five minutes. During a lockout, requests carrying an `Authorization` header get a JSON 429 with error code `too_many_attempts` and a `Retry-After` header in whole seconds. serv skips credential verification for those requests, and they leave the deadline unchanged. A successful sign-in clears the failure history, which also expires 15 minutes after the last failure. Requests without credentials can still use the routes open to anonymous callers.
+
+serv uses the connection's IPv4 address or IPv6 /64 prefix and ignores `X-Forwarded-For` for this limit. Behind a reverse proxy, clients connecting through the same proxy address share a limit. A Unix socket has a single shared limit for all clients. Configure per-client rate limiting at the proxy.
 
 ## Where logins come from
 

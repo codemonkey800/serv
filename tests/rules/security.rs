@@ -580,7 +580,6 @@ async fn a_link_out_of_the_root_follows_the_rule_of_the_folder_holding_it() {
 
 #[tokio::test]
 async fn wrong_credentials_are_401_on_every_route_never_anonymous_access() {
-    let srv = tree(|_| {}).await;
     let mut probes = file_probes(
         "pub/p.txt",
         "pub/pic.png",
@@ -599,12 +598,17 @@ async fn wrong_credentials_are_401_on_every_route_never_anonymous_access() {
         Some(("mallory", "pw-a")),
         Some(("", "")),
     ] {
-        for p in &probes {
-            let res = send(&srv, p, who).await;
-            assert_eq!(res.status(), 401, "{} as {who:?}", p.name);
+        // Keep this route coverage within each server's sign-in failure allowance.
+        for batch in probes.chunks(10) {
+            let srv = tree(|_| {}).await;
+            for p in batch {
+                let res = send(&srv, p, who).await;
+                assert_eq!(res.status(), 401, "{} as {who:?}", p.name);
+            }
         }
     }
     // Without a name, the same public file is open.
+    let srv = tree(|_| {}).await;
     assert_eq!(send(&srv, &probes[0], None).await.status(), 200);
 }
 
