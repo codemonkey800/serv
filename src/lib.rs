@@ -162,6 +162,9 @@ async fn serve_with_shutdown<L: Into<Listener>>(
     let limits = config.conn_limits;
     let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(limits.max_connections));
     let state = AppState::new(config, local_addr)?;
+    if let Some(warning) = banner::plain_http_auth_warning(&state.config) {
+        tracing::warn!("{warning}");
+    }
     // Leftover partials of an earlier run go whatever the rules say; the periodic sweep, for
     // partials made while serv runs, only matters where some rule grants `upload`.
     let sweeper = state.root.file.is_none().then(|| {

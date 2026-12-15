@@ -79,6 +79,7 @@ Anywhere a password is accepted, you can give its Argon2id PHC string instead. A
 - **Scripting it.** When stdin is not a terminal, serv reads it to its end instead. Nothing is hidden then, and the input is one line (one trailing newline is allowed). An empty password, a second line or input that isn't UTF-8 is an error. So is a control character, such as a tab, in either mode.
 - **Quoting.** In shells and environment files that expand variables, single-quote the value or use the parser’s literal quoting syntax to preserve every `$`. For example, a shell assignment is `export SERV_AUTH='alice:$argon2id$v=19$m=19456,t=2,p=1$<salt>$<hash>'`. In a serv auth file, put the PHC string directly after the username and colon.
 - **Hash prefixes are reserved.** A password starting with `$argon2`, `sha256:` or `sha512:` must be a valid hash or serv refuses to start. Argon2id hashes must use version 19 and specify memory, time and parallelism costs within the supported limits. If your password starts with a hash prefix, store its hash.
+- **Combined Argon2id cost is limited.** Each distinct profile (memory `m`, passes `t`, parallelism `p` and hash output length) counts once, regardless of how many users share it. serv adds up memory in KiB times passes across those profiles and refuses to start if the sum exceeds 524,288 KiB-passes (512 MiB-passes). The default `--hash-password` profile (`m=19456,t=2`) uses 38,912 KiB-passes, a small share of the limit. If you import hashes made with mixed settings, re-hash the passwords using one profile.
 
 ## Usernames
 
@@ -181,7 +182,7 @@ A name that is taken answers 409, so a visitor can learn that a name exists. Wit
 
 - **A password given as a flag is visible in the process list.** `--auth` and `--password` show up in `ps` for anyone on the machine. Prefer `SERV_AUTH`, `SERV_PASSWORD` or `--auth-file` where you can, or give a [hash](#hashed-passwords) instead of the password.
 - **Use a long random password with Argon2id.** Anyone who obtains a stored hash can try password guesses offline.
-- **Basic auth over plain HTTP is clear text.** The password travels unencrypted with every request, which matters most when you mount WebDAV over a network you don't trust. Use `--tls` or a [TLS reverse proxy](reverse-proxy.md) there.
+- **Basic auth over plain HTTP is clear text.** The password travels unencrypted with every authenticated request. When users are configured and serv listens on a non-loopback TCP address without TLS, it logs a startup warning and includes it in the banner. This includes wildcard addresses such as `0.0.0.0` and `::`. Loopback-only and Unix-socket-only servers do not warn. You can use `--tls` or put a [TLS-terminating reverse proxy](reverse-proxy.md) in front of serv and keep the connection from the proxy to serv private.
 - **Treat a config file with passwords as a secret.** See [Config file](configuration.md#config-file).
 
 ## Upgrading
