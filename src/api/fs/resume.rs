@@ -24,7 +24,7 @@ use super::{
     on_conflict_param, preconditions, put_response, raw_params, raw_path, upload_response,
     write_error,
 };
-use crate::access::Op;
+use crate::access::{Caller, Op};
 use crate::api::authz::Asker;
 use crate::safe_path;
 use crate::state::AppState;
@@ -34,6 +34,8 @@ use crate::write::{self, OnConflict, Placed};
 const UPLOAD_OFFSET: HeaderName = HeaderName::from_static("upload-offset");
 const UPLOAD_LENGTH: &str = "upload-length";
 const UPLOAD_TOKEN: &str = "upload-token";
+/// Minimum length of an anonymous resumable upload's token.
+const MIN_ANONYMOUS_TOKEN_LENGTH: usize = 16;
 
 /// `PATCH /__serv/api/fs/upload?path=<dir>&name=<name>&onConflict=...`.
 pub async fn patch(State(s): State<AppState>, req: Request) -> Response {
@@ -162,9 +164,17 @@ fn number(headers: &HeaderMap, name: &str) -> Result<u64, Response> {
         .map_err(|_| bad_request(&format!("{name} is too large")))
 }
 
-/// The optional `Upload-Token`, checked.
-fn token(headers: &HeaderMap) -> Result<Option<String>, Response> {
-    match single(headers, UPLOAD_TOKEN)? {
+/// Checks the `Upload-Token`, which anonymous callers must supply.
+fn token(asker: &Asker, headers: &HeaderMap) -> Result<Option<String>, Response> {
+    let token = single(headers, UPLOAD_TOKEN)?;
+    if asker.caller == Caller::Anonymous
+        && token.is_none_or(|t| t.len() < MIN_ANONYMOUS_TOKEN_LENGTH)
+    {
+        return Err(bad_request(&format!(
+            "anonymous resumable uploads need an Upload-Token of at least {MIN_ANONYMOUS_TOKEN_LENGTH} characters"
+        )));
+    }
+    match token {
         None => Ok(None),
         Some(t) if partial::valid_token(t) => Ok(Some(t.to_string())),
         Some(_) => Err(bad_request("Upload-Token is not valid")),
@@ -253,7 +263,7 @@ pub(super) async fn patch_with(
         Ok(n) => n,
         Err(r) => return r,
     };
-    let token = match token(headers) {
+    let token = match token(asker, headers) {
         Ok(t) => t,
         Err(r) => return r,
     };
@@ -386,7 +396,7 @@ pub(super) async fn head_with(
     name: String,
     headers: &HeaderMap,
 ) -> Response {
-    let token = match token(headers) {
+    let token = match token(asker, headers) {
         Ok(t) => t,
         Err(r) => return r,
     };
@@ -417,7 +427,7 @@ pub(super) async fn delete_with(
     name: String,
     headers: &HeaderMap,
 ) -> Response {
-    let token = match token(headers) {
+    let token = match token(asker, headers) {
         Ok(t) => t,
         Err(r) => return r,
     };

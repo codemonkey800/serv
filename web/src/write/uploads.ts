@@ -6,7 +6,7 @@ import { encodePath, servUrl } from '../api/client';
 import type { Entry, OnConflict } from '../api/types';
 import { formatSize } from '../lib/format';
 import type { PickedFile } from './drop';
-import { resumableSender, xhrWire } from './resumable';
+import { newUploadToken, resumableSender, xhrWire } from './resumable';
 
 export type UploadStatus = 'waiting' | 'uploading' | 'done' | 'failed' | 'canceled' | 'skipped' | 'conflict';
 export type Resolution = 'overwrite' | 'skip' | 'keep';
@@ -61,13 +61,6 @@ export type Sender = (
   /** `true` while the sender waits to retry or resumes, `false` once bytes flow again. */
   onState?: (resuming: boolean) => void,
 ) => Transfer;
-
-/** A random token that fits the server's `[A-Za-z0-9._-]{1,64}`, also where `crypto.randomUUID` is missing (plain http). */
-function newToken(): string {
-  const c = globalThis.crypto;
-  if (typeof c?.randomUUID === 'function') return c.randomUUID();
-  return Array.from({ length: 4 }, () => Math.random().toString(36).slice(2, 10).padEnd(8, '0')).join('');
-}
 
 /** The upload URL from docs/api.md: the folder is a path, the name a fully encoded value. */
 export function uploadUrl(dir: string, name: string, onConflict: OnConflict): string {
@@ -215,7 +208,7 @@ export class UploadQueue {
       status: 'waiting',
       onConflict,
       startedAt: 0,
-      token: newToken(),
+      token: newUploadToken(),
       attempts: 0,
       resuming: false,
     }));

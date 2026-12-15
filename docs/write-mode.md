@@ -32,6 +32,10 @@ To allow only some of what `--write` does, use `--allow-upload`, `--allow-mkdir`
 serv -a 127.0.0.1 --allow-upload ~/inbox
 ```
 
+Anonymous resumable uploads require an `Upload-Token` of at least 16 characters on every
+`PATCH`, `HEAD` and `DELETE`. The browser generates a random token for each upload and
+keeps it for retries. See the [resumable upload API](api.md#resumable-uploads) for the allowed characters.
+
 The browser hides the actions that aren't allowed, and the server refuses them with 403. Some actions need two switches:
 
 | Action | Needs |

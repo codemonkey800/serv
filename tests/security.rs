@@ -3364,7 +3364,10 @@ async fn resumable_uploads_keep_every_write_guard() {
         &anon,
         "PATCH",
         target,
-        &format!("{WRITE_HDR}{}", up_hdrs(0, 10)),
+        &format!(
+            "{WRITE_HDR}{}Upload-Token: aBcDeF0123456789AbCdEf01\r\n",
+            up_hdrs(0, 10)
+        ),
         b"hello",
     )
     .await;
@@ -3821,16 +3824,17 @@ async fn the_sweeper_removes_only_regular_partials_inside_the_root() {
     let before = snapshot_outside(&fx.outer);
 
     // A partial the server knows about, swapped for a link to a file outside before it expires.
+    let token = "aBcDeF0123456789AbCdEf01";
     let res = raw(
         &fx,
         "PATCH",
         "/__serv/api/fs/upload?path=/&name=swap.bin",
-        &format!("{WRITE_HDR}{}", up_hdrs(0, 10)),
+        &format!("{WRITE_HDR}{}Upload-Token: {token}\r\n", up_hdrs(0, 10)),
         b"abc",
     )
     .await;
     assert_eq!(res.status, 204, "{}", res.head);
-    let swapped = fx.root.join(part_of(None, "swap.bin", None));
+    let swapped = fx.root.join(part_of(None, "swap.bin", Some(token)));
     std::fs::remove_file(&swapped).ok();
     symlink(&fx.outer.join("outside/victim.txt"), &swapped);
 

@@ -235,19 +235,26 @@ async fn a_server_without_a_login_leaves_head_as_the_files() {
 
 #[tokio::test]
 async fn an_anonymous_patch_or_head_is_401() {
-    let t = server(|_| {}).await;
-    let r = t
-        .client
-        .request(Method::PATCH, t.at("/a.txt"))
-        .header("Upload-Offset", "0")
-        .header("Upload-Length", "1")
-        .body("x")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
-    let r = t.client.head(t.at("/a.txt?upload")).send().await.unwrap();
-    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    let t = server(|c| c.anonymous = true).await;
+    for token in [None, Some("0123456789"), Some("aBcDeF0123456789AbCdEf01")] {
+        let request = |method, path| {
+            let r = t.client.request(method, t.at(path));
+            match token {
+                Some(token) => r.header("Upload-Token", token),
+                None => r,
+            }
+        };
+        let r = request(Method::PATCH, "/a.txt")
+            .header("Upload-Offset", "0")
+            .header("Upload-Length", "1")
+            .body("x")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "PATCH with {token:?}");
+        let r = request(Method::HEAD, "/a.txt?upload").send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "HEAD with {token:?}");
+    }
     assert!(!t.path("a.txt").exists());
     assert!(part_files(t.root_path()).is_empty());
 }

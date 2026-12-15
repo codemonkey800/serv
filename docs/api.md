@@ -647,12 +647,12 @@ Numbers are plain decimal bytes. A header is sent once: a repeated one is a 400.
 | ------ | -- | ------- |
 | `Upload-Offset: <n>` | `PATCH`, required. Also a response header (see below) | Position in the file of the first byte of this body. |
 | `Upload-Length: <n>` | `PATCH`, required | The size of the whole file. The upload is complete when the server holds this many bytes. serv keeps no other metadata about the upload. |
-| `Upload-Token: <token>` | `PATCH`, `HEAD`, `DELETE`, optional | `[A-Za-z0-9._-]{1,64}`, anything else is a 400. It names one upload among several of the same file by the same caller. |
+| `Upload-Token: <token>` | `PATCH`, `HEAD`, `DELETE`. Required for anonymous callers, optional for signed-in callers. | It identifies a resumable upload. Anonymous callers must send 16–64 characters from `[A-Za-z0-9._-]`. Signed-in callers can send 1–64 characters from the same set. |
 
 The partial belongs to the caller (anonymous, or one user), the folder, the final name and the token.
-Two users never share a partial. Without a token, one caller has one partial per name, so a second
-tab, or yesterday's abandoned upload of the same name, would be spliced onto it: send a random token
-for each upload (the web UI does), or leave it out only when one upload at a time is certain. A script that resumes by itself should derive the token from the file, for example its size and modification time (`stat -c %s-%Y big.iso`), so a changed file never continues the old bytes.
+Generate a cryptographically random token for each new upload and reuse it on every request for
+that upload, as the web UI does. Keep the token private, since anonymous callers use it to identify
+their upload. A signed-in caller who omits the token has one tokenless partial per folder and name.
 
 ##### `PATCH` answers
 
@@ -665,6 +665,7 @@ for each upload (the web UI does), or leave it out only when one upload at a tim
 | `Upload-Offset` is not what the server holds | 409 `conflict` | `Upload-Offset: <held>` | `the upload is at byte <held>`. Answered before the body is read, or when another request moved the offset while this body arrived. A nonzero offset into a folder that doesn't exist yet is this 409 with `Upload-Offset: 0`, and creates no folder |
 | The name is taken, the folder has the name, or there are too many copies | 409 `conflict` | no `Upload-Offset` | As `upload`. Answered before the body is read, and again at completion when the name was taken meanwhile. The partial stays |
 | A precondition fails | 412 `conflict` | | As `upload`. Checked on every `PATCH` and again at completion |
+| Anonymous caller sends no `Upload-Token` or one shorter than 16 characters | 400 `bad_request` | | `anonymous resumable uploads need an Upload-Token of at least 16 characters`. Also applies to resumable `HEAD` and `DELETE`. |
 | `Upload-Offset` or `Upload-Length` missing, repeated or not a number (a sign or any other non-digit counts), a bad `Upload-Token`, `Upload-Offset` past `Upload-Length`, a body longer than `Upload-Length` allows, or a `Content-Range` | 400 `bad_request` | | A `Content-Length` that is too long is refused before the body is read. Without one, the first byte past `Upload-Length` is refused and never written |
 | `Upload-Length` over `--max-upload` | 413 `too_large` | | Before the body is read. It is the whole file's size that counts, not this body's |
 | Guards, permissions, the path, a reserved or hidden name | 401, 403 or 404 | | As `upload` and a raw `PUT`, before the body is read |
@@ -691,17 +692,18 @@ be 204, and only the complete one has an `ETag`.
 3. On a 409 with `Upload-Offset`: continue from that offset.
 4. Done when an answer's `Upload-Offset` equals `Upload-Length`.
 
-With curl on the raw door (`-T -` streams the rest of the file from standard input):
+With curl on the raw door (`-T -` streams the rest of the file from standard input), generate
+a token once per new upload and save it for retries:
 
 ```sh
 size=$(stat -c %s big.iso)
-tok="$(stat -c %s-%Y big.iso)"   # size and mtime: another version of the file gets another upload
+tok=$(openssl rand -hex 16)   # reuse this value on every retry of the same upload
 off=$(curl -u me -sI -H "Upload-Token: $tok" 'http://192.168.1.20:8080/inbox/big.iso?upload' | awk 'tolower($1)=="upload-offset:"{print $2+0}')
 tail -c +$((off + 1)) big.iso | curl -u me -X PATCH -T - \
   -H "Upload-Token: $tok" -H "Upload-Offset: $off" -H "Upload-Length: $size" http://192.168.1.20:8080/inbox/big.iso
 ```
 
-Run it again after an interruption and it continues. The web UI does this on its own: it sends the rest
+Run the `off=` and `tail` lines again after an interruption to continue. The web UI sends the rest
 of the file in one `PATCH` with a random token per queued file, starts each retry with a `HEAD`,
 retries a network error, 408, 429, 502, 503 and 504 after 1, 2, 4, 8, 15 and then 30 seconds (the
 `online` event cuts the wait short and drops the request in flight), counts a request that gets no answer as a
