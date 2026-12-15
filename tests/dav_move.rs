@@ -286,7 +286,20 @@ async fn overwrite_replaces_folders_and_across_kinds() {
     let res = mv(&srv, "/dav/dir/", "/dav/dst/old").await;
     assert_eq!(res.status(), StatusCode::NO_CONTENT);
     assert_eq!(read(&srv, "dst/old/in.txt"), "i");
+    #[cfg(unix)]
     assert_eq!(names(&srv.path("dst")), ["old"]);
+    #[cfg(not(unix))]
+    {
+        let dst = srv.path("dst");
+        let (asides, visible): (Vec<_>, Vec<_>) = names(&dst)
+            .into_iter()
+            .partition(|name| name.starts_with(".serv-upload-") && name.ends_with(".part"));
+        assert_eq!(visible, ["old"]);
+        assert_eq!(asides.len(), 2);
+        for name in asides {
+            assert!(dst.join(&name).is_dir(), "{name} should be a folder");
+        }
+    }
 }
 
 #[tokio::test]

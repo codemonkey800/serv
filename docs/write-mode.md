@@ -137,7 +137,7 @@ Run the same two commands again after an interruption and it continues where it 
 - **Same rules as an upload.** The permissions and the rules for a taken name are those of a normal upload.
 - **When it's on.** A `PATCH` on a file's own path is on in the same cases as `curl -T` (a login, `--allow-upload`, no `-P`). The browser's one also works for anonymous `--write` on localhost.
 - **Capacity.** serv tracks up to 4,096 partial uploads and displaced folders. When the registry is full, a resumable upload that needs a new slot gets HTTP 503 (`busy`) with `Retry-After: 1`. An upload that already has a slot can continue. A folder replacement that needs to reserve space for cleanup can also receive 503.
-- **Expiry.** An upload nobody finishes is deleted after `--upload-expiry`, `24h` by default (`30m`, `12h`, `7d`; also `SERV_UPLOAD_EXPIRY` and `upload-expiry` in the config file). Each chunk starts the time again. The sweeper also removes expired folders left behind by replacements.
+- **Expiry.** An upload nobody finishes is deleted after `--upload-expiry`, `24h` by default (`30m`, `12h`, `7d`; also `SERV_UPLOAD_EXPIRY` and `upload-expiry` in the config file). Each chunk starts the time again. On Unix, the sweeper also removes expired folders left behind by replacements. On Windows, serv leaves those folders in place because it can't safely verify their paths. They stay hidden and are never listed, served or downloaded. They take up disk space until removed by hand.
 
 The wire format and the answer for every case are in [`api.md`](api.md#resumable-uploads).
 
