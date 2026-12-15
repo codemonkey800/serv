@@ -8,6 +8,7 @@
 //! stage is bounded, so a slow client slows the walk, and a dropped client breaks the pipe,
 //! which ends the writer task, which closes the channel, which stops the walker.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -329,6 +330,8 @@ fn walk_with_limits(
     // A path under a followed link isn't a real path. Track the real location by depth.
     let check = opts.filter.uniform() != Some(true);
     let mut reals = vec![opts.real_base.clone()];
+    // Keep one set per active parent in the depth-first walk.
+    let mut sibling_names = Vec::new();
     let mut entries = walkdir::WalkDir::new(dir)
         .follow_links(true)
         .min_depth(1)
@@ -351,6 +354,8 @@ fn walk_with_limits(
         seen += 1;
         // Unreadable entries and symlink loops are skipped.
         let Ok(entry) = entry else { continue };
+        let depth = entry.depth();
+        sibling_names.truncate(depth);
         if opts.names.excludes(&entry.file_name().to_string_lossy())
             || (entry.path_is_symlink()
                 && !opts.follow_external_symlinks
@@ -362,7 +367,7 @@ fn walk_with_limits(
             }
             continue;
         }
-        if entry.depth() > max_depth {
+        if depth > max_depth {
             return Err(io::Error::other(format!(
                 "folder download exceeds depth {max_depth}"
             )));
@@ -375,6 +380,15 @@ fn walk_with_limits(
         let Some(rel) = archive_path(entry.path(), dir) else {
             continue;
         };
+        // A file and a directory with the same archive name also collide.
+        let name = rel.rsplit_once('/').map_or(rel.as_str(), |(_, name)| name);
+        sibling_names.resize_with(depth, HashSet::new);
+        if !sibling_names[depth - 1].insert(name.to_owned()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("folder download has colliding archive path {rel:?}"),
+            ));
+        }
         #[cfg(unix)]
         let mode = std::os::unix::fs::PermissionsExt::mode(&meta.permissions());
         #[cfg(not(unix))]
