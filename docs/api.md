@@ -145,7 +145,7 @@ when `can` holds any write operation. A folder outside the served folder, reache
 | `not_found`       | 404    | nothing there                                   |
 | `conflict`        | 409, 412 | the target exists, or a folder isn't empty (409); an edit's target is a symlink, over 1 MiB, not UTF-8 or has a precompressed copy (409); a resumable upload's `Upload-Offset` isn't what the server holds (409, with the real offset in an `Upload-Offset` header); an upload's or an edit's `If-Match`, `If-None-Match` or `If-Unmodified-Since` doesn't hold (412) |
 | `too_large`       | 413    | the upload exceeds `--max-upload`, an edit's text is over 1 MiB (or `--max-upload`), or a subtitle file is over 32 MiB |
-| `unsupported`     | 415    | an archive that is unreadable, encrypted, uses an unsupported compression method, or has more than 200,000 entries; a WebDAV `MKCOL` with a body |
+| `unsupported`     | 415    | an archive that is unreadable, encrypted, uses an unsupported compression method, or exceeds the ZIP browsing limits; a WebDAV `MKCOL` with a body |
 | `write_disabled`  | 403    | a write route with no write operation on, or a failed write guard |
 | `locked`          | 423    | a WebDAV write meets a lock whose token the request doesn't carry, or another user holds it |
 | `too_many_locks`  | 507    | `LOCK` when 4096 locks are live |
@@ -240,7 +240,9 @@ method returns 405 with code `bad_request`.
   `too_large`.
 - **zip/list**: one level under `prefix` (default the archive root). A `prefix` that isn't a
   folder in the archive gives 404. `entry` is the exact name to pass to `zip/entry`. `mtime`
-  is `null` when the archive has no time for the entry.
+  is `null` when the archive has no time for the entry. Both ZIP browsing endpoints return
+  415 `unsupported` when an archive declares more than 200,000 entries, an entry name exceeds
+  4 KiB or 64 nonempty path segments, or the archive exceeds the 64 MiB index budget.
 - **zip/entry**: `entry` is required. Sends `Content-Length` and `Accept-Ranges: none`.
 - **thumb**: any other `size` gives 400. With `--no-thumbs`, every request gets 404.
   Responses carry an `ETag` and `Cache-Control: private, max-age=86400`; a matching

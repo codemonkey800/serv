@@ -10,17 +10,18 @@ pub mod tarball;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use lru::LruCache;
 use serde::Serialize;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use zip::result::ZipError;
 use zip::{CompressionMethod, ZipArchive};
 
@@ -31,6 +32,16 @@ use crate::kind::{self, Kind};
 pub const CACHE_SIZE: usize = 32;
 /// Archives with more entries than this are refused with 415.
 pub const MAX_ENTRIES: usize = 200_000;
+/// Maximum number of nonempty path components in an archive entry name.
+const MAX_NAME_SEGMENTS: usize = 64;
+/// Maximum byte length of an archive entry name.
+const MAX_NAME_BYTES: usize = 4 * 1024;
+/// Per-archive budget for central directory reads and the retained folder index.
+const MAX_INDEX_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum number of remembered refusals.
+const REFUSAL_CACHE_SIZE: usize = 32;
+/// Maximum number of archives being parsed across all keys in the cache.
+const MAX_CONCURRENT_PARSES: usize = 2;
 /// Chunk size for streaming an entry, and the bound of its channel.
 const CHUNK: usize = 64 * 1024;
 const CHANNEL_CHUNKS: usize = 8;
@@ -39,6 +50,10 @@ const CHANNEL_CHUNKS: usize = 8;
 pub enum ArchiveError {
     #[error("the archive has more than {MAX_ENTRIES} entries")]
     TooManyEntries,
+    #[error("an archive entry name exceeds {MAX_NAME_SEGMENTS} segments or {MAX_NAME_BYTES} bytes")]
+    EntryNameTooLarge,
+    #[error("the archive exceeds the {MAX_INDEX_BYTES}-byte index budget")]
+    IndexTooLarge,
     #[error("not a readable zip archive")]
     Invalid,
     #[error("the entry is encrypted")]
@@ -73,14 +88,24 @@ struct SharedFile {
     file: Arc<File>,
     len: u64,
     pos: u64,
+    parse_budget: Arc<AtomicUsize>,
 }
 
 impl Read for SharedFile {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let remaining = self.parse_budget.load(Relaxed);
+        if remaining == 0 && !buf.is_empty() {
+            return Err(io::Error::other("zip index budget exhausted"));
+        }
+        let limit = buf.len().min(remaining);
+        let buf = &mut buf[..limit];
         #[cfg(unix)]
         let n = std::os::unix::fs::FileExt::read_at(&*self.file, buf, self.pos)?;
         #[cfg(windows)]
         let n = std::os::windows::fs::FileExt::seek_read(&*self.file, buf, self.pos)?;
+        if remaining != usize::MAX {
+            self.parse_budget.fetch_sub(n, Relaxed);
+        }
         self.pos += n as u64;
         Ok(n)
     }
@@ -128,6 +153,169 @@ struct Children {
     files: Vec<ZipItem>,
 }
 
+/// Fixed length of the ZIP32 end-of-central-directory record before its comment.
+const EOCD_SIZE: usize = 22;
+/// Length of the ZIP64 locator immediately preceding a ZIP32 end record.
+const ZIP64_LOCATOR_SIZE: usize = 20;
+/// Fixed length of the ZIP64 end record before any extensible data.
+const ZIP64_EOCD_SIZE: usize = 56;
+
+/// Checks every complete footer in the ZIP search window. The ZIP reader can
+/// fall back to an earlier footer when a later candidate fails to parse.
+fn check_entry_count(reader: &mut (impl Read + Seek)) -> Result<(), ArchiveError> {
+    /// Covers the maximum ZIP comment and the end records the ZIP reader searches.
+    const FOOTER_WINDOW: usize =
+        u16::MAX as usize + EOCD_SIZE + ZIP64_LOCATOR_SIZE + ZIP64_EOCD_SIZE;
+
+    let len = reader.seek(SeekFrom::End(0))?;
+    let start = len.saturating_sub(FOOTER_WINDOW as u64);
+    let mut tail = vec![0; (len - start) as usize];
+    reader.seek(SeekFrom::Start(start))?;
+    reader.read_exact(&mut tail)?;
+
+    let mut found = false;
+    for (i, end) in tail.windows(EOCD_SIZE).enumerate().rev() {
+        if &end[..4] != b"PK\x05\x06" {
+            continue;
+        }
+        let comment_len = u16::from_le_bytes(end[20..22].try_into().unwrap()) as usize;
+        if i + EOCD_SIZE + comment_len > tail.len() {
+            continue;
+        }
+        found = true;
+        let count = u16::from_le_bytes(end[10..12].try_into().unwrap());
+        check_count(u64::from(count))?;
+
+        let end_offset = start + i as u64;
+        if let Some(locator_offset) = end_offset.checked_sub(ZIP64_LOCATOR_SIZE as u64) {
+            let mut locator = [0; ZIP64_LOCATOR_SIZE];
+            reader.seek(SeekFrom::Start(locator_offset))?;
+            reader.read_exact(&mut locator)?;
+            if &locator[..4] == b"PK\x06\x07" {
+                let offset = u64::from_le_bytes(locator[8..16].try_into().unwrap());
+                let disk = &locator[4..8];
+                check_zip64_count(reader, offset, locator_offset, disk)?;
+            }
+        }
+    }
+    if !found {
+        return Err(ArchiveError::Invalid);
+    }
+    Ok(())
+}
+
+fn check_zip64_count(
+    reader: &mut (impl Read + Seek),
+    offset: u64,
+    locator: u64,
+    disk: &[u8],
+) -> Result<(), ArchiveError> {
+    let Some(last) = locator.checked_sub(ZIP64_EOCD_SIZE as u64) else {
+        return Ok(());
+    };
+    if offset > last {
+        return Ok(());
+    }
+    let mut header = [0; ZIP64_EOCD_SIZE];
+    reader.seek(SeekFrom::Start(offset))?;
+    reader.read_exact(&mut header)?;
+    if check_zip64_record(&header, offset, locator, disk)? {
+        return Ok(());
+    }
+
+    // The locator's offset is relative to the archive, so a prepended stub can
+    // shift the record forward. Scan with overlap under the same parse budget.
+    let mut buf = [0; CHUNK];
+    let mut pos = offset + 1;
+    while pos <= last {
+        let len = (locator - pos).min(buf.len() as u64) as usize;
+        reader.seek(SeekFrom::Start(pos))?;
+        reader.read_exact(&mut buf[..len])?;
+        for (i, header) in buf[..len].windows(ZIP64_EOCD_SIZE).enumerate() {
+            if check_zip64_record(header, pos + i as u64, locator, disk)? {
+                return Ok(());
+            }
+        }
+        pos += (len - ZIP64_EOCD_SIZE + 1) as u64;
+    }
+    Ok(())
+}
+
+/// Returns whether the ZIP reader can select this candidate before continuing its search.
+fn check_zip64_record(
+    header: &[u8],
+    pos: u64,
+    locator: u64,
+    disk: &[u8],
+) -> Result<bool, ArchiveError> {
+    if &header[..4] != b"PK\x06\x06" {
+        return Ok(false);
+    }
+    let size = u64::from_le_bytes(header[4..12].try_into().unwrap());
+    if size != locator - pos - 12 {
+        return Ok(false);
+    }
+    let count = u64::from_le_bytes(header[32..40].try_into().unwrap());
+    check_count(count)?;
+    if size > MAX_INDEX_BYTES as u64 {
+        return Err(ArchiveError::IndexTooLarge);
+    }
+    let cd_offset = u64::from_le_bytes(header[48..56].try_into().unwrap());
+    // The ZIP reader checks the disk fields and space for the fixed entry headers
+    // before selecting a ZIP64 record. Continue if it might select another record.
+    const CENTRAL_HEADER_SIZE: u64 = 46;
+    Ok(header[16..20] == [0; 4]
+        && &header[20..24] == disk
+        && header[24..32] == header[32..40]
+        && pos >= cd_offset.saturating_add(count * CENTRAL_HEADER_SIZE))
+}
+
+fn check_count(count: u64) -> Result<(), ArchiveError> {
+    if count > MAX_ENTRIES as u64 {
+        return Err(ArchiveError::TooManyEntries);
+    }
+    Ok(())
+}
+
+fn charge_index(remaining: &mut usize, bytes: usize) -> Result<(), ArchiveError> {
+    *remaining = remaining
+        .checked_sub(bytes)
+        .ok_or(ArchiveError::IndexTooLarge)?;
+    Ok(())
+}
+
+/// Inserts a folder once, charging for its tree key and row before keeping them.
+fn index_dir(
+    tree: &mut HashMap<String, Children>,
+    remaining: &mut usize,
+    parent: &str,
+    name: &str,
+    child: &str,
+    explicit: Option<Option<i64>>,
+) -> Result<(), ArchiveError> {
+    if !tree.contains_key(child) {
+        charge_index(
+            remaining,
+            size_of::<(String, Children)>()
+                + size_of::<(String, ZipItem)>()
+                + 2 * (child.len() + name.len()),
+        )?;
+        tree.insert(child.to_owned(), Children::default());
+        tree.get_mut(parent)
+            .expect("indexed parent")
+            .dirs
+            .insert(name.to_owned(), dir_item(name, child, explicit.flatten()));
+    } else if let Some(mtime) = explicit {
+        tree.get_mut(parent)
+            .unwrap()
+            .dirs
+            .get_mut(name)
+            .unwrap()
+            .mtime = mtime;
+    }
+    Ok(())
+}
+
 /// A parsed archive: the open archive plus a folder tree keyed by display prefix.
 pub struct ZipIndex {
     archive: ZipArchive<SharedFile>,
@@ -139,12 +327,22 @@ impl ZipIndex {
     fn parse(path: &Path) -> Result<ZipIndex, ArchiveError> {
         let file = File::open(path)?;
         let len = file.metadata()?.len();
-        let reader = SharedFile {
+        let parse_budget = Arc::new(AtomicUsize::new(MAX_INDEX_BYTES));
+        let mut reader = SharedFile {
             file: Arc::new(file),
             len,
             pos: 0,
+            parse_budget: Arc::clone(&parse_budget),
         };
-        let archive = ZipArchive::new(reader)?;
+        // Limit library reads too. The declared directory size is advisory to
+        // the ZIP reader, and entry comments and extra fields also cost memory.
+        let archive = check_entry_count(&mut reader)
+            .and_then(|()| ZipArchive::new(reader).map_err(ArchiveError::from));
+        let mut remaining = parse_budget.swap(usize::MAX, Relaxed);
+        if remaining == 0 {
+            return Err(ArchiveError::IndexTooLarge);
+        }
+        let archive = archive?;
         if archive.len() > MAX_ENTRIES {
             return Err(ArchiveError::TooManyEntries);
         }
@@ -152,7 +350,21 @@ impl ZipIndex {
         tree.entry(String::new()).or_default();
         for i in 0..archive.len() {
             let e = archive.by_index_data(i)?;
+            let encoded = e.name_raw();
+            if encoded.len() > MAX_NAME_BYTES
+                || encoded
+                    .split(|&byte| matches!(byte, b'/' | b'\\'))
+                    .filter(|part| !part.is_empty())
+                    .count()
+                    > MAX_NAME_SEGMENTS
+            {
+                return Err(ArchiveError::EntryNameTooLarge);
+            }
             let Ok(raw) = e.name() else { continue };
+            let segments = raw.split(['/', '\\']).filter(|part| !part.is_empty());
+            if raw.len() > MAX_NAME_BYTES || segments.count() > MAX_NAME_SEGMENTS {
+                return Err(ArchiveError::EntryNameTooLarge);
+            }
             let Some((segs, slash_dir)) = sanitize(&raw) else {
                 continue;
             };
@@ -161,12 +373,7 @@ impl ZipIndex {
             let mut parent = String::new();
             for seg in &segs[..segs.len() - 1] {
                 let child = format!("{parent}{seg}/");
-                tree.entry(parent.clone())
-                    .or_default()
-                    .dirs
-                    .entry(seg.clone())
-                    .or_insert_with(|| dir_item(seg, &child, None));
-                tree.entry(child.clone()).or_default();
+                index_dir(&mut tree, &mut remaining, &parent, seg, &child, None)?;
                 parent = child;
             }
             let name = segs[segs.len() - 1].clone();
@@ -182,10 +389,19 @@ impl ZipIndex {
             });
             if is_dir {
                 let child = format!("{parent}{name}/");
-                let item = dir_item(&name, &child, mtime);
-                tree.entry(parent).or_default().dirs.insert(name, item);
-                tree.entry(child).or_default();
+                index_dir(
+                    &mut tree,
+                    &mut remaining,
+                    &parent,
+                    &name,
+                    &child,
+                    Some(mtime),
+                )?;
             } else {
+                charge_index(
+                    &mut remaining,
+                    size_of::<ZipItem>() + name.len() + raw.len(),
+                )?;
                 let item = ZipItem {
                     kind: kind::classify(&name, false),
                     name,
@@ -427,9 +643,20 @@ struct Key {
     mtime: Option<SystemTime>,
 }
 
-/// Parsed zip indexes, keyed by (canonical path, length, mtime).
+type ParseResult = Result<Arc<ZipIndex>, Arc<ArchiveError>>;
+
+struct CacheState {
+    indexes: LruCache<Key, Arc<ZipIndex>>,
+    refusals: LruCache<Key, Arc<ArchiveError>>,
+    in_flight: HashMap<Key, watch::Receiver<Option<ParseResult>>>,
+}
+
+/// Parsed zip indexes and refusals, keyed by (canonical path, length, mtime).
 pub struct ZipCache {
-    lru: Mutex<LruCache<Key, Arc<ZipIndex>>>,
+    state: Mutex<CacheState>,
+    permits: Arc<Semaphore>,
+    #[cfg(test)]
+    parse_count: AtomicUsize,
 }
 
 impl fmt::Debug for ZipCache {
@@ -441,45 +668,216 @@ impl fmt::Debug for ZipCache {
 impl ZipCache {
     pub fn new(_config: &Config) -> ZipCache {
         ZipCache {
-            lru: Mutex::new(LruCache::new(
-                NonZeroUsize::new(CACHE_SIZE).unwrap_or(NonZeroUsize::MIN),
-            )),
+            state: Mutex::new(CacheState {
+                indexes: LruCache::new(NonZeroUsize::new(CACHE_SIZE).unwrap()),
+                refusals: LruCache::new(NonZeroUsize::new(REFUSAL_CACHE_SIZE).unwrap()),
+                in_flight: HashMap::new(),
+            }),
+            permits: Arc::new(Semaphore::new(MAX_CONCURRENT_PARSES)),
+            #[cfg(test)]
+            parse_count: AtomicUsize::new(0),
         }
     }
 
-    /// The parsed index of the archive at the canonical path `path`, from the cache when its
-    /// length and mtime still match. Blocking: call it from `spawn_blocking`.
-    pub fn open(&self, path: &Path) -> Result<Arc<ZipIndex>, ArchiveError> {
-        let meta = fs::metadata(path)?;
+    /// The parsed index of the archive at the canonical path `path`. Concurrent
+    /// callers with the same file stamp share one parse and its result.
+    pub async fn open(self: &Arc<Self>, path: &Path) -> ParseResult {
+        let meta = tokio::fs::metadata(path).await.map_err(ArchiveError::Io)?;
         if !meta.is_file() {
-            return Err(ArchiveError::Invalid);
+            return Err(Arc::new(ArchiveError::Invalid));
         }
         let key = Key {
             path: path.to_path_buf(),
             len: meta.len(),
             mtime: meta.modified().ok(),
         };
-        if let Some(hit) = self.lock().get(&key) {
-            return Ok(hit.clone());
+        let mut result = {
+            let mut state = self.lock();
+            if let Some(hit) = state.indexes.get(&key) {
+                return Ok(Arc::clone(hit));
+            }
+            if let Some(hit) = state.refusals.get(&key) {
+                return Err(Arc::clone(hit));
+            }
+            if let Some(in_flight) = state.in_flight.get(&key) {
+                in_flight.clone()
+            } else {
+                let (tx, rx) = watch::channel(None);
+                state.in_flight.insert(key.clone(), rx.clone());
+                // The parse belongs to the cache so it survives request cancellation.
+                tokio::spawn(Arc::clone(self).parse_and_cache(key, tx));
+                rx
+            }
+        };
+        let result = result
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| ArchiveError::Invalid)?;
+        result.as_ref().unwrap().clone()
+    }
+
+    async fn parse_and_cache(self: Arc<Self>, key: Key, tx: watch::Sender<Option<ParseResult>>) {
+        let result = self.parse(&key.path).await.map(Arc::new).map_err(Arc::new);
+        let mut state = self.lock();
+        state.in_flight.remove(&key);
+        match &result {
+            Ok(index) => {
+                state.indexes.put(key, Arc::clone(index));
+            }
+            // A transient filesystem error can clear without changing the key.
+            Err(err) if !matches!(err.as_ref(), ArchiveError::Io(e) if e.kind() != io::ErrorKind::UnexpectedEof) =>
+            {
+                state.refusals.put(key, Arc::clone(err));
+            }
+            Err(_) => {}
         }
-        let index = Arc::new(ZipIndex::parse(path)?);
-        self.lock().put(key, index.clone());
-        Ok(index)
+        tx.send_replace(Some(result));
     }
 
-    /// How many archives are cached.
+    async fn parse(&self, path: &Path) -> Result<ZipIndex, ArchiveError> {
+        let permit = Arc::clone(&self.permits)
+            .acquire_owned()
+            .await
+            .map_err(|_| ArchiveError::Invalid)?;
+        let path = path.to_path_buf();
+        #[cfg(test)]
+        self.parse_count.fetch_add(1, Relaxed);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            ZipIndex::parse(&path)
+        })
+        .await
+        .map_err(|e| ArchiveError::Io(io::Error::other(e)))?
+    }
+
+    /// How many parsed indexes are cached.
     pub fn cached(&self) -> usize {
-        self.lock().len()
+        self.lock().indexes.len()
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, LruCache<Key, Arc<ZipIndex>>> {
-        self.lru.lock().unwrap_or_else(|p| p.into_inner())
+    fn lock(&self) -> MutexGuard<'_, CacheState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write_zip(path: &Path, name: &str) {
+        use zip::write::SimpleFileOptions;
+
+        let mut zip = zip::ZipWriter::new(File::create(path).unwrap());
+        zip.start_file(name, SimpleFileOptions::default()).unwrap();
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn entry_name_caps_accept_the_boundary_and_refuse_larger_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("names.zip");
+        for name in [
+            vec!["a"; MAX_NAME_SEGMENTS].join("/"),
+            "a".repeat(MAX_NAME_BYTES),
+        ] {
+            write_zip(&path, &name);
+            assert_eq!(ZipIndex::parse(&path).unwrap().len(), 1);
+        }
+        for name in [
+            vec!["a"; MAX_NAME_SEGMENTS + 1].join("/"),
+            "a".repeat(MAX_NAME_BYTES + 1),
+        ] {
+            write_zip(&path, &name);
+            assert!(matches!(
+                ZipIndex::parse(&path),
+                Err(ArchiveError::EntryNameTooLarge)
+            ));
+        }
+    }
+
+    #[test]
+    fn index_budget_charges_each_stored_directory_once() {
+        let mut tree = HashMap::from([(String::new(), Children::default())]);
+        let mut remaining = MAX_INDEX_BYTES;
+        index_dir(&mut tree, &mut remaining, "", "a", "a/", None).unwrap();
+        let charged = MAX_INDEX_BYTES - remaining;
+        assert!(charged >= 6);
+
+        let mut remaining = charged;
+        index_dir(&mut tree, &mut remaining, "", "a", "a/", Some(Some(1))).unwrap();
+        assert_eq!(remaining, charged);
+        assert_eq!(tree[""].dirs["a"].mtime, Some(1));
+        index_dir(&mut tree, &mut remaining, "", "b", "b/", None).unwrap();
+        assert_eq!(remaining, 0);
+        assert!(matches!(
+            index_dir(&mut tree, &mut remaining, "", "c", "c/", None),
+            Err(ArchiveError::IndexTooLarge)
+        ));
+        assert!(!tree.contains_key("c/"));
+    }
+
+    #[test]
+    fn eocd_count_check_handles_comments_and_zip64() {
+        use std::io::Cursor;
+
+        let mut classic = [0; EOCD_SIZE];
+        classic[..4].copy_from_slice(b"PK\x05\x06");
+        classic[8..12].fill(0xff);
+        classic[20..22].copy_from_slice(&3u16.to_le_bytes());
+        let mut zip32 = classic.to_vec();
+        zip32.extend_from_slice(b"abc");
+        assert!(check_entry_count(&mut Cursor::new(&zip32)).is_ok());
+        zip32.pop();
+        assert!(matches!(
+            check_entry_count(&mut Cursor::new(zip32)),
+            Err(ArchiveError::Invalid)
+        ));
+
+        for count in [MAX_ENTRIES as u64, MAX_ENTRIES as u64 + 1] {
+            // The locator offset is relative to the archive, with a prefix
+            // before the ZIP64 footer and a short extensible data sector.
+            let mut zip64 = vec![0; 5];
+            let mut record = [0; ZIP64_EOCD_SIZE];
+            record[..4].copy_from_slice(b"PK\x06\x06");
+            record[4..12].copy_from_slice(&47u64.to_le_bytes());
+            record[24..32].copy_from_slice(&count.to_le_bytes());
+            record[32..40].copy_from_slice(&count.to_le_bytes());
+            zip64.extend_from_slice(&record);
+            zip64.extend_from_slice(b"ext");
+            zip64.extend_from_slice(b"PK\x06\x07");
+            zip64.extend_from_slice(&[0; 12]);
+            zip64.extend_from_slice(&1u32.to_le_bytes());
+            zip64.extend_from_slice(&classic);
+            zip64.extend_from_slice(b"abc");
+            let result = check_entry_count(&mut Cursor::new(zip64));
+            if count > MAX_ENTRIES as u64 {
+                assert!(matches!(result, Err(ArchiveError::TooManyEntries)));
+            } else {
+                assert!(result.is_ok());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn shares_and_caches_refused_archive_parses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refused.zip");
+        write_zip(&path, &"a".repeat(MAX_NAME_BYTES + 1));
+        let cache = Arc::new(ZipCache::new(&Config::for_root(dir.path())));
+
+        let (first, concurrent) = tokio::join!(cache.open(&path), cache.open(&path));
+        for result in [first, concurrent, cache.open(&path).await] {
+            assert!(
+                matches!(result.as_deref(), Err(e) if matches!(e.as_ref(), ArchiveError::EntryNameTooLarge))
+            );
+        }
+        assert_eq!(cache.parse_count.load(Relaxed), 1);
+        assert_eq!(cache.cached(), 0);
+
+        write_zip(&path, "ok.txt");
+        assert_eq!(cache.open(&path).await.unwrap().len(), 1);
+        assert_eq!(cache.parse_count.load(Relaxed), 2);
+    }
 
     #[test]
     fn sanitizes_names() {
