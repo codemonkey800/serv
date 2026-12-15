@@ -689,19 +689,33 @@ impl Config {
 
     /// Refuses a TLS private key that would be served, including in single-file mode.
     fn check_tls_key_is_not_served(&self) -> Result<()> {
-        let Some((root_abs, served_as)) = self.served_path(&self.key) else {
-            return Ok(());
-        };
         let flag = self.named("key", "-K/--key (or SERV_KEY)");
-        let location = if served_as == root_abs {
-            "is the served file".to_string()
-        } else {
-            format!("is inside the served folder {}", root_abs.display())
+        let location = match self.served_path(&self.key) {
+            Some((root, key)) if root != key => {
+                format!(
+                    "{} is inside the served folder {}",
+                    key.display(),
+                    root.display()
+                )
+            }
+            Some((_, key)) => format!("{} is the served file", key.display()),
+            #[cfg(any(unix, windows))]
+            None if self.root.is_file() => {
+                let same_file = same_file_identity(&self.root, &self.key).with_context(|| {
+                    format!(
+                        "could not compare {flag} {} with the served file {}",
+                        self.key.display(),
+                        self.root.display()
+                    )
+                })?;
+                if !same_file {
+                    return Ok(());
+                }
+                format!("{} is the served file", self.key.display())
+            }
+            None => return Ok(()),
         };
-        bail!(
-            "{flag} {} {location}. Use a TLS private key outside the served path",
-            served_as.display()
-        );
+        bail!("{flag} {location}. Use a TLS private key outside the served path");
     }
 
     /// The warning for an auth file that group or others can access (Unix only), or `None`.
@@ -1158,6 +1172,63 @@ impl Config {
     pub fn scheme(&self) -> &'static str {
         if self.tls { "https" } else { "http" }
     }
+}
+
+/// Compares filesystem identities so distinct hard links still count as the same file.
+#[cfg(unix)]
+fn same_file_identity(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+
+    let a = a.metadata()?;
+    let b = b.metadata()?;
+    Ok(a.dev() == b.dev() && a.ino() == b.ino())
+}
+
+#[cfg(windows)]
+fn same_file_identity(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::fs::File;
+    use std::io;
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+
+    const FILE_ID_INFO_CLASS: i32 = 18;
+
+    #[repr(C)]
+    #[derive(Default, PartialEq)]
+    struct FileIdInfo {
+        volume: u64,
+        id: [u8; 16],
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandleEx(
+            file: RawHandle,
+            class: i32,
+            info: *mut FileIdInfo,
+            size: u32,
+        ) -> i32;
+    }
+
+    fn file_id(file: &File) -> io::Result<FileIdInfo> {
+        let mut info = FileIdInfo::default();
+        // SAFETY: the file owns the live handle, and info is a writable FILE_ID_INFO buffer.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FILE_ID_INFO_CLASS,
+                &mut info,
+                std::mem::size_of::<FileIdInfo>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info)
+    }
+
+    let a = File::open(a)?;
+    let b = File::open(b)?;
+    Ok(file_id(&a)? == file_id(&b)?)
 }
 
 /// Where a log file is, canonical: the file itself when it exists, else its canonical parent

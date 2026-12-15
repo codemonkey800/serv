@@ -1765,6 +1765,29 @@ fn validate_tls_refuses_the_key_as_the_single_served_file() {
     );
 }
 
+#[cfg(any(unix, windows))]
+#[test]
+fn validate_tls_refuses_a_hard_link_to_the_single_served_file() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = valid(&root);
+    c.tls = true;
+    c.key = root.path().join("key.pem");
+    c.cert = root.path().join("cert.pem");
+    c.root = root.path().join("served.txt");
+    std::fs::write(&c.key, "test key").unwrap();
+    std::fs::write(&c.cert, "test certificate").unwrap();
+    std::fs::write(&c.root, "test key").unwrap();
+    c.validate().unwrap();
+
+    std::fs::remove_file(&c.root).unwrap();
+    std::fs::hard_link(&c.key, &c.root).unwrap();
+    let e = err_of(&c);
+    assert!(
+        e.contains("--key") && e.contains("is the served file"),
+        "{e}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn validate_tls_refuses_a_symlink_to_a_key_inside_the_served_folder() {
