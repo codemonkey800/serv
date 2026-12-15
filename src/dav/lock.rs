@@ -1,9 +1,9 @@
 //! `LOCK` and `UNLOCK` under `/dav/`: exclusive write locks (D18 to D27).
 //!
 //! `LOCK` takes a lock on an existing file or folder, refreshes one (no body, the token in `If`),
-//! or, on a path that doesn't exist, takes the lock and then creates an empty file there through
-//! the `PUT` code (`OnConflict::Fail`, so it needs `upload`, or `edit`), the way Finder starts a
-//! save. The answer is the `lockdiscovery` of the new lock and a `Lock-Token` header. `UNLOCK`
+//! or, on a path that doesn't exist, prepares an empty file through the `PUT` code
+//! (`OnConflict::Fail`, so it needs `upload` or `edit`) before taking the lock and placing the
+//! file. The answer is the `lockdiscovery` of the new lock and a `Lock-Token` header. `UNLOCK`
 //! releases the caller's own lock. The table is in memory (see [`super::locks`]).
 //!
 //! The refusals come first, as for every write verb: [`door::guard_any`], the probe names, the
@@ -197,7 +197,21 @@ async fn take(
     info: LockInfo,
 ) -> Response {
     let Lockable { rest, key, target } = at;
+    let refuse = || authz::refuse(s, asker, "locking is not allowed here".into());
+    // Check the requested path before looking it up. The lookup then supplies the real paths
+    // and identifies folders requested without a trailing slash.
+    if !door::may_lock_at(
+        s,
+        &asker.caller,
+        &key,
+        None,
+        None,
+        deep && rest.ends_with('/'),
+    ) {
+        return refuse();
+    }
     let place = look(s, rest, target.clone()).await;
+    let deep = deep && place.is_dir;
     // Any write operation in the folder holding the path, as asked and for real (D4).
     if place.exists
         && !door::may_lock_at(
@@ -206,17 +220,13 @@ async fn take(
             &key,
             place.real.as_deref(),
             place.real_parent.as_deref(),
-            deep && place.is_dir,
+            deep,
         )
     {
-        return authz::refuse(
-            s,
-            asker,
-            format!("locking is not allowed at {}", rel_of(&key)),
-        );
+        return refuse();
     }
-    let new_file = match (&target, place.exists) {
-        (Some(t), false) => {
+    let new_file = match (target, place.exists) {
+        (Some((parent, name)), false) => {
             if rest.ends_with('/') {
                 return json_error(
                     StatusCode::BAD_REQUEST,
@@ -224,7 +234,10 @@ async fn take(
                     "a lock on a new file needs a file name, not a folder URL",
                 );
             }
-            Some(t.clone())
+            match prepare_empty(s, asker, parent, name).await {
+                Ok(prepared) => Some(prepared),
+                Err(r) => return r,
+            }
         }
         _ => None,
     };
@@ -253,15 +266,34 @@ async fn take(
             );
         }
     };
-    let Some((parent, name)) = new_file else {
+    let Some((ctx, up)) = new_file else {
         return answer(s, &lock, &key, StatusCode::OK, true, now);
     };
-    match create_empty(s, asker, &parent, &name).await {
-        Ok(()) => answer(s, &lock, &key, StatusCode::CREATED, true, now),
-        Err(r) => {
-            // Nothing was made, so nothing stays locked.
-            let _ = s.locks.unlock(&lock.token, &key, &asker.caller, now);
-            r
+    let mut pending = PendingLock {
+        locks: &s.locks,
+        lock: Some(&lock),
+    };
+    match api_fs::stream_into_place(ctx, up, s.config.max_upload_bytes(), Body::empty()).await {
+        Ok(_) => {
+            pending.lock = None;
+            answer(s, &lock, &key, StatusCode::CREATED, true, now)
+        }
+        Err(e) => door::error(s, asker, e, Verb::Lock),
+    }
+}
+
+/// Releases a new lock if the empty upload fails or its request is dropped during placement.
+struct PendingLock<'a> {
+    locks: &'a locks::Locks,
+    lock: Option<&'a locks::Lock>,
+}
+
+impl Drop for PendingLock<'_> {
+    fn drop(&mut self) {
+        if let Some(lock) = self.lock {
+            let _ = self
+                .locks
+                .unlock(&lock.token, &lock.path, &lock.caller, Instant::now());
         }
     }
 }
@@ -341,36 +373,29 @@ async fn look(s: &AppState, rest: &str, target: Option<(String, String)>) -> Pla
     .unwrap_or_else(|_| Place::missing())
 }
 
-/// Makes the empty file a `LOCK` on a missing path stands for: [`write::prepare_dav_put`] with
-/// `Fail` (so an existing name is a conflict and a replace never happens), then an empty body
-/// through the same part-file path as `PUT`.
-async fn create_empty(
+/// Checks permission to create a file using the same preparation as `PUT`. With `Fail`,
+/// placement leaves a name that was taken in the meantime alone.
+async fn prepare_empty(
     s: &AppState,
     asker: &Asker,
-    parent: &str,
-    name: &str,
-) -> Result<(), Response> {
+    parent: String,
+    name: String,
+) -> Result<(write::Ctx, write::UploadTarget), Response> {
     let ctx = api_fs::ctx(s, asker.caller.clone());
-    let up = {
-        let (c, parent, name) = (ctx.clone(), parent.to_owned(), name.to_owned());
-        api_fs::blocking(move || {
-            write::prepare_dav_put(
-                &c,
-                &parent,
-                &name,
-                OnConflict::Fail,
-                Preconditions::default(),
-                true,
-            )
-        })
-        .await
-        .map_err(|e| door::error(s, asker, e, Verb::Lock))?
-        .1
-    };
-    api_fs::stream_into_place(ctx, up, s.config.max_upload_bytes(), Body::empty())
-        .await
-        .map(|_| ())
-        .map_err(|e| door::error(s, asker, e, Verb::Lock))
+    let prepare_ctx = ctx.clone();
+    let (_, up) = api_fs::blocking(move || {
+        write::prepare_dav_put(
+            &prepare_ctx,
+            &parent,
+            &name,
+            OnConflict::Fail,
+            Preconditions::default(),
+            false,
+        )
+    })
+    .await
+    .map_err(|e| door::error(s, asker, e, Verb::Lock))?;
+    Ok((ctx, up))
 }
 
 /// The answer to a taken or refreshed lock: the `lockdiscovery` of it, and its token for a new

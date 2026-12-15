@@ -135,7 +135,7 @@ async fn locking_an_existing_file_answers_with_the_lock_and_its_token() {
     let token = token_of(&r);
     assert!(token.starts_with("opaquelocktoken:"), "{token}");
     let body = r.text().await.unwrap();
-    assert_eq!(text_of(&body, "depth").as_deref(), Some("infinity"));
+    assert_eq!(text_of(&body, "depth").as_deref(), Some("0"));
     assert_eq!(text_of(&body, "timeout").as_deref(), Some("Second-120"));
     assert_eq!(href_in(&body, "locktoken").as_deref(), Some(token.as_str()));
     assert_eq!(href_in(&body, "lockroot").as_deref(), Some("/dav/a.txt"));
@@ -145,6 +145,25 @@ async fn locking_an_existing_file_answers_with_the_lock_and_its_token() {
     );
     // The file is untouched.
     assert_eq!(std::fs::read(t.path("a.txt")).unwrap(), b"hello");
+}
+
+#[tokio::test]
+async fn infinity_depth_on_a_file_is_reported_as_zero() {
+    let t = alice_all(|_| {}).await;
+    t.write("existing.txt", b"x");
+    for (path, status) in [
+        ("/dav/existing.txt", StatusCode::OK),
+        ("/dav/new.txt", StatusCode::CREATED),
+    ] {
+        let r = lock(&t, path, ALICE)
+            .header("depth", "infinity")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), status, "{path}");
+        let body = r.text().await.unwrap();
+        assert_eq!(text_of(&body, "depth").as_deref(), Some("0"), "{path}");
+    }
 }
 
 #[tokio::test]
@@ -548,8 +567,10 @@ async fn a_caller_with_no_write_op_in_the_folder_is_403() {
     // Elsewhere he holds only read: no lock on an existing file, no file made.
     let r = lock(&t, "/dav/other/a.txt", BOB).send().await.unwrap();
     assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    let existing_refusal = r.text().await.unwrap();
     let r = lock(&t, "/dav/other/new.txt", BOB).send().await.unwrap();
     assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert_eq!(r.text().await.unwrap(), existing_refusal);
     assert!(!t.path("other/new.txt").exists());
     // And alice's lock there is none of his to remove.
     let token = token_of(&lock(&t, "/dav/other/a.txt", ALICE).send().await.unwrap());
@@ -585,6 +606,41 @@ async fn creating_by_lock_needs_upload_or_edit() {
         assert_eq!(r.status(), StatusCode::CREATED, "{dir}");
         assert_eq!(std::fs::read(t.path(&format!("{dir}/a.txt"))).unwrap(), b"");
     }
+}
+
+#[tokio::test]
+async fn refused_lock_creation_leaves_the_path_available_for_put() {
+    let t = server(
+        &["folder"],
+        vec![
+            rule("/", &[("alice", "all")]),
+            rule("/folder", &[("alice", "all"), ("bob", "mkdir")]),
+        ],
+        |_| {},
+    )
+    .await;
+    let folder = "/dav/folder/";
+    let path = "/dav/folder/a.txt";
+    let r = lock(&t, folder, ALICE).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let token = token_of(&r);
+
+    let r = lock(&t, path, BOB).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert!(!t.path("folder/a.txt").exists());
+    let r = unlock(&t, folder, ALICE, &token).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+
+    let r = t
+        .client
+        .put(t.at(path))
+        .basic_auth(ALICE.0, Some(ALICE.1))
+        .body("hello")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    assert_eq!(std::fs::read(t.path("folder/a.txt")).unwrap(), b"hello");
 }
 
 #[tokio::test]
