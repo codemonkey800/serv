@@ -13,7 +13,30 @@ use super::{
     check_delete_name,
 };
 
-const DIRECTORY_FLAGS: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+const DIRECTORY_FLAGS: libc::c_int = libc::O_DIRECTORY | libc::O_CLOEXEC;
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const TRANSIT_ACCESS: libc::c_int = libc::O_PATH;
+#[cfg(any(
+    target_vendor = "apple",
+    target_os = "aix",
+    target_os = "freebsd",
+    target_os = "illumos",
+    target_os = "netbsd",
+    target_os = "solaris",
+))]
+const TRANSIT_ACCESS: libc::c_int = libc::O_SEARCH;
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    target_os = "aix",
+    target_os = "freebsd",
+    target_os = "illumos",
+    target_os = "netbsd",
+    target_os = "solaris",
+)))]
+const TRANSIT_ACCESS: libc::c_int = libc::O_RDONLY;
 
 /// Remove an internal directory without following symlinks or applying request name filters.
 pub(super) fn remove_tree_below(root: &Path, rel: &Path) -> WriteResult<()> {
@@ -29,15 +52,16 @@ pub(super) fn remove_tree_below(root: &Path, rel: &Path) -> WriteResult<()> {
     // Start at the filesystem root so ancestors of the served root are opened without
     // following symlinks as well.
     // SAFETY: The pathname is NUL-terminated and the flags do not require a mode.
-    let mut parent = owned_fd(unsafe { libc::open(c"/".as_ptr(), DIRECTORY_FLAGS) })?;
+    let mut parent =
+        owned_fd(unsafe { libc::open(c"/".as_ptr(), DIRECTORY_FLAGS | TRANSIT_ACCESS) })?;
     for part in root.components().chain(parts) {
         let Component::Normal(part) = part else {
             return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
         };
         let part = CString::new(part.as_bytes()).map_err(io::Error::from)?;
-        parent = open_folder(parent.as_raw_fd(), &part)?;
+        parent = open_folder(parent.as_raw_fd(), &part, TRANSIT_ACCESS)?;
     }
-    let folder = open_folder(parent.as_raw_fd(), &name)?;
+    let folder = open_folder(parent.as_raw_fd(), &name, libc::O_RDONLY)?;
     let mut entries = 0;
     remove_folder(parent.as_raw_fd(), &name, folder, None, 0, &mut entries)
 }
@@ -51,8 +75,9 @@ pub(super) fn remove_tree(
     let parent = CString::new(parent.as_os_str().as_bytes()).map_err(io::Error::from)?;
     let name = CString::new(name.as_bytes()).map_err(io::Error::from)?;
     // SAFETY: The pathname is NUL-terminated and the flags do not require a mode.
-    let parent = owned_fd(unsafe { libc::open(parent.as_ptr(), DIRECTORY_FLAGS) })?;
-    let folder = open_folder(parent.as_raw_fd(), &name)?;
+    let parent =
+        owned_fd(unsafe { libc::open(parent.as_ptr(), DIRECTORY_FLAGS | libc::O_RDONLY) })?;
+    let folder = open_folder(parent.as_raw_fd(), &name, libc::O_RDONLY)?;
 
     let mut stat = MaybeUninit::<libc::stat>::uninit();
     // SAFETY: The descriptor is open and stat points to writable storage.
@@ -87,9 +112,16 @@ fn owned_fd(fd: RawFd) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-fn open_folder(parent: RawFd, name: &CStr) -> WriteResult<OwnedFd> {
+fn open_folder(parent: RawFd, name: &CStr, access: libc::c_int) -> WriteResult<OwnedFd> {
+    // O_DIRECTORY also rejects symlinks when Linux O_PATH | O_NOFOLLOW is used.
     // SAFETY: The parent descriptor is open and the name is NUL-terminated.
-    let fd = unsafe { libc::openat(parent, name.as_ptr(), DIRECTORY_FLAGS | libc::O_NOFOLLOW) };
+    let fd = unsafe {
+        libc::openat(
+            parent,
+            name.as_ptr(),
+            DIRECTORY_FLAGS | libc::O_NOFOLLOW | access,
+        )
+    };
     owned_fd(fd).map_err(|error| match error.raw_os_error() {
         Some(libc::ELOOP | libc::ENOTDIR) => WriteError::Conflict(DELETE_TREE_CONFLICT),
         _ => error.into(),
@@ -133,7 +165,7 @@ fn remove_folder(
         // SAFETY: A successful fstatat initialized stat.
         let stat = unsafe { stat.assume_init() };
         if stat.st_mode & libc::S_IFMT == libc::S_IFDIR {
-            let child = open_folder(fd, entry)?;
+            let child = open_folder(fd, entry, libc::O_RDONLY)?;
             remove_folder(fd, entry, child, names, depth + 1, entries)?;
         } else {
             unlink_entry(fd, entry, 0)?;
@@ -246,6 +278,36 @@ mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
 
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    #[test]
+    fn removes_internal_tree_through_search_only_ancestor() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let ancestor = fixture.path().canonicalize().unwrap().join("private");
+        let root = ancestor.join("shared");
+        let tree = root.join("displaced");
+        fs::create_dir_all(tree.join("sub")).unwrap();
+        fs::write(tree.join("sub/file.txt"), b"displaced").unwrap();
+        fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o100)).unwrap();
+
+        let read_error = match fs::read_dir(&ancestor) {
+            Ok(_) => {
+                // Privileged test runners can read directories regardless of mode.
+                fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o700)).unwrap();
+                return;
+            }
+            Err(error) => error,
+        };
+        let result = remove_tree_below(&root, Path::new("displaced"));
+        fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert_eq!(read_error.kind(), io::ErrorKind::PermissionDenied);
+        result.unwrap();
+        assert!(!tree.exists());
+        assert!(root.is_dir());
+    }
+
     #[test]
     fn refuses_metadata_from_a_different_directory() {
         let fixture = tempfile::tempdir().unwrap();
@@ -278,7 +340,7 @@ mod tests {
         let renamed = fixture.path().join("renamed");
         fs::create_dir(&tree).unwrap();
         fs::write(tree.join("file.txt"), b"visible").unwrap();
-        let folder = open_folder(parent.as_raw_fd(), c"tree").unwrap();
+        let folder = open_folder(parent.as_raw_fd(), c"tree", libc::O_RDONLY).unwrap();
         fs::rename(&tree, &renamed).unwrap();
         let names = NameFilter::new(true, &[]).unwrap();
         let mut entries = 0;
