@@ -6,7 +6,7 @@ pub mod plain;
 pub mod range;
 
 use std::fs::Metadata;
-use std::io::SeekFrom;
+use std::io::{self, SeekFrom};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -125,6 +125,13 @@ pub fn asks_upload_state(query: Option<&str>) -> bool {
 }
 
 pub async fn handle(State(s): State<AppState>, req: Request) -> Response {
+    if s.config.proxy.is_some() && req.uri() == "*" {
+        return crate::api::error(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "proxy requires a path",
+        );
+    }
     let method = req.method().clone();
     let asker = Asker::of(&req);
     let raw_put = crate::api::fs::raw_put_on(&s);
@@ -321,7 +328,7 @@ async fn serve_file(s: &AppState, ctx: &Ctx, file: Resolved) -> Response {
     }
 
     let is_html = mime::essence(&content_type) == "text/html";
-    let inject = !ctx.raw && s.config.live_reload && is_html;
+    let inject = !ctx.raw && s.config.live_reload && is_html && file.meta.len() <= WHOLE_FILE_LIMIT;
     let has_range = ctx.headers.contains_key(header::RANGE);
     // `report.pdf.gz` is another file in the folder, so it is never a sibling of the one served.
     let precompress = !ctx.raw && s.root.file.is_none() && (s.config.brotli || s.config.gzip);
@@ -390,7 +397,13 @@ async fn serve_file(s: &AppState, ctx: &Ctx, file: Resolved) -> Response {
     }
 
     if inject {
-        return serve_injected(s, ctx, &variant, headers).await;
+        match read_whole_file(&file).await {
+            Ok(Some(html)) => return serve_injected(s, ctx, html, headers),
+            Ok(None) => {
+                headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            }
+            Err(_) => return crate::api::path_error(PathError::NotFound),
+        }
     }
 
     let len = variant.meta.len();
@@ -488,17 +501,26 @@ async fn hash_response(s: &AppState, ctx: &Ctx, file: &Resolved) -> Response {
     respond(StatusCode::OK, headers, Body::from(digest))
 }
 
-/// HTML with live reload: read it whole, inject, serve without Range support.
-async fn serve_injected(
-    s: &AppState,
-    ctx: &Ctx,
-    variant: &Variant,
-    mut headers: HeaderMap,
-) -> Response {
-    let html = match tokio::fs::read(&variant.path).await {
-        Ok(b) => Bytes::from(b),
-        Err(_) => return crate::api::path_error(PathError::NotFound),
-    };
+/// Maximum file size buffered for fallback pages or live reload injection.
+const WHOLE_FILE_LIMIT: u64 = 4 * 1024 * 1024;
+
+/// Reads a resolved file up to the limit. `None` means the file is oversized.
+pub(crate) async fn read_whole_file(file: &Resolved) -> io::Result<Option<Bytes>> {
+    if file.meta.len() > WHOLE_FILE_LIMIT {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    // Check the bytes read as well in case the file grew since resolution.
+    tokio::fs::File::open(&file.fs_path)
+        .await?
+        .take(WHOLE_FILE_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    Ok((bytes.len() as u64 <= WHOLE_FILE_LIMIT).then(|| Bytes::from(bytes)))
+}
+
+/// HTML with live reload is served without Range support.
+fn serve_injected(s: &AppState, ctx: &Ctx, html: Bytes, mut headers: HeaderMap) -> Response {
     let html = crate::livereload::maybe_inject(s, html.clone()).unwrap_or(html);
     set(
         &mut headers,

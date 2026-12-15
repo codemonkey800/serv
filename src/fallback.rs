@@ -1,30 +1,33 @@
 //! What happens when a path resolves to nothing: SPA file, proxy, 404.html, plain 404.
 //!
 //! Rules apply in order: `--spa`, then `-P` proxy, then a root `404.html`, then the
-//! built-in 404 (JSON or a small HTML page).
+//! built-in 404 (JSON or a small HTML page). An oversized SPA file goes straight to the built-in 404.
 //!
 //! The caller's rights apply to each step: a `--spa` file or `404.html` they may not read counts
 //! as missing (the next step runs), and a request they may not read is never proxied.
 
+use std::io;
 use std::net::SocketAddr;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use axum::body::Body;
+use axum::body::{Body, HttpBody};
 use axum::extract::{ConnectInfo, Request};
 use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use axum::http::{Method, StatusCode, Uri};
 use axum::response::Response;
 use bytes::Bytes;
+use http_body_util::{BodyExt, StreamBody};
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 use percent_encoding::percent_decode_str;
+use tokio::time::timeout;
 
 use crate::access::{Caller, Op};
 use crate::api::authz::{self, Asker};
-use crate::files::{accepts_html, prefers_json};
+use crate::files::{accepts_html, prefers_json, read_whole_file};
 use crate::names::NameFilter;
 use crate::safe_path::{self, Resolved};
 use crate::state::AppState;
@@ -47,9 +50,10 @@ pub async fn not_found(s: &AppState, req: Request) -> Response {
     let asker = Asker::of(&req);
     if let Some(spa) = &s.config.spa
         && wants_spa(&req)
-        && let Some(res) = serve_spa(s, &asker.caller, spa).await
+        && let Some(file) = resolve_root_file(s, &asker.caller, spa).await
+        && let Ok(res) = serve_spa(s, &file).await
     {
-        return res;
+        return res.unwrap_or_else(|| builtin_not_found(s, &req));
     }
     if let Some(upstream) = &s.config.proxy {
         if let Some(refused) = refuse_proxy(s, &asker, req.uri().path()) {
@@ -57,13 +61,17 @@ pub async fn not_found(s: &AppState, req: Request) -> Response {
         }
         return proxy(s, upstream, req).await;
     }
-    let path = req.uri().path().to_owned();
     if let Some(res) = serve_404_html(s, &asker.caller).await {
         return res;
     }
+    builtin_not_found(s, &req)
+}
+
+fn builtin_not_found(s: &AppState, req: &Request) -> Response {
     if prefers_json(req.headers()) {
         return crate::api::error(StatusCode::NOT_FOUND, "not_found", "not found");
     }
+    let path = req.uri().path();
     let prefix = &s.config.path_prefix;
     // `path` comes from the request and may not start with `/` (`GET *`), so don't `join`.
     default_page(Some(&format!("{prefix}{path}")), Some(&prefix.join("/")))
@@ -122,18 +130,19 @@ fn refuse_proxy(s: &AppState, asker: &Asker, url_path: &str) -> Option<Response>
     ))
 }
 
-async fn serve_spa(s: &AppState, caller: &Caller, spa: &str) -> Option<Response> {
-    let file = resolve_root_file(s, caller, spa).await?;
-    let bytes = read(&file).await?;
+async fn serve_spa(s: &AppState, file: &Resolved) -> io::Result<Option<Response>> {
+    let Some(bytes) = read_whole_file(file).await? else {
+        return Ok(None);
+    };
     let bytes = crate::livereload::maybe_inject(s, bytes.clone()).unwrap_or(bytes);
     let ct = crate::files::mime::content_type(file.rel.rsplit('/').next().unwrap_or(""), None);
-    let sandbox = authz::sandbox_file(s, &file, &ct);
-    Some(html_response(StatusCode::OK, &ct, bytes, sandbox))
+    let sandbox = authz::sandbox_file(s, file, &ct);
+    Ok(Some(html_response(StatusCode::OK, &ct, bytes, sandbox)))
 }
 
 async fn serve_404_html(s: &AppState, caller: &Caller) -> Option<Response> {
     let file = resolve_root_file(s, caller, "404.html").await?;
-    let bytes = read(&file).await?;
+    let bytes = read_whole_file(&file).await.ok()??;
     let bytes = crate::livereload::maybe_inject(s, bytes.clone()).unwrap_or(bytes);
     let ct = "text/html; charset=utf-8";
     let sandbox = authz::sandbox_file(s, &file, ct);
@@ -146,10 +155,6 @@ async fn resolve_root_file(s: &AppState, caller: &Caller, rel: &str) -> Option<R
     let path = format!("/{}", rel.trim_start_matches('/'));
     let r = authz::resolve_quiet(s, caller, &path).await?;
     (!r.is_dir()).then_some(r)
-}
-
-async fn read(file: &Resolved) -> Option<Bytes> {
-    tokio::fs::read(&file.fs_path).await.ok().map(Bytes::from)
 }
 
 fn html_response(status: StatusCode, content_type: &str, body: Bytes, sandbox: bool) -> Response {
@@ -267,6 +272,12 @@ fn bad_gateway(message: &str) -> Response {
     crate::api::error(StatusCode::BAD_GATEWAY, "bad_gateway", message)
 }
 
+/// Maximum wait for the upstream to send response headers.
+const PROXY_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Maximum wait for the next upstream body frame while the downstream is reading.
+const PROXY_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Forwards the request to `upstream` + path and query, streaming both bodies.
 async fn proxy(s: &AppState, upstream: &str, req: Request) -> Response {
     let Some(client) = client() else {
@@ -324,16 +335,55 @@ async fn proxy(s: &AppState, upstream: &str, req: Request) -> Response {
     *out.uri_mut() = uri;
     *out.headers_mut() = headers;
 
-    match client.request(out).await {
-        Ok(res) => {
+    proxy_response(
+        client,
+        upstream,
+        out,
+        PROXY_HEADER_TIMEOUT,
+        PROXY_BODY_IDLE_TIMEOUT,
+    )
+    .await
+}
+
+async fn proxy_response(
+    client: &ProxyClient,
+    upstream: &str,
+    out: Request,
+    header_timeout: Duration,
+    body_idle_timeout: Duration,
+) -> Response {
+    match timeout(header_timeout, client.request(out)).await {
+        Ok(Ok(res)) => {
             let (mut parts, incoming) = res.into_parts();
             strip_hop_by_hop(&mut parts.headers);
-            Response::from_parts(parts, Body::new(incoming))
+            let body = if incoming.is_end_stream() {
+                Body::empty()
+            } else {
+                // Time each frame separately. The stream polls upstream only when the
+                // downstream is ready, so downstream backpressure doesn't count as idle time.
+                let frames =
+                    futures_util::stream::try_unfold(incoming, move |mut incoming| async move {
+                        let next = timeout(body_idle_timeout, incoming.frame())
+                            .await
+                            .map_err(|_| {
+                                io::Error::new(io::ErrorKind::TimedOut, "upstream body stalled")
+                            })?
+                            .transpose()?;
+                        Ok::<_, axum::BoxError>(next.map(|frame| (frame, incoming)))
+                    });
+                Body::new(StreamBody::new(frames))
+            };
+            Response::from_parts(parts, body)
         }
-        Err(e) => {
-            tracing::debug!("proxy to {upstream} failed: {e}");
+        Ok(Err(e)) => {
+            tracing::debug!(%upstream, error = %e, "proxy request failed");
             bad_gateway("upstream unreachable")
         }
+        Err(_) => crate::api::error(
+            StatusCode::GATEWAY_TIMEOUT,
+            "gateway_timeout",
+            "upstream response headers timed out",
+        ),
     }
 }
 
@@ -359,6 +409,76 @@ fn strip_hop_by_hop(headers: &mut HeaderMap) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    async fn stalled_upstream(reply: &'static [u8]) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.write_all(reply).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        (url, task)
+    }
+
+    async fn request_upstream(url: &str) -> Response {
+        let req = Request::builder().uri(url).body(Body::empty()).unwrap();
+        proxy_response(
+            client().unwrap(),
+            url,
+            req,
+            Duration::from_millis(250),
+            Duration::from_millis(50),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn proxy_times_out_waiting_for_response_headers() {
+        let (url, upstream) = stalled_upstream(b"").await;
+        let res = timeout(Duration::from_secs(2), request_upstream(&url)).await;
+        upstream.abort();
+        let res = res.expect("proxy did not time out before the test deadline");
+        assert_eq!(res.status(), StatusCode::GATEWAY_TIMEOUT);
+        let bytes = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+        let error: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(error["error"], "gateway_timeout");
+    }
+
+    #[tokio::test]
+    async fn proxy_times_out_waiting_for_more_body_data() {
+        let (url, upstream) =
+            stalled_upstream(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\npart").await;
+        let res = timeout(Duration::from_secs(2), request_upstream(&url))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let mut body = res.into_body();
+        let frame = timeout(Duration::from_secs(2), body.frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.into_data().unwrap(), "part");
+        let frame = timeout(Duration::from_secs(2), body.frame()).await;
+        upstream.abort();
+        let err = frame
+            .expect("body did not time out before the test deadline")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            std::error::Error::source(&err)
+                .unwrap()
+                .downcast_ref::<std::io::Error>()
+                .unwrap()
+                .kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        assert!(body.frame().await.is_none());
+    }
 
     #[test]
     fn strips_hop_by_hop_and_connection_named() {

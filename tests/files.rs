@@ -493,6 +493,24 @@ async fn live_reload_html_has_no_range_support() {
     assert_eq!(res.status(), 206);
 }
 
+#[tokio::test]
+async fn oversized_html_is_served_without_live_reload_injection() {
+    let srv = common::spawn(|c| c.live_reload = true).await;
+    let html = format!("<html><body>{}</body></html>", "x".repeat(4 * 1024 * 1024));
+    srv.write("index.html", html.as_bytes());
+
+    let res = srv.get("/index.html").await;
+    assert_eq!(res.status(), 200);
+    assert!(
+        res.text().await.unwrap() == html,
+        "HTML should be unchanged"
+    );
+
+    let res = get_with(&srv, "/index.html", &[("range", "bytes=0-5")]).await;
+    assert_eq!(res.status(), 206);
+    assert_eq!(res.text().await.unwrap(), "<html>");
+}
+
 // ---------- not found, -e ----------
 
 #[tokio::test]
