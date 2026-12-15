@@ -2725,6 +2725,7 @@ dependencies = [
  "ignore",
  "image",
  "kamadak-exif",
+ "libc",
  "lru",
  "mimalloc",
  "mime_guess",

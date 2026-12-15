@@ -8,7 +8,10 @@ use std::sync::{PoisonError, RwLockWriteGuard};
 
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 
-use super::{Ctx, Existing, MOVE_GATE, WriteError, WriteResult, is_the_source, locate, sync_dir};
+use super::{
+    Ctx, Existing, MOVE_GATE, WriteError, WriteResult, is_the_source, locate, rename_no_replace,
+    sync_dir,
+};
 use crate::access::Op;
 use crate::api::list::Entry;
 use crate::safe_path::{self, PathError};
@@ -148,10 +151,9 @@ fn move_source(ctx: &Ctx, path: &str) -> WriteResult<(Existing, SourceId)> {
     Ok((src, id))
 }
 
-/// Moves `path` into the folder `dest`. Like [`super::rename`] it checks that the name is free
-/// and then renames, so a clash is a conflict and nothing is overwritten. The source is found
-/// without following its last component, so a symlink moves as the link itself; `dest` is
-/// resolved with the follow flag off, so it can't lead out of the root.
+/// Moves `path` into the folder `dest`. Like [`super::rename`] it treats a taken name as a
+/// conflict. A symlink moves as the link itself. The destination is resolved with the follow
+/// flag off, so it can't lead out of the root.
 pub fn move_entry(ctx: &Ctx, path: &str, dest: &str) -> WriteResult<Entry> {
     move_to(ctx, path, dest, None, false).map(|(entry, _)| entry)
 }
@@ -189,6 +191,7 @@ struct CheckedMove {
     dest_rel: String,
     name: String,
     replaced: Option<fs::Metadata>,
+    case_only: bool,
 }
 
 /// Validate a move, including authorization for both ends and any replacement.
@@ -301,13 +304,13 @@ fn check_move(
         return Err(WriteError::Conflict("already in that folder"));
     }
     let target = dir.fs_path.join(name);
-    let replaced = match fs::symlink_metadata(&target) {
+    let (replaced, case_only) = match fs::symlink_metadata(&target) {
         // A case-only rename on a case-insensitive filesystem sees the source itself.
         Ok(m)
             if same_folder
                 && is_the_source(&src.parent.fs_path, &src.lmeta, &src.name, name, &m) =>
         {
-            None
+            (None, true)
         }
         Ok(_) if !overwrite => return Err(WriteError::Conflict(CLASH)),
         Ok(m) => {
@@ -317,9 +320,9 @@ fn check_move(
             if src.path.starts_with(&target) {
                 return Err(WriteError::BadRequest(ONTO_ANCESTOR));
             }
-            Some(m)
+            (Some(m), false)
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (None, false),
         Err(e) => return Err(e.into()),
     };
     Ok(CheckedMove {
@@ -329,6 +332,7 @@ fn check_move(
         target,
         dest_rel: dir.rel,
         replaced,
+        case_only,
     })
 }
 
@@ -360,7 +364,13 @@ impl PreparedMove {
 
 impl CheckedMove {
     fn commit(self, ctx: &Ctx, mutation: RwLockWriteGuard<'_, ()>) -> WriteResult<(Entry, bool)> {
-        let displaced = commit_move(&self.source, self.id, &self.target, self.replaced.as_ref())?;
+        let displaced = commit_move(
+            &self.source,
+            self.id,
+            &self.target,
+            self.replaced.as_ref(),
+            self.case_only,
+        )?;
         drop(mutation);
         let entry = ctx.entry(&self.dest_rel, &self.name, &self.target);
         if let Some(displaced) = displaced {
@@ -377,15 +387,22 @@ fn commit_move(
     id: SourceId,
     target: &Path,
     replaced: Option<&fs::Metadata>,
+    case_only: bool,
 ) -> WriteResult<Option<Displaced>> {
     verify_source(src, id)?;
-    match replaced {
-        // A file over a file, or a link: one atomic rename.
-        Some(m) if src.lmeta.is_dir() || m.is_dir() => {
+    match (replaced, case_only) {
+        (Some(m), _) if src.lmeta.is_dir() || m.is_dir() => {
             replace(&src.path, target, m.is_dir()).map(Some)
         }
-        _ => {
+        // A file over a file or link, or a case-only rename of the source itself.
+        (Some(_), _) | (None, true) => {
             fs::rename(&src.path, target).map_err(rename_error)?;
+            Ok(None)
+        }
+        (None, false) => {
+            if !rename_no_replace(&src.path, target).map_err(rename_error)? {
+                return Err(WriteError::Conflict(CLASH));
+            }
             Ok(None)
         }
     }
@@ -555,6 +572,55 @@ mod tests {
     }
 
     #[test]
+    fn case_only_rename_works_for_rename_and_move() {
+        let (tmp, ctx) = setup();
+        write(tmp.path(), "source", "original");
+
+        let entry = super::super::rename(&ctx, "/source", "Source").unwrap();
+        assert_eq!(entry.name, "Source");
+        assert_eq!(
+            fs::read_dir(tmp.path())
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .file_name(),
+            "Source"
+        );
+
+        let (entry, replaced) = move_to(&ctx, "/Source", "/", Some("SOURCE"), false).unwrap();
+        assert_eq!(entry.name, "SOURCE");
+        assert!(!replaced);
+        assert_eq!(
+            fs::read_dir(tmp.path())
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .file_name(),
+            "SOURCE"
+        );
+        assert_eq!(read(tmp.path(), "SOURCE"), "original");
+    }
+
+    #[test]
+    fn move_commit_refuses_an_occupied_destination() {
+        let (tmp, ctx) = setup();
+        write(tmp.path(), "source", "original");
+        write(tmp.path(), "target", "existing");
+        let (src, id) = move_source(&ctx, "/source").unwrap();
+        let target = tmp.path().join("target");
+
+        let result = commit_move(&src, id, &target, None, false);
+        assert!(
+            matches!(result, Err(WriteError::Conflict(CLASH))),
+            "{result:?}"
+        );
+        assert_eq!(read(tmp.path(), "source"), "original");
+        assert_eq!(read(tmp.path(), "target"), "existing");
+    }
+
+    #[test]
     fn a_source_replaced_after_lookup_is_a_conflict() {
         let (tmp, ctx) = setup();
         mkdir(tmp.path(), "d");
@@ -564,7 +630,7 @@ mod tests {
 
         let target = tmp.path().join("d/source");
         let assert_conflict = || {
-            let result = commit_move(&src, id, &target, None);
+            let result = commit_move(&src, id, &target, None, false);
             assert!(
                 matches!(result, Err(WriteError::Conflict(SOURCE_CHANGED))),
                 "{result:?}"

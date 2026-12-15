@@ -400,16 +400,19 @@ pub fn rename(ctx: &Ctx, path: &str, new_name: &str) -> WriteResult<Entry> {
     match fs::symlink_metadata(&dst) {
         // A case-only rename on a case-insensitive filesystem sees the source itself.
         Ok(m)
-            if !(new_name != src.name
-                && is_the_source(&src.parent.fs_path, &src.lmeta, &src.name, new_name, &m)) =>
+            if new_name != src.name
+                && is_the_source(&src.parent.fs_path, &src.lmeta, &src.name, new_name, &m) =>
         {
-            return Err(WriteError::Conflict("the new name already exists"));
+            fs::rename(&src.path, &dst)?;
         }
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if !rename_no_replace(&src.path, &dst)? {
+                return Err(WriteError::Conflict("the new name already exists"));
+            }
+        }
+        Ok(_) => return Err(WriteError::Conflict("the new name already exists")),
         Err(e) => return Err(e.into()),
     }
-    fs::rename(&src.path, &dst)?;
     ctx.entry(&src.parent.rel, new_name, &dst)
 }
 
@@ -945,6 +948,62 @@ fn check_numbered_name(name: &str, n: u32) -> WriteResult<String> {
     Ok(numbered)
 }
 
+/// Renames `from` to `to` unless `to` exists. `Ok(false)` means the name is taken.
+fn rename_no_replace(from: &Path, to: &Path) -> io::Result<bool> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    match rename_no_replace_platform(from, to) {
+        Ok(()) => return Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::ENOSYS | libc::EINVAL | libc::ENOTSUP)
+            ) => {}
+        Err(e) => return Err(e),
+    }
+
+    // The upload placement fallback applies to regular files. Keep check-then-rename
+    // for other entry types, and for all entries on Windows.
+    #[cfg(not(windows))]
+    if fs::symlink_metadata(from)?.is_file() {
+        return place_no_replace(from, to);
+    }
+    match fs::symlink_metadata(to) {
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => fs::rename(from, to).map(|()| true),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rename_no_replace_platform(from: &Path, to: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let from = CString::new(from.as_os_str().as_bytes()).map_err(io::Error::other)?;
+    let to = CString::new(to.as_os_str().as_bytes()).map_err(io::Error::other)?;
+    // Both pointers remain valid NUL-terminated paths throughout the call.
+    #[cfg(target_os = "linux")]
+    let result = unsafe {
+        // Use the syscall directly so older C libraries need no renameat2 symbol.
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let result = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 /// Moves `part` to `target` without ever replacing something already there. `Ok(true)` means
 /// it was placed (and `part` is gone); `Ok(false)` means the name is taken and `part` is still
 /// there. A hard link is atomic no-replace; filesystems without them use
@@ -1222,6 +1281,50 @@ mod tests {
         let p = dir.join(".serv-upload-test.part");
         fs::write(&p, body).unwrap();
         p
+    }
+
+    #[test]
+    fn rename_no_replace_refuses_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("from");
+        let to = dir.path().join("to");
+        fs::write(&from, "source").unwrap();
+        fs::write(&to, "destination").unwrap();
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        assert_eq!(
+            rename_no_replace_platform(&from, &to).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert!(!rename_no_replace(&from, &to).unwrap());
+        assert_eq!(fs::read_to_string(&from).unwrap(), "source");
+        assert_eq!(fs::read_to_string(&to).unwrap(), "destination");
+    }
+
+    #[test]
+    fn rename_no_replace_refuses_an_existing_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("from");
+        let to = dir.path().join("to");
+        fs::create_dir(&from).unwrap();
+        fs::create_dir(&to).unwrap();
+        fs::write(from.join("file"), "source").unwrap();
+
+        assert!(!rename_no_replace(&from, &to).unwrap());
+        assert_eq!(fs::read_to_string(from.join("file")).unwrap(), "source");
+        assert_eq!(fs::read_dir(&to).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn rename_no_replace_places_on_a_free_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("from");
+        let to = dir.path().join("to");
+        fs::write(&from, "source").unwrap();
+
+        assert!(rename_no_replace(&from, &to).unwrap());
+        assert!(!from.exists());
+        assert_eq!(fs::read_to_string(&to).unwrap(), "source");
     }
 
     #[test]
