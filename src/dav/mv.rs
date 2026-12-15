@@ -66,6 +66,10 @@ pub async fn handle(s: &AppState, req: Request) -> Response {
     if src_key == dest_key {
         return same_place();
     }
+    let parsed_if = match door::parse_if_header(req.headers()) {
+        Ok(parsed) => parsed,
+        Err(res) => return res,
+    };
     // A folder moves with everything in it, so a `Depth` that says otherwise is a 400 (RFC 4918
     // 9.2.2). A file ignores it.
     if matches!(depth, Some(Depth::Zero | Depth::One)) && is_folder(s, &asker, &src).await {
@@ -91,7 +95,9 @@ pub async fn handle(s: &AppState, req: Request) -> Response {
     // The source goes with every lock below it; the destination may be a folder this replaces,
     // so it takes the locks below it too (for a name that is free that is `Member`).
     let touches = [(Touch::Tree, src.as_str()), (Touch::Tree, dest.as_str())];
-    if let Err(res) = door::lock_gate(s, &asker, req.headers(), &src, &touches).await {
+    if let Err(res) =
+        door::lock_gate_with_parsed_if(s, &asker, req.headers(), &src, &touches, parsed_if).await
+    {
         return res;
     }
     let moved = blocking(move || prepared.execute(&write_ctx)).await;

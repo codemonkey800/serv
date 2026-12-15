@@ -217,6 +217,21 @@ async fn overwrite_f_on_a_taken_name_is_412_and_touches_nothing() {
 }
 
 #[tokio::test]
+async fn a_malformed_if_header_is_400_even_when_the_destination_exists() {
+    let srv = writable().await;
+    srv.write("a.txt", b"source");
+    srv.write("b.txt", b"destination");
+
+    for to in ["/dav/c.txt", "/dav/b.txt"] {
+        let res = mv_with(&srv, "/dav/a.txt", to, &[("overwrite", "F"), ("if", "(")]).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{to}");
+    }
+    assert_eq!(read(&srv, "a.txt"), "source");
+    assert_eq!(read(&srv, "b.txt"), "destination");
+    assert!(!exists(&srv, "c.txt"));
+}
+
+#[tokio::test]
 async fn overwrite_t_is_the_default_and_replaces_with_204() {
     let srv = writable().await;
     srv.write("a.txt", b"new");

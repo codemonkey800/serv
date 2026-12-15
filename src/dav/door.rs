@@ -293,6 +293,24 @@ pub fn locked() -> Response {
     )
 }
 
+/// Parses the optional `If` header without consulting paths or locks.
+pub(super) fn parse_if_header(headers: &HeaderMap) -> Result<Option<ifheader::IfHeader>, Response> {
+    let mut lines = headers.get_all("if").iter();
+    let Some(first) = lines.next() else {
+        return Ok(None);
+    };
+    let bad = || json_error(StatusCode::BAD_REQUEST, "bad_request", "invalid If header");
+    if lines.next().is_some() {
+        return Err(bad());
+    }
+    first
+        .to_str()
+        .ok()
+        .and_then(|v| ifheader::parse(v).ok())
+        .map(Some)
+        .ok_or_else(bad)
+}
+
 /// The lock check every write verb runs after its guards (D24, D25). `request_rest` is the
 /// request URL's `rest` (what an untagged `If` list is about); each `touches` entry says what
 /// the verb does at a `rest`: [`Touch::Path`] (an existing resource's content), [`Touch::Member`]
@@ -309,18 +327,21 @@ pub async fn lock_gate(
     request_rest: &str,
     touches: &[(Touch, &str)],
 ) -> Result<Vec<String>, Response> {
+    let parsed = parse_if_header(headers)?;
+    lock_gate_with_parsed_if(s, asker, headers, request_rest, touches, parsed).await
+}
+
+/// Evaluates the conditions and checks the locks after the caller's path checks.
+pub(super) async fn lock_gate_with_parsed_if(
+    s: &AppState,
+    asker: &Asker,
+    headers: &HeaderMap,
+    request_rest: &str,
+    touches: &[(Touch, &str)],
+    parsed: Option<ifheader::IfHeader>,
+) -> Result<Vec<String>, Response> {
     let mut tokens = Vec::new();
-    let mut lines = headers.get_all("if").iter();
-    if let Some(first) = lines.next() {
-        let bad = || json_error(StatusCode::BAD_REQUEST, "bad_request", "invalid If header");
-        if lines.next().is_some() {
-            return Err(bad());
-        }
-        let parsed = first
-            .to_str()
-            .ok()
-            .and_then(|v| ifheader::parse(v).ok())
-            .ok_or_else(bad)?;
+    if let Some(parsed) = parsed {
         let etags = current_etags(s, asker, headers, request_rest, &parsed).await;
         let now = Instant::now();
         let holds = parsed.holds(|resource, cond| {
