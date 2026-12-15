@@ -967,3 +967,32 @@ async fn a_caller_who_writes_only_inside_a_folder_may_lock_and_patch_the_folder_
         assert_eq!(r.status(), StatusCode::FORBIDDEN, "LOCK {path}");
     }
 }
+
+#[tokio::test]
+async fn maintaining_a_deep_lock_requires_write_at_the_request_path() {
+    let t = server(
+        &["writable/read-only"],
+        vec![
+            rule("/", &[("alice", "all")]),
+            rule("/writable/read-only", &[("alice", "read")]),
+        ],
+    )
+    .await;
+    t.write("writable/read-only/file.txt", b"x");
+    let token = lock(&t, "/dav/writable", ALICE, None).await;
+    let path = "/dav/writable/read-only/file.txt";
+    let refresh = call(&t, "LOCK", path, ALICE)
+        .header("if", untagged(&token))
+        .send()
+        .await
+        .unwrap();
+    let unlock = call(&t, "UNLOCK", path, ALICE)
+        .header("lock-token", format!("<{token}>"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        (refresh.status(), unlock.status()),
+        (StatusCode::FORBIDDEN, StatusCode::FORBIDDEN)
+    );
+}

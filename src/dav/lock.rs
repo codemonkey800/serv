@@ -50,20 +50,15 @@ async fn lock(s: &AppState, req: Request) -> Response {
     if let Err(r) = door::refuse_probe(&rest, true) {
         return r;
     }
-    // The mount itself has no name; any other path is checked for the names serv keeps (before
-    // the key, whose name filter would answer a 404 for a `.part` name).
-    let target = if rest.trim_end_matches('/').is_empty() {
-        None
-    } else {
-        let (parent, name) = match door::split(&rest) {
-            Ok(p) => p,
-            Err(r) => return r,
-        };
-        if let Err(r) = door::refuse_reserved(&rest, &name) {
-            return r;
-        }
-        Some((parent, name))
+    let target = match target_of(&rest) {
+        Ok(target) => target,
+        Err(r) => return r,
     };
+    if let Some((_, name)) = &target
+        && let Err(r) = door::refuse_reserved(&rest, name)
+    {
+        return r;
+    }
     let key = match door::lock_key(&rest) {
         Ok(k) => k,
         Err(r) => return r,
@@ -82,7 +77,10 @@ async fn lock(s: &AppState, req: Request) -> Response {
     };
     let timeout = locks::parse_timeout(req.headers().get("timeout").and_then(|v| v.to_str().ok()));
     if req.body().is_end_stream() && api_fs::content_length(req.headers()).unwrap_or(0) == 0 {
-        // A bodyless refresh evaluates the If header without touching a path.
+        if let Err(r) = guard_at(s, &asker, &rest, &key, target).await {
+            return r;
+        }
+        // A bodyless refresh evaluates the If header without applying write lock scopes.
         let tokens = match door::lock_gate(s, &asker, req.headers(), &rest, &[]).await {
             Ok(t) => t,
             Err(r) => return r,
@@ -181,6 +179,35 @@ struct Lockable<'a> {
     target: Option<(String, String)>,
 }
 
+/// The mount has no name. Other paths identify a parent folder and a name in it.
+fn target_of(rest: &str) -> Result<Option<(String, String)>, Response> {
+    if rest.trim_end_matches('/').is_empty() {
+        Ok(None)
+    } else {
+        door::split(rest).map(Some)
+    }
+}
+
+/// Checks the current write rule at the request path before refreshing or releasing a lock.
+async fn guard_at(
+    s: &AppState,
+    asker: &Asker,
+    rest: &str,
+    key: &Path,
+    target: Option<(String, String)>,
+) -> Result<(), Response> {
+    let place = look(s, rest, target).await;
+    if place.may_lock(s, asker, key) {
+        Ok(())
+    } else {
+        Err(authz::refuse(
+            s,
+            asker,
+            "locking is not allowed here".into(),
+        ))
+    }
+}
+
 /// A `LOCK` with a `lockinfo`: a new lock on an existing path, or on a missing one, which then
 /// gets an empty file. No `read` is needed: whoever may write in the folder may lock there, as an
 /// upload-only caller must to finish a save (D6).
@@ -208,17 +235,7 @@ async fn take(
     }
     let place = look(s, rest, target.clone()).await;
     let deep = deep && place.is_dir;
-    // Any write operation in the folder holding the path, as asked and for real (D4).
-    if place.exists
-        && !door::may_lock_at(
-            s,
-            &asker.caller,
-            &key,
-            place.real.as_deref(),
-            place.real_parent.as_deref(),
-            deep,
-        )
-    {
+    if place.exists && !place.may_lock(s, asker, &key) {
         return refuse();
     }
     let new_file = match (target, place.exists) {
@@ -319,6 +336,17 @@ struct Place {
 }
 
 impl Place {
+    fn may_lock(&self, s: &AppState, asker: &Asker, key: &Path) -> bool {
+        door::may_lock_at(
+            s,
+            &asker.caller,
+            key,
+            self.real.as_deref(),
+            self.real_parent.as_deref(),
+            self.is_dir,
+        )
+    }
+
     fn missing() -> Place {
         Place {
             exists: false,
@@ -462,6 +490,15 @@ async fn unlock(s: &AppState, req: Request) -> Response {
             "UNLOCK needs a Lock-Token header like <opaquelocktoken:...>",
         );
     };
+    // Resolve permissions for the same normalized path used to look up the lock.
+    let rest = crate::media::encode_path(&rel_of(&key));
+    let target = match target_of(&rest) {
+        Ok(target) => target,
+        Err(r) => return r,
+    };
+    if let Err(r) = guard_at(s, &asker, &rest, &key, target).await {
+        return r;
+    }
     match s.locks.unlock(&token, &key, &asker.caller, Instant::now()) {
         Ok(()) => door::empty(StatusCode::NO_CONTENT),
         Err(UnlockError::NoSuchLock) => json_error(

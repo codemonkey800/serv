@@ -21,6 +21,8 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
 pub const MAX_TIMEOUT: Duration = Duration::from_secs(3600);
 /// Live locks at most; past this `LOCK` answers 507.
 pub const MAX_LOCKS: usize = 4096;
+/// Live locks per caller at most, with one shared count for anonymous callers.
+const MAX_LOCKS_PER_CALLER: usize = 256;
 /// The most bytes of owner text kept.
 pub const MAX_OWNER: usize = 1024;
 
@@ -74,7 +76,7 @@ impl Lock {
 pub enum LockError {
     /// A live lock covers the path, or sits below a deep request.
     Locked,
-    /// `MAX_LOCKS` live locks already.
+    /// The server or the caller has reached its live lock limit.
     Full,
 }
 
@@ -107,10 +109,11 @@ fn guard<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The timeout to grant for an asked-for one: absent is `DEFAULT_TIMEOUT`, and nothing goes past
-/// `MAX_TIMEOUT`.
+/// An absent or zero timeout gets `DEFAULT_TIMEOUT`. The maximum is `MAX_TIMEOUT`.
 pub fn clamp(requested: Option<Duration>) -> Duration {
-    requested.map_or(DEFAULT_TIMEOUT, |t| t.min(MAX_TIMEOUT))
+    requested
+        .filter(|t| !t.is_zero())
+        .map_or(DEFAULT_TIMEOUT, |t| t.min(MAX_TIMEOUT))
 }
 
 /// Reads a `Timeout` header: the first `Second-N` or `Infinite` entry wins, anything unreadable
@@ -178,7 +181,9 @@ impl Locks {
         if covered || below {
             return Err(LockError::Locked);
         }
-        if table.len() >= MAX_LOCKS {
+        if table.len() >= MAX_LOCKS
+            || table.values().filter(|l| l.caller == *caller).count() >= MAX_LOCKS_PER_CALLER
+        {
             return Err(LockError::Full);
         }
         let timeout = timeout.min(MAX_TIMEOUT);
@@ -751,14 +756,20 @@ mod tests {
         assert!(l.is_empty());
     }
 
+    fn full_table(now: Instant) -> Locks {
+        let l = Locks::new();
+        for i in 0..MAX_LOCKS {
+            let caller = user(&format!("user-{}", i / MAX_LOCKS_PER_CALLER));
+            take(&l, &format!("f{i}"), false, &caller, now).unwrap();
+        }
+        l
+    }
+
     #[test]
     fn the_table_is_bounded() {
-        let l = Locks::new();
         let now = Instant::now();
+        let l = full_table(now);
         let amy = user("amy");
-        for i in 0..MAX_LOCKS {
-            take(&l, &format!("f{i}"), false, &amy, now).unwrap();
-        }
         assert_eq!(take(&l, "one-more", false, &amy, now), Err(LockError::Full));
         assert_eq!(l.len(), MAX_LOCKS);
         // Expiry frees room.
@@ -767,13 +778,12 @@ mod tests {
 
     #[test]
     fn a_conflict_beats_full() {
-        let l = Locks::new();
         let now = Instant::now();
-        let amy = user("amy");
-        for i in 0..MAX_LOCKS {
-            take(&l, &format!("f{i}"), false, &amy, now).unwrap();
-        }
-        assert_eq!(take(&l, "f0", false, &amy, now), Err(LockError::Locked));
+        let l = full_table(now);
+        assert_eq!(
+            take(&l, "f0", false, &user("amy"), now),
+            Err(LockError::Locked)
+        );
     }
 
     #[test]

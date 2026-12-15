@@ -25,7 +25,8 @@ Each verb needs what its API twin needs:
 | `DELETE` | `delete` |
 | `MOVE` | `rename` at both ends within one rule. Across rules, `read` and `delete` at the source and `upload` at the destination, plus `mkdir` there for a folder. Replacing an entry also requires `delete` there. |
 | `COPY` | `read` on the source, `upload` or `mkdir` at the destination |
-| `LOCK` | A write permission. A lock on a whole folder needs one in that folder itself |
+| `LOCK` | Any write permission (`upload`, `mkdir`, `rename`, `delete`, or `edit`) at the path or its parent for a file. A folder needs one in the folder itself at both `Depth: 0` and `Depth: infinity`. |
+| `LOCK` refresh and `UNLOCK` | The caller must own the lock and still meet the write permission rule at the request path. |
 
 For `MOVE`, a rule boundary in either the requested paths or the real locations requires the cross-rule permissions at both locations. The request guard accepts `rename` in any rule, or both `delete` and `upload`, which can come from different rules.
 
@@ -41,6 +42,7 @@ For `MOVE`, a rule boundary in either the requested paths or the real locations 
 ## Locks and copies
 
 - **Locks are in memory.** Finder and Office lock a file while it is open. serv keeps exclusive locks, up to an hour each, only until it restarts, and they stop other WebDAV writers: the browser and the API don't look at them. A lock belongs to the user who took it.
+- **Lock limits.** Each caller can hold up to 256 live locks, and the server can hold up to 4096 total. A new lock over either limit gets `507 Insufficient Storage`. An omitted timeout or `Timeout: Second-0` grants ten minutes.
 - **Copy limits.** `COPY` copies at most a million entries, never follows symlinks, skips what the caller can't read, and answers `207` with the entries that failed when only some did. Recursive copies have a 64 GiB total limit on regular file sizes, alongside the per-file `--max-upload` limit. If the tree exceeds 64 GiB at the initial check, the server returns `507 Insufficient Storage` before changing the destination. If it exceeds the limit during copying, the server stops and includes a `507` entry in the `207` response. Files already copied remain in place.
 - **Properties.** `PROPPATCH` is accepted and ignored: serv stores no properties.
 
