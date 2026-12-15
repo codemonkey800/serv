@@ -4,7 +4,8 @@
 //! When the root is one file, the watcher is on its parent folder instead (non-recursive, so
 //! an atomic save that renames over the file is still seen) and events for anything but the
 //! file itself are dropped.
-//! Each batch is published after a quiet period or a maximum wait. Each subscriber keeps only
+//! A batch is published after a quiet period, a maximum wait, or when its history fills.
+//! Subscribers joining during a batch receive its readable changes. Each subscriber keeps only
 //! the paths it may read and receives a `css` event for CSS-only changes, or a full `reload`
 //! when any readable path is non-CSS or the subscriber's batch overflowed. Upload temp files
 //! (`.serv-upload-*.part`) and paths excluded by the [`NameFilter`] are filtered before queueing.
@@ -38,6 +39,9 @@ const MAX_BATCH_PATHS: usize = 10_000;
 /// Maximum number of pending watcher messages while the debounce worker catches up.
 const MAX_PENDING_PATHS: usize = 10_000;
 
+/// Maximum recorded paths retained for subscribers joining a pending batch.
+const MAX_BATCH_HISTORY: usize = MAX_BATCH_PATHS + MAX_PENDING_PATHS;
+
 /// Number of published changes buffered for a subscriber.
 const SUBSCRIBER_BUFFER: usize = 64;
 
@@ -60,7 +64,19 @@ pub struct Change {
 }
 
 #[derive(Default)]
-struct Subscribers(Mutex<Vec<Subscriber>>);
+struct Subscribers(Mutex<Batch>);
+
+#[derive(Default)]
+struct Batch {
+    subscribers: Vec<Subscriber>,
+    history: Vec<RecordedPath>,
+}
+
+struct RecordedPath {
+    // ReadFilter takes root-relative paths with a leading slash.
+    requested: String,
+    resolved: Option<String>,
+}
 
 struct Subscriber {
     filter: ReadFilter,
@@ -69,17 +85,64 @@ struct Subscriber {
     change: Option<Change>,
 }
 
+impl Subscriber {
+    /// Count paths after both access checks. Keep only the event and its representative path.
+    fn record(&mut self, path: &RecordedPath) {
+        let allowed = self.filter.uniform().unwrap_or_else(|| {
+            self.filter.allows(&path.requested)
+                && path
+                    .resolved
+                    .as_deref()
+                    .is_none_or(|real| self.filter.allows(real))
+        });
+        if !allowed {
+            return;
+        }
+        let change = self.change.get_or_insert_with(|| Change {
+            event: "css",
+            path: String::new(),
+        });
+        if self.count == MAX_BATCH_PATHS {
+            change.event = "reload";
+            return;
+        }
+        self.count += 1;
+        if !is_css(&path.requested) {
+            change.event = "reload";
+        }
+        change.path.clear();
+        change.path.push_str(&path.requested[1..]);
+    }
+}
+
+impl Batch {
+    fn publish(&mut self) {
+        self.history.clear();
+        self.subscribers.retain_mut(|subscriber| {
+            subscriber.count = 0;
+            match subscriber.change.take() {
+                Some(change) => subscriber.tx.send(change).is_ok(),
+                None => subscriber.tx.receiver_count() != 0,
+            }
+        });
+    }
+}
+
 impl Subscribers {
     fn subscribe(&self, filter: ReadFilter) -> broadcast::Receiver<Change> {
         let (tx, rx) = broadcast::channel(SUBSCRIBER_BUFFER);
-        let mut subscribers = self.0.lock().unwrap();
-        subscribers.retain(|s| s.tx.receiver_count() != 0);
-        subscribers.push(Subscriber {
+        let mut batch = self.0.lock().unwrap();
+        batch.subscribers.retain(|s| s.tx.receiver_count() != 0);
+        let mut subscriber = Subscriber {
             filter,
             tx,
             count: 0,
             change: None,
-        });
+        };
+        for path in &batch.history {
+            subscriber.record(path);
+        }
+        batch.subscribers.push(subscriber);
         rx
     }
 
@@ -88,45 +151,23 @@ impl Subscribers {
         self.record(relative, real.as_deref());
     }
 
-    /// Count paths after both access checks. Keep only the event and its representative path.
     fn record(&self, path: &str, real: Option<&str>) {
-        let path_for_filter = format!("/{path}");
-        let real_for_filter = real.filter(|r| *r != path).map(|r| format!("/{r}"));
-        for subscriber in self.0.lock().unwrap().iter_mut() {
-            let allowed = subscriber.filter.uniform().unwrap_or_else(|| {
-                subscriber.filter.allows(&path_for_filter)
-                    && real_for_filter
-                        .as_deref()
-                        .is_none_or(|r| subscriber.filter.allows(r))
-            });
-            if !allowed {
-                continue;
-            }
-            let change = subscriber.change.get_or_insert_with(|| Change {
-                event: "css",
-                path: String::new(),
-            });
-            if subscriber.count == MAX_BATCH_PATHS {
-                change.event = "reload";
-                continue;
-            }
-            subscriber.count += 1;
-            if !is_css(path) {
-                change.event = "reload";
-            }
-            change.path.clear();
-            change.path.push_str(path);
+        let path = RecordedPath {
+            requested: format!("/{path}"),
+            resolved: real.filter(|r| *r != path).map(|r| format!("/{r}")),
+        };
+        let mut batch = self.0.lock().unwrap();
+        for subscriber in &mut batch.subscribers {
+            subscriber.record(&path);
+        }
+        batch.history.push(path);
+        if batch.history.len() == MAX_BATCH_HISTORY {
+            batch.publish();
         }
     }
 
     fn publish(&self) {
-        self.0.lock().unwrap().retain_mut(|subscriber| {
-            subscriber.count = 0;
-            match subscriber.change.take() {
-                Some(change) => subscriber.tx.send(change).is_ok(),
-                None => subscriber.tx.receiver_count() != 0,
-            }
-        });
+        self.0.lock().unwrap().publish();
     }
 }
 
@@ -181,7 +222,7 @@ impl Reload {
         self.inner.is_some()
     }
 
-    /// A receiver for readable changes recorded after subscribing, or `None` when disabled.
+    /// A receiver for readable changes from the pending and future batches, or `None` when disabled.
     pub fn subscribe(&self, filter: ReadFilter) -> Option<broadcast::Receiver<Change>> {
         self.inner.as_ref().map(|i| i.subscribers.subscribe(filter))
     }
@@ -444,6 +485,71 @@ mod tests {
             absolute: root.join(&relative),
             relative,
         }
+    }
+
+    #[test]
+    fn subscriber_joining_pending_batch_receives_readable_changes() {
+        let subscribers = Subscribers::default();
+        subscribers.record("pub/site.css", None);
+        subscribers.record("private/index.html", None);
+        subscribers.record("pub/link/index.html", Some("private/index.html"));
+
+        let mut public =
+            subscribers.subscribe(anonymous_filter(&[("", Ops::NONE), ("pub", Ops::READ)]));
+        let mut denied = subscribers.subscribe(anonymous_filter(&[("", Ops::NONE)]));
+        subscribers.publish();
+
+        assert_eq!(
+            public.try_recv().unwrap(),
+            Change {
+                event: "css",
+                path: "pub/site.css".to_owned(),
+            }
+        );
+        assert!(matches!(
+            denied.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+
+        let mut after_publish = subscribers.subscribe(ReadFilter::all());
+        subscribers.publish();
+        assert!(matches!(
+            after_publish.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn full_batch_history_is_published_before_recording_more_paths() {
+        let subscribers = Subscribers::default();
+        let public_filter = anonymous_filter(&[("", Ops::NONE), ("pub", Ops::READ)]);
+        let mut public = subscribers.subscribe(public_filter.clone());
+        subscribers.record("pub/first.css", None);
+        for _ in 1..MAX_BATCH_HISTORY {
+            subscribers.record("private/index.html", None);
+        }
+        assert_eq!(
+            public.try_recv().unwrap(),
+            Change {
+                event: "css",
+                path: "pub/first.css".to_owned(),
+            }
+        );
+
+        subscribers.record("pub/second.css", None);
+        let mut late = subscribers.subscribe(public_filter);
+        subscribers.publish();
+        assert_eq!(
+            late.try_recv().unwrap(),
+            Change {
+                event: "css",
+                path: "pub/second.css".to_owned(),
+            }
+        );
+        assert!(matches!(
+            late.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
     }
 
     #[test]
