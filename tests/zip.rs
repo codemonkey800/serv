@@ -162,6 +162,50 @@ async fn entry_bytes_mime_and_headers() {
 }
 
 #[tokio::test]
+async fn unsupported_compression_is_listed_but_refused() {
+    let s = spawn(|_| {}).await;
+    let mut w = ZipWriter::new(Cursor::new(Vec::new()));
+    w.start_file(
+        "note.txt",
+        SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+    )
+    .expect("start stored file");
+    w.write_all(b"stored body").expect("write entry");
+    let mut zip = w.finish().expect("finish zip").into_inner();
+    s.write("stored.zip", &zip);
+
+    let res = s
+        .get("/__serv/zip/entry?path=/stored.zip&entry=note.txt")
+        .await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.bytes().await.expect("body").as_ref(), b"stored body");
+
+    // Set the compression method to bzip2 in both ZIP headers.
+    let central = zip
+        .windows(4)
+        .position(|bytes| bytes == b"PK\x01\x02")
+        .expect("central directory header");
+    let bzip2 = 12u16.to_le_bytes();
+    zip[8..10].copy_from_slice(&bzip2);
+    zip[central + 10..central + 12].copy_from_slice(&bzip2);
+    s.write("unsupported.zip", &zip);
+
+    let (status, v) = json(&s, "/__serv/api/zip/list?path=/unsupported.zip").await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(
+        names(&v),
+        vec![("note.txt".into(), false, "note.txt".into())]
+    );
+
+    let res = s
+        .get("/__serv/zip/entry?path=/unsupported.zip&entry=note.txt")
+        .await;
+    assert_eq!(res.status(), 415);
+    let v: Value = res.json().await.expect("json body");
+    assert_eq!(v["error"], "unsupported");
+}
+
+#[tokio::test]
 async fn encrypted_entry_is_unsupported() {
     let s = spawn(|_| {}).await;
     let mut w = ZipWriter::new(Cursor::new(Vec::new()));

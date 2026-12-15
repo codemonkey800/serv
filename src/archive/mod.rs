@@ -21,8 +21,8 @@ use bytes::Bytes;
 use lru::LruCache;
 use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
-use zip::ZipArchive;
 use zip::result::ZipError;
+use zip::{CompressionMethod, ZipArchive};
 
 use crate::config::Config;
 use crate::kind::{self, Kind};
@@ -248,6 +248,12 @@ impl ZipIndex {
                 }
                 if data.encrypted() {
                     return Err(ArchiveError::Encrypted);
+                }
+                if !matches!(
+                    data.compression(),
+                    CompressionMethod::Stored | CompressionMethod::Deflated
+                ) {
+                    return Err(ArchiveError::Unsupported);
                 }
                 Ok(i)
             })();
