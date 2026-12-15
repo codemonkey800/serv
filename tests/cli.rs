@@ -779,6 +779,16 @@ fn hash_password_bin(args: &[&str], stdin: &[u8]) -> Finished {
 fn hash_password_prints_the_hash_of_piped_input() {
     let out = hash_password_bin(&["--hash-password"], b"hunter2\n");
     assert!(out.status.success(), "{}", out.stderr);
+    assert!(out.stdout.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"));
+    assert_eq!(out.stderr, "");
+
+    let second = hash_password_bin(&["--hash-password"], b"hunter2\n");
+    assert!(second.status.success(), "{}", second.stderr);
+    let salt = |out: Finished| out.stdout.split('$').nth(4).unwrap().to_owned();
+    assert_ne!(salt(out), salt(second));
+
+    let out = hash_password_bin(&["--hash-password=sha256"], b"hunter2\n");
+    assert!(out.status.success(), "{}", out.stderr);
     assert_eq!(out.stdout, format!("{}\n", Scheme::Sha256.hash(b"hunter2")));
     assert_eq!(out.stderr, "");
 
@@ -792,7 +802,7 @@ fn hash_password_prints_the_hash_of_piped_input() {
 fn hash_password_ignores_one_trailing_line_ending() {
     let want = format!("{}\n", Scheme::Sha256.hash(b"hunter2"));
     for input in [&b"hunter2"[..], b"hunter2\n", b"hunter2\r\n"] {
-        let out = hash_password_bin(&["--hash-password"], input);
+        let out = hash_password_bin(&["--hash-password=sha256"], input);
         assert!(out.status.success(), "{input:?}: {}", out.stderr);
         assert_eq!(out.stdout, want, "{input:?}");
     }
@@ -832,7 +842,7 @@ fn hash_password_skips_the_config_file() {
     cmd.env("SERV_CONFIG", &missing).arg("--hash-password");
     let out = run_with_deadline(cmd, b"hunter2\n");
     assert!(out.status.success(), "{}", out.stderr);
-    assert_eq!(out.stdout, format!("{}\n", Scheme::Sha256.hash(b"hunter2")));
+    assert!(out.stdout.starts_with("$argon2id$"), "{}", out.stdout);
 }
 
 /// The helper ignores the environment: an empty credential or a bad value in an unrelated
@@ -854,7 +864,12 @@ fn hash_password_ignores_the_environment() {
                 "{var}={value:?} {arg}: {}",
                 out.stderr
             );
-            assert!(out.stdout.starts_with("sha"), "{var}: {}", out.stdout);
+            let prefix = if arg.ends_with("sha512") {
+                "sha512:"
+            } else {
+                "$argon2id$"
+            };
+            assert!(out.stdout.starts_with(prefix), "{var}: {}", out.stdout);
         }
     }
 }
@@ -1051,7 +1066,7 @@ fn parse_cli(args: &[&str]) -> Result<Cli, clap::Error> {
 fn hash_password_parses_a_scheme_only_after_equals() {
     assert_eq!(
         parse_cli(&["--hash-password"]).unwrap().hash_password,
-        Some(Scheme::Sha256)
+        Some(Scheme::Argon2id)
     );
     assert_eq!(
         parse_cli(&["--hash-password=sha512"])
@@ -1062,7 +1077,7 @@ fn hash_password_parses_a_scheme_only_after_equals() {
     parse_cli(&["--hash-password=md5"]).unwrap_err();
     // Without `=`, the next word is the folder to serve, not the scheme.
     let cli = parse_cli(&["--hash-password", "sha512"]).unwrap();
-    assert_eq!(cli.hash_password, Some(Scheme::Sha256));
+    assert_eq!(cli.hash_password, Some(Scheme::Argon2id));
     assert_eq!(cli.path, Some(PathBuf::from("sha512")));
     assert_eq!(parse_cli(&[]).unwrap().hash_password, None);
 }

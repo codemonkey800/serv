@@ -607,3 +607,29 @@ fn crlf_line_endings_still_work() {
     let root = tempfile::tempdir().unwrap();
     validate_in(root.path(), &file, &[]).unwrap();
 }
+
+#[tokio::test]
+async fn argon2id_user_signs_in() {
+    use argon2::password_hash::{PasswordHasher, SaltString};
+    let salt = SaltString::encode_b64(b"known-test-salt!").unwrap();
+    let hash = argon2::Argon2::default()
+        .hash_password(b"a-pw", &salt)
+        .unwrap();
+    let (_dir, file) = users_file(&format!("alice:{hash}\n"));
+    let server = common::spawn(|c| c.auth_file = Some(AuthFile::load(&file).unwrap())).await;
+    server.write("argon2.txt", b"ok");
+    for (name, password, status) in [
+        ("alice", "a-pw", 200),
+        ("alice", "wrong", 401),
+        ("unknown", "a-pw", 401),
+    ] {
+        let response = server
+            .client
+            .get(server.at("/argon2.txt"))
+            .basic_auth(name, Some(password))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), status);
+    }
+}

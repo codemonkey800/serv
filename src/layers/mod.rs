@@ -173,7 +173,7 @@ pub fn apply(router: Router, s: &AppState) -> Router {
             {
                 return authz::unauthorized(true);
             }
-            let caller = match gate(&users, &throttle, access.open_to_anyone(), &req) {
+            let caller = match gate(&users, &throttle, access.open_to_anyone(), &mut req).await {
                 Ok(caller) => caller,
                 Err(res) => return res,
             };
@@ -371,10 +371,8 @@ pub fn compressible_type(content_type: &str) -> bool {
 ///
 /// The scheme is case-insensitive, the payload is standard base64, and the name and password
 /// split at the first `:`. Anything else, or no header, is `None`.
-fn sign_in(users: &Users, headers: &HeaderMap) -> Option<Caller> {
-    let raw = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())?;
+async fn sign_in(users: &Users, authorization: &header::HeaderValue) -> Option<Caller> {
+    let raw = authorization.to_str().ok()?;
     let (scheme, b64) = raw.trim().split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("basic") {
         return None;
@@ -383,7 +381,24 @@ fn sign_in(users: &Users, headers: &HeaderMap) -> Option<Caller> {
         .decode(b64.trim())
         .ok()?;
     let colon = decoded.iter().position(|&b| b == b':')?;
-    users.verify(&decoded[..colon], &decoded[colon + 1..])
+    users
+        .verify_async(&decoded[..colon], &decoded[colon + 1..])
+        .await
+}
+
+async fn authenticate(
+    users: &Users,
+    throttle: &Throttle,
+    key: throttle::ClientKey,
+    authorization: &header::HeaderValue,
+) -> Option<Caller> {
+    let caller = sign_in(users, authorization).await;
+    if caller.is_some() {
+        throttle.succeeded(&key);
+    } else {
+        throttle.failed(&key, Instant::now());
+    }
+    caller
 }
 
 /// Who may pass, by the gate table:
@@ -400,18 +415,18 @@ fn sign_in(users: &Users, headers: &HeaderMap) -> Option<Caller> {
 ///
 /// A 401 carries the challenge unless the request is the UI's own or a sub-resource's (see
 /// [`Asker`]), except for `GET /__serv?login`, which exists to start one.
-fn gate(
-    users: &Users,
-    throttle: &Throttle,
+async fn gate(
+    users: &Arc<Users>,
+    throttle: &Arc<Throttle>,
     open_to_anyone: bool,
-    req: &Request,
+    req: &mut Request,
 ) -> Result<Caller, Response> {
     if users.is_empty() || req.uri().path() == crate::api::health::PATH {
         return Ok(Caller::Anonymous);
     }
-    if req.headers().contains_key(header::AUTHORIZATION) {
+    if let Some(authorization) = req.headers().get(header::AUTHORIZATION) {
         let key = Throttle::key_of(req);
-        let _attempt = throttle.lock_client(&key);
+        let attempt = throttle.lock_client(&key).await;
         if let Err(remaining) = throttle.check(&key, Instant::now()) {
             let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
             let mut res = crate::api::error(
@@ -424,12 +439,23 @@ fn gate(
             return Err(res);
         }
 
-        if let Some(caller) = sign_in(users, req.headers()) {
-            throttle.succeeded(&key);
-            return Ok(caller);
-        }
-        throttle.failed(&key, Instant::now());
-        return Err(refused(req));
+        let caller = if users.has_argon2() {
+            // Finish accounting for the attempt even if the client disconnects during Argon2id.
+            let users = users.clone();
+            let throttle = throttle.clone();
+            let authorization = authorization.clone();
+            tokio::spawn(async move {
+                let _attempt = attempt;
+                authenticate(&users, &throttle, key, &authorization).await
+            })
+            .await
+            .ok()
+            .flatten()
+        } else {
+            let _attempt = attempt;
+            authenticate(users, throttle, key, authorization).await
+        };
+        return caller.ok_or_else(|| refused(req));
     }
     if open_to_anyone {
         Ok(Caller::Anonymous)

@@ -2,9 +2,7 @@
 //!
 //! A [`Caller`] is either anonymous or a signed-in [`User`]. The [`Users`] list holds every
 //! login defined with `--auth`, `--auth-file` (or `--username` and `--password`), and
-//! [`Users::verify`] checks a set of credentials against all of them in constant time. A
-//! password is plain or a
-//! `sha256:<hex>` / `sha512:<hex>` hash (see [`Password`]), and every check compares digests.
+//! [`Users::verify`] checks credentials against legacy digests or Argon2id PHC hashes.
 //!
 //! An [`Op`] is one thing a caller can do, and [`Ops`] is a set of them. [`Access`] says which
 //! operations a caller holds. It has a rule per folder, built from the `--write` and
@@ -16,13 +14,17 @@ mod filter;
 mod password;
 mod rules;
 
+use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Serialize, Serializer};
+use sha2::{Digest, Sha256};
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 use thiserror::Error;
+use tokio::sync::Semaphore;
 
 pub use auth_file::{AuthFile, AuthFileError};
 pub use filter::ReadFilter;
@@ -573,7 +575,7 @@ pub enum UserError {
     Reserved(String),
     #[error("the username {0:?} is defined more than once")]
     Duplicate(String),
-    /// A `sha256:` or `sha512:` password that is not a valid hash. The value is not echoed.
+    /// A malformed password hash. The value is not echoed.
     #[error(transparent)]
     Password(#[from] PasswordError),
 }
@@ -593,7 +595,7 @@ pub fn check_name(name: &str) -> Result<(), UserError> {
     if name.chars().any(char::is_control) {
         return Err(UserError::ControlInName);
     }
-    if Scheme::ALL
+    if Scheme::SHA_SCHEMES
         .iter()
         .any(|scheme| scheme.name().eq_ignore_ascii_case(name))
     {
@@ -607,7 +609,7 @@ pub fn check_name(name: &str) -> Result<(), UserError> {
 
 /// A login: a name and its password.
 ///
-/// `password` is as written: plain text, or `sha256:<hex>` / `sha512:<hex>`. [`Users::new`]
+/// `password` is as written: plain text, a SHA digest, or an Argon2id PHC string. [`Users::new`]
 /// parses it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct User {
@@ -637,7 +639,7 @@ impl fmt::Debug for User {
     }
 }
 
-/// A user with the password parsed to the digest it is compared by.
+/// A user with a parsed password hash.
 #[derive(Clone)]
 struct Entry {
     name: String,
@@ -648,6 +650,83 @@ struct Entry {
 #[derive(Clone, Default)]
 pub struct Users {
     users: Vec<Entry>,
+    argon2: Option<Arc<Argon2Users>>,
+}
+
+/// Maximum concurrent Argon2id verifications across all HTTP servers in the process.
+const ARGON2_CONCURRENCY: usize = 4;
+static ARGON2_PERMITS: Semaphore = Semaphore::const_new(ARGON2_CONCURRENCY);
+
+/// Lifetime of a successful Argon2id credential cache entry.
+const CREDENTIAL_TTL: Duration = Duration::from_secs(10 * 60);
+/// Maximum number of successful credentials retained for a user list.
+const CREDENTIAL_CAPACITY: usize = 1024;
+/// Length in bytes of the random process key for the credential cache.
+const PROCESS_KEY_BYTES: usize = 32;
+static PROCESS_KEY: LazyLock<[u8; PROCESS_KEY_BYTES]> = LazyLock::new(rand::random);
+
+type CredentialKey = [u8; 32];
+
+struct Argon2Users {
+    dummy_hash: Arc<str>,
+    cache: Mutex<HashMap<CredentialKey, (Arc<str>, Instant)>>,
+}
+
+impl Argon2Users {
+    fn credential_key(name: &[u8], password: &[u8]) -> CredentialKey {
+        let mut digest = Sha256::new();
+        digest.update(*PROCESS_KEY);
+        digest.update(name);
+        digest.update([0]);
+        digest.update(password);
+        digest.finalize().into()
+    }
+
+    fn cached(&self, key: &CredentialKey) -> Option<Caller> {
+        let cache = self.cache.lock().unwrap();
+        let (user, verified_at) = cache.get(key)?;
+        (verified_at.elapsed() < CREDENTIAL_TTL).then(|| Caller::User(user.clone()))
+    }
+
+    fn remember(&self, key: CredentialKey, user: Arc<str>) {
+        let mut cache = self.cache.lock().unwrap();
+        let now = Instant::now();
+        if cache.len() == CREDENTIAL_CAPACITY && !cache.contains_key(&key) {
+            cache.retain(|_, (_, verified_at)| now.duration_since(*verified_at) < CREDENTIAL_TTL);
+            if cache.len() == CREDENTIAL_CAPACITY
+                && let Some(oldest) = cache
+                    .iter()
+                    .min_by_key(|(_, (_, verified_at))| *verified_at)
+                    .map(|(key, _)| *key)
+            {
+                cache.remove(&oldest);
+            }
+        }
+        cache.insert(key, (user, now));
+    }
+}
+
+enum Verification<'a> {
+    Ready(Option<Caller>),
+    Argon2 {
+        state: &'a Arc<Argon2Users>,
+        hash: &'a Arc<str>,
+        credential: Option<(CredentialKey, Arc<str>)>,
+    },
+}
+
+fn finish_argon2(
+    state: &Argon2Users,
+    hash: &str,
+    credential: Option<(CredentialKey, Arc<str>)>,
+    password: &[u8],
+) -> Option<Caller> {
+    if !password::verify_argon2id(hash, password) {
+        return None;
+    }
+    let (key, user) = credential?;
+    state.remember(key, user.clone());
+    Some(Caller::User(user))
 }
 
 impl Users {
@@ -668,7 +747,17 @@ impl Users {
                 })
             })
             .collect::<Result<Vec<_>, UserError>>()?;
-        Ok(Users { users })
+        let argon2 = users
+            .iter()
+            .find_map(|user| user.password.argon2id())
+            .map(|hash| {
+                LazyLock::force(&PROCESS_KEY);
+                Arc::new(Argon2Users {
+                    dummy_hash: hash.clone(),
+                    cache: Mutex::default(),
+                })
+            });
+        Ok(Users { users, argon2 })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -684,33 +773,136 @@ impl Users {
         self.users.iter().map(|u| u.name.as_str())
     }
 
-    /// Returns the user whose name and password both match.
-    ///
-    /// Every user is compared in constant time, with no early return, and the result is read
-    /// once after the loop. Passwords are compared as digests of fixed length, so their length
-    /// does not show in the timing. `ct_eq` on names of different lengths returns early, so the
-    /// timing still shows whether a name has the right length. An empty list returns `None`.
+    /// Returns the matching caller. This synchronous API blocks for an Argon2id cache miss.
     pub fn verify(&self, name: &[u8], password: &[u8]) -> Option<Caller> {
+        match self.prepare_verification(name, password) {
+            Verification::Ready(caller) => caller,
+            Verification::Argon2 {
+                state,
+                hash,
+                credential,
+            } => finish_argon2(state, hash, credential, password),
+        }
+    }
+
+    pub(crate) fn has_argon2(&self) -> bool {
+        self.argon2.is_some()
+    }
+
+    /// Verifies credentials for an HTTP request, bounding and offloading Argon2id work.
+    pub(crate) async fn verify_async(&self, name: &[u8], password: &[u8]) -> Option<Caller> {
+        match self.prepare_verification(name, password) {
+            Verification::Ready(caller) => caller,
+            Verification::Argon2 {
+                state,
+                hash,
+                credential,
+            } => {
+                let permit = ARGON2_PERMITS.acquire().await.ok()?;
+                let state = state.clone();
+                let hash = hash.clone();
+                let password = password.to_vec();
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    finish_argon2(&state, &hash, credential, &password)
+                })
+                .await
+                .ok()
+                .flatten()
+            }
+        }
+    }
+
+    fn prepare_verification(&self, name: &[u8], password: &[u8]) -> Verification<'_> {
         let presented = Presented::new(password);
-        let mut found = Choice::from(0);
+        let mut sha_match = Choice::from(0);
+        let mut name_found = Choice::from(0);
         let mut index = 0u64;
+        let mut argon2_index = 0u64;
+        let mut argon2_match = Choice::from(0);
         for (i, user) in self.users.iter().enumerate() {
-            let ok = name.ct_eq(user.name.as_bytes()) & user.password.matches(&presented);
-            index.conditional_assign(&(i as u64), ok);
-            found |= ok;
+            let name_matches = name.ct_eq(user.name.as_bytes());
+            name_found |= name_matches;
+            if user.password.argon2id().is_some() {
+                argon2_index.conditional_assign(&(i as u64), name_matches);
+                argon2_match |= name_matches;
+            } else {
+                let ok = name_matches & user.password.matches(&presented);
+                index.conditional_assign(&(i as u64), ok);
+                sha_match |= ok;
+            }
         }
-        if bool::from(found) {
-            Some(Caller::User(Arc::from(
+        if bool::from(sha_match) {
+            return Verification::Ready(Some(Caller::User(Arc::from(
                 self.users[index as usize].name.as_str(),
-            )))
-        } else {
-            None
+            ))));
         }
+        if let Some(state) = &self.argon2 {
+            if bool::from(argon2_match) {
+                let key = Argon2Users::credential_key(name, password);
+                if let Some(caller) = state.cached(&key) {
+                    return Verification::Ready(Some(caller));
+                }
+                let entry = &self.users[argon2_index as usize];
+                return Verification::Argon2 {
+                    state,
+                    hash: entry.password.argon2id().expect("matched an Argon2id user"),
+                    credential: Some((key, Arc::from(entry.name.as_str()))),
+                };
+            }
+            if !bool::from(name_found) {
+                return Verification::Argon2 {
+                    state,
+                    hash: &state.dummy_hash,
+                    credential: None,
+                };
+            }
+        }
+        Verification::Ready(None)
     }
 }
 
 impl fmt::Debug for Users {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list().entries(self.names()).finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn successful_argon2_credentials_are_cached() {
+        let users = Users::new(vec![User {
+            name: "alice".into(),
+            password: Scheme::Argon2id.hash(b"right"),
+        }])
+        .unwrap();
+
+        assert!(matches!(
+            users.prepare_verification(b"alice", b"right"),
+            Verification::Argon2 { .. }
+        ));
+        let caller = users.verify_async(b"alice", b"right").await.unwrap();
+        let Verification::Ready(Some(cached)) = users.prepare_verification(b"alice", b"right")
+        else {
+            panic!("the second sign-in should hit the cache");
+        };
+        assert_eq!(cached, caller);
+        assert_eq!(users.verify_async(b"alice", b"right").await, Some(caller));
+
+        assert!(users.verify_async(b"alice", b"wrong").await.is_none());
+        assert!(matches!(
+            users.prepare_verification(b"alice", b"wrong"),
+            Verification::Argon2 { .. }
+        ));
+        assert!(matches!(
+            users.prepare_verification(b"unknown", b"right"),
+            Verification::Argon2 {
+                credential: None,
+                ..
+            }
+        ));
     }
 }

@@ -109,11 +109,11 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `--log-file <FILE>`               | Write the request log to this file instead of the terminal. Append only, no colour, no rotation. See [logging](logging.md) | `SERV_LOG_FILE` |
 | `-P`, `--proxy <URL>`             | Proxy requests that resolve to nothing | `SERV_PROXY` |
 | `--spa[=FILE]`                    | Serve this root file, default `index.html`, for unknown extension-less HTML requests | `SERV_SPA` |
-| `--auth <USER:PASS>`              | Add a basic auth user. `PASS` can be a `sha256:` or `sha512:` hash. Repeat it for more users. See [logins](auth.md) | `SERV_AUTH` |
+| `--auth <USER:PASS>`              | Add a basic auth user. `PASS` can be an Argon2id, `sha256:` or `sha512:` hash. Repeat it for more users. See [logins](auth.md) | `SERV_AUTH` |
 | `--auth-file <FILE>`              | Add basic auth users from a file, one `USER:PASS` per line | `SERV_AUTH_FILE` |
 | `--username <USER>`               | Basic auth user | `SERV_USERNAME` |
-| `--password <PASS>`               | Basic auth password, or its `sha256:` or `sha512:` hash | `SERV_PASSWORD` |
-| `--hash-password[=SCHEME]`        | Print the hash of a password, and exit. Asked for without echo on a terminal, else read from stdin (not hidden, one line). `SCHEME` is `sha256` (default) or `sha512` |  |
+| `--password <PASS>`               | Basic auth password, or its Argon2id, `sha256:` or `sha512:` hash | `SERV_PASSWORD` |
+| `--hash-password[=SCHEME]`        | Print the hash of a password, and exit. Asked for without echo on a terminal, else read from stdin (not hidden, one line). `SCHEME` is `argon2id` (default), `sha256` or `sha512` |  |
 | `-S`, `--tls`, `--ssl`            | Serve HTTPS | `SERV_TLS` |
 | `-C`, `--cert <FILE>`             | TLS certificate. Default `cert.pem` | `SERV_CERT` |
 | `-K`, `--key <FILE>`              | TLS private key. Default `key.pem` | `SERV_KEY` |
@@ -214,7 +214,7 @@ The key is the flag's name without the dashes in front, so `--no-dotfiles` is `n
 - **`upload-mode` is a string.** Write `upload-mode = "644"`. A bare number is refused, because TOML reads it as decimal.
 - **`upload-expiry` is a string.** Write `upload-expiry = "12h"`. A bare number is refused.
 - **Put top-level keys before the first `[[user]]` or `[[access]]`.** TOML reads a key after either header as part of that table, so serv refuses it.
-- **Passwords can be hashes.** A `password` or `auth` value can be a `sha256:` or `sha512:` [hash](auth.md#hashed-passwords), as `bob` is above.
+- **Passwords can be hashes.** A `password` or `auth` value can be an Argon2id, `sha256:` or `sha512:` [hash](auth.md#hashed-passwords), as `bob` is above.
 - **Keep passwords out of the served folder.** Hashed or not, treat a file with passwords as a secret: keep it out of version control and out of the served folder. serv refuses to start when a file with `[[user]]`, `auth` or `password` is inside the folder it serves, even if a flag overrides those keys. Move the file out, give the passwords with `SERV_AUTH`, or move them to an `auth-file` outside the folder. A file without passwords can sit in the folder, but it is served like any other file, so `/serv.toml` is downloadable.
 - **Access rules** go in `[[access]]` tables: a `path` and an `allow` table of grants, such as `allow = { anyone = "read", alice = "all" }`. `path` is relative to the served folder, like the `DIR` in `--allow-upload=DIR`. They only work in a config file, and the flags `--allow-*=DIR` and `--anonymous=DIR` can't be combined with them. See [Rules in the config file](auth.md#rules-in-the-config-file).
 

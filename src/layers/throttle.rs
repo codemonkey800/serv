@@ -3,8 +3,10 @@
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
+
 use std::time::{Duration, Instant};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 use axum::extract::{ConnectInfo, Request};
 
@@ -18,7 +20,7 @@ const MAX_DELAY: Duration = Duration::from_secs(5 * 60);
 const ENTRY_TTL: Duration = Duration::from_secs(15 * 60);
 /// Maximum number of client keys retained per gate.
 const MAX_KEYS: usize = 16_384;
-/// Number of locks across which synchronous verifications are distributed.
+/// Number of locks across which sign-in attempts are distributed.
 const VERIFICATION_LOCKS: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -49,14 +51,14 @@ impl Entry {
 
 pub struct Throttle {
     entries: Mutex<HashMap<ClientKey, Entry>>,
-    verification: [Mutex<()>; VERIFICATION_LOCKS],
+    verification: [Arc<AsyncMutex<()>>; VERIFICATION_LOCKS],
 }
 
 impl Throttle {
     pub fn new() -> Self {
         Self {
             entries: Mutex::new(HashMap::new()),
-            verification: std::array::from_fn(|_| Mutex::new(())),
+            verification: std::array::from_fn(|_| Arc::new(AsyncMutex::new(()))),
         }
     }
 
@@ -75,11 +77,11 @@ impl Throttle {
 
     /// Keeps the check, verification and outcome ordered for a key while leaving the table
     /// unlocked during verification.
-    pub(super) fn lock_client(&self, key: &ClientKey) -> MutexGuard<'_, ()> {
+    pub(super) async fn lock_client(&self, key: &ClientKey) -> OwnedMutexGuard<()> {
         let mut hasher = DefaultHasher::new();
         key.hash(&mut hasher);
         let index = (hasher.finish() % VERIFICATION_LOCKS as u64) as usize;
-        self.verification[index].lock().unwrap()
+        self.verification[index].clone().lock_owned().await
     }
 
     /// Returns the remaining lockout without recording another failure.
