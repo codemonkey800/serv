@@ -24,7 +24,7 @@ use serde::{Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 use thiserror::Error;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 pub use auth_file::{AuthFile, AuthFileError};
 pub use filter::ReadFilter;
@@ -578,6 +578,11 @@ pub enum UserError {
     /// A malformed password hash. The value is not echoed.
     #[error(transparent)]
     Password(#[from] PasswordError),
+    /// The user's Argon2id hash requires more memory than the server can reserve.
+    #[error(
+        "the Argon2id hash for {0:?} requires {1} KiB, exceeding the server's {ARGON2_MEMORY_KIB} KiB budget"
+    )]
+    Argon2MemoryBudget(String, u32),
 }
 
 /// Checks that `name` can be a username: not empty, no `:`, no control characters, not
@@ -658,6 +663,10 @@ pub struct Users {
 const ARGON2_CONCURRENCY: usize = 4;
 static ARGON2_PERMITS: Semaphore = Semaphore::const_new(ARGON2_CONCURRENCY);
 
+/// Total Argon2id working memory in KiB across all HTTP servers in the process.
+const ARGON2_MEMORY_KIB: u32 = 512 * 1024;
+static ARGON2_MEMORY_PERMITS: Semaphore = Semaphore::const_new(ARGON2_MEMORY_KIB as usize);
+
 /// Lifetime of a successful Argon2id credential cache entry.
 const CREDENTIAL_TTL: Duration = Duration::from_secs(10 * 60);
 /// Maximum number of successful credentials retained for a user list.
@@ -670,10 +679,21 @@ type CredentialKey = [u8; 32];
 
 struct Argon2Users {
     dummy_hashes: Vec<Arc<str>>,
+    max_memory_kib: u32,
     cache: Mutex<HashMap<CredentialKey, (Arc<str>, Instant)>>,
 }
 
 impl Argon2Users {
+    async fn acquire(&self) -> Option<(SemaphorePermit<'static>, SemaphorePermit<'static>)> {
+        // Every cache miss runs each profile in sequence, so its peak is the largest profile.
+        let memory = ARGON2_MEMORY_PERMITS
+            .acquire_many(self.max_memory_kib)
+            .await
+            .ok()?;
+        let job = ARGON2_PERMITS.acquire().await.ok()?;
+        Some((memory, job))
+    }
+
     fn credential_key(name: &[u8], password: &[u8]) -> CredentialKey {
         let mut digest = Sha256::new();
         digest.update(*PROCESS_KEY);
@@ -752,27 +772,35 @@ impl Users {
         }
         let mut profiles = HashMap::new();
         let mut dummy_hashes = Vec::new();
+        let mut max_memory_kib = 0;
         let users = users
             .into_iter()
             .map(|user| {
                 let password = Password::parse(&user.password)?;
-                let argon2_profile = password.argon2id().map(|hash| {
+                let argon2_profile = if let Some(hash) = password.argon2id() {
                     let phc = argon2::password_hash::PasswordHash::new(hash)
                         .expect("stored Argon2id hash was validated");
                     let params = argon2::Params::try_from(&phc)
                         .expect("stored Argon2id parameters were validated");
+                    let memory_kib = params.m_cost();
+                    if memory_kib > ARGON2_MEMORY_KIB {
+                        return Err(UserError::Argon2MemoryBudget(user.name, memory_kib));
+                    }
+                    max_memory_kib = max_memory_kib.max(memory_kib);
                     let costs = (
-                        params.m_cost(),
+                        memory_kib,
                         params.t_cost(),
                         params.p_cost(),
                         params.output_len(),
                     );
-                    *profiles.entry(costs).or_insert_with(|| {
+                    Some(*profiles.entry(costs).or_insert_with(|| {
                         let profile = dummy_hashes.len();
                         dummy_hashes.push(hash.clone());
                         profile
-                    })
-                });
+                    }))
+                } else {
+                    None
+                };
                 Ok(Entry {
                     name: user.name,
                     password,
@@ -784,6 +812,7 @@ impl Users {
             LazyLock::force(&PROCESS_KEY);
             Arc::new(Argon2Users {
                 dummy_hashes,
+                max_memory_kib,
                 cache: Mutex::default(),
             })
         });
@@ -822,11 +851,11 @@ impl Users {
         match self.prepare_verification(name, password) {
             Verification::Ready(caller) => caller,
             Verification::Argon2 { state, credential } => {
-                let permit = ARGON2_PERMITS.acquire().await.ok()?;
+                let permits = state.acquire().await?;
                 let state = state.clone();
                 let password = password.to_vec();
                 tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
+                    let _permits = permits;
                     finish_argon2(&state, credential, &password, password::verify_argon2id)
                 })
                 .await
@@ -895,6 +924,39 @@ impl fmt::Debug for Users {
 mod tests {
     use super::*;
     use argon2::password_hash::{PasswordHasher, SaltString};
+
+    fn users_with_argon2_memory(memory_kib: u32) -> Result<Users, UserError> {
+        Users::new(vec![User {
+            name: "alice".into(),
+            password: format!(
+                "$argon2id$v=19$m={memory_kib},t=1,p=1$dGVzdCBzYWx0$AAAAAAAAAAAAAAAAAAAAAA"
+            ),
+        }])
+    }
+
+    #[tokio::test]
+    async fn concurrent_argon2_verifications_share_a_memory_budget() {
+        // Exercise admission without allocating the working memory declared in the hash.
+        let first = users_with_argon2_memory(512 * 1024)
+            .unwrap()
+            .argon2
+            .unwrap();
+        let second = users_with_argon2_memory(512 * 1024)
+            .unwrap()
+            .argon2
+            .unwrap();
+        let first_permit = first.acquire().await.unwrap();
+
+        let mut second_permit = std::pin::pin!(second.acquire());
+        assert!(futures_util::poll!(&mut second_permit).is_pending());
+        drop(first_permit);
+        assert!(second_permit.await.is_some());
+    }
+
+    #[test]
+    fn startup_rejects_argon2_hashes_larger_than_the_memory_budget() {
+        assert!(users_with_argon2_memory(512 * 1024 + 1).is_err());
+    }
 
     #[test]
     fn failed_sign_ins_verify_all_argon2_cost_profiles() {
