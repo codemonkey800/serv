@@ -423,3 +423,114 @@ async fn an_edit_through_a_link_into_a_folder_without_edit_is_refused() {
     let r = edit(&srv, "path=/people/bob&name=n.txt", Some(BOB)).await;
     assert_eq!(r.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn move_between_rules_uses_source_and_destination_permissions() {
+    let srv = spawn_with(
+        &["from/folder", "from/sub", "to"],
+        vec![
+            // The entry point still requires rename somewhere.
+            rule("/", &[("alice", "rename")]),
+            rule(
+                "/from",
+                &[("alice", "read"), ("alice", "delete"), ("bob", "rename")],
+            ),
+            rule("/to", &[("alice", "upload"), ("bob", "read")]),
+        ],
+        |_| {},
+    )
+    .await;
+    srv.write("from/file.txt", b"file");
+    srv.write("from/folder/child.txt", b"child");
+    srv.write("from/local.txt", b"local");
+
+    let r = post(
+        &srv,
+        "move",
+        json!({"path": "/from/file.txt", "dest": "/to"}),
+        Some(BOB),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        error_of(r).await,
+        ("forbidden".into(), "read is not allowed in /from/".into())
+    );
+    assert!(srv.path("from/file.txt").exists());
+    assert!(!srv.path("to/file.txt").exists());
+
+    let r = post(
+        &srv,
+        "move",
+        json!({"path": "/from/file.txt", "dest": "/to"}),
+        Some(ALICE),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(!srv.path("from/file.txt").exists());
+    assert_eq!(std::fs::read(srv.path("to/file.txt")).unwrap(), b"file");
+
+    let r = post(
+        &srv,
+        "move",
+        json!({"path": "/from/folder", "dest": "/to"}),
+        Some(ALICE),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        error_of(r).await,
+        ("forbidden".into(), "mkdir is not allowed in /to/".into())
+    );
+    assert!(srv.path("from/folder/child.txt").exists());
+    assert!(!srv.path("to/folder").exists());
+
+    let r = post(
+        &srv,
+        "move",
+        json!({"path": "/from/local.txt", "dest": "/from/sub"}),
+        Some(BOB),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(!srv.path("from/local.txt").exists());
+    assert_eq!(
+        std::fs::read(srv.path("from/sub/local.txt")).unwrap(),
+        b"local"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn move_between_rules_uses_the_real_destination_rule() {
+    let srv = spawn_with(
+        &["to"],
+        vec![
+            rule(
+                "/",
+                &[
+                    ("alice", "rename"),
+                    ("alice", "read"),
+                    ("alice", "delete"),
+                    ("alice", "upload"),
+                ],
+            ),
+            rule("/to", &[("alice", "upload")]),
+        ],
+        |_| {},
+    )
+    .await;
+    std::os::unix::fs::symlink("to", srv.path("alias")).unwrap();
+    srv.write("file.txt", b"file");
+
+    let r = post(
+        &srv,
+        "move",
+        json!({"path": "/file.txt", "dest": "/alias/"}),
+        Some(ALICE),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(!srv.path("file.txt").exists());
+    assert_eq!(std::fs::read(srv.path("to/file.txt")).unwrap(), b"file");
+}

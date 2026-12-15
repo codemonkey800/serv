@@ -7,7 +7,7 @@ use std::path::{Component, Path};
 
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 
-use super::{Ctx, WriteError, WriteResult, is_the_source, locate, sync_dir};
+use super::{Ctx, Existing, WriteError, WriteResult, is_the_source, locate, sync_dir};
 use crate::access::Op;
 use crate::api::list::Entry;
 use crate::safe_path::{self, PathError};
@@ -62,12 +62,17 @@ fn escapes_root(root: &Path, dir: &Path, target: &Path) -> bool {
     false
 }
 
-/// Whether `dest` without its trailing slashes resolves to something that isn't a folder.
-fn names_a_file(ctx: &Ctx, dest: &str) -> bool {
-    let trimmed = dest.trim_end_matches('/');
-    dest.ends_with('/')
-        && !trimmed.is_empty()
-        && safe_path::resolve(&ctx.root, trimmed, &ctx.opts()).is_ok_and(|d| !d.is_dir())
+/// Locate the source with either set of permissions before looking up the destination.
+fn move_source(ctx: &Ctx, path: &str) -> WriteResult<Existing> {
+    match locate(ctx, Op::Rename, path) {
+        Err(WriteError::Denied { .. }) => {
+            let src = locate(ctx, Op::Read, path)?;
+            ctx.check_asked(Op::Delete, &src.asked_parent)?;
+            ctx.check_real(Op::Delete, &src.asked_parent, &src.real_parent)?;
+            Ok(src)
+        }
+        result => result,
+    }
 }
 
 /// Moves `path` into the folder `dest`. Like [`super::rename`] it checks that the name is free
@@ -95,24 +100,61 @@ pub fn move_to(
         safe_path::validate_name(name)?;
         ctx.check_new_name(name)?;
     }
-    // `rename` must hold where the entry is and where it goes, as asked and for real, so a
-    // folder limit can't be dodged by moving. A folder with its own rule stays put.
-    let src = locate(ctx, Op::Rename, path)?;
+    let src = move_source(ctx, path)?;
     ctx.check_pinned(&src)?;
     let asked_dest = safe_path::asked(dest, &ctx.names)?;
-    ctx.check_asked(Op::Rename, &asked_dest)?;
-    let dir = match safe_path::resolve(&ctx.root, dest, &ctx.opts()) {
-        Ok(d) => d,
-        // `/file.txt/` is a file named as a folder: the same 400 as `/file.txt`.
-        Err(PathError::NotFound) if names_a_file(ctx, dest) => {
-            return Err(WriteError::BadRequest("dest must be a folder"));
-        }
-        Err(e) => return Err(e.into()),
+    let different_rules = |src: &Path, dest: &Path| {
+        !std::ptr::eq(ctx.access.rule_for(src), ctx.access.rule_for(dest))
     };
+    let crosses_as_asked = different_rules(&src.asked_parent.join(&src.name), &asked_dest);
+    let check_permissions = |crosses_rules, real_dest: Option<&Path>| -> WriteResult<()> {
+        let (source_ops, dest_ops): (&[Op], &[Op]) = if crosses_rules {
+            let dest_ops: &[Op] = if src.lmeta.is_dir() {
+                &[Op::Upload, Op::Mkdir]
+            } else {
+                &[Op::Upload]
+            };
+            (&[Op::Read, Op::Delete], dest_ops)
+        } else {
+            (&[Op::Rename], &[Op::Rename])
+        };
+        for &op in source_ops {
+            ctx.check_asked(op, &src.asked_parent)?;
+            ctx.check_real(op, &src.asked_parent, &src.real_parent)?;
+        }
+        for &op in dest_ops {
+            ctx.check_asked(op, &asked_dest)?;
+            if let Some(real) = real_dest {
+                ctx.check_real(op, &asked_dest, real)?;
+            }
+        }
+        Ok(())
+    };
+
+    // A destination under the same requested rule can still resolve into another rule.
+    // Only look it up when one of the possible permission sets holds on the known paths.
+    let asked_check = match check_permissions(crosses_as_asked, None) {
+        Err(err) if crosses_as_asked || check_permissions(true, None).is_err() => {
+            return Err(err);
+        }
+        result => result,
+    };
+    let trimmed_dest = dest.trim_end_matches('/');
+    let dir = match safe_path::resolve(&ctx.root, trimmed_dest, &ctx.opts()) {
+        Ok(d) => d,
+        Err(e) => {
+            // A missing destination has no real rule. Use the requested rules before
+            // reporting a lookup error.
+            asked_check?;
+            return Err(e.into());
+        }
+    };
+    let real_dest = ctx.real_of(&dir)?;
+    let crosses_for_real = different_rules(&src.real_parent.join(&src.name), &real_dest);
+    check_permissions(crosses_as_asked || crosses_for_real, Some(&real_dest))?;
     if !dir.is_dir() {
         return Err(WriteError::BadRequest("dest must be a folder"));
     }
-    ctx.check_real(Op::Rename, &asked_dest, &ctx.real_of(&dir)?)?;
     if dest_passes_through(path, dest) {
         return Err(WriteError::BadRequest(THROUGH_ITSELF));
     }

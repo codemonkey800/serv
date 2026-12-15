@@ -40,7 +40,8 @@ The browser hides the actions that aren't allowed, and the server refuses them w
 | Upload into folders that don't exist yet | `--allow-upload` and `--allow-mkdir` |
 | Replace an existing file with an upload | `--allow-upload` and `--allow-delete` |
 | Keep both files when a name is taken | `--allow-upload` |
-| Rename or move | `--allow-rename` (a move needs it in both folders) |
+| Rename or move within one rule | `--allow-rename` at both ends |
+| Move across rules | `read` and `delete` at the source, `upload` at the destination, and `mkdir` there for a folder. The request guard also requires `rename` somewhere. |
 | Edit a text file, or make a new one | `--allow-edit` |
 
 Every [safety check](#safety-checks) applies to each switch. To give each user different rights, see [Logins and permissions](auth.md#permissions).

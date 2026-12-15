@@ -509,7 +509,7 @@ async fn move_works_under_a_path_prefix() {
 // ---- permissions ----
 
 #[tokio::test]
-async fn move_needs_rename_at_both_ends() {
+async fn move_with_rename_alone_stays_within_one_rule() {
     // bob may rename under /open and /also, and only read under /shut.
     let srv = with_rules(
         &["upload"],
@@ -523,19 +523,20 @@ async fn move_needs_rename_at_both_ends() {
     .await;
     srv.write("open/a.txt", b"a");
     srv.write("shut/s.txt", b"s");
-    // Within a folder he may rename in, and between two of them.
+    // A rename within one rule works, even though a move to a different rule is refused.
     let res = mv_as(&srv, BOB, "/dav/open/a.txt", "/dav/open/b.txt", &[]).await;
     assert_eq!(res.status(), StatusCode::CREATED);
     let res = mv_as(&srv, BOB, "/dav/open/b.txt", "/dav/also/b.txt", &[]).await;
-    assert_eq!(res.status(), StatusCode::CREATED);
-    // Not out of a folder where he can't, nor into one.
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert!(!exists(&srv, "also/b.txt"));
+    // Read alone also can't move across a rule boundary or rename in place.
     let res = mv_as(&srv, BOB, "/dav/shut/s.txt", "/dav/open/s.txt", &[]).await;
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
-    let res = mv_as(&srv, BOB, "/dav/also/b.txt", "/dav/shut/b.txt", &[]).await;
+    let res = mv_as(&srv, BOB, "/dav/open/b.txt", "/dav/shut/b.txt", &[]).await;
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
     let res = mv_as(&srv, BOB, "/dav/shut/s.txt", "/dav/shut/t.txt", &[]).await;
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
-    assert_eq!(read(&srv, "also/b.txt"), "a");
+    assert_eq!(read(&srv, "open/b.txt"), "a");
     assert_eq!(read(&srv, "shut/s.txt"), "s");
     assert!(!exists(&srv, "open/s.txt"));
     assert!(!exists(&srv, "shut/b.txt"));

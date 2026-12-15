@@ -23,9 +23,11 @@ Each verb needs what its API twin needs:
 | `PUT` over an existing file | `upload` and `delete` |
 | `MKCOL` | `mkdir` |
 | `DELETE` | `delete` |
-| `MOVE` | `rename` at both ends |
+| `MOVE` | `rename` at both ends within one rule. Across rules, `read` and `delete` at the source and `upload` at the destination, plus `mkdir` there for a folder. Replacing an entry also requires `delete` there. |
 | `COPY` | `read` on the source, `upload` or `mkdir` at the destination |
 | `LOCK` | A write permission. A lock on a whole folder needs one in that folder itself |
+
+For `MOVE`, a rule boundary in either the requested paths or the real locations requires the cross-rule permissions at both locations. The request guard also requires `rename` somewhere.
 
 - **Text editors.** A user with only `edit` can save text files.
 - **Missing folders.** A `PUT` never creates missing folders, so clients make them first.

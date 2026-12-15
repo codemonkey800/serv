@@ -2226,7 +2226,7 @@ async fn an_allowed_folder_still_needs_the_write_header() {
 }
 
 #[tokio::test]
-async fn move_needs_rename_in_both_folders() {
+async fn rename_alone_moves_only_within_one_rule() {
     let t = limited(&["inbox/sub", "other"], &[], &[(Op::Rename, "inbox")]).await;
     t.write("inbox/f.txt", b"x");
     t.write("other/g.txt", b"y");
@@ -2241,7 +2241,7 @@ async fn move_needs_rename_in_both_folders() {
     assert!(t.path("inbox/sub/f.txt").is_file());
 
     let before = tree(&t);
-    // Out of the folder, into one without the switch.
+    // Out of the rule needs delete at the source.
     for dest in ["/other/", "/"] {
         let r = post(
             &t,
@@ -2249,16 +2249,16 @@ async fn move_needs_rename_in_both_folders() {
             json!({"path": "/inbox/sub/f.txt", "dest": dest}),
         )
         .await;
-        assert_denied(r, "rename", dest, dest).await;
+        assert_denied(r, "delete", "/inbox/sub/", dest).await;
     }
-    // Into the folder, from one without the switch.
+    // Entering the rule also needs delete at the source.
     let r = post(
         &t,
         "move",
         json!({"path": "/other/g.txt", "dest": "/inbox/"}),
     )
     .await;
-    assert_denied(r, "rename", "/other/", "into inbox").await;
+    assert_denied(r, "delete", "/other/", "into inbox").await;
     assert_eq!(tree(&t), before);
 }
 
@@ -2277,7 +2277,7 @@ async fn move_checks_both_folders_at_their_real_location() {
         json!({"path": "/inbox/sub/f.txt", "dest": "/inbox/out/"}),
     )
     .await;
-    assert_denied(r, "rename", "/inbox/out/", "dest through a link").await;
+    assert_denied(r, "delete", "/inbox/sub/", "dest through a link").await;
     // The source is inside the folder as asked, but really in `/other`.
     let r = post(
         &t,
@@ -2285,7 +2285,7 @@ async fn move_checks_both_folders_at_their_real_location() {
         json!({"path": "/inbox/out/g.txt", "dest": "/inbox/sub/"}),
     )
     .await;
-    assert_denied(r, "rename", "/inbox/out/", "source through a link").await;
+    assert_denied(r, "delete", "/inbox/out/", "source through a link").await;
     assert_eq!(tree(&t), before);
 }
 

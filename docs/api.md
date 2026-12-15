@@ -465,8 +465,8 @@ At startup, `--write` or any `--allow-*` flag, with or without a folder, on a no
     `--follow-external-symlinks`.
   - It respects `--no-dotfiles` and `--hide`: a hidden source, or a `dest` that is hidden or
     under a hidden folder, gives 404, as for the other writes.
-  - `move` needs `rename`, in the folder the entry leaves and in `dest`, each as asked and at its
-    real location (see [Folder limits](#folder-limits)). `can` has no `move`: it follows `rename`.
+  - `move` checks [move permissions](#folder-limits) at the source and in `dest`, both as asked and
+    at their real locations. `can` has no separate `move` field.
 - **delete**: permanent; there is no trash. `recursive` defaults to false, and a non-empty
   folder without it gives 409. A symlink loses only the link. A recursive delete of a visible folder also removes the hidden names inside it, while a plain delete of a folder that holds only hidden names gives 409 (`the folder isn't empty; pass recursive`).
 - The root can't be renamed, moved or deleted (400). With `--no-dotfiles`, new dotfile names give
@@ -717,7 +717,7 @@ What each route needs:
 | `edit` | `edit` in the target folder: `path` | Nothing else: no `upload`, `delete` or `mkdir`. Checked after the body is read, which is capped at 1 MiB. Only the caller's right to `edit` somewhere (guard 2) is checked before it |
 | `mkdir` | `mkdir` in the folder `path` | |
 | `rename` | `rename` in the folder that holds the entry | The pinned check below |
-| `move` | `rename` in the folder that holds the entry and in the folder `dest` | The pinned check below. Both folders are checked as asked and at their real location, so a limit can't be dodged by moving in or out |
+| `move` | `rename` at both ends when they share a rule. Across rules, `read` and `delete` at the source and `upload` at `dest`, plus `mkdir` at `dest` for a folder | Both ends are checked as asked and at their real locations. Crossing a rule boundary in either case requires the cross-rule permissions at both locations. The pinned check below still applies |
 | `delete` | `delete` in the folder that holds the entry | The pinned check below |
 
 A refusal is 403 `forbidden` with the message `{op} is not allowed in {folder}` (401 `unauthorized` instead, for an anonymous caller when a user is defined), for example
@@ -763,7 +763,7 @@ For a caller the door is open to, each write verb runs the guards of the raw `PU
 | `PUT` | `upload` in the folder, plus `delete` to replace a file; or `edit` | 201 new or 204 replaced, with the `ETag`; see [PUT](#put) |
 | `MKCOL` | `mkdir` | 201; see [MKCOL and DELETE](#mkcol-and-delete) |
 | `DELETE` | `delete` | 204; a folder goes with everything in it |
-| `MOVE` | `rename` at both ends, plus `delete` on a destination it replaces | 201 or 204; see [MOVE and COPY](#move-and-copy) |
+| `MOVE` | Same [move permissions](#folder-limits) as `fs/move`, plus `delete` on a destination it replaces | 201 or 204; see [MOVE and COPY](#move-and-copy) |
 | `COPY` | `read` on the source, `upload` per destination file, `mkdir` per destination folder, plus `delete` on a destination it replaces | 201, 204 or 207; see [MOVE and COPY](#move-and-copy) |
 | `LOCK`, `UNLOCK` | any write operation at the path or in its folder; for a `Depth: infinity` lock on a folder, in the folder itself | 200, 201 or 204; see [Locking](#locking) |
 | `PROPPATCH` | `read` on the path and any write operation at the path or in its folder | 207 where every property is refused; see [PROPPATCH](#proppatch) |
@@ -814,7 +814,7 @@ With the door open, serv looks at what the caller holds at the path as asked and
 
 Both take a `Destination` header with an absolute URI or an absolute path under this server's `/dav` (and its path prefix). A full URI is compared with the request's host: the `Host` header, or the URI authority when there is none (HTTP/2), as is the `If` header's tagged resource. A missing or unreadable header is 400, another host or a path outside `/dav` is 502 `bad_gateway`. The destination's folder must exist (409, though a source that is missing is 404 first), a reserved or probe name is 403, and so is a destination that is the source. The `Overwrite` header is `T` (the default) or `F`, anything else is 400. With `F` an existing destination is 412 and nothing changes. With `T` the destination is replaced, which needs `delete` there: a file over a file is one atomic rename, anything else removes the destination first. Nothing is removed for a copy that can't happen, so a `COPY` whose source is missing or over `--max-upload`, or whose client has gone, leaves the destination as it was. A `MOVE` whose source is missing is 404 even when the destination's folder is missing too.
 
-**`MOVE`** is `fs/move` with a name of its own, so it renames, moves or both in one call (a case-only rename works). `rename` must hold at both ends, as asked and for real, and a [pinned folder](#folder-limits) is refused. `Depth` on a folder must be `infinity` or absent (else 400). It stays on one filesystem (400 across two). 201 when the destination is new, 204 when it replaced one. Locks on the source go with it, and so do those of a destination it replaced.
+**`MOVE`** is `fs/move` with a name of its own, so it renames, moves or both in one call (a case-only rename works). The [same permissions as `fs/move`](#folder-limits) apply, including the pinned-folder check. The request guard requires `rename` somewhere. `Depth` on a folder must be `infinity` or absent (else 400). It stays on one filesystem (400 across two). 201 when the destination is new, 204 when it replaced one. Locks on the source go with it, and so do those of a destination it replaced.
 
 **`COPY`** copies a file or a folder tree, built only from the upload and `mkdir` code, so every file is written to a `.serv-upload-*.part` file and moved into place, and the destination's rules, `--upload-mode` and `--max-upload` apply per file. A source needs `read`, as asked and for real. `Depth: 0` on a folder copies the folder alone, `infinity` or absent copies the tree, and `1` is 400.
 
