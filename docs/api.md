@@ -244,6 +244,9 @@ method returns 405 with code `bad_request`.
   415 `unsupported` when an archive declares more than 200,000 entries, an entry name exceeds
   4 KiB or 64 nonempty path segments, or the archive exceeds the 64 MiB index budget.
 - **zip/entry**: `entry` is required. Sends `Content-Length` and `Accept-Ranges: none`.
+  ZIP entry streams and folder downloads share 16 concurrent stream slots per server.
+  When all slots are in use, either endpoint returns a JSON error with status 503,
+  code `busy` and `Retry-After: 1`.
 - **thumb**: any other `size` gives 400. With `--no-thumbs`, every request gets 404.
   Responses carry an `ETag` and `Cache-Control: private, max-age=86400`; a matching
   `If-None-Match` gets 304.
@@ -269,6 +272,11 @@ method returns 405 with code `bad_request`.
     The tar skips the same things as the zip: dotfiles (with `--no-dotfiles`), names matching `--hide` at any depth, and links
     leaving the root (without `--follow-external-symlinks`).
   - With permissions, the caller needs `read` on the folder. The archive leaves out every subfolder, and every symlink to a folder or file, that the caller can't read, judged at the real location (a link to `/people` holds `bob/` only when the caller can read `/people/bob`). Plain files follow their folder.
+  - Entry names in every format replace backslashes and control characters with underscores,
+    including the top-level folder name in tar and tar.gz.
+  - A download walks up to 1,000,000 entries below the chosen folder, including skipped
+    entries, and includes entries up to 256 levels below that folder. When a limit is
+    exceeded, serv logs the reason and the download stream fails.
   - A file that changes size while it is read is cut, or padded with zeros, to the size in its
     header. A read error mid-file ends the stream early, so the client sees a failed download.
 - **livereload**: both routes return 404 `not_found` without `--live-reload`. Changes are

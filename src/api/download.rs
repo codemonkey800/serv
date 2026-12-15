@@ -60,13 +60,17 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
         filter: s.access.read_filter(&asker.caller),
         real_base: s.root.rel_of(&resolved.fs_path).map(Path::to_path_buf),
     };
+    let Ok(permit) = s.archive_streams.clone().try_acquire_owned() else {
+        return busy();
+    };
     let body = match format {
-        Format::Zip => Body::from_stream(download::stream_folder(resolved.fs_path, opts)),
+        Format::Zip => Body::from_stream(download::stream_folder(resolved.fs_path, opts, permit)),
         Format::Tar | Format::TarGz => Body::from_stream(tarball::stream_folder(
             resolved.fs_path,
             opts,
             name.clone(),
             format == Format::TarGz,
+            permit,
         )),
     };
     let mut res = body.into_response();
@@ -80,6 +84,17 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
         h.insert(header::CONTENT_DISPOSITION, v);
     }
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
+}
+
+pub(super) fn busy() -> Response {
+    let mut res = super::error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "busy",
+        "too many active archive streams",
+    );
+    res.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
     res
 }
 

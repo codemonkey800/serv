@@ -21,7 +21,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use lru::LruCache;
 use serde::Serialize;
-use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use zip::result::ZipError;
 use zip::{CompressionMethod, ZipArchive};
 
@@ -449,10 +449,12 @@ impl ZipIndex {
     pub async fn stream_entry(
         self: Arc<Self>,
         name: String,
+        permit: Arc<OwnedSemaphorePermit>,
     ) -> Result<(u64, mpsc::Receiver<io::Result<Bytes>>), ArchiveError> {
         let (ready_tx, ready_rx) = oneshot::channel();
         let (tx, rx) = mpsc::channel(CHANNEL_CHUNKS);
         tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             let mut archive = self.archive.clone();
             let opened = (|| {
                 let i = archive

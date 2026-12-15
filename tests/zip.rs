@@ -674,3 +674,65 @@ async fn folder_download_answers_200_by_default() {
     let (files, _) = unzip(&r.bytes().await.expect("bytes"));
     assert!(files.contains_key("private/secret.txt") || files.contains_key("secret.txt"));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn zip_download_sanitizes_entry_names() {
+    let s = spawn(|_| {}).await;
+    s.write("proj/a\\b/c\u{0085}.txt", b"hello");
+
+    let res = s.get("/__serv/download?path=/proj").await;
+    assert_eq!(res.status(), 200);
+    let (files, _) = unzip(&res.bytes().await.expect("body"));
+    assert_eq!(
+        files.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["a_b/", "a_b/c_.txt"]
+    );
+    assert_eq!(files["a_b/c_.txt"], b"hello");
+}
+
+#[tokio::test]
+async fn archive_streams_share_a_concurrency_limit() {
+    let s = spawn(|_| {}).await;
+    const LARGE: usize = 32 * 1024 * 1024;
+    s.mkdir("proj");
+    // PNG entries are stored in folder ZIPs. These bodies exceed the stream and socket buffers.
+    std::fs::File::create(s.path("proj/large.png"))
+        .unwrap()
+        .set_len(LARGE as u64)
+        .unwrap();
+    s.write("sample.zip", &make_zip(&[("large.txt", &vec![0; LARGE])]));
+
+    let routes = [
+        "/__serv/zip/entry?path=/sample.zip&entry=large.txt",
+        "/__serv/download?path=/proj",
+        "/__serv/download?path=/proj&format=tar",
+    ];
+    let mut held = Vec::new();
+    for route in routes.into_iter().cycle().take(16) {
+        let res = s.get(route).await;
+        assert_eq!(res.status(), 200);
+        held.push(res);
+    }
+    for route in routes {
+        let res = s.get(route).await;
+        assert_eq!(res.status(), 503, "{route}");
+        assert_eq!(res.headers()["retry-after"], "1");
+        assert_eq!(res.json::<Value>().await.unwrap()["error"], "busy");
+    }
+
+    // Drop a ZIP folder response while its writer is waiting for the client.
+    drop(held.remove(1));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let res = s.get(routes[0]).await;
+            if res.status() == 200 {
+                break;
+            }
+            assert_eq!(res.status(), 503);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("disconnected stream frees its slot");
+}

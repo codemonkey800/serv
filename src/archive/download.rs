@@ -19,9 +19,10 @@ use async_zip::{Compression, ZipDateTimeBuilder, ZipEntryBuilder};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt as _};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
 use tokio_util::compat::FuturesAsyncWriteCompatExt;
 use tokio_util::io::ReaderStream;
+use tokio_util::sync::CancellationToken;
 
 use crate::access::ReadFilter;
 use crate::kind::{self, Kind};
@@ -30,6 +31,11 @@ use crate::names::NameFilter;
 const PIPE_BYTES: usize = 64 * 1024;
 const READ_CHUNK: usize = 64 * 1024;
 const WALK_QUEUE: usize = 64;
+
+/// Maximum entries visited below the folder being downloaded, including skipped entries.
+const MAX_ENTRIES: usize = 1_000_000;
+/// Maximum depth of an included entry relative to the folder being downloaded.
+const MAX_DEPTH: usize = 256;
 
 /// What to include in a folder download.
 #[derive(Debug, Clone)]
@@ -140,16 +146,43 @@ impl Item {
 /// Starts zipping the folder `dir` (canonical) and returns the zip bytes as a stream. A
 /// failure after the first byte surfaces as a stream error, so the client sees a broken
 /// download rather than a silently truncated one.
-pub fn stream_folder(dir: PathBuf, opts: WalkOpts) -> impl Stream<Item = io::Result<Bytes>> {
+pub fn stream_folder(
+    dir: PathBuf,
+    opts: WalkOpts,
+    permit: OwnedSemaphorePermit,
+) -> impl Stream<Item = io::Result<Bytes>> {
     let (items_tx, items_rx) = mpsc::channel(WALK_QUEUE);
+    let (walk_tx, walk_rx) = oneshot::channel();
+    // The response and both tasks share one slot.
+    let permit = Arc::new(permit);
+    let walker_permit = permit.clone();
+    let writer_permit = permit.clone();
     tokio::task::spawn_blocking(move || {
-        walk(&dir, &opts, |item| items_tx.blocking_send(item).is_ok());
+        let _permit = walker_permit;
+        let result = walk(
+            &dir,
+            &opts,
+            || items_tx.is_closed(),
+            |item| {
+                items_tx
+                    .blocking_send(item)
+                    .map_err(|_| io::ErrorKind::BrokenPipe.into())
+            },
+        );
+        let _ = walk_tx.send(result);
     });
 
     let (pipe_w, pipe_r) = tokio::io::duplex(PIPE_BYTES);
     let (err_tx, err_rx) = oneshot::channel::<io::Error>();
+    let cancel = CancellationToken::new();
+    let cancel_on_drop = cancel.clone().drop_guard();
     tokio::spawn(async move {
-        if let Err(e) = write_zip(pipe_w, items_rx).await {
+        let _permit = writer_permit;
+        let result = tokio::select! {
+            result = write_zip(pipe_w, items_rx, walk_rx) => result,
+            () = cancel.cancelled() => Err(io::ErrorKind::BrokenPipe.into()),
+        };
+        if let Err(e) = result {
             if e.kind() == io::ErrorKind::BrokenPipe {
                 tracing::debug!("folder download stopped: the client went away");
             } else {
@@ -159,8 +192,12 @@ pub fn stream_folder(dir: PathBuf, opts: WalkOpts) -> impl Stream<Item = io::Res
         }
     });
 
-    let tail = futures_util::stream::once(async move { err_rx.await.ok().map(Err) })
-        .filter_map(|e| async move { e });
+    let tail = futures_util::stream::once(async move {
+        let _cancel_on_drop = cancel_on_drop;
+        let _permit = permit;
+        err_rx.await.ok().map(Err)
+    })
+    .filter_map(|e| async move { e });
     ReaderStream::with_capacity(pipe_r, PIPE_BYTES).chain(tail)
 }
 
@@ -174,6 +211,7 @@ fn zip_err(e: async_zip::error::ZipError) -> io::Error {
 async fn write_zip<W: AsyncWrite + Unpin>(
     out: W,
     mut items: mpsc::Receiver<Item>,
+    walked: oneshot::Receiver<io::Result<()>>,
 ) -> io::Result<()> {
     let mut zip = ZipFileWriter::with_tokio(out);
     let mut buf = vec![0u8; READ_CHUNK];
@@ -210,6 +248,7 @@ async fn write_zip<W: AsyncWrite + Unpin>(
         }
         writer.into_inner().close().await.map_err(zip_err)?;
     }
+    walked.await.map_err(io::Error::other)??;
     let mut out = zip.close().await.map_err(zip_err)?.into_inner();
     out.shutdown().await
 }
@@ -268,44 +307,72 @@ pub fn stored(name: &str) -> bool {
     }
 }
 
-/// Calls `sink` for every folder and regular file under `dir`, in name order. Stops when
-/// `sink` returns false. Blocking: run it on a blocking thread.
-pub(super) fn walk(dir: &Path, opts: &WalkOpts, mut sink: impl FnMut(Item) -> bool) {
-    // `follow_links` means a path under a followed link isn't a real path. So the real
-    // location is tracked by depth: `reals[d]` is where the entry last seen at depth `d` really
-    // is (root-relative, `None` outside the root). walkdir goes depth-first, so everything
-    // above the current depth is its ancestors.
+/// Calls `sink` for every folder and regular file under `dir`, in name order.
+/// Blocking: run it on a blocking thread.
+pub(super) fn walk(
+    dir: &Path,
+    opts: &WalkOpts,
+    cancelled: impl Fn() -> bool,
+    sink: impl FnMut(Item) -> io::Result<()>,
+) -> io::Result<()> {
+    walk_with_limits(dir, opts, MAX_ENTRIES, MAX_DEPTH, cancelled, sink)
+}
+
+fn walk_with_limits(
+    dir: &Path,
+    opts: &WalkOpts,
+    max_entries: usize,
+    max_depth: usize,
+    cancelled: impl Fn() -> bool,
+    mut sink: impl FnMut(Item) -> io::Result<()>,
+) -> io::Result<()> {
+    // A path under a followed link isn't a real path. Track the real location by depth.
     let check = opts.filter.uniform() != Some(true);
-    let mut reals: Vec<Option<PathBuf>> = vec![opts.real_base.clone()];
-    let it = walkdir::WalkDir::new(dir)
+    let mut reals = vec![opts.real_base.clone()];
+    let mut entries = walkdir::WalkDir::new(dir)
         .follow_links(true)
         .min_depth(1)
+        .max_depth(max_depth + 1)
         .sort_by_file_name()
-        .into_iter()
-        .filter_entry(|e| {
-            if opts.names.excludes(&e.file_name().to_string_lossy()) {
-                return false;
-            }
-            if e.path_is_symlink()
-                && !opts.follow_external_symlinks
-                && !fs::canonicalize(e.path()).is_ok_and(|c| c.starts_with(&opts.root))
-            {
-                return false;
-            }
-            if check && !readable(e, opts, &mut reals) {
-                return false;
-            }
-            true
-        });
-    for entry in it {
+        .into_iter();
+    let mut seen = 0;
+    loop {
+        if cancelled() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        let Some(entry) = entries.next() else {
+            return Ok(());
+        };
+        if seen == max_entries {
+            return Err(io::Error::other(format!(
+                "folder download exceeds {max_entries} entries"
+            )));
+        }
+        seen += 1;
         // Unreadable entries and symlink loops are skipped.
         let Ok(entry) = entry else { continue };
+        if opts.names.excludes(&entry.file_name().to_string_lossy())
+            || (entry.path_is_symlink()
+                && !opts.follow_external_symlinks
+                && !fs::canonicalize(entry.path()).is_ok_and(|c| c.starts_with(&opts.root)))
+            || (check && !readable(&entry, opts, &mut reals))
+        {
+            if entry.file_type().is_dir() {
+                entries.skip_current_dir();
+            }
+            continue;
+        }
+        if entry.depth() > max_depth {
+            return Err(io::Error::other(format!(
+                "folder download exceeds depth {max_depth}"
+            )));
+        }
         let Ok(meta) = entry.metadata() else { continue };
         // Only folders and regular files: never block on a FIFO or a device.
         if !meta.is_dir() && !meta.is_file() {
             continue;
         }
-        let Some(rel) = zip_name(entry.path(), dir) else {
+        let Some(rel) = archive_path(entry.path(), dir) else {
             continue;
         };
         #[cfg(unix)]
@@ -319,9 +386,7 @@ pub(super) fn walk(dir: &Path, opts: &WalkOpts, mut sink: impl FnMut(Item) -> bo
             mtime: meta.modified().ok(),
             mode,
         };
-        if !sink(item) {
-            return;
-        }
+        sink(item)?;
     }
 }
 
@@ -352,21 +417,65 @@ fn readable(e: &walkdir::DirEntry, opts: &WalkOpts, reals: &mut Vec<Option<PathB
 }
 
 /// The `/`-separated path of `path` under `base`.
-fn zip_name(path: &Path, base: &Path) -> Option<String> {
+fn archive_path(path: &Path, base: &Path) -> Option<String> {
     let rel = path.strip_prefix(base).ok()?;
     let mut parts = Vec::new();
     for c in rel.components() {
         match c {
-            Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
+            Component::Normal(s) => parts.push(sanitize_component(&s.to_string_lossy())),
             _ => return None,
         }
     }
     (!parts.is_empty()).then(|| parts.join("/"))
 }
 
+/// Names are emitted with portable separators and without control characters.
+pub(super) fn sanitize_component(name: &str) -> String {
+    name.replace(|c: char| c == '\\' || c.is_control(), "_")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::stored;
+    use super::*;
+
+    #[test]
+    fn folder_walk_enforces_entry_and_depth_limits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        fs::create_dir(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub/file"), b"hello").unwrap();
+        let opts = WalkOpts::unfiltered(
+            dir.clone(),
+            Arc::new(NameFilter::new(true, &[]).unwrap()),
+            false,
+        );
+
+        for (entries, depth, expected, error) in [
+            (2, 2, &["sub", "sub/file"][..], None),
+            (
+                1,
+                2,
+                &["sub"][..],
+                Some("folder download exceeds 1 entries"),
+            ),
+            (2, 1, &["sub"][..], Some("folder download exceeds depth 1")),
+        ] {
+            let mut seen = Vec::new();
+            let result = walk_with_limits(
+                &dir,
+                &opts,
+                entries,
+                depth,
+                || false,
+                |item| {
+                    seen.push(item.rel);
+                    Ok(())
+                },
+            );
+            assert_eq!(seen, expected);
+            assert_eq!(result.err().map(|e| e.to_string()).as_deref(), error);
+        }
+    }
 
     #[test]
     fn stores_compressed_formats() {

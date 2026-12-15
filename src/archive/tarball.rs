@@ -20,9 +20,9 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use futures_util::Stream;
 use tar::{Builder, EntryType, Header};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, mpsc};
 
-use super::download::{Item, WalkOpts, walk};
+use super::download::{Item, WalkOpts, sanitize_component, walk};
 
 /// The size of each chunk sent down the channel.
 const CHUNK: usize = 64 * 1024;
@@ -39,10 +39,19 @@ pub fn stream_folder(
     opts: WalkOpts,
     top: String,
     gzip: bool,
+    permit: OwnedSemaphorePermit,
 ) -> impl Stream<Item = io::Result<Bytes>> + Send + 'static {
     let (tx, mut rx) = mpsc::channel::<Chunk>(CHANNEL_CHUNKS);
-    tokio::task::spawn_blocking(move || run(&dir, &opts, &top, gzip, tx));
-    futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx))
+    let permit = Arc::new(permit);
+    let worker_permit = permit.clone();
+    tokio::task::spawn_blocking(move || {
+        let _permit = worker_permit;
+        run(&dir, &opts, &sanitize_component(&top), gzip, tx);
+    });
+    futures_util::stream::poll_fn(move |cx| {
+        let _permit = &permit;
+        rx.poll_recv(cx)
+    })
 }
 
 /// Builds the whole archive and reports how it ended.
@@ -56,10 +65,11 @@ fn run(dir: &Path, opts: &WalkOpts, top: &str, gzip: bool, tx: mpsc::Sender<Chun
             opts,
             top,
             &discard,
+            || tx.is_closed(),
         )
         .and_then(GzEncoder::finish)
     } else {
-        write_tar(out, dir, opts, top, &discard)
+        write_tar(out, dir, opts, top, &discard, || tx.is_closed())
     }
     .and_then(|mut out| out.flush());
     match result {
@@ -84,9 +94,10 @@ fn write_tar<W: Write>(
     opts: &WalkOpts,
     top: &str,
     discard: &AtomicBool,
+    cancelled: impl Fn() -> bool,
 ) -> io::Result<W> {
     let mut builder = Builder::new(w);
-    if let Err(e) = append_all(&mut builder, dir, opts, top) {
+    if let Err(e) = append_all(&mut builder, dir, opts, top, cancelled) {
         discard.store(true, Ordering::Relaxed);
         return Err(e);
     }
@@ -98,6 +109,7 @@ fn append_all<W: Write>(
     dir: &Path,
     opts: &WalkOpts,
     top: &str,
+    cancelled: impl Fn() -> bool,
 ) -> io::Result<()> {
     let meta = fs::metadata(dir)?;
     let root = Item {
@@ -108,15 +120,9 @@ fn append_all<W: Write>(
         mode: mode_of(&meta),
     };
     append_dir(builder, &format!("{top}/"), &root)?;
-    let mut failure = None;
-    walk(dir, opts, |item| match append_item(builder, top, &item) {
-        Ok(()) => true,
-        Err(e) => {
-            failure = Some(e);
-            false
-        }
-    });
-    failure.map_or(Ok(()), Err)
+    walk(dir, opts, &cancelled, |item| {
+        append_item(builder, top, &item, &cancelled)
+    })
 }
 
 #[cfg(unix)]
@@ -129,7 +135,12 @@ fn mode_of(_: &fs::Metadata) -> u32 {
     0
 }
 
-fn append_item<W: Write>(builder: &mut Builder<W>, top: &str, item: &Item) -> io::Result<()> {
+fn append_item<W: Write>(
+    builder: &mut Builder<W>,
+    top: &str,
+    item: &Item,
+    cancelled: &dyn Fn() -> bool,
+) -> io::Result<()> {
     if item.is_dir {
         return append_dir(builder, &format!("{top}/{}/", item.rel), item);
     }
@@ -150,7 +161,7 @@ fn append_item<W: Write>(builder: &mut Builder<W>, top: &str, item: &Item) -> io
     };
     let mut header = header_for(item, EntryType::Regular);
     header.set_size(size);
-    let mut data = ExactReader::new(file, size, &item.path);
+    let mut data = ExactReader::new(file, size, &item.path, cancelled);
     builder.append_data(&mut header, format!("{top}/{}", item.rel), &mut data)
 }
 
@@ -182,15 +193,17 @@ struct ExactReader<'a, R> {
     inner: R,
     left: u64,
     path: &'a Path,
+    cancelled: &'a dyn Fn() -> bool,
     warned: bool,
 }
 
 impl<'a, R> ExactReader<'a, R> {
-    fn new(inner: R, size: u64, path: &'a Path) -> Self {
+    fn new(inner: R, size: u64, path: &'a Path, cancelled: &'a dyn Fn() -> bool) -> Self {
         ExactReader {
             inner,
             left: size,
             path,
+            cancelled,
             warned: false,
         }
     }
@@ -200,6 +213,9 @@ impl<R: Read> Read for ExactReader<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.left == 0 || buf.is_empty() {
             return Ok(0);
+        }
+        if (self.cancelled)() {
+            return Err(io::ErrorKind::BrokenPipe.into());
         }
         let max = buf
             .len()
@@ -279,6 +295,7 @@ mod tests {
 
     use futures_util::StreamExt;
     use tar::Archive;
+    use tokio::sync::Semaphore;
 
     use super::*;
     use crate::names::NameFilter;
@@ -293,7 +310,8 @@ mod tests {
 
     async fn collect(dir: &Path, names: NameFilter, gzip: bool) -> Vec<u8> {
         let dir = dir.canonicalize().unwrap();
-        let stream = stream_folder(dir.clone(), opts(&dir, names), "top".into(), gzip);
+        let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        let stream = stream_folder(dir.clone(), opts(&dir, names), "top".into(), gzip, permit);
         let mut stream = std::pin::pin!(stream);
         let mut out = Vec::new();
         while let Some(chunk) = stream.next().await {
@@ -481,13 +499,13 @@ mod tests {
     fn exact_reader_pads_and_cuts() {
         let path = Path::new("x");
         let mut out = Vec::new();
-        ExactReader::new(io::Cursor::new(b"abc".to_vec()), 6, path)
+        ExactReader::new(io::Cursor::new(b"abc".to_vec()), 6, path, &|| false)
             .read_to_end(&mut out)
             .unwrap();
         assert_eq!(out, b"abc\0\0\0");
 
         out.clear();
-        ExactReader::new(io::Cursor::new(b"abcdef".to_vec()), 4, path)
+        ExactReader::new(io::Cursor::new(b"abcdef".to_vec()), 4, path, &|| false)
             .read_to_end(&mut out)
             .unwrap();
         assert_eq!(out, b"abcd");
@@ -525,12 +543,44 @@ mod tests {
             opts(tmp.path(), dot_names(true)),
             "top".into(),
             false,
+            Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
         );
         let items: Vec<_> = stream.collect().await;
         assert_eq!(items.len(), 1, "exactly one item");
         assert_eq!(
             items[0].as_ref().unwrap_err().kind(),
             io::ErrorKind::NotFound
+        );
+    }
+
+    #[tokio::test]
+    async fn tar_worker_holds_its_stream_slot_until_disconnect() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        fs::File::create(dir.join("large"))
+            .unwrap()
+            .set_len((CHUNK * (CHANNEL_CHUNKS + 2)) as u64)
+            .unwrap();
+
+        let slots = Arc::new(Semaphore::new(1));
+        let permit = slots.clone().try_acquire_owned().unwrap();
+        let stream = stream_folder(
+            dir.clone(),
+            opts(&dir, dot_names(true)),
+            "top".into(),
+            false,
+            permit,
+        );
+        let mut stream = Box::pin(stream);
+        assert!(stream.next().await.unwrap().is_ok());
+        assert!(slots.clone().try_acquire_owned().is_err());
+        drop(stream);
+
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), slots.acquire())
+                .await
+                .unwrap()
+                .is_ok()
         );
     }
 

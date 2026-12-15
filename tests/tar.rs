@@ -385,3 +385,43 @@ async fn aborting_a_large_tar_download_leaves_the_server_healthy() {
     let (status, _) = json(&s, "/__serv/api/zip/list?path=/missing.zip").await;
     assert_eq!(status, 404);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tar_download_sanitizes_entry_names() {
+    // The served root name is also used as the top-level tar entry.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("tar\\root");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("a\\b\u{0085}.txt"), b"hello").unwrap();
+    let s = spawn(|c| c.root = root.clone()).await;
+
+    let res = s.get("/__serv/download?path=/&format=tar").await;
+    assert_eq!(res.status(), 200);
+    let files = untar(&res.bytes().await.expect("body"));
+    assert_eq!(names(&files), ["tar_root/", "tar_root/a_b_.txt"]);
+    assert_eq!(files["tar_root/a_b_.txt"].0, b"hello");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn folder_downloads_error_beyond_the_depth_limit() {
+    let s = spawn(|_| {}).await;
+    let folder = format!("proj/{}", "d/".repeat(256));
+    s.mkdir(&folder);
+    for format in ["zip", "tar", "tar.gz"] {
+        let route = format!("/__serv/download?path=/proj&format={format}");
+        let res = s.get(&route).await;
+        assert_eq!(res.status(), 200);
+        assert!(res.bytes().await.is_ok(), "{format} at the limit");
+    }
+    s.write(&format!("{folder}file"), b"too deep");
+    for format in ["zip", "tar", "tar.gz"] {
+        let route = format!("/__serv/download?path=/proj&format={format}");
+        // A fast body error can close the connection before HTTP/1 flushes the headers.
+        if let Ok(res) = s.client.get(s.at(&route)).send().await {
+            assert_eq!(res.status(), 200);
+            assert!(res.bytes().await.is_err(), "{format} beyond the limit");
+        }
+    }
+}

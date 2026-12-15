@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use tokio::sync::Semaphore;
 
 use crate::access::{Access, Users};
 use crate::archive::ZipCache;
@@ -20,6 +21,9 @@ use crate::safe_path::{ResolveOpts, Root};
 use crate::search::Search;
 use crate::thumbs::Thumbs;
 use crate::write::Partials;
+
+/// Maximum simultaneous ZIP entry and folder download streams per server.
+const MAX_STREAMS: usize = 16;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -41,6 +45,7 @@ pub struct AppState {
     pub thumbs: Arc<Thumbs>,
     pub search: Arc<Search>,
     pub zip: Arc<ZipCache>,
+    pub(crate) archive_streams: Arc<Semaphore>,
     pub hashes: Arc<Hashes>,
     pub reload: Arc<Reload>,
     /// Every login. Empty when no user is defined.
@@ -76,6 +81,7 @@ impl AppState {
             thumbs: Arc::new(Thumbs::new(&config)),
             search: Arc::new(Search::new(&config, names.clone())),
             zip: Arc::new(ZipCache::new(&config)),
+            archive_streams: Arc::new(Semaphore::new(MAX_STREAMS)),
             hashes: Arc::new(Hashes::new()),
             reload: Arc::new(Reload::new(&config, names.clone())),
             partials: Arc::new(Partials::default()),

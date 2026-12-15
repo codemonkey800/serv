@@ -49,11 +49,18 @@ pub async fn entry(State(s): State<AppState>, req: Request) -> Response {
         .and_then(|(segs, _)| segs.last().cloned())
         .unwrap_or_default();
     let content_type = content_type_for(&s, &display).await;
-    let (size, mut rx) = match index.stream_entry(name).await {
+    let Ok(permit) = s.archive_streams.clone().try_acquire_owned() else {
+        return super::download::busy();
+    };
+    let permit = Arc::new(permit);
+    let (size, mut rx) = match index.stream_entry(name, permit.clone()).await {
         Ok(v) => v,
         Err(e) => return archive_error(&e),
     };
-    let stream = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx));
+    let stream = futures_util::stream::poll_fn(move |cx| {
+        let _permit = &permit;
+        rx.poll_recv(cx)
+    });
     let mut res = Body::from_stream(stream).into_response();
     // A zip planted where a limited caller can upload could hold a page: the zip's rule decides.
     let sandbox = authz::sandbox_file(&s, &zip, &content_type);
