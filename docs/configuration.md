@@ -150,6 +150,11 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `-v`, `--version`                 | Print the version |  |
 | `-h`, `--help`                    | Print help |  |
 
+With `--tls`, serv refuses to start if the private key (`-K`, `--key`, or
+`SERV_KEY`) resolves to a file inside the served folder or to the file being
+served in single-file mode. The check resolves symlinks. The public certificate
+may be inside the served folder.
+
 ## Environment variables
 
 Every flag except `-v`, `-h`, `--hash-password`, `--completions` and `--manpage` also reads a variable. The name is `SERV_` plus the flag name in capitals, with `-` as `_`. `--follow-external-symlinks` is `SERV_FOLLOW_EXTERNAL_SYMLINKS`. A short-only flag uses its field name, as the [flag table](#flags) shows.

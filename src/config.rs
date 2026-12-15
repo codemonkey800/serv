@@ -486,6 +486,7 @@ impl Config {
                     );
                 }
             }
+            self.check_tls_key_is_not_served()?;
             if let Some(socket) = self.address.iter().find(|a| matches!(a, BindAddr::Unix(_))) {
                 bail!(
                     "--tls can't be used with {socket}; drop --tls and let the proxy terminate \
@@ -683,6 +684,23 @@ impl Config {
              Move the file outside the folder",
             served_as.display(),
             root_abs.display()
+        );
+    }
+
+    /// Refuses a TLS private key that would be served, including in single-file mode.
+    fn check_tls_key_is_not_served(&self) -> Result<()> {
+        let Some((root_abs, served_as)) = self.served_path(&self.key) else {
+            return Ok(());
+        };
+        let flag = self.named("key", "-K/--key (or SERV_KEY)");
+        let location = if served_as == root_abs {
+            "is the served file".to_string()
+        } else {
+            format!("is inside the served folder {}", root_abs.display())
+        };
+        bail!(
+            "{flag} {} {location}. Use a TLS private key outside the served path",
+            served_as.display()
         );
     }
 

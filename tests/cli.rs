@@ -13,6 +13,8 @@ use serv::config::{
 use serv::layers::log::LogFormat;
 use serv::sort::{SortKey, SortOrder};
 
+mod common;
+
 /// Clap reads SERV_* env vars, so every parse holds this lock and env changes happen under it.
 static ENV: Mutex<()> = Mutex::new(());
 
@@ -1727,12 +1729,94 @@ fn bad_username_errors_do_not_echo_the_value() {
 }
 
 #[test]
-fn validate_tls_files() {
+fn validate_tls_refuses_a_key_inside_the_served_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let key = root.path().join("key.pem");
+    let cert = root.path().join("cert.pem");
+    std::fs::write(&key, "test key").unwrap();
+    std::fs::write(&cert, "test certificate").unwrap();
+    let c = parse(&[
+        "--tls",
+        "-K",
+        key.to_str().unwrap(),
+        "--cert",
+        cert.to_str().unwrap(),
+        root.path().to_str().unwrap(),
+    ]);
+    let e = err_of(&c);
+    assert!(e.contains("--key") && e.contains("SERV_KEY"), "{e}");
+    assert!(e.contains("inside the served folder"), "{e}");
+}
+
+#[test]
+fn validate_tls_refuses_the_key_as_the_single_served_file() {
     let root = tempfile::tempdir().unwrap();
     let mut c = valid(&root);
     c.tls = true;
-    c.cert = root.path().join("cert.pem");
     c.key = root.path().join("key.pem");
+    c.cert = root.path().join("cert.pem");
+    c.root = c.key.clone();
+    std::fs::write(&c.key, "test key").unwrap();
+    std::fs::write(&c.cert, "test certificate").unwrap();
+    let e = err_of(&c);
+    assert!(
+        e.contains("--key") && e.contains("is the served file"),
+        "{e}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn validate_tls_refuses_a_symlink_to_a_key_inside_the_served_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let key = root.path().join("key.pem");
+    let mut c = valid(&root);
+    c.tls = true;
+    c.key = outside.path().join("link.pem");
+    c.cert = outside.path().join("cert.pem");
+    std::fs::write(&key, "test key").unwrap();
+    std::fs::write(&c.cert, "test certificate").unwrap();
+    std::os::unix::fs::symlink(&key, &c.key).unwrap();
+    let e = err_of(&c);
+    assert!(
+        e.contains("--key") && e.contains("inside the served folder"),
+        "{e}"
+    );
+}
+
+#[tokio::test]
+async fn tls_starts_with_a_key_outside_the_served_folder() {
+    let outside = tempfile::tempdir().unwrap();
+    let tls = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let cert = tls.cert.pem();
+    let key = outside.path().join("key.pem");
+    std::fs::write(&key, tls.signing_key.serialize_pem()).unwrap();
+    let server = common::spawn(|c| {
+        c.tls = true;
+        c.key = key;
+        c.cert = c.root.join("cert.pem");
+        std::fs::write(&c.cert, &cert).unwrap();
+    })
+    .await;
+    let client = reqwest::Client::builder()
+        .tls_certs_only([reqwest::Certificate::from_pem(cert.as_bytes()).unwrap()])
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let res = client.get(server.at("/cert.pem")).send().await.unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::OK);
+    assert_eq!(res.text().await.unwrap(), cert);
+}
+
+#[test]
+fn validate_tls_files() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let mut c = valid(&root);
+    c.tls = true;
+    c.cert = root.path().join("cert.pem");
+    c.key = outside.path().join("key.pem");
     let e = err_of(&c);
     assert!(e.contains("--cert") && e.contains("cert.pem"), "{e}");
     std::fs::write(&c.cert, "x").unwrap();
@@ -1750,10 +1834,11 @@ fn validate_tls_files() {
 #[test]
 fn validate_tls_refuses_a_unix_socket() {
     let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
     let mut c = valid(&root);
     c.tls = true;
     c.cert = root.path().join("cert.pem");
-    c.key = root.path().join("key.pem");
+    c.key = outside.path().join("key.pem");
     std::fs::write(&c.cert, "x").unwrap();
     std::fs::write(&c.key, "x").unwrap();
     c.address = vec![v4("127.0.0.1"), sock("unix:/tmp/s.sock")];
