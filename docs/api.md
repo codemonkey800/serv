@@ -578,7 +578,7 @@ rebinding to use: it is a 401 whatever the host.
 | `Content-Range` sent | 400 | `bad_request` | `partial uploads are not supported`: a range would save a fragment as the whole file, so `curl -C -` is refused. `upload` refuses it the same way. A file sent in pieces goes through [`PATCH`](#resumable-uploads) |
 | Over `--max-upload` | 413 | `too_large` | From `Content-Length` before the body, or while it streams |
 | A precondition fails | 412 with `read` in the target folder, otherwise 409 | `conflict` | See [Preconditions](#preconditions) |
-| The first segment, once decoded, is `__serv` (or `dav` with `--webdav`) | 403 | `forbidden` | `that name is reserved for serv`. The router shadows those folders, so a file saved there could never be read back; `/%5F%5Fserv/x.txt` is the same name. `upload` refuses them in `path` and `name` the same way |
+| The first segment, once decoded, is `__serv` (or `dav` with `--webdav`), ignoring ASCII case (`__SERV`, `Dav`) | 403 | `forbidden` | `that name is reserved for serv`. The router shadows those folders, so a file saved there could never be read back; `/%5F%5Fserv/x.txt` is the same name. `upload`, `mkdir`, `rename` and `move` refuse these names in the destination |
 | The door is off | 405 | `bad_request` | `Allow: GET, HEAD` |
 
 `PUT /dav/...` with `--webdav` is not this door: `/dav` is [WebDAV](#webdav), whose `PUT` has its own rules (a missing parent is 409, locks apply).
@@ -723,7 +723,7 @@ Overwrite, Skip and Keep both choices continue the same upload, but a page reloa
 
 ##### Expiry and cleanup
 
-- **Where it lives.** The partial is `<target folder>/.serv-upload-<32 hex>.part`, next to where the file will land. It is never listed, served, searched, counted in a size, archived, sent in a [WebDAV](#webdav) listing or reported by live reload, whatever `hidden=1`, `--no-dotfiles` and `--hide` say. A request for its URL is a 404, and an `upload`, `mkdir` or `rename` to a name of that shape is a 403. A symlink with that name is never followed.
+- **Where it lives.** The partial is `<target folder>/.serv-upload-<32 hex>.part`, next to where the file will land. It is never listed, served, searched, counted in a size, archived, sent in a [WebDAV](#webdav) listing or reported by live reload, whatever `hidden=1`, `--no-dotfiles` and `--hide` say. A request for its URL is a 404, and an `upload`, `mkdir`, `rename` or `move` to a name of that shape, ignoring ASCII case, is a 403. A symlink with that name is never followed.
 - **Expiry.** `--upload-expiry <DURATION>` (`SERV_UPLOAD_EXPIRY`, config key `upload-expiry`) says how long an unfinished upload is kept. The default is `24h`. A duration is a whole number with an optional `s`, `m`, `h` or `d` (a bare number is seconds); `0` and `1.5h` are refused at startup. A partial is removed when it was last written that long ago, so every chunk starts the time again.
 - **The sweeper** runs when the root is a folder. At start it walks the root once, without following links and looking at no more than 1,000,000 entries, registers every leftover `.serv-upload-*.part` (that includes the temp file of a one-shot upload that a killed serv left behind) and removes the expired ones, whatever the rules grant; an error, such as a read-only mount, is ignored. When some rule grants `upload`, it then checks the registered ones every quarter of the expiry (at least every 250 ms, at most every 60 s), skips one that is being written, and removes only regular files. A partial created while serv runs is registered as it is created.
 
@@ -833,7 +833,7 @@ With the door open, serv looks at what the caller holds at the path as asked and
 - **No folders are created.** A missing parent folder is 409; `MKCOL` it first.
 - **Query and headers.** `?onConflict=fail` or `?onConflict=rename` works as on the raw door (the default is `overwrite`, which acts as `fail` without `delete`). `If-Match`, `If-None-Match` and `If-Unmodified-Since` use the same [precondition responses](#preconditions) as an upload. `Content-Range` is 400 `partial uploads are not supported`, and so is a URL ending in `/`. Without a `Content-Length`, `X-Expected-Entity-Length` (what Finder sends with a chunked body) counts as the declared size against `--max-upload`, which is a 413 before the body is read.
 - **Answer.** 201 for a new file, with `Location` (the `/dav` URL) and `ETag`, and an empty body; 204 for a replaced one, with `ETag`.
-- **Refused names.** A first segment of `__serv` or `dav`, and any `.serv-upload-*.part` name, is 403 `forbidden`, so `PUT /dav/dav/x` is refused though `GET /dav/dav/x` reads. macOS probe names are 403 too, see [Hidden files and symlinks](#hidden-files-and-symlinks).
+- **Refused names.** A first segment of `__serv` or `dav`, and any `.serv-upload-*.part` name, matched without regard to ASCII case, is 403 `forbidden`, so `PUT /dav/dav/x` is refused though `GET /dav/dav/x` reads. macOS probe names are 403 too, see [Hidden files and symlinks](#hidden-files-and-symlinks).
 
 ### MKCOL and DELETE
 

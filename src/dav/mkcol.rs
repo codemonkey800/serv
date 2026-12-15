@@ -36,8 +36,8 @@ pub async fn handle(s: &AppState, req: Request) -> Response {
         Ok(p) => p,
         Err(res) => return res,
     };
-    // `write::mkdir` leaves this to the router, which shadows these names; over `/dav/` a folder
-    // there could never be read back, so it is refused as a `PUT` there is (D9).
+    // Refuse reserved names early, before the lock gate (D9). `write::mkdir` enforces the
+    // reserved-name rule too.
     if let Err(res) = door::refuse_reserved(&rest, &name) {
         return res;
     }
