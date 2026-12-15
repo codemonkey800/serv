@@ -41,7 +41,7 @@ For `MOVE`, a rule boundary in either the requested paths or the real locations 
 ## Locks and copies
 
 - **Locks are in memory.** Finder and Office lock a file while it is open. serv keeps exclusive locks, up to an hour each, only until it restarts, and they stop other WebDAV writers: the browser and the API don't look at them. A lock belongs to the user who took it.
-- **Copy limits.** `COPY` copies at most a million entries, never follows symlinks, skips what the caller can't read, and answers `207` with the entries that failed when only some did.
+- **Copy limits.** `COPY` copies at most a million entries, never follows symlinks, skips what the caller can't read, and answers `207` with the entries that failed when only some did. Recursive copies have a 64 GiB total limit on regular file sizes, alongside the per-file `--max-upload` limit. If the tree exceeds 64 GiB at the initial check, the server returns `507 Insufficient Storage` before changing the destination. If it exceeds the limit during copying, the server stops and includes a `507` entry in the `207` response. Files already copied remain in place.
 - **Properties.** `PROPPATCH` is accepted and ignored: serv stores no properties.
 
 ## Clients

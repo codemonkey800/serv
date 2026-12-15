@@ -252,6 +252,52 @@ async fn a_folder_over_a_folder_replaces_it() {
 }
 
 #[tokio::test]
+async fn replacing_a_folder_clears_its_locks() {
+    let srv = writable(|_| {}).await;
+    srv.write("src/a.txt", b"new");
+    srv.write("dst/a.txt", b"old");
+
+    let mut conditions = Vec::new();
+    for path in ["/dav/dst/", "/dav/dst/a.txt"] {
+        let res = srv
+            .client
+            .request(Method::from_bytes(b"LOCK").unwrap(), srv.at(path))
+            .basic_auth("alice", Some("pw1"))
+            .header("Depth", "0")
+            .body(concat!(
+                r#"<lockinfo xmlns="DAV:"><lockscope><exclusive/></lockscope>"#,
+                "<locktype><write/></locktype></lockinfo>",
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let token = res.headers()["lock-token"].to_str().unwrap();
+        conditions.push(format!("<{}> ({token})", srv.at(path)));
+    }
+    let conditions = conditions.join(" ");
+    let res = alice_copy(
+        &srv,
+        "/dav/src",
+        "/dav/dst",
+        &[("Overwrite", "T"), ("If", &conditions)],
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    assert_eq!(read(&srv, "dst/a.txt"), "new");
+
+    let res = srv
+        .client
+        .request(Method::from_bytes(b"DELETE").unwrap(), srv.at("/dav/dst"))
+        .basic_auth("alice", Some("pw1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    assert!(!exists(&srv, "dst"));
+}
+
+#[tokio::test]
 async fn depth_zero_copies_the_folder_only_and_depth_one_is_400() {
     let srv = writable(|_| {}).await;
     srv.write("src/a.txt", b"a");
