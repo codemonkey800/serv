@@ -137,7 +137,7 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `--upload-mode <OCTAL>`           | File mode for uploaded files, like `644`. Unix only. Default: the umask decides | `SERV_UPLOAD_MODE` |
 | `--upload-expiry <DURATION>`      | How long an unfinished upload is kept for [resuming](write-mode.md#resumable-uploads), like `30m`, `24h` or `7d`. Default `24h` | `SERV_UPLOAD_EXPIRY` |
 | `--follow-external-symlinks`      | Serve symlinks that point outside the root | `SERV_FOLLOW_EXTERNAL_SYMLINKS` |
-| `--cache-dir <DIR>`               | Thumbnail cache. Default the OS cache folder plus `/serv` | `SERV_CACHE_DIR` |
+| `--cache-dir <DIR>`               | Thumbnail cache. Defaults to the OS cache folder plus `/serv`. Above 512 MiB, a background task removes the oldest thumbnails by modification time until usage reaches about 80% of the cap. | `SERV_CACHE_DIR` |
 | `--no-thumbs`                     | Turn off thumbnails | `SERV_NO_THUMBS` |
 | `--no-readme`                     | Don't show a folder's [README](file-browser.md#readme-panel) below its listing | `SERV_NO_README` |
 | `--title <TEXT>`                  | [Label for the share](file-browser.md#title), shown as the page title, in the browser's header and in the banner | `SERV_TITLE` |

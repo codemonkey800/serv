@@ -5,7 +5,8 @@
 //! file and a rename, concurrent requests for one key share a lock, and decodes and ffmpeg
 //! runs are bounded by semaphores.
 
-use std::io::{BufReader, Cursor};
+use std::fs;
+use std::io::{self, BufReader, Cursor};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -35,6 +36,8 @@ const MAX_IMAGE_EDGE: u32 = 32_768;
 const MAX_ALLOC: u64 = 512 * 1024 * 1024;
 /// Largest source image file.
 const MAX_SOURCE_BYTES: u64 = 200 * 1024 * 1024;
+/// On-disk thumbnail size that triggers eviction.
+const MAX_CACHE_BYTES: u64 = 512 * 1024 * 1024;
 const JPEG_QUALITY: u8 = 80;
 const FFMPEG_TIMEOUT: Duration = Duration::from_secs(10);
 const FFPROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -92,11 +95,19 @@ impl Ext {
 pub struct Thumbs {
     enabled: bool,
     dir: PathBuf,
+    max_cache_bytes: u64,
+    cache_usage: Arc<StdMutex<CacheUsage>>,
     locks: DashMap<String, Arc<Mutex<()>>>,
     failed: StdMutex<LruCache<String, Instant>>,
     decode: Arc<Semaphore>,
     ffmpeg: Semaphore,
     generated: AtomicU64,
+}
+
+#[derive(Debug, Default)]
+struct CacheUsage {
+    bytes: Option<u64>,
+    scan_scheduled: bool,
 }
 
 struct KeyLockCleanup<'a> {
@@ -119,6 +130,8 @@ impl Thumbs {
         Thumbs {
             enabled: config.thumbs,
             dir: config.cache_dir.join("thumbs"),
+            max_cache_bytes: MAX_CACHE_BYTES,
+            cache_usage: Arc::default(),
             locks: DashMap::new(),
             failed: StdMutex::new(LruCache::new(FAILED_KEYS)),
             decode: Arc::new(Semaphore::new((cpus / 2).max(1))),
@@ -289,24 +302,120 @@ impl Thumbs {
     }
 
     /// Writes `bytes` to a temp file in the cache folder, then renames it into place.
-    async fn store(&self, key: &str, ext: Ext, bytes: Vec<u8>) -> std::io::Result<PathBuf> {
-        tokio::fs::create_dir_all(&self.dir).await?;
-        let path = self.dir.join(format!("{key}.{}", ext.as_str()));
-        let tmp = self.dir.join(format!(
+    async fn store(&self, key: &str, ext: Ext, bytes: Vec<u8>) -> io::Result<PathBuf> {
+        let dir = self.dir.clone();
+        let path = dir.join(format!("{key}.{}", ext.as_str()));
+        let tmp = dir.join(format!(
             ".{key}.{}.{:016x}.tmp",
             ext.as_str(),
             rand::random::<u64>()
         ));
-        if let Err(e) = tokio::fs::write(&tmp, &bytes).await {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(e);
-        }
-        if let Err(e) = tokio::fs::rename(&tmp, &path).await {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(e);
-        }
-        Ok(path)
+        let usage = Arc::clone(&self.cache_usage);
+        let cap = self.max_cache_bytes;
+        tokio::task::spawn_blocking(move || {
+            fs::create_dir_all(&dir)?;
+            if let Err(err) = fs::write(&tmp, &bytes) {
+                let _ = fs::remove_file(&tmp);
+                return Err(err);
+            }
+
+            // Keep renames and accounting in step with the worker's directory scan.
+            let mut state = usage.lock().unwrap();
+            let replaced = fs::symlink_metadata(&path)
+                .ok()
+                .filter(fs::Metadata::is_file)
+                .map_or(0, |metadata| metadata.len());
+            if let Err(err) = fs::rename(&tmp, &path) {
+                let _ = fs::remove_file(&tmp);
+                return Err(err);
+            }
+            if let Some(total) = &mut state.bytes {
+                *total = total.saturating_sub(replaced).saturating_add(bytes.len() as u64);
+            }
+            if !state.scan_scheduled && state.bytes.is_none_or(|total| total > cap) {
+                state.scan_scheduled = true;
+                let usage = Arc::clone(&usage);
+                tokio::task::spawn_blocking(move || {
+                    let mut state = usage.lock().unwrap();
+                    state.bytes = match prune_cache(&dir, cap) {
+                        Ok(total) => Some(total),
+                        Err(err) => {
+                            tracing::warn!(path = %dir.display(), "could not scan thumbnail cache: {err}");
+                            None
+                        }
+                    };
+                    state.scan_scheduled = false;
+                });
+            }
+            Ok(path)
+        })
+        .await?
     }
+}
+
+/// Measures the cache and, above the cap, evicts the oldest entries down to 80%.
+fn prune_cache(dir: &Path, cap: u64) -> io::Result<u64> {
+    match fs::symlink_metadata(dir) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Ok(0),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err),
+    }
+    let mut entries = Vec::new();
+    let mut total = 0_u64;
+    for entry in fs::read_dir(dir)? {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        if !entry.file_name().to_str().is_some_and(is_cache_filename) {
+            continue;
+        }
+        // DirEntry::metadata does not follow symlinks.
+        let metadata = match entry.metadata() {
+            Ok(metadata) if metadata.is_file() => metadata,
+            Ok(_) => continue,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        total = total.saturating_add(metadata.len());
+        entries.push((
+            metadata.modified().unwrap_or(UNIX_EPOCH),
+            entry.path(),
+            metadata.len(),
+        ));
+    }
+    if total > cap {
+        let target = cap - cap.div_ceil(5);
+        entries.sort_unstable();
+        for (_, path, len) in entries {
+            if total <= target {
+                break;
+            }
+            let removed = match fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.is_file() => fs::remove_file(&path),
+                Ok(_) => Ok(()),
+                Err(err) => Err(err),
+            };
+            match removed {
+                Err(err) if err.kind() != io::ErrorKind::NotFound => {
+                    tracing::warn!(path = %path.display(), "could not evict thumbnail: {err}");
+                }
+                _ => total = total.saturating_sub(len),
+            }
+        }
+    }
+    Ok(total)
+}
+
+fn is_cache_filename(name: &str) -> bool {
+    let Some((key, ext)) = name.split_once('.') else {
+        return false;
+    };
+    matches!(ext, "jpg" | "png")
+        && key.len() == 16
+        && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Which pipeline makes `src`'s thumbnail, if any.
@@ -554,6 +663,76 @@ async fn run_with_timeout(
 mod tests {
     use super::*;
     use crate::safe_path::{ResolveOpts, Root, resolve};
+
+    #[tokio::test]
+    async fn cache_prunes_oldest_thumbnails_after_first_write() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = Config::for_root(root.path());
+        config.cache_dir = root.path().join("cache");
+        let mut thumbs = Thumbs::new(&config);
+        thumbs.max_cache_bytes = 100;
+        let dir = thumbs.dir();
+        std::fs::create_dir_all(dir).unwrap();
+
+        let oldest = dir.join("0000000000000003.jpg");
+        let older = dir.join("0000000000000002.png");
+        let recent = dir.join("0000000000000001.jpg");
+        for (index, path) in [&oldest, &older, &recent].into_iter().enumerate() {
+            let file = std::fs::File::create(path).unwrap();
+            file.set_len(36).unwrap();
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000_000 + 10 * index as u64))
+                .unwrap();
+        }
+        let foreign = dir.join("notes.jpg");
+        let foreign_bytes = [7; 150];
+        std::fs::write(&foreign, foreign_bytes).unwrap();
+        let nested = dir.join("0000000000000004.jpg");
+        std::fs::create_dir(&nested).unwrap();
+        let nested_file = nested.join("0000000000000000.jpg");
+        std::fs::write(&nested_file, b"keep").unwrap();
+        #[cfg(unix)]
+        let link = {
+            let link = dir.join("0000000000000005.jpg");
+            std::os::unix::fs::symlink(&foreign, &link).unwrap();
+            link
+        };
+        assert!(oldest.is_file());
+
+        let newest = thumbs
+            .store("0000000000000000", Ext::Png, vec![1; 10])
+            .await
+            .unwrap();
+        let pruned = tokio::time::timeout(Duration::from_secs(5), async {
+            while older.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(pruned.is_ok(), "the cache was not pruned to 80 bytes");
+        assert!(!oldest.exists());
+        assert!(recent.is_file());
+
+        let later = thumbs
+            .store("0000000000000006", Ext::Jpg, vec![2; 35])
+            .await
+            .unwrap();
+        let latest = thumbs
+            .store("0000000000000007", Ext::Jpg, vec![3; 25])
+            .await
+            .unwrap();
+        let pruned = tokio::time::timeout(Duration::from_secs(5), async {
+            while recent.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(pruned.is_ok(), "later writes did not trigger another prune");
+        assert!(newest.is_file() && later.is_file() && latest.is_file());
+        assert_eq!(std::fs::read(&foreign).unwrap(), foreign_bytes);
+        assert_eq!(std::fs::read(&nested_file).unwrap(), b"keep");
+        #[cfg(unix)]
+        assert_eq!(std::fs::read_link(link).unwrap(), foreign);
+    }
 
     fn corrupt_image() -> (tempfile::TempDir, Thumbs, Resolved) {
         let root = tempfile::tempdir().unwrap();
