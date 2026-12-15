@@ -11,6 +11,7 @@
 //! the follow flag off, so writes never leave the root through a symlink.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -29,6 +30,8 @@ mod mode;
 pub(crate) mod mv;
 pub mod partial;
 pub mod precond;
+#[cfg(unix)]
+mod remove;
 
 pub use mode::{ModeError, UploadMode};
 pub use mv::move_entry;
@@ -498,6 +501,22 @@ const MAX_DELETE_ENTRIES: usize = 1_000_000;
 const MAX_DELETE_DEPTH: usize = 256;
 const DELETE_TREE_CONFLICT: &str = "the folder holds entries that can't be deleted here";
 
+fn check_delete_limits(index: usize, depth: usize) -> WriteResult<()> {
+    if index >= MAX_DELETE_ENTRIES || depth > MAX_DELETE_DEPTH {
+        return Err(WriteError::Conflict(
+            "the folder exceeds the inspection limits for recursive delete",
+        ));
+    }
+    Ok(())
+}
+
+fn check_delete_name(name: &OsStr, names: &NameFilter) -> WriteResult<()> {
+    if name.to_str().is_none_or(|name| names.excludes(name)) {
+        return Err(WriteError::Conflict(DELETE_TREE_CONFLICT));
+    }
+    Ok(())
+}
+
 fn visit_delete_tree(
     path: &Path,
     names: &NameFilter,
@@ -512,21 +531,11 @@ fn visit_delete_tree(
         .max_depth(MAX_DELETE_DEPTH + 1);
     for (index, entry) in entries.into_iter().enumerate() {
         let entry = entry.map_err(io::Error::from)?;
-        if index >= MAX_DELETE_ENTRIES || entry.depth() > MAX_DELETE_DEPTH {
-            return Err(WriteError::Conflict(
-                "the folder exceeds the inspection limits for recursive delete",
-            ));
-        }
+        check_delete_limits(index, entry.depth())?;
         // The bottom-up walk yields children before their parent has been checked.
         let names_to_check = if contents_first { entry.depth() } else { 1 };
-        if entry
-            .path()
-            .iter()
-            .rev()
-            .take(names_to_check)
-            .any(|name| name.to_str().is_none_or(|name| names.excludes(name)))
-        {
-            return Err(WriteError::Conflict(DELETE_TREE_CONFLICT));
+        for name in entry.path().iter().rev().take(names_to_check) {
+            check_delete_name(name, names)?;
         }
         visit(entry)?;
     }
@@ -537,6 +546,7 @@ fn check_delete_tree(path: &Path, names: &NameFilter) -> WriteResult<()> {
     visit_delete_tree(path, names, false, |_| Ok(()))
 }
 
+#[cfg(not(unix))]
 fn remove_delete_dir(path: &Path) -> WriteResult<()> {
     fs::remove_dir(path).map_err(|e| match e.kind() {
         io::ErrorKind::DirectoryNotEmpty => WriteError::Conflict(DELETE_TREE_CONFLICT),
@@ -544,8 +554,25 @@ fn remove_delete_dir(path: &Path) -> WriteResult<()> {
     })
 }
 
-fn remove_delete_tree(path: &Path, names: &NameFilter) -> WriteResult<()> {
-    visit_delete_tree(path, names, true, |entry| {
+#[cfg(unix)]
+fn remove_delete_tree(
+    parent: &Path,
+    name: &OsStr,
+    expect: &fs::Metadata,
+    names: &NameFilter,
+) -> WriteResult<()> {
+    remove::remove_tree(parent, name, expect, names)
+}
+
+#[cfg(not(unix))]
+fn remove_delete_tree(
+    parent: &Path,
+    name: &OsStr,
+    _expect: &fs::Metadata,
+    names: &NameFilter,
+) -> WriteResult<()> {
+    let path = parent.join(name);
+    visit_delete_tree(&path, names, true, |entry| {
         let file_type = entry.file_type();
         let is_dir = file_type.is_dir();
         #[cfg(windows)]
@@ -560,7 +587,7 @@ fn remove_delete_tree(path: &Path, names: &NameFilter) -> WriteResult<()> {
             Ok(fs::remove_file(entry.path())?)
         }
     })?;
-    remove_delete_dir(path)
+    remove_delete_dir(&path)
 }
 
 /// `POST delete {path, recursive}`: permanent. A symlink loses the link only.
@@ -571,7 +598,12 @@ pub fn delete(ctx: &Ctx, path: &str, recursive: bool) -> WriteResult<()> {
     if src.lmeta.is_dir() {
         if recursive {
             check_delete_tree(&src.path, &ctx.names)?;
-            remove_delete_tree(&src.path, &ctx.names)?;
+            remove_delete_tree(
+                &src.parent.fs_path,
+                OsStr::new(&src.name),
+                &src.lmeta,
+                &ctx.names,
+            )?;
         } else {
             fs::remove_dir(&src.path).map_err(|e| match e.kind() {
                 io::ErrorKind::DirectoryNotEmpty => {
@@ -1429,7 +1461,8 @@ mod tests {
                 fs::write(file, b"protected").unwrap();
             }
 
-            let result = remove_delete_tree(&tree, &names);
+            let expect = fs::symlink_metadata(&tree).unwrap();
+            let result = remove_delete_tree(dir.path(), OsStr::new("tree"), &expect, &names);
             assert!(
                 matches!(
                     result,
