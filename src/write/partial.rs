@@ -602,11 +602,16 @@ impl Writer {
 }
 
 /// Opens the partial for appending, creating it when it isn't there. An existing file is opened
-/// without `create`, a missing one with `create_new`, which never follows a link, and the handle
-/// must be the very file at the path.
+/// without `create` and, on Unix, without following a final symlink. A missing file is opened
+/// with `create_new`. The handle must be the very file at the path.
 fn open_append(path: &Path, private: bool) -> Result<File, AppendError> {
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+
     let mut opts = OpenOptions::new();
     opts.append(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW);
     match opts.open(path) {
         Ok(file) => {
             let meta = fs::symlink_metadata(path)?;
@@ -620,7 +625,6 @@ fn open_append(path: &Path, private: bool) -> Result<File, AppendError> {
             opts.append(true).create_new(true);
             #[cfg(unix)]
             if private {
-                use std::os::unix::fs::OpenOptionsExt;
                 opts.mode(0o600);
             }
             #[cfg(not(unix))]
@@ -633,6 +637,10 @@ fn open_append(path: &Path, private: bool) -> Result<File, AppendError> {
                 }
                 Err(e) => Err(e.into()),
             }
+        }
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            Err(WriteError::Path(PathError::Forbidden).into())
         }
         Err(e) => Err(e.into()),
     }
@@ -1087,6 +1095,33 @@ mod tests {
             Err(AppendError::Write(WriteError::Path(PathError::Forbidden)))
         ));
         assert_eq!(fs::read_to_string(&outside).unwrap(), "secret");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_append_refuses_a_replaced_partial() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let file = outside.path().join("file.txt");
+        fs::write(&file, "unchanged").unwrap();
+        let path = root.path().join(".serv-upload-a.part");
+
+        // Following a directory link would fail at open time with IsADirectory.
+        for target in [&file, outside.path()] {
+            fs::write(&path, "partial").unwrap();
+            fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(target, &path).unwrap();
+            let err = open_append(&path, false).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    AppendError::Write(WriteError::Path(PathError::Forbidden))
+                ),
+                "{err:?}"
+            );
+            assert_eq!(fs::read_to_string(&file).unwrap(), "unchanged");
+            fs::remove_file(&path).unwrap();
+        }
     }
 
     #[cfg(unix)]

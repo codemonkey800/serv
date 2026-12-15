@@ -432,7 +432,22 @@ pub fn mkdir(ctx: &Ctx, path: &str, name: &str) -> WriteResult<Entry> {
     ctx.check_asked(Op::Mkdir, &asked)?;
     let dir = ctx.folder(path, Op::Mkdir, &asked)?;
     ctx.check_real(Op::Mkdir, &asked, &ctx.real_of(&dir)?)?;
-    let target = safe_path::resolve_new(&ctx.root, path, name)?;
+    // Windows treats colons in a name as drive or stream syntax.
+    if cfg!(windows) && name.contains(':') {
+        return Err(PathError::BadRequest.into());
+    }
+    let target = dir.fs_path.join(name);
+    // Keep the existing refusal for a dangling or out-of-root link at the new name.
+    match fs::symlink_metadata(&target) {
+        Ok(meta) if meta.is_symlink() => {
+            let dest = fs::canonicalize(&target).map_err(|_| PathError::Forbidden)?;
+            if ctx.root.rel_of(&dest).is_none() {
+                return Err(PathError::Forbidden.into());
+            }
+        }
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(PathError::Forbidden.into()),
+        _ => {}
+    }
     safe_path::check_cache_target(&ctx.root, &ctx.names, &target)?;
     fs::create_dir(&target).map_err(|e| match e.kind() {
         io::ErrorKind::AlreadyExists => WriteError::Conflict("the name already exists"),
@@ -940,10 +955,9 @@ fn check_editable(
     current: Option<&Current>,
 ) -> WriteResult<Option<fs::Permissions>> {
     use io::Read;
+    const SYMLINK: &str = "the file is a symlink, which can't be edited";
     if lmeta.file_type().is_symlink() {
-        return Err(WriteError::Conflict(
-            "the file is a symlink, which can't be edited",
-        ));
+        return Err(WriteError::Conflict(SYMLINK));
     }
     if !lmeta.is_file() {
         return Err(WriteError::Conflict("the target isn't a regular file"));
@@ -958,10 +972,22 @@ fn check_editable(
             "a precompressed copy of the file is served in its place, so it can't be edited",
         ));
     }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(target).map_err(|e| {
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            return WriteError::Conflict(SYMLINK);
+        }
+        e.into()
+    })?;
     let mut bytes = Vec::new();
-    fs::File::open(target)?
-        .take(EDIT_MAX_BYTES + 1)
-        .read_to_end(&mut bytes)?;
+    file.take(EDIT_MAX_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > EDIT_MAX_BYTES {
         return Err(WriteError::Conflict(
             "the file is over 1 MiB, too big to edit",
@@ -1297,6 +1323,24 @@ impl Drop for PartGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn check_editable_refuses_a_replaced_file() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let file = outside.path().join("file.txt");
+        fs::write(&file, "unchanged").unwrap();
+        let path = root.path().join("edit.txt");
+        fs::write(&path, "original").unwrap();
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&file, &path).unwrap();
+
+        let result = check_editable(&path, &metadata, None);
+        assert!(matches!(result, Err(WriteError::Conflict(_))), "{result:?}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "unchanged");
+    }
 
     #[test]
     fn target_locks_drop_unused_entries() {
