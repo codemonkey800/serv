@@ -13,7 +13,9 @@ On a network address, write mode needs a login. See [Safety checks](#safety-chec
 > [!WARNING]
 > Delete is permanent. There is no trash and no undo. The browser asks before every delete.
 
-Recursive delete, including WebDAV DELETE on a folder, refuses the whole folder with `409 Conflict` if it contains entries hidden by `--no-dotfiles` or `--hide`, upload temporary files, or names that cannot be addressed as UTF-8. It also refuses trees with more than 1,000,000 entries or entries more than 256 levels below the folder. The inspection leaves the tree intact on refusal and checks symlinks by their own names without following their targets. A concurrent change during removal can stop the delete partway with `409 Conflict`. Entries already removed stay deleted, and hidden entries and upload temporary files are never removed by recursive delete. On Unix, the removal walk holds each folder open, so swapping a folder for a symlink mid-delete can’t redirect it.
+On Unix, recursive delete, including WebDAV `DELETE` on a folder, refuses the whole folder with `409 Conflict` if it contains entries hidden by `--no-dotfiles` or `--hide`, upload temporary files, or names that cannot be addressed as UTF-8. It also refuses trees with more than 1,000,000 entries or entries more than 256 levels below the folder. The inspection leaves the tree intact on refusal and checks symlinks by their own names without following their targets. A concurrent change during removal can stop the delete partway with `409 Conflict`. Entries already removed stay deleted, and hidden entries and upload temporary files are never removed by recursive delete. The removal walk holds each folder open, so swapping a folder for a symlink mid-delete can’t redirect it.
+
+On Windows and other non-Unix platforms, serv can't hold the folders open for safe removal. A recursive folder delete returns `409 Conflict` even if the folder is empty. This includes WebDAV `DELETE` on a folder and WebDAV `COPY` that would replace a folder. The API can delete an empty folder with `recursive: false`.
 
 ## Contents
 

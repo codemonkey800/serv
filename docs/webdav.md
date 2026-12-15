@@ -32,6 +32,7 @@ For `MOVE`, a rule boundary in either the requested paths or the real locations 
 
 - **Text editors.** A user with only `edit` can save text files.
 - **Missing folders.** A `PUT` never creates missing folders, so clients make them first.
+- **Folder removal.** On Windows and other non-Unix platforms, `DELETE` on a folder and `COPY` with `Overwrite: T` (the default) over a folder return `409 Conflict` (`recursive folder deletion is unavailable on this platform`). This applies even to an empty folder. `MOVE` can still replace a folder and leaves the old folder hidden on disk.
 - **No anonymous writes.** Anonymous visitors never write over WebDAV, even with `--write` on localhost or a rule that gives `anyone` upload.
 - **Login prompt.** Once a user is defined, an anonymous request under `/dav/` always gets a 401 with a challenge, even when `anyone` can read. See [Logins and permissions](auth.md#what-a-caller-without-read-sees).
 
