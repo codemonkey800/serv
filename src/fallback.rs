@@ -27,7 +27,7 @@ use tokio::time::timeout;
 
 use crate::access::{Caller, Op};
 use crate::api::authz::{self, Asker};
-use crate::files::{accepts_html, prefers_json, read_whole_file};
+use crate::files::{accepts_html, prefers_json, read_whole_file, refuse_service_worker};
 use crate::names::NameFilter;
 use crate::safe_path::{self, Resolved};
 use crate::state::AppState;
@@ -51,7 +51,7 @@ pub async fn not_found(s: &AppState, req: Request) -> Response {
     if let Some(spa) = &s.config.spa
         && wants_spa(&req)
         && let Some(file) = resolve_root_file(s, &asker.caller, spa).await
-        && let Ok(res) = serve_spa(s, &file).await
+        && let Ok(res) = serve_spa(s, req.headers(), &file).await
     {
         return res.unwrap_or_else(|| builtin_not_found(s, &req));
     }
@@ -61,7 +61,7 @@ pub async fn not_found(s: &AppState, req: Request) -> Response {
         }
         return proxy(s, upstream, req).await;
     }
-    if let Some(res) = serve_404_html(s, &asker.caller).await {
+    if let Some(res) = serve_404_html(s, &asker.caller, req.headers()).await {
         return res;
     }
     builtin_not_found(s, &req)
@@ -130,7 +130,14 @@ fn refuse_proxy(s: &AppState, asker: &Asker, url_path: &str) -> Option<Response>
     ))
 }
 
-async fn serve_spa(s: &AppState, file: &Resolved) -> io::Result<Option<Response>> {
+async fn serve_spa(
+    s: &AppState,
+    headers: &HeaderMap,
+    file: &Resolved,
+) -> io::Result<Option<Response>> {
+    if let Some(refused) = refuse_service_worker(headers) {
+        return Ok(Some(refused));
+    }
     let Some(bytes) = read_whole_file(file).await? else {
         return Ok(None);
     };
@@ -140,8 +147,11 @@ async fn serve_spa(s: &AppState, file: &Resolved) -> io::Result<Option<Response>
     Ok(Some(html_response(StatusCode::OK, &ct, bytes, sandbox)))
 }
 
-async fn serve_404_html(s: &AppState, caller: &Caller) -> Option<Response> {
+async fn serve_404_html(s: &AppState, caller: &Caller, headers: &HeaderMap) -> Option<Response> {
     let file = resolve_root_file(s, caller, "404.html").await?;
+    if let Some(refused) = refuse_service_worker(headers) {
+        return Some(refused);
+    }
     let bytes = read_whole_file(&file).await.ok()??;
     let bytes = crate::livereload::maybe_inject(s, bytes.clone()).unwrap_or(bytes);
     let ct = "text/html; charset=utf-8";

@@ -36,6 +36,8 @@ A request goes through these steps:
 
 The prefix rule: paths stay root-relative, and a URL the server writes goes through `PathPrefix::join` or `PathPrefix::url`. That covers headers, HTML, XML, URL fields in JSON and the banner.
 
+**Raw file safety.** Requests with `Service-Worker: script` receive a JSON 403 when they would serve a local file, including through WebDAV, `--spa` or `404.html`. Regular file responses vary on `Service-Worker` so a cache keeps ordinary reads separate from service-worker script fetches.
+
 **How the UI learns the prefix.** One binary serves any prefix, so nothing is fixed at build time. The bundle is built with a relative Vite base. When `ui.rs` sends the shell, it turns the `./` asset references into `{prefix}/__serv/assets/…` and adds `<meta name="serv-path-prefix" content="/files">` to `<head>`. (An inline script would be refused by the shell's CSP.) `web/src/app/prefix.ts` reads the tag once, and a missing or malformed one means no prefix. The router strips the prefix from `location.pathname` once, and every URL helper adds it back.
 
 The same way, the shell carries `<meta name="serv-single-file" content="1" />` only when serving one file. `web/src/app/single.ts` reads it once, so the UI starts as a viewer, without a flash of browser chrome or a `list` request. It gets the file's size and modification time from `info.file`. A route that isn't that file's viewer, such as a Markdown link to `docs/` or another file, shows a "serv is sharing only <name>" page with a link back, and hides the share and download buttons.

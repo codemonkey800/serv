@@ -88,6 +88,53 @@ async fn serves_file_with_standard_headers() {
     assert_eq!(res.bytes().await.unwrap().as_ref(), DIGITS);
 }
 
+async fn assert_service_worker_refused(srv: &TestServer, path: &str, accept: &str) {
+    let res = get_with(
+        srv,
+        path,
+        &[("service-worker", "script"), ("accept", accept)],
+    )
+    .await;
+    assert_eq!(res.status(), 403, "{path}");
+    assert_eq!(hv(res.headers(), "content-type"), "application/json");
+    let body: serde_json::Value = res.json().await.unwrap();
+    assert_eq!(body["error"], "forbidden");
+    assert!(body["message"].as_str().is_some_and(|msg| !msg.is_empty()));
+}
+
+#[tokio::test]
+async fn service_worker_script_fetch_is_refused_for_raw_files() {
+    let srv = common::spawn(|c| c.webdav = true).await;
+    srv.write("script.js", b"export {};");
+    for path in ["/script.js", "/dav/script.js"] {
+        let res = srv.get(path).await;
+        assert_eq!(res.status(), 200, "{path}");
+        assert_eq!(hv(res.headers(), "vary"), "service-worker");
+        assert_eq!(res.text().await.unwrap(), "export {};");
+        assert_service_worker_refused(&srv, path, "*/*").await;
+    }
+}
+
+#[tokio::test]
+async fn service_worker_script_fetch_is_refused_for_spa_fallback() {
+    let srv = common::spawn(|c| c.spa = Some("app.html".into())).await;
+    srv.write("app.html", b"<p>App</p>");
+    let res = get_with(&srv, "/missing", &[("accept", "text/html")]).await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.text().await.unwrap(), "<p>App</p>");
+    assert_service_worker_refused(&srv, "/missing", "text/html").await;
+}
+
+#[tokio::test]
+async fn service_worker_script_fetch_is_refused_for_custom_404() {
+    let srv = common::spawn(|_| {}).await;
+    srv.write("404.html", b"<p>Missing</p>");
+    let res = srv.get("/missing.js").await;
+    assert_eq!(res.status(), 404);
+    assert_eq!(res.text().await.unwrap(), "<p>Missing</p>");
+    assert_service_worker_refused(&srv, "/missing.js", "*/*").await;
+}
+
 #[tokio::test]
 async fn mime_types_and_charset() {
     let srv = common::spawn(|_| {}).await;
@@ -363,7 +410,7 @@ async fn precompressed_prefers_br() {
     assert_eq!(res.status(), 200);
     let h = res.headers().clone();
     assert_eq!(hv(&h, "content-encoding"), "br");
-    assert!(hv(&h, "vary").eq_ignore_ascii_case("accept-encoding"));
+    assert!(hv(&h, "vary").eq_ignore_ascii_case("accept-encoding, service-worker"));
     assert!(hv(&h, "content-type").contains("javascript"));
     assert_eq!(hv(&h, "content-length"), "12");
     assert_ne!(hv(&h, "etag"), orig_etag);

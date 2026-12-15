@@ -310,7 +310,25 @@ struct Variant {
     encoding: Option<&'static str>,
 }
 
+/// Local files may be read as scripts but may not be installed as service workers.
+pub(crate) fn refuse_service_worker(headers: &HeaderMap) -> Option<Response> {
+    headers
+        .get_all("service-worker")
+        .iter()
+        .any(|value| value == "script")
+        .then(|| {
+            crate::api::error(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "service worker scripts are not allowed",
+            )
+        })
+}
+
 async fn serve_file(s: &AppState, ctx: &Ctx, file: Resolved) -> Response {
+    if let Some(refused) = refuse_service_worker(&ctx.headers) {
+        return refused;
+    }
     let name = file.rel.rsplit('/').next().unwrap_or_default().to_string();
     let content_type = content_type_for(s, &name).await;
 
@@ -371,9 +389,15 @@ async fn serve_file(s: &AppState, ctx: &Ctx, file: Resolved) -> Response {
         header::ACCEPT_RANGES,
         HeaderValue::from_static(if inject { "none" } else { "bytes" }),
     );
-    if precompress {
-        headers.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
-    }
+    // A cached file must not satisfy a later service worker script fetch.
+    headers.insert(
+        header::VARY,
+        HeaderValue::from_static(if precompress {
+            "accept-encoding, service-worker"
+        } else {
+            "service-worker"
+        }),
+    );
     if let Some(enc) = variant.encoding {
         headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static(enc));
     }
@@ -945,7 +969,7 @@ mod tests {
         let res = raw(&s, false, &hdrs, "/a.txt").await;
         assert_eq!(res.status(), StatusCode::OK);
         assert!(!res.headers().contains_key(header::CONTENT_ENCODING));
-        assert!(!res.headers().contains_key(header::VARY));
+        assert_eq!(res.headers()[header::VARY], "service-worker");
         assert_eq!(body(res).await.as_ref(), b"plain text");
     }
 
