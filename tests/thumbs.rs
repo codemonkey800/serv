@@ -435,3 +435,21 @@ async fn form_encoded_plus_is_a_space_in_path() {
     let (_, t, _) = fetch(&s, "/a%2Bb.png", 128).await;
     assert_eq!(t.width(), 40);
 }
+
+#[tokio::test]
+async fn oversized_png_header_returns_no_thumbnail() {
+    let s = spawn(|_| {}).await;
+    // PNG signature and a 60,000 x 60,000 RGB IHDR, with no pixel data.
+    let header = [
+        0x89, b'P', b'N', b'G', 13, 10, 26, 10, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0, 0xea,
+        0x60, 0, 0, 0xea, 0x60, 8, 2, 0, 0, 0, 0x0f, 0xb0, 0xe2, 0x15,
+    ];
+    s.write("oversized.png", &header);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        assert_404(&s, "/oversized.png", 128),
+    )
+    .await
+    .expect("oversized PNG is refused promptly");
+    assert!(cached(s.cache.path()).is_empty());
+}
