@@ -137,7 +137,9 @@ pub struct NameFilter {
 #[derive(Debug, Clone)]
 struct CacheReservation {
     real: PathBuf,
-    case_insensitive_root: Option<PathBuf>,
+    root: PathBuf,
+    /// One lookup mode per component of `real`, in root-to-leaf order.
+    case_modes: Vec<bool>,
 }
 
 impl CacheReservation {
@@ -145,32 +147,38 @@ impl CacheReservation {
         if path.starts_with(prefix) {
             return true;
         }
-        let Some(root) = &self.case_insensitive_root else {
-            return false;
-        };
         let prefix_len = prefix.components().count();
-        let Some(extra) = path.components().count().checked_sub(prefix_len) else {
+        if path.components().count() < prefix_len {
             return false;
-        };
-        let candidate = path.ancestors().nth(extra).expect("prefix length checked");
-        if candidate
-            .components()
+        }
+        path.components()
             .zip(prefix.components())
-            .all(|(a, b)| {
+            .zip(&self.case_modes)
+            .enumerate()
+            .all(|(index, ((a, b), &case_insensitive))| {
                 let a = a.as_os_str();
                 let b = b.as_os_str();
-                a.eq_ignore_ascii_case(b)
+                if !case_insensitive {
+                    return a == b;
+                }
+                if a.eq_ignore_ascii_case(b)
                     || a.to_str()
                         .zip(b.to_str())
                         .is_some_and(|(a, b)| a.to_lowercase() == b.to_lowercase())
+                {
+                    return true;
+                }
+                // The filesystem can recognize additional Unicode equivalences for existing
+                // directories. Compare through this component so it works for missing tails.
+                if a.as_encoded_bytes().is_ascii() && b.as_encoded_bytes().is_ascii() {
+                    return false;
+                }
+                let through_component = |relative: &Path| {
+                    let leading: PathBuf = relative.components().take(index + 1).collect();
+                    self.root.join(leading)
+                };
+                directories_match(&through_component(path), &through_component(prefix))
             })
-        {
-            return true;
-        }
-        // For existing names the filesystem can recognize additional Unicode equivalences.
-        (!candidate.as_os_str().as_encoded_bytes().is_ascii()
-            || !prefix.as_os_str().as_encoded_bytes().is_ascii())
-            && directories_match(&root.join(candidate), &root.join(prefix))
     }
 }
 
@@ -215,10 +223,12 @@ impl NameFilter {
     }
 
     /// Reserves the cache at its real root-relative location.
-    pub(crate) fn hide_cache(&mut self, real: PathBuf, case_insensitive_root: Option<&Path>) {
+    pub(crate) fn hide_cache(&mut self, real: PathBuf, root: &Path, case_modes: Vec<bool>) {
+        assert_eq!(real.components().count(), case_modes.len());
         self.cache.push(CacheReservation {
             real,
-            case_insensitive_root: case_insensitive_root.map(Path::to_path_buf),
+            root: root.to_path_buf(),
+            case_modes,
         });
     }
 
@@ -329,8 +339,16 @@ mod tests {
     fn cache_reservation_matches_equivalent_case_by_component() {
         let mut f = NameFilter::default();
         let root = tempfile::tempdir().unwrap();
-        f.hide_cache(PathBuf::from("Media/Client-Cache"), Some(root.path()));
-        f.hide_cache(PathBuf::from("Media/Other-Cache"), None);
+        f.hide_cache(
+            PathBuf::from("Media/Client-Cache"),
+            root.path(),
+            vec![true, true],
+        );
+        f.hide_cache(
+            PathBuf::from("Media/Other-Cache"),
+            root.path(),
+            vec![false, false],
+        );
         assert!(f.hides_real(Path::new("media/CLIENT-CACHE/thumbs/image.jpg")));
         assert!(f.contains_cache(Path::new("MEDIA/client-cache")));
         assert!(f.contains_cache(Path::new("media")));
@@ -339,6 +357,32 @@ mod tests {
         assert!(f.hides_real(Path::new("Media/Other-Cache/thumbs/image.jpg")));
         assert!(!f.hides_real(Path::new("Media/OTHER-CACHE/thumbs/image.jpg")));
         assert!(!f.contains_cache(Path::new("Media/OTHER-CACHE")));
+    }
+
+    #[test]
+    fn cache_reservation_uses_enclosing_directory_case_modes() {
+        let root = tempfile::tempdir().unwrap();
+        let mut f = NameFilter::default();
+        f.hide_cache(
+            PathBuf::from("Albums/Previews"),
+            root.path(),
+            vec![true, false],
+        );
+        f.hide_cache(
+            PathBuf::from("Projects/Samples"),
+            root.path(),
+            vec![false, true],
+        );
+
+        assert!(f.hides_real(Path::new("albums/Previews/example.png")));
+        assert!(f.contains_cache(Path::new("albums")));
+        assert!(!f.hides_real(Path::new("Albums/previews/example.png")));
+        assert!(!f.contains_cache(Path::new("Albums/previews")));
+
+        assert!(f.hides_real(Path::new("Projects/samples/example.png")));
+        assert!(f.contains_cache(Path::new("Projects/samples")));
+        assert!(!f.hides_real(Path::new("projects/Samples/example.png")));
+        assert!(!f.contains_cache(Path::new("projects")));
     }
 
     #[test]

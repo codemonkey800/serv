@@ -76,9 +76,8 @@ impl AppState {
             match cache_location(&config.cache_dir) {
                 Ok(cache) => {
                     if let Some(real) = root.rel_of(&cache) {
-                        let case_insensitive_root =
-                            cache_is_case_insensitive(&cache).then_some(root.canon.as_path());
-                        names.hide_cache(real.to_path_buf(), case_insensitive_root);
+                        let case_modes = cache_case_modes(&root.canon, real);
+                        names.hide_cache(real.to_path_buf(), &root.canon, case_modes);
                     }
                     // Keep using the resolved location if the configured link changes later.
                     config.cache_dir = cache;
@@ -97,10 +96,8 @@ impl AppState {
             && let Ok(real) = safe_path::real_of_new(&root, &cache)
             && !names.hides_real(&real)
         {
-            let cache = root.canon.join(&real);
-            let case_insensitive_root =
-                cache_is_case_insensitive(&cache).then_some(root.canon.as_path());
-            names.hide_cache(real, case_insensitive_root);
+            let case_modes = cache_case_modes(&root.canon, &real);
+            names.hide_cache(real, &root.canon, case_modes);
         }
         if names.has_hidden_cache() {
             tracing::info!("thumbnail cache is inside the served folder and is hidden");
@@ -188,12 +185,26 @@ fn cache_location(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
-/// Probe lookup in the deepest existing parent without creating the cache. A child of that
-/// parent gives the right answer even when the parent is a mount point or has its own case mode.
-fn cache_is_case_insensitive(cache: &Path) -> bool {
-    let Some(parent) = cache.ancestors().skip(1).find(|path| path.is_dir()) else {
-        return false;
-    };
+/// Record the lookup mode of each enclosing directory. Missing directories inherit the
+/// lookup mode of the deepest existing directory.
+fn cache_case_modes(root: &Path, real: &Path) -> Vec<bool> {
+    let mut parent = root.to_path_buf();
+    let mut case_insensitive = false;
+    real.components()
+        .map(|component| {
+            let child = parent.join(component);
+            if parent.is_dir() {
+                case_insensitive = alternate_case_resolves(&child)
+                    .unwrap_or_else(|| directory_is_case_insensitive(&parent));
+            }
+            parent = child;
+            case_insensitive
+        })
+        .collect()
+}
+
+/// Probe lookup inside an existing directory without creating the cache.
+fn directory_is_case_insensitive(parent: &Path) -> bool {
     for entry in fs::read_dir(parent).into_iter().flatten().flatten() {
         if let Some(insensitive) = alternate_case_resolves(&entry.path()) {
             return insensitive;
