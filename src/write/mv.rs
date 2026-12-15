@@ -299,6 +299,7 @@ fn check_move(
         }
     }
     let name = new_name.unwrap_or(&src.name);
+    ctx.check_reserved(&asked_dest, name)?;
     let same_folder = dir.fs_path == src.parent.fs_path;
     if same_folder && name == src.name {
         return Err(WriteError::Conflict("already in that folder"));

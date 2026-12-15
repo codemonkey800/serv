@@ -140,7 +140,7 @@ pub struct Ctx {
     /// The sibling extensions `GET` may serve in place of a file (`br` with `--brotli`, `gz`
     /// with `--gzip`). A conditional upload accepts those files' tags as well as the file's own.
     pub sibling_exts: Vec<&'static str>,
-    /// `--webdav`: `dav` is a route too, so no upload may land under it.
+    /// `--webdav`: `dav` is a route too, so no write may create an entry under it.
     pub webdav: bool,
 }
 
@@ -242,14 +242,17 @@ impl Ctx {
 
     /// Refuses a path whose first segment is one serv answers itself: `__serv`, and `dav` with
     /// `--webdav`. The router shadows those, so a file saved there could never be read back. An
-    /// encoded `%5F%5Fserv` slips past the router and decodes to the same name, so this looks at
-    /// the decoded path. `path` is the folder as asked, `rel_name` the new name under it.
+    /// encoded `%5F%5Fserv` slips past the router and decodes to the same name, so this compares
+    /// the decoded path without regard to ASCII case. `asked_base` is the folder as asked,
+    /// `rel_name` the new name under it.
     fn check_reserved(&self, asked_base: &Path, rel_name: &str) -> WriteResult<()> {
         let first = match asked_base.components().next() {
-            Some(c) => c.as_os_str().to_string_lossy().into_owned(),
-            None => rel_name.split('/').next().unwrap_or_default().to_owned(),
+            Some(c) => c.as_os_str().to_string_lossy(),
+            None => rel_name.split('/').next().unwrap_or_default().into(),
         };
-        if first == "__serv" || (self.webdav && first == "dav") {
+        if first.eq_ignore_ascii_case("__serv")
+            || (self.webdav && first.eq_ignore_ascii_case("dav"))
+        {
             return Err(WriteError::Forbidden("that name is reserved for serv"));
         }
         Ok(())
@@ -378,6 +381,7 @@ pub fn mkdir(ctx: &Ctx, path: &str, name: &str) -> WriteResult<Entry> {
     ctx.check_new_name(name)?;
     let _mutation = MOVE_GATE.read().unwrap_or_else(PoisonError::into_inner);
     let asked = safe_path::asked(path, &ctx.names)?;
+    ctx.check_reserved(&asked, name)?;
     ctx.check_asked(Op::Mkdir, &asked)?;
     let dir = ctx.folder(path)?;
     ctx.check_real(Op::Mkdir, &asked, &ctx.real_of(&dir)?)?;
@@ -395,6 +399,7 @@ pub fn rename(ctx: &Ctx, path: &str, new_name: &str) -> WriteResult<Entry> {
     ctx.check_new_name(new_name)?;
     let _mutation = MOVE_GATE.write().unwrap_or_else(PoisonError::into_inner);
     let src = locate(ctx, Op::Rename, path)?;
+    ctx.check_reserved(&src.asked_parent, new_name)?;
     ctx.check_pinned(&src)?;
     let dst = src.parent.fs_path.join(new_name);
     match fs::symlink_metadata(&dst) {

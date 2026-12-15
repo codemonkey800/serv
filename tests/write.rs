@@ -233,6 +233,17 @@ fn bad_names() -> Vec<String> {
 }
 
 #[tokio::test]
+async fn mkdir_refuses_reserved_root_names() {
+    let t = writable().await;
+    for name in ["__serv", "__SERV"] {
+        let r = post(&t, "mkdir", json!({"path": "/", "name": name})).await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "{name}");
+        assert_eq!(error_code(r).await, "forbidden");
+        assert!(!t.path(name).exists());
+    }
+}
+
+#[tokio::test]
 async fn mkdir_rejects_bad_names() {
     let t = writable().await;
     for name in bad_names() {
@@ -430,6 +441,28 @@ async fn rename_happy_path() {
 }
 
 #[tokio::test]
+async fn rename_refuses_reserved_dav_at_root_only_with_webdav() {
+    for (webdav, status) in [(true, StatusCode::FORBIDDEN), (false, StatusCode::OK)] {
+        let t = spawn(|c| {
+            c.write = true;
+            c.webdav = webdav;
+        })
+        .await;
+        t.write("source", b"x");
+        let r = post(&t, "rename", json!({"path": "/source", "newName": "dav"})).await;
+        assert_eq!(r.status(), status, "webdav={webdav}");
+        if webdav {
+            assert_eq!(error_code(r).await, "forbidden");
+            assert_eq!(std::fs::read(t.path("source")).unwrap(), b"x");
+            assert!(!t.path("dav").exists());
+        } else {
+            assert!(!t.path("source").exists());
+            assert_eq!(std::fs::read(t.path("dav")).unwrap(), b"x");
+        }
+    }
+}
+
+#[tokio::test]
 async fn rename_conflict_root_and_missing() {
     let t = writable().await;
     t.write("a.txt", b"a");
@@ -537,6 +570,17 @@ async fn move_happy_path() {
     let v: Value = r.json().await.unwrap();
     assert_eq!(v["path"], "/dir/");
     assert!(t.path("dir/inner/deep.txt").exists());
+}
+
+#[tokio::test]
+async fn move_refuses_reserved_name_at_root() {
+    let t = writable().await;
+    t.write("sub/__serv", b"x");
+    let r = post(&t, "move", json!({"path": "/sub/__serv", "dest": "/"})).await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert_eq!(error_code(r).await, "forbidden");
+    assert_eq!(std::fs::read(t.path("sub/__serv")).unwrap(), b"x");
+    assert!(!t.path("__serv").exists());
 }
 
 #[tokio::test]
@@ -897,6 +941,21 @@ async fn upload_with_content_range_is_refused() {
     assert_eq!(std::fs::read(t.path("a.txt")).unwrap(), b"old");
     assert!(!t.path("new.txt").exists());
     assert!(part_files(t.root_path()).is_empty());
+}
+
+#[tokio::test]
+async fn upload_refuses_mixed_case_reserved_first_segments() {
+    let t = spawn(|c| {
+        c.write = true;
+        c.webdav = true;
+    })
+    .await;
+    for name in ["__SERV", "DaV"] {
+        let r = upload(&t, &format!("path=/&name={name}/file.txt"), b"x").await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "{name}");
+        assert_eq!(error_code(r).await, "forbidden");
+        assert!(!t.path(name).exists());
+    }
 }
 
 /// `dav` is only reserved while the mount exists.

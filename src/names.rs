@@ -105,8 +105,9 @@ impl<'de> Deserialize<'de> for Patterns {
 }
 
 /// True for the names serv gives its upload temp files: `.serv-upload-<id>.part`. They are
-/// never listed, served, counted or archived, whatever `--no-dotfiles` and `--hide` say.
+/// matched without regard to ASCII case and never listed, served, counted or archived.
 pub fn is_upload_temp(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
     name.starts_with(".serv-upload-") && name.ends_with(".part")
 }
 
@@ -225,6 +226,11 @@ mod tests {
         assert!(f.dotfiles());
         assert!(!f.excludes(".env"));
         assert!(!f.excludes("a.txt"));
+    }
+
+    #[test]
+    fn upload_temp_names_are_reserved_regardless_of_ascii_case() {
+        assert!(is_upload_temp(".SERV-UPLOAD-x.PART"));
     }
 
     #[test]
