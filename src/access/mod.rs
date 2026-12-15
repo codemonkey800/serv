@@ -644,6 +644,7 @@ impl fmt::Debug for User {
 struct Entry {
     name: String,
     password: Password,
+    argon2_profile: Option<usize>,
 }
 
 /// Every user serv knows, with names checked and unique.
@@ -668,7 +669,7 @@ static PROCESS_KEY: LazyLock<[u8; PROCESS_KEY_BYTES]> = LazyLock::new(rand::rand
 type CredentialKey = [u8; 32];
 
 struct Argon2Users {
-    dummy_hash: Arc<str>,
+    dummy_hashes: Vec<Arc<str>>,
     cache: Mutex<HashMap<CredentialKey, (Arc<str>, Instant)>>,
 }
 
@@ -710,23 +711,34 @@ enum Verification<'a> {
     Ready(Option<Caller>),
     Argon2 {
         state: &'a Arc<Argon2Users>,
-        hash: &'a Arc<str>,
-        credential: Option<(CredentialKey, Arc<str>)>,
+        credential: Option<Argon2Credential>,
     },
+}
+
+struct Argon2Credential {
+    profile: usize,
+    hash: Arc<str>,
+    key: CredentialKey,
+    user: Arc<str>,
 }
 
 fn finish_argon2(
     state: &Argon2Users,
-    hash: &str,
-    credential: Option<(CredentialKey, Arc<str>)>,
+    credential: Option<Argon2Credential>,
     password: &[u8],
+    mut verify: impl FnMut(&str, &[u8]) -> bool,
 ) -> Option<Caller> {
-    if !password::verify_argon2id(hash, password) {
-        return None;
+    let mut authenticated = false;
+    // Run the same cost profiles in the same order for every cache miss. A real
+    // credential replaces its profile's dummy, whose result would be discarded.
+    for (profile, dummy_hash) in state.dummy_hashes.iter().enumerate() {
+        let real = credential.as_ref().filter(|real| real.profile == profile);
+        let hash = real.map_or(dummy_hash.as_ref(), |real| real.hash.as_ref());
+        authenticated |= verify(hash, password) & real.is_some();
     }
-    let (key, user) = credential?;
-    state.remember(key, user.clone());
-    Some(Caller::User(user))
+    let real = credential.filter(|_| authenticated)?;
+    state.remember(real.key, real.user.clone());
+    Some(Caller::User(real.user))
 }
 
 impl Users {
@@ -738,25 +750,43 @@ impl Users {
                 return Err(UserError::Duplicate(user.name.clone()));
             }
         }
+        let mut profiles = HashMap::new();
+        let mut dummy_hashes = Vec::new();
         let users = users
             .into_iter()
             .map(|user| {
+                let password = Password::parse(&user.password)?;
+                let argon2_profile = password.argon2id().map(|hash| {
+                    let phc = argon2::password_hash::PasswordHash::new(hash)
+                        .expect("stored Argon2id hash was validated");
+                    let params = argon2::Params::try_from(&phc)
+                        .expect("stored Argon2id parameters were validated");
+                    let costs = (
+                        params.m_cost(),
+                        params.t_cost(),
+                        params.p_cost(),
+                        params.output_len(),
+                    );
+                    *profiles.entry(costs).or_insert_with(|| {
+                        let profile = dummy_hashes.len();
+                        dummy_hashes.push(hash.clone());
+                        profile
+                    })
+                });
                 Ok(Entry {
-                    password: Password::parse(&user.password)?,
                     name: user.name,
+                    password,
+                    argon2_profile,
                 })
             })
             .collect::<Result<Vec<_>, UserError>>()?;
-        let argon2 = users
-            .iter()
-            .find_map(|user| user.password.argon2id())
-            .map(|hash| {
-                LazyLock::force(&PROCESS_KEY);
-                Arc::new(Argon2Users {
-                    dummy_hash: hash.clone(),
-                    cache: Mutex::default(),
-                })
-            });
+        let argon2 = (!dummy_hashes.is_empty()).then(|| {
+            LazyLock::force(&PROCESS_KEY);
+            Arc::new(Argon2Users {
+                dummy_hashes,
+                cache: Mutex::default(),
+            })
+        });
         Ok(Users { users, argon2 })
     }
 
@@ -777,11 +807,9 @@ impl Users {
     pub fn verify(&self, name: &[u8], password: &[u8]) -> Option<Caller> {
         match self.prepare_verification(name, password) {
             Verification::Ready(caller) => caller,
-            Verification::Argon2 {
-                state,
-                hash,
-                credential,
-            } => finish_argon2(state, hash, credential, password),
+            Verification::Argon2 { state, credential } => {
+                finish_argon2(state, credential, password, password::verify_argon2id)
+            }
         }
     }
 
@@ -793,18 +821,13 @@ impl Users {
     pub(crate) async fn verify_async(&self, name: &[u8], password: &[u8]) -> Option<Caller> {
         match self.prepare_verification(name, password) {
             Verification::Ready(caller) => caller,
-            Verification::Argon2 {
-                state,
-                hash,
-                credential,
-            } => {
+            Verification::Argon2 { state, credential } => {
                 let permit = ARGON2_PERMITS.acquire().await.ok()?;
                 let state = state.clone();
-                let hash = hash.clone();
                 let password = password.to_vec();
                 tokio::task::spawn_blocking(move || {
                     let _permit = permit;
-                    finish_argon2(&state, &hash, credential, &password)
+                    finish_argon2(&state, credential, &password, password::verify_argon2id)
                 })
                 .await
                 .ok()
@@ -816,14 +839,12 @@ impl Users {
     fn prepare_verification(&self, name: &[u8], password: &[u8]) -> Verification<'_> {
         let presented = Presented::new(password);
         let mut sha_match = Choice::from(0);
-        let mut name_found = Choice::from(0);
         let mut index = 0u64;
         let mut argon2_index = 0u64;
         let mut argon2_match = Choice::from(0);
         for (i, user) in self.users.iter().enumerate() {
             let name_matches = name.ct_eq(user.name.as_bytes());
-            name_found |= name_matches;
-            if user.password.argon2id().is_some() {
+            if user.argon2_profile.is_some() {
                 argon2_index.conditional_assign(&(i as u64), name_matches);
                 argon2_match |= name_matches;
             } else {
@@ -838,25 +859,27 @@ impl Users {
             ))));
         }
         if let Some(state) = &self.argon2 {
-            if bool::from(argon2_match) {
-                let key = Argon2Users::credential_key(name, password);
-                if let Some(caller) = state.cached(&key) {
-                    return Verification::Ready(Some(caller));
-                }
+            let key = Argon2Users::credential_key(name, password);
+            let matched = bool::from(argon2_match);
+            if let Some(caller) = state.cached(&key)
+                && matched
+            {
+                return Verification::Ready(Some(caller));
+            }
+            let credential = matched.then(|| {
                 let entry = &self.users[argon2_index as usize];
-                return Verification::Argon2 {
-                    state,
-                    hash: entry.password.argon2id().expect("matched an Argon2id user"),
-                    credential: Some((key, Arc::from(entry.name.as_str()))),
-                };
-            }
-            if !bool::from(name_found) {
-                return Verification::Argon2 {
-                    state,
-                    hash: &state.dummy_hash,
-                    credential: None,
-                };
-            }
+                Argon2Credential {
+                    profile: entry.argon2_profile.expect("matched an Argon2id user"),
+                    hash: entry
+                        .password
+                        .argon2id()
+                        .expect("matched an Argon2id user")
+                        .clone(),
+                    key,
+                    user: Arc::from(entry.name.as_str()),
+                }
+            });
+            return Verification::Argon2 { state, credential };
         }
         Verification::Ready(None)
     }
@@ -871,6 +894,63 @@ impl fmt::Debug for Users {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use argon2::password_hash::{PasswordHasher, SaltString};
+
+    #[test]
+    fn failed_sign_ins_verify_all_argon2_cost_profiles() {
+        let hash = |passes, password: &[u8]| {
+            let salt = SaltString::encode_b64(b"test salt").unwrap();
+            let params = argon2::Params::new(32, passes, 1, None).unwrap();
+            argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
+                .hash_password(password, &salt)
+                .unwrap()
+                .to_string()
+        };
+        let alice = hash(1, b"alice password");
+        let bob = hash(2, b"bob password");
+        let carol = hash(1, b"carol password");
+        let users = Users::new(vec![
+            User {
+                name: "legacy".into(),
+                password: Scheme::Sha256.hash(b"right"),
+            },
+            User {
+                name: "alice".into(),
+                password: alice.clone(),
+            },
+            User {
+                name: "bob".into(),
+                password: bob.clone(),
+            },
+            User {
+                name: "carol".into(),
+                password: carol.clone(),
+            },
+        ])
+        .unwrap();
+
+        for name in ["legacy", "unknown", "alice", "bob", "carol"] {
+            let Verification::Argon2 { state, credential } =
+                users.prepare_verification(name.as_bytes(), b"wrong")
+            else {
+                panic!("failed sign-in for {name} skipped Argon2id work");
+            };
+            let mut checked = Vec::new();
+            let caller = finish_argon2(state, credential, b"wrong", |hash, password| {
+                checked.push(hash.to_owned());
+                password::verify_argon2id(hash, password)
+            });
+            assert_eq!(caller, None, "{name}");
+            let first = if name == "carol" { &carol } else { &alice };
+            assert_eq!(checked, [first, &bob].map(String::as_str), "{name}");
+        }
+        assert!(users.verify(b"unknown", b"alice password").is_none());
+        assert!(users.verify(b"bob", b"alice password").is_none());
+        assert_eq!(
+            users.verify(b"bob", b"bob password"),
+            Some(Caller::User(Arc::from("bob")))
+        );
+    }
 
     #[tokio::test]
     async fn successful_argon2_credentials_are_cached() {
