@@ -64,9 +64,12 @@ Run these before you open a pull request. CI runs the same checks on pull reques
 cargo fmt --check
 cargo clippy --all-targets
 cargo test
+cargo deny check
 pnpm --dir web test
 pnpm --dir web typecheck
 ```
+
+Install cargo-deny with `cargo install cargo-deny --locked`. The CI `deny` job checks Rust dependency advisories, licenses, duplicate versions, and sources when `Cargo.toml`, `Cargo.lock`, `deny.toml`, or the CI workflow changes.
 
 CI also builds the crates.io package with `packaging/crate.sh check`. [`docs/releasing.md`](docs/releasing.md) covers releases.
 

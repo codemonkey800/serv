@@ -163,3 +163,59 @@ fn every_publish_job_is_wired_into_release_workflow() {
         );
     }
 }
+
+#[test]
+fn dependency_checks_gate_ci() {
+    let root = env!("CARGO_MANIFEST_DIR");
+    let ci = std::fs::read_to_string(format!("{root}/.github/workflows/ci.yml"))
+        .expect("read ci.yml")
+        .replace("\r\n", "\n");
+    let (_, deny) = ci.split_once("\n  deny:\n").expect("deny job in CI");
+    let action = deny
+        .lines()
+        .take_while(|line| !line.starts_with("  ") || line.starts_with("   "))
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix("- uses: EmbarkStudios/cargo-deny-action@")
+        })
+        .expect("cargo-deny action in deny job");
+    let (sha, version) = action.split_once(" # v").expect("action version comment");
+    assert!(sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(!version.is_empty());
+
+    let (_, ci_ok) = ci.split_once("\n  ci-ok:\n").expect("ci-ok job");
+    let needs = ci_ok
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("needs: ["))
+        .expect("ci-ok needs");
+    assert!(
+        needs
+            .trim_end_matches(']')
+            .split(',')
+            .any(|job| job.trim() == "deny")
+    );
+    assert!(std::path::Path::new(&format!("{root}/deny.toml")).is_file());
+}
+
+#[test]
+fn dependabot_covers_each_package_ecosystem() {
+    let text = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/.github/dependabot.yml"
+    ))
+    .expect("read dependabot.yml");
+    for (ecosystem, directory) in [
+        ("cargo", "/"),
+        ("npm", "/web"),
+        ("github-actions", "/"),
+        ("docker", "/packaging/docker"),
+    ] {
+        let entry = text
+            .split("  - package-ecosystem: ")
+            .find(|entry| entry.lines().next() == Some(&format!("\"{ecosystem}\"")))
+            .unwrap_or_else(|| panic!("missing Dependabot entry for {ecosystem}"));
+        assert!(entry.contains(&format!("directory: \"{directory}\"")));
+        assert!(entry.contains("interval: \"weekly\""));
+        assert!(entry.contains("groups:"));
+    }
+}
