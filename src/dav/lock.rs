@@ -6,16 +6,17 @@
 //! file. The answer is the `lockdiscovery` of the new lock and a `Lock-Token` header. `UNLOCK`
 //! releases the caller's own lock. The table is in memory (see [`super::locks`]).
 //!
-//! The refusals come first, as for every write verb: [`door::guard_any`], the probe names, the
-//! body size, then the lock gate. Only a body of at most 64 KiB is ever read.
+//! The write door, name checks, write checks for taking a lock, and lock gate all run before
+//! reading a body. The body is limited to 64 KiB.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use axum::body::{Body, to_bytes};
+use axum::body::{Body, HttpBody};
 use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
+use http_body_util::{BodyExt, LengthLimitError, Limited};
 
 use super::door::{self, Depth, Touch, Verb};
 use super::locks::{self, LockError, Spot, UnlockError};
@@ -80,27 +81,25 @@ async fn lock(s: &AppState, req: Request) -> Response {
         Err(r) => return r,
     };
     let timeout = locks::parse_timeout(req.headers().get("timeout").and_then(|v| v.to_str().ok()));
-    let headers = req.headers().clone();
-    let info = match read_lockinfo(req.into_body(), &headers).await {
-        Ok(i) => i,
-        Err(r) => return r,
-    };
-    match info {
-        None => refresh(s, &asker, &headers, &rest, &key, timeout).await,
-        Some(info) => {
-            let at = Lockable {
-                rest: &rest,
-                key,
-                target,
-            };
-            take(s, &asker, &headers, at, deep, timeout, info).await
-        }
+    if req.body().is_end_stream() && api_fs::content_length(req.headers()).unwrap_or(0) == 0 {
+        // A bodyless refresh evaluates the If header without touching a path.
+        let tokens = match door::lock_gate(s, &asker, req.headers(), &rest, &[]).await {
+            Ok(t) => t,
+            Err(r) => return r,
+        };
+        return refresh(s, &asker, &key, timeout, &tokens);
     }
+    let at = Lockable {
+        rest: &rest,
+        key,
+        target,
+    };
+    take(s, &asker, req, at, deep, timeout).await
 }
 
 /// Reads and parses the body: `None` for an empty one (a refresh). Over 64 KiB is a 413, a body
 /// that isn't a `lockinfo` a 400, and so is a `shared` scope (D18).
-async fn read_lockinfo(body: Body, headers: &HeaderMap) -> Result<Option<LockInfo>, Response> {
+async fn read_lockinfo(req: Request) -> Result<Option<LockInfo>, Response> {
     let too_large = || {
         json_error(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -108,16 +107,20 @@ async fn read_lockinfo(body: Body, headers: &HeaderMap) -> Result<Option<LockInf
             "the LOCK body is too large",
         )
     };
-    if api_fs::content_length(headers).is_some_and(|n| n > MAX_BODY as u64) {
+    if api_fs::content_length(req.headers()).is_some_and(|n| n > MAX_BODY as u64) {
         return Err(too_large());
     }
-    let bytes = to_bytes(body, MAX_BODY).await.map_err(|_| too_large())?;
     let bad = || {
         json_error(
             StatusCode::BAD_REQUEST,
             "bad_request",
             "invalid LOCK request body",
         )
+    };
+    let bytes = match Limited::new(req.into_body(), MAX_BODY).collect().await {
+        Ok(body) => body.to_bytes(),
+        Err(e) if e.downcast_ref::<LengthLimitError>().is_some() => return Err(too_large()),
+        Err(_) => return Err(bad()),
     };
     let info = xml::parse_lockinfo(&bytes).map_err(|_| bad())?;
     match info {
@@ -142,19 +145,13 @@ async fn read_lockinfo(body: Body, headers: &HeaderMap) -> Result<Option<LockInf
 }
 
 /// A `LOCK` with no body: restarts the clock on the caller's own lock named in `If` (D26).
-async fn refresh(
+fn refresh(
     s: &AppState,
     asker: &Asker,
-    headers: &HeaderMap,
-    rest: &str,
     key: &Path,
     timeout: Duration,
+    tokens: &[String],
 ) -> Response {
-    // No touches: only the `If` header is evaluated (400 malformed, 412 when no list holds).
-    let tokens = match door::lock_gate(s, asker, headers, rest, &[]).await {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
     let now = Instant::now();
     let lock = tokens
         .iter()
@@ -190,11 +187,10 @@ struct Lockable<'a> {
 async fn take(
     s: &AppState,
     asker: &Asker,
-    headers: &HeaderMap,
+    req: Request,
     at: Lockable<'_>,
     deep: bool,
     timeout: Duration,
-    info: LockInfo,
 ) -> Response {
     let Lockable { rest, key, target } = at;
     let refuse = || authz::refuse(s, asker, "locking is not allowed here".into());
@@ -246,10 +242,21 @@ async fn take(
     } else {
         Touch::Member
     };
-    if let Err(r) = door::lock_gate(s, asker, headers, rest, &[(scope, rest)]).await {
-        return r;
-    }
+    let tokens = match door::lock_gate(s, asker, req.headers(), rest, &[(scope, rest)]).await {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let info = match read_lockinfo(req).await {
+        Ok(Some(info)) => info,
+        Ok(None) => return refresh(s, asker, &key, timeout, &tokens),
+        Err(r) => return r,
+    };
     let now = Instant::now();
+    // Taking the lock checks overlap again. Creating a member can also be blocked by a
+    // shallow parent lock acquired while the body was arriving.
+    if new_file.is_some() && s.locks.blocked(scope, &key, &asker.caller, &tokens, now) {
+        return door::locked();
+    }
     let spot = Spot {
         path: &key,
         is_dir: place.is_dir,

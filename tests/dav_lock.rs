@@ -417,6 +417,45 @@ async fn an_expired_lock_frees_the_path() {
 }
 
 #[tokio::test]
+async fn a_lock_is_checked_before_parsing_lockinfo() {
+    let t = both_all().await;
+    t.write("a.txt", b"x");
+    let r = lock(&t, "/dav/a.txt", ALICE).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    let r = lock(&t, "/dav/a.txt", BOB)
+        .body("not xml")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::LOCKED);
+    assert_eq!(error_of(r).await, "locked");
+}
+
+#[tokio::test]
+async fn an_interrupted_lock_body_is_400() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let t = alice_all(|_| {}).await;
+    t.write("a.txt", b"x");
+    let addr = t.url.trim_start_matches("http://");
+    let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let request = format!(
+        "LOCK /dav/a.txt HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\
+         Authorization: Basic YWxpY2U6cHctYQ==\r\nContent-Length: 1024\r\n\r\n{LOCKINFO}"
+    );
+    socket.write_all(request.as_bytes()).await.unwrap();
+    socket.shutdown().await.unwrap();
+
+    let mut response = String::new();
+    tokio::time::timeout(Duration::from_secs(5), socket.read_to_string(&mut response))
+        .await
+        .expect("LOCK response")
+        .unwrap();
+    assert!(response.starts_with("HTTP/1.1 400 "), "{response:?}");
+}
+
+#[tokio::test]
 async fn bad_requests_are_400_413() {
     let t = alice_all(|_| {}).await;
     t.write("a.txt", b"x");
