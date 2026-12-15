@@ -212,8 +212,13 @@ async fn a_file_replaces_a_folder_and_a_folder_replaces_a_file() {
     srv.write("d/inner.txt", b"inner");
     srv.write("src/x.txt", b"x");
     let res = alice_copy(&srv, "/dav/f.txt", "/dav/d", &[]).await;
-    assert_eq!(res.status(), StatusCode::NO_CONTENT);
-    assert_eq!(read(&srv, "d"), "file");
+    if cfg!(unix) {
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        assert_eq!(read(&srv, "d"), "file");
+    } else {
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        assert_eq!(read(&srv, "d/inner.txt"), "inner");
+    }
     let res = alice_copy(&srv, "/dav/src", "/dav/f.txt", &[]).await;
     assert_eq!(res.status(), StatusCode::NO_CONTENT);
     assert_eq!(read(&srv, "f.txt/x.txt"), "x");
@@ -246,6 +251,12 @@ async fn a_folder_over_a_folder_replaces_it() {
     assert_eq!(res.status(), StatusCode::PRECONDITION_FAILED);
     assert_eq!(read(&srv, "dst/stale.txt"), "stale");
     let res = alice_copy(&srv, "/dav/src", "/dav/dst", &[]).await;
+    if !cfg!(unix) {
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        assert_eq!(read(&srv, "dst/stale.txt"), "stale");
+        assert!(!exists(&srv, "dst/a.txt"));
+        return;
+    }
     assert_eq!(res.status(), StatusCode::NO_CONTENT);
     assert!(!exists(&srv, "dst/stale.txt"));
     assert_eq!(read(&srv, "dst/a.txt"), "a");
@@ -283,6 +294,11 @@ async fn replacing_a_folder_clears_its_locks() {
         &[("Overwrite", "T"), ("If", &conditions)],
     )
     .await;
+    if !cfg!(unix) {
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        assert_eq!(read(&srv, "dst/a.txt"), "old");
+        return;
+    }
     assert_eq!(res.status(), StatusCode::NO_CONTENT);
     assert_eq!(read(&srv, "dst/a.txt"), "new");
 

@@ -493,11 +493,15 @@ pub fn rename(ctx: &Ctx, path: &str, new_name: &str) -> WriteResult<Entry> {
 }
 
 /// Maximum number of descendants checked before refusing a recursive delete.
+#[cfg(unix)]
 const MAX_DELETE_ENTRIES: usize = 1_000_000;
 /// Maximum depth relative to the folder being deleted.
+#[cfg(unix)]
 const MAX_DELETE_DEPTH: usize = 256;
+#[cfg(unix)]
 const DELETE_TREE_CONFLICT: &str = "the folder holds entries that can't be deleted here";
 
+#[cfg(unix)]
 fn check_delete_limits(index: usize, depth: usize) -> WriteResult<()> {
     if index >= MAX_DELETE_ENTRIES || depth > MAX_DELETE_DEPTH {
         return Err(WriteError::Conflict(
@@ -507,6 +511,7 @@ fn check_delete_limits(index: usize, depth: usize) -> WriteResult<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn check_delete_name(name: &OsStr, names: &NameFilter) -> WriteResult<()> {
     if name.to_str().is_none_or(|name| names.excludes(name)) {
         return Err(WriteError::Conflict(DELETE_TREE_CONFLICT));
@@ -514,41 +519,19 @@ fn check_delete_name(name: &OsStr, names: &NameFilter) -> WriteResult<()> {
     Ok(())
 }
 
-fn visit_delete_tree(
-    path: &Path,
-    names: &NameFilter,
-    contents_first: bool,
-    mut visit: impl FnMut(walkdir::DirEntry) -> WriteResult<()>,
-) -> WriteResult<()> {
+#[cfg(unix)]
+fn check_delete_tree(path: &Path, names: &NameFilter) -> WriteResult<()> {
     let entries = walkdir::WalkDir::new(path)
         .follow_links(false)
         .follow_root_links(false)
-        .contents_first(contents_first)
         .min_depth(1)
         .max_depth(MAX_DELETE_DEPTH + 1);
     for (index, entry) in entries.into_iter().enumerate() {
         let entry = entry.map_err(io::Error::from)?;
         check_delete_limits(index, entry.depth())?;
-        // The bottom-up walk yields children before their parent has been checked.
-        let names_to_check = if contents_first { entry.depth() } else { 1 };
-        for name in entry.path().iter().rev().take(names_to_check) {
-            check_delete_name(name, names)?;
-        }
-        visit(entry)?;
+        check_delete_name(entry.file_name(), names)?;
     }
     Ok(())
-}
-
-fn check_delete_tree(path: &Path, names: &NameFilter) -> WriteResult<()> {
-    visit_delete_tree(path, names, false, |_| Ok(()))
-}
-
-#[cfg(not(unix))]
-fn remove_delete_dir(path: &Path) -> WriteResult<()> {
-    fs::remove_dir(path).map_err(|e| match e.kind() {
-        io::ErrorKind::DirectoryNotEmpty => WriteError::Conflict(DELETE_TREE_CONFLICT),
-        _ => e.into(),
-    })
 }
 
 #[cfg(unix)]
@@ -562,29 +545,11 @@ fn remove_delete_tree(
 }
 
 #[cfg(not(unix))]
-fn remove_delete_tree(
-    parent: &Path,
-    name: &OsStr,
-    _expect: &fs::Metadata,
-    names: &NameFilter,
-) -> WriteResult<()> {
-    let path = parent.join(name);
-    visit_delete_tree(&path, names, true, |entry| {
-        let file_type = entry.file_type();
-        let is_dir = file_type.is_dir();
-        #[cfg(windows)]
-        let is_dir = {
-            use std::os::windows::fs::FileTypeExt;
-            is_dir || file_type.is_symlink_dir()
-        };
-
-        if is_dir {
-            remove_delete_dir(entry.path())
-        } else {
-            Ok(fs::remove_file(entry.path())?)
-        }
-    })?;
-    remove_delete_dir(&path)
+fn remove_delete_tree(_: &Path, _: &OsStr, _: &fs::Metadata, _: &NameFilter) -> WriteResult<()> {
+    // Removing descendants safely requires holding their ancestor directories open.
+    Err(WriteError::Conflict(
+        "recursive folder deletion is unavailable on this platform",
+    ))
 }
 
 /// `POST delete {path, recursive}`: permanent. A symlink loses the link only.
@@ -594,6 +559,7 @@ pub fn delete(ctx: &Ctx, path: &str, recursive: bool) -> WriteResult<()> {
     ctx.check_pinned(&src)?;
     if src.lmeta.is_dir() {
         if recursive {
+            #[cfg(unix)]
             check_delete_tree(&src.path, &ctx.names)?;
             remove_delete_tree(
                 &src.parent.fs_path,
@@ -1488,6 +1454,24 @@ impl Drop for PartGuard {
 mod tests {
     use super::*;
 
+    #[cfg(not(unix))]
+    #[test]
+    fn recursive_removal_refuses_nonempty_tree_without_safe_traversal() {
+        let names = NameFilter::new(true, &[]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("tree");
+        fs::create_dir_all(tree.join("sub")).unwrap();
+        let child = tree.join("sub/visible.txt");
+        fs::write(&child, b"keep").unwrap();
+        let expect = fs::symlink_metadata(&tree).unwrap();
+
+        let result = remove_delete_tree(dir.path(), OsStr::new("tree"), &expect, &names);
+
+        assert!(matches!(result, Err(WriteError::Conflict(_))), "{result:?}");
+        assert_eq!(fs::read(child).unwrap(), b"keep");
+    }
+
+    #[cfg(unix)]
     #[test]
     fn recursive_removal_preserves_excluded_entries() {
         let upload = "sub/.serv-upload-0123abcd.part";

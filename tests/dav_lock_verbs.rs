@@ -469,7 +469,7 @@ async fn a_delete_drops_the_locks_at_and_below_the_path() {
     t.write("f.txt", b"old");
     let folder = lock(&t, "/dav/d", ALICE, None).await;
     let file = lock(&t, "/dav/f.txt", ALICE, Some("0")).await;
-    // Alice deletes both with their tokens.
+    // Alice supplies each lock token when requesting deletion.
     let r = with_if(
         call(&t, "DELETE", "/dav/d", ALICE),
         Some(&untagged(&folder)),
@@ -477,7 +477,13 @@ async fn a_delete_drops_the_locks_at_and_below_the_path() {
     .send()
     .await
     .unwrap();
-    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    if cfg!(unix) {
+        assert_eq!(r.status(), StatusCode::NO_CONTENT);
+        assert!(!exists(&t, "d"));
+    } else {
+        assert_eq!(r.status(), StatusCode::CONFLICT);
+        assert!(exists(&t, "d/sub/a.txt"));
+    }
     let r = with_if(
         call(&t, "DELETE", "/dav/f.txt", ALICE),
         Some(&untagged(&file)),
@@ -486,14 +492,18 @@ async fn a_delete_drops_the_locks_at_and_below_the_path() {
     .await
     .unwrap();
     assert_eq!(r.status(), StatusCode::NO_CONTENT);
-    // Whatever bob makes at those paths is not locked, and the old tokens name nothing.
+    // Bob can recreate the deleted paths. A refused deletion keeps the folder's lock.
     t.mkdir("d/sub");
     let r = call(&t, "PUT", "/dav/d/sub/a.txt", BOB)
         .body("new")
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), StatusCode::CREATED);
+    if cfg!(unix) {
+        assert_eq!(r.status(), StatusCode::CREATED);
+    } else {
+        assert_eq!(r.status(), StatusCode::LOCKED);
+    }
     let r = call(&t, "PUT", "/dav/f.txt", BOB)
         .body("new")
         .send()

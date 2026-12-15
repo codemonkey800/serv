@@ -783,8 +783,14 @@ async fn delete_file_and_folders() {
     assert!(t.path("full/deep/x.txt").exists());
 
     let r = post(&t, "delete", json!({"path": "/full/", "recursive": true})).await;
-    assert_eq!(r.status(), StatusCode::OK);
-    assert!(!t.path("full").exists());
+    if cfg!(unix) {
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(!t.path("full").exists());
+    } else {
+        assert_eq!(r.status(), StatusCode::CONFLICT);
+        assert_eq!(error_code(r).await, "conflict");
+        assert_eq!(std::fs::read(t.path("full/deep/x.txt")).unwrap(), b"x");
+    }
 
     let r = post(&t, "delete", json!({"path": "/gone.txt"})).await;
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
@@ -813,8 +819,16 @@ async fn recursive_delete_refuses_hidden_and_upload_entries() {
         std::fs::remove_file(t.path(&protected)).unwrap();
     }
     let r = post(&t, "delete", json!({"path": "/tree/", "recursive": true})).await;
-    assert_eq!(r.status(), StatusCode::OK);
-    assert!(!t.path("tree").exists());
+    if cfg!(unix) {
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(!t.path("tree").exists());
+    } else {
+        assert_eq!(r.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            std::fs::read(t.path("tree/visible.txt")).unwrap(),
+            b"visible"
+        );
+    }
 
     let t = writable().await;
     let part = "tree/sub/.serv-upload-example.part";
@@ -2138,7 +2152,13 @@ async fn a_folder_with_a_rule_at_or_below_it_is_pinned() {
     let r = post(&t, "rename", json!({"path": "/a/other/", "newName": "o2"})).await;
     assert_eq!(r.status(), StatusCode::OK);
     let r = post(&t, "delete", json!({"path": "/a/o2/", "recursive": true})).await;
-    assert_eq!(r.status(), StatusCode::OK);
+    if cfg!(unix) {
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(!t.path("a/o2").exists());
+    } else {
+        assert_eq!(r.status(), StatusCode::CONFLICT);
+        assert_eq!(std::fs::read(t.path("a/o2/f.txt")).unwrap(), b"x");
+    }
     assert!(t.path("a/b").is_dir());
 }
 
