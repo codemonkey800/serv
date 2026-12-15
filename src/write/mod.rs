@@ -496,11 +496,18 @@ pub fn rename(ctx: &Ctx, path: &str, new_name: &str) -> WriteResult<Entry> {
 const MAX_DELETE_ENTRIES: usize = 1_000_000;
 /// Maximum depth relative to the folder being deleted.
 const MAX_DELETE_DEPTH: usize = 256;
+const DELETE_TREE_CONFLICT: &str = "the folder holds entries that can't be deleted here";
 
-fn check_delete_tree(path: &Path, names: &NameFilter) -> WriteResult<()> {
+fn visit_delete_tree(
+    path: &Path,
+    names: &NameFilter,
+    contents_first: bool,
+    mut visit: impl FnMut(walkdir::DirEntry) -> WriteResult<()>,
+) -> WriteResult<()> {
     let entries = walkdir::WalkDir::new(path)
         .follow_links(false)
         .follow_root_links(false)
+        .contents_first(contents_first)
         .min_depth(1)
         .max_depth(MAX_DELETE_DEPTH + 1);
     for (index, entry) in entries.into_iter().enumerate() {
@@ -510,17 +517,50 @@ fn check_delete_tree(path: &Path, names: &NameFilter) -> WriteResult<()> {
                 "the folder exceeds the inspection limits for recursive delete",
             ));
         }
+        // The bottom-up walk yields children before their parent has been checked.
+        let names_to_check = if contents_first { entry.depth() } else { 1 };
         if entry
-            .file_name()
-            .to_str()
-            .is_none_or(|name| names.excludes(name))
+            .path()
+            .iter()
+            .rev()
+            .take(names_to_check)
+            .any(|name| name.to_str().is_none_or(|name| names.excludes(name)))
         {
-            return Err(WriteError::Conflict(
-                "the folder holds entries that can't be deleted here",
-            ));
+            return Err(WriteError::Conflict(DELETE_TREE_CONFLICT));
         }
+        visit(entry)?;
     }
     Ok(())
+}
+
+fn check_delete_tree(path: &Path, names: &NameFilter) -> WriteResult<()> {
+    visit_delete_tree(path, names, false, |_| Ok(()))
+}
+
+fn remove_delete_dir(path: &Path) -> WriteResult<()> {
+    fs::remove_dir(path).map_err(|e| match e.kind() {
+        io::ErrorKind::DirectoryNotEmpty => WriteError::Conflict(DELETE_TREE_CONFLICT),
+        _ => e.into(),
+    })
+}
+
+fn remove_delete_tree(path: &Path, names: &NameFilter) -> WriteResult<()> {
+    visit_delete_tree(path, names, true, |entry| {
+        let file_type = entry.file_type();
+        let is_dir = file_type.is_dir();
+        #[cfg(windows)]
+        let is_dir = {
+            use std::os::windows::fs::FileTypeExt;
+            is_dir || file_type.is_symlink_dir()
+        };
+
+        if is_dir {
+            remove_delete_dir(entry.path())
+        } else {
+            Ok(fs::remove_file(entry.path())?)
+        }
+    })?;
+    remove_delete_dir(path)
 }
 
 /// `POST delete {path, recursive}`: permanent. A symlink loses the link only.
@@ -531,8 +571,7 @@ pub fn delete(ctx: &Ctx, path: &str, recursive: bool) -> WriteResult<()> {
     if src.lmeta.is_dir() {
         if recursive {
             check_delete_tree(&src.path, &ctx.names)?;
-            // std's remove_dir_all removes links inside the tree without following them.
-            fs::remove_dir_all(&src.path)?;
+            remove_delete_tree(&src.path, &ctx.names)?;
         } else {
             fs::remove_dir(&src.path).map_err(|e| match e.kind() {
                 io::ErrorKind::DirectoryNotEmpty => {
@@ -1371,6 +1410,40 @@ impl Drop for PartGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recursive_removal_preserves_excluded_entries() {
+        let upload = "sub/.serv-upload-0123abcd.part";
+        for (dotfiles, paths) in [
+            (false, &["sub/.secret", upload][..]),
+            (false, &["sub/.secret"]),
+            (true, &[upload]),
+            (false, &["sub/.hidden/visible.txt"]),
+        ] {
+            let names = NameFilter::new(dotfiles, &[]).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let tree = dir.path().join("tree");
+            for path in paths {
+                let file = tree.join(path);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, b"protected").unwrap();
+            }
+
+            let result = remove_delete_tree(&tree, &names);
+            assert!(
+                matches!(
+                    result,
+                    Err(WriteError::Conflict(
+                        "the folder holds entries that can't be deleted here"
+                    ))
+                ),
+                "removal of {paths:?} returned {result:?}"
+            );
+            for path in paths {
+                assert_eq!(fs::read(tree.join(path)).unwrap(), b"protected", "{path}");
+            }
+        }
+    }
 
     #[cfg(unix)]
     #[test]
