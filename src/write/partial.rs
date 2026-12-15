@@ -236,7 +236,8 @@ pub fn sweep_interval(expiry: Duration) -> Duration {
 /// runs until the runtime drops it.
 pub async fn run_sweeper(partials: Arc<Partials>, root: PathBuf, expiry: Duration, periodic: bool) {
     let scanner = partials.clone();
-    let scan = tokio::task::spawn_blocking(move || scanner.scan(&root, SCAN_CAP)).await;
+    let scan_root = root.clone();
+    let scan = tokio::task::spawn_blocking(move || scanner.scan(&scan_root, SCAN_CAP)).await;
     match scan {
         Ok(scan) => {
             if scan.capped {
@@ -249,7 +250,8 @@ pub async fn run_sweeper(partials: Arc<Partials>, root: PathBuf, expiry: Duratio
         Err(e) => debug!("upload scan failed: {e}"),
     }
     let sweep = |partials: Arc<Partials>| {
-        tokio::task::spawn_blocking(move || partials.sweep(SystemTime::now(), expiry))
+        let root = root.clone();
+        tokio::task::spawn_blocking(move || partials.sweep(&root, SystemTime::now(), expiry))
     };
     if !periodic {
         let _ = sweep(partials).await;
@@ -446,7 +448,7 @@ impl Partials {
     /// Deletes the registered partials last written `expiry` or more before `now`, and returns
     /// how many it removed. A partial that is being written (its lock is taken) is skipped. A
     /// registered path that is gone or changed kind is forgotten. Symlinks are left alone.
-    pub fn sweep(&self, now: SystemTime, expiry: Duration) -> usize {
+    pub fn sweep(&self, root: &Path, now: SystemTime, expiry: Duration) -> usize {
         let slots: Vec<(PathBuf, Arc<Slot>)> = lock(&self.slots)
             .iter()
             .map(|(p, s)| (p.clone(), s.clone()))
@@ -503,11 +505,13 @@ impl Partials {
             }
             st.file = None;
             let removal = if slot.folder {
-                remove_folder(&path)
+                remove_folder(root, &path)
             } else {
                 fs::remove_file(&path)
             };
-            if removal.is_ok() || removal.is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+            if removal.is_ok()
+                || (!slot.folder && removal.is_err_and(|e| e.kind() == io::ErrorKind::NotFound))
+            {
                 slot.close();
                 drop(st);
                 self.forget(&path, &slot);
@@ -566,14 +570,19 @@ impl Partials {
     }
 }
 
-/// Remove a displaced folder only at a real path. In particular, an old parent path can now
-/// be a symlink after an ancestor was moved away.
-pub(super) fn remove_folder(path: &Path) -> io::Result<()> {
-    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    if fs::canonicalize(parent)? != parent || !fs::symlink_metadata(path)?.is_dir() {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    fs::remove_dir_all(path)
+/// Remove a displaced folder using directory handles rooted at the canonical served path.
+#[cfg(unix)]
+pub(super) fn remove_folder(root: &Path, path: &Path) -> io::Result<()> {
+    let rel = path
+        .strip_prefix(root)
+        .map_err(|_| io::ErrorKind::InvalidInput)?;
+    super::remove::remove_tree_below(root, rel)
+        .map_err(|error| io::Error::other(format!("folder cleanup failed: {error:?}")))
+}
+
+#[cfg(not(unix))]
+pub(super) fn remove_folder(_root: &Path, _path: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// Appends to one partial. Cheap to clone; clones share the lock and the file handle.
@@ -1280,6 +1289,73 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn folder_cleanup_refuses_a_folder_outside_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let root = base.join("root");
+        let outside = base.join("outside/.serv-upload-aside.part");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let file = outside.join("keep.txt");
+        fs::write(&file, "keep").unwrap();
+
+        let result = remove_folder(&root, &outside);
+
+        assert!(
+            result.is_err(),
+            "cleanup accepted a folder outside the root"
+        );
+        assert_eq!(fs::read_to_string(file).unwrap(), "keep");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_cleanup_refuses_an_ancestor_symlink_and_keeps_the_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let root = base.join("root");
+        let parent = root.join("parent");
+        let outside = base.join("outside");
+        let aside_name = ".serv-upload-aside.part";
+        let aside = parent.join(aside_name);
+        let saved = outside.join(aside_name).join("keep.txt");
+        fs::create_dir_all(&aside).unwrap();
+        fs::create_dir_all(saved.parent().unwrap()).unwrap();
+        fs::write(&saved, "keep").unwrap();
+        let p = partials();
+        p.slot(&aside, true).unwrap();
+        fs::rename(&parent, root.join("renamed")).unwrap();
+        std::os::unix::fs::symlink(&outside, &parent).unwrap();
+
+        assert!(remove_folder(&root, &aside).is_err());
+        let far = SystemTime::now() + Duration::from_secs(60);
+        assert_eq!(p.sweep(&root, far, Duration::from_secs(1)), 0);
+        assert!(registered(&p, &aside));
+        assert_eq!(fs::read_to_string(saved).unwrap(), "keep");
+    }
+
+    #[test]
+    fn sweep_cleans_up_an_aside_with_excluded_names_on_unix() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let aside = root.join("parent/.serv-upload-aside.part");
+        fs::create_dir_all(aside.join(".hidden")).unwrap();
+        fs::write(aside.join(".hidden/excluded.txt"), "old").unwrap();
+        fs::write(aside.join("excluded.txt"), "old").unwrap();
+        let p = partials();
+        p.slot(&aside, true).unwrap();
+
+        let far = SystemTime::now() + Duration::from_secs(60);
+        assert_eq!(
+            p.sweep(&root, far, Duration::from_secs(1)),
+            usize::from(cfg!(unix))
+        );
+        assert_eq!(aside.exists(), !cfg!(unix));
+        assert_eq!(registered(&p, &aside), !cfg!(unix));
+    }
+
     #[test]
     fn sweep_removes_only_expired_regular_files() {
         let dir = tempfile::tempdir().unwrap();
@@ -1297,7 +1373,7 @@ mod tests {
         let hour = Duration::from_secs(3600);
         let now = SystemTime::now();
         // Not old enough.
-        assert_eq!(p.sweep(now, hour), 0);
+        assert_eq!(p.sweep(dir.path(), now, hour), 0);
         assert!(old.exists());
         assert!(registered(&p, &old));
         // Gone and non-regular paths are forgotten at once, and the folder is left alone.
@@ -1305,11 +1381,11 @@ mod tests {
         assert!(!registered(&p, &folder));
         assert!(folder.is_dir());
         // Old enough.
-        assert_eq!(p.sweep(now + 2 * hour, hour), 1);
+        assert_eq!(p.sweep(dir.path(), now + 2 * hour, hour), 1);
         assert!(!old.exists());
         assert!(!registered(&p, &old));
         assert_eq!(fs::read_to_string(&other).unwrap(), "keep");
-        assert_eq!(p.sweep(now + 2 * hour, hour), 0);
+        assert_eq!(p.sweep(dir.path(), now + 2 * hour, hour), 0);
     }
 
     #[test]
@@ -1321,8 +1397,11 @@ mod tests {
         let mtime = fs::metadata(&path).unwrap().modified().unwrap();
         p.writer(path.clone(), false).unwrap();
         let hour = Duration::from_secs(3600);
-        assert_eq!(p.sweep(mtime + hour - Duration::from_secs(1), hour), 0);
-        assert_eq!(p.sweep(mtime + hour, hour), 1);
+        assert_eq!(
+            p.sweep(dir.path(), mtime + hour - Duration::from_secs(1), hour),
+            0
+        );
+        assert_eq!(p.sweep(dir.path(), mtime + hour, hour), 1);
     }
 
     #[test]
@@ -1334,10 +1413,10 @@ mod tests {
         w.append(0, b"abc").unwrap();
         let far = SystemTime::now() + Duration::from_secs(10 * 3600);
         let guard = lock(&w.slot.state);
-        assert_eq!(p.sweep(far, Duration::from_secs(1)), 0);
+        assert_eq!(p.sweep(dir.path(), far, Duration::from_secs(1)), 0);
         assert!(path.exists());
         drop(guard);
-        assert_eq!(p.sweep(far, Duration::from_secs(1)), 1);
+        assert_eq!(p.sweep(dir.path(), far, Duration::from_secs(1)), 1);
         assert!(!path.exists());
         // The writer holding the removed partial's slot can't recreate it.
         assert!(matches!(w.append(3, b"x"), Err(AppendError::Offset(0))));
@@ -1351,7 +1430,7 @@ mod tests {
         let path = dir.path().join(".serv-upload-n.part");
         let w = p.writer(path.clone(), false).unwrap();
         let far = SystemTime::now() + Duration::from_secs(10 * 3600);
-        assert_eq!(p.sweep(far, Duration::from_secs(1)), 0);
+        assert_eq!(p.sweep(dir.path(), far, Duration::from_secs(1)), 0);
         assert!(registered(&p, &path));
         // The first chunk still lands at offset 0.
         assert_eq!(w.append(0, b"abc").unwrap(), 3);
@@ -1362,11 +1441,11 @@ mod tests {
         let w = p.writer(other.clone(), false).unwrap();
         let w2 = w.clone();
         drop(w);
-        assert_eq!(p.sweep(far, Duration::from_secs(1)), 0);
+        assert_eq!(p.sweep(dir.path(), far, Duration::from_secs(1)), 0);
         assert!(registered(&p, &other));
         drop(w2);
         // No writer holds it any more: now it is forgotten.
-        assert_eq!(p.sweep(far, Duration::from_secs(1)), 0);
+        assert_eq!(p.sweep(dir.path(), far, Duration::from_secs(1)), 0);
         assert!(!registered(&p, &other));
     }
 
@@ -1381,7 +1460,7 @@ mod tests {
         std::os::unix::fs::symlink(&victim, &link).unwrap();
         p.writer(link.clone(), false).unwrap();
         let far = SystemTime::now() + Duration::from_secs(10 * 3600);
-        assert_eq!(p.sweep(far, Duration::from_secs(1)), 0);
+        assert_eq!(p.sweep(dir.path(), far, Duration::from_secs(1)), 0);
         assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
         assert!(fs::symlink_metadata(&link).is_ok());
         assert!(!registered(&p, &link));
@@ -1460,7 +1539,7 @@ mod tests {
         let p = partials();
         p.scan(dir.path(), SCAN_CAP);
         let far = SystemTime::now() + Duration::from_secs(10 * 3600);
-        assert_eq!(p.sweep(far, Duration::from_secs(3600)), 1);
+        assert_eq!(p.sweep(dir.path(), far, Duration::from_secs(3600)), 1);
         assert!(!path.exists());
     }
 

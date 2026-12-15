@@ -506,10 +506,12 @@ impl Displaced {
             }
         });
         if let Some(slot) = &self.slot {
-            // A shared guard keeps the verified parent stable during removal and allows mkdir
-            // and upload placement to proceed. A rename may already have re-keyed the slot.
+            // A shared guard keeps serv from re-keying the slot during cleanup and lets mkdir
+            // and upload placement proceed.
             let _mutation = MOVE_GATE.read().unwrap_or_else(PoisonError::into_inner);
-            if ctx.partials.is_registered(&self.path, slot) && remove_folder(&self.path).is_ok() {
+            if ctx.partials.is_registered(&self.path, slot)
+                && remove_folder(&ctx.root.canon, &self.path).is_ok()
+            {
                 ctx.partials.forget(&self.path, slot);
             }
         } else {
@@ -744,10 +746,14 @@ mod tests {
         assert_eq!(fs::read_dir(&parent).unwrap().count(), 2);
         let expiry = Duration::from_secs(60);
         assert_eq!(
-            ctx.partials.sweep(SystemTime::now() + 2 * expiry, expiry),
-            1
+            ctx.partials
+                .sweep(&ctx.root.canon, SystemTime::now() + 2 * expiry, expiry),
+            usize::from(cfg!(unix))
         );
-        assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+        assert_eq!(
+            fs::read_dir(&parent).unwrap().count(),
+            if cfg!(unix) { 1 } else { 2 }
+        );
         assert!(parent.join("dst").is_dir());
     }
 
@@ -787,7 +793,7 @@ mod tests {
             let result = done.recv_timeout(timeout);
             drop(resume_cleanup);
             assert!(mover.join().unwrap().1);
-            assert!(!aside.exists());
+            assert_eq!(aside.exists(), !cfg!(unix));
             let entry = result
                 .expect("mkdir waited for replacement cleanup")
                 .unwrap();
@@ -1261,7 +1267,10 @@ mod tests {
         let (_, replaced) = move_to(&ctx, "/dir/", "/dst/", Some("x"), true).unwrap();
         assert!(replaced);
         assert_eq!(read(tmp.path(), "dst/x/in.txt"), "i");
-        assert_eq!(fs::read_dir(tmp.path().join("dst")).unwrap().count(), 1);
+        assert_eq!(
+            fs::read_dir(tmp.path().join("dst")).unwrap().count(),
+            if cfg!(unix) { 1 } else { 3 }
+        );
     }
 
     #[test]

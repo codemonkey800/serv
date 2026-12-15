@@ -5,7 +5,7 @@ use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Component, Path};
 use std::ptr::NonNull;
 
 use super::{
@@ -14,6 +14,33 @@ use super::{
 };
 
 const DIRECTORY_FLAGS: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+
+/// Remove an internal directory without following symlinks or applying request name filters.
+pub(super) fn remove_tree_below(root: &Path, rel: &Path) -> WriteResult<()> {
+    let root = root
+        .strip_prefix("/")
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let mut parts = rel.components();
+    let Some(Component::Normal(name)) = parts.next_back() else {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
+    };
+    let name = CString::new(name.as_bytes()).map_err(io::Error::from)?;
+
+    // Start at the filesystem root so ancestors of the served root are opened without
+    // following symlinks as well.
+    // SAFETY: The pathname is NUL-terminated and the flags do not require a mode.
+    let mut parent = owned_fd(unsafe { libc::open(c"/".as_ptr(), DIRECTORY_FLAGS) })?;
+    for part in root.components().chain(parts) {
+        let Component::Normal(part) = part else {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
+        };
+        let part = CString::new(part.as_bytes()).map_err(io::Error::from)?;
+        parent = open_folder(parent.as_raw_fd(), &part)?;
+    }
+    let folder = open_folder(parent.as_raw_fd(), &name)?;
+    let mut entries = 0;
+    remove_folder(parent.as_raw_fd(), &name, folder, None, 0, &mut entries)
+}
 
 pub(super) fn remove_tree(
     parent: &Path,
@@ -42,7 +69,14 @@ pub(super) fn remove_tree(
     }
 
     let mut entries = 0;
-    remove_folder(parent.as_raw_fd(), &name, folder, names, 0, &mut entries)
+    remove_folder(
+        parent.as_raw_fd(),
+        &name,
+        folder,
+        Some(names),
+        0,
+        &mut entries,
+    )
 }
 
 fn owned_fd(fd: RawFd) -> io::Result<OwnedFd> {
@@ -66,7 +100,7 @@ fn remove_folder(
     parent: RawFd,
     name: &CStr,
     folder: OwnedFd,
-    names: &NameFilter,
+    names: Option<&NameFilter>,
     depth: usize,
     entries: &mut usize,
 ) -> WriteResult<()> {
@@ -78,7 +112,9 @@ fn remove_folder(
         }
         check_delete_limits(*entries, depth + 1)?;
         *entries += 1;
-        check_delete_name(OsStr::from_bytes(entry.to_bytes()), names)?;
+        if let Some(names) = names {
+            check_delete_name(OsStr::from_bytes(entry.to_bytes()), names)?;
+        }
 
         let mut stat = MaybeUninit::<libc::stat>::uninit();
         // SAFETY: The directory descriptor is open, entry is NUL-terminated,
@@ -247,7 +283,14 @@ mod tests {
         let names = NameFilter::new(true, &[]).unwrap();
         let mut entries = 0;
 
-        let result = remove_folder(parent.as_raw_fd(), c"tree", folder, &names, 0, &mut entries);
+        let result = remove_folder(
+            parent.as_raw_fd(),
+            c"tree",
+            folder,
+            Some(&names),
+            0,
+            &mut entries,
+        );
 
         assert!(matches!(
             result,
