@@ -7,7 +7,9 @@
 //! Each batch is published after a quiet period or a maximum wait. Each subscriber keeps only
 //! the paths it may read and receives a `css` event for CSS-only changes, or a full `reload`
 //! when any readable path is non-CSS or the subscriber's batch overflowed. Upload temp files
-//! (`.serv-upload-*.part`) and paths excluded by the [`NameFilter`] are filtered before batching.
+//! (`.serv-upload-*.part`) and paths excluded by the [`NameFilter`] are filtered before queueing.
+//! When the pending queue fills, the watcher folds paths directly into the same access-checked
+//! subscriber batches.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
@@ -32,6 +34,9 @@ const MAX_BATCH_WAIT: Duration = Duration::from_secs(1);
 
 /// Maximum number of readable paths in a subscriber's batch before it needs a full reload.
 const MAX_BATCH_PATHS: usize = 10_000;
+
+/// Maximum number of pending watcher messages while the debounce worker catches up.
+const MAX_PENDING_PATHS: usize = 10_000;
 
 /// Number of published changes buffered for a subscriber.
 const SUBSCRIBER_BUFFER: usize = 64;
@@ -76,6 +81,11 @@ impl Subscribers {
             change: None,
         });
         rx
+    }
+
+    fn record_path(&self, root: &Path, path: &Path, relative: &str) {
+        let real = real_rel(path, root);
+        self.record(relative, real.as_deref());
     }
 
     /// Count paths after both access checks. Keep only the event and its representative path.
@@ -184,26 +194,9 @@ fn start_watcher(
     names: Arc<NameFilter>,
     subscribers: Arc<Subscribers>,
 ) -> notify::Result<RecommendedWatcher> {
-    let (raw_tx, raw_rx) = mpsc::channel::<PathBuf>();
     let roots = vec![canon.to_path_buf(), given.to_path_buf()];
-    // A file root is watched through its parent folder, so drop siblings here: they must not
-    // reach the debounce loop, where each one would restart the quiet timer.
-    let only_file = canon.is_file().then(|| roots.clone());
-    let on_event = move |res: notify::Result<notify::Event>| {
-        let Ok(ev) = res else { return };
-        if matches!(ev.kind, EventKind::Access(_)) {
-            return;
-        }
-        for p in ev.paths {
-            if is_folder_touch(&ev.kind, || p.is_dir()) {
-                continue;
-            }
-            if only_file.as_deref().is_some_and(|f| !is_one_of(&p, f)) {
-                continue;
-            }
-            let _ = raw_tx.send(p);
-        }
-    };
+    let (on_event, raw_rx) = watcher_events(roots, canon.is_file(), names, subscribers.clone());
+    let root = canon.to_path_buf();
     let config = notify::Config::default().with_follow_symlinks(follow_external_symlinks);
     let mut watcher = RecommendedWatcher::new(on_event, config)?;
     match canon.parent().filter(|_| canon.is_file()) {
@@ -212,9 +205,54 @@ fn start_watcher(
     }
     std::thread::Builder::new()
         .name("serv-livereload".into())
-        .spawn(move || debounce_loop(raw_rx, &roots, &names, &subscribers))
+        .spawn(move || debounce_loop(raw_rx, &root, &subscribers))
         .map_err(|e| notify::Error::generic(&e.to_string()))?;
     Ok(watcher)
+}
+
+enum Pending {
+    Path { absolute: PathBuf, relative: String },
+    Wake,
+}
+
+fn watcher_events(
+    roots: Vec<PathBuf>,
+    only_file: bool,
+    names: Arc<NameFilter>,
+    subscribers: Arc<Subscribers>,
+) -> (impl notify::EventHandler, mpsc::Receiver<Pending>) {
+    let (raw_tx, raw_rx) = mpsc::sync_channel(MAX_PENDING_PATHS);
+    // A file root is watched through its parent folder, so drop siblings here: they must not
+    // reach the debounce loop, where each one would restart the quiet timer.
+    let on_event = move |res: notify::Result<notify::Event>| {
+        let Ok(ev) = res else { return };
+        if matches!(ev.kind, EventKind::Access(_)) {
+            return;
+        }
+        for absolute in ev.paths {
+            if only_file && !is_one_of(&absolute, &roots) {
+                continue;
+            }
+            let Some(relative) = eligible_relative(&absolute, &roots, &names) else {
+                continue;
+            };
+            if is_folder_touch(&ev.kind, || absolute.is_dir()) {
+                continue;
+            }
+            let pending = Pending::Path { absolute, relative };
+            if let Err(mpsc::TrySendError::Full(Pending::Path { absolute, relative })) =
+                raw_tx.try_send(pending)
+            {
+                // Fold this path into the current batch using the same access checks and cap.
+                // Only readable paths count toward a subscriber's full reload.
+                subscribers.record_path(&roots[0], &absolute, &relative);
+                // The worker may have drained the queue during resolution. If it is still
+                // full, the queued work will prompt a publish.
+                let _ = raw_tx.try_send(Pending::Wake);
+            }
+        }
+    };
+    (on_event, raw_rx)
 }
 
 /// Whether an event only says that a folder's contents changed: a modify of a folder itself.
@@ -234,36 +272,26 @@ fn is_one_of(p: &Path, files: &[PathBuf]) -> bool {
 
 /// Publishes after [`DEBOUNCE`] without eligible paths or after [`MAX_BATCH_WAIT`].
 /// Flushes pending changes when the watcher drops its sender.
-fn debounce_loop(
-    rx: mpsc::Receiver<PathBuf>,
-    roots: &[PathBuf],
-    names: &NameFilter,
-    subscribers: &Subscribers,
-) {
-    let record = |rel: &str, path: &Path| {
-        let real = roots.first().and_then(|root| real_rel(path, root));
-        subscribers.record(rel, real.as_deref());
+fn debounce_loop(rx: mpsc::Receiver<Pending>, root: &Path, subscribers: &Subscribers) {
+    let record = |pending| {
+        if let Pending::Path { absolute, relative } = pending {
+            subscribers.record_path(root, &absolute, &relative);
+        }
     };
     while let Ok(first) = rx.recv() {
-        let Some(rel) = eligible_relative(&first, roots, names) else {
-            continue;
-        };
         let start = Instant::now();
         let deadline = start + MAX_BATCH_WAIT;
         let mut quiet_until = start + DEBOUNCE;
-        record(&rel, &first);
+        record(first);
         while let Some(wait) = deadline
             .min(quiet_until)
             .checked_duration_since(Instant::now())
         {
-            let Ok(path) = rx.recv_timeout(wait) else {
+            let Ok(pending) = rx.recv_timeout(wait) else {
                 break;
             };
-            let Some(rel) = eligible_relative(&path, roots, names) else {
-                continue;
-            };
             quiet_until = Instant::now() + DEBOUNCE;
-            record(&rel, &path);
+            record(pending);
         }
         subscribers.publish();
     }
@@ -411,20 +439,91 @@ mod tests {
         .read_filter(&Caller::Anonymous)
     }
 
+    fn pending_path(root: &Path, relative: String) -> Pending {
+        Pending::Path {
+            absolute: root.join(&relative),
+            relative,
+        }
+    }
+
+    #[test]
+    fn watcher_queue_is_bounded_while_worker_is_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("private")).unwrap();
+        std::fs::create_dir(root.join("pub")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("../private", root.join("pub/link")).unwrap();
+        let names = Arc::new(NameFilter::new(false, &["hidden".parse().unwrap()]).unwrap());
+        let subscribers = Arc::new(Subscribers::default());
+        let mut all = subscribers.subscribe(ReadFilter::all());
+        let mut public =
+            subscribers.subscribe(anonymous_filter(&[("", Ops::NONE), ("pub", Ops::READ)]));
+        let mut denied = subscribers.subscribe(anonymous_filter(&[("", Ops::NONE)]));
+        let (mut on_event, pending) =
+            watcher_events(vec![root.clone()], false, names, subscribers.clone());
+        let mut emit = |path: &str| {
+            notify::EventHandler::handle_event(
+                &mut on_event,
+                Ok(notify::Event::new(EventKind::Any).add_path(root.join(path))),
+            );
+        };
+
+        // Leave the queue undrained, as when the worker is resolving an earlier batch.
+        for path in [
+            ".serv-upload-1.part",
+            "hidden/index.html",
+            ".dot/index.html",
+        ] {
+            emit(path);
+        }
+        assert!(matches!(pending.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        for i in 0..=MAX_PENDING_PATHS {
+            emit(&format!("private/{i}.css"));
+        }
+        #[cfg(unix)]
+        emit("pub/link/index.html");
+        emit("pub/site.css");
+        drop(on_event);
+
+        let queued: Vec<_> = pending.try_iter().collect();
+        assert_eq!(queued.len(), MAX_PENDING_PATHS);
+        let (tx, rx) = mpsc::channel();
+        for path in queued {
+            tx.send(path).unwrap();
+        }
+        drop(tx);
+        debounce_loop(rx, &root, &subscribers);
+
+        assert_eq!(all.try_recv().unwrap().event, "reload");
+        assert_eq!(
+            public.try_recv().unwrap(),
+            Change {
+                event: "css",
+                path: "pub/site.css".to_owned(),
+            }
+        );
+        assert!(matches!(
+            denied.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
     #[test]
     fn debounce_overflow_sends_one_full_reload() {
         let roots = [PathBuf::from("root")];
-        let names = NameFilter::default();
         let (raw_tx, raw_rx) = mpsc::channel();
         let subscribers = Subscribers::default();
         let mut rx = subscribers.subscribe(ReadFilter::all());
         let mut denied = subscribers.subscribe(anonymous_filter(&[("", Ops::NONE)]));
         for i in 0..10_001 {
-            raw_tx.send(roots[0].join(format!("{i}.css"))).unwrap();
+            raw_tx
+                .send(pending_path(&roots[0], format!("{i}.css")))
+                .unwrap();
         }
         drop(raw_tx);
 
-        debounce_loop(raw_rx, &roots, &names, &subscribers);
+        debounce_loop(raw_rx, &roots[0], &subscribers);
 
         let change = rx.try_recv().unwrap();
         assert_eq!(change.event, "reload");
@@ -443,7 +542,6 @@ mod tests {
     fn private_changes_do_not_count_toward_public_overflow() {
         let root = tempfile::tempdir().unwrap();
         let roots = [root.path().canonicalize().unwrap()];
-        let names = NameFilter::default();
         let public = "pub/site.css";
         let expected = Some(Change {
             event: "css",
@@ -460,11 +558,11 @@ mod tests {
             let public_index = if public_first { 0 } else { paths.len() };
             paths.insert(public_index, public.to_owned());
             for path in paths {
-                raw_tx.send(roots[0].join(path)).unwrap();
+                raw_tx.send(pending_path(&roots[0], path)).unwrap();
             }
             drop(raw_tx);
 
-            debounce_loop(raw_rx, &roots, &names, &subscribers);
+            debounce_loop(raw_rx, &roots[0], &subscribers);
 
             let change = rx.try_recv().ok();
             assert!(matches!(
@@ -479,19 +577,26 @@ mod tests {
     #[test]
     fn ignored_paths_do_not_count_toward_the_batch_cap() {
         let roots = [PathBuf::from("root")];
-        let names = NameFilter::new(false, &["hidden".parse().unwrap()]).unwrap();
-        let (raw_tx, raw_rx) = mpsc::channel();
-        let subscribers = Subscribers::default();
+        let names = Arc::new(NameFilter::new(false, &["hidden".parse().unwrap()]).unwrap());
+        let subscribers = Arc::new(Subscribers::default());
         let mut rx = subscribers.subscribe(ReadFilter::all());
+        let (mut on_event, raw_rx) =
+            watcher_events(roots.to_vec(), false, names, subscribers.clone());
+        let mut emit = |path: &str| {
+            notify::EventHandler::handle_event(
+                &mut on_event,
+                Ok(notify::Event::new(EventKind::Any).add_path(roots[0].join(path))),
+            );
+        };
         for i in 0..MAX_BATCH_PATHS {
-            raw_tx.send(roots[0].join(format!("{i}.css"))).unwrap();
+            emit(&format!("{i}.css"));
         }
         for path in [".serv-upload-1.part", "hidden/page.html", ".dot/page.html"] {
-            raw_tx.send(roots[0].join(path)).unwrap();
+            emit(path);
         }
-        drop(raw_tx);
+        drop(on_event);
 
-        debounce_loop(raw_rx, &roots, &names, &subscribers);
+        debounce_loop(raw_rx, &roots[0], &subscribers);
 
         let change = rx.try_recv().unwrap();
         assert_eq!(change.path, format!("{}.css", MAX_BATCH_PATHS - 1));
@@ -504,21 +609,21 @@ mod tests {
         let (raw_tx, raw_rx) = mpsc::channel();
         let subscribers = Subscribers::default();
         let mut rx = subscribers.subscribe(ReadFilter::all());
-        let path = roots[0].join("site.css");
-        raw_tx.send(path.clone()).unwrap();
+        let path = || pending_path(Path::new("root"), "site.css".to_owned());
+        raw_tx.send(path()).unwrap();
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         let producer = std::thread::spawn(move || {
             while stop_rx
                 .recv_timeout(Duration::from_millis(20))
                 .is_err_and(|e| e == mpsc::RecvTimeoutError::Timeout)
             {
-                if raw_tx.send(path.clone()).is_err() {
+                if raw_tx.send(path()).is_err() {
                     break;
                 }
             }
         });
         let worker = std::thread::spawn(move || {
-            debounce_loop(raw_rx, &roots, &NameFilter::default(), &subscribers);
+            debounce_loop(raw_rx, &roots[0], &subscribers);
         });
 
         let result = tokio::time::timeout(Duration::from_millis(1500), rx.recv()).await;
