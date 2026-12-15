@@ -1,13 +1,14 @@
 //! `POST move {path, dest}`: an entry goes into another folder, keeping its name and never
-//! replacing anything. WebDAV `MOVE` uses [`move_to`], which can also rename and replace.
+//! replacing anything. WebDAV `MOVE` uses [`prepare_move`], which can also rename and replace.
 
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{PoisonError, RwLockWriteGuard};
 
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 
-use super::{Ctx, Existing, WriteError, WriteResult, is_the_source, locate, sync_dir};
+use super::{Ctx, Existing, MOVE_GATE, WriteError, WriteResult, is_the_source, locate, sync_dir};
 use crate::access::Op;
 use crate::api::list::Entry;
 use crate::safe_path::{self, PathError};
@@ -16,6 +17,75 @@ pub(crate) const CLASH: &str = "the destination already has that name";
 const INTO_ITSELF: &str = "a folder can't be moved into itself";
 const ONTO_ANCESTOR: &str = "a folder can't replace the folder it is in, or one above it";
 const THROUGH_ITSELF: &str = "dest can't be the entry being moved, or inside it";
+/// The entry at the source path is no longer the one the move checked.
+const SOURCE_CHANGED: &str = "the source changed during the move";
+/// The destination resolves to a different path after WebDAV lock checking.
+const DEST_CHANGED: &str = "the destination changed during the move";
+
+type SourceId = (u64, u128);
+
+#[cfg(unix)]
+fn source_snapshot(path: &Path) -> io::Result<(fs::Metadata, SourceId)> {
+    let meta = fs::symlink_metadata(path)?;
+    let (device, inode) = super::file_id(&meta);
+    Ok((meta, (device, u128::from(inode))))
+}
+
+#[cfg(windows)]
+fn source_snapshot(path: &Path) -> io::Result<(fs::Metadata, SourceId)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
+    const FILE_ID_INFO_CLASS: i32 = 18;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileIdInfo {
+        volume: u64,
+        id: [u8; 16],
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandleEx(
+            file: RawHandle,
+            class: i32,
+            info: *mut FileIdInfo,
+            size: u32,
+        ) -> i32;
+    }
+
+    // Query the entry itself, including folders and symlinks, using an attribute-only handle.
+    let file = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let mut info = FileIdInfo::default();
+    // SAFETY: the file owns the live handle, and info is a writable FILE_ID_INFO buffer.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FILE_ID_INFO_CLASS,
+            &mut info,
+            std::mem::size_of::<FileIdInfo>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((
+        file.metadata()?,
+        (info.volume, u128::from_ne_bytes(info.id)),
+    ))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn source_snapshot(_path: &Path) -> io::Result<(fs::Metadata, SourceId)> {
+    Err(io::ErrorKind::Unsupported.into())
+}
 
 /// The request path as decoded, non-empty segments. `.` and `..` stay, so they never match.
 fn segments(url_path: &str) -> Option<Vec<String>> {
@@ -63,8 +133,8 @@ fn escapes_root(root: &Path, dir: &Path, target: &Path) -> bool {
 }
 
 /// Locate the source with either set of permissions before looking up the destination.
-fn move_source(ctx: &Ctx, path: &str) -> WriteResult<Existing> {
-    match locate(ctx, Op::Rename, path) {
+fn move_source(ctx: &Ctx, path: &str) -> WriteResult<(Existing, SourceId)> {
+    let mut src = match locate(ctx, Op::Rename, path) {
         Err(WriteError::Denied { .. }) => {
             let src = locate(ctx, Op::Read, path)?;
             ctx.check_asked(Op::Delete, &src.asked_parent)?;
@@ -72,7 +142,10 @@ fn move_source(ctx: &Ctx, path: &str) -> WriteResult<Existing> {
             Ok(src)
         }
         result => result,
-    }
+    }?;
+    let (meta, id) = source_snapshot(&src.path).map_err(source_error)?;
+    src.lmeta = meta;
+    Ok((src, id))
 }
 
 /// Moves `path` into the folder `dest`. Like [`super::rename`] it checks that the name is free
@@ -96,16 +169,25 @@ pub fn move_to(
     new_name: Option<&str>,
     overwrite: bool,
 ) -> WriteResult<(Entry, bool)> {
-    prepare_move(ctx, path, dest, new_name, overwrite)?.execute(ctx)
+    let mutation = MOVE_GATE.write().unwrap_or_else(PoisonError::into_inner);
+    check_move(ctx, path, dest, new_name, overwrite)?.commit(ctx, mutation)
 }
 
-/// A checked move that has yet to make any filesystem changes.
+/// A WebDAV move authorized before the asynchronous lock check.
 pub(crate) struct PreparedMove {
-    source: PathBuf,
+    path: String,
+    dest: String,
+    new_name: Option<String>,
+    overwrite: bool,
+    checked: CheckedMove,
+}
+
+struct CheckedMove {
+    source: Existing,
+    id: SourceId,
     target: PathBuf,
     dest_rel: String,
     name: String,
-    source_is_dir: bool,
     replaced: Option<fs::Metadata>,
 }
 
@@ -117,11 +199,29 @@ pub(crate) fn prepare_move(
     new_name: Option<&str>,
     overwrite: bool,
 ) -> WriteResult<PreparedMove> {
+    let _mutation = MOVE_GATE.write().unwrap_or_else(PoisonError::into_inner);
+    let checked = check_move(ctx, path, dest, new_name, overwrite)?;
+    Ok(PreparedMove {
+        path: path.to_owned(),
+        dest: dest.to_owned(),
+        new_name: new_name.map(str::to_owned),
+        overwrite,
+        checked,
+    })
+}
+
+fn check_move(
+    ctx: &Ctx,
+    path: &str,
+    dest: &str,
+    new_name: Option<&str>,
+    overwrite: bool,
+) -> WriteResult<CheckedMove> {
     if let Some(name) = new_name {
         safe_path::validate_name(name)?;
         ctx.check_new_name(name)?;
     }
-    let src = move_source(ctx, path)?;
+    let (src, id) = move_source(ctx, path)?;
     ctx.check_pinned(&src)?;
     let asked_dest = safe_path::asked(dest, &ctx.names)?;
     let different_rules = |src: &Path, dest: &Path| {
@@ -190,7 +290,7 @@ pub(crate) fn prepare_move(
     }
     // A real folder only: a link to a folder moves as a link and holds nothing.
     if src.lmeta.is_dir() {
-        let canon = fs::canonicalize(&src.path)?;
+        let canon = fs::canonicalize(&src.path).map_err(source_error)?;
         if dir.fs_path.starts_with(&canon) {
             return Err(WriteError::BadRequest(INTO_ITSELF));
         }
@@ -222,29 +322,81 @@ pub(crate) fn prepare_move(
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
     };
-    Ok(PreparedMove {
-        source: src.path,
+    Ok(CheckedMove {
+        name: name.to_owned(),
+        source: src,
+        id,
         target,
         dest_rel: dir.rel,
-        name: name.to_owned(),
-        source_is_dir: src.lmeta.is_dir(),
         replaced,
     })
 }
 
 impl PreparedMove {
     pub(crate) fn execute(self, ctx: &Ctx) -> WriteResult<(Entry, bool)> {
-        match &self.replaced {
-            // A file over a file, or a link: one atomic rename.
-            Some(m) if self.source_is_dir || m.is_dir() => {
-                replace(&self.source, &self.target, m.is_dir())?;
-            }
-            _ => fs::rename(&self.source, &self.target).map_err(rename_error)?,
+        // The WebDAV lock check runs between blocking tasks. Recheck the paths and keep
+        // serv mutations out from this lookup through commit.
+        let mutation = MOVE_GATE.write().unwrap_or_else(PoisonError::into_inner);
+        verify_source(&self.checked.source, self.checked.id)?;
+        let checked = check_move(
+            ctx,
+            &self.path,
+            &self.dest,
+            self.new_name.as_deref(),
+            self.overwrite,
+        )?;
+        if checked.source.path != self.checked.source.path
+            || checked.id != self.checked.id
+            || checked.source.lmeta.file_type() != self.checked.source.lmeta.file_type()
+        {
+            return Err(WriteError::Conflict(SOURCE_CHANGED));
         }
+        if checked.target != self.checked.target {
+            return Err(WriteError::Conflict(DEST_CHANGED));
+        }
+        checked.commit(ctx, mutation)
+    }
+}
+
+impl CheckedMove {
+    fn commit(self, ctx: &Ctx, mutation: RwLockWriteGuard<'_, ()>) -> WriteResult<(Entry, bool)> {
+        commit_move(&self.source, self.id, &self.target, self.replaced.as_ref())?;
+        drop(mutation);
         sync_dir(&self.target);
-        sync_dir(&self.source);
+        sync_dir(&self.source.path);
         let entry = ctx.entry(&self.dest_rel, &self.name, &self.target)?;
         Ok((entry, self.replaced.is_some()))
+    }
+}
+
+fn commit_move(
+    src: &Existing,
+    id: SourceId,
+    target: &Path,
+    replaced: Option<&fs::Metadata>,
+) -> WriteResult<()> {
+    verify_source(src, id)?;
+    match replaced {
+        // A file over a file, or a link: one atomic rename.
+        Some(m) if src.lmeta.is_dir() || m.is_dir() => replace(&src.path, target, m.is_dir()),
+        _ => fs::rename(&src.path, target).map_err(rename_error),
+    }
+}
+
+fn verify_source(src: &Existing, id: SourceId) -> WriteResult<()> {
+    let (now, now_id) = source_snapshot(&src.path).map_err(source_error)?;
+    if now_id != id || now.file_type() != src.lmeta.file_type() {
+        return Err(WriteError::Conflict(SOURCE_CHANGED));
+    }
+    Ok(())
+}
+
+fn source_error(e: io::Error) -> WriteError {
+    match e.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => {
+            WriteError::Conflict(SOURCE_CHANGED)
+        }
+        _ => e.into(),
     }
 }
 
@@ -364,6 +516,52 @@ mod tests {
         assert!(!e.is_dir);
         assert!(!tmp.path().join("a.txt").exists());
         assert_eq!(read(tmp.path(), "d/a.txt"), "hello");
+    }
+
+    #[test]
+    fn a_source_replaced_after_lookup_is_a_conflict() {
+        let (tmp, ctx) = setup();
+        mkdir(tmp.path(), "d");
+        write(tmp.path(), "source", "hello");
+        let (src, id) = move_source(&ctx, "/source").unwrap();
+        fs::rename(&src.path, tmp.path().join("original")).unwrap();
+
+        let target = tmp.path().join("d/source");
+        let assert_conflict = || {
+            let result = commit_move(&src, id, &target, None);
+            assert!(
+                matches!(result, Err(WriteError::Conflict(SOURCE_CHANGED))),
+                "{result:?}"
+            );
+            assert!(!target.exists());
+        };
+        mkdir(tmp.path(), "source");
+        assert_conflict();
+        assert!(src.path.is_dir());
+        fs::remove_dir(&src.path).unwrap();
+        write(tmp.path(), "source", "replacement");
+        assert_conflict();
+        assert_eq!(read(tmp.path(), "source"), "replacement");
+        fs::remove_file(&src.path).unwrap();
+        assert_conflict();
+    }
+
+    #[test]
+    fn a_prepared_webdav_move_refuses_a_changed_source() {
+        let (tmp, ctx) = setup();
+        mkdir(tmp.path(), "d");
+        write(tmp.path(), "source", "original");
+        let prepared = prepare_move(&ctx, "/source", "/d", Some("target"), false).unwrap();
+        super::super::rename(&ctx, "/source", "original").unwrap();
+        write(tmp.path(), "source", "replacement");
+
+        let result = prepared.execute(&ctx);
+        assert!(
+            matches!(result, Err(WriteError::Conflict(SOURCE_CHANGED))),
+            "{result:?}"
+        );
+        assert_eq!(read(tmp.path(), "source"), "replacement");
+        assert!(!tmp.path().join("d/target").exists());
     }
 
     #[test]

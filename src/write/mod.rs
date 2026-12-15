@@ -13,7 +13,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 
 use percent_encoding::percent_decode_str;
 
@@ -69,6 +69,10 @@ impl From<io::Error> for WriteError {
 }
 
 pub type WriteResult<T> = Result<T, WriteError>;
+
+/// Moves hold this exclusively from source lookup through rename. Other writes can still run
+/// together. Sharing the gate across paths covers aliases and mutations of ancestor folders.
+static MOVE_GATE: RwLock<()> = RwLock::new(());
 
 /// What every write op needs from the app state.
 #[derive(Debug, Clone)]
@@ -326,6 +330,7 @@ fn locate(ctx: &Ctx, op: Op, url_path: &str) -> WriteResult<Existing> {
 pub fn mkdir(ctx: &Ctx, path: &str, name: &str) -> WriteResult<Entry> {
     safe_path::validate_name(name)?;
     ctx.check_new_name(name)?;
+    let _mutation = MOVE_GATE.read().unwrap_or_else(PoisonError::into_inner);
     let asked = safe_path::asked(path, &ctx.names)?;
     ctx.check_asked(Op::Mkdir, &asked)?;
     let dir = ctx.folder(path)?;
@@ -342,6 +347,7 @@ pub fn mkdir(ctx: &Ctx, path: &str, name: &str) -> WriteResult<Entry> {
 pub fn rename(ctx: &Ctx, path: &str, new_name: &str) -> WriteResult<Entry> {
     safe_path::validate_name(new_name)?;
     ctx.check_new_name(new_name)?;
+    let _mutation = MOVE_GATE.read().unwrap_or_else(PoisonError::into_inner);
     let src = locate(ctx, Op::Rename, path)?;
     ctx.check_pinned(&src)?;
     let dst = src.parent.fs_path.join(new_name);
@@ -363,6 +369,7 @@ pub fn rename(ctx: &Ctx, path: &str, new_name: &str) -> WriteResult<Entry> {
 
 /// `POST delete {path, recursive}`: permanent. A symlink loses the link only.
 pub fn delete(ctx: &Ctx, path: &str, recursive: bool) -> WriteResult<()> {
+    let _mutation = MOVE_GATE.read().unwrap_or_else(PoisonError::into_inner);
     let src = locate(ctx, Op::Delete, path)?;
     ctx.check_pinned(&src)?;
     if src.lmeta.is_dir() {
@@ -660,6 +667,8 @@ fn prepare(
     asked_dir.extend(&subdirs);
     ctx.check_asked(op, &asked_dir)?;
 
+    // Upload preparation can itself create missing ancestor folders.
+    let _mutation = MOVE_GATE.read().unwrap_or_else(PoisonError::into_inner);
     let dir = ctx.folder(path)?;
     let target = safe_path::resolve_new(&ctx.root, path, rel_name)?;
     let Some(target_dir) = target.parent() else {
@@ -956,6 +965,7 @@ pub fn finish_upload(ctx: &Ctx, up: &UploadTarget, part: fs::File) -> WriteResul
     let mut name = up.file_name.clone();
     let mut target = up.target.clone();
     let mut replaced = false;
+    let _mutation = MOVE_GATE.read().unwrap_or_else(PoisonError::into_inner);
     if !up.preconditions.holds(ctx.current(&up.target).as_ref()) {
         return Err(WriteError::Precondition);
     }
