@@ -37,7 +37,8 @@ pub const DONE_TTL: Duration = Duration::from_secs(600);
 pub const DONE_CAP: usize = 1024;
 /// The most entries the startup scan looks at.
 pub const SCAN_CAP: usize = 1_000_000;
-/// The most partial uploads and displaced folders tracked at once.
+/// The slot limit shared by partial uploads and displaced folders on Unix,
+/// and applied to each separately where folder cleanup is unavailable.
 pub const MAX_SLOTS: usize = 4096;
 /// Seconds a client should wait before retrying when the registry is full.
 pub const SLOT_RETRY_AFTER: &str = "1";
@@ -220,7 +221,7 @@ struct Memo {
 pub struct Scan {
     /// Partial files and folders registered.
     pub registered: usize,
-    /// The walk stopped at the scan or registry cap.
+    /// The scan or a registry reached its cap.
     pub capped: bool,
 }
 
@@ -265,11 +266,33 @@ pub async fn run_sweeper(partials: Arc<Partials>, root: PathBuf, expiry: Duratio
     }
 }
 
+#[derive(Debug, Default)]
+struct Registry {
+    entries: HashMap<PathBuf, Arc<Slot>>,
+    folders: usize,
+}
+
+impl Registry {
+    fn insert(&mut self, path: PathBuf, slot: Arc<Slot>) -> Option<Arc<Slot>> {
+        self.folders += usize::from(slot.folder);
+        let previous = self.entries.insert(path, slot);
+        self.folders -= usize::from(previous.as_ref().is_some_and(|slot| slot.folder));
+        previous
+    }
+
+    fn remove(&mut self, path: &Path) -> Option<Arc<Slot>> {
+        let slot = self.entries.remove(path)?;
+        self.folders -= usize::from(slot.folder);
+        Some(slot)
+    }
+}
+
 /// Every partial the server knows about, with its write lock, and the memo of finished uploads.
 #[derive(Debug)]
 pub struct Partials {
     max_slots: usize,
-    slots: Mutex<HashMap<PathBuf, Arc<Slot>>>,
+    folder_cleanup: bool,
+    slots: Mutex<Registry>,
     done: Mutex<HashMap<PathBuf, Memo>>,
 }
 
@@ -283,6 +306,7 @@ impl Partials {
     pub(crate) fn new(max_slots: usize) -> Self {
         Self {
             max_slots,
+            folder_cleanup: cfg!(unix),
             slots: Mutex::default(),
             done: Mutex::default(),
         }
@@ -291,12 +315,22 @@ impl Partials {
     /// Gets an existing slot or reserves one under the same registry lock as the capacity check.
     pub(super) fn slot(&self, path: &Path, folder: bool) -> WriteResult<Arc<Slot>> {
         let mut slots = lock(&self.slots);
-        if let Some(slot) = slots.get(path)
+        let previous = slots.entries.get(path);
+        if let Some(slot) = previous
             && !slot.is_closed()
         {
             return Ok(slot.clone());
         }
-        if slots.len() >= self.max_slots && !slots.contains_key(path) {
+        // Where cleanup is unavailable, retained folders need their own bounded capacity.
+        let used = if self.folder_cleanup {
+            slots.entries.len()
+        } else if folder {
+            slots.folders
+        } else {
+            slots.entries.len() - slots.folders
+        };
+        let needs_slot = previous.is_none_or(|slot| !self.folder_cleanup && slot.folder != folder);
+        if needs_slot && used >= self.max_slots {
             return Err(WriteError::Busy);
         }
         let slot = Arc::new(Slot {
@@ -312,7 +346,9 @@ impl Partials {
     /// A displaced folder keeps its slot so deferred cleanup can recognize the original entry.
     pub(super) fn rekey(&self, from: &Path, to: &Path) {
         let mut slots = lock(&self.slots);
+        let retained = !self.folder_cleanup && slots.entries.get(to).is_some_and(|s| s.folder);
         let moved: Vec<_> = slots
+            .entries
             .keys()
             .filter_map(|path| {
                 let relative = path.strip_prefix(from).ok()?;
@@ -325,6 +361,10 @@ impl Partials {
                     slot
                 } else {
                     slot.close();
+                    // Files inside a retained, hidden folder can no longer be resumed.
+                    if retained {
+                        continue;
+                    }
                     Arc::default()
                 };
                 if let Some(previous) = slots.insert(new, new_slot) {
@@ -336,6 +376,7 @@ impl Partials {
 
     pub(super) fn is_registered(&self, path: &Path, slot: &Arc<Slot>) -> bool {
         lock(&self.slots)
+            .entries
             .get(path)
             .is_some_and(|s| Arc::ptr_eq(s, slot))
     }
@@ -343,7 +384,11 @@ impl Partials {
     /// Drops the registry entry of `path` if it is still `slot`.
     pub(super) fn forget(&self, path: &Path, slot: &Arc<Slot>) {
         let mut slots = lock(&self.slots);
-        if slots.get(path).is_some_and(|s| Arc::ptr_eq(s, slot)) {
+        if slots
+            .entries
+            .get(path)
+            .is_some_and(|s| Arc::ptr_eq(s, slot))
+        {
             slots.remove(path);
         }
     }
@@ -354,7 +399,10 @@ impl Partials {
     /// reference plus the caller's.
     fn forget_if_idle(&self, path: &Path, slot: &Arc<Slot>) -> bool {
         let mut slots = lock(&self.slots);
-        let ours = slots.get(path).is_some_and(|s| Arc::ptr_eq(s, slot));
+        let ours = slots
+            .entries
+            .get(path)
+            .is_some_and(|s| Arc::ptr_eq(s, slot));
         if ours && Arc::strong_count(slot) == 2 {
             slot.close();
             slots.remove(path);
@@ -381,6 +429,7 @@ impl Partials {
         // Discard also works when the registry is full and this file never had a slot.
         let _mutation = MOVE_GATE.write().unwrap_or_else(PoisonError::into_inner);
         let slot = lock(&self.slots)
+            .entries
             .get(path)
             .filter(|slot| !slot.folder)
             .cloned();
@@ -434,9 +483,12 @@ impl Partials {
             {
                 if self.slot(entry.path(), kind.is_dir()).is_err() {
                     scan.capped = true;
-                    break;
+                    if self.folder_cleanup || !kind.is_dir() {
+                        break;
+                    }
+                } else {
+                    scan.registered += 1;
                 }
-                scan.registered += 1;
                 if kind.is_dir() {
                     entries.skip_current_dir();
                 }
@@ -450,6 +502,7 @@ impl Partials {
     /// registered path that is gone or changed kind is forgotten. Symlinks are left alone.
     pub fn sweep(&self, root: &Path, now: SystemTime, expiry: Duration) -> usize {
         let slots: Vec<(PathBuf, Arc<Slot>)> = lock(&self.slots)
+            .entries
             .iter()
             .map(|(p, s)| (p.clone(), s.clone()))
             .collect();
@@ -500,7 +553,7 @@ impl Partials {
                     continue;
                 }
             };
-            if !expired {
+            if !expired || (slot.folder && !self.folder_cleanup) {
                 continue;
             }
             st.file = None;
@@ -526,7 +579,7 @@ impl Partials {
     /// Waits for whatever is writing or completing the partial at `path` right now. Registers
     /// nothing: a path with no slot has no one to wait for.
     pub fn settle(&self, path: &Path) {
-        let slot = lock(&self.slots).get(path).cloned();
+        let slot = lock(&self.slots).entries.get(path).cloned();
         if let Some(slot) = slot {
             drop(lock(&slot.state));
         }
@@ -835,7 +888,7 @@ mod tests {
     }
 
     fn registered(p: &Partials, path: &Path) -> bool {
-        lock(&p.slots).contains_key(path)
+        lock(&p.slots).entries.contains_key(path)
     }
 
     fn placed(ctx: &Ctx, dir: &Path) -> Placed {
@@ -1354,6 +1407,69 @@ mod tests {
         );
         assert_eq!(aside.exists(), !cfg!(unix));
         assert_eq!(registered(&p, &aside), !cfg!(unix));
+    }
+
+    #[test]
+    fn retained_folders_leave_room_for_uploads_after_expiry_and_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let target = root.join("target");
+        let aside = root.join(".serv-upload-aside.part");
+        let saved = aside.join("saved.txt");
+        let nested_name = ".serv-upload-nested.part";
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("saved.txt"), "old").unwrap();
+        let upload = root.join(".serv-upload-new.part");
+        let expiry = Duration::from_secs(1);
+        let far = SystemTime::now() + Duration::from_secs(60);
+        let registry = || {
+            Arc::new(Partials {
+                folder_cleanup: false,
+                ..Partials::new(1)
+            })
+        };
+
+        let running = registry();
+        let nested = running.writer(target.join(nested_name), false).unwrap();
+        nested.append(0, b"nested").unwrap();
+        nested.release();
+        {
+            let _mutation = MOVE_GATE.write().unwrap_or_else(PoisonError::into_inner);
+            running.slot(&aside, true).unwrap();
+            fs::rename(&target, &aside).unwrap();
+            running.rekey(&target, &aside);
+        }
+        assert!(nested.slot.is_closed());
+        assert_eq!(fs::read(aside.join(nested_name)).unwrap(), b"nested");
+        assert_eq!(running.sweep(&root, far, expiry), 0);
+        assert!(registered(&running, &aside));
+
+        // Startup should find the unfinished upload even if it encounters more retained
+        // folders than it can register.
+        let writer = running.writer(upload.clone(), false).unwrap();
+        assert_eq!(writer.append(0, b"new").unwrap(), 3);
+        writer.release();
+        let extra_aside = root.join(".serv-upload-extra.part");
+        fs::create_dir(&extra_aside).unwrap();
+        assert!(matches!(
+            running.slot(&extra_aside, true),
+            Err(WriteError::Busy)
+        ));
+
+        let restarted = registry();
+        let scan = restarted.scan(&root, SCAN_CAP);
+        assert!(scan.capped);
+        assert_eq!(scan.registered, 2);
+        assert!(registered(&restarted, &upload));
+        assert_eq!(restarted.sweep(&root, far, expiry), 1);
+        assert_eq!(fs::read_to_string(&saved).unwrap(), "old");
+        assert!(extra_aside.is_dir());
+        let writer = restarted.writer(upload, false).unwrap();
+        assert_eq!(writer.append(0, b"new").unwrap(), 3);
+        assert!(matches!(
+            restarted.writer(root.join(".serv-upload-other.part"), false),
+            Err(WriteError::Busy)
+        ));
     }
 
     #[test]
