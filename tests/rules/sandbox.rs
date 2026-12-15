@@ -342,6 +342,23 @@ async fn a_folder_where_a_limited_caller_holds_only_edit_is_sandboxed() {
 }
 
 #[tokio::test]
+async fn a_folder_where_a_limited_caller_holds_rename_is_sandboxed() {
+    let srv = spawn_with(
+        &["inbox"],
+        vec![
+            rule("/", &[("alice", "read")]),
+            rule("/inbox", &[("alice", "read"), ("bob", "rename")]),
+        ],
+        |_| {},
+    )
+    .await;
+    srv.write("inbox/x.html", b"<p>hi</p>");
+    let r = get_as(&srv, "/inbox/x.html", Some(ALICE)).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(sandbox(&r), Some("sandbox"));
+}
+
+#[tokio::test]
 async fn a_folder_where_anyone_holds_everything_is_sandboxed_when_others_hold_more_elsewhere() {
     let srv = spawn_with(
         &["inbox"],

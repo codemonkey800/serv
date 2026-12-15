@@ -519,9 +519,11 @@ impl Access {
             return false;
         }
         let kinds = self.caller_kinds();
-        let uploaders = kinds
-            .iter()
-            .filter(|c| self.can(c, path, Op::Upload) || self.can(c, path, Op::Edit));
+        let uploaders = kinds.iter().filter(|c| {
+            self.can(c, path, Op::Upload)
+                || self.can(c, path, Op::Edit)
+                || self.can(c, path, Op::Rename)
+        });
         let viewers = kinds
             .iter()
             .filter(|c| self.can(c, path, Op::Read))
