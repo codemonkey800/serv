@@ -8,7 +8,7 @@ pub mod download;
 pub mod tarball;
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -205,7 +205,9 @@ pub struct ZipItem {
 
 #[derive(Default)]
 struct Children {
-    dirs: BTreeMap<String, ZipItem>,
+    /// Position in the parent's directory rows until the listings are sorted.
+    row_in_parent: usize,
+    dirs: Vec<ZipItem>,
     files: Vec<ZipItem>,
 }
 
@@ -349,27 +351,31 @@ fn index_dir(
     child: &str,
     explicit: Option<Option<i64>>,
 ) -> Result<(), ArchiveError> {
-    if !tree.contains_key(child) {
-        charge_index(
-            remaining,
-            FOLDER_BUCKETS_PER_ENTRY * (size_of::<(String, Children)>() + 1)
-                + size_of::<String>()
-                + ROW_SLOTS_PER_ITEM * size_of::<ZipItem>()
-                + 2 * (child.len() + name.len()),
-        )?;
-        tree.insert(child.to_owned(), Children::default());
-        tree.get_mut(parent)
-            .expect("indexed parent")
-            .dirs
-            .insert(name.to_owned(), dir_item(name, child, explicit.flatten()));
-    } else if let Some(mtime) = explicit {
-        tree.get_mut(parent)
-            .unwrap()
-            .dirs
-            .get_mut(name)
-            .unwrap()
-            .mtime = mtime;
+    if let Some(folder) = tree.get(child) {
+        if let Some(mtime) = explicit {
+            let row = folder.row_in_parent;
+            tree.get_mut(parent).expect("indexed parent").dirs[row].mtime = mtime;
+        }
+        return Ok(());
     }
+
+    charge_index(
+        remaining,
+        FOLDER_BUCKETS_PER_ENTRY * (size_of::<(String, Children)>() + 1)
+            + ROW_SLOTS_PER_ITEM * size_of::<ZipItem>()
+            + 2 * child.len()
+            + name.len(),
+    )?;
+    let dirs = &mut tree.get_mut(parent).expect("indexed parent").dirs;
+    let row_in_parent = dirs.len();
+    dirs.push(dir_item(name, child, explicit.flatten()));
+    tree.insert(
+        child.to_owned(),
+        Children {
+            row_in_parent,
+            ..Children::default()
+        },
+    );
     Ok(())
 }
 
@@ -490,13 +496,14 @@ impl ZipIndex {
         }
         let tree = tree
             .into_iter()
-            .map(|(k, c)| {
-                let mut items: Vec<ZipItem> = c.dirs.into_values().collect();
-                let mut files = c.files;
-                files.sort_by(|a, b| natural_cmp(&a.name, &b.name));
-                items.sort_by(|a, b| natural_cmp(&a.name, &b.name));
-                items.extend(files);
-                (k, items)
+            .map(|(prefix, mut children)| {
+                // Preserve the directory name order for ties in natural order.
+                children.dirs.sort_unstable_by(|a, b| {
+                    natural_cmp(&a.name, &b.name).then_with(|| a.name.cmp(&b.name))
+                });
+                children.files.sort_by(|a, b| natural_cmp(&a.name, &b.name));
+                children.dirs.extend(children.files);
+                (prefix, children.dirs)
             })
             .collect();
         Ok(ZipIndex { archive, tree })
@@ -996,6 +1003,28 @@ mod tests {
     }
 
     #[test]
+    fn index_budget_covers_single_child_folder_allocations() {
+        let mut tree = HashMap::from([(String::new(), Children::default())]);
+        let mut remaining = 16 * 1024;
+
+        PARSE_ALLOCATIONS.set(Some((0, 0)));
+        for (parent, name, child) in [
+            ("", "a", "a/"),
+            ("a/", "b", "a/b/"),
+            ("a/b/", "c", "a/b/c/"),
+            ("a/b/c/", "d", "a/b/c/d/"),
+        ] {
+            index_dir(&mut tree, &mut remaining, parent, name, child, None).unwrap();
+        }
+        let (_, peak) = PARSE_ALLOCATIONS.take().unwrap();
+        let charged = 16 * 1024 - remaining;
+        assert!(
+            peak <= charged,
+            "folder index allocated {peak} bytes but charged {charged} bytes"
+        );
+    }
+
+    #[test]
     fn index_budget_charges_each_stored_directory_once() {
         let mut tree = HashMap::from([(String::new(), Children::default())]);
         let mut remaining = MAX_INDEX_BYTES;
@@ -1006,7 +1035,7 @@ mod tests {
         let mut remaining = charged;
         index_dir(&mut tree, &mut remaining, "", "a", "a/", Some(Some(1))).unwrap();
         assert_eq!(remaining, charged);
-        assert_eq!(tree[""].dirs["a"].mtime, Some(1));
+        assert_eq!(tree[""].dirs[0].mtime, Some(1));
         index_dir(&mut tree, &mut remaining, "", "b", "b/", None).unwrap();
         assert_eq!(remaining, 0);
         assert!(matches!(
