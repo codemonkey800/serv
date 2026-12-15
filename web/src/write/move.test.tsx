@@ -245,12 +245,44 @@ describe('move dialog', () => {
     expect(writes).toHaveLength(0);
   });
 
-  it('disables Move here in a folder without rename', async () => {
-    const { container } = await mount({ can: { '/d/sub/': ['read', 'upload'] } });
+  it('disables Move here in a folder without rename or upload', async () => {
+    const { container } = await mount({ can: { '/d/sub/': ['read'] } });
     openFromRow(container, '/d/a.txt');
     await enter('sub');
     expect(moveHere()).toBeDisabled();
     expect(hint().textContent).toMatch(/isn't allowed/);
+  });
+
+  it('allows a file to move into a folder with upload and no rename', async () => {
+    const { container, writes } = await mount({ can: { '/d/sub/': ['read', 'upload'] } });
+    openFromRow(container, '/d/a.txt');
+    await enter('sub');
+    expect(moveHere()).not.toBeDisabled();
+    fireEvent.click(moveHere());
+    await settle();
+    expect(writes[0].body).toEqual({ path: '/d/a.txt', dest: '/d/sub/' });
+  });
+
+  it('blocks a folder move into a destination with upload but no mkdir or rename', async () => {
+    const { container } = await mount({ can: { '/top/': ['read', 'upload'] } });
+    openFromRow(container, '/d/sub/');
+    fireEvent.click(dlg().querySelector('.mv-up')!);
+    await settle();
+    await enter('top');
+    expect(moveHere()).toBeDisabled();
+    expect(hint().textContent).toMatch(/isn't allowed/);
+  });
+
+  it('shows the server refusal when the visible grants allow a move', async () => {
+    const { container, state } = await mount({ can: { [D]: ['read', 'delete'], '/d/sub/': ['read', 'upload'] } });
+    openFromRow(container, '/d/a.txt');
+    await enter('sub');
+    state.fail = { status: 403, error: 'forbidden', message: 'rename is required within the same rule' };
+    fireEvent.click(moveHere());
+    await settle();
+    expect(dlg()).toBeInTheDocument();
+    expect(hint().textContent).toBe('rename is required within the same rule');
+    expect(toasts()).toContain('rename is required within the same rule');
   });
 
   it('shows a load error in the hint and keeps the up row usable', async () => {
@@ -332,16 +364,41 @@ describe('move dialog', () => {
 });
 
 describe('move gating', () => {
-  it('offers Move only with rename', async () => {
-    const a = await mount({ defaultCan: ['read', 'delete'] });
+  it('offers Move with read and delete and no rename', async () => {
+    const { container } = await mount({ defaultCan: ['read', 'delete'] });
+    const row = container.querySelector('[data-path="/d/b.txt"]')!;
+    expect(row.querySelector('[aria-label=Move]')).toBeInTheDocument();
+    expect(row.querySelector('[aria-label=Rename]')).toBeNull();
+    fireEvent.contextMenu(row, { clientX: 5, clientY: 5 });
+    flush();
+    fireEvent.click(screen.getByRole('menuitem', { name: /Move to/ }));
+    flush();
+    expect(dlg()).toBeInTheDocument();
+  });
+
+  it('offers the Move shortcut with read and delete and no rename', async () => {
+    await mount({ defaultCan: ['read', 'delete'] });
+    select(D, '/d/b.txt');
+    flush();
+    fireEvent.keyDown(document.body, { key: 'M', shiftKey: true });
+    flush();
+    expect(dlg()).toHaveAccessibleName('Move b.txt');
+  });
+
+  it('does not offer Move with delete alone', async () => {
+    const a = await mount({ defaultCan: ['delete'] });
     expect(a.container.querySelector('[data-path="/d/b.txt"] [aria-label=Move]')).toBeNull();
     fireEvent.contextMenu(a.container.querySelector('[data-path="/d/b.txt"]')!, { clientX: 5, clientY: 5 });
     flush();
     expect(screen.queryByRole('menuitem', { name: /Move to/ })).toBeNull();
-    a.unmount();
-    document.body.innerHTML = '';
-    listings.clear();
+    select(D, '/d/b.txt');
+    flush();
+    fireEvent.keyDown(document.body, { key: 'M', shiftKey: true });
+    flush();
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
 
+  it('offers Move with rename', async () => {
     const b = await mount({ defaultCan: ['read', 'rename'] });
     expect(b.container.querySelector('[data-path="/d/b.txt"] [aria-label=Move]')).not.toBeNull();
     fireEvent.contextMenu(b.container.querySelector('[data-path="/d/b.txt"]')!, { clientX: 5, clientY: 5 });
@@ -431,18 +488,45 @@ describe('drag a row or tile onto a folder', () => {
     return ev;
   };
 
-  it('makes rows draggable only with rename', async () => {
+  it('makes rows draggable with rename and not with delete alone', async () => {
     const a = await mount();
     expect(at(a.container, '/d/a.txt').getAttribute('draggable')).toBe('true');
     expect(at(a.container, '/d/sub/').getAttribute('draggable')).toBe('true');
     a.unmount();
     resetAll();
-    const b = await mount({ defaultCan: ['read', 'delete'] });
+    const b = await mount({ defaultCan: ['delete'] });
     expect(at(b.container, '/d/a.txt').getAttribute('draggable')).toBeNull();
     const ev = start(b.container, '/d/a.txt');
     expect(ev.dt.setData).not.toHaveBeenCalled();
     const over = hover(b.container, '/d/sub/');
     expect(over.defaultPrevented).toBe(false);
+  });
+
+  it('drags a file with read and delete into a folder with upload and no rename', async () => {
+    const { container, writes } = await mount({ can: { [D]: ['read', 'delete'], '/d/sub/': ['read', 'upload'] } });
+    expect(start(container, '/d/a.txt').dt.setData).toHaveBeenCalledWith(MOVE, '/d/a.txt');
+    expect(hover(container, '/d/sub/').defaultPrevented).toBe(true);
+    at(container, '/d/sub/').dispatchEvent(drag('drop'));
+    await settle();
+    expect(writes[0].body).toEqual({ path: '/d/a.txt', dest: '/d/sub/' });
+  });
+
+  it.each(['pending', 'loaded'])('blocks a folder drop with upload but no mkdir or rename (%s listing)', async (listing) => {
+    const { container, writes } = await mount({ can: { '/d/two/': ['read', 'upload'] } }, {
+      ...tree(),
+      '/d/': [entry(D, 'one', 'directory'), entry(D, 'two', 'directory')],
+      '/d/two/': [],
+    });
+    start(container, '/d/one/');
+    hover(container, '/d/two/');
+    if (listing === 'loaded') {
+      await settle();
+      expect(hover(container, '/d/two/').defaultPrevented).toBe(false);
+      expect(container.querySelector('.drop-to')).toBeNull();
+    }
+    at(container, '/d/two/').dispatchEvent(drag('drop'));
+    await settle();
+    expect(writes).toHaveLength(0);
   });
 
   it('is not draggable while its name is edited inline', async () => {

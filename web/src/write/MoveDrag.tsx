@@ -2,10 +2,13 @@
 // root, so the browser itself stays unaware of writes. An internal drag carries only MOVE_TYPE and
 // never `Files`, which is what keeps it away from the upload overlay and the upload drop.
 import { createSignal, onCleanup, onSettled } from 'solid-js';
-import type { Entry } from '../api/types';
+import { list, listings } from '../api/cache';
+import type { Entry, Listing } from '../api/types';
 import type { BrowserHandle } from '../browser/hooks';
+import { showHidden } from '../browser/order';
 import { toast } from '../lib/toast';
 import { errorText } from './Dialogs';
+import { canMoveInto } from './MoveDialog';
 
 export const MOVE_TYPE = 'application/x-serv-move';
 
@@ -24,6 +27,17 @@ export function MoveDrag(props: {
   onSettled(() => {
     const root = props.handle.root;
     let dragged: Entry | null = null;
+    const requests = new Map<string, Promise<Listing | undefined>>();
+
+    const destination = (path: string) => {
+      const pending = requests.get(path);
+      if (pending) return pending;
+      // A destination can allow writes even if we can't read its listing. In that case
+      // let the move request get the server's decision.
+      const request = list(path, { hidden: showHidden() }).catch(() => undefined);
+      requests.set(path, request);
+      return request;
+    };
 
     const ours = (e: DragEvent) => !!dragged && [...(e.dataTransfer?.types ?? [])].includes(MOVE_TYPE);
     const entryAt = (el: EventTarget | null): Entry | undefined => {
@@ -36,6 +50,7 @@ export function MoveDrag(props: {
     };
     const reset = () => {
       dragged = null;
+      requests.clear();
       setTarget(null);
     };
 
@@ -55,15 +70,30 @@ export function MoveDrag(props: {
       dragged = entry;
     };
     const over = (e: DragEvent) => {
-      if (!ours(e)) return;
+      const entry = dragged;
+      if (!entry || !ours(e)) return;
       const t = folderAt(e);
       if (!t || !props.enabled()) {
         setTarget(null);
         return;
       }
+      const listing = listings.get(t.path, showHidden());
+      if (listing && !canMoveInto(entry, listing)) {
+        setTarget(null);
+        return;
+      }
       e.preventDefault();
       if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+      if (target() === t.path) return;
       setTarget(t.path);
+      if (!listing) {
+        const request = destination(t.path);
+        void request.then((loaded) => {
+          if (requests.get(t.path) === request && target() === t.path && loaded && !canMoveInto(entry, loaded)) {
+            setTarget(null);
+          }
+        });
+      }
     };
     const leave = (e: DragEvent) => {
       if (!ours(e) || target() === null) return;
@@ -71,13 +101,20 @@ export function MoveDrag(props: {
       const into = e.relatedTarget as Node | null;
       if (row?.getAttribute('data-path') === target() && !(into && row.contains(into))) setTarget(null);
     };
-    const drop = (e: DragEvent) => {
+    const drop = async (e: DragEvent) => {
       if (!ours(e)) return;
       const entry = dragged;
       const t = folderAt(e);
+      const listing = t && listings.get(t.path, showHidden());
+      const allowed = entry && t && props.enabled() && (!listing || canMoveInto(entry, listing));
+      const pending = allowed && !listing ? destination(t.path) : undefined;
       reset();
-      if (!entry || !t || !props.enabled()) return;
+      if (!entry || !t || !allowed) return;
       e.preventDefault();
+      if (pending) {
+        const loaded = await pending;
+        if (loaded && !canMoveInto(entry, loaded)) return;
+      }
       props.onMove(entry, t.path).then(
         () => toast(`Moved “${entry.name}” to ${t.path}`),
         (x) => toast(errorText(x), { kind: 'error' }),

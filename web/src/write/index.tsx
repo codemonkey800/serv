@@ -66,6 +66,7 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
   const canMkdir = () => h.can().includes('mkdir');
   const canRename = () => h.can().includes('rename');
   const canDelete = () => h.can().includes('delete');
+  const canMove = () => canRename() || (canDelete() && h.can().includes('read'));
   const canEdit = () => h.can().includes('edit');
 
   // ---- uploads ----
@@ -135,7 +136,7 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
     else setDialog({ type: 'rename', entry: e });
   };
   const askMove = (e: Entry | undefined) => {
-    if (!e || !browsing() || !canRename()) return;
+    if (!e || !browsing() || !canMove()) return;
     setMenu(null);
     setDialog({ type: 'move', entry: e });
   };
@@ -152,6 +153,7 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
   useShortcut('shift+f', openNewFile, opts);
   useShortcut('shift+p', openPaste, opts);
   useShortcut('F2', () => startRename(h.selected()), opts);
+  useShortcut('shift+m', () => askMove(h.selected()), opts);
   useShortcut('Delete', () => askDelete(h.selected()), opts);
   useShortcut('mod+Backspace', () => askDelete(h.selected()), opts);
 
@@ -170,8 +172,8 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
                 <Icon name="rename" />
               </button>
             </Show>
-            <Show when={canRename()}>
-              <button class="ibtn" aria-label="Move" title="Move to…" onClick={() => askMove(e)}>
+            <Show when={canMove()}>
+              <button class="ibtn" aria-label="Move" title="Move to… (Shift+M)" onClick={() => askMove(e)}>
                 <Icon name="move" />
               </button>
             </Show>
@@ -184,7 +186,7 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
         ),
         contextMenu: (entry, x, y) => setMenu({ entry, x, y }),
         // An inline rename field inside a draggable row can't select text in Firefox.
-        draggable: (e) => canRename() && renaming() !== e.path,
+        draggable: (e) => canMove() && renaming() !== e.path,
         dropTarget: (p) => dragTarget() === p,
         editing: (p) => canRename() && renaming() === p,
         editor: (e) => (
@@ -354,7 +356,7 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
         )}
       </Show>
       <Show when={browsing()}>
-        <MoveDrag handle={h} enabled={() => browsing() && canRename()} onMove={(e, d) => moveEntry(h, e, d)} />
+        <MoveDrag handle={h} enabled={() => browsing() && canMove()} onMove={(e, d) => moveEntry(h, e, d)} />
       </Show>
       <Show when={showQueue() && queue.items.length > 0 && (queue.version(), true)}>
         <QueuePanel
@@ -365,7 +367,7 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
           }}
         />
       </Show>
-      <Show when={menu()}>{(m) => <RowMenu {...m()} canRename={canRename()} canDelete={canDelete()} onClose={() => setMenu(null)} onRename={startRename} onMove={askMove} onDelete={askDelete} />}</Show>
+      <Show when={menu()}>{(m) => <RowMenu {...m()} canRename={canRename()} canMove={canMove()} canDelete={canDelete()} onClose={() => setMenu(null)} onRename={startRename} onMove={askMove} onDelete={askDelete} />}</Show>
       <Show when={dialog()}>
         {(d) => {
           const v = d();
@@ -494,6 +496,7 @@ function RowMenu(props: {
   x: number;
   y: number;
   canRename: boolean;
+  canMove: boolean;
   canDelete: boolean;
   onClose: () => void;
   onRename: (e: Entry) => void;
@@ -547,8 +550,8 @@ function RowMenu(props: {
         navigate(props.entry.isDir ? browseUrl(props.entry.path) : viewUrl(props.entry.path)),
       )}
       <Show when={props.canRename}>{item('Rename', 'F2', 'rename', () => props.onRename(props.entry))}</Show>
-      <Show when={props.canRename}>{item('Move to…', '', 'move', () => props.onMove(props.entry))}</Show>
-      <Show when={props.canRename && props.canDelete}>
+      <Show when={props.canMove}>{item('Move to…', 'Shift+M', 'move', () => props.onMove(props.entry))}</Show>
+      <Show when={props.canMove && props.canDelete}>
         <div class="msep" />
       </Show>
       <Show when={props.canDelete}>{item('Delete', 'Del', 'trash', () => props.onDelete(props.entry))}</Show>
