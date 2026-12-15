@@ -160,9 +160,9 @@ pub(crate) async fn resolve_request(
 /// With the write door closed ([`door::is_open`]) it is the four read verbs and class 1.
 /// Open, `ops` is what the caller holds at the path as asked together with what it holds in the
 /// folder above it, and the answer lists `PUT` (`upload` or `edit`), `MKCOL` (`mkdir`), `DELETE`
-/// (`delete`), `MOVE` (`rename`), `COPY` (`upload` or `mkdir` held anywhere, since the
-/// destination can be anywhere) and, for any write operation in `ops`, `LOCK`, `UNLOCK` and
-/// `PROPPATCH`. Class 2 goes with `LOCK`.
+/// (`delete`), `MOVE` (`rename` in `ops`, or `delete` in `ops` and `upload` anywhere), and
+/// `COPY` (`upload` or `mkdir` anywhere). For `MOVE` and `COPY`, the destination can be anywhere.
+/// Any write operation in `ops` lists `LOCK`, `UNLOCK` and `PROPPATCH`. Class 2 goes with `LOCK`.
 pub(crate) fn allowed(s: &AppState, caller: &Caller, rest: &str) -> (String, bool) {
     let mut allow = String::from(ALLOW);
     if !door::is_open(s, caller) {
@@ -177,13 +177,15 @@ pub(crate) fn allowed(s: &AppState, caller: &Caller, rest: &str) -> (String, boo
         ops = ops.union(s.access.ops(caller, parent));
     }
     let anywhere = s.access.ops_anywhere(caller);
+    let move_allowed =
+        ops.contains(Op::Rename) || (ops.contains(Op::Delete) && anywhere.contains(Op::Upload));
     let copy = anywhere.contains(Op::Upload) || anywhere.contains(Op::Mkdir);
     let lock = ops.any_write();
     for (verb, listed) in [
         ("PUT", ops.contains(Op::Upload) || ops.contains(Op::Edit)),
         ("MKCOL", ops.contains(Op::Mkdir)),
         ("DELETE", ops.contains(Op::Delete)),
-        ("MOVE", ops.contains(Op::Rename)),
+        ("MOVE", move_allowed),
         ("COPY", copy),
         ("LOCK", lock),
         ("UNLOCK", lock),

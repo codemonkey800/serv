@@ -1,22 +1,20 @@
 //! `MOVE` under `/dav/`: renames or moves a file or folder (D13).
 //!
-//! `write::mv::move_to`, so `rename` must hold at both ends, as asked and for real, hidden and
-//! reserved names, pinned folders and symlink handling are the `fs/move` ones, and a folder
-//! never goes into itself. What `MOVE` adds is a full `Destination` (so one call renames, moves
-//! or both) and `Overwrite`: `T`, the default, replaces an existing destination when the caller
-//! also holds `delete` there; `F` answers 412 and touches nothing. 201 when the destination is
-//! new, 204 when it was replaced. The locks on the source go with it, and so do those of a
-//! destination it replaced.
+//! Uses [`move_to`] for the same permissions, name checks, pinned folders and symlink handling
+//! as `fs/move`. A folder never goes into itself. WebDAV `MOVE` adds a full `Destination`
+//! (so one call renames, moves or both) and `Overwrite`. The default, `T`, replaces an existing
+//! destination when the caller also holds `delete` there. With `F`, an existing destination
+//! gives 412. A new destination gives 201 and a replacement gives 204. The locks on the source
+//! go with it, along with those of a destination it replaced.
 
 use axum::extract::Request;
 use axum::http::StatusCode;
 use axum::response::Response;
 
 use super::door::{self, Depth, Touch, Verb};
-use crate::access::Op;
 use crate::api::authz::{self, Asker};
 use crate::api::error as json_error;
-use crate::api::fs::{blocking, ctx};
+use crate::api::fs::{Door, blocking, ctx, guard_move};
 use crate::state::AppState;
 use crate::write::WriteError;
 use crate::write::mv::{CLASH, move_to};
@@ -24,7 +22,7 @@ use crate::write::mv::{CLASH, move_to};
 /// Answers `MOVE` for a caller the write door is open to (see [`super::door::is_open`]).
 pub async fn handle(s: &AppState, req: Request) -> Response {
     let asker = Asker::of(&req);
-    if let Err(res) = door::guard(s, &asker, Op::Rename, req.headers(), req.uri()) {
+    if let Err(res) = guard_move(s, &asker, Door::RawPut, req.headers(), req.uri()) {
         return res;
     }
     let src = door::rest(req.uri().path()).to_owned();

@@ -220,7 +220,7 @@ A request is checked twice: once against the path as asked, and once against whe
 | WebDAV `MOVE` | The same permissions as `fs/move`, plus `delete` on a destination it replaces (`Overwrite: T`). A folder with a rule at or below it can't be moved. |
 | WebDAV `COPY` | `read` on the source, `upload` on the folder of each destination file, `mkdir` for each destination folder, plus `delete` on a destination it replaces. Children the caller can't read are skipped without a mention. Nothing is followed through a symlink. |
 | WebDAV `LOCK`, `UNLOCK`, `PROPPATCH` | Any write operation at the path or in the folder holding it; for a `Depth: infinity` lock on a folder, in the folder itself, since that lock blocks every write inside it. `PROPPATCH` also needs `read`, and `LOCK` on a missing path creates the file, so it needs `upload` (or `edit`) there. `LOCK` on an existing path needs no `read`. |
-| WebDAV `OPTIONS` | Nothing beyond the gate. The answer lists only the verbs the caller holds at that path or in the folder above it. |
+| WebDAV `OPTIONS` | Nothing beyond the gate. The answer lists verbs based on the grants at the path and its parent. For `MOVE` and `COPY`, it also considers grants in other rules because the destination can be anywhere. |
 | `info`, `/__serv/assets/*`, `livereload.js`, `/__serv?login`, `/robots.txt` | Nothing beyond the gate. |
 | `health` | Nothing. Answered before the gate, for the exact path only. |
 
@@ -250,7 +250,7 @@ A request is checked twice: once against the path as asked, and once against whe
 | Move within one rule | `rename`. |
 | Move between two rules | `read` and `delete` at the source. `upload` at the destination for a file or symlink, `mkdir` and `upload` for a folder. |
 
-If either the requested paths or the real locations cross a rule boundary, the cross-rule permissions must hold at both locations. Moving across rules requires the same permissions as copying the entry and deleting the source. The request guard for both move routes also requires `rename` somewhere.
+If either the requested paths or the real locations cross a rule boundary, the cross-rule permissions must hold at both locations. Moving across rules requires the same permissions as copying the entry and deleting the source. The request guard for both move routes accepts `rename` in any rule, or both `delete` and `upload`, which can come from different rules.
 
 ## What the model protects against
 

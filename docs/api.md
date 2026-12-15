@@ -341,10 +341,11 @@ The `/__serv/api/fs/*` routes check these guards in order. Each failure is 403
 `write_disabled`, except step 2:
 
 1. A write operation must be on somewhere: `--write`, an `--allow-*` flag with or without a folder, or an `[[access]]` rule that grants a write operation.
-2. The caller must hold the route's own operation (`upload`, `edit`, `mkdir`, `rename` or `delete`; `move`
-   needs `rename`) in some folder, else 403 `forbidden`, or 401 `unauthorized` for an anonymous
-   caller when a user is defined. The check runs before the body is read.
-   Which folder is checked next, under [Folder limits](#folder-limits).
+2. The caller must hold the route's operation (`upload`, `edit`, `mkdir`, `rename` or `delete`)
+   in some folder. For `move`, the guard accepts `rename` in any rule, or both `delete` and
+   `upload`, which can come from different rules. A refusal is 403 `forbidden`, or 401
+   `unauthorized` for an anonymous caller when a user is defined. This check runs before the
+   body is read. The checks on the actual paths are under [Folder limits](#folder-limits).
 3. The header `X-Serv-Write: 1` must be present.
 4. An `Origin` header, when sent, must match the request's host: scheme defaults aside,
    the same host and port as `Host` (or the URI authority on HTTP/2). No `Origin` passes.
@@ -762,7 +763,7 @@ The write verbs (`PUT`, `MKCOL`, `DELETE`, `MOVE`, `COPY`, `LOCK`, `UNLOCK`, `PR
 
 For every other caller, and with write mode off, `/dav/` behaves exactly as a read-only mount: these methods are a 405 with `Allow: OPTIONS, GET, HEAD, PROPFIND` and `DAV: 1`.
 
-For a caller the door is open to, each write verb runs the guards of the raw `PUT` door, before it reads the body: signed in, the verb's operation held somewhere, the `Origin` the same as the host when sent, and `Sec-Fetch-Site` `same-origin` or `none` when sent (else 403 `write_disabled`). There is no `X-Serv-Write`, since WebDAV clients can't send it. `--cors` adds no headers under `/dav`, so a cross-origin page never gets a preflight approved.
+For a caller the door is open to, each write verb runs the guards of the raw `PUT` door, before it reads the body: signed in, the verb's operation grants held somewhere (see [MOVE and COPY](#move-and-copy)), the `Origin` the same as the host when sent, and `Sec-Fetch-Site` `same-origin` or `none` when sent (else 403 `write_disabled`). There is no `X-Serv-Write`, since WebDAV clients can't send it. `--cors` adds no headers under `/dav`, so a cross-origin page never gets a preflight approved.
 
 ### Methods
 
@@ -798,7 +799,7 @@ With the door open, serv looks at what the caller holds at the path as asked and
 | `PUT` | `upload` or `edit` |
 | `MKCOL` | `mkdir` |
 | `DELETE` | `delete` |
-| `MOVE` | `rename` |
+| `MOVE` | `rename` at the path or its parent, or `delete` there and `upload` anywhere |
 | `COPY` | `upload` or `mkdir` anywhere, since the destination can be anywhere |
 | `LOCK`, `UNLOCK`, `PROPPATCH` | any write operation |
 
@@ -826,7 +827,7 @@ With the door open, serv looks at what the caller holds at the path as asked and
 
 Both take a `Destination` header with an absolute URI or an absolute path under this server's `/dav` (and its path prefix). A full URI is compared with the request's host: the `Host` header, or the URI authority when there is none (HTTP/2), as is the `If` header's tagged resource. A missing or unreadable header is 400, another host or a path outside `/dav` is 502 `bad_gateway`. The destination's folder must exist (409, though a source that is missing is 404 first), a reserved or probe name is 403, and so is a destination that is the source. The `Overwrite` header is `T` (the default) or `F`, anything else is 400. With `F` an existing destination is 412 and nothing changes. With `T` the destination is replaced, which needs `delete` there: a file over a file is one atomic rename, anything else removes the destination first. Nothing is removed for a copy that can't happen, so a `COPY` whose source is missing or over `--max-upload`, or whose client has gone, leaves the destination as it was. A `MOVE` whose source is missing is 404 even when the destination's folder is missing too.
 
-**`MOVE`** is `fs/move` with a name of its own, so it renames, moves or both in one call (a case-only rename works). The [same permissions as `fs/move`](#folder-limits) apply, including the pinned-folder check. The request guard requires `rename` somewhere. `Depth` on a folder must be `infinity` or absent (else 400). It stays on one filesystem (400 across two). 201 when the destination is new, 204 when it replaced one. Locks on the source go with it, and so do those of a destination it replaced.
+**`MOVE`** is `fs/move` with a name of its own, so it renames, moves or both in one call (a case-only rename works). The [same permissions as `fs/move`](#folder-limits) apply, including the pinned-folder check. The request guard accepts `rename` in any rule, or both `delete` and `upload`, which can come from different rules. `Depth` on a folder must be `infinity` or absent (else 400). It stays on one filesystem (400 across two). 201 when the destination is new, 204 when it replaced one. Locks on the source go with it, and so do those of a destination it replaced.
 
 **`COPY`** copies a file or a folder tree, built only from the upload and `mkdir` code, so every file is written to a `.serv-upload-*.part` file and moved into place, and the destination's rules, `--upload-mode` and `--max-upload` apply per file. A source needs `read`, as asked and for real. `Depth: 0` on a folder copies the folder alone, `infinity` or absent copies the tree, and `1` is 400.
 

@@ -27,7 +27,7 @@ Each verb needs what its API twin needs:
 | `COPY` | `read` on the source, `upload` or `mkdir` at the destination |
 | `LOCK` | A write permission. A lock on a whole folder needs one in that folder itself |
 
-For `MOVE`, a rule boundary in either the requested paths or the real locations requires the cross-rule permissions at both locations. The request guard also requires `rename` somewhere.
+For `MOVE`, a rule boundary in either the requested paths or the real locations requires the cross-rule permissions at both locations. The request guard accepts `rename` in any rule, or both `delete` and `upload`, which can come from different rules.
 
 - **Text editors.** A user with only `edit` can save text files.
 - **Missing folders.** A `PUT` never creates missing folders, so clients make them first.
@@ -36,7 +36,7 @@ For `MOVE`, a rule boundary in either the requested paths or the real locations 
 
 ## Per-folder permissions
 
-`OPTIONS` tells each user which verbs work where, so a user who may write only in `drop` gets a read-only mount at `/dav/` and a read-write one at `/dav/drop/`. Mount that folder's URL. Rules are set as in [Logins and permissions](auth.md#rules-in-the-config-file).
+`OPTIONS` tells each user which verbs work where, so a user who may write only in `drop` gets a read-only mount at `/dav/` and a read-write one at `/dav/drop/`. Mount that folder's URL. With the write door open, `OPTIONS` lists `MOVE` when the caller holds `rename` at the path or its parent, or holds `delete` there and `upload` in any rule. Rules are set as in [Logins and permissions](auth.md#rules-in-the-config-file).
 
 ## Locks and copies
 

@@ -30,7 +30,7 @@ use tokio::io::AsyncWriteExt;
 
 use super::authz::{self, Asker};
 use super::search::{raw_params, raw_path};
-use crate::access::{Caller, Op};
+use crate::access::{Caller, Op, Ops};
 use crate::layers::{host_is_literal, request_host};
 use crate::safe_path;
 use crate::state::AppState;
@@ -559,7 +559,7 @@ pub(crate) enum Door {
 /// 2. The caller holds this route's `op` in some rule: else 401 for a caller who isn't signed in
 ///    when a user is defined (signing in could help), else 403 `forbidden`, naming the operation
 ///    and the flag that would allow it. Needs no path yet, so an upload is refused before its
-///    body is read.
+///    body is read. Moves use [`guard_move`] for this step.
 /// 3. The `X-Serv-Write: 1` header.
 /// 4. A same-origin `Origin` when one is sent.
 /// 5. For a request that isn't signed in, a literal IP or `localhost` host (DNS rebinding).
@@ -586,6 +586,32 @@ pub(crate) fn guard(
     headers: &HeaderMap,
     uri: &Uri,
 ) -> Result<(), Response> {
+    guard_with_ops(s, asker, op, door, headers, uri, |ops| ops.contains(op))
+}
+
+/// The move guard accepts rename anywhere, or both delete and upload anywhere.
+/// The move itself checks the grants at the source and destination.
+pub(crate) fn guard_move(
+    s: &AppState,
+    asker: &Asker,
+    door: Door,
+    headers: &HeaderMap,
+    uri: &Uri,
+) -> Result<(), Response> {
+    guard_with_ops(s, asker, Op::Rename, door, headers, uri, |ops| {
+        ops.contains(Op::Rename) || (ops.contains(Op::Delete) && ops.contains(Op::Upload))
+    })
+}
+
+fn guard_with_ops(
+    s: &AppState,
+    asker: &Asker,
+    op: Op,
+    door: Door,
+    headers: &HeaderMap,
+    uri: &Uri,
+    permits: impl FnOnce(Ops) -> bool,
+) -> Result<(), Response> {
     let deny = |msg: &str| Err(super::error(StatusCode::FORBIDDEN, "write_disabled", msg));
     if !s.access.any_write() {
         return deny("write mode is off; start serv with --write or an --allow-* flag");
@@ -597,7 +623,7 @@ pub(crate) fn guard(
             format!("{op} needs a signed-in user; start serv with --auth"),
         ));
     }
-    if !s.access.ops_anywhere(&asker.caller).contains(op) {
+    if !permits(s.access.ops_anywhere(&asker.caller)) {
         return Err(authz::refuse(
             s,
             asker,
@@ -679,6 +705,11 @@ async fn guarded_json<T: DeserializeOwned>(
     req: Request,
 ) -> Result<T, Response> {
     guard(s, asker, op, Door::Api, req.headers(), req.uri())?;
+    read_json(req).await
+}
+
+/// Reads and parses a small JSON body after the request guard passes.
+async fn read_json<T: DeserializeOwned>(req: Request) -> Result<T, Response> {
     let bytes = axum::body::to_bytes(req.into_body(), MAX_JSON_BODY)
         .await
         .map_err(|_| bad_request("unreadable or oversized body"))?;

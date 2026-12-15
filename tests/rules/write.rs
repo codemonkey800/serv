@@ -429,8 +429,6 @@ async fn move_between_rules_uses_source_and_destination_permissions() {
     let srv = spawn_with(
         &["from/folder", "from/sub", "to"],
         vec![
-            // The entry point still requires rename somewhere.
-            rule("/", &[("alice", "rename")]),
             rule(
                 "/from",
                 &[("alice", "read"), ("alice", "delete"), ("bob", "rename")],
@@ -533,4 +531,38 @@ async fn move_between_rules_uses_the_real_destination_rule() {
     assert_eq!(r.status(), StatusCode::OK);
     assert!(!srv.path("file.txt").exists());
     assert_eq!(std::fs::read(srv.path("to/file.txt")).unwrap(), b"file");
+}
+
+#[tokio::test]
+async fn move_between_rules_still_requires_read_and_write_grants() {
+    let srv = spawn_with(
+        &["from", "to"],
+        vec![
+            rule("/from", &[("alice", "delete"), ("bob", "read")]),
+            rule("/to", &[("alice", "upload")]),
+        ],
+        |_| {},
+    )
+    .await;
+    srv.write("from/file.txt", b"file");
+
+    for (who, message) in [
+        (ALICE, "read is not allowed in /from/"),
+        (
+            BOB,
+            "rename is not allowed; start serv with --allow-rename or --write",
+        ),
+    ] {
+        let r = post(
+            &srv,
+            "move",
+            json!({"path": "/from/file.txt", "dest": "/to"}),
+            Some(who),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        assert_eq!(error_of(r).await, ("forbidden".into(), message.into()));
+        assert!(srv.path("from/file.txt").is_file());
+        assert!(!srv.path("to/file.txt").exists());
+    }
 }

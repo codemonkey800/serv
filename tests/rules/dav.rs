@@ -168,8 +168,6 @@ async fn move_between_rules_checks_permissions_when_renaming_too() {
     let srv = spawn_with(
         &["from", "to"],
         vec![
-            // The entry point still requires rename somewhere.
-            super::rule("/", &[("alice", "rename")]),
             super::rule(
                 "/from",
                 &[("alice", "read"), ("alice", "delete"), ("bob", "rename")],
@@ -202,4 +200,35 @@ async fn move_between_rules_checks_permissions_when_renaming_too() {
         assert_eq!(srv.path("to/renamed.txt").exists(), who == ALICE);
     }
     assert_eq!(std::fs::read(srv.path("to/renamed.txt")).unwrap(), b"file");
+}
+
+#[tokio::test]
+async fn move_between_rules_still_requires_read_at_the_source() {
+    let srv = spawn_with(
+        &["from", "to"],
+        vec![
+            super::rule("/from", &[("alice", "delete")]),
+            super::rule("/to", &[("alice", "upload")]),
+        ],
+        |c| c.webdav = true,
+    )
+    .await;
+    srv.write("from/file.txt", b"file");
+
+    let r = request_as(
+        &srv,
+        Method::from_bytes(b"MOVE").unwrap(),
+        "/dav/from/file.txt",
+        Some(ALICE),
+    )
+    .header("Destination", "/dav/to/file.txt")
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    let error: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(error["error"], "forbidden");
+    assert_eq!(error["message"], "read is not allowed in /from/");
+    assert!(srv.path("from/file.txt").is_file());
+    assert!(!srv.path("to/file.txt").exists());
 }

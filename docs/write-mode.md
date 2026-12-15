@@ -41,8 +41,10 @@ The browser hides the actions that aren't allowed, and the server refuses them w
 | Replace an existing file with an upload | `--allow-upload` and `--allow-delete` |
 | Keep both files when a name is taken | `--allow-upload` |
 | Rename or move within one rule | `--allow-rename` at both ends |
-| Move across rules | `read` and `delete` at the source, `upload` at the destination, and `mkdir` there for a folder. The request guard also requires `rename` somewhere. |
+| Move across rules | `read` and `delete` at the source, `upload` at the destination, and `mkdir` there for a folder. |
 | Edit a text file, or make a new one | `--allow-edit` |
+
+The move request guard accepts `rename` in any rule, or both `delete` and `upload`, which can come from different rules.
 
 Every [safety check](#safety-checks) applies to each switch. To give each user different rights, see [Logins and permissions](auth.md#permissions).
 

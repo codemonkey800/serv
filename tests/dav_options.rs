@@ -242,3 +242,23 @@ async fn it_works_under_a_path_prefix() {
     let (dav, _) = options(&srv, "bob", "/files/dav/drop/").await;
     assert_eq!(dav, "1, 2");
 }
+
+#[tokio::test]
+async fn move_is_listed_with_local_delete_and_upload_elsewhere() {
+    let srv = rules_server(|c| {
+        c.file_access.retain(|r| r.path != "/del");
+        c.file_access.push(FileRule::new(
+            "/del",
+            &[("anyone", "read"), ("bob", "delete"), ("dave", "delete")],
+        ));
+    })
+    .await;
+    for (user, listed) in [("bob", true), ("dave", false)] {
+        let (_, allow) = options(&srv, user, "/dav/del/file.txt").await;
+        assert_eq!(
+            allow.split(", ").any(|verb| verb == "MOVE"),
+            listed,
+            "{user}: {allow}"
+        );
+    }
+}
