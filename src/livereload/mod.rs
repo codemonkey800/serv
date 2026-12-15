@@ -4,14 +4,14 @@
 //! When the root is one file, the watcher is on its parent folder instead (non-recursive, so
 //! an atomic save that renames over the file is still seen) and events for anything but the
 //! file itself are dropped.
-//! Each quiet batch is published as one [`Batch`] holding every changed path. Each subscriber
-//! turns it into a [`Change`] with [`change_for`], keeping only the paths it may read: `css`
-//! when every path left is a `.css`, else `reload`. Upload temp files (`.serv-upload-*.part`)
-//! and paths with a name the [`NameFilter`] excludes are ignored.
+//! Each batch is published after a quiet period or a maximum wait. Each subscriber keeps only
+//! the paths it may read and receives a `css` event for CSS-only changes, or a full `reload`
+//! when any path is non-CSS or the batch overflowed. Upload temp files (`.serv-upload-*.part`)
+//! and paths with a name the [`NameFilter`] excludes are filtered before batching.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use notify::event::ModifyKind;
@@ -25,6 +25,12 @@ use crate::state::AppState;
 
 /// How long the watcher waits for quiet before publishing a batch.
 pub const DEBOUNCE: Duration = Duration::from_millis(100);
+
+/// Maximum time to collect a batch after its first eligible path.
+const MAX_BATCH_WAIT: Duration = Duration::from_secs(1);
+
+/// Maximum number of eligible paths retained for one batch.
+const MAX_BATCH_PATHS: usize = 10_000;
 
 /// The tag inserted into served HTML. The script URL carries the path prefix, and the script
 /// finds its event stream from that URL.
@@ -44,10 +50,10 @@ pub struct Change {
     pub path: String,
 }
 
-/// One published batch: every changed path that survived [`classify_paths`], root-relative with
-/// `/` separators and no leading slash. Each subscriber narrows it with [`change_for`].
+/// One published batch of changed paths, root-relative with `/` separators and no leading slash.
+/// An overflowed batch retains up to [`MAX_BATCH_PATHS`] paths for subscriber access checks.
 ///
-/// The watcher follows links, so an event can arrive under a link (`pub/link/name`) for a
+/// When the watcher follows links, an event can arrive under a link (`pub/link/name`) for a
 /// change in the folder it points at (`private/name`). `reals` holds each path's real location,
 /// in the same order: `None` when it is outside the root. A subscriber needs to be able to
 /// read a path both as given and at its real location.
@@ -55,6 +61,7 @@ pub struct Change {
 pub struct Batch {
     pub paths: Arc<[String]>,
     pub reals: Arc<[Option<String>]>,
+    overflowed: bool,
 }
 
 impl Batch {
@@ -66,6 +73,15 @@ impl Batch {
             .filter(|(p, real)| allow(p) && real.as_deref().is_none_or(&allow))
             .map(|(p, _)| p.clone())
             .collect()
+    }
+
+    /// The event for paths this subscriber can read, with a full reload on overflow.
+    pub fn change_for(&self, readable_paths: &[String]) -> Option<Change> {
+        let mut change = change_for(readable_paths, |_| true)?;
+        if self.overflowed {
+            change.event = "reload";
+        }
+        Some(change)
     }
 }
 
@@ -95,7 +111,13 @@ impl Reload {
         }
         let (tx, _) = broadcast::channel(64);
         let root = std::fs::canonicalize(&config.root).unwrap_or_else(|_| config.root.clone());
-        let watcher = match start_watcher(&root, &config.root, names, tx.clone()) {
+        let watcher = match start_watcher(
+            &root,
+            &config.root,
+            config.follow_external_symlinks,
+            names,
+            tx.clone(),
+        ) {
             Ok(w) => Some(w),
             Err(e) => {
                 tracing::warn!("live reload: cannot watch {}: {e}", root.display());
@@ -123,6 +145,7 @@ impl Reload {
 fn start_watcher(
     canon: &Path,
     given: &Path,
+    follow_external_symlinks: bool,
     names: Arc<NameFilter>,
     tx: broadcast::Sender<Batch>,
 ) -> notify::Result<RecommendedWatcher> {
@@ -131,7 +154,7 @@ fn start_watcher(
     // A file root is watched through its parent folder, so drop siblings here: they must not
     // reach the debounce loop, where each one would restart the quiet timer.
     let only_file = canon.is_file().then(|| roots.clone());
-    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+    let on_event = move |res: notify::Result<notify::Event>| {
         let Ok(ev) = res else { return };
         if matches!(ev.kind, EventKind::Access(_)) {
             return;
@@ -145,7 +168,9 @@ fn start_watcher(
             }
             let _ = raw_tx.send(p);
         }
-    })?;
+    };
+    let config = notify::Config::default().with_follow_symlinks(follow_external_symlinks);
+    let mut watcher = RecommendedWatcher::new(on_event, config)?;
     match canon.parent().filter(|_| canon.is_file()) {
         Some(parent) => watcher.watch(parent, RecursiveMode::NonRecursive)?,
         None => watcher.watch(canon, RecursiveMode::Recursive)?,
@@ -172,8 +197,8 @@ fn is_one_of(p: &Path, files: &[PathBuf]) -> bool {
     files.iter().any(|f| f == p)
 }
 
-/// Collects paths until [`DEBOUNCE`] passes with nothing new, then publishes one change.
-/// Ends when the watcher (the only sender) is dropped.
+/// Publishes after [`DEBOUNCE`] without eligible paths or after [`MAX_BATCH_WAIT`].
+/// Flushes pending changes when the watcher drops its sender.
 fn debounce_loop(
     rx: mpsc::Receiver<PathBuf>,
     roots: &[PathBuf],
@@ -181,41 +206,52 @@ fn debounce_loop(
     tx: &broadcast::Sender<Batch>,
 ) {
     while let Ok(first) = rx.recv() {
-        let mut batch = vec![first];
-        loop {
-            match rx.recv_timeout(DEBOUNCE) {
-                Ok(p) => batch.push(p),
-                Err(mpsc::RecvTimeoutError::Timeout) => break,
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    publish(&batch, roots, names, tx);
-                    return;
-                }
+        let Some(rel) = eligible_relative(&first, roots, names) else {
+            continue;
+        };
+        let mut batch = vec![(rel, first)];
+        let mut overflowed = false;
+        let start = Instant::now();
+        let deadline = start + MAX_BATCH_WAIT;
+        let mut quiet_until = start + DEBOUNCE;
+        while let Some(wait) = deadline
+            .min(quiet_until)
+            .checked_duration_since(Instant::now())
+        {
+            let Ok(path) = rx.recv_timeout(wait) else {
+                break;
+            };
+            let Some(rel) = eligible_relative(&path, roots, names) else {
+                continue;
+            };
+            quiet_until = Instant::now() + DEBOUNCE;
+            if batch.len() < MAX_BATCH_PATHS {
+                batch.push((rel, path));
+            } else {
+                overflowed = true;
             }
         }
-        publish(&batch, roots, names, tx);
+        publish(batch, roots, overflowed, tx);
     }
 }
 
 /// Sends the batch's paths to every subscriber. No subscribers is fine.
 fn publish(
-    batch: &[PathBuf],
+    batch: Vec<(String, PathBuf)>,
     roots: &[PathBuf],
-    names: &NameFilter,
+    overflowed: bool,
     tx: &broadcast::Sender<Batch>,
 ) {
-    let entries = classify_entries(batch, roots, names);
-    if !entries.is_empty() {
-        let canon = roots.first().map(PathBuf::as_path);
-        let reals = entries
-            .iter()
-            .map(|(_, abs)| canon.and_then(|c| real_rel(abs, c)))
-            .collect::<Vec<_>>();
-        let paths = entries.into_iter().map(|(rel, _)| rel).collect::<Vec<_>>();
-        let _ = tx.send(Batch {
-            paths: paths.into(),
-            reals: reals.into(),
-        });
-    }
+    let canon = roots.first().map(PathBuf::as_path);
+    let (paths, reals): (Vec<_>, Vec<_>) = batch
+        .into_iter()
+        .map(|(rel, abs)| (rel, canon.and_then(|c| real_rel(&abs, c))))
+        .unzip();
+    let _ = tx.send(Batch {
+        paths: paths.into(),
+        reals: reals.into(),
+        overflowed,
+    });
 }
 
 /// The real location of `abs` relative to the canonical root, with `/` separators. `abs` may
@@ -254,27 +290,18 @@ pub fn classify(batch: &[PathBuf], roots: &[PathBuf], names: &NameFilter) -> Opt
 /// served file is never filtered: the operator named it, and startup refuses a served name the
 /// filter excludes.
 pub fn classify_paths(batch: &[PathBuf], roots: &[PathBuf], names: &NameFilter) -> Vec<String> {
-    classify_entries(batch, roots, names)
-        .into_iter()
-        .map(|(rel, _)| rel)
+    batch
+        .iter()
+        .filter_map(|p| eligible_relative(p, roots, names))
         .collect()
 }
 
-/// [`classify_paths`], each kept path with the absolute one it came from.
-fn classify_entries<'a>(
-    batch: &'a [PathBuf],
-    roots: &[PathBuf],
-    names: &NameFilter,
-) -> Vec<(String, &'a Path)> {
-    batch
-        .iter()
-        .filter_map(|p| {
-            let rel = relative(p, roots)?;
-            let file_root = roots.iter().any(|r| r == p && r.is_file());
-            let hidden = !file_root && rel.split('/').any(|seg| names.excludes(seg));
-            (!ignored(&rel) && !hidden).then_some((rel, p.as_path()))
-        })
-        .collect()
+/// The path admitted to the batch, applying the same filters as [`classify_paths`].
+fn eligible_relative(path: &Path, roots: &[PathBuf], names: &NameFilter) -> Option<String> {
+    let rel = relative(path, roots)?;
+    let file_root = roots.iter().any(|r| r == path && r.is_file());
+    let hidden = !file_root && rel.split('/').any(|seg| names.excludes(seg));
+    (!ignored(&rel) && !hidden).then_some(rel)
 }
 
 /// The change one subscriber gets from a batch: only the paths `allow` accepts count. `None`
@@ -354,6 +381,80 @@ fn rfind_ci(hay: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debounce_overflow_sends_one_full_reload() {
+        let roots = [PathBuf::from("root")];
+        let names = NameFilter::default();
+        let (raw_tx, raw_rx) = mpsc::channel();
+        let (tx, mut rx) = broadcast::channel(2);
+        for i in 0..10_001 {
+            raw_tx.send(roots[0].join(format!("{i}.css"))).unwrap();
+        }
+        drop(raw_tx);
+
+        debounce_loop(raw_rx, &roots, &names, &tx);
+
+        let batch = rx.try_recv().unwrap();
+        assert!(batch.paths.len() <= 10_000);
+        assert_eq!(batch.change_for(&batch.paths).unwrap().event, "reload");
+        assert!(batch.change_for(&batch.readable(|_| false)).is_none());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn ignored_paths_do_not_count_toward_the_batch_cap() {
+        let roots = [PathBuf::from("root")];
+        let names = NameFilter::new(false, &["hidden".parse().unwrap()]).unwrap();
+        let (raw_tx, raw_rx) = mpsc::channel();
+        let (tx, mut rx) = broadcast::channel(2);
+        for i in 0..MAX_BATCH_PATHS {
+            raw_tx.send(roots[0].join(format!("{i}.css"))).unwrap();
+        }
+        for path in [".serv-upload-1.part", "hidden/page.html", ".dot/page.html"] {
+            raw_tx.send(roots[0].join(path)).unwrap();
+        }
+        drop(raw_tx);
+
+        debounce_loop(raw_rx, &roots, &names, &tx);
+
+        let batch = rx.try_recv().unwrap();
+        assert_eq!(batch.paths.len(), MAX_BATCH_PATHS);
+        assert_eq!(batch.change_for(&batch.paths).unwrap().event, "css");
+    }
+
+    #[tokio::test]
+    async fn debounce_flushes_during_continuous_activity() {
+        let roots = [PathBuf::from("root")];
+        let (raw_tx, raw_rx) = mpsc::channel();
+        let (tx, mut rx) = broadcast::channel(2);
+        let path = roots[0].join("site.css");
+        raw_tx.send(path.clone()).unwrap();
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let producer = std::thread::spawn(move || {
+            while stop_rx
+                .recv_timeout(Duration::from_millis(20))
+                .is_err_and(|e| e == mpsc::RecvTimeoutError::Timeout)
+            {
+                if raw_tx.send(path.clone()).is_err() {
+                    break;
+                }
+            }
+        });
+        let worker = std::thread::spawn(move || {
+            debounce_loop(raw_rx, &roots, &NameFilter::default(), &tx);
+        });
+
+        let result = tokio::time::timeout(Duration::from_millis(1500), rx.recv()).await;
+        drop(stop_tx);
+        producer.join().unwrap();
+        worker.join().unwrap();
+        let batch = result.expect("flush while writes continue").unwrap();
+        assert_eq!(change_for(&batch.paths, |_| true).unwrap().event, "css");
+    }
 
     #[test]
     fn css_detection_handles_multibyte_names() {

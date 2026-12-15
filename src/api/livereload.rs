@@ -11,7 +11,6 @@ use futures_util::stream;
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::access::Caller;
-use crate::livereload::change_for;
 use crate::state::AppState;
 
 /// The client script: EventSource reconnects on its own. The event stream URL is resolved
@@ -40,8 +39,8 @@ fn disabled() -> Response {
 }
 
 /// The event stream. Each subscriber gets only the changes under folders its caller can read,
-/// so a private file's name never reaches someone who can't read it. The watcher follows links,
-/// so a path must be readable as given and at its real location (see [`crate::livereload::Batch`]).
+/// so a private file's name never reaches someone who can't read it. A path must be readable
+/// as given and at its real location (see [`crate::livereload::Batch`]).
 pub async fn events(State(s): State<AppState>, req: Request) -> Response {
     let Some(rx) = s.reload.subscribe() else {
         return disabled();
@@ -60,9 +59,9 @@ pub async fn events(State(s): State<AppState>, req: Request) -> Response {
                     let change = match &filter {
                         Some(f) => {
                             let kept = batch.readable(|p| f.allows(&format!("/{p}")));
-                            change_for(&kept, |_| true)
+                            batch.change_for(&kept)
                         }
-                        None => change_for(&batch.paths, |_| true),
+                        None => batch.change_for(&batch.paths),
                     };
                     let Some(c) = change else { continue };
                     let ev = Event::default().event(c.event).data(c.path);
