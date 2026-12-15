@@ -688,6 +688,7 @@ fn content_disposition(disposition: &str, name: &str) -> String {
 /// lookup behind both [`pick_sibling`] and [`sibling_etags`].
 fn sibling_file(
     root: &Root,
+    names: &crate::names::NameFilter,
     access: &Access,
     caller: &Caller,
     follow: bool,
@@ -699,7 +700,7 @@ fn sibling_file(
     p.push(ext);
     let canon = std::fs::canonicalize(PathBuf::from(p)).ok()?;
     match root.rel_of(&canon) {
-        Some(real) if !access.can(caller, real, Op::Read) => return None,
+        Some(real) if names.hides_real(real) || !access.can(caller, real, Op::Read) => return None,
         Some(_) => {}
         None if !follow => return None,
         None => {}
@@ -713,6 +714,7 @@ fn sibling_file(
 /// these next to the file's own tag, because `GET` sends a sibling's tag when it serves one.
 pub fn sibling_etags(
     root: &Root,
+    names: &crate::names::NameFilter,
     access: &Access,
     caller: &Caller,
     follow: bool,
@@ -720,7 +722,7 @@ pub fn sibling_etags(
     exts: &[&str],
 ) -> Vec<String> {
     exts.iter()
-        .filter_map(|ext| sibling_file(root, access, caller, follow, base, ext))
+        .filter_map(|ext| sibling_file(root, names, access, caller, follow, base, ext))
         .map(|(_, meta)| etag(meta.len(), meta.modified().unwrap_or(UNIX_EPOCH)))
         .collect()
 }
@@ -749,13 +751,14 @@ async fn pick_sibling(
         return None;
     }
     let base = file.fs_path.clone();
+    let names = s.names.clone();
     let root = s.root.clone();
     let access = s.access.clone();
     let caller = caller.clone();
     let follow = s.config.follow_external_symlinks;
     tokio::task::spawn_blocking(move || {
         wanted.into_iter().find_map(|(enc, ext)| {
-            let (path, meta) = sibling_file(&root, &access, &caller, follow, &base, ext)?;
+            let (path, meta) = sibling_file(&root, &names, &access, &caller, follow, &base, ext)?;
             Some(Variant {
                 path,
                 meta,

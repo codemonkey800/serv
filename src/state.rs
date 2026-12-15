@@ -17,7 +17,7 @@ use crate::layers::log::AccessLog;
 use crate::livereload::Reload;
 use crate::media::Media;
 use crate::names::NameFilter;
-use crate::safe_path::{ResolveOpts, Root};
+use crate::safe_path::{self, ResolveOpts, Root};
 use crate::search::Search;
 use crate::thumbs::Thumbs;
 use crate::write::{Partials, TargetLocks};
@@ -30,7 +30,7 @@ pub struct AppState {
     pub config: Arc<Config>,
     /// The canonical root: the served folder, or the one served file.
     pub root: Arc<Root>,
-    /// Dotfiles and `--hide` names: never listed, never served.
+    /// Names and reserved paths that are never listed or served.
     pub names: Arc<NameFilter>,
     /// The `--header` values, added to every response.
     pub headers: Arc<ResponseHeaders>,
@@ -61,12 +61,33 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(config: Config, local_addr: impl Into<Option<SocketAddr>>) -> Result<AppState> {
+    pub fn new(mut config: Config, local_addr: impl Into<Option<SocketAddr>>) -> Result<AppState> {
         let root = Root::new(&config.root)
             .with_context(|| format!("cannot open {}", config.root.display()))?;
         let users = Arc::new(config.users()?);
         let access = Arc::new(config.access()?);
-        let names = Arc::new(config.names()?);
+        let mut names = config.names()?;
+        if root.file.is_none()
+            && let Ok(cache) = std::path::absolute(&config.cache_dir)
+            && let Ok(real) = safe_path::real_of_new(&root, &cache)
+        {
+            // Keep using the location we protect even when the configured path was a symlink.
+            config.cache_dir = root.canon.join(&real);
+            names.hide_cache(real);
+        }
+        let thumbs = Arc::new(Thumbs::new(&config));
+        // The thumbnail subdirectory can itself be a symlink into the served tree.
+        if root.file.is_none()
+            && let Ok(cache) = std::path::absolute(thumbs.dir())
+            && let Ok(real) = safe_path::real_of_new(&root, &cache)
+            && !names.hides_real(&real)
+        {
+            names.hide_cache(real);
+        }
+        if names.has_hidden_cache() {
+            tracing::info!("thumbnail cache is inside the served folder and is hidden");
+        }
+        let names = Arc::new(names);
         let headers = Arc::new(config.headers()?);
         let log = AccessLog::new(&config)?.map(Arc::new);
         Ok(AppState {
@@ -80,7 +101,7 @@ impl AppState {
             ffmpeg: which::which("ffmpeg").ok(),
             ffprobe: which::which("ffprobe").ok(),
             media: Media::default(),
-            thumbs: Arc::new(Thumbs::new(&config)),
+            thumbs,
             search: Arc::new(Search::new(&config, names.clone())),
             zip: Arc::new(ZipCache::new(&config)),
             archive_streams: Arc::new(Semaphore::new(MAX_STREAMS)),

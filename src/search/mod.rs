@@ -97,9 +97,14 @@ pub fn build_index(root: &Path, opts: IndexOpts) -> Index {
     // `.hidden()` also skips files with the Windows hidden attribute, so it stays alongside
     // the predicate.
     let names = opts.names.clone();
+    let canon_root = root.to_path_buf();
     walk.standard_filters(false)
         .hidden(!opts.names.dotfiles())
-        .filter_entry(move |e| e.depth() == 0 || !names.excludes(&e.file_name().to_string_lossy()))
+        .filter_entry(move |e| {
+            e.depth() == 0
+                || (!names.excludes(&e.file_name().to_string_lossy())
+                    && !names.hides_path(&canon_root, e.path()))
+        })
         .follow_links(false)
         .sort_by_file_name(|a, b| a.cmp(b));
     let mut index = Index::default();
@@ -116,7 +121,9 @@ pub fn build_index(root: &Path, opts: IndexOpts) -> Index {
             let Ok(canon) = std::fs::canonicalize(entry.path()) else {
                 continue;
             };
-            if !canon.starts_with(root) && !opts.follow_external_symlinks {
+            if opts.names.hides_path(root, &canon)
+                || (!canon.starts_with(root) && !opts.follow_external_symlinks)
+            {
                 continue;
             }
             let is_dir = match std::fs::metadata(&canon) {
@@ -585,7 +592,8 @@ pub fn dir_size(
             if e.depth() == 0 {
                 return true;
             }
-            if names.excludes(&e.file_name().to_string_lossy()) {
+            if names.excludes(&e.file_name().to_string_lossy()) || names.hides_path(root, e.path())
+            {
                 return false;
             }
             if filter.uniform() == Some(true) || !e.file_type().is_dir() {

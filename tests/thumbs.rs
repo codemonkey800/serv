@@ -453,3 +453,195 @@ async fn oversized_png_header_returns_no_thumbnail() {
     .expect("oversized PNG is refused promptly");
     assert!(cached(s.cache.path()).is_empty());
 }
+
+async fn in_root_cache() -> TestServer {
+    let s = spawn(|c| {
+        c.cache_dir = c.root.join("private-cache");
+        c.webdav = true;
+        c.write = true;
+    })
+    .await;
+    s.write("visible.png", &encoded(&rgb(50, 50), ImageFormat::Png));
+    fetch(&s, "/visible.png", 128).await;
+    s
+}
+
+#[tokio::test]
+async fn in_root_cache_file_is_404() {
+    let s = in_root_cache().await;
+    let files = cached(&s.path("private-cache"));
+    assert_eq!(files.len(), 1);
+    let name = files[0].file_name().unwrap().to_str().unwrap();
+    let res = s.get(&format!("/private-cache/thumbs/{name}")).await;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn in_root_cache_is_omitted_from_listing() {
+    let s = in_root_cache().await;
+    let res = s.get("/__serv/api/list?hidden=1").await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: serde_json::Value = res.json().await.unwrap();
+    let entries = body["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0]["name"], "visible.png");
+}
+
+#[tokio::test]
+async fn in_root_cache_is_omitted_from_search() {
+    let s = in_root_cache().await;
+    for _ in 0..100 {
+        let res = s.get("/__serv/api/search?q=private-cache").await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: serde_json::Value = res.json().await.unwrap();
+        if body["indexing"] != true {
+            assert!(body["results"].as_array().unwrap().is_empty(), "{body}");
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("index never finished building");
+}
+
+#[tokio::test]
+async fn in_root_cache_is_omitted_from_folder_zip() {
+    let s = in_root_cache().await;
+    let res = s.get("/__serv/download?path=/&format=zip").await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let bytes = res.bytes().await.unwrap();
+    let zip = zip::ZipArchive::new(Cursor::new(bytes.to_vec())).unwrap();
+    let names: Vec<_> = zip.file_names().map(|n| n.unwrap().into_owned()).collect();
+    assert!(
+        names.iter().any(|n| n.ends_with("visible.png")),
+        "{names:?}"
+    );
+    assert!(
+        names.iter().all(|n| !n.contains("private-cache")),
+        "{names:?}"
+    );
+}
+
+#[tokio::test]
+async fn in_root_cache_is_omitted_from_propfind() {
+    let s = in_root_cache().await;
+    let res = s
+        .client
+        .request(
+            reqwest::Method::from_bytes(b"PROPFIND").unwrap(),
+            s.at("/dav/"),
+        )
+        .header("Depth", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::MULTI_STATUS);
+    let body = res.text().await.unwrap();
+    assert!(body.contains("visible.png"), "{body}");
+    assert!(!body.contains("private-cache"), "{body}");
+}
+
+#[tokio::test]
+async fn in_root_cache_refuses_uploads() {
+    let s = in_root_cache().await;
+    let res = s
+        .client
+        .put(s.at("/__serv/api/fs/upload?path=/&name=private-cache/file.txt"))
+        .header("X-Serv-Write", "1")
+        .body("file contents")
+        .send()
+        .await
+        .unwrap();
+    assert!(matches!(
+        res.status(),
+        StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+    ));
+    assert!(!s.path("private-cache/file.txt").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn in_root_cache_and_its_alias_are_hidden_at_the_real_location() {
+    let s = spawn(|c| {
+        let real = c.root.join("private-cache");
+        std::fs::create_dir(&real).unwrap();
+        c.cache_dir = c.root.join("cache-alias");
+        std::os::unix::fs::symlink(&real, &c.cache_dir).unwrap();
+    })
+    .await;
+    s.write("visible.png", &encoded(&rgb(50, 50), ImageFormat::Png));
+    fetch(&s, "/visible.png", 128).await;
+    let files = cached(&s.path("private-cache"));
+    assert_eq!(files.len(), 1);
+    let name = files[0].file_name().unwrap().to_str().unwrap();
+    for dir in ["private-cache", "cache-alias"] {
+        let res = s.get(&format!("/{dir}/thumbs/{name}")).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "{dir}");
+    }
+    let body: serde_json::Value = s.get("/__serv/api/list").await.json().await.unwrap();
+    let entries = body["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0]["name"], "visible.png");
+}
+
+#[tokio::test]
+async fn in_root_cache_and_its_parent_cannot_be_moved_or_deleted() {
+    let s = spawn(|c| {
+        c.cache_dir = c.root.join("parent/private-cache");
+        c.webdav = true;
+        c.write = true;
+    })
+    .await;
+    s.write("visible.png", &encoded(&rgb(50, 50), ImageFormat::Png));
+    fetch(&s, "/visible.png", 128).await;
+    s.mkdir("destination");
+
+    for path in ["/parent/private-cache", "/parent"] {
+        for (verb, body) in [
+            (
+                "delete",
+                serde_json::json!({"path": path, "recursive": true}),
+            ),
+            (
+                "rename",
+                serde_json::json!({"path": path, "newName": "renamed"}),
+            ),
+            (
+                "move",
+                serde_json::json!({"path": path, "dest": "/destination"}),
+            ),
+        ] {
+            let res = s
+                .client
+                .post(s.at(&format!("/__serv/api/fs/{verb}")))
+                .header("X-Serv-Write", "1")
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert!(
+                matches!(res.status(), StatusCode::FORBIDDEN | StatusCode::NOT_FOUND),
+                "{verb} {path}: {}",
+                res.status()
+            );
+        }
+    }
+    assert_eq!(cached(&s.path("parent/private-cache")).len(), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn in_root_cache_is_hidden_when_only_the_thumbnail_dir_resolves_inside() {
+    let s = spawn(|c| {
+        let target = c.root.join("private-cache");
+        std::fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, c.cache_dir.join("thumbs")).unwrap();
+    })
+    .await;
+    s.write("visible.png", &encoded(&rgb(50, 50), ImageFormat::Png));
+    fetch(&s, "/visible.png", 128).await;
+    let files = cached(s.cache.path());
+    assert_eq!(files.len(), 1);
+    let name = files[0].file_name().unwrap().to_str().unwrap();
+    let res = s.get(&format!("/private-cache/{name}")).await;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+}

@@ -47,6 +47,17 @@ pub(crate) const HOP_BY_HOP: [&str; 8] = [
 ];
 
 pub async fn not_found(s: &AppState, req: Request) -> Response {
+    if s.names.has_hidden_cache() {
+        let root = s.root.clone();
+        let names = s.names.clone();
+        let path = req.uri().path().to_owned();
+        if tokio::task::spawn_blocking(move || safe_path::cache_request(&root, &names, &path))
+            .await
+            .unwrap_or(false)
+        {
+            return builtin_not_found(s, &req);
+        }
+    }
     let asker = Asker::of(&req);
     if let Some(spa) = &s.config.spa
         && wants_spa(&req)

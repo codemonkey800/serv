@@ -382,6 +382,8 @@ async fn look(s: &AppState, rest: &str, target: Option<(String, String)>) -> Pla
                 // A hidden name is as good as missing: the create then refuses it.
                 dir.is_dir()
                     && !opts.names.excludes(n)
+                    && safe_path::check_cache_target(&root, &opts.names, &dir.fs_path.join(n))
+                        .is_ok()
                     && safe_path::resolve_new(&root, parent, n)
                         .is_ok_and(|p| std::fs::symlink_metadata(p).is_ok())
             }

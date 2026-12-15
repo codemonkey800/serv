@@ -161,6 +161,7 @@ impl Ctx {
         let mut cur = Current::at(target)?;
         cur.alt_etags = crate::files::sibling_etags(
             &self.root,
+            &self.names,
             &self.access,
             &self.caller,
             self.follow_external,
@@ -232,6 +233,15 @@ impl Ctx {
         }
         let asked = src.asked_parent.join(&src.name);
         let real = src.real_parent.join(&src.name);
+        if self.names.has_hidden_cache()
+            && (self.names.contains_cache(&real)
+                || safe_path::real_of_new(&self.root, &src.path)
+                    .is_ok_and(|real| self.names.contains_cache(&real)))
+        {
+            return Err(WriteError::Forbidden(
+                "this folder holds the thumbnail cache",
+            ));
+        }
         if self.access.has_rule_within(&asked)
             || self.access.has_rule_within(&real)
             || is_rule_folder_or_ancestor(&self.root, &self.access, &src.path)
@@ -324,7 +334,10 @@ impl Ctx {
             None
         };
         let meta = match &canon {
-            Some(c) if self.follow_external || c.starts_with(&self.root.canon) => {
+            Some(c)
+                if !self.names.hides_path(&self.root.canon, c)
+                    && (self.follow_external || c.starts_with(&self.root.canon)) =>
+            {
                 fs::metadata(path).unwrap_or(lmeta)
             }
             _ => lmeta,
@@ -397,6 +410,7 @@ fn locate(ctx: &Ctx, op: Op, url_path: &str) -> WriteResult<Existing> {
         return Err(WriteError::Path(PathError::NotFound));
     }
     let path = parent.fs_path.join(&name);
+    safe_path::check_cache_target(&ctx.root, &ctx.names, &path)?;
     let lmeta = fs::symlink_metadata(&path)?;
     Ok(Existing {
         parent,
@@ -419,6 +433,7 @@ pub fn mkdir(ctx: &Ctx, path: &str, name: &str) -> WriteResult<Entry> {
     let dir = ctx.folder(path, Op::Mkdir, &asked)?;
     ctx.check_real(Op::Mkdir, &asked, &ctx.real_of(&dir)?)?;
     let target = safe_path::resolve_new(&ctx.root, path, name)?;
+    safe_path::check_cache_target(&ctx.root, &ctx.names, &target)?;
     fs::create_dir(&target).map_err(|e| match e.kind() {
         io::ErrorKind::AlreadyExists => WriteError::Conflict("the name already exists"),
         _ => e.into(),
@@ -435,6 +450,7 @@ pub fn rename(ctx: &Ctx, path: &str, new_name: &str) -> WriteResult<Entry> {
     ctx.check_reserved(&src.asked_parent, new_name)?;
     ctx.check_pinned(&src)?;
     let dst = src.parent.fs_path.join(new_name);
+    safe_path::check_cache_target(&ctx.root, &ctx.names, &dst)?;
     match fs::symlink_metadata(&dst) {
         // A case-only rename on a case-insensitive filesystem sees the source itself.
         Ok(m)
@@ -797,6 +813,7 @@ fn prepare(
     let _mutation = MOVE_GATE.read().unwrap_or_else(PoisonError::into_inner);
     let dir = ctx.folder(path, op, &asked_dir)?;
     let target = safe_path::resolve_new(&ctx.root, path, rel_name)?;
+    safe_path::check_cache_target(&ctx.root, &ctx.names, &target)?;
     let Some(target_dir) = target.parent() else {
         return Err(WriteError::BadRequest("invalid name"));
     };
@@ -1101,6 +1118,7 @@ fn place_numbered(
     dir: &Path,
     name: &str,
     max: u32,
+    reserved: impl Fn(&Path) -> bool,
 ) -> WriteResult<String> {
     if place_no_replace(part, &dir.join(name))? {
         return Ok(name.to_string());
@@ -1108,6 +1126,9 @@ fn place_numbered(
     for n in 1..=max {
         let candidate = check_numbered_name(name, n)?;
         let target = dir.join(&candidate);
+        if reserved(&target) {
+            continue;
+        }
         // The original name is already locked. Numbering always lengthens the name, so
         // another placement can never acquire these locks in reverse order.
         if locks.with_lock(&target, || place_no_replace(part, &target))? {
@@ -1173,6 +1194,7 @@ pub fn finish_upload(ctx: &Ctx, up: &UploadTarget, part: fs::File) -> WriteResul
 }
 
 fn place_upload(ctx: &Ctx, up: &UploadTarget) -> WriteResult<Placed> {
+    safe_path::check_cache_target(&ctx.root, &ctx.names, &up.target)?;
     let current = if up.edit_target.is_some() || !up.preconditions.is_empty() {
         ctx.current(&up.target)
     } else {
@@ -1227,7 +1249,14 @@ fn place_upload(ctx: &Ctx, up: &UploadTarget) -> WriteResult<Placed> {
                 let Some(dir) = up.target.parent() else {
                     return Err(WriteError::BadRequest("invalid name"));
                 };
-                name = place_numbered(&ctx.target_locks, &up.part, dir, &up.file_name, MAX_COPIES)?;
+                name = place_numbered(
+                    &ctx.target_locks,
+                    &up.part,
+                    dir,
+                    &up.file_name,
+                    MAX_COPIES,
+                    |target| safe_path::check_cache_target(&ctx.root, &ctx.names, target).is_err(),
+                )?;
                 target = dir.join(&name);
             }
         }
@@ -1419,7 +1448,15 @@ mod tests {
         fs::write(dir.path().join("f.txt"), "0").unwrap();
         fs::write(dir.path().join("f (2).txt"), "2").unwrap();
         let part = part(dir.path(), "new");
-        let name = place_numbered(&TargetLocks::default(), &part, dir.path(), "f.txt", 2).unwrap();
+        let name = place_numbered(
+            &TargetLocks::default(),
+            &part,
+            dir.path(),
+            "f.txt",
+            2,
+            |_| false,
+        )
+        .unwrap();
         assert_eq!(name, "f (1).txt");
         assert_eq!(
             fs::read_to_string(dir.path().join("f (1).txt")).unwrap(),
@@ -1433,7 +1470,15 @@ mod tests {
     fn place_numbered_keeps_a_free_name() {
         let dir = tempfile::tempdir().unwrap();
         let part = part(dir.path(), "new");
-        let name = place_numbered(&TargetLocks::default(), &part, dir.path(), "f.txt", 2).unwrap();
+        let name = place_numbered(
+            &TargetLocks::default(),
+            &part,
+            dir.path(),
+            "f.txt",
+            2,
+            |_| false,
+        )
+        .unwrap();
         assert_eq!(name, "f.txt");
     }
 
@@ -1444,8 +1489,15 @@ mod tests {
             fs::write(dir.path().join(n), n).unwrap();
         }
         let part = part(dir.path(), "new");
-        let err =
-            place_numbered(&TargetLocks::default(), &part, dir.path(), "f.txt", 2).unwrap_err();
+        let err = place_numbered(
+            &TargetLocks::default(),
+            &part,
+            dir.path(),
+            "f.txt",
+            2,
+            |_| false,
+        )
+        .unwrap_err();
         assert!(matches!(
             err,
             WriteError::Conflict("too many copies of that name")
@@ -1458,7 +1510,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join("d")).unwrap();
         let part = part(dir.path(), "new");
-        let name = place_numbered(&TargetLocks::default(), &part, dir.path(), "d", 2).unwrap();
+        let name = place_numbered(&TargetLocks::default(), &part, dir.path(), "d", 2, |_| {
+            false
+        })
+        .unwrap();
         assert_eq!(name, "d (1)");
         assert!(dir.path().join("d").is_dir());
         assert_eq!(fs::read_to_string(dir.path().join("d (1)")).unwrap(), "new");
@@ -1470,7 +1525,10 @@ mod tests {
         let name = format!("{}.txt", "x".repeat(251));
         fs::write(dir.path().join(&name), "old").unwrap();
         let part = part(dir.path(), "new");
-        let err = place_numbered(&TargetLocks::default(), &part, dir.path(), &name, 2).unwrap_err();
+        let err = place_numbered(&TargetLocks::default(), &part, dir.path(), &name, 2, |_| {
+            false
+        })
+        .unwrap_err();
         assert!(matches!(
             err,
             WriteError::BadRequest("the numbered name is too long")

@@ -149,6 +149,7 @@ pub fn locate(
         Err(e) => return Err(e),
     }
     let target = safe_path::resolve_new(&ctx.root, path, rel_name)?;
+    safe_path::check_cache_target(&ctx.root, &ctx.names, &target)?;
     let Some(target_dir) = target.parent() else {
         return Err(WriteError::BadRequest("invalid name"));
     };

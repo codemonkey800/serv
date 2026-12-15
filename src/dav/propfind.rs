@@ -503,6 +503,7 @@ fn walk_dir(dir: fs::ReadDir, walk: &Walk, mut buf: String, tx: &mpsc::Sender<io
             &item.path(),
             ftype.is_symlink(),
             walk.follow_external,
+            &walk.names,
         ) else {
             continue;
         };

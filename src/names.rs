@@ -3,8 +3,11 @@
 //! Two rules feed one predicate: `--no-dotfiles` (names starting with `.`) and `--hide` (glob
 //! patterns matched against a single name, never a path). Every site that lists, walks or
 //! resolves names asks [`NameFilter::excludes`], so the two flags cannot drift apart.
+//! The thumbnail cache is reserved by its real root-relative path so unrelated entries with
+//! the same basename remain visible.
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
@@ -127,6 +130,7 @@ pub enum Excluded {
 pub struct NameFilter {
     dotfiles: bool,
     hide: GlobSet,
+    cache: Vec<PathBuf>,
 }
 
 // Not derived: a derived default has `dotfiles: false`, which would refuse every dotfile.
@@ -135,6 +139,7 @@ impl Default for NameFilter {
         NameFilter {
             dotfiles: true,
             hide: GlobSet::empty(),
+            cache: Vec::new(),
         }
     }
 }
@@ -149,7 +154,36 @@ impl NameFilter {
         Ok(NameFilter {
             dotfiles,
             hide: b.build()?,
+            cache: Vec::new(),
         })
+    }
+
+    /// Reserves the cache at its real root-relative location.
+    pub(crate) fn hide_cache(&mut self, real: PathBuf) {
+        self.cache.push(real);
+    }
+
+    pub(crate) fn has_hidden_cache(&self) -> bool {
+        !self.cache.is_empty()
+    }
+
+    /// Whether a directory at a root-relative location holds a reserved cache.
+    pub(crate) fn contains_cache(&self, real: &Path) -> bool {
+        self.cache.iter().any(|cache| cache.starts_with(real))
+    }
+
+    /// Whether a root-relative location is in the reserved cache.
+    pub(crate) fn hides_real(&self, real: &Path) -> bool {
+        self.cache.iter().any(|cache| real.starts_with(cache))
+    }
+
+    /// Whether an absolute location is in the reserved cache. Pass the real location
+    /// when the path has been reached through a symlink.
+    pub(crate) fn hides_path(&self, root: &Path, path: &Path) -> bool {
+        self.has_hidden_cache()
+            && path
+                .strip_prefix(root)
+                .is_ok_and(|rel| self.hides_real(rel))
     }
 
     /// Which rule refuses `name` (one path segment): reserved names first, then dotfiles.

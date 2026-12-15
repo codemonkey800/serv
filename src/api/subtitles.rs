@@ -106,7 +106,7 @@ fn find_tracks(
             if let Some(real) = std::fs::canonicalize(e.path())
                 .ok()
                 .and_then(|c| root.rel_of(&c).map(Path::to_path_buf))
-                && !access.can(caller, &real, Op::Read)
+                && (opts.names.hides_real(&real) || !access.can(caller, &real, Op::Read))
             {
                 return None;
             }

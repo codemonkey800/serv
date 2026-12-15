@@ -393,6 +393,7 @@ fn copy_with(job: &Job, on_remove: impl FnOnce()) -> WriteResult<Outcome> {
     let create = if src.is_dir { Op::Mkdir } else { Op::Upload };
     let parent = preflight(ctx, create, &job.dest_parent, &job.dest_name)?;
     let target = parent.fs.join(&job.dest_name);
+    safe_path::check_cache_target(&ctx.root, &ctx.names, &target)?;
     // Whatever links the names went through, the destination may not sit inside the source or
     // hold it.
     if target.starts_with(&src.fs) || src.fs.starts_with(&target) {
@@ -499,9 +500,13 @@ fn children(ctx: &Ctx, dir: &Dir) -> io::Result<Vec<Child>> {
             continue;
         };
         let is_link = ftype.is_symlink();
-        let Some((meta, canon)) =
-            crate::api::list::visible(&ctx.root, &item.path(), is_link, ctx.follow_external)
-        else {
+        let Some((meta, canon)) = crate::api::list::visible(
+            &ctx.root,
+            &item.path(),
+            is_link,
+            ctx.follow_external,
+            &ctx.names,
+        ) else {
             continue;
         };
         if !authz::child_readable(

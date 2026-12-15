@@ -56,11 +56,6 @@ pub struct WalkOpts {
 }
 
 impl WalkOpts {
-    /// `canon` below the root, or `None` when it lies outside.
-    fn root_rel(&self, canon: &Path) -> Option<PathBuf> {
-        canon.strip_prefix(&self.root).ok().map(Path::to_path_buf)
-    }
-
     /// Options with no read rules to apply: everything the other options allow is included.
     pub fn unfiltered(
         root: PathBuf,
@@ -328,8 +323,12 @@ fn walk_with_limits(
     mut sink: impl FnMut(Item) -> io::Result<()>,
 ) -> io::Result<()> {
     // A path under a followed link isn't a real path. Track the real location by depth.
-    let check = opts.filter.uniform() != Some(true);
-    let mut reals = vec![opts.real_base.clone()];
+    let check = opts.names.has_hidden_cache() || opts.filter.uniform() != Some(true);
+    let mut reals = vec![Some(
+        opts.real_base
+            .as_ref()
+            .map_or_else(|| dir.to_path_buf(), |rel| opts.root.join(rel)),
+    )];
     // Keep one set per active parent in the depth-first walk.
     let mut sibling_names = Vec::new();
     let mut entries = walkdir::WalkDir::new(dir)
@@ -410,9 +409,7 @@ fn readable(e: &walkdir::DirEntry, opts: &WalkOpts, reals: &mut Vec<Option<PathB
     let depth = e.depth();
     reals.truncate(depth);
     let real = if e.path_is_symlink() {
-        fs::canonicalize(e.path())
-            .ok()
-            .and_then(|c| opts.root_rel(&c))
+        fs::canonicalize(e.path()).ok()
     } else {
         reals
             .get(depth - 1)
@@ -420,10 +417,12 @@ fn readable(e: &walkdir::DirEntry, opts: &WalkOpts, reals: &mut Vec<Option<PathB
             .flatten()
             .map(|parent| parent.join(e.file_name()))
     };
-    let allowed = match &real {
-        Some(real) if e.path_is_symlink() || e.file_type().is_dir() => {
-            opts.filter.allows_path(real)
-        }
+    let rel = real
+        .as_deref()
+        .and_then(|path| path.strip_prefix(&opts.root).ok());
+    let allowed = match rel {
+        Some(rel) if opts.names.hides_real(rel) => false,
+        Some(rel) if e.path_is_symlink() || e.file_type().is_dir() => opts.filter.allows_path(rel),
         _ => true,
     };
     reals.push(real);

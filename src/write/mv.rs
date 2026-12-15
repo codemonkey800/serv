@@ -312,6 +312,7 @@ fn check_move(
         return Err(WriteError::Conflict("already in that folder"));
     }
     let target = dir.fs_path.join(name);
+    safe_path::check_cache_target(&ctx.root, &ctx.names, &target)?;
     let (replaced, case_only) = match fs::symlink_metadata(&target) {
         // A case-only rename on a case-insensitive filesystem sees the source itself.
         Ok(m)

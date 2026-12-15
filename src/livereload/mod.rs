@@ -594,7 +594,15 @@ fn event_relative(
     names: &NameFilter,
 ) -> Option<String> {
     let rel = relative(path, roots, file_root)?;
-    let hidden = !file_root && rel.split('/').any(|seg| names.excludes(seg));
+    let hidden = !file_root
+        && (rel.split('/').any(|seg| names.excludes(seg))
+            || roots.iter().any(|root| {
+                let root = root.as_ref();
+                names.hides_path(root, path)
+                    || (names.has_hidden_cache()
+                        && real_rel(path, root)
+                            .is_some_and(|real| names.hides_real(Path::new(&real))))
+            }));
     (!ignored(&rel) && !hidden).then_some(rel)
 }
 
