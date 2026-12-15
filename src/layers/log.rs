@@ -28,8 +28,8 @@ use axum::extract::{ConnectInfo, Request};
 use axum::http::{HeaderMap, HeaderName, Method, Version, header};
 use axum::middleware::{self, Next};
 use axum::response::Response;
-use chrono::{DateTime, FixedOffset, Local, TimeZone, Utc};
 use hyper::body::{Bytes, Frame, SizeHint};
+use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
 use serde::Serialize;
 
 use super::CallerSlot;
@@ -343,7 +343,7 @@ impl Mask {
 /// One finished request, as a log line needs it.
 pub struct Record<'a> {
     /// When the request arrived.
-    pub time: DateTime<FixedOffset>,
+    pub time: ZonedDateTime,
     /// `-U`: both time variables, and the default line's date, are in UTC.
     pub utc: bool,
     /// The peer's address; `None` on a Unix socket.
@@ -398,7 +398,7 @@ impl Record<'_> {
 
     fn time_local(&self) -> String {
         if self.utc {
-            format_clf(&self.time.with_timezone(&Utc))
+            format_clf(&self.time.with_time_zone(TimeZone::UTC))
         } else {
             format_clf(&self.time)
         }
@@ -406,7 +406,7 @@ impl Record<'_> {
 
     fn time_iso8601(&self) -> String {
         if self.utc {
-            format_iso8601(&self.time.with_timezone(&Utc))
+            format_iso8601(&self.time.with_time_zone(TimeZone::UTC))
         } else {
             format_iso8601(&self.time)
         }
@@ -462,7 +462,7 @@ impl Record<'_> {
     /// whenever it is written.
     fn default_line(&self) -> String {
         let date = if self.utc {
-            format_utc(&self.time.with_timezone(&Utc))
+            format_utc(&self.time.timestamp())
         } else {
             format_local(&self.time)
         };
@@ -538,19 +538,13 @@ fn escape_bytes_into(out: &mut String, bytes: &[u8]) {
 }
 
 /// `$time_local`: `11/Dec/2026:10:00:00 -0800`, or `+0000` in UTC.
-pub fn format_clf<Tz: TimeZone>(t: &DateTime<Tz>) -> String
-where
-    Tz::Offset: std::fmt::Display,
-{
-    t.format("%d/%b/%Y:%H:%M:%S %z").to_string()
+pub fn format_clf(t: &ZonedDateTime) -> String {
+    t.strftime("%d/%b/%Y:%H:%M:%S %z").to_string()
 }
 
 /// `$time_iso8601`: `2026-12-11T10:00:00-08:00`, or `+00:00` in UTC.
-pub fn format_iso8601<Tz: TimeZone>(t: &DateTime<Tz>) -> String
-where
-    Tz::Offset: std::fmt::Display,
-{
-    t.format("%Y-%m-%dT%H:%M:%S%:z").to_string()
+pub fn format_iso8601(t: &ZonedDateTime) -> String {
+    t.strftime("%Y-%m-%dT%H:%M:%S%:z").to_string()
 }
 
 /// Where lines go.
@@ -660,7 +654,7 @@ struct Entry {
     log: Arc<AccessLog>,
     started: Instant,
     /// When the request arrived.
-    time: DateTime<FixedOffset>,
+    time: ZonedDateTime,
     ip: Option<IpAddr>,
     caller: CallerSlot,
     method: Method,
@@ -685,7 +679,7 @@ impl Entry {
         let path = req.uri().path();
         Entry {
             started: Instant::now(),
-            time: Local::now().fixed_offset(),
+            time: ZonedDateTime::now(),
             ip: req
                 .extensions()
                 .get::<ConnectInfo<SocketAddr>>()
@@ -705,7 +699,7 @@ impl Entry {
     /// The line as it stands now: the name is whatever the auth layer has filled in so far.
     fn line(&self) -> Option<String> {
         self.log.format.render(&Record {
-            time: self.time,
+            time: self.time.clone(),
             utc: self.log.utc,
             addr: self.ip,
             log_ip: self.log.log_ip,
@@ -829,17 +823,13 @@ pub fn log_line(
 }
 
 /// `-U` dates, like JavaScript's `toUTCString()`: `Tue, 01 Dec 2026 18:00:00 GMT`.
-pub fn format_utc(t: &DateTime<Utc>) -> String {
-    t.format("%a, %d %b %Y %H:%M:%S GMT").to_string()
+pub fn format_utc(t: &Timestamp) -> String {
+    t.strftime("%a, %d %b %Y %H:%M:%S GMT").to_string()
 }
 
 /// Local dates, like JavaScript's `Date` string: `Tue Dec 01 2026 10:00:00 GMT-0800`.
-/// Generic so tests can pass a fixed offset; the log passes `Local::now()`.
-pub fn format_local<Tz: TimeZone>(t: &DateTime<Tz>) -> String
-where
-    Tz::Offset: std::fmt::Display,
-{
-    t.format("%a %b %d %Y %H:%M:%S GMT%z").to_string()
+pub fn format_local(t: &ZonedDateTime) -> String {
+    t.strftime("%a %b %d %Y %H:%M:%S GMT%z").to_string()
 }
 
 #[cfg(test)]
@@ -863,10 +853,7 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         let mut e = Entry::new(log.clone(), &req, caller);
-        e.time = FixedOffset::west_opt(8 * 3600)
-            .unwrap()
-            .with_ymd_and_hms(2026, 12, 11, 10, 0, 0)
-            .unwrap();
+        e.time = "2026-12-11T10:00:00-08:00[-08:00]".parse().unwrap();
         e
     }
 
@@ -982,9 +969,8 @@ mod tests {
         }
 
         fn rec(&self) -> Record<'_> {
-            let pst = FixedOffset::west_opt(8 * 3600).unwrap();
             Record {
-                time: pst.with_ymd_and_hms(2026, 12, 11, 10, 0, 0).unwrap(),
+                time: "2026-12-11T10:00:00-08:00[-08:00]".parse().unwrap(),
                 utc: false,
                 addr: Some("192.0.2.1".parse().unwrap()),
                 log_ip: false,
@@ -1337,9 +1323,11 @@ mod tests {
     #[test]
     fn time_formats_at_fixed_offsets() {
         let t = |secs: i32| {
-            FixedOffset::east_opt(secs)
-                .unwrap()
-                .with_ymd_and_hms(2026, 12, 1, 10, 0, 0)
+            jiff::civil::date(2026, 12, 1)
+                .at(10, 0, 0, 0)
+                .to_zoned_datetime(TimeZone::fixed(
+                    jiff::tz::Offset::from_seconds(secs).unwrap(),
+                ))
                 .unwrap()
         };
         assert_eq!(format_clf(&t(-8 * 3600)), "01/Dec/2026:10:00:00 -0800");
@@ -1352,7 +1340,7 @@ mod tests {
             format_iso8601(&t(5 * 3600 + 1800)),
             "2026-12-01T10:00:00+05:30"
         );
-        let utc = t(0).with_timezone(&Utc);
+        let utc = t(0).with_time_zone(TimeZone::UTC);
         assert_eq!(format_clf(&utc), "01/Dec/2026:10:00:00 +0000");
         assert_eq!(format_iso8601(&utc), "2026-12-01T10:00:00+00:00");
     }

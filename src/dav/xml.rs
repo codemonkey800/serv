@@ -12,7 +12,6 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use chrono::{DateTime, SecondsFormat, Utc};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 use self::BadXml::Malformed;
@@ -1135,9 +1134,10 @@ fn clamp_secs(t: SystemTime) -> Duration {
 /// `2026-12-05T10:00:00Z`.
 fn rfc3339(t: SystemTime) -> String {
     let secs = i64::try_from(clamp_secs(t).as_secs()).unwrap_or(0);
-    DateTime::<Utc>::from_timestamp(secs, 0)
-        .unwrap_or(DateTime::UNIX_EPOCH)
-        .to_rfc3339_opts(SecondsFormat::Secs, true)
+    time::OffsetDateTime::from_unix_timestamp(secs)
+        .expect("clamped HTTP timestamp fits in OffsetDateTime")
+        .format(&time::format_description::well_known::Rfc3339)
+        .expect("clamped UTC timestamp fits in RFC 3339")
 }
 
 #[cfg(test)]

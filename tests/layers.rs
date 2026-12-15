@@ -786,11 +786,14 @@ fn log_line_format() {
 
 #[test]
 fn log_dates_utc_and_local() {
-    use chrono::{FixedOffset, TimeZone, Utc};
+    use jiff::{
+        Timestamp,
+        tz::{Offset, TimeZone},
+    };
     use serv::layers::{format_local, format_utc};
     // 2026-12-01T18:00:00Z is a Tuesday.
     let t = 1_796_148_000;
-    let at = |secs| Utc.timestamp_opt(secs, 0).unwrap();
+    let at = |secs| Timestamp::from_second(secs).unwrap();
     assert_eq!(format_utc(&at(t)), "Tue, 01 Dec 2026 18:00:00 GMT");
     assert_eq!(format_utc(&at(0)), "Thu, 01 Jan 1970 00:00:00 GMT");
     assert_eq!(
@@ -798,19 +801,19 @@ fn log_dates_utc_and_local() {
         "Tue, 29 Feb 2000 00:00:00 GMT"
     );
 
-    let pst = FixedOffset::west_opt(8 * 3600).unwrap();
+    let pst = TimeZone::fixed(jiff::tz::offset(-8));
     assert_eq!(
-        format_local(&at(t).with_timezone(&pst)),
+        format_local(&at(t).to_zoned_datetime(pst)),
         "Tue Dec 01 2026 10:00:00 GMT-0800"
     );
-    let ist = FixedOffset::east_opt(5 * 3600 + 30 * 60).unwrap();
+    let ist = TimeZone::fixed(Offset::from_seconds(5 * 3600 + 30 * 60).unwrap());
     assert_eq!(
-        format_local(&at(t).with_timezone(&ist)),
+        format_local(&at(t).to_zoned_datetime(ist)),
         "Tue Dec 01 2026 23:30:00 GMT+0530"
     );
-    let utc = FixedOffset::east_opt(0).unwrap();
+    let utc = TimeZone::UTC;
     assert_eq!(
-        format_local(&at(t).with_timezone(&utc)),
+        format_local(&at(t).to_zoned_datetime(utc)),
         "Tue Dec 01 2026 18:00:00 GMT+0000"
     );
 }
@@ -818,7 +821,7 @@ fn log_dates_utc_and_local() {
 /// The system-local formatter keeps the `Www Mmm dd yyyy hh:mm:ss GMT+hhmm` layout.
 #[test]
 fn local_log_date_layout() {
-    let s = serv::layers::format_local(&chrono::Local::now());
+    let s = serv::layers::format_local(&jiff::ZonedDateTime::now());
     let b = s.as_bytes();
     assert_eq!(s.len(), 33, "{s}");
     for (i, c) in [
