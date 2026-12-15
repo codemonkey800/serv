@@ -1,5 +1,5 @@
-//! The sweeper deletes abandoned partial uploads (`.serv-upload-*.part`) once they are older
-//! than `--upload-expiry`, and nothing else.
+//! The sweeper deletes abandoned partial upload files once they are older than `--upload-expiry`.
+//! It also deletes expired reserved folders on Unix. On other platforms those folders stay hidden.
 
 mod common;
 
@@ -153,14 +153,41 @@ async fn a_symlink_named_like_a_partial_is_neither_followed_nor_touched() {
 }
 
 #[tokio::test]
-async fn a_stale_partial_folder_is_swept() {
+async fn a_stale_partial_folder_follows_platform_cleanup_policy() {
+    const FOLDER: &str = ".serv-upload-x.part";
     let t = server("1s", true, |root| {
-        let dir = root.join(".serv-upload-x.part");
+        let dir = root.join(FOLDER);
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("old.txt"), b"old").unwrap();
+        fs::write(root.join(PART), b"partial file").unwrap();
+        fs::write(root.join("visible.txt"), b"visible").unwrap();
     })
     .await;
-    assert!(gone(&t.path(".serv-upload-x.part")).await);
+    assert!(gone(&t.path(PART)).await, "the sweeper must run");
+    #[cfg(unix)]
+    assert!(
+        gone(&t.path(FOLDER)).await,
+        "the stale partial folder must be removed"
+    );
+    #[cfg(not(unix))]
+    {
+        assert!(
+            !gone(&t.path(FOLDER)).await,
+            "the stale partial folder must stay on disk"
+        );
+        assert_eq!(fs::read(t.path(FOLDER).join("old.txt")).unwrap(), b"old");
+    }
+
+    let listing = t.get("/__serv/api/list?path=/&hidden=1").await;
+    assert_eq!(listing.status(), reqwest::StatusCode::OK);
+    let listing: serde_json::Value = listing.json().await.unwrap();
+    let entries = listing["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "listed: {listing}");
+    assert_eq!(entries[0]["name"], "visible.txt");
+    assert_eq!(
+        t.get(&format!("/{FOLDER}/old.txt")).await.status(),
+        reqwest::StatusCode::NOT_FOUND
+    );
 }
 
 #[cfg(unix)]
