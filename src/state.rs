@@ -1,7 +1,9 @@
 //! Shared state handed to every handler.
 
+use std::fs;
+use std::io;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -24,6 +26,9 @@ use crate::write::{Partials, TargetLocks};
 
 /// Maximum simultaneous ZIP entry and folder download streams per server.
 const MAX_STREAMS: usize = 16;
+
+/// Maximum dangling symlink hops followed while locating a configured cache directory.
+const MAX_CACHE_SYMLINKS: usize = 40;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -67,13 +72,21 @@ impl AppState {
         let users = Arc::new(config.users()?);
         let access = Arc::new(config.access()?);
         let mut names = config.names()?;
-        if root.file.is_none()
-            && let Ok(cache) = std::path::absolute(&config.cache_dir)
-            && let Ok(real) = safe_path::real_of_new(&root, &cache)
-        {
-            // Keep using the location we protect even when the configured path was a symlink.
-            config.cache_dir = root.canon.join(&real);
-            names.hide_cache(real);
+        if root.file.is_none() {
+            match cache_location(&config.cache_dir) {
+                Ok(cache) => {
+                    if let Some(real) = root.rel_of(&cache) {
+                        names.hide_cache(real.to_path_buf());
+                    }
+                    // Keep using the resolved location if the configured link changes later.
+                    config.cache_dir = cache;
+                }
+                Err(error) if config.thumbs => {
+                    tracing::warn!(path = %config.cache_dir.display(), %error, "cannot locate thumbnail cache, disabling thumbnails");
+                    config.thumbs = false;
+                }
+                Err(_) => {}
+            }
         }
         let thumbs = Arc::new(Thumbs::new(&config));
         // The thumbnail subdirectory can itself be a symlink into the served tree.
@@ -125,6 +138,42 @@ impl AppState {
         ResolveOpts {
             names: self.names.clone(),
             follow_external_symlinks: self.config.follow_external_symlinks,
+        }
+    }
+}
+
+/// Resolves a configured cache path without creating its missing directories. An existing
+/// symlink with a missing target still supplies a destination that can be reserved at startup.
+fn cache_location(path: &Path) -> io::Result<PathBuf> {
+    let mut path = std::path::absolute(path)?;
+    let mut missing = Vec::new();
+    let mut links = 0;
+    loop {
+        match fs::canonicalize(&path) {
+            Ok(mut real) => {
+                real.extend(missing.into_iter().rev());
+                return Ok(real);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                match fs::symlink_metadata(&path) {
+                    Ok(_) => {
+                        if links == MAX_CACHE_SYMLINKS {
+                            return Err(io::Error::other("too many symlinks in cache path"));
+                        }
+                        let target = fs::read_link(&path)?;
+                        path.pop();
+                        path.push(target);
+                        links += 1;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        let name = path.file_name().ok_or(error)?;
+                        missing.push(name.to_os_string());
+                        path.pop();
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
         }
     }
 }
