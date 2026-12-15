@@ -263,19 +263,26 @@ fn check_move(
         }
         result => result,
     };
+    let check_real_dest = |real_dest: &Path| {
+        let crosses_for_real = different_rules(&src.real_parent.join(&src.name), real_dest);
+        check_permissions(crosses_as_asked || crosses_for_real, Some(real_dest))
+    };
     let trimmed_dest = dest.trim_end_matches('/');
     let dir = match safe_path::resolve(&ctx.root, trimmed_dest, &ctx.opts()) {
         Ok(d) => d,
         Err(e) => {
-            // A missing destination has no real rule. Use the requested rules before
-            // reporting a lookup error.
-            asked_check?;
+            if e == PathError::NotFound
+                && let Some(real) = ctx.real_when_missing(&asked_dest)
+            {
+                check_real_dest(&real)?;
+            } else {
+                asked_check?;
+            }
             return Err(e.into());
         }
     };
     let real_dest = ctx.real_of(&dir)?;
-    let crosses_for_real = different_rules(&src.real_parent.join(&src.name), &real_dest);
-    check_permissions(crosses_as_asked || crosses_for_real, Some(&real_dest))?;
+    check_real_dest(&real_dest)?;
     if !dir.is_dir() {
         return Err(WriteError::BadRequest("dest must be a folder"));
     }

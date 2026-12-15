@@ -566,3 +566,154 @@ async fn move_between_rules_still_requires_read_and_write_grants() {
         assert!(!srv.path("to/file.txt").exists());
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn writes_refuse_missing_and_existing_folders_behind_a_restricted_link() {
+    let srv = spawn_with(
+        &["open", "closed/present"],
+        vec![
+            rule("/", &[("alice", "all")]),
+            rule("/open", &[("bob", "all")]),
+            rule("/closed", &[("alice", "all")]),
+        ],
+        |_| {},
+    )
+    .await;
+    std::os::unix::fs::symlink(srv.path("closed"), srv.path("open/alias")).unwrap();
+    srv.write("closed/present/file.txt", b"closed");
+    srv.write("open/file.txt", b"open");
+
+    for folder in ["present", "missing"] {
+        let path = format!("/open/alias/{folder}");
+        for (op, body, permission) in [
+            ("mkdir", json!({"path": path, "name": "new"}), "mkdir"),
+            (
+                "rename",
+                json!({"path": format!("{path}/file.txt"), "newName": "new"}),
+                "rename",
+            ),
+            (
+                "move",
+                json!({"path": "/open/file.txt", "dest": path}),
+                "upload",
+            ),
+        ] {
+            let r = post(&srv, op, body, Some(BOB)).await;
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "{op} {path}");
+            assert_eq!(
+                error_of(r).await,
+                (
+                    "forbidden".into(),
+                    format!("{permission} is not allowed in {path}/")
+                )
+            );
+        }
+
+        let r = write_req(
+            &srv,
+            Method::DELETE,
+            &format!("/__serv/api/fs/upload?path={path}&name=file.txt"),
+            Some(BOB),
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "partial {path}");
+        assert_eq!(
+            error_of(r).await,
+            (
+                "forbidden".into(),
+                format!("upload is not allowed in {path}/")
+            )
+        );
+    }
+
+    let r = post(
+        &srv,
+        "mkdir",
+        json!({"path": "/open/missing", "name": "new"}),
+        Some(BOB),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn upload_and_edit_conflict_details_require_read() {
+    let srv = spawn_with(
+        &["drop/folder"],
+        vec![rule(
+            "/drop",
+            &[("alice", "all"), ("bob", "upload"), ("bob", "edit")],
+        )],
+        |_| {},
+    )
+    .await;
+    srv.write("drop/file.txt", b"text");
+    srv.write("drop/binary", &[0xff]);
+    srv.write("drop/large.txt", &vec![b'x'; 1024 * 1024 + 1]);
+
+    for (who, readable) in [(BOB, false), (ALICE, true)] {
+        let conditional = write_req(
+            &srv,
+            Method::PUT,
+            "/__serv/api/fs/upload?path=/drop&name=file.txt&onConflict=rename",
+            Some(who),
+        )
+        .header("If-Match", "\"stale\"")
+        .body("x")
+        .send()
+        .await
+        .unwrap();
+        let no_read = "the target can't be written";
+        for (response, detailed_status, detailed_message) in [
+            (
+                upload(&srv, "path=/drop&name=file.txt", Some(who)).await,
+                StatusCode::CONFLICT,
+                "the file already exists",
+            ),
+            (
+                upload(&srv, "path=/drop&name=folder", Some(who)).await,
+                StatusCode::CONFLICT,
+                "a folder has that name",
+            ),
+            (
+                edit(
+                    &srv,
+                    "path=/drop&name=binary&onConflict=overwrite",
+                    Some(who),
+                )
+                .await,
+                StatusCode::CONFLICT,
+                "the file isn't UTF-8 text",
+            ),
+            (
+                edit(
+                    &srv,
+                    "path=/drop&name=large.txt&onConflict=overwrite",
+                    Some(who),
+                )
+                .await,
+                StatusCode::CONFLICT,
+                "the file is over 1 MiB, too big to edit",
+            ),
+            (
+                conditional,
+                StatusCode::PRECONDITION_FAILED,
+                "the file changed, or the precondition doesn't hold",
+            ),
+        ] {
+            let (status, message) = if readable {
+                (detailed_status, detailed_message)
+            } else {
+                (StatusCode::CONFLICT, no_read)
+            };
+            assert_eq!(response.status(), status, "{detailed_message}");
+            assert_eq!(
+                response.json::<Value>().await.unwrap(),
+                json!({"error": "conflict", "message": message})
+            );
+        }
+    }
+}

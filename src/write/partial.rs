@@ -143,7 +143,7 @@ pub fn locate(
     asked_dir.extend(&subdirs);
     ctx.check_asked(Op::Upload, &asked_dir)?;
 
-    match ctx.folder(path) {
+    match ctx.folder(path, Op::Upload, &asked_dir) {
         Ok(_) => {}
         Err(WriteError::Path(PathError::NotFound)) => return Ok(None),
         Err(e) => return Err(e),

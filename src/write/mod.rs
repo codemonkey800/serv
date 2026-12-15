@@ -53,6 +53,16 @@ pub enum WriteError {
     Io(io::Error),
 }
 
+impl WriteError {
+    fn hide_target_details(self, can_read: bool) -> Self {
+        if !can_read && matches!(self, Self::Conflict(_) | Self::Precondition) {
+            Self::Conflict(TARGET_CONFLICT)
+        } else {
+            self
+        }
+    }
+}
+
 impl From<PathError> for WriteError {
     fn from(e: PathError) -> Self {
         WriteError::Path(e)
@@ -231,9 +241,32 @@ impl Ctx {
         Ok(())
     }
 
+    /// As for reads, a missing path can still have a real rule through an existing ancestor.
+    fn real_when_missing(&self, asked: &Path) -> Option<PathBuf> {
+        if self.access.rule_count() < 2 || self.root.file.is_some() {
+            return None;
+        }
+        safe_path::real_of_new(&self.root, &self.root.canon.join(asked)).ok()
+    }
+
+    /// The caller has already checked the operation at its requested location.
+    fn resolve(&self, path: &str, op: Op, asked: &Path) -> WriteResult<Resolved> {
+        match safe_path::resolve(&self.root, path, &self.opts()) {
+            Ok(resolved) => Ok(resolved),
+            Err(e) => {
+                if e == PathError::NotFound
+                    && let Some(real) = self.real_when_missing(asked)
+                {
+                    self.check_real(op, asked, &real)?;
+                }
+                Err(e.into())
+            }
+        }
+    }
+
     /// Resolves an existing folder that a new entry goes into.
-    fn folder(&self, path: &str) -> WriteResult<Resolved> {
-        let dir = safe_path::resolve(&self.root, path, &self.opts())?;
+    fn folder(&self, path: &str, op: Op, asked: &Path) -> WriteResult<Resolved> {
+        let dir = self.resolve(path, op, asked)?;
         if !dir.is_dir() {
             return Err(WriteError::BadRequest("path must be a folder"));
         }
@@ -357,12 +390,12 @@ fn locate(ctx: &Ctx, op: Op, url_path: &str) -> WriteResult<Existing> {
     };
     let asked_parent = safe_path::asked(parent_raw, &ctx.names)?;
     ctx.check_asked(op, &asked_parent)?;
-    let parent = safe_path::resolve(&ctx.root, parent_raw, &ctx.opts())?;
+    let parent = ctx.resolve(parent_raw, op, &asked_parent)?;
+    let real_parent = ctx.real_of(&parent)?;
+    ctx.check_real(op, &asked_parent, &real_parent)?;
     if !parent.is_dir() {
         return Err(WriteError::Path(PathError::NotFound));
     }
-    let real_parent = ctx.real_of(&parent)?;
-    ctx.check_real(op, &asked_parent, &real_parent)?;
     let path = parent.fs_path.join(&name);
     let lmeta = fs::symlink_metadata(&path)?;
     Ok(Existing {
@@ -383,7 +416,7 @@ pub fn mkdir(ctx: &Ctx, path: &str, name: &str) -> WriteResult<Entry> {
     let asked = safe_path::asked(path, &ctx.names)?;
     ctx.check_reserved(&asked, name)?;
     ctx.check_asked(Op::Mkdir, &asked)?;
-    let dir = ctx.folder(path)?;
+    let dir = ctx.folder(path, Op::Mkdir, &asked)?;
     ctx.check_real(Op::Mkdir, &asked, &ctx.real_of(&dir)?)?;
     let target = safe_path::resolve_new(&ctx.root, path, name)?;
     fs::create_dir(&target).map_err(|e| match e.kind() {
@@ -557,6 +590,8 @@ pub struct UploadTarget {
     pub on_conflict: OnConflict,
     /// Checked again by [`finish_upload`], just before the move.
     pub preconditions: Preconditions,
+    /// Whether conflicts can describe the target, checked at both locations.
+    can_read: bool,
     /// The target an edit was approved to replace, or the absence of one.
     edit_target: Option<EditTarget>,
     /// The permission bits of the file an edit replaces. [`finish_upload`] gives them to the part
@@ -691,7 +726,7 @@ pub fn prepare_dav_put(
         Err(e) => e,
     };
     let refused = matches!(&first, WriteError::Denied { op: Op::Upload, .. })
-        || matches!(&first, WriteError::Conflict(m) if *m == FILE_EXISTS);
+        || matches!(&first, WriteError::Conflict(FILE_EXISTS | TARGET_CONFLICT));
     if !refused || on_conflict == OnConflict::Rename || name.contains('/') {
         return Err(first);
     }
@@ -730,6 +765,9 @@ pub fn prepare_edit(
 /// The error for an upload onto a name that is taken and may not be replaced.
 const FILE_EXISTS: &str = "the file already exists";
 
+/// The upload or edit refusal when the caller can't read the destination folder.
+const TARGET_CONFLICT: &str = "the target can't be written";
+
 /// The one body of [`prepare_upload`], [`prepare_edit`] and [`prepare_dav_put`]. `op` is `Upload`
 /// or `Edit`. With `over_empty`, an upload's `Overwrite` stands without `delete` when the target
 /// is a zero-byte regular file (nothing is lost by replacing it).
@@ -757,7 +795,7 @@ fn prepare(
 
     // Upload preparation can itself create missing ancestor folders.
     let _mutation = MOVE_GATE.read().unwrap_or_else(PoisonError::into_inner);
-    let dir = ctx.folder(path)?;
+    let dir = ctx.folder(path, op, &asked_dir)?;
     let target = safe_path::resolve_new(&ctx.root, path, rel_name)?;
     let Some(target_dir) = target.parent() else {
         return Err(WriteError::BadRequest("invalid name"));
@@ -806,6 +844,8 @@ fn prepare(
         }
         other => other,
     };
+    let can_read = ctx.holds(Op::Read, &asked_dir, &real_dir);
+    let public_error = |e: WriteError| e.hide_target_details(can_read);
     let file_name = file_name.to_string();
     let current = ctx.current(&target);
     let mut edit_target = None;
@@ -816,12 +856,14 @@ fn prepare(
         Ok(_) if on_conflict == OnConflict::Rename => {
             check_numbered_name(&file_name, 1)?;
         }
-        Ok(m) if m.is_dir() => return Err(WriteError::Conflict("a folder has that name")),
+        Ok(m) if m.is_dir() => {
+            return Err(public_error(WriteError::Conflict("a folder has that name")));
+        }
         Ok(_) if on_conflict != OnConflict::Overwrite => {
-            return Err(WriteError::Conflict(FILE_EXISTS));
+            return Err(public_error(WriteError::Conflict(FILE_EXISTS)));
         }
         Ok(m) if editing => {
-            permissions = check_editable(&target, &m, current.as_ref())?;
+            permissions = check_editable(&target, &m, current.as_ref()).map_err(public_error)?;
             edit_target = Some(EditTarget::file(&m)?);
             #[cfg(unix)]
             {
@@ -836,7 +878,7 @@ fn prepare(
         _ => {}
     }
     if !preconditions.holds(current.as_ref()) {
-        return Err(WriteError::Precondition);
+        return Err(public_error(WriteError::Precondition));
     }
     if creating {
         fs::create_dir_all(target_dir)?;
@@ -864,6 +906,7 @@ fn prepare(
         file_name,
         on_conflict,
         preconditions,
+        can_read,
         edit_target,
         permissions,
         owner,
@@ -1126,6 +1169,7 @@ pub fn finish_upload(ctx: &Ctx, up: &UploadTarget, part: fs::File) -> WriteResul
     let _mutation = MOVE_GATE.read().unwrap_or_else(PoisonError::into_inner);
     ctx.target_locks
         .with_lock(&up.target, || place_upload(ctx, up))
+        .map_err(|e| e.hide_target_details(up.can_read))
 }
 
 fn place_upload(ctx: &Ctx, up: &UploadTarget) -> WriteResult<Placed> {
@@ -1459,6 +1503,7 @@ mod tests {
             part: part_path.clone(),
             on_conflict,
             preconditions: Preconditions::default(),
+            can_read: true,
             edit_target: None,
             permissions: None,
             owner: None,
@@ -1767,6 +1812,7 @@ mod tests {
             part: part_path.clone(),
             on_conflict,
             preconditions,
+            can_read: true,
             edit_target: None,
             permissions: None,
             owner: None,

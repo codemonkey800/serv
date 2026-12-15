@@ -142,8 +142,8 @@ when `can` holds any write operation. A folder outside the served folder, reache
 | `bad_request`     | 400    | malformed path or parameter (405 for a method, 416 for an unsatisfiable `Range`) |
 | `unauthorized`    | 401    | basic auth missing or wrong, or an anonymous caller lacks a permission and a user is defined |
 | `forbidden`       | 403    | the path is outside what serv may serve, the operation isn't allowed (`--allow-*`), the operation isn't allowed in that folder, the folder is pinned, or a rule refuses a caller who can't sign in or is signed in (`read is not allowed at <path>`) |
-| `not_found`       | 404    | nothing there                                   |
-| `conflict`        | 409, 412 | the target exists, or a folder isn't empty (409); an edit's target is a symlink, over 1 MiB, not UTF-8 or has a precompressed copy (409); a resumable upload's `Upload-Offset` isn't what the server holds (409, with the real offset in an `Upload-Offset` header); an upload's or an edit's `If-Match`, `If-None-Match` or `If-Unmodified-Since` doesn't hold (412) |
+| `not_found`       | 404    | nothing there after the applicable path permission checks |
+| `conflict`        | 409, 412 | the target exists, or a folder isn't empty (409); an edit's target is a symlink, over 1 MiB, not UTF-8 or has a precompressed copy (409); a resumable upload's `Upload-Offset` isn't what the server holds (409, with the real offset in an `Upload-Offset` header); an upload's or an edit's `If-Match`, `If-None-Match` or `If-Unmodified-Since` doesn't hold (412 with `read` in the target folder, otherwise 409) |
 | `too_large`       | 413    | the upload exceeds `--max-upload`, an edit's text is over 1 MiB (or `--max-upload`), or a subtitle file is over 32 MiB |
 | `unsupported`     | 415    | an archive that is unreadable, encrypted, uses an unsupported compression method, or exceeds the ZIP browsing limits; a WebDAV `MKCOL` with a body |
 | `write_disabled`  | 403    | a write route with no write operation on, or a failed write guard |
@@ -445,7 +445,7 @@ At startup, `--write` or any `--allow-*` flag, with or without a folder, on a no
     never show. The checks run before the preconditions, so a request that is a 409 anyway stays
     409.
   - **Preconditions.** `If-Match`, `If-None-Match` and `If-Unmodified-Since` are honoured as for
-    `upload`: 412 `conflict`. See [Preconditions](#preconditions).
+    `upload`. See [Preconditions](#preconditions).
   - **File mode.** A replaced file keeps its permission bits (the low nine, so a script stays
     executable; setuid, setgid and sticky are dropped), in place of `--upload-mode`. A new file
     gets `--upload-mode`, or the umask decides. serv also tries to give the new file the old
@@ -456,6 +456,14 @@ At startup, `--write` or any `--allow-*` flag, with or without a folder, on a no
     over the old one, so a crash never leaves half a file. Unix only.
   - **Not the raw `PUT`.** A [`PUT` on a file's own path](#put-on-a-files-own-path) stays an
     upload: it needs `upload`, and `edit` alone doesn't open it.
+- **Missing paths.** Write routes check the requested operation on the path as asked and at its
+  real location before returning 404. For a missing folder, serv resolves the deepest existing
+  ancestor and checks the rule for the resulting path, including the missing segments. A refusal
+  gives the usual 401 or 403.
+- **Upload and edit conflicts.** A caller without `read` at either the requested or real target
+  folder gets 409 `conflict` with `the target can't be written` for a refused name collision,
+  an existing target that can't be edited, or a failed precondition. A caller with `read` at
+  both locations gets the detailed responses.
 - **mkdir**: `name` is a single segment. An existing name gives 409.
 - **rename**: within the same folder, never replacing anything: an existing `newName` gives
   409. A case-only rename works on case-insensitive filesystems.
@@ -471,8 +479,8 @@ At startup, `--write` or any `--allow-*` flag, with or without a folder, on a no
   - A folder moved into itself or its own subtree gives 400 `bad_request`, and so does a `dest`
     whose requested path is the entry or goes through it (`{"path": "/link", "dest": "/link/"}`
     with a link to a folder), because that path stops existing once the entry has moved. A
-    missing `path` or `dest` gives 404, and a `dest` that is a file gives 400, with or without a
-    trailing `/`.
+    missing `path` or `dest` gives 404 after the permission checks. A `dest` that is a file
+    gives 400, with or without a trailing `/`.
   - A move to another filesystem, such as a mount point inside the root, gives 400
     `bad_request` (`can't move between filesystems`). There is no copy-and-delete fallback.
   - A symlink moves as the link itself, and its target is untouched. A `dest` that leads out of
@@ -562,14 +570,14 @@ rebinding to use: it is a 401 whatever the host.
 | Existing file replaced | 204 | | `ETag`, no body |
 | `?onConflict=rename`, name taken | 201 | | `Location` and the `Entry` carry the numbered name |
 | Existing file, caller lacks `delete`, or `?onConflict=fail` | 409 | `conflict` | As `upload` |
-| A folder has that name | 409 | `conflict` | |
+| A folder has that name | 409 | `conflict` | Same message as for a file when the caller lacks `read` in the target folder |
 | Not signed in | 401 | `unauthorized` | Also for wrong credentials, even at an open gate |
 | Holds `upload` nowhere, or the folder or `mkdir` refuses | 403 | `forbidden` | |
 | Foreign or `null` `Origin`, or `Sec-Fetch-Site` that isn't `same-origin` or `none` | 403 | `write_disabled` | |
 | `..`, bad percent-encoding, a path ending in `/`, a bad `onConflict` | 400 | `bad_request` | |
 | `Content-Range` sent | 400 | `bad_request` | `partial uploads are not supported`: a range would save a fragment as the whole file, so `curl -C -` is refused. `upload` refuses it the same way. A file sent in pieces goes through [`PATCH`](#resumable-uploads) |
 | Over `--max-upload` | 413 | `too_large` | From `Content-Length` before the body, or while it streams |
-| A precondition fails | 412 | `conflict` | See [Preconditions](#preconditions) |
+| A precondition fails | 412 with `read` in the target folder, otherwise 409 | `conflict` | See [Preconditions](#preconditions) |
 | The first segment, once decoded, is `__serv` (or `dav` with `--webdav`) | 403 | `forbidden` | `that name is reserved for serv`. The router shadows those folders, so a file saved there could never be read back; `/%5F%5Fserv/x.txt` is the same name. `upload` refuses them in `path` and `name` the same way |
 | The door is off | 405 | `bad_request` | `Allow: GET, HEAD` |
 
@@ -597,13 +605,13 @@ the next save.
 - `If-None-Match` uses weak comparison, and `*` means "nothing is there": `-H 'If-None-Match: *'`
   creates a file and never replaces one.
 - `If-Unmodified-Since` compares whole seconds. An unparsable date is ignored.
-- A failure is 412 with the code `conflict`, and the message `the file changed, or the precondition
-  doesn't hold`. The check runs after the other conflict checks (so a request that is a 409 anyway
-  stays 409) and before the body is read (`edit` too: it runs these checks first, then buffers its small body), and again just before the file moves into place. The
-  file is left as it was and no temp file remains.
-- `If-None-Match: *` is atomic: of two uploads racing for one free name, exactly one wins and the
-  other gets the 412. `If-Match` is checked again just before the move, but a small window between
-  that check and the move remains, so it is not a lock.
+- A failure is 412 `conflict` with `the file changed, or the precondition doesn't hold` for callers
+  who can read the target folder. Without `read` it is 409 `conflict` with `the target can't be written`.
+  The check runs after the other conflict checks, before the body is read, and again just before
+  the file moves into place. The file is left as it was and no temp file remains.
+- `If-None-Match: *` is atomic. Of two uploads racing for one free name, exactly one wins and the
+  other gets the precondition failure. `If-Match` is checked again just before the move, but a small
+  window between that check and the move remains, so it is not a lock.
 
 #### Resumable uploads
 
@@ -664,7 +672,7 @@ their upload. A signed-in caller who omits the token has one tokenless partial p
 | Complete, raw door, file replaced | 204 | `Upload-Offset: <total>`, `ETag` | none |
 | `Upload-Offset` is not what the server holds | 409 `conflict` | `Upload-Offset: <held>` | `the upload is at byte <held>`. Answered before the body is read, or when another request moved the offset while this body arrived. A nonzero offset into a folder that doesn't exist yet is this 409 with `Upload-Offset: 0`, and creates no folder |
 | The name is taken, the folder has the name, or there are too many copies | 409 `conflict` | no `Upload-Offset` | As `upload`. Answered before the body is read, and again at completion when the name was taken meanwhile. The partial stays |
-| A precondition fails | 412 `conflict` | | As `upload`. Checked on every `PATCH` and again at completion |
+| A precondition fails | 412 `conflict` with `read` in the target folder, otherwise 409 `conflict` | | As `upload`. Checked on every `PATCH` and again at completion |
 | Anonymous caller sends no `Upload-Token` or one shorter than 16 characters | 400 `bad_request` | | `anonymous resumable uploads need an Upload-Token of at least 16 characters`. Also applies to resumable `HEAD` and `DELETE`. |
 | `Upload-Offset` or `Upload-Length` missing, repeated or not a number (a sign or any other non-digit counts), a bad `Upload-Token`, `Upload-Offset` past `Upload-Length`, a body longer than `Upload-Length` allows, or a `Content-Range` | 400 `bad_request` | | A `Content-Length` that is too long is refused before the body is read. Without one, the first byte past `Upload-Length` is refused and never written |
 | `Upload-Length` over `--max-upload` | 413 `too_large` | | Before the body is read. It is the whole file's size that counts, not this body's |
@@ -823,7 +831,7 @@ With the door open, serv looks at what the caller holds at the path as asked and
 - **Permission.** `upload` in the folder, and `delete` to replace an existing file. A caller who lacks `upload`, or lacks `delete` for a file that exists, but holds `edit` there saves it as an [`fs/edit`](#write-routes): the body must be UTF-8 text of at most 1 MiB, an existing target must be an editable text file, and the file keeps its mode. Without `edit`, the upload's own refusal is the answer.
 - **Empty files and locks.** Finder and Windows create an empty file first, then lock it and write the content. A `PUT` that carries the token of the caller's own lock on the file may replace a zero-byte regular file with `upload` alone. The file is checked again just before the move: if it gained content meanwhile (the `fs/*` routes and the raw `PUT` ignore locks), or was swapped for another file, the `PUT` is 409 and keeps it.
 - **No folders are created.** A missing parent folder is 409; `MKCOL` it first.
-- **Query and headers.** `?onConflict=fail` or `?onConflict=rename` works as on the raw door (the default is `overwrite`, which acts as `fail` without `delete`). `If-Match`, `If-None-Match` and `If-Unmodified-Since` fail with 412. `Content-Range` is 400 `partial uploads are not supported`, and so is a URL ending in `/`. Without a `Content-Length`, `X-Expected-Entity-Length` (what Finder sends with a chunked body) counts as the declared size against `--max-upload`, which is a 413 before the body is read.
+- **Query and headers.** `?onConflict=fail` or `?onConflict=rename` works as on the raw door (the default is `overwrite`, which acts as `fail` without `delete`). `If-Match`, `If-None-Match` and `If-Unmodified-Since` use the same [precondition responses](#preconditions) as an upload. `Content-Range` is 400 `partial uploads are not supported`, and so is a URL ending in `/`. Without a `Content-Length`, `X-Expected-Entity-Length` (what Finder sends with a chunked body) counts as the declared size against `--max-upload`, which is a 413 before the body is read.
 - **Answer.** 201 for a new file, with `Location` (the `/dav` URL) and `ETag`, and an empty body; 204 for a replaced one, with `ETag`.
 - **Refused names.** A first segment of `__serv` or `dav`, and any `.serv-upload-*.part` name, is 403 `forbidden`, so `PUT /dav/dav/x` is refused though `GET /dav/dav/x` reads. macOS probe names are 403 too, see [Hidden files and symlinks](#hidden-files-and-symlinks).
 
@@ -926,8 +934,8 @@ A reader sees the locks that exist but an empty `supportedlock`. Any property th
 | 403 | `Depth: infinity` on a `PROPFIND`; a symlink out of the root; a folder serv can't read; a rule that refuses a signed-in caller (`read is not allowed at <path>`), or an anonymous one when no user is defined; a failed write guard (`write_disabled`); a pinned folder; a reserved or probe name; a `MOVE` or `COPY` onto the source or inside it; a `COPY` over the entry cap; `UNLOCK` of another user's lock |
 | 404 | nothing there, a probe name, a dotfile with `--no-dotfiles`, or a name matching `--hide` |
 | 405 | the write verbs for a caller the door is closed to; `MKCOL` on a name that exists; any other method |
-| 409 | a missing parent folder (`PUT`, `MKCOL`, `LOCK`, `MOVE`, `COPY`); the name is a folder; `onConflict=fail`; `UNLOCK` with a token that names no lock on the path |
-| 412 | an `If` header that doesn't hold; `If-Match`, `If-None-Match` or `If-Unmodified-Since` on a `PUT`; `Overwrite: F` on an existing destination; a refresh of a lock that isn't the caller's |
+| 409 | a missing parent folder (`PUT`, `MKCOL`, `LOCK`, `MOVE`, `COPY`); the name is a folder; `onConflict=fail`; an upload or edit precondition fails without `read` in the target folder; `UNLOCK` with a token that names no lock on the path |
+| 412 | an `If` header that doesn't hold; `If-Match`, `If-None-Match` or `If-Unmodified-Since` on a `PUT` with `read` in the target folder; `Overwrite: F` on an existing destination; a refresh of a lock that isn't the caller's |
 | 413 | a PROPFIND, PROPPATCH or LOCK body over 64 KiB; a `PUT` over `--max-upload`; a `COPY` entry over it |
 | 415 | `MKCOL` with a body |
 | 423 | a lock covers a path the verb changes and its token isn't in `If`, or another user holds it; `LOCK` on a path a lock covers |
