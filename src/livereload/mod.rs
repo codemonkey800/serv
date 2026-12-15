@@ -316,8 +316,8 @@ fn ignored(rel: &str) -> bool {
 }
 
 fn is_css(rel: &str) -> bool {
-    let name = rel.rsplit('/').next().unwrap_or(rel);
-    name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".css")
+    let name = rel.rsplit('/').next().unwrap_or(rel).as_bytes();
+    name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(b".css")
 }
 
 /// Injects the live reload script into `html`. `None` when live reload is off.
@@ -354,6 +354,14 @@ fn rfind_ci(hay: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn css_detection_handles_multibyte_names() {
+        for name in ["été", "x/aé", "é.cs", ".css"] {
+            assert!(!is_css(name), "{name}");
+        }
+        assert!(is_css("a.CSS"));
+    }
 
     #[test]
     fn classify_batches() {

@@ -216,8 +216,10 @@ method returns 405 with code `bad_request`.
   and symlinks leaving the root (without `--follow-external-symlinks`) are left out. A folder
   serv can't read gives 403 `forbidden`.
   With permissions, the caller needs `read` on the folder (401 or 403 otherwise). Child folders the caller can't read are left out, judged at their real location, and so are symlinks whose target they can't read. A link that is left out never shows its `linkTarget`. Plain files are never left out. `parent` is `null` when the caller can't read the parent. A folder that is hidden from its parent can still be listed by URL, and has `parent: null`.
-- **search**: `q` is required (400 when empty). `limit` defaults to 100 and is clamped to
-  1..1000; a non-number gives 400. `path` scopes results to a folder; a file gives 400.
+- **search**: `q` is required. An empty query, a decoded query longer than 256 UTF-8 bytes,
+  or a query with more than 16 fuzzy search atoms gives 400. `limit` defaults to 100 and is
+  clamped to 1..1000; a non-number gives 400. `path` scopes results to a folder. A readable
+  file scope gives 400.
   `hidden=1` includes dotfiles, and is ignored with `--no-dotfiles`. Names matching `--hide`, and anything under a folder that matches, are never indexed or counted in folder sizes. `indices` are sorted
   char positions within `path` that matched. `indexing` is true, with empty `results`, when
   the first index build takes longer than 300 ms. `truncated` is true when the index hit its

@@ -86,6 +86,7 @@ fn bad_request(message: &str) -> Response {
 pub(crate) fn query_error(e: QueryError) -> Response {
     match e {
         QueryError::EmptyQuery => bad_request("q is required"),
+        QueryError::QueryTooLong | QueryError::TooManyAtoms => bad_request(&e.to_string()),
         QueryError::NotAFolder => bad_request("path must be a folder"),
         QueryError::Path(p) => super::path_error(p),
         QueryError::Internal => super::error(

@@ -312,6 +312,36 @@ async fn css_change_sends_css() {
 }
 
 #[tokio::test]
+async fn multibyte_name_keeps_live_reload_stream_open() {
+    let s = common::spawn(|c| c.live_reload = true).await;
+    let mut sse = Sse::open(&s).await;
+    sse.settle(&s).await;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        s.write("été", b"changed");
+        loop {
+            let (event, path) = sse.next().await;
+            // Some macOS filesystems report names in decomposed form.
+            if path == "été" || path == "e\u{301}te\u{301}" {
+                assert_eq!(event, "reload");
+                break;
+            }
+        }
+
+        s.write("site.css", b"body{}");
+        loop {
+            let (event, path) = sse.next().await;
+            if path == "site.css" {
+                assert_eq!(event, "css");
+                break;
+            }
+        }
+    })
+    .await
+    .expect("both changes arrive on the same SSE stream within 5 s");
+}
+
+#[tokio::test]
 async fn upload_part_files_are_ignored() {
     let s = common::spawn(|c| c.live_reload = true).await;
     let (event, data) = next_event(&s, || {
