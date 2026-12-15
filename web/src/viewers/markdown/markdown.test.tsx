@@ -307,6 +307,42 @@ describe('links and images', () => {
     expect(d.querySelector('video')).not.toHaveAttribute('poster');
   });
 
+  it('drops relative /__serv/ srcset candidates and keeps safe URLs containing commas', () => {
+    const d = html('<img srcset="https://example.com/a,b.png, /__serv/example 2x, https://example.com/c.png 3x">');
+    expect(d.querySelector('img')).toHaveAttribute('srcset', 'https://example.com/a,b.png, https://example.com/c.png 3x');
+  });
+
+  it('drops absolute same-origin /__serv/ srcset candidates', () => {
+    const d = html(`<img srcset="${location.origin}/__serv/example 1x,https://example.com/__serv/example 2x">`);
+    expect(d.querySelector('img')).toHaveAttribute('srcset', 'https://example.com/__serv/example 2x');
+  });
+
+  it('removes srcset when no candidates remain', () => {
+    const d = html('<img srcset="/__serv/example 1x, ../../__serv/other 2x">');
+    expect(d.querySelector('img')).not.toHaveAttribute('srcset');
+  });
+
+  it('removes malformed srcset instead of keeping a partial list', () => {
+    const d = html('<img srcset="img/a.png 1x, img/b.png unknown">');
+    expect(d.querySelector('img')).not.toHaveAttribute('srcset');
+  });
+
+  it('rewrites relative srcset URLs and keeps their density descriptors', () => {
+    const d = html('<img srcset="img/a.png 2x">');
+    expect(d.querySelector('img')).toHaveAttribute('srcset', '/docs/guide/img/a.png 2x');
+  });
+
+  it('guards and rewrites srcset on picture sources', () => {
+    const d = html('<picture><source srcset="/__serv/example 100w, img/a.png 200w"><img src="img/b.png"></picture>');
+    expect(d.querySelector('picture source')).toHaveAttribute('srcset', '/docs/guide/img/a.png 200w');
+  });
+
+  it('rewrites relative srcset URLs inside an archive to ZIP entry URLs', () => {
+    const b = docBase('docs/readme.md', '/__serv/zip/entry?path=/a%20b.zip&entry=docs%2Freadme.md');
+    const d = renderMarkdown('<img srcset="img/a.png 2x">', b);
+    expect(d.querySelector('img')?.getAttribute('srcset')).toBe('/__serv/zip/entry?path=/a%20b.zip&entry=docs%2Fimg%2Fa.png 2x');
+  });
+
   it('resolves images and links inside an archive against the archive', () => {
     const b = docBase('docs/readme.md', '/__serv/zip/entry?path=/a%20b.zip&entry=docs%2Freadme.md');
     expect(b).toEqual({ dir: '/docs/', archive: '/a b.zip' });

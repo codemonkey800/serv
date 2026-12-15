@@ -189,9 +189,43 @@ function isServMediaUrl(ref: string): boolean {
   return url.origin === location.origin && isServUrl(url.pathname.split('/').map(decodeSegment).join('/'));
 }
 
+function rewriteSrcset(value: string, base: DocBase): string {
+  // Read the whole URL token, including internal commas. A trailing comma followed by whitespace
+  // separates a bare URL, and a comma after a descriptor also separates candidates.
+  const urlToken = /[\t\n\f\r ]*([^\t\n\f\r ]+)/y;
+  const descriptorAndSeparator = /([\t\n\f\r ]+(?:0*[1-9]\d*w|(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?x))?[\t\n\f\r ]*(,|$)/y;
+  const kept: string[] = [];
+  while (true) {
+    const token = urlToken.exec(value);
+    if (!token) return '';
+    const bareSeparator = token[1].endsWith(',');
+    const ref = bareSeparator ? token[1].slice(0, -1) : token[1];
+    if (!ref || ref.startsWith(',') || ref.endsWith(',')) return '';
+    try {
+      new URL(ref, document.baseURI);
+    } catch {
+      return '';
+    }
+
+    descriptorAndSeparator.lastIndex = urlToken.lastIndex;
+    const tail = bareSeparator ? null : descriptorAndSeparator.exec(value);
+    if (!bareSeparator && !tail) return '';
+
+    const u = rawRef(ref, base);
+    if (!(isServMediaUrl(ref) || (base.archive == null && u && isServMediaUrl(u)))) {
+      // A rewritten query can end in a comma after rawRef drops its fragment.
+      const url = u?.replace(/,$/, '%2C') ?? ref;
+      kept.push(url + (tail?.[1] ?? ''));
+    }
+
+    if (!bareSeparator && !tail?.[2]) return kept.join(', ');
+    if (tail) urlToken.lastIndex = descriptorAndSeparator.lastIndex;
+  }
+}
+
 /** Rewrites links and media in the sanitized fragment for this document's folder. */
 export function rewrite(frag: DocumentFragment, base: DocBase): void {
-  for (const el of frag.querySelectorAll<HTMLElement>('img[src], video[src], audio[src], source[src], video[poster]')) {
+  for (const el of frag.querySelectorAll<HTMLElement>('img[src], video[src], audio[src], source[src], video[poster], img[srcset], source[srcset]')) {
     for (const attr of ['src', 'poster']) {
       const v = el.getAttribute(attr);
       if (v == null) continue;
@@ -202,6 +236,11 @@ export function rewrite(frag: DocumentFragment, base: DocBase): void {
         continue;
       }
       if (u) el.setAttribute(attr, u);
+    }
+    if (el.matches('img[srcset], source[srcset]')) {
+      const srcset = rewriteSrcset(el.getAttribute('srcset')!, base);
+      if (srcset) el.setAttribute('srcset', srcset);
+      else el.removeAttribute('srcset');
     }
   }
   for (const a of frag.querySelectorAll<HTMLAnchorElement>('a[href]')) {
