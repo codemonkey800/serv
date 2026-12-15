@@ -39,8 +39,10 @@ const MAX_NAME_SEGMENTS: usize = 64;
 const MAX_NAME_BYTES: usize = 4 * 1024;
 /// Per-archive budget for central directory reads, ZIP metadata and the folder index.
 const MAX_INDEX_BYTES: usize = 64 * 1024 * 1024;
-/// Allowance per central entry for ZIP metadata, its key, and index map spare capacity.
-const ZIP_ENTRY_INDEX_BYTES: usize = 384;
+/// Up-front allowance per declared entry for zip's index map and header-offset vector.
+const ZIP_ENTRY_RESERVATION_BYTES: usize = 256;
+/// Additional allowance per header for map growth and bookkeeping across footer retries.
+const ZIP_HEADER_INDEX_BYTES: usize = 128;
 /// Allowance for physical hash buckets per folder, including spare capacity.
 const FOLDER_BUCKETS_PER_ENTRY: usize = 3;
 /// Allowance for row vector capacity, including the minimum allocation for a single row.
@@ -143,7 +145,7 @@ impl Read for SharedFile {
             // The read charge covers the original bytes. Extras may keep a
             // second copy of Unicode names or comments, and each field (at
             // least four bytes on disk) has a parsed slot.
-            ZIP_ENTRY_INDEX_BYTES + extra_len + extra_len / 4 * size_of::<zip::ExtraField>()
+            ZIP_HEADER_INDEX_BYTES + extra_len + extra_len / 4 * size_of::<zip::ExtraField>()
         } else if start == comment.start && self.pos == comment.end && !buf.is_ascii() {
             // A legacy or lossy UTF-8 comment can retain both the original
             // bytes and up to three decoded bytes per input byte.
@@ -216,9 +218,10 @@ const ZIP64_EOCD_SIZE: usize = 56;
 /// Fixed length of a central-directory entry header, including its signature.
 const CENTRAL_HEADER_SIZE: usize = 46;
 
-/// Checks every complete footer in the ZIP search window. The ZIP reader can
-/// fall back to an earlier footer when a later candidate fails to parse.
-fn check_entry_count(reader: &mut (impl Read + Seek)) -> Result<(), ArchiveError> {
+/// Checks every complete footer in the ZIP search window and returns the largest
+/// entry count. The ZIP reader can fall back to an earlier footer when a later
+/// candidate fails to parse.
+fn check_entry_count(reader: &mut (impl Read + Seek)) -> Result<usize, ArchiveError> {
     /// Covers the maximum ZIP comment and the end records the ZIP reader searches.
     const FOOTER_WINDOW: usize =
         u16::MAX as usize + EOCD_SIZE + ZIP64_LOCATOR_SIZE + ZIP64_EOCD_SIZE;
@@ -229,7 +232,7 @@ fn check_entry_count(reader: &mut (impl Read + Seek)) -> Result<(), ArchiveError
     reader.seek(SeekFrom::Start(start))?;
     reader.read_exact(&mut tail)?;
 
-    let mut found = false;
+    let mut max_count = None;
     for (i, end) in tail.windows(EOCD_SIZE).enumerate().rev() {
         if &end[..4] != b"PK\x05\x06" {
             continue;
@@ -238,9 +241,8 @@ fn check_entry_count(reader: &mut (impl Read + Seek)) -> Result<(), ArchiveError
         if i + EOCD_SIZE + comment_len > tail.len() {
             continue;
         }
-        found = true;
-        let count = u16::from_le_bytes(end[10..12].try_into().unwrap());
-        check_count(u64::from(count))?;
+        let zip32_count = u16::from_le_bytes(end[10..12].try_into().unwrap());
+        let mut count = check_count(u64::from(zip32_count))?;
 
         let end_offset = start + i as u64;
         if let Some(locator_offset) = end_offset.checked_sub(ZIP64_LOCATOR_SIZE as u64) {
@@ -250,14 +252,13 @@ fn check_entry_count(reader: &mut (impl Read + Seek)) -> Result<(), ArchiveError
             if &locator[..4] == b"PK\x06\x07" {
                 let offset = u64::from_le_bytes(locator[8..16].try_into().unwrap());
                 let disk = &locator[4..8];
-                check_zip64_count(reader, offset, locator_offset, disk)?;
+                let zip64_count = check_zip64_count(reader, offset, locator_offset, disk)?;
+                count = count.max(zip64_count.unwrap_or_default());
             }
         }
+        max_count = max_count.max(Some(count));
     }
-    if !found {
-        return Err(ArchiveError::Invalid);
-    }
-    Ok(())
+    max_count.ok_or(ArchiveError::Invalid)
 }
 
 fn check_zip64_count(
@@ -265,18 +266,18 @@ fn check_zip64_count(
     offset: u64,
     locator: u64,
     disk: &[u8],
-) -> Result<(), ArchiveError> {
+) -> Result<Option<usize>, ArchiveError> {
     let Some(last) = locator.checked_sub(ZIP64_EOCD_SIZE as u64) else {
-        return Ok(());
+        return Ok(None);
     };
     if offset > last {
-        return Ok(());
+        return Ok(None);
     }
     let mut header = [0; ZIP64_EOCD_SIZE];
     reader.seek(SeekFrom::Start(offset))?;
     reader.read_exact(&mut header)?;
-    if check_zip64_record(&header, offset, locator, disk)? {
-        return Ok(());
+    if let Some(count) = check_zip64_record(&header, offset, locator, disk)? {
+        return Ok(Some(count));
     }
 
     // The locator's offset is relative to the archive, so a prepended stub can
@@ -288,48 +289,48 @@ fn check_zip64_count(
         reader.seek(SeekFrom::Start(pos))?;
         reader.read_exact(&mut buf[..len])?;
         for (i, header) in buf[..len].windows(ZIP64_EOCD_SIZE).enumerate() {
-            if check_zip64_record(header, pos + i as u64, locator, disk)? {
-                return Ok(());
+            if let Some(count) = check_zip64_record(header, pos + i as u64, locator, disk)? {
+                return Ok(Some(count));
             }
         }
         pos += (len - ZIP64_EOCD_SIZE + 1) as u64;
     }
-    Ok(())
+    Ok(None)
 }
 
-/// Returns whether the ZIP reader can select this candidate before continuing its search.
+/// Returns the count if the ZIP reader can select this candidate and end its search.
 fn check_zip64_record(
     header: &[u8],
     pos: u64,
     locator: u64,
     disk: &[u8],
-) -> Result<bool, ArchiveError> {
+) -> Result<Option<usize>, ArchiveError> {
     if &header[..4] != b"PK\x06\x06" {
-        return Ok(false);
+        return Ok(None);
     }
     let size = u64::from_le_bytes(header[4..12].try_into().unwrap());
     if size != locator - pos - 12 {
-        return Ok(false);
+        return Ok(None);
     }
-    let count = u64::from_le_bytes(header[32..40].try_into().unwrap());
-    check_count(count)?;
+    let count = check_count(u64::from_le_bytes(header[32..40].try_into().unwrap()))?;
     if size > MAX_INDEX_BYTES as u64 {
         return Err(ArchiveError::IndexTooLarge);
     }
     let cd_offset = u64::from_le_bytes(header[48..56].try_into().unwrap());
     // The ZIP reader checks the disk fields and space for the fixed entry headers
     // before selecting a ZIP64 record. Continue if it might select another record.
-    Ok(header[16..20] == [0; 4]
+    let selectable = header[16..20] == [0; 4]
         && &header[20..24] == disk
         && header[24..32] == header[32..40]
-        && pos >= cd_offset.saturating_add(count * CENTRAL_HEADER_SIZE as u64))
+        && pos >= cd_offset.saturating_add(count as u64 * CENTRAL_HEADER_SIZE as u64);
+    Ok(selectable.then_some(count))
 }
 
-fn check_count(count: u64) -> Result<(), ArchiveError> {
+fn check_count(count: u64) -> Result<usize, ArchiveError> {
     if count > MAX_ENTRIES as u64 {
         return Err(ArchiveError::TooManyEntries);
     }
-    Ok(())
+    Ok(count as usize)
 }
 
 fn charge_index(remaining: &mut usize, bytes: usize) -> Result<(), ArchiveError> {
@@ -393,7 +394,12 @@ impl ZipIndex {
         };
         // Limit library reads too. The declared directory size is advisory to
         // the ZIP reader, and entry comments and extra fields also cost memory.
-        let archive = check_entry_count(&mut reader).and_then(|()| {
+        let archive = check_entry_count(&mut reader).and_then(|count| {
+            // zip reserves both collections before reading the first header.
+            // They are dropped between candidates, so reserve for the largest one.
+            let mut remaining = parse_budget.load(Relaxed);
+            charge_index(&mut remaining, count * ZIP_ENTRY_RESERVATION_BYTES)?;
+            parse_budget.store(remaining, Relaxed);
             reader.central_comment = Some(0..0);
             ZipArchive::new(reader).map_err(ArchiveError::from)
         });
@@ -833,6 +839,60 @@ impl ZipCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        // Live and peak requested heap bytes on the thread parsing the archive.
+        static PARSE_ALLOCATIONS: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    }
+
+    struct TrackingAllocator;
+
+    impl TrackingAllocator {
+        fn record(allocated: usize, freed: usize) {
+            let _ = PARSE_ALLOCATIONS.try_with(|tracking| {
+                if let Some((live, peak)) = tracking.get() {
+                    let live = live.saturating_add(allocated).saturating_sub(freed);
+                    tracking.set(Some((live, peak.max(live))));
+                }
+            });
+        }
+    }
+
+    unsafe impl GlobalAlloc for TrackingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let ptr = unsafe { System.alloc(layout) };
+            if !ptr.is_null() {
+                Self::record(layout.size(), 0);
+            }
+            ptr
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            Self::record(0, layout.size());
+            unsafe { System.dealloc(ptr, layout) };
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            let ptr = unsafe { System.alloc_zeroed(layout) };
+            if !ptr.is_null() {
+                Self::record(layout.size(), 0);
+            }
+            ptr
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            let ptr = unsafe { System.realloc(ptr, layout, size) };
+            if !ptr.is_null() {
+                Self::record(size, layout.size());
+            }
+            ptr
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: TrackingAllocator = TrackingAllocator;
 
     fn write_zip(path: &Path, name: &str) {
         use zip::write::SimpleFileOptions;
@@ -902,6 +962,37 @@ mod tests {
             ZipIndex::parse(&path),
             Err(ArchiveError::IndexTooLarge)
         ));
+    }
+
+    #[test]
+    fn index_budget_bounds_peak_allocation_with_many_entries_and_comments() {
+        use std::io::BufWriter;
+        use zip::write::{FullFileOptions, SimpleFileOptions};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("many-entries.zip");
+        let mut zip = zip::ZipWriter::new(BufWriter::new(File::create(&path).unwrap()));
+        let comment = "~".repeat(65_000);
+        let options = FullFileOptions::default()
+            .compression_method(CompressionMethod::Stored)
+            .with_file_comment(comment.as_str());
+        for i in 0..900 {
+            zip.start_file(format!("{i}.txt"), options.clone()).unwrap();
+        }
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        for i in 900..150_000 {
+            zip.start_file(format!("{i}.txt"), options).unwrap();
+        }
+        zip.finish().unwrap().into_inner().unwrap();
+
+        PARSE_ALLOCATIONS.set(Some((0, 0)));
+        let result = ZipIndex::parse(&path);
+        let (_, peak) = PARSE_ALLOCATIONS.take().unwrap();
+        assert!(matches!(result, Err(ArchiveError::IndexTooLarge)));
+        assert!(
+            peak <= MAX_INDEX_BYTES,
+            "ZIP parser allocated {peak} bytes with a {MAX_INDEX_BYTES}-byte budget"
+        );
     }
 
     #[test]
