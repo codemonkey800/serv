@@ -11,7 +11,9 @@ serv -a 127.0.0.1 --write ~/inbox
 On a network address, write mode needs a login. See [Safety checks](#safety-checks).
 
 > [!WARNING]
-> Delete is permanent. There is no trash and no undo. The browser asks before every delete, and deleting a folder removes everything in it.
+> Delete is permanent. There is no trash and no undo. The browser asks before every delete.
+
+Recursive delete, including WebDAV DELETE on a folder, refuses the whole folder with `409 Conflict` if it contains entries hidden by `--no-dotfiles` or `--hide`, upload temporary files, or names that cannot be addressed as UTF-8. It also refuses trees with more than 1,000,000 entries or entries more than 256 levels below the folder. The inspection leaves the tree intact on refusal and checks symlinks by their own names without following their targets.
 
 ## Contents
 

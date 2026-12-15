@@ -791,6 +791,45 @@ async fn delete_file_and_folders() {
 }
 
 #[tokio::test]
+async fn recursive_delete_refuses_hidden_and_upload_entries() {
+    let t = spawn(|c| {
+        c.write = true;
+        c.dotfiles = false;
+        c.hide = vec!["*.log".parse().unwrap()];
+    })
+    .await;
+    for name in [".secret", "hidden.log"] {
+        let protected = format!("tree/sub/{name}");
+        t.write(&protected, b"protected");
+        t.write("tree/visible.txt", b"visible");
+        let r = post(&t, "delete", json!({"path": "/tree/", "recursive": true})).await;
+        assert_eq!(r.status(), StatusCode::CONFLICT, "{name}");
+        assert_eq!(error_code(r).await, "conflict");
+        assert_eq!(std::fs::read(t.path(&protected)).unwrap(), b"protected");
+        assert_eq!(
+            std::fs::read(t.path("tree/visible.txt")).unwrap(),
+            b"visible"
+        );
+        std::fs::remove_file(t.path(&protected)).unwrap();
+    }
+    let r = post(&t, "delete", json!({"path": "/tree/", "recursive": true})).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(!t.path("tree").exists());
+
+    let t = writable().await;
+    let part = "tree/sub/.serv-upload-example.part";
+    t.write(part, b"in progress");
+    t.write("tree/visible.txt", b"visible");
+    let r = post(&t, "delete", json!({"path": "/tree/", "recursive": true})).await;
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+    assert_eq!(std::fs::read(t.path(part)).unwrap(), b"in progress");
+    assert_eq!(
+        std::fs::read(t.path("tree/visible.txt")).unwrap(),
+        b"visible"
+    );
+}
+
+#[tokio::test]
 async fn delete_root_is_refused() {
     let t = writable().await;
     t.write("keep.txt", b"x");

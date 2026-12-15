@@ -485,6 +485,37 @@ pub fn rename(ctx: &Ctx, path: &str, new_name: &str) -> WriteResult<Entry> {
     ctx.entry(&src.parent.rel, new_name, &dst)
 }
 
+/// Maximum number of descendants checked before refusing a recursive delete.
+const MAX_DELETE_ENTRIES: usize = 1_000_000;
+/// Maximum depth relative to the folder being deleted.
+const MAX_DELETE_DEPTH: usize = 256;
+
+fn check_delete_tree(path: &Path, names: &NameFilter) -> WriteResult<()> {
+    let entries = walkdir::WalkDir::new(path)
+        .follow_links(false)
+        .follow_root_links(false)
+        .min_depth(1)
+        .max_depth(MAX_DELETE_DEPTH + 1);
+    for (index, entry) in entries.into_iter().enumerate() {
+        let entry = entry.map_err(io::Error::from)?;
+        if index >= MAX_DELETE_ENTRIES || entry.depth() > MAX_DELETE_DEPTH {
+            return Err(WriteError::Conflict(
+                "the folder exceeds the inspection limits for recursive delete",
+            ));
+        }
+        if entry
+            .file_name()
+            .to_str()
+            .is_none_or(|name| names.excludes(name))
+        {
+            return Err(WriteError::Conflict(
+                "the folder holds entries that can't be deleted here",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// `POST delete {path, recursive}`: permanent. A symlink loses the link only.
 pub fn delete(ctx: &Ctx, path: &str, recursive: bool) -> WriteResult<()> {
     let _mutation = MOVE_GATE.write().unwrap_or_else(PoisonError::into_inner);
@@ -492,6 +523,7 @@ pub fn delete(ctx: &Ctx, path: &str, recursive: bool) -> WriteResult<()> {
     ctx.check_pinned(&src)?;
     if src.lmeta.is_dir() {
         if recursive {
+            check_delete_tree(&src.path, &ctx.names)?;
             // std's remove_dir_all removes links inside the tree without following them.
             fs::remove_dir_all(&src.path)?;
         } else {
