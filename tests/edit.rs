@@ -112,6 +112,60 @@ async fn edit_alone_replaces_a_file_without_delete() {
 }
 
 #[tokio::test]
+async fn edit_refuses_a_binary_replacement_during_the_body() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt as _;
+
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let mut config = serv::config::Config::for_root(root.path());
+    config.cache_dir = cache.path().to_path_buf();
+    config.allow_edit = true;
+    let app = serv::app(serv::state::AppState::new(config, None).unwrap());
+    let target = root.path().join("a.txt");
+    std::fs::write(&target, b"old text").unwrap();
+    let (send, mut recv) = tokio::sync::mpsc::channel(1);
+    let (reading, started) = tokio::sync::oneshot::channel();
+    let mut reading = Some(reading);
+    let body = Body::from_stream(futures_util::stream::poll_fn(move |cx| {
+        if let Some(reading) = reading.take() {
+            reading.send(()).unwrap();
+        }
+        recv.poll_recv(cx)
+    }));
+    let request = Request::put("/__serv/api/fs/edit?path=/&name=a.txt&onConflict=overwrite")
+        .header("Host", "localhost")
+        .header("X-Serv-Write", "1")
+        .header("Content-Type", "text/plain;charset=utf-8")
+        .body(body)
+        .unwrap();
+    send.send(Ok::<_, std::io::Error>(bytes::Bytes::from_static(
+        b"first ",
+    )))
+    .await
+    .unwrap();
+    let response = tokio::spawn(app.oneshot(request));
+    tokio::time::timeout(std::time::Duration::from_secs(5), started)
+        .await
+        .expect("the edit started reading the body")
+        .unwrap();
+
+    std::fs::remove_file(&target).unwrap();
+    let binary = b"\xff\xfe\x00";
+    std::fs::write(&target, binary).unwrap();
+    send.send(Ok(bytes::Bytes::from_static(b"last")))
+        .await
+        .unwrap();
+    drop(send);
+
+    let response = response.await.unwrap().unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(std::fs::read(&target).unwrap(), binary);
+    assert!(part_files(root.path()).is_empty());
+}
+
+#[tokio::test]
 async fn if_match_with_the_get_tag_replaces_and_the_new_tag_works_next() {
     let t = server(|_| {}).await;
     t.write("a.txt", b"one");

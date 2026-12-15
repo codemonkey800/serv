@@ -20,7 +20,7 @@ use crate::names::NameFilter;
 use crate::safe_path::{ResolveOpts, Root};
 use crate::search::Search;
 use crate::thumbs::Thumbs;
-use crate::write::Partials;
+use crate::write::{Partials, TargetLocks};
 
 /// Maximum simultaneous ZIP entry and folder download streams per server.
 const MAX_STREAMS: usize = 16;
@@ -54,6 +54,8 @@ pub struct AppState {
     pub access: Arc<Access>,
     /// The partial files of resumable uploads, and their write locks.
     pub partials: Arc<Partials>,
+    /// Per-target locks shared by all upload and edit routes.
+    pub target_locks: Arc<TargetLocks>,
     /// The WebDAV write locks, in memory.
     pub locks: Arc<Locks>,
 }
@@ -85,6 +87,7 @@ impl AppState {
             hashes: Arc::new(Hashes::new()),
             reload: Arc::new(Reload::new(&config, names.clone())),
             partials: Arc::new(Partials::default()),
+            target_locks: Arc::default(),
             locks: Arc::new(Locks::new()),
             config: Arc::new(config),
         })

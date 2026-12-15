@@ -10,10 +10,12 @@
 //! handlers in [`crate::api::fs`] call it from `spawn_blocking`. Every path is resolved with
 //! the follow flag off, so writes never leave the root through a symlink.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
+use std::time::SystemTime;
 
 use percent_encoding::percent_decode_str;
 
@@ -70,14 +72,58 @@ impl From<io::Error> for WriteError {
 
 pub type WriteResult<T> = Result<T, WriteError>;
 
-/// Moves hold this exclusively from source lookup through rename. Other writes can still run
-/// together. Sharing the gate across paths covers aliases and mutations of ancestor folders.
+/// Moves, renames and deletes hold this exclusively from source lookup through mutation.
+/// Sharing the gate across paths covers aliases and mutations of ancestor folders.
 static MOVE_GATE: RwLock<()> = RwLock::new(());
+
+/// Serializes placement at a name in its canonical parent folder.
+#[derive(Debug, Default)]
+pub struct TargetLocks(Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>);
+
+impl TargetLocks {
+    fn with_lock<T>(&self, target: &Path, place: impl FnOnce() -> T) -> T {
+        // Drop the mutex and its last strong reference before cleaning up the entry.
+        let _cleanup = TargetLockCleanup {
+            locks: self,
+            target,
+        };
+        let lock = {
+            let mut locks = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let entry = locks.entry(target.to_owned()).or_default();
+            entry.upgrade().unwrap_or_else(|| {
+                let lock = Arc::new(Mutex::new(()));
+                *entry = Arc::downgrade(&lock);
+                lock
+            })
+        };
+        let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        place()
+    }
+}
+
+struct TargetLockCleanup<'a> {
+    locks: &'a TargetLocks,
+    target: &'a Path,
+}
+
+impl Drop for TargetLockCleanup<'_> {
+    fn drop(&mut self) {
+        let mut locks = self.locks.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // A waiter or a new placement may already have a strong reference.
+        if locks
+            .get(self.target)
+            .is_some_and(|lock| lock.strong_count() == 0)
+        {
+            locks.remove(self.target);
+        }
+    }
+}
 
 /// What every write op needs from the app state.
 #[derive(Debug, Clone)]
 pub struct Ctx {
     pub root: Arc<Root>,
+    pub target_locks: Arc<TargetLocks>,
     /// The folder rules, checked against every write path.
     pub access: Arc<Access>,
     pub caller: Caller,
@@ -347,7 +393,7 @@ pub fn mkdir(ctx: &Ctx, path: &str, name: &str) -> WriteResult<Entry> {
 pub fn rename(ctx: &Ctx, path: &str, new_name: &str) -> WriteResult<Entry> {
     safe_path::validate_name(new_name)?;
     ctx.check_new_name(new_name)?;
-    let _mutation = MOVE_GATE.read().unwrap_or_else(PoisonError::into_inner);
+    let _mutation = MOVE_GATE.write().unwrap_or_else(PoisonError::into_inner);
     let src = locate(ctx, Op::Rename, path)?;
     ctx.check_pinned(&src)?;
     let dst = src.parent.fs_path.join(new_name);
@@ -369,7 +415,7 @@ pub fn rename(ctx: &Ctx, path: &str, new_name: &str) -> WriteResult<Entry> {
 
 /// `POST delete {path, recursive}`: permanent. A symlink loses the link only.
 pub fn delete(ctx: &Ctx, path: &str, recursive: bool) -> WriteResult<()> {
-    let _mutation = MOVE_GATE.read().unwrap_or_else(PoisonError::into_inner);
+    let _mutation = MOVE_GATE.write().unwrap_or_else(PoisonError::into_inner);
     let src = locate(ctx, Op::Delete, path)?;
     ctx.check_pinned(&src)?;
     if src.lmeta.is_dir() {
@@ -503,6 +549,8 @@ pub struct UploadTarget {
     pub on_conflict: OnConflict,
     /// Checked again by [`finish_upload`], just before the move.
     pub preconditions: Preconditions,
+    /// The target an edit was approved to replace, or the absence of one.
+    edit_target: Option<EditTarget>,
     /// The permission bits of the file an edit replaces. [`finish_upload`] gives them to the part
     /// file in place of `--upload-mode`, so a saved script stays executable. Unix only.
     pub permissions: Option<fs::Permissions>,
@@ -514,6 +562,38 @@ pub struct UploadTarget {
     /// [`prepare_dav_put`]), not because the caller holds `delete`: which file that was.
     /// [`finish_upload`] replaces nothing else, so a file that gained content meanwhile is kept.
     pub replaces_empty: Option<FileId>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum EditTarget {
+    Absent,
+    File {
+        id: FileId,
+        len: u64,
+        modified: SystemTime,
+    },
+}
+
+impl EditTarget {
+    fn file(m: &fs::Metadata) -> io::Result<Self> {
+        Ok(Self::File {
+            id: file_id(m),
+            len: m.len(),
+            modified: m.modified()?,
+        })
+    }
+
+    fn recheck(&self, target: &Path, current: Option<&Current>) -> WriteResult<()> {
+        match fs::symlink_metadata(target) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && *self == Self::Absent => Ok(()),
+            Ok(m) if m.is_file() && Self::file(&m)? == *self => {
+                check_editable(target, &m, current)?;
+                Ok(())
+            }
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
+            _ => Err(WriteError::Conflict("the file changed during the edit")),
+        }
+    }
 }
 
 /// Which file a path was: device and inode on Unix, nothing to tell apart elsewhere.
@@ -720,6 +800,7 @@ fn prepare(
     };
     let file_name = file_name.to_string();
     let current = ctx.current(&target);
+    let mut edit_target = None;
     let mut permissions = None;
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut owner: Option<(u32, u32)> = None;
@@ -733,12 +814,17 @@ fn prepare(
         }
         Ok(m) if editing => {
             permissions = check_editable(&target, &m, current.as_ref())?;
+            edit_target = Some(EditTarget::file(&m)?);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
                 owner = Some((m.uid(), m.gid()));
             }
         }
+        Err(e) if editing && e.kind() == io::ErrorKind::NotFound => {
+            edit_target = Some(EditTarget::Absent);
+        }
+        Err(e) if editing => return Err(e.into()),
         _ => {}
     }
     if !preconditions.holds(current.as_ref()) {
@@ -770,6 +856,7 @@ fn prepare(
         file_name,
         on_conflict,
         preconditions,
+        edit_target,
         permissions,
         owner,
         replaces_empty,
@@ -901,13 +988,22 @@ fn reserve_then_rename(part: &Path, target: &Path) -> io::Result<bool> {
 
 /// Places `part` as `name` in `dir`, or as the first free `name (n)` up to `max`. Returns the
 /// name that was used.
-fn place_numbered(part: &Path, dir: &Path, name: &str, max: u32) -> WriteResult<String> {
+fn place_numbered(
+    locks: &TargetLocks,
+    part: &Path,
+    dir: &Path,
+    name: &str,
+    max: u32,
+) -> WriteResult<String> {
     if place_no_replace(part, &dir.join(name))? {
         return Ok(name.to_string());
     }
     for n in 1..=max {
         let candidate = check_numbered_name(name, n)?;
-        if place_no_replace(part, &dir.join(&candidate))? {
+        let target = dir.join(&candidate);
+        // The original name is already locked. Numbering always lengthens the name, so
+        // another placement can never acquire these locks in reverse order.
+        if locks.with_lock(&target, || place_no_replace(part, &target))? {
             return Ok(candidate);
         }
     }
@@ -937,8 +1033,9 @@ pub struct Placed {
 ///
 /// The preconditions are checked again here, just before the move. `If-None-Match: *` is then
 /// decided by the atomic no-replace move itself, whatever `on_conflict` is, so of two racing
-/// uploads exactly one wins and the other is a [`WriteError::Precondition`]. `If-Match` and the
-/// date can only be re-checked by a stat, so a small window remains between that and the rename.
+/// uploads exactly one wins and the other is a [`WriteError::Precondition`]. The target lock
+/// covers both the checks and placement across serv uploads. Local filesystem changes can
+/// still occur between a stat and the rename.
 pub fn finish_upload(ctx: &Ctx, up: &UploadTarget, part: fs::File) -> WriteResult<Placed> {
     if let Some(perms) = &up.permissions {
         // An edit keeps the replaced file's owner and group where it can, and its mode, whatever
@@ -962,16 +1059,34 @@ pub fn finish_upload(ctx: &Ctx, up: &UploadTarget, part: fs::File) -> WriteResul
     }
     // Closed before the move, as before.
     drop(part);
+    let _mutation = MOVE_GATE.read().unwrap_or_else(PoisonError::into_inner);
+    ctx.target_locks
+        .with_lock(&up.target, || place_upload(ctx, up))
+}
+
+fn place_upload(ctx: &Ctx, up: &UploadTarget) -> WriteResult<Placed> {
+    let current = if up.edit_target.is_some() || !up.preconditions.is_empty() {
+        ctx.current(&up.target)
+    } else {
+        None
+    };
+    if !up.preconditions.holds(current.as_ref()) {
+        return Err(WriteError::Precondition);
+    }
+    if let Some(edit_target) = &up.edit_target {
+        edit_target.recheck(&up.target, current.as_ref())?;
+    }
+
     let mut name = up.file_name.clone();
     let mut target = up.target.clone();
     let mut replaced = false;
-    let _mutation = MOVE_GATE.read().unwrap_or_else(PoisonError::into_inner);
-    if !up.preconditions.holds(ctx.current(&up.target).as_ref()) {
-        return Err(WriteError::Precondition);
-    }
     if up.preconditions.requires_absent() {
         if !place_no_replace(&up.part, &up.target)? {
             return Err(WriteError::Precondition);
+        }
+    } else if up.edit_target == Some(EditTarget::Absent) {
+        if !place_no_replace(&up.part, &up.target)? {
+            return Err(WriteError::Conflict(FILE_EXISTS));
         }
     } else {
         match up.on_conflict {
@@ -1004,7 +1119,7 @@ pub fn finish_upload(ctx: &Ctx, up: &UploadTarget, part: fs::File) -> WriteResul
                 let Some(dir) = up.target.parent() else {
                     return Err(WriteError::BadRequest("invalid name"));
                 };
-                name = place_numbered(&up.part, dir, &up.file_name, MAX_COPIES)?;
+                name = place_numbered(&ctx.target_locks, &up.part, dir, &up.file_name, MAX_COPIES)?;
                 target = dir.join(&name);
             }
         }
@@ -1045,6 +1160,22 @@ impl Drop for PartGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn target_locks_drop_unused_entries() {
+        let locks = TargetLocks::default();
+        let target = Path::new("target");
+        let other = Path::new("other");
+        locks.with_lock(target, || {
+            let result: Result<(), ()> = locks.with_lock(other, || {
+                assert_eq!(locks.0.lock().unwrap().len(), 2);
+                Err(())
+            });
+            assert_eq!(result, Err(()));
+            assert_eq!(locks.0.lock().unwrap().len(), 1);
+        });
+        assert!(locks.0.lock().unwrap().is_empty());
+    }
 
     /// A folder is judged by what it is on disk, not by how its path is spelled.
     #[test]
@@ -1136,7 +1267,7 @@ mod tests {
         fs::write(dir.path().join("f.txt"), "0").unwrap();
         fs::write(dir.path().join("f (2).txt"), "2").unwrap();
         let part = part(dir.path(), "new");
-        let name = place_numbered(&part, dir.path(), "f.txt", 2).unwrap();
+        let name = place_numbered(&TargetLocks::default(), &part, dir.path(), "f.txt", 2).unwrap();
         assert_eq!(name, "f (1).txt");
         assert_eq!(
             fs::read_to_string(dir.path().join("f (1).txt")).unwrap(),
@@ -1150,7 +1281,7 @@ mod tests {
     fn place_numbered_keeps_a_free_name() {
         let dir = tempfile::tempdir().unwrap();
         let part = part(dir.path(), "new");
-        let name = place_numbered(&part, dir.path(), "f.txt", 2).unwrap();
+        let name = place_numbered(&TargetLocks::default(), &part, dir.path(), "f.txt", 2).unwrap();
         assert_eq!(name, "f.txt");
     }
 
@@ -1161,7 +1292,8 @@ mod tests {
             fs::write(dir.path().join(n), n).unwrap();
         }
         let part = part(dir.path(), "new");
-        let err = place_numbered(&part, dir.path(), "f.txt", 2).unwrap_err();
+        let err =
+            place_numbered(&TargetLocks::default(), &part, dir.path(), "f.txt", 2).unwrap_err();
         assert!(matches!(
             err,
             WriteError::Conflict("too many copies of that name")
@@ -1174,7 +1306,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join("d")).unwrap();
         let part = part(dir.path(), "new");
-        let name = place_numbered(&part, dir.path(), "d", 2).unwrap();
+        let name = place_numbered(&TargetLocks::default(), &part, dir.path(), "d", 2).unwrap();
         assert_eq!(name, "d (1)");
         assert!(dir.path().join("d").is_dir());
         assert_eq!(fs::read_to_string(dir.path().join("d (1)")).unwrap(), "new");
@@ -1186,7 +1318,7 @@ mod tests {
         let name = format!("{}.txt", "x".repeat(251));
         fs::write(dir.path().join(&name), "old").unwrap();
         let part = part(dir.path(), "new");
-        let err = place_numbered(&part, dir.path(), &name, 2).unwrap_err();
+        let err = place_numbered(&TargetLocks::default(), &part, dir.path(), &name, 2).unwrap_err();
         assert!(matches!(
             err,
             WriteError::BadRequest("the numbered name is too long")
@@ -1196,6 +1328,7 @@ mod tests {
     fn upload_ctx(root: &Path) -> Ctx {
         Ctx {
             root: Arc::new(Root::new(root).unwrap()),
+            target_locks: Arc::default(),
             access: Arc::new(Access::from_flags(crate::access::Ops::NONE, &[], false)),
             caller: Caller::Anonymous,
             names: Arc::new(NameFilter::default()),
@@ -1218,6 +1351,7 @@ mod tests {
             part: part_path.clone(),
             on_conflict,
             preconditions: Preconditions::default(),
+            edit_target: None,
             permissions: None,
             owner: None,
             replaces_empty: None,
@@ -1525,6 +1659,7 @@ mod tests {
             part: part_path.clone(),
             on_conflict,
             preconditions,
+            edit_target: None,
             permissions: None,
             owner: None,
             replaces_empty: None,

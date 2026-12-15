@@ -490,6 +490,7 @@ mod tests {
     fn ctx_for(dir: &Path, dotfiles: bool, follow_external: bool) -> Ctx {
         Ctx {
             root: Arc::new(Root::new(dir).unwrap()),
+            target_locks: Arc::default(),
             access: Arc::new(Access::from_flags(Ops::WRITE, &[], false)),
             caller: Caller::Anonymous,
             names: Arc::new(NameFilter::new(dotfiles, &[]).unwrap()),

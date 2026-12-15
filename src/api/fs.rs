@@ -134,7 +134,7 @@ pub async fn edit(State(s): State<AppState>, req: Request) -> Response {
         Ok(t) => t,
         Err(r) => return r,
     };
-    // `finish_upload` checks the preconditions again just before the rename.
+    // `finish_upload` rechecks the edit target and preconditions under its placement lock.
     match stream_into_place(ctx, up, s.config.max_upload_bytes(), Body::from(text))
         .await
         .map_err(|e| write_error(&s, &asker, e))
@@ -527,6 +527,7 @@ pub async fn delete(State(s): State<AppState>, req: Request) -> Response {
 pub(crate) fn ctx(s: &AppState, caller: Caller) -> Ctx {
     Ctx {
         root: s.root.clone(),
+        target_locks: s.target_locks.clone(),
         access: s.access.clone(),
         caller,
         names: s.names.clone(),

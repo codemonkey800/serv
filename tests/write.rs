@@ -2378,6 +2378,93 @@ async fn upload_if_match() {
 }
 
 #[tokio::test]
+async fn upload_if_match_rechecks_after_streaming() {
+    let t = writable().await;
+    t.write("a.txt", b"original");
+    let tag = get_etag(&t, "/a.txt").await;
+    let (send, recv) = tokio::sync::mpsc::channel(1);
+    let reply = tokio::spawn(
+        req(
+            &t,
+            Method::PUT,
+            "/__serv/api/fs/upload?path=/&name=a.txt&onConflict=overwrite",
+        )
+        .header("If-Match", tag)
+        .body(reqwest::Body::wrap_stream(tokio_stream(recv)))
+        .send(),
+    );
+    send.send(Ok::<_, std::io::Error>(b"first".to_vec()))
+        .await
+        .unwrap();
+    wait_until(|| part_files(t.root_path()).len() == 1).await;
+    t.write("a.txt", b"changed during upload");
+    send.send(Ok(b"last".to_vec())).await.unwrap();
+    drop(send);
+
+    assert_eq!(
+        reply.await.unwrap().unwrap().status(),
+        StatusCode::PRECONDITION_FAILED
+    );
+    assert_eq!(
+        std::fs::read(t.path("a.txt")).unwrap(),
+        b"changed during upload"
+    );
+    assert!(part_files(t.root_path()).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_if_match_uploads_of_one_version_one_wins() {
+    let t = spawn(|c| {
+        c.write = true;
+        c.gzip = true;
+        c.brotli = true;
+    })
+    .await;
+    for _ in 0..20 {
+        t.write("a.txt", b"old");
+        let tag = get_etag(&t, "/a.txt").await;
+        let mut senders = Vec::new();
+        let mut replies = Vec::new();
+        for index in 0..4 {
+            let (send, recv) = tokio::sync::mpsc::channel(1);
+            replies.push(tokio::spawn(
+                req(
+                    &t,
+                    Method::PUT,
+                    "/__serv/api/fs/upload?path=/&name=a.txt&onConflict=overwrite",
+                )
+                .header("If-Match", &tag)
+                .body(reqwest::Body::wrap_stream(tokio_stream(recv)))
+                .send(),
+            ));
+            send.send(Ok::<_, std::io::Error>(
+                format!("upload {index}").into_bytes(),
+            ))
+            .await
+            .unwrap();
+            senders.push(send);
+        }
+        wait_until(|| part_files(t.root_path()).len() == replies.len()).await;
+        drop(senders);
+        let mut winner = None;
+        for (index, reply) in replies.into_iter().enumerate() {
+            match reply.await.unwrap().unwrap().status() {
+                StatusCode::OK => assert!(
+                    winner.replace(index).is_none(),
+                    "two uploads succeeded with the same tag"
+                ),
+                status => assert_eq!(status, StatusCode::PRECONDITION_FAILED),
+            }
+        }
+        assert_eq!(
+            std::fs::read_to_string(t.path("a.txt")).unwrap(),
+            format!("upload {}", winner.expect("one upload succeeded")),
+        );
+        assert!(part_files(t.root_path()).is_empty());
+    }
+}
+
+#[tokio::test]
 async fn upload_if_match_on_a_missing_file_is_412() {
     let t = writable().await;
     let q = "path=/&name=new.txt&onConflict=overwrite";

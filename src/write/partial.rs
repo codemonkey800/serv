@@ -548,8 +548,8 @@ impl Writer {
     /// written (same device and inode on Unix), moves it into place with [`finish_upload`]. `up`
     /// must be the target of this partial, with `up.part` set to [`Writer::path`]. On success the
     /// slot is closed and forgotten and, with `remember`, the answer is kept for
-    /// [`Partials::recall`]. On failure (a name conflict, a failed precondition) the partial
-    /// stays, and so does what the client sent.
+    /// [`Partials::recall`]. A failed placement precondition discards the partial. A name
+    /// conflict leaves the partial available to retry.
     pub fn finish(
         &self,
         ctx: &Ctx,
@@ -574,7 +574,20 @@ impl Writer {
         if ctx.upload_mode.is_none() {
             file.sync_all()?;
         }
-        let placed = finish_upload(ctx, up, file)?;
+        let placed = match finish_upload(ctx, up, file) {
+            Err(WriteError::Precondition) => {
+                match fs::remove_file(&self.path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(WriteError::from(e).into()),
+                }
+                self.slot.close();
+                drop(st);
+                self.partials.forget(&self.path, &self.slot);
+                return Err(WriteError::Precondition.into());
+            }
+            result => result?,
+        };
         // The answer is kept before the slot closes, and under the lock, so a request that
         // finds the slot closed or the lock free also finds the answer.
         if remember {
@@ -655,6 +668,7 @@ mod tests {
     fn ctx_for(root: &Path, caller: Caller) -> Ctx {
         Ctx {
             root: Arc::new(Root::new(root).unwrap()),
+            target_locks: Arc::default(),
             access: Arc::new(Access::from_flags(Ops::ALL, &[], false)),
             caller,
             names: Arc::new(NameFilter::default()),
@@ -985,6 +999,29 @@ mod tests {
         assert_eq!(placed.entry.name, "f (1).txt");
         assert_eq!(fs::read(root.join("f (1).txt")).unwrap(), b"new");
         assert!(!up.part.exists());
+    }
+
+    #[test]
+    fn a_failed_precondition_at_finish_discards_the_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx(dir.path());
+        let target = dir.path().join("f.txt");
+        fs::write(&target, "old").unwrap();
+        let preconditions = Preconditions {
+            if_match: Some(super::super::Current::at(&target).unwrap().etag),
+            ..Default::default()
+        };
+        let mut up =
+            prepare_upload(&ctx, "/", "f.txt", OnConflict::Overwrite, preconditions).unwrap();
+        up.part = part_path(&ctx, &up, None);
+        let w = partials().writer(up.part.clone(), false);
+        w.append(0, b"new").unwrap();
+        fs::write(&target, "changed").unwrap();
+        let err = w.finish(&ctx, &up, 3, true).unwrap_err();
+        assert!(matches!(err, AppendError::Write(WriteError::Precondition)));
+        assert_eq!(fs::read(target).unwrap(), b"changed");
+        assert!(!up.part.exists());
+        assert!(w.slot.is_closed());
     }
 
     #[cfg(unix)]
