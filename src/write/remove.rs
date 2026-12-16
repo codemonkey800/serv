@@ -393,7 +393,12 @@ mod tests {
             let tree = fixture.path().join("tree");
             fs::create_dir_all(tree.join("sub")).unwrap();
             let file = tree.join("sub").join(OsStr::from_bytes(name));
-            fs::write(&file, b"protected").unwrap();
+            if let Err(e) = fs::write(&file, b"protected") {
+                // UTF-8-only file systems such as APFS refuse the name outright, so no
+                // such entry can exist there to protect.
+                assert_eq!(e.raw_os_error(), Some(libc::EILSEQ), "{e}");
+                continue;
+            }
             let expect = fs::symlink_metadata(&tree).unwrap();
 
             let result = remove_tree(fixture.path(), OsStr::new("tree"), &expect, &names);
