@@ -810,6 +810,9 @@ mod tests {
         }
         #[cfg(unix)]
         emit("pub/link/index.html");
+        // Off Unix there is no symlink, so a private page is the batch's non-CSS path.
+        #[cfg(not(unix))]
+        emit("private/index.html");
         emit("pub/site.css");
         drop(on_event);
 
@@ -826,12 +829,9 @@ mod tests {
         }
         .run(&root, &subscribers, &names, false, false);
 
-        // The symlinked `index.html` is the batch's only non-CSS path; without it (no symlink
-        // off Unix) every readable path is CSS.
-        #[cfg(unix)]
+        // The spilled `index.html` makes the full-access event a reload however the queue
+        // splits across debounce windows.
         assert_eq!(all.try_recv().unwrap().event, "reload");
-        #[cfg(not(unix))]
-        assert_eq!(all.try_recv().unwrap().event, "css");
         assert_eq!(
             public.try_recv().unwrap(),
             Change {
