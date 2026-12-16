@@ -1027,8 +1027,14 @@ mod tests {
         assert_eq!(status_of(&err), StatusCode::INSUFFICIENT_STORAGE);
         assert_eq!(read(tmp.path(), "dst/old"), "old");
         j.limits.max_bytes = 6;
-        assert!(copy(&j).unwrap().failures.is_empty());
-        assert_eq!(read(tmp.path(), "dst/d/b"), "def");
+        #[cfg(unix)]
+        {
+            assert!(copy(&j).unwrap().failures.is_empty());
+            assert_eq!(read(tmp.path(), "dst/d/b"), "def");
+        }
+        // Replacing a folder needs recursive deletion, which is refused off Unix.
+        #[cfg(not(unix))]
+        assert_recursive_delete_refused(&j, tmp.path(), "dst/old", "old");
     }
 
     #[test]
@@ -1275,10 +1281,37 @@ mod tests {
         assert!(matches!(err, WriteError::Precondition), "{err:?}");
         assert_eq!(read(tmp.path(), "dst/old.txt"), "old");
         j.overwrite = true;
-        let out = copy(&j).unwrap();
-        assert!(out.replaced);
-        assert!(!tmp.path().join("dst/old.txt").exists());
-        assert_eq!(read(tmp.path(), "dst/a.txt"), "new");
+        #[cfg(unix)]
+        {
+            let out = copy(&j).unwrap();
+            assert!(out.replaced);
+            assert!(!tmp.path().join("dst/old.txt").exists());
+            assert_eq!(read(tmp.path(), "dst/a.txt"), "new");
+        }
+        // Replacing a folder needs recursive deletion, which is refused off Unix.
+        #[cfg(not(unix))]
+        assert_recursive_delete_refused(&j, tmp.path(), "dst/old.txt", "old");
+    }
+
+    /// Off Unix, a COPY over an existing folder is a 409 that leaves the folder as it was.
+    #[cfg(not(unix))]
+    fn assert_recursive_delete_refused(j: &Job, root: &Path, kept: &str, body: &str) {
+        let err = copy(j).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                WriteError::Conflict("recursive folder deletion is unavailable on this platform")
+            ),
+            "{err:?}"
+        );
+        assert_eq!(status_of(&err), StatusCode::CONFLICT);
+        assert_eq!(read(root, kept), body);
+        let leftovers: Vec<_> = fs::read_dir(root.join("dst"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| is_upload_temp(n))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
     #[test]
