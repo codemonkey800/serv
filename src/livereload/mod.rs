@@ -826,7 +826,12 @@ mod tests {
         }
         .run(&root, &subscribers, &names, false, false);
 
+        // The symlinked `index.html` is the batch's only non-CSS path; without it (no symlink
+        // off Unix) every readable path is CSS.
+        #[cfg(unix)]
         assert_eq!(all.try_recv().unwrap().event, "reload");
+        #[cfg(not(unix))]
+        assert_eq!(all.try_recv().unwrap().event, "css");
         assert_eq!(
             public.try_recv().unwrap(),
             Change {
