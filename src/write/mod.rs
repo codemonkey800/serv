@@ -1060,7 +1060,7 @@ fn check_editable(
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW);
     }
-    let file = opts.open(target).map_err(|e| {
+    let file = opts.open(target).map_err(|e| -> WriteError {
         #[cfg(unix)]
         if e.raw_os_error() == Some(libc::ELOOP) {
             return WriteError::Conflict(SYMLINK);
