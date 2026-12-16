@@ -4,7 +4,7 @@ mod common;
 
 use axum::body::to_bytes;
 use axum::http::StatusCode;
-use axum::http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE};
+use axum::http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, REFERRER_POLICY};
 use serv::config::Config;
 use serv::prefix::PathPrefix;
 use serv::state::AppState;
@@ -57,7 +57,6 @@ async fn shell_has_html_no_cache_and_strict_csp() {
         "img-src * data: blob:",
         "media-src 'self' blob:",
         "style-src 'self' 'unsafe-inline'",
-        "script-src 'self' 'wasm-unsafe-eval'",
         "worker-src 'self' blob:",
         "font-src 'self' blob: data:",
         "frame-src 'self'",
@@ -76,6 +75,12 @@ async fn shell_has_html_no_cache_and_strict_csp() {
         assert!(
             token != "'unsafe-inline'" && token != "'unsafe-eval'",
             "script-src allows {token}"
+        );
+    }
+    for token in ["'strict-dynamic'", "'wasm-unsafe-eval'"] {
+        assert!(
+            script_src.split_whitespace().any(|t| t == token),
+            "script-src lacks {token}: {script_src}"
         );
     }
     assert!(body.contains("<html"), "shell body: {body}");
@@ -239,4 +244,91 @@ async fn shell_has_one_noscript_link_to_the_plain_listing() {
         assert!(open > html.find("<body").unwrap(), "{html}");
         assert!(close < html.find("</body>").unwrap(), "{html}");
     }
+}
+
+/// The directive named `name` in `csp`, trimmed, if there is one.
+fn directive<'a>(csp: &'a str, name: &str) -> Option<&'a str> {
+    csp.split(';')
+        .map(str::trim)
+        .find(|d| d.split_whitespace().next() == Some(name))
+}
+
+#[tokio::test]
+async fn shell_csp_restricts_base_and_form_targets() {
+    let (headers, _) = shell_html().await;
+    let csp = headers[CONTENT_SECURITY_POLICY].to_str().unwrap();
+    assert_eq!(directive(csp, "base-uri"), Some("base-uri 'none'"), "{csp}");
+    assert_eq!(
+        directive(csp, "form-action"),
+        Some("form-action 'self'"),
+        "{csp}"
+    );
+}
+
+#[tokio::test]
+async fn shell_sends_a_same_origin_referrer_policy() {
+    let (headers, _) = shell_html().await;
+    assert_eq!(headers[REFERRER_POLICY], "same-origin");
+
+    let s = common::spawn(|_| {}).await;
+    let res = s.get("/?browse").await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.headers()[REFERRER_POLICY.as_str()], "same-origin");
+}
+
+/// The nonce in the shell CSP's `script-src`.
+fn script_nonce(headers: &axum::http::HeaderMap) -> String {
+    let csp = headers[CONTENT_SECURITY_POLICY].to_str().unwrap();
+    let script = directive(csp, "script-src").expect(csp);
+    let token = script
+        .split_whitespace()
+        .find_map(|t| t.strip_prefix("'nonce-")?.strip_suffix('\''))
+        .unwrap_or_else(|| panic!("no nonce in {script}"));
+    token.to_string()
+}
+
+#[tokio::test]
+async fn every_shell_script_carries_the_header_nonce() {
+    let (headers, body) = shell_html().await;
+    let nonce = script_nonce(&headers);
+    assert!(nonce.len() >= 22, "short nonce {nonce}");
+    let tags: Vec<&str> = body.split("<script").skip(1).collect();
+    assert!(!tags.is_empty(), "{body}");
+    for tag in tags {
+        let open = tag.split('>').next().unwrap_or("");
+        assert!(
+            open.contains(&format!(" nonce=\"{nonce}\"")),
+            "<script{open}> lacks nonce {nonce}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn two_shell_responses_get_different_nonces() {
+    let (a, _) = shell_html().await;
+    let (b, _) = shell_html().await;
+    assert_ne!(script_nonce(&a), script_nonce(&b));
+}
+
+#[tokio::test]
+async fn a_conditional_shell_request_gets_the_page_for_its_nonce() {
+    let s = common::spawn(|_| {}).await;
+    let first = s.get("/?browse").await;
+    assert_eq!(first.status(), 200);
+    assert!(
+        !first.headers().contains_key("etag"),
+        "{:?}",
+        first.headers()
+    );
+    let res = s
+        .client
+        .get(s.at("/?browse"))
+        .header("If-None-Match", "*")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let nonce = script_nonce(res.headers());
+    let body = res.text().await.unwrap();
+    assert!(body.contains(&format!("nonce=\"{nonce}\"")), "{body}");
 }

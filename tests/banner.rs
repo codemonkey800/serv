@@ -97,6 +97,51 @@ fn render_warnings() {
 }
 
 #[test]
+fn render_warns_about_plain_http_auth_on_network_addresses() {
+    let mut c = cfg();
+    c.auth = vec!["alice:pw".into()];
+    for address in [V4_ANY, V6_ANY, LAN[0]] {
+        c.address = vec![V4_LOOP.into(), address.into()];
+        let out = banner_of(&c, Path::new("/r"));
+        assert!(
+            out.contains("passwords cross the network in clear text"),
+            "{out}"
+        );
+        assert!(out.contains("TLS-terminating reverse proxy"), "{out}");
+    }
+}
+
+#[test]
+fn render_omits_plain_http_auth_warning_without_network_http_sign_ins() {
+    let mut c = cfg();
+    c.auth = vec!["alice:pw".into()];
+    c.address = vec![
+        V4_LOOP.into(),
+        V6_LOOP.into(),
+        Ipv4Addr::LOCALHOST.to_ipv6_mapped().into(),
+    ];
+    let check = |config: &Config| {
+        let out = banner_of(config, Path::new("/r"));
+        assert!(
+            !out.contains("passwords cross the network in clear text"),
+            "{out}"
+        );
+    };
+    check(&c);
+
+    c.address = vec![unix("/run/serv/serv.sock")];
+    check(&c);
+
+    c.address = vec![V4_ANY.into()];
+    c.tls = true;
+    check(&c);
+
+    c.tls = false;
+    c.auth.clear();
+    check(&c);
+}
+
+#[test]
 fn render_names_the_write_operations_that_are_on() {
     let urls = urls_for(&cfg(), 8080, &[]);
     let banner = |c: &Config| render(c, Path::new("/r"), &urls, false);

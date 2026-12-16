@@ -14,6 +14,7 @@ Every setting is a flag, an environment variable and a config file key. This pag
 - [Serve one file](#serve-one-file)
 - [Random route](#random-route)
 - [Live reload](#live-reload)
+- [Allowed hosts](#allowed-hosts)
 - [Custom headers](#custom-headers)
 - [Health check](#health-check)
 - [Shell completions and man page](#shell-completions-and-man-page)
@@ -98,6 +99,7 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `-e`, `--ext <EXT>`               | Extension tried for extension-less paths. Default `html` | `SERV_EXT` |
 | `-s`, `--silent`                  | No banner and no request log on the terminal. A `--log-file` is still written | `SERV_SILENT` |
 | `--cors[=HEADERS]`                | Enable CORS, optionally with extra allowed headers | `SERV_CORS` |
+| `--allowed-hosts <HOST>[,<HOST>...]` | Protect against DNS rebinding by allowing only literal IPs, localhost names, and [listed hostnames](#allowed-hosts) | `SERV_ALLOWED_HOSTS` |
 | `--header <NAME: VALUE>`          | Add a [header](#custom-headers) to every response, like `--header 'X-Frame-Options: DENY'`. Repeat it for more. It never replaces a header serv sets | `SERV_HEADER` |
 | `-o[=PATH]`                       | Open the browser after starting | `SERV_OPEN` |
 | `-c <SECS>`                       | Cache-Control max-age. `-1` sends `no-store`. Unset sends `no-cache` with an ETag | `SERV_CACHE` |
@@ -107,11 +109,11 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `--log-file <FILE>`               | Write the request log to this file instead of the terminal. Append only, no colour, no rotation. See [logging](logging.md) | `SERV_LOG_FILE` |
 | `-P`, `--proxy <URL>`             | Proxy requests that resolve to nothing | `SERV_PROXY` |
 | `--spa[=FILE]`                    | Serve this root file, default `index.html`, for unknown extension-less HTML requests | `SERV_SPA` |
-| `--auth <USER:PASS>`              | Add a basic auth user. `PASS` can be a `sha256:` or `sha512:` hash. Repeat it for more users. See [logins](auth.md) | `SERV_AUTH` |
+| `--auth <USER:PASS>`              | Add a basic auth user. `PASS` can be an Argon2id, `sha256:` or `sha512:` hash. Repeat it for more users. See [logins](auth.md) | `SERV_AUTH` |
 | `--auth-file <FILE>`              | Add basic auth users from a file, one `USER:PASS` per line | `SERV_AUTH_FILE` |
 | `--username <USER>`               | Basic auth user | `SERV_USERNAME` |
-| `--password <PASS>`               | Basic auth password, or its `sha256:` or `sha512:` hash | `SERV_PASSWORD` |
-| `--hash-password[=SCHEME]`        | Print the hash of a password, and exit. Asked for without echo on a terminal, else read from stdin (not hidden, one line). `SCHEME` is `sha256` (default) or `sha512` |  |
+| `--password <PASS>`               | Basic auth password, or its Argon2id, `sha256:` or `sha512:` hash | `SERV_PASSWORD` |
+| `--hash-password[=SCHEME]`        | Print the hash of a password, and exit. Asked for without echo on a terminal, else read from stdin (not hidden, one line). `SCHEME` is `argon2id` (default), `sha256` or `sha512` |  |
 | `-S`, `--tls`, `--ssl`            | Serve HTTPS | `SERV_TLS` |
 | `-C`, `--cert <FILE>`             | TLS certificate. Default `cert.pem` | `SERV_CERT` |
 | `-K`, `--key <FILE>`              | TLS private key. Default `key.pem` | `SERV_KEY` |
@@ -135,7 +137,7 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `--upload-mode <OCTAL>`           | File mode for uploaded files, like `644`. Unix only. Default: the umask decides | `SERV_UPLOAD_MODE` |
 | `--upload-expiry <DURATION>`      | How long an unfinished upload is kept for [resuming](write-mode.md#resumable-uploads), like `30m`, `24h` or `7d`. Default `24h` | `SERV_UPLOAD_EXPIRY` |
 | `--follow-external-symlinks`      | Serve symlinks that point outside the root | `SERV_FOLLOW_EXTERNAL_SYMLINKS` |
-| `--cache-dir <DIR>`               | Thumbnail cache. Default the OS cache folder plus `/serv` | `SERV_CACHE_DIR` |
+| `--cache-dir <DIR>`               | Thumbnail cache. Defaults to the OS cache folder plus `/serv`. If its real location is at or inside the served folder, serv hides it and any symlinks to it from reads, listings, search, folder downloads, live reload and WebDAV, and refuses writes to it. Folders that contain the cache cannot be renamed, moved or deleted. Above 512 MiB, a background task removes the oldest thumbnails by modification time until usage reaches about 80% of the cap. | `SERV_CACHE_DIR` |
 | `--no-thumbs`                     | Turn off thumbnails | `SERV_NO_THUMBS` |
 | `--no-readme`                     | Don't show a folder's [README](file-browser.md#readme-panel) below its listing | `SERV_NO_README` |
 | `--title <TEXT>`                  | [Label for the share](file-browser.md#title), shown as the page title, in the browser's header and in the banner | `SERV_TITLE` |
@@ -147,6 +149,11 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `--manpage`                       | Print the [man page](#shell-completions-and-man-page) (roff) and exit |  |
 | `-v`, `--version`                 | Print the version |  |
 | `-h`, `--help`                    | Print help |  |
+
+With `--tls`, serv refuses to start if the private key (`-K`, `--key`, or
+`SERV_KEY`) resolves to a file inside the served folder or to the file being
+served in single-file mode. The check resolves symlinks. The public certificate
+may be inside the served folder.
 
 ## Environment variables
 
@@ -203,6 +210,7 @@ The key is the flag's name without the dashes in front, so `--no-dotfiles` is `n
 | Everything else | A string | `path-prefix = "/files"` |
 | `address`, `hide` | A string, or a list of strings | `address = ["127.0.0.1", "::1"]`, `hide = ["*.log", "node_modules"]` |
 | `auth` | A list of strings | `auth = ["alice:pw1"]` |
+| `allowed-hosts` | A list of hostnames | `allowed-hosts = ["files.example", "*.files.example"]` |
 | `header` | A list of strings | `header = ["X-Frame-Options: DENY"]` |
 
 - **Only `--config` or `SERV_CONFIG` loads a file.** serv never looks for `serv.toml` on its own.
@@ -211,7 +219,7 @@ The key is the flag's name without the dashes in front, so `--no-dotfiles` is `n
 - **`upload-mode` is a string.** Write `upload-mode = "644"`. A bare number is refused, because TOML reads it as decimal.
 - **`upload-expiry` is a string.** Write `upload-expiry = "12h"`. A bare number is refused.
 - **Put top-level keys before the first `[[user]]` or `[[access]]`.** TOML reads a key after either header as part of that table, so serv refuses it.
-- **Passwords can be hashes.** A `password` or `auth` value can be a `sha256:` or `sha512:` [hash](auth.md#hashed-passwords), as `bob` is above.
+- **Passwords can be hashes.** A `password` or `auth` value can be an Argon2id, `sha256:` or `sha512:` [hash](auth.md#hashed-passwords), as `bob` is above.
 - **Keep passwords out of the served folder.** Hashed or not, treat a file with passwords as a secret: keep it out of version control and out of the served folder. serv refuses to start when a file with `[[user]]`, `auth` or `password` is inside the folder it serves, even if a flag overrides those keys. Move the file out, give the passwords with `SERV_AUTH`, or move them to an `auth-file` outside the folder. A file without passwords can sit in the folder, but it is served like any other file, so `/serv.toml` is downloadable.
 - **Access rules** go in `[[access]]` tables: a `path` and an `allow` table of grants, such as `allow = { anyone = "read", alice = "all" }`. `path` is relative to the served folder, like the `DIR` in `--allow-upload=DIR`. They only work in a config file, and the flags `--allow-*=DIR` and `--anonymous=DIR` can't be combined with them. See [Rules in the config file](auth.md#rules-in-the-config-file).
 
@@ -296,6 +304,15 @@ The banner URLs, the QR code and `-o` carry the route. Every other path is a 404
 - **CSS in place.** When only `.css` files change, stylesheets reload in place. Any other change reloads the page.
 - **Batched.** Changes are batched for 100 ms, so a build that writes many files causes one reload.
 - **Hidden names.** Changes to names hidden by `--hide`, or to dotfiles with `--no-dotfiles`, cause no reload.
+
+## Allowed hosts
+
+Set `--allowed-hosts 'files.example,*.files.example'` to enable the Host check. Hostnames match
+case-insensitively, and serv ignores the request port and an optional final DNS dot. A wildcard
+matches subdomains at any depth and excludes the apex.
+IP literals, `localhost` and subdomains of `localhost` always pass the check. When enabled, a
+missing host or a host outside the allowlist receives HTTP 403. A config file with
+`allowed-hosts = []` enables the check with only the built-in hosts.
 
 ## Custom headers
 

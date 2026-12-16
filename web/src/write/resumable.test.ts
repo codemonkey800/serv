@@ -47,13 +47,14 @@ function scripted(patches: Step[], heads: (WireResult | 'hang')[] = []) {
   return { wire, log, patched, headed, deleted };
 }
 
+const uploadToken = '0123456789abcdef';
 const file = (text: string) => new Blob([text]);
 const request = (text = '0123456789', extra: Partial<ResumableRequest> = {}): ResumableRequest => ({
   dir: '/in box/',
   name: 'a b.txt',
   onConflict: 'fail',
   file: file(text),
-  token: 'tok',
+  token: uploadToken,
   ...extra,
 });
 const instant = () => vi.fn((_ms: number) => Promise.resolve());
@@ -70,7 +71,7 @@ describe('resumableSender', () => {
     const t = send(request(), () => undefined);
     expect(await t.done).toEqual({ status: 200, body: '{"name":"a"}' });
     expect(log).toEqual(['PATCH 0']);
-    expect(patched[0]).toMatchObject({ offset: 0, length: 10, token: 'tok', dir: '/in box/', name: 'a b.txt' });
+    expect(patched[0]).toMatchObject({ offset: 0, length: 10, token: uploadToken, dir: '/in box/', name: 'a b.txt' });
     expect(await patched[0].body.text()).toBe('0123456789');
   });
 
@@ -84,7 +85,7 @@ describe('resumableSender', () => {
     expect(sleep).toHaveBeenCalledWith(1000);
     expect(patched[1]).toMatchObject({ offset: 4, length: 10 });
     expect(await patched[1].body.text()).toBe('456789');
-    expect(headed[0]).toMatchObject({ dir: '/in box/', name: 'a b.txt', token: 'tok' });
+    expect(headed[0]).toMatchObject({ dir: '/in box/', name: 'a b.txt', token: uploadToken });
   });
 
   it('reports progress as the offset plus the bytes sent, and flags resuming', async () => {
@@ -277,7 +278,7 @@ describe('resumableSender', () => {
     t.abort();
     expect(await t.done).toEqual({ status: -1, body: '' });
     expect(log).toEqual(['PATCH 0', 'DELETE']);
-    expect(deleted[0]).toMatchObject({ name: 'a b.txt', token: 'tok' });
+    expect(deleted[0]).toMatchObject({ name: 'a b.txt', token: uploadToken });
   });
 
   it('abort during the wait stops the retry', async () => {
@@ -393,13 +394,38 @@ describe('xhrWire', () => {
     }
   }
 
+  it('sends the same strong token on PATCH, HEAD and DELETE', async () => {
+    vi.stubGlobal('XMLHttpRequest', FakeXhr);
+    const transfer = resumableSender()(request('abc', { token: undefined, resume: true }), () => undefined);
+    try {
+      const head = FakeXhr.last;
+      expect(head.method).toBe('HEAD');
+      const token = head.headers['Upload-Token'];
+      expect(token).toMatch(/^[A-Za-z0-9._-]{16,64}$/);
+      head.status = 204;
+      head.reply = { 'Upload-Offset': '1' };
+      head.onload?.();
+
+      await vi.waitFor(() => expect(FakeXhr.last.method).toBe('PATCH'));
+      expect(FakeXhr.last.headers['Upload-Token']).toBe(token);
+      transfer.abort();
+      expect(FakeXhr.last.method).toBe('DELETE');
+      expect(FakeXhr.last.headers['Upload-Token']).toBe(token);
+      FakeXhr.last.onload?.();
+    } finally {
+      transfer.abort();
+      await transfer.done;
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('builds the PATCH, HEAD and DELETE requests and reads Upload-Offset', async () => {
     vi.stubGlobal('XMLHttpRequest', FakeXhr);
     try {
       setPrefixForTest('/files');
       const body = new Blob(['xyz']);
       const p = xhrWire.patch(
-        { dir: '/a b/', name: 'c&d.txt', onConflict: 'rename', token: 'T', offset: 5, length: 8, body },
+        { dir: '/a b/', name: 'c&d.txt', onConflict: 'rename', token: uploadToken, offset: 5, length: 8, body },
         () => undefined,
       );
       const x = FakeXhr.last;
@@ -410,7 +436,7 @@ describe('xhrWire', () => {
         Accept: 'application/json',
         'Upload-Offset': '5',
         'Upload-Length': '8',
-        'Upload-Token': 'T',
+        'Upload-Token': uploadToken,
       });
       expect(x.sent).toBe(body);
       x.status = 204;
@@ -418,14 +444,14 @@ describe('xhrWire', () => {
       x.onload?.();
       expect(await p.done).toEqual({ status: 204, body: '', offset: 8 });
 
-      const h = xhrWire.head({ dir: '/a/', name: 'f' });
+      const h = xhrWire.head({ dir: '/a/', name: 'f', token: uploadToken });
       expect(FakeXhr.last.method).toBe('HEAD');
       expect(FakeXhr.last.url).toBe('/files/__serv/api/fs/upload?path=/a/&name=f');
-      expect(FakeXhr.last.headers['Upload-Token']).toBeUndefined();
+      expect(FakeXhr.last.headers['Upload-Token']).toBe(uploadToken);
       FakeXhr.last.onerror?.();
       expect(await h.done).toEqual({ status: 0, body: '', offset: null });
 
-      const d = xhrWire.del({ dir: '/a/', name: 'f', token: 'T' });
+      const d = xhrWire.del({ dir: '/a/', name: 'f', token: uploadToken });
       expect(FakeXhr.last.method).toBe('DELETE');
       FakeXhr.last.onload?.();
       await d;

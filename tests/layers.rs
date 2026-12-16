@@ -169,6 +169,161 @@ async fn no_compress_turns_compression_off() {
 }
 
 #[tokio::test]
+async fn allowed_hosts_refuses_foreign_host() {
+    let s = common::spawn(|c| c.allowed_hosts = Some(vec!["files.example".into()])).await;
+    let res = s
+        .client
+        .get(s.at("/__serv/api/info"))
+        .header(header::HOST, "evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        res.json::<serde_json::Value>().await.unwrap()["error"],
+        "host_not_allowed"
+    );
+}
+
+#[tokio::test]
+async fn allowed_hosts_is_off_by_default() {
+    let s = common::spawn(|_| {}).await;
+    let res = s
+        .client
+        .get(s.at("/__serv/api/info"))
+        .header(header::HOST, "evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn allowed_hosts_matches_exact_wildcard_and_builtin_names() {
+    for (entry, cases) in [
+        (
+            "files.example",
+            &[
+                ("files.example:8080", StatusCode::OK),
+                ("FILES.EXAMPLE", StatusCode::OK),
+                ("files.example.", StatusCode::OK),
+                ("sub.files.example", StatusCode::FORBIDDEN),
+                ("127.0.0.1:8080", StatusCode::OK),
+                ("[::1]", StatusCode::OK),
+                ("localhost", StatusCode::OK),
+                ("app.localhost", StatusCode::OK),
+            ][..],
+        ),
+        (
+            "*.FILES.EXAMPLE",
+            &[
+                ("a.files.example", StatusCode::OK),
+                ("b.a.files.example", StatusCode::OK),
+                ("files.example", StatusCode::FORBIDDEN),
+                ("notfiles.example", StatusCode::FORBIDDEN),
+            ][..],
+        ),
+    ] {
+        let s = common::spawn(|c| c.allowed_hosts = Some(vec![entry.into()])).await;
+        for &(host, status) in cases {
+            let res = s
+                .client
+                .get(s.at("/__serv/api/info"))
+                .header(header::HOST, host)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), status, "{entry} with {host}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn allowed_hosts_covers_router_and_fallback_before_auth() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = Config::for_root(root.path());
+    config.cache_dir = root.path().join(".cache");
+    config.allowed_hosts = Some(vec!["files.example".into()]);
+    config.username = Some("alice".into());
+    config.password = Some("pw".into());
+    config.webdav = true;
+    config.proxy = Some("http://127.0.0.1:1".into());
+    config.header = vec!["X-Test: present".into()];
+    let state = AppState::new(config, None).unwrap();
+    let router = serv::app(state);
+    for (method, uri, host, status) in [
+        (
+            "GET",
+            "/__serv/api/info",
+            Some("evil.example"),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "GET",
+            "/file.txt",
+            Some("evil.example"),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "PROPFIND",
+            "/dav/",
+            Some("evil.example"),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "GET",
+            "/upstream",
+            Some("evil.example"),
+            StatusCode::FORBIDDEN,
+        ),
+        ("GET", "/", None, StatusCode::FORBIDDEN),
+        (
+            "GET",
+            "https://files.example:8080/",
+            None,
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "GET",
+            "https://files.example/",
+            Some("evil.example"),
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let mut request = axum::http::Request::builder().method(method).uri(uri);
+        if let Some(host) = host {
+            request = request.header(header::HOST, host);
+        }
+        let response = router
+            .clone()
+            .oneshot(request.body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{method} {uri} with {host:?}");
+        assert_eq!(response.headers()["x-test"], "present");
+    }
+}
+
+#[test]
+fn allowed_hosts_validates_entries() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = Config::for_root(root.path());
+    for bad in [
+        "",
+        "*",
+        "files.*",
+        "https://files.example",
+        "files.example:8080",
+        "files.example/path",
+        "a..example",
+    ] {
+        config.allowed_hosts = Some(vec![bad.into()]);
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("--allowed-hosts"), "{bad:?}: {err}");
+    }
+}
+
+#[tokio::test]
 async fn cors_headers_on_and_off() {
     let off = common::spawn(|_| {}).await;
     let res = off
@@ -631,11 +786,14 @@ fn log_line_format() {
 
 #[test]
 fn log_dates_utc_and_local() {
-    use chrono::{FixedOffset, TimeZone, Utc};
+    use jiff::{
+        Timestamp,
+        tz::{Offset, TimeZone},
+    };
     use serv::layers::{format_local, format_utc};
     // 2026-12-01T18:00:00Z is a Tuesday.
     let t = 1_796_148_000;
-    let at = |secs| Utc.timestamp_opt(secs, 0).unwrap();
+    let at = |secs| Timestamp::from_second(secs).unwrap();
     assert_eq!(format_utc(&at(t)), "Tue, 01 Dec 2026 18:00:00 GMT");
     assert_eq!(format_utc(&at(0)), "Thu, 01 Jan 1970 00:00:00 GMT");
     assert_eq!(
@@ -643,19 +801,19 @@ fn log_dates_utc_and_local() {
         "Tue, 29 Feb 2000 00:00:00 GMT"
     );
 
-    let pst = FixedOffset::west_opt(8 * 3600).unwrap();
+    let pst = TimeZone::fixed(jiff::tz::offset(-8));
     assert_eq!(
-        format_local(&at(t).with_timezone(&pst)),
+        format_local(&at(t).to_zoned_datetime(pst)),
         "Tue Dec 01 2026 10:00:00 GMT-0800"
     );
-    let ist = FixedOffset::east_opt(5 * 3600 + 30 * 60).unwrap();
+    let ist = TimeZone::fixed(Offset::from_seconds(5 * 3600 + 30 * 60).unwrap());
     assert_eq!(
-        format_local(&at(t).with_timezone(&ist)),
+        format_local(&at(t).to_zoned_datetime(ist)),
         "Tue Dec 01 2026 23:30:00 GMT+0530"
     );
-    let utc = FixedOffset::east_opt(0).unwrap();
+    let utc = TimeZone::UTC;
     assert_eq!(
-        format_local(&at(t).with_timezone(&utc)),
+        format_local(&at(t).to_zoned_datetime(utc)),
         "Tue Dec 01 2026 18:00:00 GMT+0000"
     );
 }
@@ -663,7 +821,7 @@ fn log_dates_utc_and_local() {
 /// The system-local formatter keeps the `Www Mmm dd yyyy hh:mm:ss GMT+hhmm` layout.
 #[test]
 fn local_log_date_layout() {
-    let s = serv::layers::format_local(&chrono::Local::now());
+    let s = serv::layers::format_local(&jiff::ZonedDateTime::now());
     let b = s.as_bytes();
     assert_eq!(s.len(), 33, "{s}");
     for (i, c) in [

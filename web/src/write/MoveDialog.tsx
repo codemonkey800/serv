@@ -17,6 +17,11 @@ type Load = { status: 'loading' } | { status: 'ok'; listing: Listing } | { statu
 
 const byName = (a: Entry, b: Entry) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
 
+/** The listing can indicate a possible move. The server knows whether the rules differ. */
+export function canMoveInto(entry: Entry, { can }: Listing): boolean {
+  return can.includes('rename') || (can.includes('upload') && (!entry.isDir || can.includes('mkdir')));
+}
+
 export function MoveDialog(props: {
   entry: Entry;
   /** Moves the entry into the folder; a rejection keeps the dialog open with its message. */
@@ -79,7 +84,7 @@ export function MoveDialog(props: {
     if (dir() === home) return { text: "It's already in this folder." };
     if (l.listing.entries.some((e) => e.name === name))
       return { text: `An item named “${name}” already exists here.` };
-    if (!l.listing.can.includes('rename')) return { text: "Moving into this folder isn't allowed." };
+    if (!canMoveInto(props.entry, l.listing)) return { text: "Moving into this folder isn't allowed." };
     return null;
   };
   const shown = () => (serverErr() ? { text: serverErr()!, err: true } : blocked());

@@ -469,7 +469,7 @@ async fn a_delete_drops_the_locks_at_and_below_the_path() {
     t.write("f.txt", b"old");
     let folder = lock(&t, "/dav/d", ALICE, None).await;
     let file = lock(&t, "/dav/f.txt", ALICE, Some("0")).await;
-    // Alice deletes both with their tokens.
+    // Alice supplies each lock token when requesting deletion.
     let r = with_if(
         call(&t, "DELETE", "/dav/d", ALICE),
         Some(&untagged(&folder)),
@@ -477,7 +477,13 @@ async fn a_delete_drops_the_locks_at_and_below_the_path() {
     .send()
     .await
     .unwrap();
-    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    if cfg!(unix) {
+        assert_eq!(r.status(), StatusCode::NO_CONTENT);
+        assert!(!exists(&t, "d"));
+    } else {
+        assert_eq!(r.status(), StatusCode::CONFLICT);
+        assert!(exists(&t, "d/sub/a.txt"));
+    }
     let r = with_if(
         call(&t, "DELETE", "/dav/f.txt", ALICE),
         Some(&untagged(&file)),
@@ -486,14 +492,18 @@ async fn a_delete_drops_the_locks_at_and_below_the_path() {
     .await
     .unwrap();
     assert_eq!(r.status(), StatusCode::NO_CONTENT);
-    // Whatever bob makes at those paths is not locked, and the old tokens name nothing.
+    // Bob can recreate the deleted paths. A refused deletion keeps the folder's lock.
     t.mkdir("d/sub");
     let r = call(&t, "PUT", "/dav/d/sub/a.txt", BOB)
         .body("new")
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), StatusCode::CREATED);
+    if cfg!(unix) {
+        assert_eq!(r.status(), StatusCode::CREATED);
+    } else {
+        assert_eq!(r.status(), StatusCode::LOCKED);
+    }
     let r = call(&t, "PUT", "/dav/f.txt", BOB)
         .body("new")
         .send()
@@ -966,4 +976,33 @@ async fn a_caller_who_writes_only_inside_a_folder_may_lock_and_patch_the_folder_
             .unwrap();
         assert_eq!(r.status(), StatusCode::FORBIDDEN, "LOCK {path}");
     }
+}
+
+#[tokio::test]
+async fn maintaining_a_deep_lock_requires_write_at_the_request_path() {
+    let t = server(
+        &["writable/read-only"],
+        vec![
+            rule("/", &[("alice", "all")]),
+            rule("/writable/read-only", &[("alice", "read")]),
+        ],
+    )
+    .await;
+    t.write("writable/read-only/file.txt", b"x");
+    let token = lock(&t, "/dav/writable", ALICE, None).await;
+    let path = "/dav/writable/read-only/file.txt";
+    let refresh = call(&t, "LOCK", path, ALICE)
+        .header("if", untagged(&token))
+        .send()
+        .await
+        .unwrap();
+    let unlock = call(&t, "UNLOCK", path, ALICE)
+        .header("lock-token", format!("<{token}>"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        (refresh.status(), unlock.status()),
+        (StatusCode::FORBIDDEN, StatusCode::FORBIDDEN)
+    );
 }

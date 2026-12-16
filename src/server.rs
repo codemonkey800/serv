@@ -1,14 +1,40 @@
 //! Binding and serving, plain and TLS.
 
+use std::future::poll_fn;
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::pin::{Pin, pin};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+use std::task::{Context as TaskContext, Poll, ready};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use axum::Router;
-use axum_server::Handle;
-use axum_server::tls_rustls::RustlsConfig;
+use axum::serve::Listener;
+use axum::{
+    Extension, Router,
+    body::{Body, Bytes},
+    extract::{ConnectInfo, Request},
+    middleware,
+};
+use axum_server::accept::{Accept, DefaultAcceptor};
+use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
+use hyper::body::{Body as HttpBody, Frame, SizeHint};
+use hyper::rt::{Sleep, Timer};
+use hyper_util::{
+    rt::{TokioExecutor, TokioIo, TokioTimer},
+    server::conn::auto::Builder,
+    service::TowerToHyperService,
+};
 use socket2::SockRef;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpSocket};
+use tokio::sync::{Semaphore, watch};
+use tokio::task::JoinSet;
+use tokio::time;
+use tokio_util::sync::{CancellationToken, PollSemaphore};
 
 use crate::bind::BindAddr;
 use crate::config::{AUTO_PORT_END, AUTO_PORT_START, Config};
@@ -179,18 +205,78 @@ pub async fn bind_first_free(
     })
 }
 
+/// Maximum time to establish TLS or receive the first request's headers.
+const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum time to keep a persistent connection open between requests.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Maximum time an upload body may go without delivering bytes.
+pub(crate) const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Maximum open connections across the server's listeners, including TLS handshakes.
+const MAX_CONNECTIONS: usize = 4096;
+
+/// Transport limits for all listeners. Tests can override the production defaults.
+#[derive(Debug, Clone, Copy)]
+pub struct ConnLimits {
+    pub header_timeout: Duration,
+    pub idle_timeout: Duration,
+    pub max_connections: usize,
+    pub body_idle_timeout: Duration,
+    pub max_partial_slots: usize,
+}
+
+impl Default for ConnLimits {
+    fn default() -> Self {
+        Self {
+            header_timeout: HEADER_TIMEOUT,
+            idle_timeout: IDLE_TIMEOUT,
+            max_connections: MAX_CONNECTIONS,
+            body_idle_timeout: BODY_IDLE_TIMEOUT,
+            max_partial_slots: crate::write::partial::MAX_SLOTS,
+        }
+    }
+}
+
 /// Serves plain HTTP until `shutdown` resolves, then drains connections.
 pub async fn serve_plain(
     listener: TcpListener,
     app: Router,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
-    axum::serve(
+    let limits = ConnLimits::default();
+    serve_tcp(
         listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
+        app,
+        None,
+        limits,
+        Arc::new(Semaphore::new(limits.max_connections)),
+        shutdown,
     )
-    .with_graceful_shutdown(shutdown)
-    .await?;
+    .await
+}
+
+pub(crate) async fn serve_tcp(
+    listener: TcpListener,
+    app: Router,
+    tls: Option<RustlsConfig>,
+    limits: ConnLimits,
+    slots: Arc<Semaphore>,
+    shutdown: impl Future<Output = ()> + Send,
+) -> Result<()> {
+    if let Some(tls) = tls {
+        let acceptor = RustlsAcceptor::new(tls).handshake_timeout(limits.header_timeout);
+        serve_limited(listener, app, Some, acceptor, limits, slots, shutdown).await;
+    } else {
+        serve_limited(
+            listener,
+            app,
+            Some,
+            DefaultAcceptor::new(),
+            limits,
+            slots,
+            shutdown,
+        )
+        .await;
+    }
     Ok(())
 }
 
@@ -216,7 +302,16 @@ pub async fn serve_tls(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
     let tls = load_tls(config).await?;
-    serve_tls_with(listener, app, tls, shutdown).await
+    let limits = config.conn_limits;
+    serve_tcp(
+        listener,
+        app,
+        Some(tls),
+        limits,
+        Arc::new(Semaphore::new(limits.max_connections)),
+        shutdown,
+    )
+    .await
 }
 
 /// [`serve_tls`] with the certificate already loaded.
@@ -226,17 +321,364 @@ pub async fn serve_tls_with(
     tls: RustlsConfig,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
-    let handle = Handle::new();
-    let on_shutdown = handle.clone();
-    tokio::spawn(async move {
-        shutdown.await;
-        on_shutdown.graceful_shutdown(None);
-    });
-    axum_server::from_tcp_rustls(listener.into_std()?, tls)?
-        .handle(handle)
-        .serve(app.into_make_service_with_connect_info::<SocketAddr>())
-        .await?;
-    Ok(())
+    let limits = ConnLimits::default();
+    serve_tcp(
+        listener,
+        app,
+        Some(tls),
+        limits,
+        Arc::new(Semaphore::new(limits.max_connections)),
+        shutdown,
+    )
+    .await
+}
+
+/// Wait for capacity before polling accept. A listener with no pending client returns its
+/// permit immediately, so inactive listeners cannot reserve slots from the other listeners.
+pub(crate) async fn serve_limited<L, A>(
+    mut listener: L,
+    app: Router,
+    peer_ip: impl Fn(L::Addr) -> Option<SocketAddr>,
+    acceptor: A,
+    limits: ConnLimits,
+    slots: Arc<Semaphore>,
+    shutdown: impl Future<Output = ()> + Send,
+) where
+    L: Listener,
+    A: Accept<L::Io, Router> + Clone + Send + 'static,
+    A::Future: Send,
+    A::Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    A::Service: tower::Service<
+            Request<hyper::body::Incoming>,
+            Response = axum::response::Response,
+            Error = std::convert::Infallible,
+        > + Clone
+        + Send
+        + 'static,
+    <A::Service as tower::Service<Request<hyper::body::Incoming>>>::Future: Send,
+{
+    let mut slots = PollSemaphore::new(slots);
+    let draining = CancellationToken::new();
+    let mut connections = JoinSet::new();
+    let mut shutdown = pin!(shutdown);
+    loop {
+        let mut accept = pin!(listener.accept());
+        let next = poll_fn(|cx| {
+            let permit = ready!(slots.poll_acquire(cx)).expect("connection semaphore is open");
+            accept.as_mut().poll(cx).map(|client| (client, permit))
+        });
+        let ((io, addr), permit) = tokio::select! {
+            biased;
+            () = shutdown.as_mut() => break,
+            Some(_) = connections.join_next(), if !connections.is_empty() => continue,
+            client = next => client,
+        };
+        let mut app = app.clone();
+        if let Some(addr) = peer_ip(addr) {
+            app = app.layer(Extension(ConnectInfo(addr)));
+        }
+        let acceptor = acceptor.clone();
+        let draining = draining.clone();
+        connections.spawn(async move {
+            let _permit = permit;
+            let (activity, idle) = watch::channel(Activity {
+                active: 0,
+                deadline: None,
+            });
+            let app = app.layer(middleware::from_fn(
+                move |mut req: Request, next: middleware::Next| {
+                    let activity = activity.clone();
+                    async move {
+                        let in_flight = InFlight::new(activity, limits.idle_timeout);
+                        let body = std::mem::replace(req.body_mut(), Body::empty());
+                        *req.body_mut() = in_flight.track(body);
+                        let mut response = next.run(req).await;
+                        let body = std::mem::replace(response.body_mut(), Body::empty());
+                        *response.body_mut() = in_flight.track(body);
+                        response
+                    }
+                },
+            ));
+            let (io, service) = tokio::select! {
+                biased;
+                () = draining.cancelled() => return,
+                result = acceptor.accept(io, app) => match result {
+                    Ok(accepted) => accepted,
+                    Err(err) => {
+                        tracing::trace!("failed to accept connection: {err}");
+                        return;
+                    }
+                }
+            };
+            // TLS gets its own handshake deadline. Start the HTTP deadline after it completes.
+            serve_http(io, service, limits, idle, draining).await;
+        });
+    }
+    drop(listener);
+    draining.cancel();
+    while connections.join_next().await.is_some() {}
+}
+
+async fn serve_http<I, S>(
+    io: I,
+    service: S,
+    limits: ConnLimits,
+    mut activity: watch::Receiver<Activity>,
+    draining: CancellationToken,
+) where
+    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    S: tower::Service<
+            Request<hyper::body::Incoming>,
+            Response = axum::response::Response,
+            Error = std::convert::Infallible,
+        > + Clone
+        + Send
+        + 'static,
+    S::Future: Send,
+{
+    let reads = Arc::new(AtomicUsize::new(0));
+    let io = HeaderIo {
+        inner: io,
+        reads: reads.clone(),
+    };
+    let reading_headers = Arc::new(AtomicBool::new(false));
+    let mut builder = Builder::new(TokioExecutor::new());
+    builder
+        .http1()
+        .timer(HeaderTimer {
+            reads,
+            reading_headers: reading_headers.clone(),
+        })
+        .header_read_timeout(limits.header_timeout);
+    builder.http2().timer(TokioTimer::new());
+    let conn =
+        builder.serve_connection_with_upgrades(TokioIo::new(io), TowerToHyperService::new(service));
+    let mut conn = pin!(conn);
+
+    let expire = async {
+        let first_request = time::Instant::now() + limits.header_timeout;
+        loop {
+            let state = *activity.borrow_and_update();
+            if state.active == 0 {
+                let deadline = state.deadline.unwrap_or(first_request);
+                tokio::select! {
+                    biased;
+                    changed = activity.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                    () = time::sleep_until(deadline) => {
+                        if state.deadline.is_none() {
+                            return;
+                        }
+                        // HTTP/1 headers that have started get their own deadline.
+                        if !reading_headers.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        if activity.changed().await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            } else if activity.changed().await.is_err() {
+                return;
+            }
+        }
+    };
+    let result = tokio::select! {
+        biased;
+        () = draining.cancelled() => {
+            conn.as_mut().graceful_shutdown();
+            conn.await
+        }
+        result = conn.as_mut() => result,
+        () = expire => return,
+    };
+    if let Err(err) = result {
+        tracing::trace!("failed to serve connection: {err:#}");
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Activity {
+    active: usize,
+    deadline: Option<time::Instant>,
+}
+
+/// Hold one lease through the handler and both streaming bodies. Concurrent HTTP/2 streams
+/// each get their own lease. Keeping the connection idle starts when the last lease drops.
+struct InFlight {
+    activity: watch::Sender<Activity>,
+    idle_timeout: Duration,
+}
+
+impl InFlight {
+    fn new(activity: watch::Sender<Activity>, idle_timeout: Duration) -> Arc<Self> {
+        activity.send_modify(|state| state.active += 1);
+        Arc::new(Self {
+            activity,
+            idle_timeout,
+        })
+    }
+
+    fn track(self: &Arc<Self>, body: Body) -> Body {
+        if body.is_end_stream() {
+            body
+        } else {
+            Body::new(TrackedBody {
+                inner: body,
+                _in_flight: self.clone(),
+            })
+        }
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.activity.send_modify(|state| {
+            state.active -= 1;
+            state.deadline = Some(time::Instant::now() + self.idle_timeout);
+        });
+    }
+}
+
+struct TrackedBody {
+    inner: Body,
+    _in_flight: Arc<InFlight>,
+}
+
+impl HttpBody for TrackedBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        Pin::new(&mut self.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// Hyper creates its HTTP/1 timer before attempting the first read of a request. Keep that
+/// timer asleep until bytes arrive so a quiet keep-alive can use the separate idle deadline.
+struct HeaderTimer {
+    reads: Arc<AtomicUsize>,
+    reading_headers: Arc<AtomicBool>,
+}
+
+impl Timer for HeaderTimer {
+    fn sleep(&self, duration: Duration) -> Pin<Box<dyn Sleep>> {
+        self.sleep_until(self.now() + duration)
+    }
+
+    fn sleep_until(&self, deadline: Instant) -> Pin<Box<dyn Sleep>> {
+        Box::pin(HeaderSleep {
+            reads: self.reads.clone(),
+            reading_headers: self.reading_headers.clone(),
+            initial_reads: self.reads.load(Ordering::Relaxed),
+            duration: deadline.saturating_duration_since(self.now()),
+            sleep: None,
+        })
+    }
+
+    fn now(&self) -> Instant {
+        time::Instant::now().into_std()
+    }
+}
+
+struct HeaderSleep {
+    reads: Arc<AtomicUsize>,
+    reading_headers: Arc<AtomicBool>,
+    initial_reads: usize,
+    duration: Duration,
+    sleep: Option<Pin<Box<time::Sleep>>>,
+}
+
+impl Future for HeaderSleep {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<()> {
+        let this = self.get_mut();
+        if this.initial_reads == this.reads.load(Ordering::Relaxed) {
+            return Poll::Pending;
+        }
+        this.sleep
+            .get_or_insert_with(|| {
+                this.reading_headers.store(true, Ordering::Relaxed);
+                Box::pin(time::sleep(this.duration))
+            })
+            .as_mut()
+            .poll(cx)
+    }
+}
+
+impl Sleep for HeaderSleep {}
+
+impl Drop for HeaderSleep {
+    fn drop(&mut self) {
+        if self.sleep.is_some() {
+            self.reading_headers.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+struct HeaderIo<I> {
+    inner: I,
+    reads: Arc<AtomicUsize>,
+}
+
+impl<I: AsyncRead + Unpin> AsyncRead for HeaderIo<I> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let result = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+        }
+        result
+    }
+}
+
+impl<I: AsyncWrite + Unpin> AsyncWrite for HeaderIo<I> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
 }
 
 #[cfg(test)]

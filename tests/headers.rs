@@ -1,13 +1,19 @@
-//! `--header`: every response carries the custom headers, and one never replaces a header the
-//! response already has.
+//! Built-in response headers and `--header` handling. Custom headers apply to every response
+//! without replacing a header the response already has.
 
 mod common;
+
+use std::io::{Cursor, Write};
 
 use axum::Router;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
+use image::{DynamicImage, ImageFormat};
 use reqwest::Method;
+use serv::access::FileRule;
 use serv::config::Config;
+use zip::ZipWriter;
+use zip::write::SimpleFileOptions;
 
 use common::{TestServer, spawn};
 
@@ -30,6 +36,93 @@ fn values(res: &reqwest::Response, name: &str) -> Vec<String> {
 #[track_caller]
 fn has_test_header(res: &reqwest::Response, what: &str) {
     assert_eq!(values(res, "x-test"), ["1"], "{what}: {:?}", res.headers());
+}
+
+const VTT_URL: &str = "/__serv/vtt?path=/clip.srt";
+const ZIP_ENTRY_URL: &str = "/__serv/zip/entry?path=/clip.zip&entry=in.txt";
+const SRT: &[u8] = b"1\n00:00:01,000 --> 00:00:02,000\nhello\n";
+
+#[tokio::test]
+async fn vtt_sends_nosniff() {
+    let s = spawn(|_| {}).await;
+    s.write("clip.srt", SRT);
+
+    let res = s.get(VTT_URL).await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(values(&res, "x-content-type-options"), ["nosniff"]);
+}
+
+#[tokio::test]
+async fn thumbnail_sends_nosniff_on_fresh_and_not_modified_responses() {
+    let s = spawn(|_| {}).await;
+    let mut png = Cursor::new(Vec::new());
+    DynamicImage::new_rgb8(40, 30)
+        .write_to(&mut png, ImageFormat::Png)
+        .unwrap();
+    s.write("pic.png", &png.into_inner());
+    let url = "/__serv/thumb?path=/pic.png&size=128";
+
+    let res = s.get(url).await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(values(&res, "x-content-type-options"), ["nosniff"]);
+
+    let cached = s
+        .client
+        .get(s.at(url))
+        .header("if-none-match", res.headers()["etag"].clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cached.status(), 304);
+    assert_eq!(values(&cached, "x-content-type-options"), ["nosniff"]);
+}
+
+async fn check_media_cache_control(url: &str, write_fixture: impl Fn(&TestServer)) {
+    for (cache, rules, auth, expected) in [
+        (None, false, false, "no-cache"),
+        (Some(-1), false, false, "no-store"),
+        (Some(60), false, false, "max-age=60"),
+        (Some(60), true, false, "private, max-age=60"),
+        (Some(60), false, true, "private, max-age=60"),
+    ] {
+        let s = spawn(|c| {
+            c.cache = cache;
+            if rules {
+                c.file_access = vec![FileRule::new("/", &[("anyone", "read")])];
+            }
+            if auth {
+                c.auth = vec!["u:p".into()];
+            }
+        })
+        .await;
+        write_fixture(&s);
+        let mut req = s.client.get(s.at(url));
+        if auth {
+            req = req.basic_auth("u", Some("p"));
+        }
+        let res = req.send().await.unwrap();
+        assert_eq!(res.status(), 200);
+        assert_eq!(
+            values(&res, "cache-control"),
+            [expected],
+            "cache={cache:?}, rules={rules}, auth={auth}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn vtt_sends_file_cache_control() {
+    check_media_cache_control(VTT_URL, |s| s.write("clip.srt", SRT)).await;
+}
+
+#[tokio::test]
+async fn zip_entry_sends_file_cache_control() {
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    zip.start_file("in.txt", SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(b"inside").unwrap();
+    let zip = zip.finish().unwrap().into_inner();
+    check_media_cache_control(ZIP_ENTRY_URL, |s| s.write("clip.zip", &zip)).await;
 }
 
 #[tokio::test]

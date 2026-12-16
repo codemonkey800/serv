@@ -11,6 +11,7 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use common::spawn;
 
@@ -98,6 +99,21 @@ async fn spa_serves_file_for_extensionless_html_get() {
 }
 
 #[tokio::test]
+async fn oversized_spa_uses_builtin_404() {
+    let srv = spawn(|c| c.spa = Some("app.html".into())).await;
+    srv.write("app.html", &vec![b'x'; 4 * 1024 * 1024 + 1]);
+    let res = srv
+        .client
+        .get(srv.at("/route"))
+        .header("accept", HTML)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 404);
+    assert!(res.text().await.unwrap().contains("<h1>404</h1>"));
+}
+
+#[tokio::test]
 async fn spa_skips_paths_with_an_extension() {
     let srv = spawn(|c| c.spa = Some("app.html".into())).await;
     srv.write("app.html", b"spa");
@@ -170,6 +186,20 @@ async fn spa_then_proxy_when_both_set() {
     let body: Value = res.json().await.unwrap();
     assert_eq!(body["path"], "/api/items");
     assert_eq!(up.hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn proxy_rejects_options_asterisk() {
+    let up = upstream().await;
+    let srv = spawn(|c| c.proxy = Some(format!("{}/base", up.url))).await;
+    let host = srv.url.trim_start_matches("http://");
+    let mut stream = tokio::net::TcpStream::connect(host).await.unwrap();
+    let request = format!("OPTIONS * HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+    assert_eq!(response.split_whitespace().nth(1), Some("400"));
+    assert_eq!(up.hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -428,6 +458,21 @@ async fn root_404_html_is_served_with_404() {
             .starts_with("text/html")
     );
     assert_eq!(res.text().await.unwrap(), "<h1>custom missing</h1>");
+}
+
+#[tokio::test]
+async fn oversized_404_uses_builtin_page() {
+    let srv = spawn(|_| {}).await;
+    srv.write("404.html", &vec![b'x'; 4 * 1024 * 1024 + 1]);
+    let res = srv
+        .client
+        .get(srv.at("/missing"))
+        .header("accept", HTML)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 404);
+    assert!(res.text().await.unwrap().contains("<h1>404</h1>"));
 }
 
 #[tokio::test]

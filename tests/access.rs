@@ -1,3 +1,5 @@
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -512,11 +514,15 @@ fn scheme_names_and_lengths() {
     assert_eq!(Scheme::Sha256.hex_len(), 64);
     assert_eq!(Scheme::Sha512.hex_len(), 128);
     assert_eq!(Scheme::Sha512.to_string(), "sha512");
-    assert_eq!(Scheme::ALL, [Scheme::Sha256, Scheme::Sha512]);
+    assert_eq!(
+        Scheme::ALL,
+        [Scheme::Argon2id, Scheme::Sha256, Scheme::Sha512]
+    );
 }
 
 #[test]
-fn scheme_from_str_takes_the_two_names_only() {
+fn scheme_from_str_takes_supported_names() {
+    assert_eq!(Scheme::from_str("argon2id"), Ok(Scheme::Argon2id));
     assert_eq!(Scheme::from_str("sha256"), Ok(Scheme::Sha256));
     assert_eq!(Scheme::from_str("sha512"), Ok(Scheme::Sha512));
     assert_eq!(Scheme::from_str("SHA256"), Ok(Scheme::Sha256));
@@ -1140,4 +1146,63 @@ fn sandboxed_looks_at_the_closest_rule() {
     assert!(a.sandboxed(Path::new("drop")));
     assert!(a.sandboxed(Path::new("drop/d.txt")));
     assert!(!a.sandboxed(Path::new("dropbox")));
+}
+
+#[tokio::test]
+async fn failed_sign_ins_throttle_credentials_at_an_open_gate() {
+    use reqwest::{StatusCode, header};
+
+    let srv = common::spawn(|c| {
+        c.auth = vec!["alice:pw1".into()];
+        c.anonymous = true;
+    })
+    .await;
+    srv.write("a.txt", b"a");
+
+    let request = |password| {
+        srv.client
+            .get(srv.at("/a.txt"))
+            .basic_auth("alice", Some(password))
+    };
+    for attempt in 1..=10 {
+        let res = request("wrong").send().await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "attempt {attempt}");
+    }
+    for password in ["wrong", "pw1"] {
+        let res = request(password).send().await.unwrap();
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(res.headers()[header::RETRY_AFTER], "1");
+        let body: serde_json::Value = res.json().await.unwrap();
+        assert_eq!(body["error"], "too_many_attempts");
+        assert!(body["message"].is_string());
+    }
+
+    let res = srv.get("/a.txt").await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.text().await.unwrap(), "a");
+}
+
+#[tokio::test]
+async fn argon2id_user_signs_in() {
+    use argon2::password_hash::{PasswordHasher, SaltString};
+    let salt = SaltString::encode_b64(b"known-test-salt!").unwrap();
+    let hash = argon2::Argon2::default()
+        .hash_password(b"a-pw", &salt)
+        .unwrap();
+    let server = common::spawn(|c| c.auth = vec![format!("alice:{hash}")]).await;
+    server.write("argon2.txt", b"ok");
+    for (name, password, status) in [
+        ("alice", "a-pw", 200),
+        ("alice", "wrong", 401),
+        ("unknown", "a-pw", 401),
+    ] {
+        let response = server
+            .client
+            .get(server.at("/argon2.txt"))
+            .basic_auth(name, Some(password))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), status);
+    }
 }

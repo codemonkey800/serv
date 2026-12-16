@@ -13,6 +13,8 @@ use serv::config::{
 use serv::layers::log::LogFormat;
 use serv::sort::{SortKey, SortOrder};
 
+mod common;
+
 /// Clap reads SERV_* env vars, so every parse holds this lock and env changes happen under it.
 static ENV: Mutex<()> = Mutex::new(());
 
@@ -779,6 +781,16 @@ fn hash_password_bin(args: &[&str], stdin: &[u8]) -> Finished {
 fn hash_password_prints_the_hash_of_piped_input() {
     let out = hash_password_bin(&["--hash-password"], b"hunter2\n");
     assert!(out.status.success(), "{}", out.stderr);
+    assert!(out.stdout.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"));
+    assert_eq!(out.stderr, "");
+
+    let second = hash_password_bin(&["--hash-password"], b"hunter2\n");
+    assert!(second.status.success(), "{}", second.stderr);
+    let salt = |out: Finished| out.stdout.split('$').nth(4).unwrap().to_owned();
+    assert_ne!(salt(out), salt(second));
+
+    let out = hash_password_bin(&["--hash-password=sha256"], b"hunter2\n");
+    assert!(out.status.success(), "{}", out.stderr);
     assert_eq!(out.stdout, format!("{}\n", Scheme::Sha256.hash(b"hunter2")));
     assert_eq!(out.stderr, "");
 
@@ -792,7 +804,7 @@ fn hash_password_prints_the_hash_of_piped_input() {
 fn hash_password_ignores_one_trailing_line_ending() {
     let want = format!("{}\n", Scheme::Sha256.hash(b"hunter2"));
     for input in [&b"hunter2"[..], b"hunter2\n", b"hunter2\r\n"] {
-        let out = hash_password_bin(&["--hash-password"], input);
+        let out = hash_password_bin(&["--hash-password=sha256"], input);
         assert!(out.status.success(), "{input:?}: {}", out.stderr);
         assert_eq!(out.stdout, want, "{input:?}");
     }
@@ -832,7 +844,7 @@ fn hash_password_skips_the_config_file() {
     cmd.env("SERV_CONFIG", &missing).arg("--hash-password");
     let out = run_with_deadline(cmd, b"hunter2\n");
     assert!(out.status.success(), "{}", out.stderr);
-    assert_eq!(out.stdout, format!("{}\n", Scheme::Sha256.hash(b"hunter2")));
+    assert!(out.stdout.starts_with("$argon2id$"), "{}", out.stdout);
 }
 
 /// The helper ignores the environment: an empty credential or a bad value in an unrelated
@@ -854,7 +866,12 @@ fn hash_password_ignores_the_environment() {
                 "{var}={value:?} {arg}: {}",
                 out.stderr
             );
-            assert!(out.stdout.starts_with("sha"), "{var}: {}", out.stdout);
+            let prefix = if arg.ends_with("sha512") {
+                "sha512:"
+            } else {
+                "$argon2id$"
+            };
+            assert!(out.stdout.starts_with(prefix), "{var}: {}", out.stdout);
         }
     }
 }
@@ -1051,7 +1068,7 @@ fn parse_cli(args: &[&str]) -> Result<Cli, clap::Error> {
 fn hash_password_parses_a_scheme_only_after_equals() {
     assert_eq!(
         parse_cli(&["--hash-password"]).unwrap().hash_password,
-        Some(Scheme::Sha256)
+        Some(Scheme::Argon2id)
     );
     assert_eq!(
         parse_cli(&["--hash-password=sha512"])
@@ -1062,7 +1079,7 @@ fn hash_password_parses_a_scheme_only_after_equals() {
     parse_cli(&["--hash-password=md5"]).unwrap_err();
     // Without `=`, the next word is the folder to serve, not the scheme.
     let cli = parse_cli(&["--hash-password", "sha512"]).unwrap();
-    assert_eq!(cli.hash_password, Some(Scheme::Sha256));
+    assert_eq!(cli.hash_password, Some(Scheme::Argon2id));
     assert_eq!(cli.path, Some(PathBuf::from("sha512")));
     assert_eq!(parse_cli(&[]).unwrap().hash_password, None);
 }
@@ -1712,12 +1729,117 @@ fn bad_username_errors_do_not_echo_the_value() {
 }
 
 #[test]
-fn validate_tls_files() {
+fn validate_tls_refuses_a_key_inside_the_served_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let key = root.path().join("key.pem");
+    let cert = root.path().join("cert.pem");
+    std::fs::write(&key, "test key").unwrap();
+    std::fs::write(&cert, "test certificate").unwrap();
+    let c = parse(&[
+        "--tls",
+        "-K",
+        key.to_str().unwrap(),
+        "--cert",
+        cert.to_str().unwrap(),
+        root.path().to_str().unwrap(),
+    ]);
+    let e = err_of(&c);
+    assert!(e.contains("--key") && e.contains("SERV_KEY"), "{e}");
+    assert!(e.contains("inside the served folder"), "{e}");
+}
+
+#[test]
+fn validate_tls_refuses_the_key_as_the_single_served_file() {
     let root = tempfile::tempdir().unwrap();
     let mut c = valid(&root);
     c.tls = true;
-    c.cert = root.path().join("cert.pem");
     c.key = root.path().join("key.pem");
+    c.cert = root.path().join("cert.pem");
+    c.root = c.key.clone();
+    std::fs::write(&c.key, "test key").unwrap();
+    std::fs::write(&c.cert, "test certificate").unwrap();
+    let e = err_of(&c);
+    assert!(
+        e.contains("--key") && e.contains("is the served file"),
+        "{e}"
+    );
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn validate_tls_refuses_a_hard_link_to_the_single_served_file() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = valid(&root);
+    c.tls = true;
+    c.key = root.path().join("key.pem");
+    c.cert = root.path().join("cert.pem");
+    c.root = root.path().join("served.txt");
+    std::fs::write(&c.key, "test key").unwrap();
+    std::fs::write(&c.cert, "test certificate").unwrap();
+    std::fs::write(&c.root, "test key").unwrap();
+    c.validate().unwrap();
+
+    std::fs::remove_file(&c.root).unwrap();
+    std::fs::hard_link(&c.key, &c.root).unwrap();
+    let e = err_of(&c);
+    assert!(
+        e.contains("--key") && e.contains("is the served file"),
+        "{e}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn validate_tls_refuses_a_symlink_to_a_key_inside_the_served_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let key = root.path().join("key.pem");
+    let mut c = valid(&root);
+    c.tls = true;
+    c.key = outside.path().join("link.pem");
+    c.cert = outside.path().join("cert.pem");
+    std::fs::write(&key, "test key").unwrap();
+    std::fs::write(&c.cert, "test certificate").unwrap();
+    std::os::unix::fs::symlink(&key, &c.key).unwrap();
+    let e = err_of(&c);
+    assert!(
+        e.contains("--key") && e.contains("inside the served folder"),
+        "{e}"
+    );
+}
+
+#[tokio::test]
+async fn tls_starts_with_a_key_outside_the_served_folder() {
+    let outside = tempfile::tempdir().unwrap();
+    let tls = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let cert = tls.cert.pem();
+    let key = outside.path().join("key.pem");
+    std::fs::write(&key, tls.signing_key.serialize_pem()).unwrap();
+    let server = common::spawn(|c| {
+        c.tls = true;
+        c.key = key;
+        c.cert = c.root.join("cert.pem");
+        std::fs::write(&c.cert, &cert).unwrap();
+    })
+    .await;
+    let client = reqwest::Client::builder()
+        .tls_certs_only([reqwest::Certificate::from_pem(cert.as_bytes()).unwrap()])
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let res = client.get(server.at("/cert.pem")).send().await.unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::OK);
+    assert_eq!(res.text().await.unwrap(), cert);
+}
+
+#[test]
+fn validate_tls_files() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let mut c = valid(&root);
+    c.tls = true;
+    c.cert = root.path().join("cert.pem");
+    c.key = outside.path().join("key.pem");
     let e = err_of(&c);
     assert!(e.contains("--cert") && e.contains("cert.pem"), "{e}");
     std::fs::write(&c.cert, "x").unwrap();
@@ -1735,10 +1857,11 @@ fn validate_tls_files() {
 #[test]
 fn validate_tls_refuses_a_unix_socket() {
     let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
     let mut c = valid(&root);
     c.tls = true;
     c.cert = root.path().join("cert.pem");
-    c.key = root.path().join("key.pem");
+    c.key = outside.path().join("key.pem");
     std::fs::write(&c.cert, "x").unwrap();
     std::fs::write(&c.key, "x").unwrap();
     c.address = vec![v4("127.0.0.1"), sock("unix:/tmp/s.sock")];

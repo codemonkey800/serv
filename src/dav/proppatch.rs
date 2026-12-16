@@ -5,16 +5,15 @@
 //! property was set. Windows sends a `PROPPATCH` (Win32 timestamps) after every `PUT` and davfs2
 //! one for the executable bit; a 405 there would fail the save.
 //!
-//! The order is the plan's: [`door::guard_any`], the body (at most 64 KiB, a 413 past it, a 400
-//! when it isn't a `propertyupdate`), the read check on the path (a 404 when it's missing), any
-//! write operation at the path or in the folder holding it (D29, a 403), then the lock gate on the path itself.
+//! The write door, path read and write checks, and lock gate all run before reading the body.
+//! A body over 64 KiB gets a 413. A read error or invalid `propertyupdate` gets a 400.
 
 use std::path::{Path, PathBuf};
 
-use axum::body::to_bytes;
 use axum::extract::Request;
 use axum::http::StatusCode;
 use axum::response::Response;
+use http_body_util::{BodyExt, LengthLimitError, Limited};
 
 use super::door::{self, Touch};
 use super::xml::{self, PropName};
@@ -37,11 +36,6 @@ pub async fn handle(s: &AppState, req: Request) -> Response {
         return res;
     }
     let raw = req.uri().path().to_owned();
-    let headers = req.headers().clone();
-    let names = match read_body(req).await {
-        Ok(n) => n,
-        Err(res) => return res,
-    };
     // The read check, and the 404 for a missing, hidden or probe path.
     let resolved = match super::resolve_request(s, &asker, &raw).await {
         Ok(r) => r,
@@ -64,9 +58,15 @@ pub async fn handle(s: &AppState, req: Request) -> Response {
             format!("changing properties is not allowed at {shown}"),
         );
     }
-    if let Err(res) = door::lock_gate(s, &asker, &headers, &rest, &[(Touch::Path, &rest)]).await {
+    if let Err(res) =
+        door::lock_gate(s, &asker, req.headers(), &rest, &[(Touch::Path, &rest)]).await
+    {
         return res;
     }
+    let names = match read_body(req).await {
+        Ok(n) => n,
+        Err(res) => return res,
+    };
     let href = door::href(s, &resolved.rel, resolved.is_dir());
     let mut body = String::from(xml::MULTISTATUS_OPEN);
     xml::write_proppatch_response(&mut body, &href, &names, REFUSED);
@@ -86,16 +86,20 @@ async fn read_body(req: Request) -> Result<Vec<PropName>, Response> {
     if api_fs::content_length(req.headers()).is_some_and(|n| n > MAX_BODY as u64) {
         return Err(too_large());
     }
-    let bytes = to_bytes(req.into_body(), MAX_BODY)
-        .await
-        .map_err(|_| too_large())?;
-    xml::parse_propertyupdate(&bytes).map_err(|_| {
-        json_error(
-            StatusCode::BAD_REQUEST,
-            "bad_request",
-            "malformed PROPPATCH body",
-        )
-    })
+    let bytes = match Limited::new(req.into_body(), MAX_BODY).collect().await {
+        Ok(body) => body.to_bytes(),
+        Err(e) if e.downcast_ref::<LengthLimitError>().is_some() => return Err(too_large()),
+        Err(_) => return Err(bad_body(xml::BadXml::Malformed)),
+    };
+    xml::parse_propertyupdate(&bytes).map_err(bad_body)
+}
+
+fn bad_body(error: xml::BadXml) -> Response {
+    let message = match error {
+        xml::BadXml::Malformed => "malformed PROPPATCH body".into(),
+        xml::BadXml::TooManyProperties => error.to_string(),
+    };
+    json_error(StatusCode::BAD_REQUEST, "bad_request", message)
 }
 
 /// The real, root-relative location of the folder `asked`, `None` when it can't be told.

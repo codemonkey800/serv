@@ -10,10 +10,13 @@
 //! handlers in [`crate::api::fs`] call it from `spawn_blocking`. Every path is resolved with
 //! the follow flag off, so writes never leave the root through a symlink.
 
+use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
+use std::time::SystemTime;
 
 use percent_encoding::percent_decode_str;
 
@@ -27,6 +30,8 @@ mod mode;
 pub(crate) mod mv;
 pub mod partial;
 pub mod precond;
+#[cfg(unix)]
+mod remove;
 
 pub use mode::{ModeError, UploadMode};
 pub use mv::move_entry;
@@ -48,7 +53,19 @@ pub enum WriteError {
     /// An `If-Match`, `If-None-Match` or `If-Unmodified-Since` of an upload doesn't hold: 412.
     Precondition,
     TooLarge,
+    BodyIdle,
+    Busy,
     Io(io::Error),
+}
+
+impl WriteError {
+    fn hide_target_details(self, can_read: bool) -> Self {
+        if !can_read && matches!(self, Self::Conflict(_) | Self::Precondition) {
+            Self::Conflict(TARGET_CONFLICT)
+        } else {
+            self
+        }
+    }
 }
 
 impl From<PathError> for WriteError {
@@ -70,10 +87,60 @@ impl From<io::Error> for WriteError {
 
 pub type WriteResult<T> = Result<T, WriteError>;
 
+/// Moves, renames and deletes hold this exclusively from source lookup through mutation.
+/// Sharing the gate across paths covers aliases and mutations of ancestor folders.
+static MOVE_GATE: RwLock<()> = RwLock::new(());
+
+/// Serializes placement at a name in its canonical parent folder.
+#[derive(Debug, Default)]
+pub struct TargetLocks(Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>);
+
+impl TargetLocks {
+    fn with_lock<T>(&self, target: &Path, place: impl FnOnce() -> T) -> T {
+        // Drop the mutex and its last strong reference before cleaning up the entry.
+        let _cleanup = TargetLockCleanup {
+            locks: self,
+            target,
+        };
+        let lock = {
+            let mut locks = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let entry = locks.entry(target.to_owned()).or_default();
+            entry.upgrade().unwrap_or_else(|| {
+                let lock = Arc::new(Mutex::new(()));
+                *entry = Arc::downgrade(&lock);
+                lock
+            })
+        };
+        let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        place()
+    }
+}
+
+struct TargetLockCleanup<'a> {
+    locks: &'a TargetLocks,
+    target: &'a Path,
+}
+
+impl Drop for TargetLockCleanup<'_> {
+    fn drop(&mut self) {
+        let mut locks = self.locks.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // A waiter or a new placement may already have a strong reference.
+        if locks
+            .get(self.target)
+            .is_some_and(|lock| lock.strong_count() == 0)
+        {
+            locks.remove(self.target);
+        }
+    }
+}
+
 /// What every write op needs from the app state.
 #[derive(Debug, Clone)]
 pub struct Ctx {
     pub root: Arc<Root>,
+    pub target_locks: Arc<TargetLocks>,
+    pub partials: Arc<Partials>,
+    pub body_idle_timeout: std::time::Duration,
     /// The folder rules, checked against every write path.
     pub access: Arc<Access>,
     pub caller: Caller,
@@ -90,7 +157,7 @@ pub struct Ctx {
     /// The sibling extensions `GET` may serve in place of a file (`br` with `--brotli`, `gz`
     /// with `--gzip`). A conditional upload accepts those files' tags as well as the file's own.
     pub sibling_exts: Vec<&'static str>,
-    /// `--webdav`: `dav` is a route too, so no upload may land under it.
+    /// `--webdav`: `dav` is a route too, so no write may create an entry under it.
     pub webdav: bool,
 }
 
@@ -101,6 +168,7 @@ impl Ctx {
         let mut cur = Current::at(target)?;
         cur.alt_etags = crate::files::sibling_etags(
             &self.root,
+            &self.names,
             &self.access,
             &self.caller,
             self.follow_external,
@@ -172,6 +240,15 @@ impl Ctx {
         }
         let asked = src.asked_parent.join(&src.name);
         let real = src.real_parent.join(&src.name);
+        if self.names.has_hidden_cache()
+            && (self.names.contains_cache(&real)
+                || safe_path::real_of_new(&self.root, &src.path)
+                    .is_ok_and(|real| self.names.contains_cache(&real)))
+        {
+            return Err(WriteError::Forbidden(
+                "this folder holds the thumbnail cache",
+            ));
+        }
         if self.access.has_rule_within(&asked)
             || self.access.has_rule_within(&real)
             || is_rule_folder_or_ancestor(&self.root, &self.access, &src.path)
@@ -181,9 +258,32 @@ impl Ctx {
         Ok(())
     }
 
+    /// As for reads, a missing path can still have a real rule through an existing ancestor.
+    fn real_when_missing(&self, asked: &Path) -> Option<PathBuf> {
+        if self.access.rule_count() < 2 || self.root.file.is_some() {
+            return None;
+        }
+        safe_path::real_of_new(&self.root, &self.root.canon.join(asked)).ok()
+    }
+
+    /// The caller has already checked the operation at its requested location.
+    fn resolve(&self, path: &str, op: Op, asked: &Path) -> WriteResult<Resolved> {
+        match safe_path::resolve(&self.root, path, &self.opts()) {
+            Ok(resolved) => Ok(resolved),
+            Err(e) => {
+                if e == PathError::NotFound
+                    && let Some(real) = self.real_when_missing(asked)
+                {
+                    self.check_real(op, asked, &real)?;
+                }
+                Err(e.into())
+            }
+        }
+    }
+
     /// Resolves an existing folder that a new entry goes into.
-    fn folder(&self, path: &str) -> WriteResult<Resolved> {
-        let dir = safe_path::resolve(&self.root, path, &self.opts())?;
+    fn folder(&self, path: &str, op: Op, asked: &Path) -> WriteResult<Resolved> {
+        let dir = self.resolve(path, op, asked)?;
         if !dir.is_dir() {
             return Err(WriteError::BadRequest("path must be a folder"));
         }
@@ -192,14 +292,17 @@ impl Ctx {
 
     /// Refuses a path whose first segment is one serv answers itself: `__serv`, and `dav` with
     /// `--webdav`. The router shadows those, so a file saved there could never be read back. An
-    /// encoded `%5F%5Fserv` slips past the router and decodes to the same name, so this looks at
-    /// the decoded path. `path` is the folder as asked, `rel_name` the new name under it.
-    fn check_reserved(&self, asked_base: &Path, rel_name: &str) -> WriteResult<()> {
+    /// encoded `%5F%5Fserv` slips past the router and decodes to the same name, so this compares
+    /// the decoded path without regard to ASCII case. `asked_base` is the folder as asked,
+    /// `rel_name` the new name under it.
+    pub(crate) fn check_reserved(&self, asked_base: &Path, rel_name: &str) -> WriteResult<()> {
         let first = match asked_base.components().next() {
-            Some(c) => c.as_os_str().to_string_lossy().into_owned(),
-            None => rel_name.split('/').next().unwrap_or_default().to_owned(),
+            Some(c) => c.as_os_str().to_string_lossy(),
+            None => rel_name.split('/').next().unwrap_or_default().into(),
         };
-        if first == "__serv" || (self.webdav && first == "dav") {
+        if first.eq_ignore_ascii_case("__serv")
+            || (self.webdav && first.eq_ignore_ascii_case("dav"))
+        {
             return Err(WriteError::Forbidden("that name is reserved for serv"));
         }
         Ok(())
@@ -238,7 +341,10 @@ impl Ctx {
             None
         };
         let meta = match &canon {
-            Some(c) if self.follow_external || c.starts_with(&self.root.canon) => {
+            Some(c)
+                if !self.names.hides_path(&self.root.canon, c)
+                    && (self.follow_external || c.starts_with(&self.root.canon)) =>
+            {
                 fs::metadata(path).unwrap_or(lmeta)
             }
             _ => lmeta,
@@ -304,13 +410,14 @@ fn locate(ctx: &Ctx, op: Op, url_path: &str) -> WriteResult<Existing> {
     };
     let asked_parent = safe_path::asked(parent_raw, &ctx.names)?;
     ctx.check_asked(op, &asked_parent)?;
-    let parent = safe_path::resolve(&ctx.root, parent_raw, &ctx.opts())?;
+    let parent = ctx.resolve(parent_raw, op, &asked_parent)?;
+    let real_parent = ctx.real_of(&parent)?;
+    ctx.check_real(op, &asked_parent, &real_parent)?;
     if !parent.is_dir() {
         return Err(WriteError::Path(PathError::NotFound));
     }
-    let real_parent = ctx.real_of(&parent)?;
-    ctx.check_real(op, &asked_parent, &real_parent)?;
     let path = parent.fs_path.join(&name);
+    safe_path::check_cache_target(&ctx.root, &ctx.names, &path)?;
     let lmeta = fs::symlink_metadata(&path)?;
     Ok(Existing {
         parent,
@@ -326,11 +433,29 @@ fn locate(ctx: &Ctx, op: Op, url_path: &str) -> WriteResult<Existing> {
 pub fn mkdir(ctx: &Ctx, path: &str, name: &str) -> WriteResult<Entry> {
     safe_path::validate_name(name)?;
     ctx.check_new_name(name)?;
+    let _mutation = MOVE_GATE.read().unwrap_or_else(PoisonError::into_inner);
     let asked = safe_path::asked(path, &ctx.names)?;
+    ctx.check_reserved(&asked, name)?;
     ctx.check_asked(Op::Mkdir, &asked)?;
-    let dir = ctx.folder(path)?;
+    let dir = ctx.folder(path, Op::Mkdir, &asked)?;
     ctx.check_real(Op::Mkdir, &asked, &ctx.real_of(&dir)?)?;
-    let target = safe_path::resolve_new(&ctx.root, path, name)?;
+    // Windows treats colons in a name as drive or stream syntax.
+    if cfg!(windows) && name.contains(':') {
+        return Err(PathError::BadRequest.into());
+    }
+    let target = dir.fs_path.join(name);
+    // Keep the existing refusal for a dangling or out-of-root link at the new name.
+    match fs::symlink_metadata(&target) {
+        Ok(meta) if meta.is_symlink() => {
+            let dest = fs::canonicalize(&target).map_err(|_| PathError::Forbidden)?;
+            if ctx.root.rel_of(&dest).is_none() {
+                return Err(PathError::Forbidden.into());
+            }
+        }
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(PathError::Forbidden.into()),
+        _ => {}
+    }
+    safe_path::check_cache_target(&ctx.root, &ctx.names, &target)?;
     fs::create_dir(&target).map_err(|e| match e.kind() {
         io::ErrorKind::AlreadyExists => WriteError::Conflict("the name already exists"),
         _ => e.into(),
@@ -342,33 +467,106 @@ pub fn mkdir(ctx: &Ctx, path: &str, name: &str) -> WriteResult<Entry> {
 pub fn rename(ctx: &Ctx, path: &str, new_name: &str) -> WriteResult<Entry> {
     safe_path::validate_name(new_name)?;
     ctx.check_new_name(new_name)?;
+    let _mutation = MOVE_GATE.write().unwrap_or_else(PoisonError::into_inner);
     let src = locate(ctx, Op::Rename, path)?;
+    ctx.check_reserved(&src.asked_parent, new_name)?;
     ctx.check_pinned(&src)?;
     let dst = src.parent.fs_path.join(new_name);
+    safe_path::check_cache_target(&ctx.root, &ctx.names, &dst)?;
     match fs::symlink_metadata(&dst) {
         // A case-only rename on a case-insensitive filesystem sees the source itself.
-        Ok(m)
-            if !(new_name != src.name
-                && is_the_source(&src.parent.fs_path, &src.lmeta, &src.name, new_name, &m)) =>
-        {
-            return Err(WriteError::Conflict("the new name already exists"));
+        Ok(m) if is_the_source(&src, new_name, &m) => {
+            fs::rename(&src.path, &dst)?;
         }
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if !rename_no_replace(&src.path, &dst)? {
+                return Err(WriteError::Conflict("the new name already exists"));
+            }
+        }
+        Ok(_) => return Err(WriteError::Conflict("the new name already exists")),
         Err(e) => return Err(e.into()),
     }
-    fs::rename(&src.path, &dst)?;
+    if src.lmeta.is_dir() {
+        ctx.partials.rekey(&src.path, &dst);
+    }
     ctx.entry(&src.parent.rel, new_name, &dst)
+}
+
+/// Maximum number of descendants checked before refusing a recursive delete.
+#[cfg(unix)]
+const MAX_DELETE_ENTRIES: usize = 1_000_000;
+/// Maximum depth relative to the folder being deleted.
+#[cfg(unix)]
+const MAX_DELETE_DEPTH: usize = 256;
+#[cfg(unix)]
+const DELETE_TREE_CONFLICT: &str = "the folder holds entries that can't be deleted here";
+
+#[cfg(unix)]
+fn check_delete_limits(index: usize, depth: usize) -> WriteResult<()> {
+    if index >= MAX_DELETE_ENTRIES || depth > MAX_DELETE_DEPTH {
+        return Err(WriteError::Conflict(
+            "the folder exceeds the inspection limits for recursive delete",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_delete_name(name: &OsStr, names: &NameFilter) -> WriteResult<()> {
+    if name.to_str().is_none_or(|name| names.excludes(name)) {
+        return Err(WriteError::Conflict(DELETE_TREE_CONFLICT));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_delete_tree(path: &Path, names: &NameFilter) -> WriteResult<()> {
+    let entries = walkdir::WalkDir::new(path)
+        .follow_links(false)
+        .follow_root_links(false)
+        .min_depth(1)
+        .max_depth(MAX_DELETE_DEPTH + 1);
+    for (index, entry) in entries.into_iter().enumerate() {
+        let entry = entry.map_err(io::Error::from)?;
+        check_delete_limits(index, entry.depth())?;
+        check_delete_name(entry.file_name(), names)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn remove_delete_tree(
+    parent: &Path,
+    name: &OsStr,
+    expect: &fs::Metadata,
+    names: &NameFilter,
+) -> WriteResult<()> {
+    remove::remove_tree(parent, name, expect, names)
+}
+
+#[cfg(not(unix))]
+fn remove_delete_tree(_: &Path, _: &OsStr, _: &fs::Metadata, _: &NameFilter) -> WriteResult<()> {
+    // Removing descendants safely requires holding their ancestor directories open.
+    Err(WriteError::Conflict(
+        "recursive folder deletion is unavailable on this platform",
+    ))
 }
 
 /// `POST delete {path, recursive}`: permanent. A symlink loses the link only.
 pub fn delete(ctx: &Ctx, path: &str, recursive: bool) -> WriteResult<()> {
+    let _mutation = MOVE_GATE.write().unwrap_or_else(PoisonError::into_inner);
     let src = locate(ctx, Op::Delete, path)?;
     ctx.check_pinned(&src)?;
     if src.lmeta.is_dir() {
         if recursive {
-            // std's remove_dir_all removes links inside the tree without following them.
-            fs::remove_dir_all(&src.path)?;
+            #[cfg(unix)]
+            check_delete_tree(&src.path, &ctx.names)?;
+            remove_delete_tree(
+                &src.parent.fs_path,
+                OsStr::new(&src.name),
+                &src.lmeta,
+                &ctx.names,
+            )?;
         } else {
             fs::remove_dir(&src.path).map_err(|e| match e.kind() {
                 io::ErrorKind::DirectoryNotEmpty => {
@@ -435,22 +633,27 @@ fn same_file(_a: &fs::Metadata, _b: &fs::Metadata) -> bool {
     false
 }
 
-/// Whether `name` in `dir`, which was found as `found`, is the entry `src` called `src_name`
-/// seen under another case: a case-only rename on a case-insensitive filesystem (Windows, and
-/// macOS by default) finds the source itself at its new name. Where file identity is known
-/// that settles it. Elsewhere the name must fold to the source's own and the folder must list
-/// the source's name but not the asked one: a lookup that is answered while the folder holds no
-/// such name was answered by the source, and a different entry would be listed under its name.
-fn is_the_source(
-    dir: &Path,
-    src: &fs::Metadata,
-    src_name: &str,
-    name: &str,
-    found: &fs::Metadata,
-) -> bool {
-    if same_file(src, found) {
-        return true;
-    }
+/// Whether the destination lookup in the same parent found the source under another spelling.
+#[cfg(unix)]
+fn is_the_source(src: &Existing, name: &str, found: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    // With multiple hard links, confirm the destination spelling has no entry of its own.
+    src.name != name
+        && same_file(&src.lmeta, found)
+        && (src.lmeta.is_dir()
+            || (src.lmeta.nlink() == 1 && found.nlink() == 1)
+            || has_case_alias(&src.parent.fs_path, &src.name, name))
+}
+
+#[cfg(not(unix))]
+fn is_the_source(src: &Existing, name: &str, _found: &fs::Metadata) -> bool {
+    has_case_alias(&src.parent.fs_path, &src.name, name)
+}
+
+/// Check that a successful destination lookup uses a case variant of the listed source name
+/// and that the destination spelling has no entry of its own.
+fn has_case_alias(dir: &Path, src_name: &str, name: &str) -> bool {
     if src_name.to_lowercase() != name.to_lowercase() {
         return false;
     }
@@ -458,7 +661,10 @@ fn is_the_source(
         return false;
     };
     let (mut has_src, mut has_name) = (false, false);
-    for entry in entries.flatten() {
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
         let listed = entry.file_name();
         has_src |= listed == src_name;
         has_name |= listed == name;
@@ -496,6 +702,10 @@ pub struct UploadTarget {
     pub on_conflict: OnConflict,
     /// Checked again by [`finish_upload`], just before the move.
     pub preconditions: Preconditions,
+    /// Whether conflicts can describe the target, checked at both locations.
+    can_read: bool,
+    /// The target an edit was approved to replace, or the absence of one.
+    edit_target: Option<EditTarget>,
     /// The permission bits of the file an edit replaces. [`finish_upload`] gives them to the part
     /// file in place of `--upload-mode`, so a saved script stays executable. Unix only.
     pub permissions: Option<fs::Permissions>,
@@ -507,6 +717,38 @@ pub struct UploadTarget {
     /// [`prepare_dav_put`]), not because the caller holds `delete`: which file that was.
     /// [`finish_upload`] replaces nothing else, so a file that gained content meanwhile is kept.
     pub replaces_empty: Option<FileId>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum EditTarget {
+    Absent,
+    File {
+        id: FileId,
+        len: u64,
+        modified: SystemTime,
+    },
+}
+
+impl EditTarget {
+    fn file(m: &fs::Metadata) -> io::Result<Self> {
+        Ok(Self::File {
+            id: file_id(m),
+            len: m.len(),
+            modified: m.modified()?,
+        })
+    }
+
+    fn recheck(&self, target: &Path, current: Option<&Current>) -> WriteResult<()> {
+        match fs::symlink_metadata(target) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && *self == Self::Absent => Ok(()),
+            Ok(m) if m.is_file() && Self::file(&m)? == *self => {
+                check_editable(target, &m, current)?;
+                Ok(())
+            }
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
+            _ => Err(WriteError::Conflict("the file changed during the edit")),
+        }
+    }
 }
 
 /// Which file a path was: device and inode on Unix, nothing to tell apart elsewhere.
@@ -596,7 +838,7 @@ pub fn prepare_dav_put(
         Err(e) => e,
     };
     let refused = matches!(&first, WriteError::Denied { op: Op::Upload, .. })
-        || matches!(&first, WriteError::Conflict(m) if *m == FILE_EXISTS);
+        || matches!(&first, WriteError::Conflict(FILE_EXISTS | TARGET_CONFLICT));
     if !refused || on_conflict == OnConflict::Rename || name.contains('/') {
         return Err(first);
     }
@@ -635,6 +877,9 @@ pub fn prepare_edit(
 /// The error for an upload onto a name that is taken and may not be replaced.
 const FILE_EXISTS: &str = "the file already exists";
 
+/// The upload or edit refusal when the caller can't read the destination folder.
+const TARGET_CONFLICT: &str = "the target can't be written";
+
 /// The one body of [`prepare_upload`], [`prepare_edit`] and [`prepare_dav_put`]. `op` is `Upload`
 /// or `Edit`. With `over_empty`, an upload's `Overwrite` stands without `delete` when the target
 /// is a zero-byte regular file (nothing is lost by replacing it).
@@ -660,8 +905,11 @@ fn prepare(
     asked_dir.extend(&subdirs);
     ctx.check_asked(op, &asked_dir)?;
 
-    let dir = ctx.folder(path)?;
+    // Upload preparation can itself create missing ancestor folders.
+    let _mutation = MOVE_GATE.read().unwrap_or_else(PoisonError::into_inner);
+    let dir = ctx.folder(path, op, &asked_dir)?;
     let target = safe_path::resolve_new(&ctx.root, path, rel_name)?;
+    safe_path::check_cache_target(&ctx.root, &ctx.names, &target)?;
     let Some(target_dir) = target.parent() else {
         return Err(WriteError::BadRequest("invalid name"));
     };
@@ -709,8 +957,11 @@ fn prepare(
         }
         other => other,
     };
+    let can_read = ctx.holds(Op::Read, &asked_dir, &real_dir);
+    let public_error = |e: WriteError| e.hide_target_details(can_read);
     let file_name = file_name.to_string();
     let current = ctx.current(&target);
+    let mut edit_target = None;
     let mut permissions = None;
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut owner: Option<(u32, u32)> = None;
@@ -718,22 +969,29 @@ fn prepare(
         Ok(_) if on_conflict == OnConflict::Rename => {
             check_numbered_name(&file_name, 1)?;
         }
-        Ok(m) if m.is_dir() => return Err(WriteError::Conflict("a folder has that name")),
+        Ok(m) if m.is_dir() => {
+            return Err(public_error(WriteError::Conflict("a folder has that name")));
+        }
         Ok(_) if on_conflict != OnConflict::Overwrite => {
-            return Err(WriteError::Conflict(FILE_EXISTS));
+            return Err(public_error(WriteError::Conflict(FILE_EXISTS)));
         }
         Ok(m) if editing => {
-            permissions = check_editable(&target, &m, current.as_ref())?;
+            permissions = check_editable(&target, &m, current.as_ref()).map_err(public_error)?;
+            edit_target = Some(EditTarget::file(&m)?);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
                 owner = Some((m.uid(), m.gid()));
             }
         }
+        Err(e) if editing && e.kind() == io::ErrorKind::NotFound => {
+            edit_target = Some(EditTarget::Absent);
+        }
+        Err(e) if editing => return Err(e.into()),
         _ => {}
     }
     if !preconditions.holds(current.as_ref()) {
-        return Err(WriteError::Precondition);
+        return Err(public_error(WriteError::Precondition));
     }
     if creating {
         fs::create_dir_all(target_dir)?;
@@ -761,6 +1019,8 @@ fn prepare(
         file_name,
         on_conflict,
         preconditions,
+        can_read,
+        edit_target,
         permissions,
         owner,
         replaces_empty,
@@ -776,10 +1036,9 @@ fn check_editable(
     current: Option<&Current>,
 ) -> WriteResult<Option<fs::Permissions>> {
     use io::Read;
+    const SYMLINK: &str = "the file is a symlink, which can't be edited";
     if lmeta.file_type().is_symlink() {
-        return Err(WriteError::Conflict(
-            "the file is a symlink, which can't be edited",
-        ));
+        return Err(WriteError::Conflict(SYMLINK));
     }
     if !lmeta.is_file() {
         return Err(WriteError::Conflict("the target isn't a regular file"));
@@ -794,10 +1053,22 @@ fn check_editable(
             "a precompressed copy of the file is served in its place, so it can't be edited",
         ));
     }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(target).map_err(|e| -> WriteError {
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            return WriteError::Conflict(SYMLINK);
+        }
+        e.into()
+    })?;
     let mut bytes = Vec::new();
-    fs::File::open(target)?
-        .take(EDIT_MAX_BYTES + 1)
-        .read_to_end(&mut bytes)?;
+    file.take(EDIT_MAX_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > EDIT_MAX_BYTES {
         return Err(WriteError::Conflict(
             "the file is over 1 MiB, too big to edit",
@@ -849,6 +1120,102 @@ fn check_numbered_name(name: &str, n: u32) -> WriteResult<String> {
     Ok(numbered)
 }
 
+/// Renames `from` to `to` unless `to` exists. `Ok(false)` means the name is taken.
+#[cfg(not(windows))]
+fn rename_no_replace(from: &Path, to: &Path) -> io::Result<bool> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    match rename_no_replace_platform(from, to) {
+        Ok(()) => return Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::ENOSYS | libc::EINVAL | libc::ENOTSUP)
+            ) => {}
+        Err(e) => return Err(e),
+    }
+
+    // The upload placement fallback applies to regular files. Keep check-then-rename
+    // for other entry types on filesystems without native support.
+    if fs::symlink_metadata(from)?.is_file() {
+        return place_no_replace(from, to);
+    }
+    match fs::symlink_metadata(to) {
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => fs::rename(from, to).map(|()| true),
+        Err(e) => Err(e),
+    }
+}
+
+/// Renames `from` to `to` unless `to` exists. `Ok(false)` means the name is taken.
+#[cfg(windows)]
+fn rename_no_replace(from: &Path, to: &Path) -> io::Result<bool> {
+    match rename_no_replace_platform(from, to) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(windows)]
+fn rename_no_replace_platform(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+    }
+
+    let wide_path = |path: &Path| -> io::Result<Vec<u16>> {
+        // The write paths are built from canonical parent directories, which already
+        // carry the extended-length prefix on Windows.
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"));
+        }
+        wide.push(0);
+        Ok(wide)
+    };
+    let from = wide_path(from)?;
+    let to = wide_path(to)?;
+    // SAFETY: Both buffers are NUL-terminated and live throughout the call.
+    // Zero flags forbid both destination replacement and a cross-volume copy.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rename_no_replace_platform(from: &Path, to: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let from = CString::new(from.as_os_str().as_bytes()).map_err(io::Error::other)?;
+    let to = CString::new(to.as_os_str().as_bytes()).map_err(io::Error::other)?;
+    // Both pointers remain valid NUL-terminated paths throughout the call.
+    #[cfg(target_os = "linux")]
+    let result = unsafe {
+        // Use the syscall directly so older C libraries need no renameat2 symbol.
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let result = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 /// Moves `part` to `target` without ever replacing something already there. `Ok(true)` means
 /// it was placed (and `part` is gone); `Ok(false)` means the name is taken and `part` is still
 /// there. A hard link is atomic no-replace; filesystems without them use
@@ -892,13 +1259,26 @@ fn reserve_then_rename(part: &Path, target: &Path) -> io::Result<bool> {
 
 /// Places `part` as `name` in `dir`, or as the first free `name (n)` up to `max`. Returns the
 /// name that was used.
-fn place_numbered(part: &Path, dir: &Path, name: &str, max: u32) -> WriteResult<String> {
+fn place_numbered(
+    locks: &TargetLocks,
+    part: &Path,
+    dir: &Path,
+    name: &str,
+    max: u32,
+    reserved: impl Fn(&Path) -> bool,
+) -> WriteResult<String> {
     if place_no_replace(part, &dir.join(name))? {
         return Ok(name.to_string());
     }
     for n in 1..=max {
         let candidate = check_numbered_name(name, n)?;
-        if place_no_replace(part, &dir.join(&candidate))? {
+        let target = dir.join(&candidate);
+        if reserved(&target) {
+            continue;
+        }
+        // The original name is already locked. Numbering always lengthens the name, so
+        // another placement can never acquire these locks in reverse order.
+        if locks.with_lock(&target, || place_no_replace(part, &target))? {
             return Ok(candidate);
         }
     }
@@ -928,9 +1308,20 @@ pub struct Placed {
 ///
 /// The preconditions are checked again here, just before the move. `If-None-Match: *` is then
 /// decided by the atomic no-replace move itself, whatever `on_conflict` is, so of two racing
-/// uploads exactly one wins and the other is a [`WriteError::Precondition`]. `If-Match` and the
-/// date can only be re-checked by a stat, so a small window remains between that and the rename.
+/// uploads exactly one wins and the other is a [`WriteError::Precondition`]. The target lock
+/// covers both the checks and placement across serv uploads. Local filesystem changes can
+/// still occur between a stat and the rename.
 pub fn finish_upload(ctx: &Ctx, up: &UploadTarget, part: fs::File) -> WriteResult<Placed> {
+    let mutation = MOVE_GATE.read().unwrap_or_else(PoisonError::into_inner);
+    finish_upload_locked(ctx, up, part, &mutation)
+}
+
+fn finish_upload_locked(
+    ctx: &Ctx,
+    up: &UploadTarget,
+    part: fs::File,
+    _mutation: &std::sync::RwLockReadGuard<'_, ()>,
+) -> WriteResult<Placed> {
     if let Some(perms) = &up.permissions {
         // An edit keeps the replaced file's owner and group where it can, and its mode, whatever
         // `--upload-mode` says. A group it can't keep loses its permission bits.
@@ -953,15 +1344,35 @@ pub fn finish_upload(ctx: &Ctx, up: &UploadTarget, part: fs::File) -> WriteResul
     }
     // Closed before the move, as before.
     drop(part);
+    ctx.target_locks
+        .with_lock(&up.target, || place_upload(ctx, up))
+        .map_err(|e| e.hide_target_details(up.can_read))
+}
+
+fn place_upload(ctx: &Ctx, up: &UploadTarget) -> WriteResult<Placed> {
+    safe_path::check_cache_target(&ctx.root, &ctx.names, &up.target)?;
+    let current = if up.edit_target.is_some() || !up.preconditions.is_empty() {
+        ctx.current(&up.target)
+    } else {
+        None
+    };
+    if !up.preconditions.holds(current.as_ref()) {
+        return Err(WriteError::Precondition);
+    }
+    if let Some(edit_target) = &up.edit_target {
+        edit_target.recheck(&up.target, current.as_ref())?;
+    }
+
     let mut name = up.file_name.clone();
     let mut target = up.target.clone();
     let mut replaced = false;
-    if !up.preconditions.holds(ctx.current(&up.target).as_ref()) {
-        return Err(WriteError::Precondition);
-    }
     if up.preconditions.requires_absent() {
         if !place_no_replace(&up.part, &up.target)? {
             return Err(WriteError::Precondition);
+        }
+    } else if up.edit_target == Some(EditTarget::Absent) {
+        if !place_no_replace(&up.part, &up.target)? {
+            return Err(WriteError::Conflict(FILE_EXISTS));
         }
     } else {
         match up.on_conflict {
@@ -994,7 +1405,14 @@ pub fn finish_upload(ctx: &Ctx, up: &UploadTarget, part: fs::File) -> WriteResul
                 let Some(dir) = up.target.parent() else {
                     return Err(WriteError::BadRequest("invalid name"));
                 };
-                name = place_numbered(&up.part, dir, &up.file_name, MAX_COPIES)?;
+                name = place_numbered(
+                    &ctx.target_locks,
+                    &up.part,
+                    dir,
+                    &up.file_name,
+                    MAX_COPIES,
+                    |target| safe_path::check_cache_target(&ctx.root, &ctx.names, target).is_err(),
+                )?;
                 target = dir.join(&name);
             }
         }
@@ -1035,6 +1453,93 @@ impl Drop for PartGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(unix))]
+    #[test]
+    fn recursive_removal_refuses_nonempty_tree_without_safe_traversal() {
+        let names = NameFilter::new(true, &[]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("tree");
+        fs::create_dir_all(tree.join("sub")).unwrap();
+        let child = tree.join("sub/visible.txt");
+        fs::write(&child, b"keep").unwrap();
+        let expect = fs::symlink_metadata(&tree).unwrap();
+
+        let result = remove_delete_tree(dir.path(), OsStr::new("tree"), &expect, &names);
+
+        assert!(matches!(result, Err(WriteError::Conflict(_))), "{result:?}");
+        assert_eq!(fs::read(child).unwrap(), b"keep");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recursive_removal_preserves_excluded_entries() {
+        let upload = "sub/.serv-upload-0123abcd.part";
+        for (dotfiles, paths) in [
+            (false, &["sub/.secret", upload][..]),
+            (false, &["sub/.secret"]),
+            (true, &[upload]),
+            (false, &["sub/.hidden/visible.txt"]),
+        ] {
+            let names = NameFilter::new(dotfiles, &[]).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let tree = dir.path().join("tree");
+            for path in paths {
+                let file = tree.join(path);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, b"protected").unwrap();
+            }
+
+            let expect = fs::symlink_metadata(&tree).unwrap();
+            let result = remove_delete_tree(dir.path(), OsStr::new("tree"), &expect, &names);
+            assert!(
+                matches!(
+                    result,
+                    Err(WriteError::Conflict(
+                        "the folder holds entries that can't be deleted here"
+                    ))
+                ),
+                "removal of {paths:?} returned {result:?}"
+            );
+            for path in paths {
+                assert_eq!(fs::read(tree.join(path)).unwrap(), b"protected", "{path}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_editable_refuses_a_replaced_file() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let file = outside.path().join("file.txt");
+        fs::write(&file, "unchanged").unwrap();
+        let path = root.path().join("edit.txt");
+        fs::write(&path, "original").unwrap();
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&file, &path).unwrap();
+
+        let result = check_editable(&path, &metadata, None);
+        assert!(matches!(result, Err(WriteError::Conflict(_))), "{result:?}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "unchanged");
+    }
+
+    #[test]
+    fn target_locks_drop_unused_entries() {
+        let locks = TargetLocks::default();
+        let target = Path::new("target");
+        let other = Path::new("other");
+        locks.with_lock(target, || {
+            let result: Result<(), ()> = locks.with_lock(other, || {
+                assert_eq!(locks.0.lock().unwrap().len(), 2);
+                Err(())
+            });
+            assert_eq!(result, Err(()));
+            assert_eq!(locks.0.lock().unwrap().len(), 1);
+        });
+        assert!(locks.0.lock().unwrap().is_empty());
+    }
 
     /// A folder is judged by what it is on disk, not by how its path is spelled.
     #[test]
@@ -1084,6 +1589,70 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    fn rename_placement_preserves_a_late_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = fs::canonicalize(dir.path()).unwrap();
+        let from = parent.join("from");
+        let to = parent.join("to");
+        fs::write(&from, "source").unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&to).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        fs::write(&to, "destination").unwrap();
+
+        let result = rename_no_replace_platform(&from, &to);
+        assert_eq!(fs::read_to_string(&to).unwrap(), "destination");
+        assert_eq!(fs::read_to_string(&from).unwrap(), "source");
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+    }
+
+    #[test]
+    fn rename_no_replace_refuses_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("from");
+        let to = dir.path().join("to");
+        fs::write(&from, "source").unwrap();
+        fs::write(&to, "destination").unwrap();
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        assert_eq!(
+            rename_no_replace_platform(&from, &to).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert!(!rename_no_replace(&from, &to).unwrap());
+        assert_eq!(fs::read_to_string(&from).unwrap(), "source");
+        assert_eq!(fs::read_to_string(&to).unwrap(), "destination");
+    }
+
+    #[test]
+    fn rename_no_replace_refuses_an_existing_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("from");
+        let to = dir.path().join("to");
+        fs::create_dir(&from).unwrap();
+        fs::create_dir(&to).unwrap();
+        fs::write(from.join("file"), "source").unwrap();
+
+        assert!(!rename_no_replace(&from, &to).unwrap());
+        assert_eq!(fs::read_to_string(from.join("file")).unwrap(), "source");
+        assert_eq!(fs::read_dir(&to).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn rename_no_replace_places_on_a_free_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("from");
+        let to = dir.path().join("to");
+        fs::write(&from, "source").unwrap();
+
+        assert!(rename_no_replace(&from, &to).unwrap());
+        assert!(!from.exists());
+        assert_eq!(fs::read_to_string(&to).unwrap(), "source");
+    }
+
+    #[test]
     fn reserve_then_rename_places_on_a_free_name() {
         let dir = tempfile::tempdir().unwrap();
         let part = part(dir.path(), "new");
@@ -1126,7 +1695,15 @@ mod tests {
         fs::write(dir.path().join("f.txt"), "0").unwrap();
         fs::write(dir.path().join("f (2).txt"), "2").unwrap();
         let part = part(dir.path(), "new");
-        let name = place_numbered(&part, dir.path(), "f.txt", 2).unwrap();
+        let name = place_numbered(
+            &TargetLocks::default(),
+            &part,
+            dir.path(),
+            "f.txt",
+            2,
+            |_| false,
+        )
+        .unwrap();
         assert_eq!(name, "f (1).txt");
         assert_eq!(
             fs::read_to_string(dir.path().join("f (1).txt")).unwrap(),
@@ -1140,7 +1717,15 @@ mod tests {
     fn place_numbered_keeps_a_free_name() {
         let dir = tempfile::tempdir().unwrap();
         let part = part(dir.path(), "new");
-        let name = place_numbered(&part, dir.path(), "f.txt", 2).unwrap();
+        let name = place_numbered(
+            &TargetLocks::default(),
+            &part,
+            dir.path(),
+            "f.txt",
+            2,
+            |_| false,
+        )
+        .unwrap();
         assert_eq!(name, "f.txt");
     }
 
@@ -1151,7 +1736,15 @@ mod tests {
             fs::write(dir.path().join(n), n).unwrap();
         }
         let part = part(dir.path(), "new");
-        let err = place_numbered(&part, dir.path(), "f.txt", 2).unwrap_err();
+        let err = place_numbered(
+            &TargetLocks::default(),
+            &part,
+            dir.path(),
+            "f.txt",
+            2,
+            |_| false,
+        )
+        .unwrap_err();
         assert!(matches!(
             err,
             WriteError::Conflict("too many copies of that name")
@@ -1164,7 +1757,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join("d")).unwrap();
         let part = part(dir.path(), "new");
-        let name = place_numbered(&part, dir.path(), "d", 2).unwrap();
+        let name = place_numbered(&TargetLocks::default(), &part, dir.path(), "d", 2, |_| {
+            false
+        })
+        .unwrap();
         assert_eq!(name, "d (1)");
         assert!(dir.path().join("d").is_dir());
         assert_eq!(fs::read_to_string(dir.path().join("d (1)")).unwrap(), "new");
@@ -1176,7 +1772,10 @@ mod tests {
         let name = format!("{}.txt", "x".repeat(251));
         fs::write(dir.path().join(&name), "old").unwrap();
         let part = part(dir.path(), "new");
-        let err = place_numbered(&part, dir.path(), &name, 2).unwrap_err();
+        let err = place_numbered(&TargetLocks::default(), &part, dir.path(), &name, 2, |_| {
+            false
+        })
+        .unwrap_err();
         assert!(matches!(
             err,
             WriteError::BadRequest("the numbered name is too long")
@@ -1186,6 +1785,9 @@ mod tests {
     fn upload_ctx(root: &Path) -> Ctx {
         Ctx {
             root: Arc::new(Root::new(root).unwrap()),
+            target_locks: Arc::default(),
+            partials: Arc::default(),
+            body_idle_timeout: crate::server::BODY_IDLE_TIMEOUT,
             access: Arc::new(Access::from_flags(crate::access::Ops::NONE, &[], false)),
             caller: Caller::Anonymous,
             names: Arc::new(NameFilter::default()),
@@ -1208,6 +1810,8 @@ mod tests {
             part: part_path.clone(),
             on_conflict,
             preconditions: Preconditions::default(),
+            can_read: true,
+            edit_target: None,
             permissions: None,
             owner: None,
             replaces_empty: None,
@@ -1515,6 +2119,8 @@ mod tests {
             part: part_path.clone(),
             on_conflict,
             preconditions,
+            can_read: true,
+            edit_target: None,
             permissions: None,
             owner: None,
             replaces_empty: None,

@@ -26,7 +26,7 @@ use sha2::{Digest, Sha256};
 use tracing::debug;
 use walkdir::WalkDir;
 
-use super::{Ctx, Placed, UploadTarget, WriteError, WriteResult, finish_upload};
+use super::{Ctx, MOVE_GATE, Placed, UploadTarget, WriteError, WriteResult, finish_upload_locked};
 use crate::access::{Caller, Op};
 use crate::names::is_upload_temp;
 use crate::safe_path::{self, PathError};
@@ -37,6 +37,11 @@ pub const DONE_TTL: Duration = Duration::from_secs(600);
 pub const DONE_CAP: usize = 1024;
 /// The most entries the startup scan looks at.
 pub const SCAN_CAP: usize = 1_000_000;
+/// The slot limit shared by partial uploads and displaced folders on Unix,
+/// and applied to each separately where folder cleanup is unavailable.
+pub const MAX_SLOTS: usize = 4096;
+/// Seconds a client should wait before retrying when the registry is full.
+pub const SLOT_RETRY_AFTER: &str = "1";
 
 /// Why a [`Writer`] call didn't do its work.
 #[derive(Debug)]
@@ -143,12 +148,13 @@ pub fn locate(
     asked_dir.extend(&subdirs);
     ctx.check_asked(Op::Upload, &asked_dir)?;
 
-    match ctx.folder(path) {
+    match ctx.folder(path, Op::Upload, &asked_dir) {
         Ok(_) => {}
         Err(WriteError::Path(PathError::NotFound)) => return Ok(None),
         Err(e) => return Err(e),
     }
     let target = safe_path::resolve_new(&ctx.root, path, rel_name)?;
+    safe_path::check_cache_target(&ctx.root, &ctx.names, &target)?;
     let Some(target_dir) = target.parent() else {
         return Err(WriteError::BadRequest("invalid name"));
     };
@@ -173,13 +179,14 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// One partial's write lock. `closed` is set under the lock once the partial is placed, deleted
 /// or expired; a [`Writer`] still holding the slot then refuses to write.
-#[derive(Default)]
-struct Slot {
+#[derive(Debug, Default)]
+pub(super) struct Slot {
+    folder: bool,
     state: Mutex<State>,
     closed: AtomicBool,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct State {
     /// The open append handle, from the first write.
     file: Option<File>,
@@ -203,6 +210,7 @@ pub struct Done {
     pub placed: Placed,
 }
 
+#[derive(Debug)]
 struct Memo {
     at: Instant,
     done: Done,
@@ -211,9 +219,9 @@ struct Memo {
 /// What [`Partials::scan`] found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Scan {
-    /// Partial files registered.
+    /// Partial files and folders registered.
     pub registered: usize,
-    /// The walk stopped at its entry cap.
+    /// The scan or a registry reached its cap.
     pub capped: bool,
 }
 
@@ -224,27 +232,27 @@ pub fn sweep_interval(expiry: Duration) -> Duration {
 
 /// The background task that deletes abandoned partials: one capped scan of `root` (blocking, on
 /// the blocking pool), one sweep of what it found, and, with `periodic`, a cheap tick every
-/// [`sweep_interval`] over the registered paths after that. Without `periodic` (no rule grants
-/// `upload`, so nothing new can appear) it returns after the first sweep: leftovers of an earlier
-/// run still go. Errors, a read-only mount among them, are ignored. With `periodic` it never
-/// returns; the caller spawns it and drops it with the runtime.
+/// [`sweep_interval`] over the registered paths after that. With no writes allowed, it returns
+/// after the first sweep. Errors, including read-only mounts, are ignored. With `periodic` it
+/// runs until the runtime drops it.
 pub async fn run_sweeper(partials: Arc<Partials>, root: PathBuf, expiry: Duration, periodic: bool) {
     let scanner = partials.clone();
-    let scan = tokio::task::spawn_blocking(move || scanner.scan(&root, SCAN_CAP)).await;
+    let scan_root = root.clone();
+    let scan = tokio::task::spawn_blocking(move || scanner.scan(&scan_root, SCAN_CAP)).await;
     match scan {
         Ok(scan) => {
             if scan.capped {
                 debug!(
                     registered = scan.registered,
-                    cap = SCAN_CAP,
-                    "upload scan hit its entry cap: partials past it are not swept until they are used"
+                    "upload scan hit the scan or registry cap"
                 );
             }
         }
         Err(e) => debug!("upload scan failed: {e}"),
     }
     let sweep = |partials: Arc<Partials>| {
-        tokio::task::spawn_blocking(move || partials.sweep(SystemTime::now(), expiry))
+        let root = root.clone();
+        tokio::task::spawn_blocking(move || partials.sweep(&root, SystemTime::now(), expiry))
     };
     if !periodic {
         let _ = sweep(partials).await;
@@ -258,31 +266,129 @@ pub async fn run_sweeper(partials: Arc<Partials>, root: PathBuf, expiry: Duratio
     }
 }
 
+#[derive(Debug, Default)]
+struct Registry {
+    entries: HashMap<PathBuf, Arc<Slot>>,
+    folders: usize,
+}
+
+impl Registry {
+    fn insert(&mut self, path: PathBuf, slot: Arc<Slot>) -> Option<Arc<Slot>> {
+        self.folders += usize::from(slot.folder);
+        let previous = self.entries.insert(path, slot);
+        self.folders -= usize::from(previous.as_ref().is_some_and(|slot| slot.folder));
+        previous
+    }
+
+    fn remove(&mut self, path: &Path) -> Option<Arc<Slot>> {
+        let slot = self.entries.remove(path)?;
+        self.folders -= usize::from(slot.folder);
+        Some(slot)
+    }
+}
+
 /// Every partial the server knows about, with its write lock, and the memo of finished uploads.
-#[derive(Default)]
+#[derive(Debug)]
 pub struct Partials {
-    slots: Mutex<HashMap<PathBuf, Arc<Slot>>>,
+    max_slots: usize,
+    folder_cleanup: bool,
+    slots: Mutex<Registry>,
     done: Mutex<HashMap<PathBuf, Memo>>,
 }
 
+impl Default for Partials {
+    fn default() -> Self {
+        Self::new(MAX_SLOTS)
+    }
+}
+
 impl Partials {
-    /// The slot for `path`, a new one when there is none or the old one is closed.
-    fn slot(&self, path: &Path) -> Arc<Slot> {
+    pub(crate) fn new(max_slots: usize) -> Self {
+        Self {
+            max_slots,
+            folder_cleanup: cfg!(unix),
+            slots: Mutex::default(),
+            done: Mutex::default(),
+        }
+    }
+
+    /// Gets an existing slot or reserves one under the same registry lock as the capacity check.
+    pub(super) fn slot(&self, path: &Path, folder: bool) -> WriteResult<Arc<Slot>> {
         let mut slots = lock(&self.slots);
-        match slots.get(path) {
-            Some(s) if !s.is_closed() => s.clone(),
-            _ => {
-                let s = Arc::new(Slot::default());
-                slots.insert(path.to_path_buf(), s.clone());
-                s
+        let previous = slots.entries.get(path);
+        if let Some(slot) = previous
+            && !slot.is_closed()
+        {
+            return Ok(slot.clone());
+        }
+        // Where cleanup is unavailable, retained folders need their own bounded capacity.
+        let used = if self.folder_cleanup {
+            slots.entries.len()
+        } else if folder {
+            slots.folders
+        } else {
+            slots.entries.len() - slots.folders
+        };
+        let needs_slot = previous.is_none_or(|slot| !self.folder_cleanup && slot.folder != folder);
+        if needs_slot && used >= self.max_slots {
+            return Err(WriteError::Busy);
+        }
+        let slot = Arc::new(Slot {
+            folder,
+            ..Slot::default()
+        });
+        slots.insert(path.to_path_buf(), slot.clone());
+        Ok(slot)
+    }
+
+    /// Re-key descendants of a folder that moved under the exclusive move gate. A file writer
+    /// retains the old path, so close its slot and let a new writer resume at the new location.
+    /// A displaced folder keeps its slot so deferred cleanup can recognize the original entry.
+    pub(super) fn rekey(&self, from: &Path, to: &Path) {
+        let mut slots = lock(&self.slots);
+        let retained = !self.folder_cleanup && slots.entries.get(to).is_some_and(|s| s.folder);
+        let moved: Vec<_> = slots
+            .entries
+            .keys()
+            .filter_map(|path| {
+                let relative = path.strip_prefix(from).ok()?;
+                Some((path.clone(), to.join(relative)))
+            })
+            .collect();
+        for (old, new) in moved {
+            if let Some(slot) = slots.remove(&old) {
+                let new_slot = if slot.folder {
+                    slot
+                } else {
+                    slot.close();
+                    // Files inside a retained, hidden folder can no longer be resumed.
+                    if retained {
+                        continue;
+                    }
+                    Arc::default()
+                };
+                if let Some(previous) = slots.insert(new, new_slot) {
+                    previous.close();
+                }
             }
         }
     }
 
+    pub(super) fn is_registered(&self, path: &Path, slot: &Arc<Slot>) -> bool {
+        lock(&self.slots)
+            .entries
+            .get(path)
+            .is_some_and(|s| Arc::ptr_eq(s, slot))
+    }
+
     /// Drops the registry entry of `path` if it is still `slot`.
-    fn forget(&self, path: &Path, slot: &Arc<Slot>) {
+    pub(super) fn forget(&self, path: &Path, slot: &Arc<Slot>) {
         let mut slots = lock(&self.slots);
-        if slots.get(path).is_some_and(|s| Arc::ptr_eq(s, slot)) {
+        if slots
+            .entries
+            .get(path)
+            .is_some_and(|s| Arc::ptr_eq(s, slot))
+        {
             slots.remove(path);
         }
     }
@@ -293,7 +399,10 @@ impl Partials {
     /// reference plus the caller's.
     fn forget_if_idle(&self, path: &Path, slot: &Arc<Slot>) -> bool {
         let mut slots = lock(&self.slots);
-        let ours = slots.get(path).is_some_and(|s| Arc::ptr_eq(s, slot));
+        let ours = slots
+            .entries
+            .get(path)
+            .is_some_and(|s| Arc::ptr_eq(s, slot));
         if ours && Arc::strong_count(slot) == 2 {
             slot.close();
             slots.remove(path);
@@ -305,21 +414,29 @@ impl Partials {
 
     /// A writer for the partial at `path` (from [`part_path`] or [`locate`]). `private` creates
     /// the file 0600 on Unix, for when an upload mode is set.
-    pub fn writer(self: &Arc<Self>, path: PathBuf, private: bool) -> Writer {
-        Writer {
+    pub fn writer(self: &Arc<Self>, path: PathBuf, private: bool) -> WriteResult<Writer> {
+        Ok(Writer {
             partials: self.clone(),
-            slot: self.slot(&path),
+            slot: self.slot(&path, false)?,
             path,
             private,
-        }
+        })
     }
 
     /// Deletes the partial at `path` if it is a regular file, and closes its slot so a writer
     /// still holding it can't write again. Nothing else is touched: a link or a folder stays.
     pub fn discard(&self, path: &Path) -> WriteResult<()> {
-        let slot = self.slot(path);
-        let mut st = lock(&slot.state);
-        st.file = None;
+        // Discard also works when the registry is full and this file never had a slot.
+        let _mutation = MOVE_GATE.write().unwrap_or_else(PoisonError::into_inner);
+        let slot = lock(&self.slots)
+            .entries
+            .get(path)
+            .filter(|slot| !slot.folder)
+            .cloned();
+        if let Some(slot) = &slot {
+            lock(&slot.state).file = None;
+            slot.close();
+        }
         let removed = match fs::symlink_metadata(path) {
             Ok(m) if m.is_file() => match fs::remove_file(path) {
                 Ok(()) => Ok(()),
@@ -330,9 +447,9 @@ impl Partials {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(WriteError::from(e)),
         };
-        slot.close();
-        drop(st);
-        self.forget(path, &slot);
+        if let Some(slot) = slot {
+            self.forget(path, &slot);
+        }
         lock(&self.done).remove(path);
         removed
     }
@@ -345,18 +462,36 @@ impl Partials {
             capped: false,
         };
         let mut seen = 0usize;
-        for entry in WalkDir::new(root).follow_links(false) {
+        let _mutation = MOVE_GATE.read().unwrap_or_else(PoisonError::into_inner);
+        let mut entries = WalkDir::new(root)
+            .follow_links(false)
+            .follow_root_links(false)
+            .into_iter();
+        while let Some(entry) = entries.next() {
             let Ok(entry) = entry else { continue };
             seen += 1;
             if seen > max_entries {
                 scan.capped = true;
                 break;
             }
-            if entry.file_type().is_file() && entry.file_name().to_str().is_some_and(is_upload_temp)
+            if entry.depth() == 0 {
+                continue;
+            }
+            let kind = entry.file_type();
+            if (kind.is_file() || kind.is_dir())
+                && entry.file_name().to_str().is_some_and(is_upload_temp)
             {
-                let mut slots = lock(&self.slots);
-                slots.entry(entry.into_path()).or_default();
-                scan.registered += 1;
+                if self.slot(entry.path(), kind.is_dir()).is_err() {
+                    scan.capped = true;
+                    if self.folder_cleanup || !kind.is_dir() {
+                        break;
+                    }
+                } else {
+                    scan.registered += 1;
+                }
+                if kind.is_dir() {
+                    entries.skip_current_dir();
+                }
             }
         }
         scan
@@ -364,25 +499,44 @@ impl Partials {
 
     /// Deletes the registered partials last written `expiry` or more before `now`, and returns
     /// how many it removed. A partial that is being written (its lock is taken) is skipped. A
-    /// registered path that is gone, or is no longer a regular file, is forgotten and left alone.
-    pub fn sweep(&self, now: SystemTime, expiry: Duration) -> usize {
+    /// registered path that is gone or changed kind is forgotten. Symlinks are left alone.
+    pub fn sweep(&self, root: &Path, now: SystemTime, expiry: Duration) -> usize {
         let slots: Vec<(PathBuf, Arc<Slot>)> = lock(&self.slots)
+            .entries
             .iter()
             .map(|(p, s)| (p.clone(), s.clone()))
             .collect();
         let mut removed = 0;
         for (path, slot) in slots {
+            let _mutation = MOVE_GATE.read().unwrap_or_else(PoisonError::into_inner);
+            if !self.is_registered(&path, &slot) {
+                continue;
+            }
+            // While the replacement request attempts cleanup it holds an extra reference.
+            if slot.folder && Arc::strong_count(&slot) > 2 {
+                continue;
+            }
             let mut st = match slot.state.try_lock() {
                 Ok(st) => st,
                 Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
                 Err(std::sync::TryLockError::WouldBlock) => continue,
             };
             let expired = match fs::symlink_metadata(&path) {
-                Ok(m) if m.is_file() => m
+                Ok(m) if (!slot.folder && m.is_file()) || (slot.folder && m.is_dir()) => m
                     .modified()
                     .ok()
                     .and_then(|t| now.duration_since(t).ok())
                     .is_some_and(|age| age >= expiry),
+                Err(e)
+                    if slot.folder
+                        && !matches!(
+                            e.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                        ) =>
+                {
+                    // A temporary filesystem error must not lose a deferred cleanup.
+                    continue;
+                }
                 // Gone, or not ours to touch: forget it. A writer that has not made its first
                 // write yet holds a slot with no file; closing that slot would refuse its
                 // first chunk, so it stays until the writer is dropped. A slot with an open
@@ -399,11 +553,18 @@ impl Partials {
                     continue;
                 }
             };
-            if !expired {
+            if !expired || (slot.folder && !self.folder_cleanup) {
                 continue;
             }
             st.file = None;
-            if fs::remove_file(&path).is_ok() || !path.exists() {
+            let removal = if slot.folder {
+                remove_folder(root, &path)
+            } else {
+                fs::remove_file(&path)
+            };
+            if removal.is_ok()
+                || (!slot.folder && removal.is_err_and(|e| e.kind() == io::ErrorKind::NotFound))
+            {
                 slot.close();
                 drop(st);
                 self.forget(&path, &slot);
@@ -418,7 +579,7 @@ impl Partials {
     /// Waits for whatever is writing or completing the partial at `path` right now. Registers
     /// nothing: a path with no slot has no one to wait for.
     pub fn settle(&self, path: &Path) {
-        let slot = lock(&self.slots).get(path).cloned();
+        let slot = lock(&self.slots).entries.get(path).cloned();
         if let Some(slot) = slot {
             drop(lock(&slot.state));
         }
@@ -460,6 +621,21 @@ impl Partials {
         let memo = done.get(path)?;
         (now.saturating_duration_since(memo.at) < DONE_TTL).then(|| memo.done.clone())
     }
+}
+
+/// Remove a displaced folder using directory handles rooted at the canonical served path.
+#[cfg(unix)]
+pub(super) fn remove_folder(root: &Path, path: &Path) -> io::Result<()> {
+    let rel = path
+        .strip_prefix(root)
+        .map_err(|_| io::ErrorKind::InvalidInput)?;
+    super::remove::remove_tree_below(root, rel)
+        .map_err(|error| io::Error::other(format!("folder cleanup failed: {error:?}")))
+}
+
+#[cfg(not(unix))]
+pub(super) fn remove_folder(_root: &Path, _path: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// Appends to one partial. Cheap to clone; clones share the lock and the file handle.
@@ -515,6 +691,7 @@ impl Writer {
     /// The check and the write are one step under the lock. An empty `data` stores nothing and
     /// creates nothing.
     pub fn append(&self, offset: u64, data: &[u8]) -> Result<u64, AppendError> {
+        let _mutation = MOVE_GATE.read().unwrap_or_else(PoisonError::into_inner);
         let mut st = lock(&self.slot.state);
         let have = self.held_in(&st)?;
         if self.slot.is_closed() || have != offset {
@@ -548,8 +725,8 @@ impl Writer {
     /// written (same device and inode on Unix), moves it into place with [`finish_upload`]. `up`
     /// must be the target of this partial, with `up.part` set to [`Writer::path`]. On success the
     /// slot is closed and forgotten and, with `remember`, the answer is kept for
-    /// [`Partials::recall`]. On failure (a name conflict, a failed precondition) the partial
-    /// stays, and so does what the client sent.
+    /// [`Partials::recall`]. A failed placement precondition discards the partial. A name
+    /// conflict leaves the partial available to retry.
     pub fn finish(
         &self,
         ctx: &Ctx,
@@ -557,6 +734,7 @@ impl Writer {
         total: u64,
         remember: bool,
     ) -> Result<Placed, AppendError> {
+        let mutation = MOVE_GATE.read().unwrap_or_else(PoisonError::into_inner);
         if up.part != self.path {
             return Err(WriteError::Forbidden("the upload names another partial").into());
         }
@@ -574,7 +752,20 @@ impl Writer {
         if ctx.upload_mode.is_none() {
             file.sync_all()?;
         }
-        let placed = finish_upload(ctx, up, file)?;
+        let placed = match finish_upload_locked(ctx, up, file, &mutation) {
+            Err(WriteError::Precondition) => {
+                match fs::remove_file(&self.path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(WriteError::from(e).into()),
+                }
+                self.slot.close();
+                drop(st);
+                self.partials.forget(&self.path, &self.slot);
+                return Err(WriteError::Precondition.into());
+            }
+            result => result?,
+        };
         // The answer is kept before the slot closes, and under the lock, so a request that
         // finds the slot closed or the lock free also finds the answer.
         if remember {
@@ -588,11 +779,16 @@ impl Writer {
 }
 
 /// Opens the partial for appending, creating it when it isn't there. An existing file is opened
-/// without `create`, a missing one with `create_new`, which never follows a link, and the handle
-/// must be the very file at the path.
+/// without `create` and, on Unix, without following a final symlink. A missing file is opened
+/// with `create_new`. The handle must be the very file at the path.
 fn open_append(path: &Path, private: bool) -> Result<File, AppendError> {
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+
     let mut opts = OpenOptions::new();
     opts.append(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW);
     match opts.open(path) {
         Ok(file) => {
             let meta = fs::symlink_metadata(path)?;
@@ -606,7 +802,6 @@ fn open_append(path: &Path, private: bool) -> Result<File, AppendError> {
             opts.append(true).create_new(true);
             #[cfg(unix)]
             if private {
-                use std::os::unix::fs::OpenOptionsExt;
                 opts.mode(0o600);
             }
             #[cfg(not(unix))]
@@ -619,6 +814,10 @@ fn open_append(path: &Path, private: bool) -> Result<File, AppendError> {
                 }
                 Err(e) => Err(e.into()),
             }
+        }
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            Err(WriteError::Path(PathError::Forbidden).into())
         }
         Err(e) => Err(e.into()),
     }
@@ -655,6 +854,9 @@ mod tests {
     fn ctx_for(root: &Path, caller: Caller) -> Ctx {
         Ctx {
             root: Arc::new(Root::new(root).unwrap()),
+            target_locks: Arc::default(),
+            partials: Arc::default(),
+            body_idle_timeout: crate::server::BODY_IDLE_TIMEOUT,
             access: Arc::new(Access::from_flags(Ops::ALL, &[], false)),
             caller,
             names: Arc::new(NameFilter::default()),
@@ -686,7 +888,7 @@ mod tests {
     }
 
     fn registered(p: &Partials, path: &Path) -> bool {
-        lock(&p.slots).contains_key(path)
+        lock(&p.slots).entries.contains_key(path)
     }
 
     fn placed(ctx: &Ctx, dir: &Path) -> Placed {
@@ -737,7 +939,7 @@ mod tests {
     fn append_refuses_a_wrong_offset_and_reports_the_length() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(".serv-upload-a.part");
-        let w = partials().writer(path.clone(), false);
+        let w = partials().writer(path.clone(), false).unwrap();
         assert!(matches!(w.append(5, b"x"), Err(AppendError::Offset(0))));
         assert!(!path.exists(), "a refused chunk creates nothing");
         assert_eq!(w.append(0, b"hello").unwrap(), 5);
@@ -754,7 +956,7 @@ mod tests {
     fn release_drops_the_handle_and_the_next_chunk_continues() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(".serv-upload-a.part");
-        let w = partials().writer(path.clone(), false);
+        let w = partials().writer(path.clone(), false).unwrap();
         w.append(0, b"hello").unwrap();
         assert!(lock(&w.slot.state).file.is_some());
         w.release();
@@ -774,7 +976,7 @@ mod tests {
         let ctx = ctx(&root);
         let up = target(&ctx, "big.bin", OnConflict::Fail);
         let p = partials();
-        let w = p.writer(up.part.clone(), false);
+        let w = p.writer(up.part.clone(), false).unwrap();
         w.append(0, b"hello").unwrap();
         let (p2, part) = (p.clone(), up.part.clone());
         let waiter = std::thread::spawn(move || {
@@ -793,7 +995,7 @@ mod tests {
     fn an_empty_chunk_stores_and_creates_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(".serv-upload-a.part");
-        let w = partials().writer(path.clone(), false);
+        let w = partials().writer(path.clone(), false).unwrap();
         assert_eq!(w.append(0, b"").unwrap(), 0);
         assert!(!path.exists());
     }
@@ -803,7 +1005,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(".serv-upload-a.part");
         fs::write(&path, "abc").unwrap();
-        let w = partials().writer(path.clone(), false);
+        let w = partials().writer(path.clone(), false).unwrap();
         assert!(matches!(w.append(0, b"x"), Err(AppendError::Offset(3))));
         assert_eq!(w.append(3, b"def").unwrap(), 6);
         assert_eq!(fs::read(&path).unwrap(), b"abcdef");
@@ -816,7 +1018,7 @@ mod tests {
         let p = partials();
         let mut threads = Vec::new();
         for letter in *b"ABCD" {
-            let w = p.writer(path.clone(), false);
+            let w = p.writer(path.clone(), false).unwrap();
             threads.push(std::thread::spawn(move || {
                 let chunk = [letter; 16];
                 let mut stored = 0;
@@ -848,7 +1050,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(".serv-upload-a.part");
         let p = partials();
-        let (a, b) = (p.writer(path.clone(), false), p.writer(path.clone(), false));
+        let (a, b) = (
+            p.writer(path.clone(), false).unwrap(),
+            p.writer(path.clone(), false).unwrap(),
+        );
         let ra = a.append(0, b"AAAA");
         let rb = b.append(0, b"BBBB");
         assert!(matches!(ra, Ok(4)));
@@ -861,7 +1066,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(".serv-upload-a.part");
         let p = partials();
-        let w = p.writer(path.clone(), false);
+        let w = p.writer(path.clone(), false).unwrap();
         w.append(0, b"abc").unwrap();
         p.discard(&path).unwrap();
         assert!(!path.exists());
@@ -869,7 +1074,7 @@ mod tests {
         assert!(matches!(w.check(0), Err(AppendError::Offset(0))));
         assert!(!path.exists());
         // A writer made after the discard starts a new partial.
-        let w2 = p.writer(path.clone(), false);
+        let w2 = p.writer(path.clone(), false).unwrap();
         assert_eq!(w2.append(0, b"new").unwrap(), 3);
         assert_eq!(fs::read(&path).unwrap(), b"new");
     }
@@ -906,7 +1111,7 @@ mod tests {
         let ctx = ctx(&root);
         let up = target(&ctx, "big.bin", OnConflict::Fail);
         let p = partials();
-        let w = p.writer(up.part.clone(), false);
+        let w = p.writer(up.part.clone(), false).unwrap();
         w.append(0, b"hello ").unwrap();
         // Not all there yet.
         assert!(matches!(
@@ -935,7 +1140,7 @@ mod tests {
         let ctx = ctx(&root);
         let up = target(&ctx, "f.txt", OnConflict::Fail);
         let p = partials();
-        let w = p.writer(up.part.clone(), false);
+        let w = p.writer(up.part.clone(), false).unwrap();
         w.append(0, b"abc").unwrap();
         w.finish(&ctx, &up, 3, false).unwrap();
         assert!(p.recall(&up.part).is_none());
@@ -947,7 +1152,7 @@ mod tests {
         let root = fs::canonicalize(dir.path()).unwrap();
         let ctx = ctx(&root);
         let up = target(&ctx, "empty", OnConflict::Fail);
-        let w = partials().writer(up.part.clone(), false);
+        let w = partials().writer(up.part.clone(), false).unwrap();
         w.finish(&ctx, &up, 0, false).unwrap();
         assert_eq!(fs::read(root.join("empty")).unwrap(), b"");
         assert!(!up.part.exists());
@@ -960,7 +1165,7 @@ mod tests {
         let ctx = ctx(&root);
         let up = target(&ctx, "f.txt", OnConflict::Fail);
         fs::write(&up.part, "stored before").unwrap();
-        let w = partials().writer(up.part.clone(), false);
+        let w = partials().writer(up.part.clone(), false).unwrap();
         w.finish(&ctx, &up, 13, false).unwrap();
         assert_eq!(fs::read(root.join("f.txt")).unwrap(), b"stored before");
     }
@@ -971,7 +1176,7 @@ mod tests {
         let root = fs::canonicalize(dir.path()).unwrap();
         let ctx = ctx(&root);
         let up = target(&ctx, "f.txt", OnConflict::Fail);
-        let w = partials().writer(up.part.clone(), false);
+        let w = partials().writer(up.part.clone(), false).unwrap();
         w.append(0, b"new").unwrap();
         fs::write(root.join("f.txt"), "old").unwrap();
         let err = w.finish(&ctx, &up, 3, true).unwrap_err();
@@ -987,6 +1192,29 @@ mod tests {
         assert!(!up.part.exists());
     }
 
+    #[test]
+    fn a_failed_precondition_at_finish_discards_the_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx(dir.path());
+        let target = dir.path().join("f.txt");
+        fs::write(&target, "old").unwrap();
+        let preconditions = Preconditions {
+            if_match: Some(super::super::Current::at(&target).unwrap().etag),
+            ..Default::default()
+        };
+        let mut up =
+            prepare_upload(&ctx, "/", "f.txt", OnConflict::Overwrite, preconditions).unwrap();
+        up.part = part_path(&ctx, &up, None);
+        let w = partials().writer(up.part.clone(), false).unwrap();
+        w.append(0, b"new").unwrap();
+        fs::write(&target, "changed").unwrap();
+        let err = w.finish(&ctx, &up, 3, true).unwrap_err();
+        assert!(matches!(err, AppendError::Write(WriteError::Precondition)));
+        assert_eq!(fs::read(target).unwrap(), b"changed");
+        assert!(!up.part.exists());
+        assert!(w.slot.is_closed());
+    }
+
     #[cfg(unix)]
     #[test]
     fn finish_refuses_when_the_path_is_another_file_than_the_handle() {
@@ -994,7 +1222,7 @@ mod tests {
         let root = fs::canonicalize(dir.path()).unwrap();
         let ctx = ctx(&root);
         let up = target(&ctx, "f.txt", OnConflict::Fail);
-        let w = partials().writer(up.part.clone(), false);
+        let w = partials().writer(up.part.clone(), false).unwrap();
         w.append(0, b"abc").unwrap();
         // Another file with the same name and size takes the path.
         fs::remove_file(&up.part).unwrap();
@@ -1014,7 +1242,9 @@ mod tests {
         let root = fs::canonicalize(dir.path()).unwrap();
         let ctx = ctx(&root);
         let up = target(&ctx, "f.txt", OnConflict::Fail);
-        let w = partials().writer(root.join(".serv-upload-other.part"), false);
+        let w = partials()
+            .writer(root.join(".serv-upload-other.part"), false)
+            .unwrap();
         assert!(matches!(
             w.finish(&ctx, &up, 0, false),
             Err(AppendError::Write(WriteError::Forbidden(_)))
@@ -1043,12 +1273,39 @@ mod tests {
         assert_eq!(held(&dir.path().join(".serv-upload-none.part")).unwrap(), 0);
 
         // A writer never writes through the link.
-        let w = partials().writer(link.clone(), false);
+        let w = partials().writer(link.clone(), false).unwrap();
         assert!(matches!(
             w.append(0, b"x"),
             Err(AppendError::Write(WriteError::Path(PathError::Forbidden)))
         ));
         assert_eq!(fs::read_to_string(&outside).unwrap(), "secret");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_append_refuses_a_replaced_partial() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let file = outside.path().join("file.txt");
+        fs::write(&file, "unchanged").unwrap();
+        let path = root.path().join(".serv-upload-a.part");
+
+        // Following a directory link would fail at open time with IsADirectory.
+        for target in [&file, outside.path()] {
+            fs::write(&path, "partial").unwrap();
+            fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(target, &path).unwrap();
+            let err = open_append(&path, false).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    AppendError::Write(WriteError::Path(PathError::Forbidden))
+                ),
+                "{err:?}"
+            );
+            assert_eq!(fs::read_to_string(&file).unwrap(), "unchanged");
+            fs::remove_file(&path).unwrap();
+        }
     }
 
     #[cfg(unix)]
@@ -1078,10 +1335,141 @@ mod tests {
         let path = dir.path().join(".serv-upload-a.part");
         partials()
             .writer(path.clone(), true)
+            .unwrap()
             .append(0, b"x")
             .unwrap();
         let mode = fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_cleanup_refuses_a_folder_outside_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let root = base.join("root");
+        let outside = base.join("outside/.serv-upload-aside.part");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let file = outside.join("keep.txt");
+        fs::write(&file, "keep").unwrap();
+
+        let result = remove_folder(&root, &outside);
+
+        assert!(
+            result.is_err(),
+            "cleanup accepted a folder outside the root"
+        );
+        assert_eq!(fs::read_to_string(file).unwrap(), "keep");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_cleanup_refuses_an_ancestor_symlink_and_keeps_the_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let root = base.join("root");
+        let parent = root.join("parent");
+        let outside = base.join("outside");
+        let aside_name = ".serv-upload-aside.part";
+        let aside = parent.join(aside_name);
+        let saved = outside.join(aside_name).join("keep.txt");
+        fs::create_dir_all(&aside).unwrap();
+        fs::create_dir_all(saved.parent().unwrap()).unwrap();
+        fs::write(&saved, "keep").unwrap();
+        let p = partials();
+        p.slot(&aside, true).unwrap();
+        fs::rename(&parent, root.join("renamed")).unwrap();
+        std::os::unix::fs::symlink(&outside, &parent).unwrap();
+
+        assert!(remove_folder(&root, &aside).is_err());
+        let far = SystemTime::now() + Duration::from_secs(60);
+        assert_eq!(p.sweep(&root, far, Duration::from_secs(1)), 0);
+        assert!(registered(&p, &aside));
+        assert_eq!(fs::read_to_string(saved).unwrap(), "keep");
+    }
+
+    #[test]
+    fn sweep_cleans_up_an_aside_with_excluded_names_on_unix() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let aside = root.join("parent/.serv-upload-aside.part");
+        fs::create_dir_all(aside.join(".hidden")).unwrap();
+        fs::write(aside.join(".hidden/excluded.txt"), "old").unwrap();
+        fs::write(aside.join("excluded.txt"), "old").unwrap();
+        let p = partials();
+        p.slot(&aside, true).unwrap();
+
+        let far = SystemTime::now() + Duration::from_secs(60);
+        assert_eq!(
+            p.sweep(&root, far, Duration::from_secs(1)),
+            usize::from(cfg!(unix))
+        );
+        assert_eq!(aside.exists(), !cfg!(unix));
+        assert_eq!(registered(&p, &aside), !cfg!(unix));
+    }
+
+    #[test]
+    fn retained_folders_leave_room_for_uploads_after_expiry_and_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let target = root.join("target");
+        let aside = root.join(".serv-upload-aside.part");
+        let saved = aside.join("saved.txt");
+        let nested_name = ".serv-upload-nested.part";
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("saved.txt"), "old").unwrap();
+        let upload = root.join(".serv-upload-new.part");
+        let expiry = Duration::from_secs(1);
+        let far = SystemTime::now() + Duration::from_secs(60);
+        let registry = || {
+            Arc::new(Partials {
+                folder_cleanup: false,
+                ..Partials::new(1)
+            })
+        };
+
+        let running = registry();
+        let nested = running.writer(target.join(nested_name), false).unwrap();
+        nested.append(0, b"nested").unwrap();
+        nested.release();
+        {
+            let _mutation = MOVE_GATE.write().unwrap_or_else(PoisonError::into_inner);
+            running.slot(&aside, true).unwrap();
+            fs::rename(&target, &aside).unwrap();
+            running.rekey(&target, &aside);
+        }
+        assert!(nested.slot.is_closed());
+        assert_eq!(fs::read(aside.join(nested_name)).unwrap(), b"nested");
+        assert_eq!(running.sweep(&root, far, expiry), 0);
+        assert!(registered(&running, &aside));
+
+        // Startup should find the unfinished upload even if it encounters more retained
+        // folders than it can register.
+        let writer = running.writer(upload.clone(), false).unwrap();
+        assert_eq!(writer.append(0, b"new").unwrap(), 3);
+        writer.release();
+        let extra_aside = root.join(".serv-upload-extra.part");
+        fs::create_dir(&extra_aside).unwrap();
+        assert!(matches!(
+            running.slot(&extra_aside, true),
+            Err(WriteError::Busy)
+        ));
+
+        let restarted = registry();
+        let scan = restarted.scan(&root, SCAN_CAP);
+        assert!(scan.capped);
+        assert_eq!(scan.registered, 2);
+        assert!(registered(&restarted, &upload));
+        assert_eq!(restarted.sweep(&root, far, expiry), 1);
+        assert_eq!(fs::read_to_string(&saved).unwrap(), "old");
+        assert!(extra_aside.is_dir());
+        let writer = restarted.writer(upload, false).unwrap();
+        assert_eq!(writer.append(0, b"new").unwrap(), 3);
+        assert!(matches!(
+            restarted.writer(root.join(".serv-upload-other.part"), false),
+            Err(WriteError::Busy)
+        ));
     }
 
     #[test]
@@ -1096,12 +1484,12 @@ mod tests {
         fs::write(&other, "keep").unwrap();
         fs::create_dir(&folder).unwrap();
         for path in [&old, &gone, &folder] {
-            p.writer(path.clone(), false);
+            p.writer(path.clone(), false).unwrap();
         }
         let hour = Duration::from_secs(3600);
         let now = SystemTime::now();
         // Not old enough.
-        assert_eq!(p.sweep(now, hour), 0);
+        assert_eq!(p.sweep(dir.path(), now, hour), 0);
         assert!(old.exists());
         assert!(registered(&p, &old));
         // Gone and non-regular paths are forgotten at once, and the folder is left alone.
@@ -1109,11 +1497,11 @@ mod tests {
         assert!(!registered(&p, &folder));
         assert!(folder.is_dir());
         // Old enough.
-        assert_eq!(p.sweep(now + 2 * hour, hour), 1);
+        assert_eq!(p.sweep(dir.path(), now + 2 * hour, hour), 1);
         assert!(!old.exists());
         assert!(!registered(&p, &old));
         assert_eq!(fs::read_to_string(&other).unwrap(), "keep");
-        assert_eq!(p.sweep(now + 2 * hour, hour), 0);
+        assert_eq!(p.sweep(dir.path(), now + 2 * hour, hour), 0);
     }
 
     #[test]
@@ -1123,10 +1511,13 @@ mod tests {
         let path = dir.path().join(".serv-upload-a.part");
         fs::write(&path, "x").unwrap();
         let mtime = fs::metadata(&path).unwrap().modified().unwrap();
-        p.writer(path.clone(), false);
+        p.writer(path.clone(), false).unwrap();
         let hour = Duration::from_secs(3600);
-        assert_eq!(p.sweep(mtime + hour - Duration::from_secs(1), hour), 0);
-        assert_eq!(p.sweep(mtime + hour, hour), 1);
+        assert_eq!(
+            p.sweep(dir.path(), mtime + hour - Duration::from_secs(1), hour),
+            0
+        );
+        assert_eq!(p.sweep(dir.path(), mtime + hour, hour), 1);
     }
 
     #[test]
@@ -1134,14 +1525,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = partials();
         let path = dir.path().join(".serv-upload-a.part");
-        let w = p.writer(path.clone(), false);
+        let w = p.writer(path.clone(), false).unwrap();
         w.append(0, b"abc").unwrap();
         let far = SystemTime::now() + Duration::from_secs(10 * 3600);
         let guard = lock(&w.slot.state);
-        assert_eq!(p.sweep(far, Duration::from_secs(1)), 0);
+        assert_eq!(p.sweep(dir.path(), far, Duration::from_secs(1)), 0);
         assert!(path.exists());
         drop(guard);
-        assert_eq!(p.sweep(far, Duration::from_secs(1)), 1);
+        assert_eq!(p.sweep(dir.path(), far, Duration::from_secs(1)), 1);
         assert!(!path.exists());
         // The writer holding the removed partial's slot can't recreate it.
         assert!(matches!(w.append(3, b"x"), Err(AppendError::Offset(0))));
@@ -1153,9 +1544,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = partials();
         let path = dir.path().join(".serv-upload-n.part");
-        let w = p.writer(path.clone(), false);
+        let w = p.writer(path.clone(), false).unwrap();
         let far = SystemTime::now() + Duration::from_secs(10 * 3600);
-        assert_eq!(p.sweep(far, Duration::from_secs(1)), 0);
+        assert_eq!(p.sweep(dir.path(), far, Duration::from_secs(1)), 0);
         assert!(registered(&p, &path));
         // The first chunk still lands at offset 0.
         assert_eq!(w.append(0, b"abc").unwrap(), 3);
@@ -1163,14 +1554,14 @@ mod tests {
         // A clone of the writer keeps the slot too, and a sweep with no file leaves it.
         let p = partials();
         let other = dir.path().join(".serv-upload-m.part");
-        let w = p.writer(other.clone(), false);
+        let w = p.writer(other.clone(), false).unwrap();
         let w2 = w.clone();
         drop(w);
-        assert_eq!(p.sweep(far, Duration::from_secs(1)), 0);
+        assert_eq!(p.sweep(dir.path(), far, Duration::from_secs(1)), 0);
         assert!(registered(&p, &other));
         drop(w2);
         // No writer holds it any more: now it is forgotten.
-        assert_eq!(p.sweep(far, Duration::from_secs(1)), 0);
+        assert_eq!(p.sweep(dir.path(), far, Duration::from_secs(1)), 0);
         assert!(!registered(&p, &other));
     }
 
@@ -1183,16 +1574,16 @@ mod tests {
         fs::write(&victim, "keep").unwrap();
         let link = dir.path().join(".serv-upload-l.part");
         std::os::unix::fs::symlink(&victim, &link).unwrap();
-        p.writer(link.clone(), false);
+        p.writer(link.clone(), false).unwrap();
         let far = SystemTime::now() + Duration::from_secs(10 * 3600);
-        assert_eq!(p.sweep(far, Duration::from_secs(1)), 0);
+        assert_eq!(p.sweep(dir.path(), far, Duration::from_secs(1)), 0);
         assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
         assert!(fs::symlink_metadata(&link).is_ok());
         assert!(!registered(&p, &link));
     }
 
     #[test]
-    fn scan_registers_only_matching_regular_files() {
+    fn scan_registers_matching_files_and_folders() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         fs::create_dir_all(root.join("a/b")).unwrap();
@@ -1235,10 +1626,10 @@ mod tests {
         p.scan(root, SCAN_CAP);
         assert!(registered(&p, &deep));
         assert!(registered(&p, &top));
-        assert!(registered(&p, &folder.join(".serv-upload-inner.part")));
+        assert!(!registered(&p, &folder.join(".serv-upload-inner.part")));
         assert!(!registered(&p, &plain));
         assert!(!registered(&p, &wrong_ext));
-        assert!(!registered(&p, &folder));
+        assert!(registered(&p, &folder));
     }
 
     #[test]
@@ -1264,7 +1655,7 @@ mod tests {
         let p = partials();
         p.scan(dir.path(), SCAN_CAP);
         let far = SystemTime::now() + Duration::from_secs(10 * 3600);
-        assert_eq!(p.sweep(far, Duration::from_secs(3600)), 1);
+        assert_eq!(p.sweep(dir.path(), far, Duration::from_secs(3600)), 1);
         assert!(!path.exists());
     }
 
@@ -1315,7 +1706,10 @@ mod tests {
         let path = root.join(".serv-upload-a.part");
         p.remember(&path, 3, placed(&ctx, &root));
         assert!(p.recall(&path).is_some());
-        p.writer(path.clone(), false).append(0, b"new").unwrap();
+        p.writer(path.clone(), false)
+            .unwrap()
+            .append(0, b"new")
+            .unwrap();
         assert!(p.recall(&path).is_none());
     }
 

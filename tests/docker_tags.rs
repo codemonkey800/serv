@@ -64,3 +64,21 @@ fn rejects_versions_that_are_not_docker_safe() {
     rejected("latest");
     rejected("");
 }
+
+#[test]
+fn base_image_is_pinned_by_digest() {
+    let text = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/packaging/docker/Dockerfile"
+    ))
+    .expect("read Dockerfile");
+    let base = text
+        .lines()
+        .find_map(|line| line.strip_prefix("FROM alpine:"))
+        .expect("Alpine base image");
+    let (tag, digest) = base
+        .split_once("@sha256:")
+        .expect("Alpine base image must be pinned by digest");
+    assert!(!tag.is_empty());
+    assert!(digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()));
+}

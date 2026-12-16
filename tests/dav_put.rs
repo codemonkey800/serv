@@ -509,6 +509,42 @@ async fn a_caller_with_no_write_op_in_the_folder_is_403() {
 }
 
 #[tokio::test]
+async fn put_without_folder_write_rights_is_forbidden_with_or_without_a_target() {
+    let t = server(
+        &["drop", "private"],
+        vec![
+            rule("/", &[("alice", "all")]),
+            rule("/drop", &[("bob", "upload")]),
+        ],
+        |_| {},
+    )
+    .await;
+    t.write("private/locked.txt", b"original");
+    let lock = t
+        .client
+        .request(
+            Method::from_bytes(b"LOCK").unwrap(),
+            t.at("/dav/private/locked.txt"),
+        )
+        .basic_auth(ALICE.0, Some(ALICE.1))
+        .body(r#"<lockinfo xmlns="DAV:"><lockscope><exclusive/></lockscope><locktype><write/></locktype></lockinfo>"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lock.status(), StatusCode::OK);
+
+    for path in ["/dav/private/missing.txt", "/dav/private/locked.txt"] {
+        let r = put(&t, path, BOB).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "{path}");
+    }
+    assert_eq!(
+        std::fs::read(t.path("private/locked.txt")).unwrap(),
+        b"original"
+    );
+    assert!(!t.path("private/missing.txt").exists());
+}
+
+#[tokio::test]
 async fn the_door_is_closed_for_readers_and_anonymous() {
     // Nobody may write: every PUT is the 405 of a read-only mount.
     let t = server(&[], vec![rule("/", &[("anyone", "read")])], |_| {}).await;

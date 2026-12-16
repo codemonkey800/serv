@@ -3,8 +3,12 @@
 //! Two rules feed one predicate: `--no-dotfiles` (names starting with `.`) and `--hide` (glob
 //! patterns matched against a single name, never a path). Every site that lists, walks or
 //! resolves names asks [`NameFilter::excludes`], so the two flags cannot drift apart.
+//! The thumbnail cache is reserved by its real root-relative path so unrelated entries with
+//! the same basename remain visible.
 
 use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
@@ -105,8 +109,9 @@ impl<'de> Deserialize<'de> for Patterns {
 }
 
 /// True for the names serv gives its upload temp files: `.serv-upload-<id>.part`. They are
-/// never listed, served, counted or archived, whatever `--no-dotfiles` and `--hide` say.
+/// matched without regard to ASCII case and never listed, served, counted or archived.
 pub fn is_upload_temp(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
     name.starts_with(".serv-upload-") && name.ends_with(".part")
 }
 
@@ -126,6 +131,70 @@ pub enum Excluded {
 pub struct NameFilter {
     dotfiles: bool,
     hide: GlobSet,
+    cache: Vec<CacheReservation>,
+}
+
+#[derive(Debug, Clone)]
+struct CacheReservation {
+    real: PathBuf,
+    root: PathBuf,
+    /// One lookup mode per component of `real`, in root-to-leaf order.
+    case_modes: Vec<bool>,
+}
+
+impl CacheReservation {
+    fn starts_with(&self, path: &Path, prefix: &Path) -> bool {
+        if path.starts_with(prefix) {
+            return true;
+        }
+        let prefix_len = prefix.components().count();
+        if path.components().count() < prefix_len {
+            return false;
+        }
+        path.components()
+            .zip(prefix.components())
+            .zip(&self.case_modes)
+            .enumerate()
+            .all(|(index, ((a, b), &case_insensitive))| {
+                let a = a.as_os_str();
+                let b = b.as_os_str();
+                if !case_insensitive {
+                    return a == b;
+                }
+                if a.eq_ignore_ascii_case(b)
+                    || a.to_str()
+                        .zip(b.to_str())
+                        .is_some_and(|(a, b)| a.to_lowercase() == b.to_lowercase())
+                {
+                    return true;
+                }
+                // The filesystem can recognize additional Unicode equivalences for existing
+                // directories. Compare through this component so it works for missing tails.
+                if a.as_encoded_bytes().is_ascii() && b.as_encoded_bytes().is_ascii() {
+                    return false;
+                }
+                let through_component = |relative: &Path| {
+                    let leading: PathBuf = relative.components().take(index + 1).collect();
+                    self.root.join(leading)
+                };
+                directories_match(&through_component(path), &through_component(prefix))
+            })
+    }
+}
+
+fn directories_match(a: &Path, b: &Path) -> bool {
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(meta_a), Ok(meta_b)) if meta_a.is_dir() && meta_b.is_dir() => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                meta_a.dev() == meta_b.dev() && meta_a.ino() == meta_b.ino()
+            }
+            #[cfg(not(unix))]
+            fs::canonicalize(a).is_ok_and(|a| fs::canonicalize(b).is_ok_and(|b| a == b))
+        }
+        _ => false,
+    }
 }
 
 // Not derived: a derived default has `dotfiles: false`, which would refuse every dotfile.
@@ -134,6 +203,7 @@ impl Default for NameFilter {
         NameFilter {
             dotfiles: true,
             hide: GlobSet::empty(),
+            cache: Vec::new(),
         }
     }
 }
@@ -148,7 +218,45 @@ impl NameFilter {
         Ok(NameFilter {
             dotfiles,
             hide: b.build()?,
+            cache: Vec::new(),
         })
+    }
+
+    /// Reserves the cache at its real root-relative location.
+    pub(crate) fn hide_cache(&mut self, real: PathBuf, root: &Path, case_modes: Vec<bool>) {
+        assert_eq!(real.components().count(), case_modes.len());
+        self.cache.push(CacheReservation {
+            real,
+            root: root.to_path_buf(),
+            case_modes,
+        });
+    }
+
+    pub(crate) fn has_hidden_cache(&self) -> bool {
+        !self.cache.is_empty()
+    }
+
+    /// Whether a directory at a root-relative location holds a reserved cache.
+    pub(crate) fn contains_cache(&self, real: &Path) -> bool {
+        self.cache
+            .iter()
+            .any(|cache| cache.starts_with(&cache.real, real))
+    }
+
+    /// Whether a root-relative location is in the reserved cache.
+    pub(crate) fn hides_real(&self, real: &Path) -> bool {
+        self.cache
+            .iter()
+            .any(|cache| cache.starts_with(real, &cache.real))
+    }
+
+    /// Whether an absolute location is in the reserved cache. Pass the real location
+    /// when the path has been reached through a symlink.
+    pub(crate) fn hides_path(&self, root: &Path, path: &Path) -> bool {
+        self.has_hidden_cache()
+            && path
+                .strip_prefix(root)
+                .is_ok_and(|rel| self.hides_real(rel))
     }
 
     /// Which rule refuses `name` (one path segment): reserved names first, then dotfiles.
@@ -225,6 +333,61 @@ mod tests {
         assert!(f.dotfiles());
         assert!(!f.excludes(".env"));
         assert!(!f.excludes("a.txt"));
+    }
+
+    #[test]
+    fn cache_reservation_matches_equivalent_case_by_component() {
+        let mut f = NameFilter::default();
+        let root = tempfile::tempdir().unwrap();
+        f.hide_cache(
+            PathBuf::from("Media/Client-Cache"),
+            root.path(),
+            vec![true, true],
+        );
+        f.hide_cache(
+            PathBuf::from("Media/Other-Cache"),
+            root.path(),
+            vec![false, false],
+        );
+        assert!(f.hides_real(Path::new("media/CLIENT-CACHE/thumbs/image.jpg")));
+        assert!(f.contains_cache(Path::new("MEDIA/client-cache")));
+        assert!(f.contains_cache(Path::new("media")));
+        assert!(!f.hides_real(Path::new("media/Client-Cache-old")));
+        assert!(!f.contains_cache(Path::new("MEDIA/client-cache/thumbs")));
+        assert!(f.hides_real(Path::new("Media/Other-Cache/thumbs/image.jpg")));
+        assert!(!f.hides_real(Path::new("Media/OTHER-CACHE/thumbs/image.jpg")));
+        assert!(!f.contains_cache(Path::new("Media/OTHER-CACHE")));
+    }
+
+    #[test]
+    fn cache_reservation_uses_enclosing_directory_case_modes() {
+        let root = tempfile::tempdir().unwrap();
+        let mut f = NameFilter::default();
+        f.hide_cache(
+            PathBuf::from("Albums/Previews"),
+            root.path(),
+            vec![true, false],
+        );
+        f.hide_cache(
+            PathBuf::from("Projects/Samples"),
+            root.path(),
+            vec![false, true],
+        );
+
+        assert!(f.hides_real(Path::new("albums/Previews/example.png")));
+        assert!(f.contains_cache(Path::new("albums")));
+        assert!(!f.hides_real(Path::new("Albums/previews/example.png")));
+        assert!(!f.contains_cache(Path::new("Albums/previews")));
+
+        assert!(f.hides_real(Path::new("Projects/samples/example.png")));
+        assert!(f.contains_cache(Path::new("Projects/samples")));
+        assert!(!f.hides_real(Path::new("projects/Samples/example.png")));
+        assert!(!f.contains_cache(Path::new("projects")));
+    }
+
+    #[test]
+    fn upload_temp_names_are_reserved_regardless_of_ascii_case() {
+        assert!(is_upload_temp(".SERV-UPLOAD-x.PART"));
     }
 
     #[test]

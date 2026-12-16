@@ -13,7 +13,7 @@
 .mdraw{margin:var(--s-5) auto;width:min(860px,100%);padding:var(--s-4) var(--s-5);background:var(--c-code-bg);border:1px solid var(--c-border);border-radius:var(--r-lg);font:var(--fw-regular) var(--fs-sm)/1.7 var(--font-mono);white-space:pre-wrap;overflow-wrap:anywhere;color:var(--c-text);tab-size:4}
 
 /* Rendered document */
-.md{width:min(780px,100%);margin:var(--s-5) auto;padding:var(--s-6) var(--s-7);background:var(--c-bg);color:var(--c-text);border:1px solid var(--c-border);border-radius:var(--r-lg);line-height:1.65;overflow-wrap:break-word}
+.md{width:min(780px,100%);margin:var(--s-5) auto;padding:var(--s-6) var(--s-7);background:var(--c-bg);color:var(--c-text);border:1px solid var(--c-border);border-radius:var(--r-lg);line-height:1.65;overflow-wrap:break-word;contain:paint}
 .md[hidden]{display:none}
 .md>:first-child{margin-top:0}
 .md>:last-child{margin-bottom:0}
@@ -49,6 +49,8 @@
 .md blockquote>:last-child{margin-bottom:0}
 .md table{display:block;width:max-content;max-width:100%;overflow:auto;border-collapse:collapse;font-size:var(--fs-sm)}
 .md th,.md td{border:1px solid var(--c-border);padding:6px 12px;text-align:left}
+.md :is(th,td).md-align-center{text-align:center}
+.md :is(th,td).md-align-right{text-align:right}
 .md th{background:var(--c-surface-2);font-weight:var(--fw-medium)}
 .md tr:nth-child(2n) td{background:var(--c-surface-2)}
 .md kbd{display:inline-block;padding:1px 5px;font:var(--fw-regular) .8em var(--font-mono);border:1px solid var(--c-border-strong);border-bottom-width:2px;border-radius:var(--r-xs);background:var(--c-surface-2)}

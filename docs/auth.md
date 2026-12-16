@@ -5,6 +5,7 @@ serv uses HTTP basic auth. This page covers how to add logins, how to keep passw
 ## Contents
 
 - [Logins](#logins)
+- [Failed sign-in limits](#failed-sign-in-limits)
 - [Where logins come from](#where-logins-come-from)
 - [Hashed passwords](#hashed-passwords)
 - [Usernames](#usernames)
@@ -19,7 +20,7 @@ serv uses HTTP basic auth. This page covers how to add logins, how to keep passw
 
 ## Logins
 
-Basic auth protects every route, including the API and WebDAV, except the [health check](configuration.md#health-check). With [`--anonymous`](#permissions) or an `[[access]]` rule that gives `anyone` something, visitors who aren't signed in can reach what the rules allow, and a wrong password is still a 401. Add one login per person:
+Basic auth protects every route, including the API and WebDAV, except the [health check](configuration.md#health-check). With [`--anonymous`](#permissions) or an `[[access]]` rule that gives `anyone` something, visitors who aren't signed in can reach what the rules allow. Requests with invalid credentials are subject to the [failed sign-in limits](#failed-sign-in-limits). Add one login per person:
 
 ```sh
 serv --auth alice:pw1 --auth bob:pw2 ~/share
@@ -28,8 +29,8 @@ serv --auth alice:pw1 --auth bob:pw2 ~/share
 To keep a password off the command line, hash it first:
 
 ```sh
-serv --hash-password                 # asks for the password, prints sha256:<hex>
-serv --auth alice:sha256:<hex> ~/share
+serv --hash-password # asks for the password and prints an Argon2id hash
+serv --auth 'alice:$argon2id$v=19$m=19456,t=2,p=1$<salt>$<hash>' ~/share
 ```
 
 To keep the logins in a file, which also keeps them out of the process list:
@@ -45,6 +46,12 @@ bob:sha256:<hex>
 ```
 
 By default every user can do what any other can, and a write switch limited to a folder with `--allow-upload=DIR` holds for every user. To give people different rights, see [Permissions](#permissions).
+
+## Failed sign-in limits
+
+The first ten failed sign-ins from a client address return 401. The tenth starts a one-second lockout. Each further failed sign-in after a lockout doubles the delay, up to five minutes. During a lockout, requests carrying an `Authorization` header get a JSON 429 with error code `too_many_attempts` and a `Retry-After` header in whole seconds. serv skips credential verification for those requests, and they leave the deadline unchanged. A successful sign-in clears the failure history, which also expires 15 minutes after the last failure. Requests without credentials can still use the routes open to anonymous callers.
+
+serv uses the connection's IPv4 address or IPv6 /64 prefix and ignores `X-Forwarded-For` for this limit. Behind a reverse proxy, clients connecting through the same proxy address share a limit. A Unix socket has a single shared limit for all clients. Configure per-client rate limiting at the proxy.
 
 ## Where logins come from
 
@@ -64,14 +71,15 @@ An empty `SERV_USERNAME`, `SERV_PASSWORD`, `SERV_AUTH` or `SERV_AUTH_FILE` stops
 
 ## Hashed passwords
 
-Anywhere a password is accepted, you can give its SHA-256 or SHA-512 hash instead, as `sha256:<hex>` or `sha512:<hex>`. The password itself then stays out of the shell history, the process list and the config file.
+Anywhere a password is accepted, you can give its Argon2id PHC string instead. Argon2id is recommended because it uses a salt and makes offline guesses more expensive. The legacy `sha256:<hex>` and `sha512:<hex>` forms still work, but they are unsalted and fast to guess offline. Using a hash keeps the password itself out of the shell history, the process list and the config file.
 
 - **Where it works.** `--auth`, `SERV_AUTH`, the auth file, `--password`, `SERV_PASSWORD`, the `auth` and `password` config keys and `[[user]]` entries.
-- **Case.** The hex can be upper or lower case, and so can the scheme name.
-- **Making one.** `serv --hash-password` asks for the password twice without showing it, then prints `sha256:<hex>`. `--hash-password=sha512` prints a SHA-512 hash. `--hash-password` ignores the `SERV_*` variables.
+- **Case.** SHA hex digits and SHA scheme names are case-insensitive. Copy an Argon2id PHC string exactly as printed.
+- **Making one.** `serv --hash-password` asks for the password twice without showing it, then prints a freshly salted Argon2id PHC string. `--hash-password=sha256` and `--hash-password=sha512` generate legacy hashes. `--hash-password` ignores the `SERV_*` variables.
 - **Scripting it.** When stdin is not a terminal, serv reads it to its end instead. Nothing is hidden then, and the input is one line (one trailing newline is allowed). An empty password, a second line or input that isn't UTF-8 is an error. So is a control character, such as a tab, in either mode.
-- **By hand.** Use `printf %s 'pw' | sha256sum | cut -d' ' -f1` (or `sha512sum`) and put `sha256:` (or `sha512:`) in front. Use `printf`, not `echo`: `echo` adds a newline, and the hash of `pw\n` is a different hash.
-- **A password that starts with `sha256:` or `sha512:` is always a hash.** If what follows isn't exactly 64 (or 128) hex characters, serv refuses to start rather than treat the text as a password. If your real password starts that way, give its hash instead. A hash can stand for any password.
+- **Quoting.** In shells and environment files that expand variables, single-quote the value or use the parser’s literal quoting syntax to preserve every `$`. For example, a shell assignment is `export SERV_AUTH='alice:$argon2id$v=19$m=19456,t=2,p=1$<salt>$<hash>'`. In a serv auth file, put the PHC string directly after the username and colon.
+- **Hash prefixes are reserved.** A password starting with `$argon2`, `sha256:` or `sha512:` must be a valid hash or serv refuses to start. Argon2id hashes must use version 19 and specify memory, time and parallelism costs within the supported limits. If your password starts with a hash prefix, store its hash.
+- **Combined Argon2id cost is limited.** Each distinct profile (memory `m`, passes `t`, parallelism `p` and hash output length) counts once, regardless of how many users share it. serv adds up memory in KiB times passes across those profiles and refuses to start if the sum exceeds 524,288 KiB-passes (512 MiB-passes). The default `--hash-password` profile (`m=19456,t=2`) uses 38,912 KiB-passes, a small share of the limit. If you import hashes made with mixed settings, re-hash the passwords using one profile.
 
 ## Usernames
 
@@ -173,8 +181,8 @@ A name that is taken answers 409, so a visitor can learn that a name exists. Wit
 ## Keeping passwords safe
 
 - **A password given as a flag is visible in the process list.** `--auth` and `--password` show up in `ps` for anyone on the machine. Prefer `SERV_AUTH`, `SERV_PASSWORD` or `--auth-file` where you can, or give a [hash](#hashed-passwords) instead of the password.
-- **A hash keeps the password out of sight, not out of reach.** With `sha256:` or `sha512:` in place of a password, the password itself never lands in `ps`, the shell history or a config file, and the hash can't be used to sign in. But the hash is unsalted and fast, so someone who gets it can guess a short or common password from it offline. Use a long random password.
-- **Basic auth over plain HTTP is clear text.** The password travels unencrypted with every request, which matters most when you mount WebDAV over a network you don't trust. Use `--tls` or a [TLS reverse proxy](reverse-proxy.md) there.
+- **Use a long random password with Argon2id.** Anyone who obtains a stored hash can try password guesses offline.
+- **Basic auth over plain HTTP is clear text.** The password travels unencrypted with every authenticated request. When users are configured and serv listens on a non-loopback TCP address without TLS, it logs a startup warning and includes it in the banner. This includes wildcard addresses such as `0.0.0.0` and `::`. Loopback-only and Unix-socket-only servers do not warn. You can use `--tls` or put a [TLS-terminating reverse proxy](reverse-proxy.md) in front of serv and keep the connection from the proxy to serv private.
 - **Treat a config file with passwords as a secret.** See [Config file](configuration.md#config-file).
 
 ## Upgrading
@@ -182,5 +190,5 @@ A name that is taken answers 409, so a visitor can learn that a name exists. Wit
 Three changes can stop a setup that worked on an older release:
 
 - **`all` includes `edit`.** A grant spelled out as exactly `read`, `upload`, `mkdir`, `rename`, `delete` is not `all`: that user can't edit, and their uploaded pages are sandboxed. Add `edit`, or write `write` or `all`, to keep full rights.
-- **Passwords that start with `sha256:` or `sha512:`** are always read as a hash. Such a password used to work as plain text. Give its hash instead.
+- **Passwords that start with `$argon2`, `sha256:` or `sha512:`** are always read as a hash. Such a password used to work as plain text. Give its hash instead.
 - **`anyone` and `users` are reserved.** `--username anyone` and `--username users` used to work. They now stop serv, because those names stand for groups of callers.

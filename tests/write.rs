@@ -233,6 +233,17 @@ fn bad_names() -> Vec<String> {
 }
 
 #[tokio::test]
+async fn mkdir_refuses_reserved_root_names() {
+    let t = writable().await;
+    for name in ["__serv", "__SERV"] {
+        let r = post(&t, "mkdir", json!({"path": "/", "name": name})).await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "{name}");
+        assert_eq!(error_code(r).await, "forbidden");
+        assert!(!t.path(name).exists());
+    }
+}
+
+#[tokio::test]
 async fn mkdir_rejects_bad_names() {
     let t = writable().await;
     for name in bad_names() {
@@ -430,6 +441,28 @@ async fn rename_happy_path() {
 }
 
 #[tokio::test]
+async fn rename_refuses_reserved_dav_at_root_only_with_webdav() {
+    for (webdav, status) in [(true, StatusCode::FORBIDDEN), (false, StatusCode::OK)] {
+        let t = spawn(|c| {
+            c.write = true;
+            c.webdav = webdav;
+        })
+        .await;
+        t.write("source", b"x");
+        let r = post(&t, "rename", json!({"path": "/source", "newName": "dav"})).await;
+        assert_eq!(r.status(), status, "webdav={webdav}");
+        if webdav {
+            assert_eq!(error_code(r).await, "forbidden");
+            assert_eq!(std::fs::read(t.path("source")).unwrap(), b"x");
+            assert!(!t.path("dav").exists());
+        } else {
+            assert!(!t.path("source").exists());
+            assert_eq!(std::fs::read(t.path("dav")).unwrap(), b"x");
+        }
+    }
+}
+
+#[tokio::test]
 async fn rename_conflict_root_and_missing() {
     let t = writable().await;
     t.write("a.txt", b"a");
@@ -537,6 +570,17 @@ async fn move_happy_path() {
     let v: Value = r.json().await.unwrap();
     assert_eq!(v["path"], "/dir/");
     assert!(t.path("dir/inner/deep.txt").exists());
+}
+
+#[tokio::test]
+async fn move_refuses_reserved_name_at_root() {
+    let t = writable().await;
+    t.write("sub/__serv", b"x");
+    let r = post(&t, "move", json!({"path": "/sub/__serv", "dest": "/"})).await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert_eq!(error_code(r).await, "forbidden");
+    assert_eq!(std::fs::read(t.path("sub/__serv")).unwrap(), b"x");
+    assert!(!t.path("__serv").exists());
 }
 
 #[tokio::test]
@@ -739,11 +783,64 @@ async fn delete_file_and_folders() {
     assert!(t.path("full/deep/x.txt").exists());
 
     let r = post(&t, "delete", json!({"path": "/full/", "recursive": true})).await;
-    assert_eq!(r.status(), StatusCode::OK);
-    assert!(!t.path("full").exists());
+    if cfg!(unix) {
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(!t.path("full").exists());
+    } else {
+        assert_eq!(r.status(), StatusCode::CONFLICT);
+        assert_eq!(error_code(r).await, "conflict");
+        assert_eq!(std::fs::read(t.path("full/deep/x.txt")).unwrap(), b"x");
+    }
 
     let r = post(&t, "delete", json!({"path": "/gone.txt"})).await;
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn recursive_delete_refuses_hidden_and_upload_entries() {
+    let t = spawn(|c| {
+        c.write = true;
+        c.dotfiles = false;
+        c.hide = vec!["*.log".parse().unwrap()];
+    })
+    .await;
+    for name in [".secret", "hidden.log"] {
+        let protected = format!("tree/sub/{name}");
+        t.write(&protected, b"protected");
+        t.write("tree/visible.txt", b"visible");
+        let r = post(&t, "delete", json!({"path": "/tree/", "recursive": true})).await;
+        assert_eq!(r.status(), StatusCode::CONFLICT, "{name}");
+        assert_eq!(error_code(r).await, "conflict");
+        assert_eq!(std::fs::read(t.path(&protected)).unwrap(), b"protected");
+        assert_eq!(
+            std::fs::read(t.path("tree/visible.txt")).unwrap(),
+            b"visible"
+        );
+        std::fs::remove_file(t.path(&protected)).unwrap();
+    }
+    let r = post(&t, "delete", json!({"path": "/tree/", "recursive": true})).await;
+    if cfg!(unix) {
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(!t.path("tree").exists());
+    } else {
+        assert_eq!(r.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            std::fs::read(t.path("tree/visible.txt")).unwrap(),
+            b"visible"
+        );
+    }
+
+    let t = writable().await;
+    let part = "tree/sub/.serv-upload-example.part";
+    t.write(part, b"in progress");
+    t.write("tree/visible.txt", b"visible");
+    let r = post(&t, "delete", json!({"path": "/tree/", "recursive": true})).await;
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+    assert_eq!(std::fs::read(t.path(part)).unwrap(), b"in progress");
+    assert_eq!(
+        std::fs::read(t.path("tree/visible.txt")).unwrap(),
+        b"visible"
+    );
 }
 
 #[tokio::test]
@@ -897,6 +994,21 @@ async fn upload_with_content_range_is_refused() {
     assert_eq!(std::fs::read(t.path("a.txt")).unwrap(), b"old");
     assert!(!t.path("new.txt").exists());
     assert!(part_files(t.root_path()).is_empty());
+}
+
+#[tokio::test]
+async fn upload_refuses_mixed_case_reserved_first_segments() {
+    let t = spawn(|c| {
+        c.write = true;
+        c.webdav = true;
+    })
+    .await;
+    for name in ["__SERV", "DaV"] {
+        let r = upload(&t, &format!("path=/&name={name}/file.txt"), b"x").await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "{name}");
+        assert_eq!(error_code(r).await, "forbidden");
+        assert!(!t.path(name).exists());
+    }
 }
 
 /// `dav` is only reserved while the mount exists.
@@ -2040,7 +2152,13 @@ async fn a_folder_with_a_rule_at_or_below_it_is_pinned() {
     let r = post(&t, "rename", json!({"path": "/a/other/", "newName": "o2"})).await;
     assert_eq!(r.status(), StatusCode::OK);
     let r = post(&t, "delete", json!({"path": "/a/o2/", "recursive": true})).await;
-    assert_eq!(r.status(), StatusCode::OK);
+    if cfg!(unix) {
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(!t.path("a/o2").exists());
+    } else {
+        assert_eq!(r.status(), StatusCode::CONFLICT);
+        assert_eq!(std::fs::read(t.path("a/o2/f.txt")).unwrap(), b"x");
+    }
     assert!(t.path("a/b").is_dir());
 }
 
@@ -2226,7 +2344,7 @@ async fn an_allowed_folder_still_needs_the_write_header() {
 }
 
 #[tokio::test]
-async fn move_needs_rename_in_both_folders() {
+async fn rename_alone_moves_only_within_one_rule() {
     let t = limited(&["inbox/sub", "other"], &[], &[(Op::Rename, "inbox")]).await;
     t.write("inbox/f.txt", b"x");
     t.write("other/g.txt", b"y");
@@ -2241,7 +2359,7 @@ async fn move_needs_rename_in_both_folders() {
     assert!(t.path("inbox/sub/f.txt").is_file());
 
     let before = tree(&t);
-    // Out of the folder, into one without the switch.
+    // Out of the rule needs delete at the source.
     for dest in ["/other/", "/"] {
         let r = post(
             &t,
@@ -2249,16 +2367,16 @@ async fn move_needs_rename_in_both_folders() {
             json!({"path": "/inbox/sub/f.txt", "dest": dest}),
         )
         .await;
-        assert_denied(r, "rename", dest, dest).await;
+        assert_denied(r, "delete", "/inbox/sub/", dest).await;
     }
-    // Into the folder, from one without the switch.
+    // Entering the rule also needs delete at the source.
     let r = post(
         &t,
         "move",
         json!({"path": "/other/g.txt", "dest": "/inbox/"}),
     )
     .await;
-    assert_denied(r, "rename", "/other/", "into inbox").await;
+    assert_denied(r, "delete", "/other/", "into inbox").await;
     assert_eq!(tree(&t), before);
 }
 
@@ -2277,7 +2395,7 @@ async fn move_checks_both_folders_at_their_real_location() {
         json!({"path": "/inbox/sub/f.txt", "dest": "/inbox/out/"}),
     )
     .await;
-    assert_denied(r, "rename", "/inbox/out/", "dest through a link").await;
+    assert_denied(r, "delete", "/inbox/sub/", "dest through a link").await;
     // The source is inside the folder as asked, but really in `/other`.
     let r = post(
         &t,
@@ -2285,7 +2403,7 @@ async fn move_checks_both_folders_at_their_real_location() {
         json!({"path": "/inbox/out/g.txt", "dest": "/inbox/sub/"}),
     )
     .await;
-    assert_denied(r, "rename", "/inbox/out/", "source through a link").await;
+    assert_denied(r, "delete", "/inbox/out/", "source through a link").await;
     assert_eq!(tree(&t), before);
 }
 
@@ -2378,6 +2496,93 @@ async fn upload_if_match() {
 }
 
 #[tokio::test]
+async fn upload_if_match_rechecks_after_streaming() {
+    let t = writable().await;
+    t.write("a.txt", b"original");
+    let tag = get_etag(&t, "/a.txt").await;
+    let (send, recv) = tokio::sync::mpsc::channel(1);
+    let reply = tokio::spawn(
+        req(
+            &t,
+            Method::PUT,
+            "/__serv/api/fs/upload?path=/&name=a.txt&onConflict=overwrite",
+        )
+        .header("If-Match", tag)
+        .body(reqwest::Body::wrap_stream(tokio_stream(recv)))
+        .send(),
+    );
+    send.send(Ok::<_, std::io::Error>(b"first".to_vec()))
+        .await
+        .unwrap();
+    wait_until(|| part_files(t.root_path()).len() == 1).await;
+    t.write("a.txt", b"changed during upload");
+    send.send(Ok(b"last".to_vec())).await.unwrap();
+    drop(send);
+
+    assert_eq!(
+        reply.await.unwrap().unwrap().status(),
+        StatusCode::PRECONDITION_FAILED
+    );
+    assert_eq!(
+        std::fs::read(t.path("a.txt")).unwrap(),
+        b"changed during upload"
+    );
+    assert!(part_files(t.root_path()).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_if_match_uploads_of_one_version_one_wins() {
+    let t = spawn(|c| {
+        c.write = true;
+        c.gzip = true;
+        c.brotli = true;
+    })
+    .await;
+    for _ in 0..20 {
+        t.write("a.txt", b"old");
+        let tag = get_etag(&t, "/a.txt").await;
+        let mut senders = Vec::new();
+        let mut replies = Vec::new();
+        for index in 0..4 {
+            let (send, recv) = tokio::sync::mpsc::channel(1);
+            replies.push(tokio::spawn(
+                req(
+                    &t,
+                    Method::PUT,
+                    "/__serv/api/fs/upload?path=/&name=a.txt&onConflict=overwrite",
+                )
+                .header("If-Match", &tag)
+                .body(reqwest::Body::wrap_stream(tokio_stream(recv)))
+                .send(),
+            ));
+            send.send(Ok::<_, std::io::Error>(
+                format!("upload {index}").into_bytes(),
+            ))
+            .await
+            .unwrap();
+            senders.push(send);
+        }
+        wait_until(|| part_files(t.root_path()).len() == replies.len()).await;
+        drop(senders);
+        let mut winner = None;
+        for (index, reply) in replies.into_iter().enumerate() {
+            match reply.await.unwrap().unwrap().status() {
+                StatusCode::OK => assert!(
+                    winner.replace(index).is_none(),
+                    "two uploads succeeded with the same tag"
+                ),
+                status => assert_eq!(status, StatusCode::PRECONDITION_FAILED),
+            }
+        }
+        assert_eq!(
+            std::fs::read_to_string(t.path("a.txt")).unwrap(),
+            format!("upload {}", winner.expect("one upload succeeded")),
+        );
+        assert!(part_files(t.root_path()).is_empty());
+    }
+}
+
+#[tokio::test]
 async fn upload_if_match_on_a_missing_file_is_412() {
     let t = writable().await;
     let q = "path=/&name=new.txt&onConflict=overwrite";
@@ -2412,4 +2617,29 @@ async fn upload_conflict_is_409_before_a_precondition() {
     t.write("a.txt", b"old");
     let r = upload_if(&t, "path=/&name=a.txt", ("If-None-Match", "*"), b"new").await;
     assert_eq!(r.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn a_stalled_upload_times_out_and_leaves_nothing() {
+    let t = spawn(|c| {
+        c.write = true;
+        c.conn_limits.body_idle_timeout = Duration::from_millis(300);
+    })
+    .await;
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(1);
+    tx.send(Ok(b"started".to_vec())).await.unwrap();
+    let response = req(
+        &t,
+        Method::PUT,
+        "/__serv/api/fs/upload?path=/&name=idle.bin",
+    )
+    .body(reqwest::Body::wrap_stream(tokio_stream(rx)))
+    .timeout(Duration::from_secs(3))
+    .send()
+    .await
+    .expect("server must answer while the upload body is stalled");
+    assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+    drop(tx);
+    assert!(part_files(t.root_path()).is_empty());
+    assert!(!t.path("idle.bin").exists());
 }

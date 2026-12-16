@@ -309,7 +309,14 @@ pub(crate) fn visible_meta(
     is_symlink: bool,
     follow_external_symlinks: bool,
 ) -> Option<fs::Metadata> {
-    visible(root, full, is_symlink, follow_external_symlinks).map(|(meta, _)| meta)
+    visible(
+        root,
+        full,
+        is_symlink,
+        follow_external_symlinks,
+        &NameFilter::default(),
+    )
+    .map(|(meta, _)| meta)
 }
 
 /// Like [`visible_meta`], and for a symlink also the canonical path of its target, which
@@ -319,12 +326,18 @@ pub(crate) fn visible(
     full: &Path,
     is_symlink: bool,
     follow_external_symlinks: bool,
+    names: &NameFilter,
 ) -> Option<(fs::Metadata, Option<PathBuf>)> {
+    if names.hides_path(&root.canon, full) {
+        return None;
+    }
     let mut canon = None;
     if is_symlink {
         // Broken links and loops fail to canonicalize.
         let target = fs::canonicalize(full).ok()?;
-        if !follow_external_symlinks && !target.starts_with(&root.canon) {
+        if names.hides_path(&root.canon, &target)
+            || (!follow_external_symlinks && !target.starts_with(&root.canon))
+        {
             return None;
         }
         canon = Some(target);
@@ -342,6 +355,9 @@ pub(crate) fn link_target(
     names: &NameFilter,
 ) -> Option<String> {
     let rel = canon.strip_prefix(&root.canon).ok()?;
+    if names.hides_real(rel) {
+        return None;
+    }
     let mut out = String::new();
     for part in rel.components() {
         let Component::Normal(seg) = part else {
@@ -383,8 +399,13 @@ fn read_listing(root: &Root, fs_path: &Path, rel: &str, opts: &ListOpts) -> io::
             .iter()
             .filter_map(|(name, is_symlink)| {
                 let full = fs_path.join(name);
-                let (meta, canon) =
-                    visible(root, &full, *is_symlink, opts.follow_external_symlinks)?;
+                let (meta, canon) = visible(
+                    root,
+                    &full,
+                    *is_symlink,
+                    opts.follow_external_symlinks,
+                    &opts.names,
+                )?;
                 if !authz::child_readable(
                     &opts.access,
                     &opts.caller,
@@ -837,9 +858,23 @@ mod tests {
         symlink("a.txt", dir.join("inner")).unwrap();
         let root = Root::new(&dir).unwrap();
 
-        let (_, canon) = visible(&root, &dir.join("a.txt"), false, false).unwrap();
+        let (_, canon) = visible(
+            &root,
+            &dir.join("a.txt"),
+            false,
+            false,
+            &NameFilter::default(),
+        )
+        .unwrap();
         assert_eq!(canon, None);
-        let (meta, canon) = visible(&root, &dir.join("inner"), true, false).unwrap();
+        let (meta, canon) = visible(
+            &root,
+            &dir.join("inner"),
+            true,
+            false,
+            &NameFilter::default(),
+        )
+        .unwrap();
         assert_eq!(meta.len(), 5);
         assert_eq!(canon, Some(root.canon.join("a.txt")));
     }

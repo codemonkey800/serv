@@ -39,7 +39,7 @@ export interface WireCall {
 export interface WireTarget {
   dir: string;
   name: string;
-  token?: string;
+  token: string;
 }
 
 export interface PatchArgs extends WireTarget {
@@ -121,9 +121,14 @@ function xhrCall(
   return { abort: () => xhr.abort(), done };
 }
 
-function tokenHeader(t: WireTarget): Record<string, string> {
-  return t.token ? { 'Upload-Token': t.token } : {};
+/** Generates 128 random bits as hex, including on plain HTTP. */
+export function newUploadToken(): string {
+  const bytes = globalThis.crypto.getRandomValues(new Uint8Array(16));
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
+
+/** Server-accepted tokens for anonymous uploads. */
+const UPLOAD_TOKEN_PATTERN = /^[A-Za-z0-9._-]{16,64}$/;
 
 /** The default wire: XMLHttpRequest, because fetch can't report upload progress. */
 export const xhrWire: Wire = {
@@ -132,16 +137,16 @@ export const xhrWire: Wire = {
     return xhrCall(
       'PATCH',
       route(a) + conflict,
-      { 'Upload-Offset': String(a.offset), 'Upload-Length': String(a.length), ...tokenHeader(a) },
+      { 'Upload-Offset': String(a.offset), 'Upload-Length': String(a.length), 'Upload-Token': a.token },
       a.body,
       onProgress,
     );
   },
   head(a) {
-    return xhrCall('HEAD', route(a), tokenHeader(a), undefined);
+    return xhrCall('HEAD', route(a), { 'Upload-Token': a.token }, undefined);
   },
   async del(a) {
-    await xhrCall('DELETE', route(a), tokenHeader(a), undefined).done;
+    await xhrCall('DELETE', route(a), { 'Upload-Token': a.token }, undefined).done;
   },
 };
 
@@ -160,7 +165,8 @@ export function resumableSender(opts: ResumableOptions = {}): ResumableSender {
 
   return (req, onProgress, onState) => {
     const size = req.file.size;
-    const target: WireTarget = { dir: req.dir, name: req.name, token: req.token };
+    const token = req.token && UPLOAD_TOKEN_PATTERN.test(req.token) ? req.token : newUploadToken();
+    const target: WireTarget = { dir: req.dir, name: req.name, token };
     let aborted = false;
     let resuming = false;
     let offset = 0;

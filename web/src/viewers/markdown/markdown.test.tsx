@@ -78,7 +78,7 @@ describe('rendering', () => {
   it('renders GFM tables and strikethrough', () => {
     const d = html('| a | b |\n|---|:-:|\n| 1 | 2 |\n\n~~gone~~');
     expect(d.querySelectorAll('table th')).toHaveLength(2);
-    expect(d.querySelector('td:nth-child(2)')?.getAttribute('style')).toContain('center');
+    expect(d.querySelector('td:nth-child(2)')).toHaveClass('md-align-center');
     expect(d.querySelector('s, del')?.textContent).toBe('gone');
   });
 
@@ -179,6 +179,19 @@ describe('source lines', () => {
 });
 
 describe('sanitizing', () => {
+  it('drops popover attributes', () => {
+    const d = html('<div popover>Details</div><button popovertarget="details" popovertargetaction="show">Open</button>');
+    expect(d.querySelector('div')?.textContent).toBe('Details');
+    expect(d.querySelector('button')?.textContent).toBe('Open');
+    expect(d.querySelector('[popover], [popovertarget], [popovertargetaction]')).toBeNull();
+  });
+
+  it('drops inline styles from raw HTML', () => {
+    const d = html('<div style="color: red">Text</div>');
+    expect(d.querySelector('div')?.textContent).toBe('Text');
+    expect(d.querySelector('[style]')).toBeNull();
+  });
+
   it('drops scripts, iframes and event handlers but keeps raw HTML', () => {
     const d = html(
       '<div class="note"><b>ok</b></div>\n\n<script>window.pwned = 1</script>\n\n' +
@@ -198,6 +211,19 @@ describe('sanitizing', () => {
 });
 
 describe('links and images', () => {
+  it('derives link markers from the href instead of trusting source attributes', () => {
+    const d = html(
+      '<a href="https://example.com" data-internal data-hash>External</a> ' +
+        '<a href="#section" data-external>Section</a>',
+    );
+    const [external, section] = d.querySelectorAll('a');
+    expect(external).toHaveAttribute('data-external');
+    expect(external).not.toHaveAttribute('data-internal');
+    expect(external).not.toHaveAttribute('data-hash');
+    expect(section).toHaveAttribute('data-hash');
+    expect(section).not.toHaveAttribute('data-external');
+  });
+
   it('rewrites relative image srcs to raw URLs in the file folder', () => {
     const d = html('![a](img/a.png) ![b](../shared/b%20c.png) ![c](my pic.png "t") ![d](<my pic.png>) ![e](/abs/e.png) ![f](https://x.test/f.png)');
     const srcs = [...d.querySelectorAll('img')].map((i) => i.getAttribute('src'));
@@ -268,6 +294,55 @@ describe('links and images', () => {
     expect(v.hasAttribute('poster')).toBe(false);
   });
 
+  it('drops absolute same-origin media URLs for /__serv/ routes', () => {
+    const d = html(
+      `<img src="${location.origin}/__serv/download">\n\n` +
+        `<video poster="//${location.host}/__serv/thumb"></video>\n\n` +
+        '<img src="https://example.com/__serv/download">',
+    );
+    expect([...d.querySelectorAll('img')].map((img) => img.getAttribute('src'))).toEqual([
+      null,
+      'https://example.com/__serv/download',
+    ]);
+    expect(d.querySelector('video')).not.toHaveAttribute('poster');
+  });
+
+  it('drops relative /__serv/ srcset candidates and keeps safe URLs containing commas', () => {
+    const d = html('<img srcset="https://example.com/a,b.png, /__serv/example 2x, https://example.com/c.png 3x">');
+    expect(d.querySelector('img')).toHaveAttribute('srcset', 'https://example.com/a,b.png, https://example.com/c.png 3x');
+  });
+
+  it('drops absolute same-origin /__serv/ srcset candidates', () => {
+    const d = html(`<img srcset="${location.origin}/__serv/example 1x,https://example.com/__serv/example 2x">`);
+    expect(d.querySelector('img')).toHaveAttribute('srcset', 'https://example.com/__serv/example 2x');
+  });
+
+  it('removes srcset when no candidates remain', () => {
+    const d = html('<img srcset="/__serv/example 1x, ../../__serv/other 2x">');
+    expect(d.querySelector('img')).not.toHaveAttribute('srcset');
+  });
+
+  it('removes malformed srcset instead of keeping a partial list', () => {
+    const d = html('<img srcset="img/a.png 1x, img/b.png unknown">');
+    expect(d.querySelector('img')).not.toHaveAttribute('srcset');
+  });
+
+  it('rewrites relative srcset URLs and keeps their density descriptors', () => {
+    const d = html('<img srcset="img/a.png 2x">');
+    expect(d.querySelector('img')).toHaveAttribute('srcset', '/docs/guide/img/a.png 2x');
+  });
+
+  it('guards and rewrites srcset on picture sources', () => {
+    const d = html('<picture><source srcset="/__serv/example 100w, img/a.png 200w"><img src="img/b.png"></picture>');
+    expect(d.querySelector('picture source')).toHaveAttribute('srcset', '/docs/guide/img/a.png 200w');
+  });
+
+  it('rewrites relative srcset URLs inside an archive to ZIP entry URLs', () => {
+    const b = docBase('docs/readme.md', '/__serv/zip/entry?path=/a%20b.zip&entry=docs%2Freadme.md');
+    const d = renderMarkdown('<img srcset="img/a.png 2x">', b);
+    expect(d.querySelector('img')?.getAttribute('srcset')).toBe('/__serv/zip/entry?path=/a%20b.zip&entry=docs%2Fimg%2Fa.png 2x');
+  });
+
   it('resolves images and links inside an archive against the archive', () => {
     const b = docBase('docs/readme.md', '/__serv/zip/entry?path=/a%20b.zip&entry=docs%2Freadme.md');
     expect(b).toEqual({ dir: '/docs/', archive: '/a b.zip' });
@@ -295,6 +370,14 @@ describe('links and images', () => {
 describe('links and images under a path prefix', () => {
   beforeEach(() => setPrefixForTest('/files'));
   afterEach(() => setPrefixForTest(null));
+
+  it('drops same-origin media URLs under the mounted /__serv/ path', () => {
+    const d = html(
+      `<img src="${location.origin}/files/__serv/download">\n\n` +
+        '<img src="/files/__serv/thumb">',
+    );
+    expect([...d.querySelectorAll('img')].map((img) => img.getAttribute('src'))).toEqual([null, null]);
+  });
 
   it('resolves refs to the right root-relative target, then prefixes them', () => {
     expect(rawRef('./i.png', base)).toBe('/files/docs/guide/i.png');

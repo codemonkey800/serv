@@ -11,7 +11,11 @@ serv -a 127.0.0.1 --write ~/inbox
 On a network address, write mode needs a login. See [Safety checks](#safety-checks).
 
 > [!WARNING]
-> Delete is permanent. There is no trash and no undo. The browser asks before every delete, and deleting a folder removes everything in it.
+> Delete is permanent. There is no trash and no undo. The browser asks before every delete.
+
+On Unix, recursive delete, including WebDAV `DELETE` on a folder, refuses the whole folder with `409 Conflict` if it contains entries hidden by `--no-dotfiles` or `--hide`, upload temporary files, or names that cannot be addressed as UTF-8. It also refuses trees with more than 1,000,000 entries or entries more than 256 levels below the folder. The inspection leaves the tree intact on refusal and checks symlinks by their own names without following their targets. A concurrent change during removal can stop the delete partway with `409 Conflict`. Entries already removed stay deleted, and hidden entries and upload temporary files are never removed by recursive delete. The removal walk holds each folder open, so swapping a folder for a symlink mid-delete can’t redirect it.
+
+On Windows and other non-Unix platforms, serv can't hold the folders open for safe removal. A recursive folder delete returns `409 Conflict` even if the folder is empty. This includes WebDAV `DELETE` on a folder and WebDAV `COPY` that would replace a folder. The API can delete an empty folder with `recursive: false`.
 
 ## Contents
 
@@ -32,6 +36,10 @@ To allow only some of what `--write` does, use `--allow-upload`, `--allow-mkdir`
 serv -a 127.0.0.1 --allow-upload ~/inbox
 ```
 
+Anonymous resumable uploads require an `Upload-Token` of at least 16 characters on every
+`PATCH`, `HEAD` and `DELETE`. The browser generates a random token for each upload and
+keeps it for retries. See the [resumable upload API](api.md#resumable-uploads) for the allowed characters.
+
 The browser hides the actions that aren't allowed, and the server refuses them with 403. Some actions need two switches:
 
 | Action | Needs |
@@ -40,8 +48,11 @@ The browser hides the actions that aren't allowed, and the server refuses them w
 | Upload into folders that don't exist yet | `--allow-upload` and `--allow-mkdir` |
 | Replace an existing file with an upload | `--allow-upload` and `--allow-delete` |
 | Keep both files when a name is taken | `--allow-upload` |
-| Rename or move | `--allow-rename` (a move needs it in both folders) |
+| Rename or move within one rule | `--allow-rename` at both ends |
+| Move across rules | `read` and `delete` at the source, `upload` at the destination, and `mkdir` there for a folder. |
 | Edit a text file, or make a new one | `--allow-edit` |
+
+The move request guard accepts `rename` in any rule, or both `delete` and `upload`, which can come from different rules.
 
 Every [safety check](#safety-checks) applies to each switch. To give each user different rights, see [Logins and permissions](auth.md#permissions).
 
@@ -127,7 +138,8 @@ Run the same two commands again after an interruption and it continues where it 
 - **Where the bytes wait.** serv holds the bytes that arrived in a hidden `.serv-upload-<id>.part` file in the target folder, which is never listed, served, searched or downloaded, and moves it into place when the last byte is there.
 - **Same rules as an upload.** The permissions and the rules for a taken name are those of a normal upload.
 - **When it's on.** A `PATCH` on a file's own path is on in the same cases as `curl -T` (a login, `--allow-upload`, no `-P`). The browser's one also works for anonymous `--write` on localhost.
-- **Expiry.** An upload nobody finishes is deleted after `--upload-expiry`, `24h` by default (`30m`, `12h`, `7d`; also `SERV_UPLOAD_EXPIRY` and `upload-expiry` in the config file). Each chunk starts the time again.
+- **Capacity.** On Unix, partial uploads and displaced folders share 4,096 slots. On Windows, each has its own limit of 4,096 slots. When the applicable limit is reached, a resumable upload that needs a new slot gets HTTP 503 (`busy`) with `Retry-After: 1`. An upload that already has a slot can continue. A folder replacement that needs a new slot gets the same response when its limit is reached. On Windows, retained folders never expire (see **Expiry**). To make room when the folder limit is reached, remove hidden `.serv-upload-<id>.part` folders by hand and restart serv. At startup, serv skips over retained folders even when the folder limit is reached, so it can still find unfinished uploads. Uploads inside retained folders can't be resumed.
+- **Expiry.** An upload nobody finishes is deleted after `--upload-expiry`, `24h` by default (`30m`, `12h`, `7d`; also `SERV_UPLOAD_EXPIRY` and `upload-expiry` in the config file). Each chunk starts the time again. On Unix, the sweeper also removes expired folders left behind by replacements. On Windows, serv leaves those folders in place because it can't safely verify their paths. They stay hidden and are never listed, served or downloaded. They take up disk space until removed by hand.
 
 The wire format and the answer for every case are in [`api.md`](api.md#resumable-uploads).
 
@@ -139,5 +151,6 @@ The wire format and the answer for every case are in [`api.md`](api.md#resumable
 - **DNS rebinding protection.** For a request that isn't signed in, writes only work through an IP address, `localhost` or `*.localhost`.
 - **Auth on the network.** `--write` or any `--allow-*` flag on a non-loopback address won't start without a login: `--auth`, or `--username` and `--password`. The default addresses are every interface over IPv4 and IPv6 (`0.0.0.0` and `::`), so either add auth or bind with `-a 127.0.0.1`. A Unix socket counts as local, like loopback. `--unsafe-open-write` skips this check. Use it only on a network you trust.
 - **No silent overwrites.** Rename and move check that the name is free just before they rename, and never replace an existing name unless another request takes the name in that instant. Uploads ask before they overwrite, and can keep both files under a numbered name such as `photo (1).jpg`.
+- **Idle bodies.** An upload that sends no body bytes for 60 seconds gets HTTP 408. A one-shot upload's temporary file is removed. A resumable upload can continue from the bytes already stored.
 - **Size limits.** `--max-upload` caps the size of each upload.
 - **File modes.** `--upload-mode 644` gives every uploaded file that mode, whatever the umask is, so another service can read it. Without the flag the umask decides. Folders always follow the umask. Unix only: on Windows serv stops with an error.

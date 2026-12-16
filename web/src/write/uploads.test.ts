@@ -475,7 +475,7 @@ describe('UploadQueue resumable requests', () => {
     const q = new UploadQueue({ send });
     q.add(pick('a.txt', 'b.txt'), '/');
     const [a, b] = q.items;
-    expect(a.token).toMatch(/^[A-Za-z0-9._-]{1,64}$/);
+    expect(a.token).toMatch(/^[A-Za-z0-9._-]{16,64}$/);
     expect(b.token).not.toBe(a.token);
     expect(calls[0].req.token).toBe(a.token);
     expect(calls[0].req.resume).toBe(false);
@@ -499,12 +499,14 @@ describe('UploadQueue resumable requests', () => {
     expect(calls[1].req).toMatchObject({ token, resume: true, onConflict: 'overwrite' });
   });
 
-  it('falls back to a valid token without crypto.randomUUID', () => {
-    vi.stubGlobal('crypto', {});
+  it('uses cryptographic randomness without crypto.randomUUID', () => {
+    const getRandomValues = vi.fn(globalThis.crypto.getRandomValues.bind(globalThis.crypto));
+    vi.stubGlobal('crypto', { getRandomValues });
     try {
       const q = new UploadQueue({ send: manualSender().send });
       q.add(pick('a.txt'), '/');
-      expect(q.items[0].token).toMatch(/^[A-Za-z0-9._-]{1,64}$/);
+      expect(q.items[0].token).toMatch(/^[A-Za-z0-9._-]{16,64}$/);
+      expect(getRandomValues).toHaveBeenCalledOnce();
     } finally {
       vi.unstubAllGlobals();
     }

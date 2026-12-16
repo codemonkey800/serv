@@ -10,7 +10,7 @@ use serde_json::json;
 
 use super::authz::{self, Asker};
 use crate::archive::{self, ArchiveError, ZipIndex};
-use crate::files::mime;
+use crate::files::{mime, set_media_cache_control};
 use crate::safe_path::Resolved;
 use crate::state::AppState;
 
@@ -49,11 +49,18 @@ pub async fn entry(State(s): State<AppState>, req: Request) -> Response {
         .and_then(|(segs, _)| segs.last().cloned())
         .unwrap_or_default();
     let content_type = content_type_for(&s, &display).await;
-    let (size, mut rx) = match index.stream_entry(name).await {
-        Ok(v) => v,
-        Err(e) => return archive_error(e),
+    let Ok(permit) = s.archive_streams.clone().try_acquire_owned() else {
+        return super::download::busy();
     };
-    let stream = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx));
+    let permit = Arc::new(permit);
+    let (size, mut rx) = match index.stream_entry(name, permit.clone()).await {
+        Ok(v) => v,
+        Err(e) => return archive_error(&e),
+    };
+    let stream = futures_util::stream::poll_fn(move |cx| {
+        let _permit = &permit;
+        rx.poll_recv(cx)
+    });
     let mut res = Body::from_stream(stream).into_response();
     // A zip planted where a limited caller can upload could hold a page: the zip's rule decides.
     let sandbox = authz::sandbox_file(&s, &zip, &content_type);
@@ -70,6 +77,7 @@ pub async fn entry(State(s): State<AppState>, req: Request) -> Response {
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    set_media_cache_control(&s, h);
     res
 }
 
@@ -88,12 +96,9 @@ async fn open(
             "path must be a zip file",
         ));
     }
-    let cache = s.zip.clone();
-    let fs_path = resolved.fs_path.clone();
-    match tokio::task::spawn_blocking(move || cache.open(&fs_path)).await {
-        Ok(Ok(i)) => Ok((i, resolved)),
-        Ok(Err(e)) => Err(archive_error(e)),
-        Err(_) => Err(archive_error(ArchiveError::Invalid)),
+    match s.zip.open(&resolved.fs_path).await {
+        Ok(index) => Ok((index, resolved)),
+        Err(e) => Err(archive_error(&e)),
     }
 }
 
@@ -116,10 +121,10 @@ pub(super) async fn resolve_param(
         .map_err(authz::ReadError::into_response)
 }
 
-fn archive_error(e: ArchiveError) -> Response {
+fn archive_error(e: &ArchiveError) -> Response {
     match e {
         ArchiveError::NotFound => super::error(StatusCode::NOT_FOUND, "not_found", e.to_string()),
-        ArchiveError::Io(ref io) if io.kind() == std::io::ErrorKind::NotFound => {
+        ArchiveError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
             super::error(StatusCode::NOT_FOUND, "not_found", "not found")
         }
         _ => super::error(

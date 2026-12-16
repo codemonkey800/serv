@@ -89,6 +89,28 @@ fn load_ok(text: &str, args: &[&str], env: &[(&str, &str)]) -> Config {
 }
 
 #[test]
+fn allowed_hosts_accepts_comma_delimited_cli_and_env_values() {
+    let cli = try_parse_env(&["--allowed-hosts", "files.example,*.files.example"], &[]).unwrap();
+    assert_eq!(
+        cli.allowed_hosts.unwrap(),
+        ["files.example", "*.files.example"]
+    );
+
+    let env = try_parse_env(
+        &[],
+        &[("SERV_ALLOWED_HOSTS", "files.example,*.files.example")],
+    )
+    .unwrap();
+    assert_eq!(
+        env.allowed_hosts.unwrap(),
+        ["files.example", "*.files.example"]
+    );
+
+    let file = load_ok("allowed-hosts = []", &[], &[]);
+    assert_eq!(file.allowed_hosts, Some(vec![]));
+}
+
+#[test]
 fn every_arg_has_its_config_key() {
     let args: BTreeSet<String> = raw_command()
         .get_arguments()
@@ -130,6 +152,7 @@ fn every_key_works_under_its_kebab_case_name() {
         ("ext", "\"htm\""),
         ("silent", "true"),
         ("cors", "\"X-One,X-Two\""),
+        ("allowed_hosts", "[\"files.example\", \"*.files.example\"]"),
         ("header", "[\"X-A: 1\", \"X-B: 2\"]"),
         ("open", "\"/docs\""),
         ("cache", "-1"),
@@ -196,6 +219,10 @@ fn every_key_works_under_its_kebab_case_name() {
     assert_eq!(c.ext, "htm");
     assert!(c.silent);
     assert_eq!(c.cors, Some(vec!["X-One".to_string(), "X-Two".to_string()]));
+    assert_eq!(
+        c.allowed_hosts.as_deref().unwrap(),
+        ["files.example", "*.files.example"]
+    );
     assert_eq!(c.header, ["X-A: 1", "X-B: 2"]);
     assert_eq!(c.open.as_deref(), Some("/docs"));
     assert_eq!(c.cache, Some(-1));

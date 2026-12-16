@@ -19,7 +19,7 @@ pub mod resume;
 
 use axum::body::Body;
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::Response;
 use futures_util::StreamExt;
 use percent_encoding::percent_decode_str;
@@ -30,7 +30,8 @@ use tokio::io::AsyncWriteExt;
 
 use super::authz::{self, Asker};
 use super::search::{raw_params, raw_path};
-use crate::access::{Caller, Op};
+use crate::access::{Caller, Op, Ops};
+use crate::layers::{host_is_literal, request_host};
 use crate::safe_path;
 use crate::state::AppState;
 use crate::write::{self, Ctx, OnConflict, PartGuard, Preconditions, WriteError, WriteResult};
@@ -133,7 +134,7 @@ pub async fn edit(State(s): State<AppState>, req: Request) -> Response {
         Ok(t) => t,
         Err(r) => return r,
     };
-    // `finish_upload` checks the preconditions again just before the rename.
+    // `finish_upload` rechecks the edit target and preconditions under its placement lock.
     match stream_into_place(ctx, up, s.config.max_upload_bytes(), Body::from(text))
         .await
         .map_err(|e| write_error(&s, &asker, e))
@@ -181,7 +182,10 @@ pub(crate) async fn read_edit_body(
     }
     let mut text = Vec::new();
     let mut stream = body.into_data_stream();
-    while let Some(chunk) = stream.next().await {
+    while let Some(chunk) = next_upload_chunk(&mut stream, s.config.conn_limits.body_idle_timeout)
+        .await
+        .map_err(|e| write_error(s, asker, e))?
+    {
         let Ok(chunk) = chunk else {
             return Err(bad_request("the upload was interrupted"));
         };
@@ -443,11 +447,12 @@ pub(crate) async fn stream_into_place(
 ) -> WriteResult<write::Placed> {
     // The part file starts private when a mode will be set on it, so nobody can open it early.
     let private = ctx.upload_mode.is_some() || up.permissions.is_some();
-    let mut file = open_part(&up.part, private).await?;
+    let file = open_part(&up.part, private).await?;
     let _guard = PartGuard(up.part.clone());
+    let mut file = file;
     let mut stream = body.into_data_stream();
     let mut written: u64 = 0;
-    while let Some(chunk) = stream.next().await {
+    while let Some(chunk) = next_upload_chunk(&mut stream, ctx.body_idle_timeout).await? {
         let chunk = chunk.map_err(|_| WriteError::BadRequest("the upload was interrupted"))?;
         written += chunk.len() as u64;
         if max.is_some_and(|m| written > m) {
@@ -462,6 +467,22 @@ pub(crate) async fn stream_into_place(
     }
     let file = file.into_std().await;
     blocking(move || write::finish_upload(&ctx, &up, file)).await
+}
+
+async fn next_upload_chunk(
+    stream: &mut axum::body::BodyDataStream,
+    idle: std::time::Duration,
+) -> WriteResult<Option<Result<bytes::Bytes, axum::Error>>> {
+    tokio::time::timeout(idle, async {
+        loop {
+            match stream.next().await {
+                Some(Ok(chunk)) if chunk.is_empty() => continue,
+                next => return next,
+            }
+        }
+    })
+    .await
+    .map_err(|_| WriteError::BodyIdle)
 }
 
 #[derive(Deserialize)]
@@ -526,6 +547,9 @@ pub async fn delete(State(s): State<AppState>, req: Request) -> Response {
 pub(crate) fn ctx(s: &AppState, caller: Caller) -> Ctx {
     Ctx {
         root: s.root.clone(),
+        target_locks: s.target_locks.clone(),
+        partials: s.partials.clone(),
+        body_idle_timeout: s.config.conn_limits.body_idle_timeout,
         access: s.access.clone(),
         caller,
         names: s.names.clone(),
@@ -558,7 +582,7 @@ pub(crate) enum Door {
 /// 2. The caller holds this route's `op` in some rule: else 401 for a caller who isn't signed in
 ///    when a user is defined (signing in could help), else 403 `forbidden`, naming the operation
 ///    and the flag that would allow it. Needs no path yet, so an upload is refused before its
-///    body is read.
+///    body is read. Moves use [`guard_move`] for this step.
 /// 3. The `X-Serv-Write: 1` header.
 /// 4. A same-origin `Origin` when one is sent.
 /// 5. For a request that isn't signed in, a literal IP or `localhost` host (DNS rebinding).
@@ -585,6 +609,32 @@ pub(crate) fn guard(
     headers: &HeaderMap,
     uri: &Uri,
 ) -> Result<(), Response> {
+    guard_with_ops(s, asker, op, door, headers, uri, |ops| ops.contains(op))
+}
+
+/// The move guard accepts rename anywhere, or both delete and upload anywhere.
+/// The move itself checks the grants at the source and destination.
+pub(crate) fn guard_move(
+    s: &AppState,
+    asker: &Asker,
+    door: Door,
+    headers: &HeaderMap,
+    uri: &Uri,
+) -> Result<(), Response> {
+    guard_with_ops(s, asker, Op::Rename, door, headers, uri, |ops| {
+        ops.contains(Op::Rename) || (ops.contains(Op::Delete) && ops.contains(Op::Upload))
+    })
+}
+
+fn guard_with_ops(
+    s: &AppState,
+    asker: &Asker,
+    op: Op,
+    door: Door,
+    headers: &HeaderMap,
+    uri: &Uri,
+    permits: impl FnOnce(Ops) -> bool,
+) -> Result<(), Response> {
     let deny = |msg: &str| Err(super::error(StatusCode::FORBIDDEN, "write_disabled", msg));
     if !s.access.any_write() {
         return deny("write mode is off; start serv with --write or an --allow-* flag");
@@ -596,7 +646,7 @@ pub(crate) fn guard(
             format!("{op} needs a signed-in user; start serv with --auth"),
         ));
     }
-    if !s.access.ops_anywhere(&asker.caller).contains(op) {
+    if !permits(s.access.ops_anywhere(&asker.caller)) {
         return Err(authz::refuse(
             s,
             asker,
@@ -631,40 +681,13 @@ fn fetch_site_allowed(headers: &HeaderMap) -> bool {
     }
 }
 
-/// True when the request's host (the `Host` header, else the URI authority) is an IP
-/// literal, `localhost` or a `*.localhost` name. Those can't be DNS-rebound to serv.
-fn host_is_literal(headers: &HeaderMap, uri: &Uri) -> bool {
-    let host = match headers.get(header::HOST) {
-        Some(h) => h.to_str().ok(),
-        None => uri.authority().map(|a| a.as_str()),
-    };
-    let Some(host) = host else { return false };
-    let name = if let Some(rest) = host.strip_prefix('[') {
-        // `[v6]` or `[v6]:port`.
-        match rest.split_once(']') {
-            Some((v6, _)) => return v6.parse::<std::net::Ipv6Addr>().is_ok(),
-            None => return false,
-        }
-    } else {
-        host.rsplit_once(':').map_or(host, |(name, _)| name)
-    };
-    let name = name.trim_end_matches('.').to_ascii_lowercase();
-    name.parse::<std::net::Ipv4Addr>().is_ok()
-        || name == "localhost"
-        || name.ends_with(".localhost")
-}
-
 /// True when no `Origin` is sent, or it matches the request's host: the `Host` header, else
 /// the URI authority (HTTP/2 sends `:authority` and no `Host`).
 fn origin_allowed(headers: &HeaderMap, uri: &Uri) -> bool {
     let Some(origin) = headers.get(header::ORIGIN) else {
         return true;
     };
-    let host = match headers.get(header::HOST) {
-        Some(h) => h.to_str().ok(),
-        None => uri.authority().map(|a| a.as_str()),
-    };
-    match (origin.to_str().ok(), host) {
+    match (origin.to_str().ok(), request_host(headers, uri)) {
         (Some(origin), Some(host)) => origin_matches(origin, host),
         _ => false,
     }
@@ -705,6 +728,11 @@ async fn guarded_json<T: DeserializeOwned>(
     req: Request,
 ) -> Result<T, Response> {
     guard(s, asker, op, Door::Api, req.headers(), req.uri())?;
+    read_json(req).await
+}
+
+/// Reads and parses a small JSON body after the request guard passes.
+async fn read_json<T: DeserializeOwned>(req: Request) -> Result<T, Response> {
     let bytes = axum::body::to_bytes(req.into_body(), MAX_JSON_BODY)
         .await
         .map_err(|_| bad_request("unreadable or oversized body"))?;
@@ -752,6 +780,23 @@ pub(crate) fn write_error(s: &AppState, asker: &Asker, e: WriteError) -> Respons
             "too_large",
             "the upload exceeds --max-upload",
         ),
+        WriteError::BodyIdle => super::error(
+            StatusCode::REQUEST_TIMEOUT,
+            "timeout",
+            "the upload body stopped sending bytes",
+        ),
+        WriteError::Busy => {
+            let mut response = super::error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "busy",
+                "the partial upload registry is full",
+            );
+            response.headers_mut().insert(
+                header::RETRY_AFTER,
+                HeaderValue::from_static(write::partial::SLOT_RETRY_AFTER),
+            );
+            response
+        }
         WriteError::Io(e) => {
             tracing::warn!("write failed: {e}");
             super::error(

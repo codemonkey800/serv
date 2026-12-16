@@ -10,8 +10,8 @@
 //! `Depth` and `Overwrite` headers, a symlink source, `read` on the source (as asked and for
 //! real), a destination inside the source (or holding it) and the lock gate. The engine then
 //! checks the destination's parent (`upload` for a file, `mkdir` for a folder, `delete` to replace
-//! something), counts the tree against [`MAX_ENTRIES`] (over it is a 403 and nothing is copied)
-//! and only then removes what is replaced and copies.
+//! something), counts the tree against [`MAX_ENTRIES`] and [`MAX_COPY_BYTES`] (over either limit is
+//! a 403 or 507 respectively), and only then removes what is replaced and copies.
 //!
 //! The tree is walked like a listing: names the share hides, macOS probe names and folders the
 //! caller can't read are skipped silently (reporting them would leak their names). A symlink is
@@ -46,6 +46,8 @@ use crate::write::{self, Ctx, OnConflict, PartGuard, Preconditions, WriteError, 
 
 /// The most entries (files, folders and links) one `COPY` takes on.
 pub const MAX_ENTRIES: u64 = 1_000_000;
+/// The most bytes of regular files one recursive COPY takes on.
+pub const MAX_COPY_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 /// The most failed entries one `COPY` collects before it stops.
 pub const MAX_FAILURES: usize = 1_000;
 
@@ -127,8 +129,14 @@ async fn run(s: &AppState, req: Request) -> Result<Response, Response> {
         limits: Limits::default(),
         cancel,
     };
-    match api_fs::blocking(move || copy(&job)).await {
+    let locks = s.locks.clone();
+    match api_fs::blocking(move || copy_with(&job, || locks.forget_tree(&dest_key))).await {
         Ok(out) => Ok(respond(s, out)),
+        Err(e @ WriteError::Conflict(COPY_BYTES_EXCEEDED)) => Err(json_error(
+            status_of(&e),
+            "insufficient_storage",
+            COPY_BYTES_EXCEEDED,
+        )),
         Err(e) => Err(door::error(s, &asker, e, Verb::Destination)),
     }
 }
@@ -174,6 +182,7 @@ fn respond(s: &AppState, out: Outcome) -> Response {
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     pub max_entries: u64,
+    pub max_bytes: u64,
     pub max_failures: usize,
 }
 
@@ -181,6 +190,7 @@ impl Default for Limits {
     fn default() -> Self {
         Limits {
             max_entries: MAX_ENTRIES,
+            max_bytes: MAX_COPY_BYTES,
             max_failures: MAX_FAILURES,
         }
     }
@@ -276,6 +286,7 @@ enum Kind {
 struct Child {
     name: String,
     kind: Kind,
+    file_bytes: u64,
 }
 
 /// `/a/b` for the root-relative `p`.
@@ -300,11 +311,14 @@ fn status_of(e: &WriteError) -> StatusCode {
         WriteError::Path(safe_path::PathError::Forbidden)
         | WriteError::Forbidden(_)
         | WriteError::Denied { .. } => StatusCode::FORBIDDEN,
+        WriteError::Conflict(COPY_BYTES_EXCEEDED) => StatusCode::INSUFFICIENT_STORAGE,
         WriteError::Path(safe_path::PathError::NotFound) | WriteError::Conflict(_) => {
             StatusCode::CONFLICT
         }
         WriteError::Precondition => StatusCode::PRECONDITION_FAILED,
         WriteError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+        WriteError::BodyIdle => StatusCode::REQUEST_TIMEOUT,
+        WriteError::Busy => StatusCode::SERVICE_UNAVAILABLE,
         WriteError::Io(e) => {
             tracing::warn!("COPY failed: {e}");
             StatusCode::INTERNAL_SERVER_ERROR
@@ -343,6 +357,7 @@ fn preflight(ctx: &Ctx, op: Op, parent_raw: &str, name: &str) -> WriteResult<Par
         None => {}
     }
     let asked = safe_path::asked(parent_raw, &ctx.names)?;
+    ctx.check_reserved(&asked, name)?;
     if !ctx.access.can(&ctx.caller, &asked, op) {
         return Err(denied(op, &asked));
     }
@@ -372,11 +387,16 @@ fn preflight(ctx: &Ctx, op: Op, parent_raw: &str, name: &str) -> WriteResult<Par
 /// Copies `job.src` to its destination. Errors are those of the top entry; what fails below it
 /// is in [`Outcome::failures`].
 pub fn copy(job: &Job) -> WriteResult<Outcome> {
+    copy_with(job, || {})
+}
+
+fn copy_with(job: &Job, on_remove: impl FnOnce()) -> WriteResult<Outcome> {
     let ctx = &job.ctx;
     let src = &job.src;
     let create = if src.is_dir { Op::Mkdir } else { Op::Upload };
     let parent = preflight(ctx, create, &job.dest_parent, &job.dest_name)?;
     let target = parent.fs.join(&job.dest_name);
+    safe_path::check_cache_target(&ctx.root, &ctx.names, &target)?;
     // Whatever links the names went through, the destination may not sit inside the source or
     // hold it.
     if target.starts_with(&src.fs) || src.fs.starts_with(&target) {
@@ -411,13 +431,14 @@ pub fn copy(job: &Job) -> WriteResult<Outcome> {
         dest_rel: dest_rel.clone(),
     };
     if src.is_dir && job.deep {
-        match count_tree(ctx, &top, job.limits.max_entries, &job.cancel) {
+        match count_tree(ctx, &top, job.limits, &job.cancel) {
             Counted::Within => {}
             Counted::TooMany => {
                 return Err(WriteError::Forbidden(
                     "the folder holds too many entries to copy",
                 ));
             }
+            Counted::TooBig => return Err(WriteError::Conflict(COPY_BYTES_EXCEEDED)),
             Counted::Cancelled => return Err(WriteError::Conflict(CANCELLED)),
         }
     }
@@ -433,6 +454,8 @@ pub fn copy(job: &Job) -> WriteResult<Outcome> {
             check_source_file(&src.fs, job.max_upload)?;
         }
         write::delete(ctx, &job.dest_rest, true)?;
+        // The old locks are gone even if recreating the destination fails.
+        on_remove();
     }
     let mut out = Outcome {
         replaced,
@@ -448,11 +471,12 @@ pub fn copy(job: &Job) -> WriteResult<Outcome> {
         };
         copy_file(
             ctx,
-            &src.fs,
+            || open_source(&src.fs),
             &job.dest_parent,
             &job.dest_name,
             on_conflict,
             job.max_upload,
+            None,
         )?;
         return Ok(out);
     }
@@ -479,9 +503,13 @@ fn children(ctx: &Ctx, dir: &Dir) -> io::Result<Vec<Child>> {
             continue;
         };
         let is_link = ftype.is_symlink();
-        let Some((_, canon)) =
-            crate::api::list::visible(&ctx.root, &item.path(), is_link, ctx.follow_external)
-        else {
+        let Some((meta, canon)) = crate::api::list::visible(
+            &ctx.root,
+            &item.path(),
+            is_link,
+            ctx.follow_external,
+            &ctx.names,
+        ) else {
             continue;
         };
         if !authz::child_readable(
@@ -511,7 +539,16 @@ fn children(ctx: &Ctx, dir: &Dir) -> io::Result<Vec<Child>> {
         } else {
             continue;
         };
-        out.push(Child { name, kind });
+        let file_bytes = if kind == Kind::File && meta.is_file() {
+            meta.len()
+        } else {
+            0
+        };
+        out.push(Child {
+            name,
+            kind,
+            file_bytes,
+        });
     }
     Ok(out)
 }
@@ -519,17 +556,19 @@ fn children(ctx: &Ctx, dir: &Dir) -> io::Result<Vec<Child>> {
 /// What [`count_tree`] found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Counted {
-    /// The tree holds `cap` entries or fewer. The count itself has no use past the cap.
+    /// The tree fits both limits.
     Within,
     TooMany,
+    TooBig,
     /// Nobody is waiting for the answer any more: the count is incomplete.
     Cancelled,
 }
 
-/// Counts the entries of the tree under `top`, itself included, against `cap`. A folder that
-/// can't be read counts as empty here: the copy reports it.
-fn count_tree(ctx: &Ctx, top: &Dir, cap: u64, cancel: &AtomicBool) -> Counted {
+/// Counts the entries (including `top`) and regular file bytes against the limits. A folder
+/// that can't be read counts as empty here: the copy reports it.
+fn count_tree(ctx: &Ctx, top: &Dir, limits: Limits, cancel: &AtomicBool) -> Counted {
     let mut n: u64 = 1;
+    let mut remaining = limits.max_bytes;
     let mut stack = vec![top.clone()];
     while let Some(dir) = stack.pop() {
         if cancel.load(Ordering::Relaxed) {
@@ -540,9 +579,13 @@ fn count_tree(ctx: &Ctx, top: &Dir, cap: u64, cancel: &AtomicBool) -> Counted {
         };
         for kid in kids {
             n += 1;
-            if n > cap {
+            if n > limits.max_entries {
                 return Counted::TooMany;
             }
+            let Some(left) = remaining.checked_sub(kid.file_bytes) else {
+                return Counted::TooBig;
+            };
+            remaining = left;
             if kid.kind == Kind::Dir {
                 stack.push(dir.child(&kid.name));
             }
@@ -583,6 +626,7 @@ fn walk(job: &Job, top: Dir, failures: &mut Vec<Failure>) {
         max: job.limits.max_failures,
     };
     let mut seen: u64 = 1;
+    let mut remaining = job.limits.max_bytes;
     let mut stack = vec![top];
     while let Some(dir) = stack.pop() {
         if job.cancel.load(Ordering::Relaxed) {
@@ -637,15 +681,36 @@ fn walk(job: &Job, top: Dir, failures: &mut Vec<Failure>) {
                     Err(e) => fails.add(child.dest_rel, true, status_of(&e)),
                 },
                 Kind::File => {
-                    match copy_file(
-                        ctx,
-                        &child.fs,
-                        &dir.dest_raw,
-                        &kid.name,
-                        OnConflict::Fail,
-                        job.max_upload,
-                    ) {
+                    let result = if let Some(after_listing) = remaining.checked_sub(kid.file_bytes)
+                    {
+                        let result = copy_file(
+                            ctx,
+                            || open_walked_source(&child.fs, &dir.fs),
+                            &dir.dest_raw,
+                            &kid.name,
+                            OnConflict::Fail,
+                            job.max_upload,
+                            Some(&mut remaining),
+                        );
+                        // Count the listed size even if the destination refused the file.
+                        remaining = remaining.min(after_listing);
+                        result
+                    } else {
+                        Err(WriteError::Conflict(COPY_BYTES_EXCEEDED))
+                    };
+                    match result {
                         Ok(()) => true,
+                        Err(WriteError::Conflict(COPY_BYTES_EXCEEDED)) => {
+                            fails.add(
+                                rel_string(&child.asked),
+                                false,
+                                StatusCode::INSUFFICIENT_STORAGE,
+                            );
+                            return;
+                        }
+                        Err(e @ WriteError::Conflict(CHANGED)) => {
+                            fails.add(rel_string(&child.asked), false, status_of(&e))
+                        }
                         Err(e) => fails.add(child.dest_rel, false, status_of(&e)),
                     }
                 }
@@ -657,14 +722,15 @@ fn walk(job: &Job, top: Dir, failures: &mut Vec<Failure>) {
     }
 }
 
-/// Copies the regular file at `src` to `dest_dir_raw`/`name` through the upload code.
+/// Opens the source as checked by the caller and copies it through the upload code.
 fn copy_file(
     ctx: &Ctx,
-    src: &Path,
+    open: impl FnOnce() -> WriteResult<fs::File>,
     dest_dir_raw: &str,
     name: &str,
     on_conflict: OnConflict,
     max: Option<u64>,
+    mut remaining: Option<&mut u64>,
 ) -> WriteResult<()> {
     let up = write::prepare_upload(
         ctx,
@@ -673,15 +739,29 @@ fn copy_file(
         on_conflict,
         Preconditions::default(),
     )?;
-    let mut input = open_source(src)?;
-    check_size(&input, max)?;
+    let mut input = open()?;
+    let len = input.metadata()?.len();
+    let budget = remaining.as_deref().copied().unwrap_or(u64::MAX);
+    if len > budget {
+        return Err(WriteError::Conflict(COPY_BYTES_EXCEEDED));
+    }
+    if let Some(left) = remaining.as_deref_mut() {
+        *left -= len;
+    }
+    check_size(len, max)?;
     // The part file starts private when a mode will be set on it, as an upload's does.
     let private = ctx.upload_mode.is_some();
     let mut out = create_part(&up.part, private)?;
     let _guard = PartGuard(up.part.clone());
     // One byte past the limit tells a file that grew while it was copied.
-    let limit = max.map_or(u64::MAX, |m| m.saturating_add(1));
+    let limit = budget.min(max.unwrap_or(u64::MAX)).saturating_add(1);
     let written = io::copy(&mut (&mut input).take(limit), &mut out)?;
+    if written > budget {
+        return Err(WriteError::Conflict(COPY_BYTES_EXCEEDED));
+    }
+    if let Some(left) = remaining {
+        *left -= written.saturating_sub(len);
+    }
     if max.is_some_and(|m| written > m) {
         return Err(WriteError::TooLarge);
     }
@@ -693,8 +773,7 @@ fn copy_file(
 }
 
 /// The file is no larger than `max`.
-fn check_size(file: &fs::File, max: Option<u64>) -> WriteResult<()> {
-    let len = file.metadata()?.len();
+fn check_size(len: u64, max: Option<u64>) -> WriteResult<()> {
     if max.is_some_and(|m| len > m) {
         return Err(WriteError::TooLarge);
     }
@@ -704,7 +783,7 @@ fn check_size(file: &fs::File, max: Option<u64>) -> WriteResult<()> {
 /// What the copy of a file will need of its source, looked at before anything at the destination
 /// is removed: it opens, and it is within `max`.
 fn check_source_file(src: &Path, max: Option<u64>) -> WriteResult<()> {
-    check_size(&open_source(src)?, max)
+    check_size(open_source(src)?.metadata()?.len(), max)
 }
 
 /// Opens a regular file that is not a link, and is still the one that was looked at.
@@ -728,6 +807,41 @@ fn open_source(path: &Path) -> WriteResult<fs::File> {
     Ok(file)
 }
 
+fn open_walked_source(path: &Path, folder: &Path) -> WriteResult<fs::File> {
+    let file = match open_source(path) {
+        // The walk listed a regular file. A link or missing entry means it changed.
+        Err(WriteError::Forbidden(_)) => return Err(WriteError::Conflict(CHANGED)),
+        Err(WriteError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(WriteError::Conflict(CHANGED));
+        }
+        result => result?,
+    };
+    recheck_source(&file, path, folder)?;
+    Ok(file)
+}
+
+/// Verifies the opened file is still the regular file named inside the checked folder.
+fn recheck_source(file: &fs::File, path: &Path, folder: &Path) -> WriteResult<()> {
+    let current = fs::symlink_metadata(path).map_err(|_| WriteError::Conflict(CHANGED))?;
+    let resolved = fs::canonicalize(path).map_err(|_| WriteError::Conflict(CHANGED))?;
+    if !current.is_file() || resolved != path || resolved.parent() != Some(folder) {
+        return Err(WriteError::Conflict(CHANGED));
+    }
+    let opened = file.metadata()?;
+    if !opened.is_file() {
+        return Err(WriteError::Conflict(CHANGED));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if opened.dev() != current.dev() || opened.ino() != current.ino() {
+            return Err(WriteError::Conflict(CHANGED));
+        }
+    }
+    Ok(())
+}
+
+const COPY_BYTES_EXCEEDED: &str = "the folder holds too many bytes to copy";
 const CHANGED: &str = "the source changed while it was being copied";
 const CANCELLED: &str = "the request was cancelled";
 
@@ -754,6 +868,9 @@ mod tests {
     fn ctx_for(dir: &Path) -> Ctx {
         Ctx {
             root: Arc::new(Root::new(dir).unwrap()),
+            target_locks: Arc::default(),
+            partials: Arc::default(),
+            body_idle_timeout: crate::server::BODY_IDLE_TIMEOUT,
             access: Arc::new(Access::from_flags(Ops::WRITE, &[], false)),
             caller: Caller::Anonymous,
             names: Arc::new(NameFilter::new(true, &[]).unwrap()),
@@ -796,6 +913,29 @@ mod tests {
 
     fn read(root: &Path, rel: &str) -> String {
         fs::read_to_string(root.join(rel)).unwrap()
+    }
+
+    #[test]
+    fn preflight_refuses_reserved_root_names_regardless_of_ascii_case() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = ctx_for(tmp.path());
+        fs::create_dir(tmp.path().join("nested")).unwrap();
+
+        for op in [Op::Mkdir, Op::Upload] {
+            for name in ["DaV", "__SeRv"] {
+                assert!(
+                    matches!(
+                        preflight(&ctx, op, "/", name),
+                        Err(WriteError::Forbidden("that name is reserved for serv"))
+                    ),
+                    "{op:?} should refuse the root name {name}"
+                );
+                assert!(preflight(&ctx, op, "/nested", name).is_ok());
+            }
+        }
+
+        ctx.webdav = false;
+        assert!(preflight(&ctx, Op::Mkdir, "/", "DaV").is_ok());
     }
 
     #[test]
@@ -871,6 +1011,80 @@ mod tests {
     }
 
     #[test]
+    fn a_tree_over_the_byte_cap_keeps_the_destination() {
+        let tmp = tempfile::tempdir().unwrap();
+        put(tmp.path(), "src/a", "abc");
+        put(tmp.path(), "src/d/b", "def");
+        put(tmp.path(), "dst/old", "old");
+        let mut j = job(
+            ctx_for(tmp.path()),
+            Limits {
+                max_bytes: 5,
+                ..Limits::default()
+            },
+        );
+        let err = copy(&j).unwrap_err();
+        assert_eq!(status_of(&err), StatusCode::INSUFFICIENT_STORAGE);
+        assert_eq!(read(tmp.path(), "dst/old"), "old");
+        j.limits.max_bytes = 6;
+        #[cfg(unix)]
+        {
+            assert!(copy(&j).unwrap().failures.is_empty());
+            assert_eq!(read(tmp.path(), "dst/d/b"), "def");
+        }
+        // Replacing a folder needs recursive deletion, which is refused off Unix.
+        #[cfg(not(unix))]
+        assert_recursive_delete_refused(&j, tmp.path(), "dst/old", "old");
+    }
+
+    #[test]
+    fn the_walk_stops_when_it_grew_past_the_byte_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        put(tmp.path(), "src/a", "abc");
+        put(tmp.path(), "src/b", "def");
+        fs::create_dir(tmp.path().join("dst")).unwrap();
+        let j = job(
+            ctx_for(tmp.path()),
+            Limits {
+                max_bytes: 5,
+                ..Limits::default()
+            },
+        );
+        let top = Dir {
+            fs: j.src.fs.clone(),
+            real: "src".into(),
+            asked: "src".into(),
+            dest_raw: "/dst".into(),
+            dest_rel: "/dst".into(),
+        };
+        let mut failures = Vec::new();
+        walk(&j, top, &mut failures);
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].status, StatusCode::INSUFFICIENT_STORAGE);
+        assert!(failures[0].rel.starts_with("/src/"));
+        assert_eq!(fs::read_dir(tmp.path().join("dst")).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_source_path_replaced_with_a_symlink_fails_recheck() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        put(tmp.path(), "src/a", "abc");
+        let ctx = ctx_for(tmp.path());
+        let folder = ctx.root.canon.join("src");
+        let path = folder.join("a");
+        let file = open_source(&path).unwrap();
+        assert!(recheck_source(&file, &path, &folder).is_ok());
+        fs::rename(&path, folder.join("b")).unwrap();
+        symlink("b", &path).unwrap();
+        assert!(matches!(
+            recheck_source(&file, &path, &folder),
+            Err(WriteError::Conflict(CHANGED))
+        ));
+    }
+
+    #[test]
     fn count_tree_stops_at_the_cap() {
         let tmp = tempfile::tempdir().unwrap();
         put(tmp.path(), "src/a", "x");
@@ -884,12 +1098,23 @@ mod tests {
             dest_raw: "/dst".into(),
             dest_rel: "/dst".into(),
         };
+        let count = |max_entries, cancel| {
+            count_tree(
+                &j.ctx,
+                &top,
+                Limits {
+                    max_entries,
+                    ..Limits::default()
+                },
+                cancel,
+            )
+        };
         let none = AtomicBool::new(false);
-        assert_eq!(count_tree(&j.ctx, &top, 10, &none), Counted::Within);
-        assert_eq!(count_tree(&j.ctx, &top, 4, &none), Counted::Within);
-        assert_eq!(count_tree(&j.ctx, &top, 3, &none), Counted::TooMany);
+        assert_eq!(count(10, &none), Counted::Within);
+        assert_eq!(count(4, &none), Counted::Within);
+        assert_eq!(count(3, &none), Counted::TooMany);
         let gone = AtomicBool::new(true);
-        assert_eq!(count_tree(&j.ctx, &top, 10, &gone), Counted::Cancelled);
+        assert_eq!(count(10, &gone), Counted::Cancelled);
     }
 
     #[test]
@@ -1056,10 +1281,37 @@ mod tests {
         assert!(matches!(err, WriteError::Precondition), "{err:?}");
         assert_eq!(read(tmp.path(), "dst/old.txt"), "old");
         j.overwrite = true;
-        let out = copy(&j).unwrap();
-        assert!(out.replaced);
-        assert!(!tmp.path().join("dst/old.txt").exists());
-        assert_eq!(read(tmp.path(), "dst/a.txt"), "new");
+        #[cfg(unix)]
+        {
+            let out = copy(&j).unwrap();
+            assert!(out.replaced);
+            assert!(!tmp.path().join("dst/old.txt").exists());
+            assert_eq!(read(tmp.path(), "dst/a.txt"), "new");
+        }
+        // Replacing a folder needs recursive deletion, which is refused off Unix.
+        #[cfg(not(unix))]
+        assert_recursive_delete_refused(&j, tmp.path(), "dst/old.txt", "old");
+    }
+
+    /// Off Unix, a COPY over an existing folder is a 409 that leaves the folder as it was.
+    #[cfg(not(unix))]
+    fn assert_recursive_delete_refused(j: &Job, root: &Path, kept: &str, body: &str) {
+        let err = copy(j).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                WriteError::Conflict("recursive folder deletion is unavailable on this platform")
+            ),
+            "{err:?}"
+        );
+        assert_eq!(status_of(&err), StatusCode::CONFLICT);
+        assert_eq!(read(root, kept), body);
+        let leftovers: Vec<_> = fs::read_dir(root.join("dst"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| is_upload_temp(n))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
     #[test]

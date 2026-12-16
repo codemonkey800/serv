@@ -311,6 +311,54 @@ async fn css_change_sends_css() {
     assert_eq!(data, "styles/site.css");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn external_symlink_changes_are_not_watched_by_default() {
+    let outside = tempfile::tempdir().unwrap();
+    let s = common::spawn(|c| {
+        c.live_reload = true;
+        c.follow_external_symlinks = false;
+        std::os::unix::fs::symlink(outside.path(), c.root.join("linked")).unwrap();
+    })
+    .await;
+    let mut sse = Sse::open(&s).await;
+    sse.settle(&s).await;
+
+    std::fs::write(outside.path().join("site.css"), b"body{}").unwrap();
+    let result = tokio::time::timeout(Duration::from_millis(800), sse.next()).await;
+    assert!(result.is_err(), "unexpected live-reload event: {result:?}");
+}
+
+#[tokio::test]
+async fn multibyte_name_keeps_live_reload_stream_open() {
+    let s = common::spawn(|c| c.live_reload = true).await;
+    let mut sse = Sse::open(&s).await;
+    sse.settle(&s).await;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        s.write("été", b"changed");
+        loop {
+            let (event, path) = sse.next().await;
+            // Some macOS filesystems report names in decomposed form.
+            if path == "été" || path == "e\u{301}te\u{301}" {
+                assert_eq!(event, "reload");
+                break;
+            }
+        }
+
+        s.write("site.css", b"body{}");
+        loop {
+            let (event, path) = sse.next().await;
+            if path == "site.css" {
+                assert_eq!(event, "css");
+                break;
+            }
+        }
+    })
+    .await
+    .expect("both changes arrive on the same SSE stream within 5 s");
+}
+
 #[tokio::test]
 async fn upload_part_files_are_ignored() {
     let s = common::spawn(|c| c.live_reload = true).await;

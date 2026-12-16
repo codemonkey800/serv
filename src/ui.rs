@@ -7,7 +7,7 @@
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::header::{
-    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, IF_NONE_MATCH,
+    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, IF_NONE_MATCH, REFERRER_POLICY,
     X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -21,19 +21,48 @@ use crate::state::AppState;
 #[folder = "web/dist"]
 struct Dist;
 
-/// The Content-Security-Policy sent with the shell. No inline scripts: anything that must run
-/// before first paint is an external file in `web/public/`. `frame-ancestors` stops another
-/// site from framing the UI to click its write buttons. The `<noscript>` link `render_shell`
-/// adds is plain navigation, which none of these directives restrict, so it needs no change.
-pub const CSP: &str = "default-src 'self'; \
-    img-src * data: blob:; \
-    media-src 'self' blob:; \
-    style-src 'self' 'unsafe-inline'; \
-    script-src 'self' 'wasm-unsafe-eval'; \
-    worker-src 'self' blob:; \
-    font-src 'self' blob: data:; \
-    frame-src 'self'; \
-    frame-ancestors 'self'";
+/// The Content-Security-Policy sent with the shell, for one response's script `nonce`.
+///
+/// Scripts run only with the nonce: `render_shell` writes it into every `<script>` of the page,
+/// and `'strict-dynamic'` passes that trust on to what those scripts load (lazy chunks, pdf.js,
+/// Mermaid, the highlighter), so a file served from this origin can't be run as a script by
+/// markup that doesn't carry the nonce. Host sources such as `'self'` are ignored next to
+/// `'strict-dynamic'`, so `script-src` lists none. Nothing inline runs: anything that must run
+/// before first paint is an external file in `web/public/`. `base-uri 'none'` stops an injected
+/// `<base>` from moving the page's relative URLs, and `form-action 'self'` keeps forms on this
+/// origin. `frame-ancestors` stops another site from framing the UI to click its write buttons.
+/// The `<noscript>` link `render_shell` adds is plain navigation, which none of these directives
+/// restrict, so it needs no change.
+pub fn csp(nonce: &str) -> String {
+    format!(
+        "default-src 'self'; \
+        img-src * data: blob:; \
+        media-src 'self' blob:; \
+        style-src 'self' 'unsafe-inline'; \
+        script-src 'nonce-{nonce}' 'strict-dynamic' 'wasm-unsafe-eval'; \
+        worker-src 'self' blob:; \
+        font-src 'self' blob: data:; \
+        frame-src 'self'; \
+        frame-ancestors 'self'; \
+        base-uri 'none'; \
+        form-action 'self'"
+    )
+}
+
+/// The `Referrer-Policy` sent with the shell. A `--random-route` secret is part of the page's
+/// URL, so it must not reach other sites through the `Referer` header of links and images.
+const REFERRER: &str = "same-origin";
+
+/// Random bytes in a script nonce: 128 bits, as the CSP spec recommends at least.
+const NONCE_BYTES: usize = 16;
+
+/// A fresh script nonce, base64 encoded. Every shell response gets its own, so the shell is
+/// never sent with an ETag: a 304 would hand back a cached page whose nonce no longer matches
+/// the new header.
+fn new_nonce() -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(rand::random::<[u8; NONCE_BYTES]>())
+}
 
 const IMMUTABLE: &str = "public, max-age=31536000, immutable";
 const NO_CACHE: &str = "no-cache";
@@ -47,7 +76,12 @@ pub fn shell(s: &AppState) -> Response {
             "the UI shell is missing from this build",
         );
     };
-    let mut html = render_shell(&String::from_utf8_lossy(&file.data), &s.config.path_prefix);
+    let nonce = new_nonce();
+    let mut html = render_shell(
+        &String::from_utf8_lossy(&file.data),
+        &s.config.path_prefix,
+        &nonce,
+    );
     if s.root.file.is_some() {
         mark_single_file(&mut html);
     }
@@ -57,19 +91,18 @@ pub fn shell(s: &AppState) -> Response {
     if let Some(title) = &s.config.title {
         set_title(&mut html, title);
     }
-    (
-        [
-            (
-                CONTENT_TYPE,
-                HeaderValue::from_static("text/html; charset=utf-8"),
-            ),
-            (CACHE_CONTROL, HeaderValue::from_static(NO_CACHE)),
-            (CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP)),
-            (X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
-        ],
-        Body::from(html),
-    )
-        .into_response()
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static(NO_CACHE));
+    if let Ok(v) = HeaderValue::from_str(&csp(&nonce)) {
+        headers.insert(CONTENT_SECURITY_POLICY, v);
+    }
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(REFERRER_POLICY, HeaderValue::from_static(REFERRER));
+    (headers, Body::from(html)).into_response()
 }
 
 /// The `name` of the meta tag that tells the UI where serv is mounted.
@@ -89,7 +122,10 @@ const PREFIX_META: &str = "serv-path-prefix";
 /// gets none. The href is the relative reference `?raw`: a query-only reference keeps the current
 /// path, so it carries the prefix by construction and needs no request path here. It lands on
 /// the plain listing when the shell is a folder and on the raw file when it is a `?view` page.
-pub fn render_shell(html: &str, prefix: &PathPrefix) -> String {
+///
+/// Every `<script` tag gets ` nonce="{nonce}"` right after its name, which the shell's CSP
+/// requires before a script runs. `nonce` is base64, so it is safe to write into an attribute.
+pub fn render_shell(html: &str, prefix: &PathPrefix, nonce: &str) -> String {
     let base = prefix.join("/__serv/assets/");
     let mut out = String::with_capacity(html.len() + 128);
     let mut rest = html;
@@ -109,6 +145,24 @@ pub fn render_shell(html: &str, prefix: &PathPrefix) -> String {
     if let Some(at) = body_tag_end(&out) {
         out.insert_str(at, NOSCRIPT);
     }
+    add_script_nonce(&out, nonce)
+}
+
+/// `html` with ` nonce="{nonce}"` after the name of every `<script` tag. A `<script` followed by
+/// anything but whitespace or `>` is some other name, such as `<scripts>`, and is left alone.
+fn add_script_nonce(html: &str, nonce: &str) -> String {
+    let attr = format!(" nonce=\"{nonce}\"");
+    let mut out = String::with_capacity(html.len() + 2 * attr.len());
+    let mut rest = html;
+    while let Some(i) = rest.find("<script") {
+        let end = i + "<script".len();
+        out.push_str(&rest[..end]);
+        rest = &rest[end..];
+        if rest.starts_with(|c: char| c == '>' || c.is_ascii_whitespace()) {
+            out.push_str(&attr);
+        }
+    }
+    out.push_str(rest);
     out
 }
 
@@ -286,13 +340,15 @@ mod tests {
 </html>
 "#;
 
+    const NONCE: &str = "bm9uY2U+bm9uY2U/bm9uY2U=";
+
     fn prefix(s: &str) -> PathPrefix {
         PathPrefix::parse(s).unwrap()
     }
 
     #[test]
     fn default_sort_tag_lands_after_the_prefix_tag_and_before_the_first_script() {
-        let mut out = render_shell(BUILT, &prefix("/files"));
+        let mut out = render_shell(BUILT, &prefix("/files"), NONCE);
         set_default_sort(&mut out, "date desc");
         let prefix_tag = out.find("<meta name=\"serv-path-prefix\"").unwrap();
         let sort_tag = out
@@ -312,7 +368,7 @@ mod tests {
 
     #[test]
     fn default_sort_tag_coexists_with_the_single_file_tag() {
-        let mut out = render_shell(BUILT, &PathPrefix::default());
+        let mut out = render_shell(BUILT, &PathPrefix::default(), NONCE);
         mark_single_file(&mut out);
         set_default_sort(&mut out, "kind desc");
         for tag in [
@@ -359,7 +415,7 @@ mod tests {
 
     #[test]
     fn prefixes_every_relative_url() {
-        let out = render_shell(BUILT, &prefix("/files"));
+        let out = render_shell(BUILT, &prefix("/files"), NONCE);
         for url in [
             "href=\"/files/__serv/assets/favicon.svg\"",
             "src=\"/files/__serv/assets/theme-boot.js\"",
@@ -373,7 +429,7 @@ mod tests {
 
     #[test]
     fn no_prefix_keeps_the_asset_root() {
-        let out = render_shell(BUILT, &PathPrefix::default());
+        let out = render_shell(BUILT, &PathPrefix::default(), NONCE);
         assert!(
             out.contains("src=\"/__serv/assets/theme-boot.js\""),
             "{out}"
@@ -384,7 +440,7 @@ mod tests {
 
     #[test]
     fn meta_comes_before_the_first_script() {
-        let out = render_shell(BUILT, &prefix("/a/b"));
+        let out = render_shell(BUILT, &prefix("/a/b"), NONCE);
         let meta = out
             .find("<meta name=\"serv-path-prefix\" content=\"/a/b\" />")
             .unwrap();
@@ -395,7 +451,7 @@ mod tests {
 
     #[test]
     fn meta_is_always_present_and_empty_without_a_prefix() {
-        let out = render_shell(BUILT, &PathPrefix::default());
+        let out = render_shell(BUILT, &PathPrefix::default(), NONCE);
         assert!(
             out.contains("<meta name=\"serv-path-prefix\" content=\"\" />"),
             "{out}"
@@ -405,7 +461,7 @@ mod tests {
     #[test]
     fn placeholder_page_gets_only_the_meta_and_the_noscript_block() {
         let page = "<!doctype html><html><head><title>serv</title></head><body></body></html>";
-        let out = render_shell(page, &prefix("/files"));
+        let out = render_shell(page, &prefix("/files"), NONCE);
         let meta = "<meta name=\"serv-path-prefix\" content=\"/files\" />";
         let at = out.find(meta).expect(&out);
         assert!(at < out.find("</head>").unwrap(), "{out}");
@@ -420,13 +476,13 @@ mod tests {
 
     #[test]
     fn noscript_link_comes_right_after_the_body_tag_once() {
-        let out = render_shell(BUILT, &prefix("/files"));
+        let out = render_shell(BUILT, &prefix("/files"), NONCE);
         assert_eq!(out.matches("<noscript>").count(), 1, "{out}");
         assert!(out.contains(&format!("<body>{NOSCRIPT}</body>")), "{out}");
         assert!(NOSCRIPT.contains("href=\"?raw\""));
 
         let page = r#"<html><head></head><body class="a" id="b"><p>hi</p></body></html>"#;
-        let out = render_shell(page, &PathPrefix::default());
+        let out = render_shell(page, &PathPrefix::default(), NONCE);
         assert_eq!(out.matches("<noscript>").count(), 1, "{out}");
         assert!(
             out.contains(&format!("<body class=\"a\" id=\"b\">{NOSCRIPT}<p>hi")),
@@ -437,7 +493,7 @@ mod tests {
     #[test]
     fn a_page_without_a_body_tag_gets_no_noscript_block() {
         for page in ["<head></head>", "<bodyguard>x</bodyguard>", "<body"] {
-            let out = render_shell(page, &PathPrefix::default());
+            let out = render_shell(page, &PathPrefix::default(), NONCE);
             assert!(!out.contains("<noscript>"), "{page}: {out}");
         }
     }
@@ -445,10 +501,63 @@ mod tests {
     #[test]
     fn leaves_other_attributes_and_absolute_urls_alone() {
         let page = r#"<head><a data-src="./x" href="/abs" href="https://e.com/./y" src="a./b"></a></head>"#;
-        let out = render_shell(page, &prefix("/files"));
+        let out = render_shell(page, &prefix("/files"), NONCE);
         assert!(out.contains(r#"data-src="./x""#), "{out}");
         assert!(out.contains(r#"href="/abs""#), "{out}");
         assert!(out.contains(r#"href="https://e.com/./y""#), "{out}");
         assert!(out.contains(r#"src="a./b""#), "{out}");
+    }
+
+    #[test]
+    fn every_script_tag_gets_the_nonce() {
+        let out = render_shell(BUILT, &prefix("/files"), NONCE);
+        let attr = format!("<script nonce=\"{NONCE}\" ");
+        assert_eq!(out.matches("<script").count(), 2, "{out}");
+        assert_eq!(out.matches(&attr).count(), 2, "{out}");
+        assert!(
+            out.contains(&format!(
+                "<script nonce=\"{NONCE}\" src=\"/files/__serv/assets/theme-boot.js\"></script>"
+            )),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn nonce_skips_other_names_and_covers_bare_tags() {
+        let out = add_script_nonce("<scripts><script>x</script><script\ttype=m></script>", "n");
+        assert_eq!(
+            out,
+            "<scripts><script nonce=\"n\">x</script><script nonce=\"n\"\ttype=m></script>"
+        );
+    }
+
+    #[test]
+    fn csp_carries_the_nonce_and_limits_base_and_forms() {
+        let policy = csp(NONCE);
+        let directives: Vec<&str> = policy.split(';').map(str::trim).collect();
+        for d in [
+            format!("script-src 'nonce-{NONCE}' 'strict-dynamic' 'wasm-unsafe-eval'"),
+            "base-uri 'none'".to_string(),
+            "form-action 'self'".to_string(),
+            "frame-ancestors 'self'".to_string(),
+        ] {
+            assert!(
+                directives.contains(&d.as_str()),
+                "{d} missing from {policy}"
+            );
+        }
+        assert!(HeaderValue::from_str(&policy).is_ok());
+    }
+
+    #[test]
+    fn nonces_are_fresh_base64() {
+        let (a, b) = (new_nonce(), new_nonce());
+        assert_ne!(a, b);
+        assert_eq!(a.len(), NONCE_BYTES.div_ceil(3) * 4);
+        assert!(
+            a.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')),
+            "{a}"
+        );
     }
 }

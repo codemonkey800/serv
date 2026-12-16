@@ -4,20 +4,25 @@
 //! When the root is one file, the watcher is on its parent folder instead (non-recursive, so
 //! an atomic save that renames over the file is still seen) and events for anything but the
 //! file itself are dropped.
-//! Each quiet batch is published as one [`Batch`] holding every changed path. Each subscriber
-//! turns it into a [`Change`] with [`change_for`], keeping only the paths it may read: `css`
-//! when every path left is a `.css`, else `reload`. Upload temp files (`.serv-upload-*.part`)
-//! and paths with a name the [`NameFilter`] excludes are ignored.
+//! A batch is published after a quiet period, a maximum wait, or when its history fills.
+//! Subscribers joining during a batch receive its readable changes. Each subscriber keeps only
+//! the paths it may read and receives a `css` event for CSS-only changes, or a full `reload`
+//! when any readable path is non-CSS or the subscriber's batch overflowed. Upload temp files
+//! (`.serv-upload-*.part`) and paths excluded by the [`NameFilter`] are filtered before queueing.
+//! The watcher queues paths without filesystem I/O. If the queue and its spill buffer fill, or
+//! the backend reports a rescan, the worker reconciles the tree in slices and sends a pathless
+//! reload to subscribers with a readable path in the affected tree.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use notify::event::ModifyKind;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::broadcast;
 
+use crate::access::ReadFilter;
 use crate::config::Config;
 use crate::names::NameFilter;
 use crate::prefix::PathPrefix;
@@ -25,6 +30,27 @@ use crate::state::AppState;
 
 /// How long the watcher waits for quiet before publishing a batch.
 pub const DEBOUNCE: Duration = Duration::from_millis(100);
+
+/// Maximum time to collect a batch after its first eligible path.
+const MAX_BATCH_WAIT: Duration = Duration::from_secs(1);
+
+/// Maximum number of readable paths in a subscriber's batch before it needs a full reload.
+const MAX_BATCH_PATHS: usize = 10_000;
+
+/// Maximum number of pending watcher messages while the debounce worker catches up.
+const MAX_PENDING_PATHS: usize = 10_000;
+
+/// Maximum paths retained in the spill buffer before falling back to a rescan.
+const MAX_SPILL_PATHS: usize = MAX_PENDING_PATHS;
+
+/// Maximum filesystem entries reconciled between normal watcher batches.
+const MAX_RESCAN_ENTRIES_PER_BATCH: usize = 256;
+
+/// Maximum recorded paths retained for subscribers joining a pending batch.
+const MAX_BATCH_HISTORY: usize = MAX_BATCH_PATHS + MAX_PENDING_PATHS;
+
+/// Number of published changes buffered for a subscriber.
+const SUBSCRIBER_BUFFER: usize = 64;
 
 /// The tag inserted into served HTML. The script URL carries the path prefix, and the script
 /// finds its event stream from that URL.
@@ -40,32 +66,150 @@ pub fn script_tag(prefix: &PathPrefix) -> String {
 pub struct Change {
     /// `"css"` or `"reload"`.
     pub event: &'static str,
-    /// Root-relative path with `/` separators and no leading slash.
+    /// Root-relative path with `/` separators and no leading slash, or empty after a rescan.
     pub path: String,
 }
 
-/// One published batch: every changed path that survived [`classify_paths`], root-relative with
-/// `/` separators and no leading slash. Each subscriber narrows it with [`change_for`].
-///
-/// The watcher follows links, so an event can arrive under a link (`pub/link/name`) for a
-/// change in the folder it points at (`private/name`). `reals` holds each path's real location,
-/// in the same order: `None` when it is outside the root. A subscriber needs to be able to
-/// read a path both as given and at its real location.
-#[derive(Debug, Clone)]
-pub struct Batch {
-    pub paths: Arc<[String]>,
-    pub reals: Arc<[Option<String>]>,
+#[derive(Default)]
+struct Subscribers(Mutex<Batch>);
+
+#[derive(Default)]
+struct Batch {
+    subscribers: Vec<Subscriber>,
+    history: Vec<RecordedPath>,
+}
+
+struct RecordedPath {
+    // ReadFilter takes root-relative paths with a leading slash.
+    requested: String,
+    resolved: Option<String>,
+}
+
+impl RecordedPath {
+    fn new(path: &str, real: Option<&str>) -> Self {
+        Self {
+            requested: format!("/{path}"),
+            resolved: real.filter(|r| *r != path).map(|r| format!("/{r}")),
+        }
+    }
+
+    fn readable_by(&self, filter: &ReadFilter) -> bool {
+        filter.uniform().unwrap_or_else(|| {
+            filter.allows(&self.requested)
+                && self
+                    .resolved
+                    .as_deref()
+                    .is_none_or(|real| filter.allows(real))
+        })
+    }
+}
+
+struct Subscriber {
+    filter: ReadFilter,
+    tx: broadcast::Sender<Change>,
+    count: usize,
+    last_rescan: u64,
+    change: Option<Change>,
+}
+
+impl Subscriber {
+    /// Count paths after both access checks. Keep only the event and its representative path.
+    fn record(&mut self, path: &RecordedPath) {
+        if !path.readable_by(&self.filter) {
+            return;
+        }
+        let change = self.change.get_or_insert_with(|| Change {
+            event: "css",
+            path: String::new(),
+        });
+        if self.count == MAX_BATCH_PATHS {
+            change.event = "reload";
+            return;
+        }
+        self.count += 1;
+        if !is_css(&path.requested) {
+            change.event = "reload";
+        }
+        change.path.clear();
+        change.path.push_str(&path.requested[1..]);
+    }
 }
 
 impl Batch {
-    /// The paths `allow` accepts, as given and at their real location.
-    pub fn readable(&self, allow: impl Fn(&str) -> bool) -> Vec<String> {
-        self.paths
-            .iter()
-            .zip(self.reals.iter())
-            .filter(|(p, real)| allow(p) && real.as_deref().is_none_or(&allow))
-            .map(|(p, _)| p.clone())
-            .collect()
+    fn publish(&mut self) {
+        self.history.clear();
+        self.subscribers.retain_mut(|subscriber| {
+            subscriber.count = 0;
+            match subscriber.change.take() {
+                Some(change) => subscriber.tx.send(change).is_ok(),
+                None => subscriber.tx.receiver_count() != 0,
+            }
+        });
+    }
+}
+
+impl Subscribers {
+    fn subscribe(&self, filter: ReadFilter) -> broadcast::Receiver<Change> {
+        let (tx, rx) = broadcast::channel(SUBSCRIBER_BUFFER);
+        let mut batch = self.0.lock().unwrap();
+        batch.subscribers.retain(|s| s.tx.receiver_count() != 0);
+        let mut subscriber = Subscriber {
+            filter,
+            tx,
+            count: 0,
+            last_rescan: 0,
+            change: None,
+        };
+        for path in &batch.history {
+            subscriber.record(path);
+        }
+        batch.subscribers.push(subscriber);
+        rx
+    }
+
+    fn record_path(&self, root: &Path, path: &Path, relative: &str) {
+        let real = real_rel(path, root);
+        self.record(relative, real.as_deref());
+    }
+
+    fn record(&self, path: &str, real: Option<&str>) {
+        let path = RecordedPath::new(path, real);
+        let mut batch = self.0.lock().unwrap();
+        for subscriber in &mut batch.subscribers {
+            subscriber.record(&path);
+        }
+        batch.history.push(path);
+        if batch.history.len() == MAX_BATCH_HISTORY {
+            batch.publish();
+        }
+    }
+
+    /// Returns true when every current subscriber has been covered or denies all reads.
+    fn reconcile_path(&self, scan: u64, path: &RecordedPath) -> bool {
+        let mut batch = self.0.lock().unwrap();
+        let mut complete = true;
+        for subscriber in &mut batch.subscribers {
+            if subscriber.last_rescan == scan
+                || subscriber.filter.uniform() == Some(false)
+                || subscriber.tx.receiver_count() == 0
+            {
+                continue;
+            }
+            if path.readable_by(&subscriber.filter) {
+                subscriber.last_rescan = scan;
+                subscriber.change = Some(Change {
+                    event: "reload",
+                    path: String::new(),
+                });
+            } else {
+                complete = false;
+            }
+        }
+        complete
+    }
+
+    fn publish(&self) {
+        self.0.lock().unwrap().publish();
     }
 }
 
@@ -75,7 +219,7 @@ pub struct Reload {
 }
 
 struct Inner {
-    tx: broadcast::Sender<Batch>,
+    subscribers: Arc<Subscribers>,
     /// Kept alive for the watch; dropping it stops the debounce thread too.
     _watcher: Option<RecommendedWatcher>,
 }
@@ -93,9 +237,15 @@ impl Reload {
         if !config.live_reload {
             return Reload { inner: None };
         }
-        let (tx, _) = broadcast::channel(64);
+        let subscribers = Arc::new(Subscribers::default());
         let root = std::fs::canonicalize(&config.root).unwrap_or_else(|_| config.root.clone());
-        let watcher = match start_watcher(&root, &config.root, names, tx.clone()) {
+        let watcher = match start_watcher(
+            &root,
+            &config.root,
+            config.follow_external_symlinks,
+            names,
+            subscribers.clone(),
+        ) {
             Ok(w) => Some(w),
             Err(e) => {
                 tracing::warn!("live reload: cannot watch {}: {e}", root.display());
@@ -104,7 +254,7 @@ impl Reload {
         };
         Reload {
             inner: Some(Inner {
-                tx,
+                subscribers,
                 _watcher: watcher,
             }),
         }
@@ -114,47 +264,225 @@ impl Reload {
         self.inner.is_some()
     }
 
-    /// A receiver for future changes, or `None` when live reload is off.
-    pub fn subscribe(&self) -> Option<broadcast::Receiver<Batch>> {
-        self.inner.as_ref().map(|i| i.tx.subscribe())
+    /// A receiver for readable changes from the pending and future batches, or `None` when disabled.
+    pub fn subscribe(&self, filter: ReadFilter) -> Option<broadcast::Receiver<Change>> {
+        self.inner.as_ref().map(|i| i.subscribers.subscribe(filter))
     }
 }
 
 fn start_watcher(
     canon: &Path,
     given: &Path,
+    follow_external_symlinks: bool,
     names: Arc<NameFilter>,
-    tx: broadcast::Sender<Batch>,
+    subscribers: Arc<Subscribers>,
 ) -> notify::Result<RecommendedWatcher> {
-    let (raw_tx, raw_rx) = mpsc::channel::<PathBuf>();
     let roots = vec![canon.to_path_buf(), given.to_path_buf()];
-    // A file root is watched through its parent folder, so drop siblings here: they must not
-    // reach the debounce loop, where each one would restart the quiet timer.
-    let only_file = canon.is_file().then(|| roots.clone());
-    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-        let Ok(ev) = res else { return };
-        if matches!(ev.kind, EventKind::Access(_)) {
-            return;
-        }
-        for p in ev.paths {
-            if is_folder_touch(&ev.kind, || p.is_dir()) {
-                continue;
-            }
-            if only_file.as_deref().is_some_and(|f| !is_one_of(&p, f)) {
-                continue;
-            }
-            let _ = raw_tx.send(p);
-        }
-    })?;
-    match canon.parent().filter(|_| canon.is_file()) {
+    let only_file = canon.is_file();
+    let (on_event, queue) = watcher_events(roots, only_file, names.clone());
+    let root = canon.to_path_buf();
+    let config = notify::Config::default().with_follow_symlinks(follow_external_symlinks);
+    let mut watcher = RecommendedWatcher::new(on_event, config)?;
+    match canon.parent().filter(|_| only_file) {
         Some(parent) => watcher.watch(parent, RecursiveMode::NonRecursive)?,
         None => watcher.watch(canon, RecursiveMode::Recursive)?,
     }
     std::thread::Builder::new()
         .name("serv-livereload".into())
-        .spawn(move || debounce_loop(raw_rx, &roots, &names, &tx))
+        .spawn(move || {
+            queue.run(
+                &root,
+                &subscribers,
+                &names,
+                only_file,
+                follow_external_symlinks,
+            )
+        })
         .map_err(|e| notify::Error::generic(&e.to_string()))?;
     Ok(watcher)
+}
+
+enum Pending {
+    Path {
+        absolute: PathBuf,
+        relative: String,
+        kind: EventKind,
+    },
+    Wake,
+}
+
+impl Pending {
+    /// Returns whether this message should extend the quiet period.
+    fn record(self, root: &Path, subscribers: &Subscribers) -> bool {
+        if let Self::Path {
+            absolute,
+            relative,
+            kind,
+        } = self
+        {
+            if is_folder_touch(&kind, || absolute.is_dir()) {
+                return false;
+            }
+            subscribers.record_path(root, &absolute, &relative);
+        }
+        true
+    }
+}
+
+#[derive(Default)]
+struct Overflow {
+    paths: Vec<Pending>,
+    rescan: bool,
+}
+
+struct WatchQueue {
+    rx: mpsc::Receiver<Pending>,
+    overflow: Arc<Mutex<Overflow>>,
+}
+
+impl WatchQueue {
+    fn run(
+        self,
+        root: &Path,
+        subscribers: &Subscribers,
+        names: &NameFilter,
+        only_file: bool,
+        follow_external_symlinks: bool,
+    ) {
+        let mut scan = 0;
+        let mut walk = None;
+        debounce_loop(self.rx, root, subscribers, || {
+            let (paths, rescan) = {
+                let mut overflow = self.overflow.lock().unwrap();
+                let paths = std::mem::take(&mut overflow.paths);
+                // Keep requests received during a scan for a fresh pass.
+                let rescan = walk.is_none() && std::mem::take(&mut overflow.rescan);
+                (paths, rescan)
+            };
+            for path in paths {
+                path.record(root, subscribers);
+            }
+            if rescan {
+                scan += 1;
+                if only_file {
+                    if let Some(name) = root.file_name() {
+                        subscribers.reconcile_path(
+                            scan,
+                            &RecordedPath::new(&name.to_string_lossy(), None),
+                        );
+                    }
+                } else if !subscribers.reconcile_path(scan, &RecordedPath::new("", None)) {
+                    walk = Some(
+                        walkdir::WalkDir::new(root)
+                            .min_depth(1)
+                            .follow_links(true)
+                            // Keep directories as iterators instead of buffering their remaining entries.
+                            .max_open(usize::MAX)
+                            .into_iter(),
+                    );
+                }
+            }
+            if let Some(entries) = &mut walk
+                && reconcile_tree(
+                    entries,
+                    root,
+                    names,
+                    follow_external_symlinks,
+                    scan,
+                    subscribers,
+                )
+            {
+                walk = None;
+            }
+            walk.is_some() || self.overflow.lock().unwrap().rescan
+        });
+    }
+}
+
+/// A scan treats each accessible path as potentially changed. A readable directory also
+/// covers a lost deletion in that directory. No discovered names are sent in the reload.
+fn reconcile_tree(
+    entries: &mut walkdir::IntoIter,
+    root: &Path,
+    names: &NameFilter,
+    follow_external_symlinks: bool,
+    scan: u64,
+    subscribers: &Subscribers,
+) -> bool {
+    for _ in 0..MAX_RESCAN_ENTRIES_PER_BATCH {
+        let Some(entry) = entries.next() else {
+            return true;
+        };
+        let Ok(entry) = entry else { continue };
+        let path = entry.path();
+        let Some(relative) = event_relative(path, &[root], false, names) else {
+            if entry.file_type().is_dir() {
+                entries.skip_current_dir();
+            }
+            continue;
+        };
+        let real = real_rel(path, root);
+        if real.is_none() && !follow_external_symlinks {
+            if entry.file_type().is_dir() {
+                entries.skip_current_dir();
+            }
+            continue;
+        }
+        if subscribers.reconcile_path(scan, &RecordedPath::new(&relative, real.as_deref())) {
+            return true;
+        }
+    }
+    false
+}
+
+fn watcher_events(
+    roots: Vec<PathBuf>,
+    only_file: bool,
+    names: Arc<NameFilter>,
+) -> (impl notify::EventHandler, WatchQueue) {
+    let (raw_tx, rx) = mpsc::sync_channel(MAX_PENDING_PATHS);
+    let overflow = Arc::new(Mutex::new(Overflow::default()));
+    let producer_overflow = overflow.clone();
+    let on_event = move |res: notify::Result<notify::Event>| {
+        let Ok(ev) = res else { return };
+        let request_rescan = || {
+            producer_overflow.lock().unwrap().rescan = true;
+            let _ = raw_tx.try_send(Pending::Wake);
+        };
+        if ev.need_rescan() {
+            request_rescan();
+        }
+        if matches!(ev.kind, EventKind::Access(_)) {
+            return;
+        }
+        for absolute in ev.paths {
+            // A file root is watched through its parent. Siblings must not restart the timer.
+            if only_file && !is_one_of(&absolute, &roots) {
+                continue;
+            }
+            let Some(relative) = event_relative(&absolute, &roots, only_file, &names) else {
+                continue;
+            };
+            let pending = Pending::Path {
+                absolute,
+                relative,
+                kind: ev.kind,
+            };
+            if let Err(mpsc::TrySendError::Full(pending)) = raw_tx.try_send(pending) {
+                {
+                    let mut overflow = producer_overflow.lock().unwrap();
+                    if overflow.paths.len() < MAX_SPILL_PATHS {
+                        overflow.paths.push(pending);
+                    } else {
+                        overflow.rescan = true;
+                    }
+                }
+                // If the worker already drained the queue, wake it after storing spill work.
+                let _ = raw_tx.try_send(Pending::Wake);
+            }
+        }
+    };
+    (on_event, WatchQueue { rx, overflow })
 }
 
 /// Whether an event only says that a folder's contents changed: a modify of a folder itself.
@@ -172,49 +500,42 @@ fn is_one_of(p: &Path, files: &[PathBuf]) -> bool {
     files.iter().any(|f| f == p)
 }
 
-/// Collects paths until [`DEBOUNCE`] passes with nothing new, then publishes one change.
-/// Ends when the watcher (the only sender) is dropped.
+/// Publishes after [`DEBOUNCE`] without eligible paths or after [`MAX_BATCH_WAIT`].
+/// Flushes pending changes when the watcher drops its sender.
 fn debounce_loop(
-    rx: mpsc::Receiver<PathBuf>,
-    roots: &[PathBuf],
-    names: &NameFilter,
-    tx: &broadcast::Sender<Batch>,
+    rx: mpsc::Receiver<Pending>,
+    root: &Path,
+    subscribers: &Subscribers,
+    mut recover: impl FnMut() -> bool,
 ) {
-    while let Ok(first) = rx.recv() {
-        let mut batch = vec![first];
-        loop {
-            match rx.recv_timeout(DEBOUNCE) {
-                Ok(p) => batch.push(p),
-                Err(mpsc::RecvTimeoutError::Timeout) => break,
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    publish(&batch, roots, names, tx);
-                    return;
+    let mut recovering = false;
+    loop {
+        let first = if recovering {
+            rx.try_recv().ok()
+        } else {
+            rx.recv().ok()
+        };
+        if let Some(first) = first {
+            let start = Instant::now();
+            let deadline = start + MAX_BATCH_WAIT;
+            let mut quiet_until = start + DEBOUNCE;
+            first.record(root, subscribers);
+            while let Some(wait) = deadline
+                .min(quiet_until)
+                .checked_duration_since(Instant::now())
+            {
+                let Ok(pending) = rx.recv_timeout(wait) else {
+                    break;
+                };
+                if pending.record(root, subscribers) {
+                    quiet_until = Instant::now() + DEBOUNCE;
                 }
             }
+        } else if !recovering {
+            break;
         }
-        publish(&batch, roots, names, tx);
-    }
-}
-
-/// Sends the batch's paths to every subscriber. No subscribers is fine.
-fn publish(
-    batch: &[PathBuf],
-    roots: &[PathBuf],
-    names: &NameFilter,
-    tx: &broadcast::Sender<Batch>,
-) {
-    let entries = classify_entries(batch, roots, names);
-    if !entries.is_empty() {
-        let canon = roots.first().map(PathBuf::as_path);
-        let reals = entries
-            .iter()
-            .map(|(_, abs)| canon.and_then(|c| real_rel(abs, c)))
-            .collect::<Vec<_>>();
-        let paths = entries.into_iter().map(|(rel, _)| rel).collect::<Vec<_>>();
-        let _ = tx.send(Batch {
-            paths: paths.into(),
-            reals: reals.into(),
-        });
+        recovering = recover();
+        subscribers.publish();
     }
 }
 
@@ -254,27 +575,35 @@ pub fn classify(batch: &[PathBuf], roots: &[PathBuf], names: &NameFilter) -> Opt
 /// served file is never filtered: the operator named it, and startup refuses a served name the
 /// filter excludes.
 pub fn classify_paths(batch: &[PathBuf], roots: &[PathBuf], names: &NameFilter) -> Vec<String> {
-    classify_entries(batch, roots, names)
-        .into_iter()
-        .map(|(rel, _)| rel)
+    batch
+        .iter()
+        .filter_map(|p| eligible_relative(p, roots, names))
         .collect()
 }
 
-/// [`classify_paths`], each kept path with the absolute one it came from.
-fn classify_entries<'a>(
-    batch: &'a [PathBuf],
-    roots: &[PathBuf],
+/// The path admitted to the batch, applying the same filters as [`classify_paths`].
+fn eligible_relative(path: &Path, roots: &[PathBuf], names: &NameFilter) -> Option<String> {
+    let file_root = roots.iter().any(|r| r == path && r.is_file());
+    event_relative(path, roots, file_root, names)
+}
+
+fn event_relative(
+    path: &Path,
+    roots: &[impl AsRef<Path>],
+    file_root: bool,
     names: &NameFilter,
-) -> Vec<(String, &'a Path)> {
-    batch
-        .iter()
-        .filter_map(|p| {
-            let rel = relative(p, roots)?;
-            let file_root = roots.iter().any(|r| r == p && r.is_file());
-            let hidden = !file_root && rel.split('/').any(|seg| names.excludes(seg));
-            (!ignored(&rel) && !hidden).then_some((rel, p.as_path()))
-        })
-        .collect()
+) -> Option<String> {
+    let rel = relative(path, roots, file_root)?;
+    let hidden = !file_root
+        && (rel.split('/').any(|seg| names.excludes(seg))
+            || roots.iter().any(|root| {
+                let root = root.as_ref();
+                names.hides_path(root, path)
+                    || (names.has_hidden_cache()
+                        && real_rel(path, root)
+                            .is_some_and(|real| names.hides_real(Path::new(&real))))
+            }));
+    (!ignored(&rel) && !hidden).then_some(rel)
 }
 
 /// The change one subscriber gets from a batch: only the paths `allow` accepts count. `None`
@@ -294,15 +623,15 @@ pub fn change_for(paths: &[String], allow: impl Fn(&str) -> bool) -> Option<Chan
     })
 }
 
-fn relative(p: &Path, roots: &[PathBuf]) -> Option<String> {
+fn relative(p: &Path, roots: &[impl AsRef<Path>], file_root: bool) -> Option<String> {
     let (root, rel) = roots
         .iter()
-        .find_map(|r| p.strip_prefix(r).ok().map(|rel| (r, rel)))?;
+        .find_map(|r| p.strip_prefix(r).ok().map(|rel| (r.as_ref(), rel)))?;
     let parts: Vec<String> = rel
         .components()
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
         .collect();
-    if parts.is_empty() && root.is_file() {
+    if parts.is_empty() && file_root {
         // The root is the one served file: its path is its name.
         return Some(root.file_name()?.to_string_lossy().into_owned());
     }
@@ -316,8 +645,8 @@ fn ignored(rel: &str) -> bool {
 }
 
 fn is_css(rel: &str) -> bool {
-    let name = rel.rsplit('/').next().unwrap_or(rel);
-    name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".css")
+    let name = rel.rsplit('/').next().unwrap_or(rel).as_bytes();
+    name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(b".css")
 }
 
 /// Injects the live reload script into `html`. `None` when live reload is off.
@@ -354,6 +683,340 @@ fn rfind_ci(hay: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::access::{Access, Caller, Grants, Ops, Rule};
+
+    fn anonymous_filter(rules: &[(&str, Ops)]) -> ReadFilter {
+        Access::from_rules(
+            rules
+                .iter()
+                .map(|(folder, ops)| Rule {
+                    folder: PathBuf::from(folder),
+                    grants: Grants::anyone(*ops),
+                })
+                .collect(),
+        )
+        .read_filter(&Caller::Anonymous)
+    }
+
+    fn pending_path(root: &Path, relative: String) -> Pending {
+        Pending::Path {
+            absolute: root.join(&relative),
+            relative,
+            kind: EventKind::Any,
+        }
+    }
+
+    #[test]
+    fn subscriber_joining_pending_batch_receives_readable_changes() {
+        let subscribers = Subscribers::default();
+        subscribers.record("pub/site.css", None);
+        subscribers.record("private/index.html", None);
+        subscribers.record("pub/link/index.html", Some("private/index.html"));
+
+        let mut public =
+            subscribers.subscribe(anonymous_filter(&[("", Ops::NONE), ("pub", Ops::READ)]));
+        let mut denied = subscribers.subscribe(anonymous_filter(&[("", Ops::NONE)]));
+        subscribers.publish();
+
+        assert_eq!(
+            public.try_recv().unwrap(),
+            Change {
+                event: "css",
+                path: "pub/site.css".to_owned(),
+            }
+        );
+        assert!(matches!(
+            denied.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+
+        let mut after_publish = subscribers.subscribe(ReadFilter::all());
+        subscribers.publish();
+        assert!(matches!(
+            after_publish.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn full_batch_history_is_published_before_recording_more_paths() {
+        let subscribers = Subscribers::default();
+        let public_filter = anonymous_filter(&[("", Ops::NONE), ("pub", Ops::READ)]);
+        let mut public = subscribers.subscribe(public_filter.clone());
+        subscribers.record("pub/first.css", None);
+        for _ in 1..MAX_BATCH_HISTORY {
+            subscribers.record("private/index.html", None);
+        }
+        assert_eq!(
+            public.try_recv().unwrap(),
+            Change {
+                event: "css",
+                path: "pub/first.css".to_owned(),
+            }
+        );
+
+        subscribers.record("pub/second.css", None);
+        let mut late = subscribers.subscribe(public_filter);
+        subscribers.publish();
+        assert_eq!(
+            late.try_recv().unwrap(),
+            Change {
+                event: "css",
+                path: "pub/second.css".to_owned(),
+            }
+        );
+        assert!(matches!(
+            late.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn watcher_queue_is_bounded_while_worker_is_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("private")).unwrap();
+        std::fs::create_dir(root.join("pub")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("../private", root.join("pub/link")).unwrap();
+        let names = Arc::new(NameFilter::new(false, &["hidden".parse().unwrap()]).unwrap());
+        let subscribers = Arc::new(Subscribers::default());
+        let mut all = subscribers.subscribe(ReadFilter::all());
+        let mut public =
+            subscribers.subscribe(anonymous_filter(&[("", Ops::NONE), ("pub", Ops::READ)]));
+        let mut denied = subscribers.subscribe(anonymous_filter(&[("", Ops::NONE)]));
+        let (mut on_event, pending) = watcher_events(vec![root.clone()], false, names.clone());
+        let mut emit = |path: &str| {
+            notify::EventHandler::handle_event(
+                &mut on_event,
+                Ok(notify::Event::new(EventKind::Any).add_path(root.join(path))),
+            );
+        };
+
+        // Leave the queue undrained, as when the worker is resolving an earlier batch.
+        for path in [
+            ".serv-upload-1.part",
+            "hidden/index.html",
+            ".dot/index.html",
+        ] {
+            emit(path);
+        }
+        assert!(matches!(
+            pending.rx.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        for i in 0..=MAX_PENDING_PATHS {
+            emit(&format!("private/{i}.css"));
+        }
+        #[cfg(unix)]
+        emit("pub/link/index.html");
+        // Off Unix there is no symlink, so a private page is the batch's non-CSS path.
+        #[cfg(not(unix))]
+        emit("private/index.html");
+        emit("pub/site.css");
+        drop(on_event);
+
+        let queued: Vec<_> = pending.rx.try_iter().collect();
+        assert_eq!(queued.len(), MAX_PENDING_PATHS);
+        let (tx, rx) = mpsc::channel();
+        for path in queued {
+            tx.send(path).unwrap();
+        }
+        drop(tx);
+        WatchQueue {
+            rx,
+            overflow: pending.overflow,
+        }
+        .run(&root, &subscribers, &names, false, false);
+
+        // The spilled `index.html` makes the full-access event a reload however the queue
+        // splits across debounce windows.
+        assert_eq!(all.try_recv().unwrap().event, "reload");
+        assert_eq!(
+            public.try_recv().unwrap(),
+            Change {
+                event: "css",
+                path: "pub/site.css".to_owned(),
+            }
+        );
+        assert!(matches!(
+            denied.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn pathless_rescan_recovers_readable_change_when_queue_is_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("private")).unwrap();
+        std::fs::create_dir(root.join("pub")).unwrap();
+        let names = Arc::new(NameFilter::new(true, &[]).unwrap());
+        let subscribers = Arc::new(Subscribers::default());
+        let mut public =
+            subscribers.subscribe(anonymous_filter(&[("", Ops::NONE), ("pub", Ops::READ)]));
+        let mut denied = subscribers.subscribe(anonymous_filter(&[("", Ops::NONE)]));
+        let (mut on_event, pending) = watcher_events(vec![root.clone()], false, names.clone());
+
+        for _ in 0..MAX_PENDING_PATHS {
+            notify::EventHandler::handle_event(
+                &mut on_event,
+                Ok(notify::Event::new(EventKind::Any).add_path(root.join("private/build.css"))),
+            );
+        }
+        // The backend lost the readable file's event and only delivered a rescan notice.
+        std::fs::write(root.join("pub/site.css"), "body {}").unwrap();
+        notify::EventHandler::handle_event(
+            &mut on_event,
+            Ok(notify::Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan)),
+        );
+        drop(on_event);
+        pending.run(&root, &subscribers, &names, false, false);
+
+        assert_eq!(
+            public.try_recv().expect("rescan reload"),
+            Change {
+                event: "reload",
+                path: String::new(),
+            }
+        );
+        assert!(matches!(
+            denied.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn debounce_overflow_sends_one_full_reload() {
+        let roots = [PathBuf::from("root")];
+        let (raw_tx, raw_rx) = mpsc::channel();
+        let subscribers = Subscribers::default();
+        let mut rx = subscribers.subscribe(ReadFilter::all());
+        let mut denied = subscribers.subscribe(anonymous_filter(&[("", Ops::NONE)]));
+        for i in 0..10_001 {
+            raw_tx
+                .send(pending_path(&roots[0], format!("{i}.css")))
+                .unwrap();
+        }
+        drop(raw_tx);
+
+        debounce_loop(raw_rx, &roots[0], &subscribers, || false);
+
+        let change = rx.try_recv().unwrap();
+        assert_eq!(change.event, "reload");
+        assert_eq!(change.path, format!("{}.css", MAX_BATCH_PATHS - 1));
+        assert!(matches!(
+            denied.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn private_changes_do_not_count_toward_public_overflow() {
+        let root = tempfile::tempdir().unwrap();
+        let roots = [root.path().canonicalize().unwrap()];
+        let public = "pub/site.css";
+        let expected = Some(Change {
+            event: "css",
+            path: public.to_owned(),
+        });
+
+        let changes = [true, false].map(|public_first| {
+            let (raw_tx, raw_rx) = mpsc::channel();
+            let subscribers = Subscribers::default();
+            let mut rx =
+                subscribers.subscribe(anonymous_filter(&[("", Ops::NONE), ("pub", Ops::READ)]));
+            let private = (0..=MAX_BATCH_PATHS).map(|i| format!("private/{i}.css"));
+            let mut paths: Vec<_> = private.collect();
+            let public_index = if public_first { 0 } else { paths.len() };
+            paths.insert(public_index, public.to_owned());
+            for path in paths {
+                raw_tx.send(pending_path(&roots[0], path)).unwrap();
+            }
+            drop(raw_tx);
+
+            debounce_loop(raw_rx, &roots[0], &subscribers, || false);
+
+            let change = rx.try_recv().ok();
+            assert!(matches!(
+                rx.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            ));
+            change
+        });
+        assert_eq!(changes, [expected.clone(), expected]);
+    }
+
+    #[test]
+    fn ignored_paths_do_not_count_toward_the_batch_cap() {
+        let roots = [PathBuf::from("root")];
+        let names = Arc::new(NameFilter::new(false, &["hidden".parse().unwrap()]).unwrap());
+        let subscribers = Arc::new(Subscribers::default());
+        let mut rx = subscribers.subscribe(ReadFilter::all());
+        let (mut on_event, raw_rx) = watcher_events(roots.to_vec(), false, names.clone());
+        let mut emit = |path: &str| {
+            notify::EventHandler::handle_event(
+                &mut on_event,
+                Ok(notify::Event::new(EventKind::Any).add_path(roots[0].join(path))),
+            );
+        };
+        for i in 0..MAX_BATCH_PATHS {
+            emit(&format!("{i}.css"));
+        }
+        for path in [".serv-upload-1.part", "hidden/page.html", ".dot/page.html"] {
+            emit(path);
+        }
+        drop(on_event);
+
+        raw_rx.run(&roots[0], &subscribers, &names, false, false);
+
+        let change = rx.try_recv().unwrap();
+        assert_eq!(change.path, format!("{}.css", MAX_BATCH_PATHS - 1));
+        assert_eq!(change.event, "css");
+    }
+
+    #[tokio::test]
+    async fn debounce_flushes_during_continuous_activity() {
+        let roots = [PathBuf::from("root")];
+        let (raw_tx, raw_rx) = mpsc::channel();
+        let subscribers = Subscribers::default();
+        let mut rx = subscribers.subscribe(ReadFilter::all());
+        let path = || pending_path(Path::new("root"), "site.css".to_owned());
+        raw_tx.send(path()).unwrap();
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let producer = std::thread::spawn(move || {
+            while stop_rx
+                .recv_timeout(Duration::from_millis(20))
+                .is_err_and(|e| e == mpsc::RecvTimeoutError::Timeout)
+            {
+                if raw_tx.send(path()).is_err() {
+                    break;
+                }
+            }
+        });
+        let worker = std::thread::spawn(move || {
+            debounce_loop(raw_rx, &roots[0], &subscribers, || false);
+        });
+
+        let result = tokio::time::timeout(Duration::from_millis(1500), rx.recv()).await;
+        drop(stop_tx);
+        producer.join().unwrap();
+        worker.join().unwrap();
+        let change = result.expect("flush while writes continue").unwrap();
+        assert_eq!(change.event, "css");
+    }
+
+    #[test]
+    fn css_detection_handles_multibyte_names() {
+        for name in ["été", "x/aé", "é.cs", ".css"] {
+            assert!(!is_css(name), "{name}");
+        }
+        assert!(is_css("a.CSS"));
+    }
 
     #[test]
     fn classify_batches() {

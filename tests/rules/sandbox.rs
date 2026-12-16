@@ -58,6 +58,18 @@ async fn a_drop_box_page_is_sandboxed_for_every_caller() {
 }
 
 #[tokio::test]
+async fn vtt_uses_the_subtitle_folders_sandbox_rule() {
+    let srv = standard(|_| {}).await;
+    for (dir, expected) in [("drop", Some("sandbox")), ("pub", None)] {
+        let path = format!("{dir}/clip.srt");
+        srv.write(&path, b"1\n00:00:01,000 --> 00:00:02,000\nhello\n");
+        let r = get_as(&srv, &format!("/__serv/vtt?path=/{path}"), Some(ALICE)).await;
+        assert_eq!(r.status(), 200);
+        assert_eq!(sandbox(&r), expected, "{path}");
+    }
+}
+
+#[tokio::test]
 async fn folders_where_no_one_is_limited_are_not_sandboxed() {
     let srv = tree().await;
     // `/` gives anyone `read` and alice `all`: nobody holds upload without holding everything.
@@ -339,6 +351,23 @@ async fn a_folder_where_a_limited_caller_holds_only_edit_is_sandboxed() {
     // Where nobody can edit or upload, nothing can be planted.
     let r = get_as(&srv, "/x.html", None).await;
     assert_eq!(sandbox(&r), None);
+}
+
+#[tokio::test]
+async fn a_folder_where_a_limited_caller_holds_rename_is_sandboxed() {
+    let srv = spawn_with(
+        &["inbox"],
+        vec![
+            rule("/", &[("alice", "read")]),
+            rule("/inbox", &[("alice", "read"), ("bob", "rename")]),
+        ],
+        |_| {},
+    )
+    .await;
+    srv.write("inbox/x.html", b"<p>hi</p>");
+    let r = get_as(&srv, "/inbox/x.html", Some(ALICE)).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(sandbox(&r), Some("sandbox"));
 }
 
 #[tokio::test]

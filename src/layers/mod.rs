@@ -1,6 +1,7 @@
-//! Middleware stack: compression, CORS, basic auth, path prefix, request log, robots.
+//! Middleware stack: compression, CORS, basic auth, path prefix, allowed hosts, request log, robots.
 //!
-//! Outermost first: request log, path prefix, basic auth, CORS, compression, then the router.
+//! Outermost first: request log, host allowlist, path prefix, basic auth, CORS, compression,
+//! then the router.
 //! The prefix is stripped before auth, so a request outside it gets its 404 without being
 //! asked for credentials, and everything inside it sees unprefixed paths.
 //!
@@ -21,7 +22,8 @@
 //! extensions (and in the response's). With no users defined it ignores `Authorization` and
 //! every caller is anonymous. With users defined, a request with a good login is that user
 //! and its `Authorization` header is removed before it goes inward, so serv's credentials
-//! never reach a `-P` proxy upstream. A request with a bad login is a 401, never anonymous.
+//! never reach a `-P` proxy upstream. A bad login is a 401 and counts toward a lockout. During a lockout,
+//! the gate returns 429 for requests with credentials before verifying them.
 //! A request with no login passes as anonymous only when some access rule grants `anyone`
 //! something, and each route then checks its own path; otherwise it is a 401. The one
 //! exception is `/__serv/health`, matched by exact path: it is answered without credentials
@@ -32,18 +34,20 @@
 //! (see [`crate::api::fs::raw_put_on`]): a write never gets CORS headers.
 //!
 //! With `--header`, one more layer, [`headers`], sits outside all of the above, so the 401 and
-//! the prefix layer's 404 and 301 carry the custom headers too. It isn't installed without them.
+//! the host layer's 403 and the prefix layer's 404 and 301 carry the custom headers too.
 
 pub mod headers;
 pub mod log;
+mod throttle;
 
 pub use log::{format_local, format_utc, log_line};
 
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use axum::Router;
 use axum::extract::Request;
-use axum::http::{HeaderMap, HeaderName, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, Method, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -56,6 +60,8 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use crate::access::{Caller, Users};
 use crate::api::authz::{self, Asker};
 use crate::state::AppState;
+
+use throttle::Throttle;
 
 /// Where the auth layer reports the signed-in [`Caller`] to the log layer outside it.
 ///
@@ -150,10 +156,12 @@ pub fn apply(router: Router, s: &AppState) -> Router {
     // `Authorization`: `-P` proxy setups send their own bearer tokens upstream. The health
     // check is answered without a login, for its exact path only. See [`gate`].
     let users = s.users.clone();
+    let throttle = Arc::new(Throttle::new());
     let access = s.access.clone();
     let webdav = config.webdav;
     router = router.layer(middleware::from_fn(move |mut req: Request, next: Next| {
         let users = users.clone();
+        let throttle = throttle.clone();
         let access = access.clone();
         async move {
             // WebDAV clients don't send credentials unasked, so under `/dav` an anonymous
@@ -165,7 +173,7 @@ pub fn apply(router: Router, s: &AppState) -> Router {
             {
                 return authz::unauthorized(true);
             }
-            let caller = match gate(&users, access.open_to_anyone(), &req) {
+            let caller = match gate(&users, &throttle, access.open_to_anyone(), &mut req).await {
                 Ok(caller) => caller,
                 Err(res) => return res,
             };
@@ -185,12 +193,94 @@ pub fn apply(router: Router, s: &AppState) -> Router {
 
     router = crate::prefix::mount(router, &config.path_prefix);
 
+    if let Some(entries) = &config.allowed_hosts {
+        let entries: Arc<[String]> = entries
+            .iter()
+            .map(|name| name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase())
+            .collect();
+        router = router.layer(middleware::from_fn(move |req: Request, next: Next| {
+            let entries = Arc::clone(&entries);
+            async move {
+                let allowed = request_host(req.headers(), req.uri())
+                    .and_then(host_name)
+                    .is_some_and(|host| literal_host_name(host) || listed_host(host, &entries));
+                if !allowed {
+                    return crate::api::error(
+                        StatusCode::FORBIDDEN,
+                        "host_not_allowed",
+                        "request host is not allowed",
+                    );
+                }
+                next.run(req).await
+            }
+        }));
+    }
+
     router = log::layer(router, &s.log);
 
-    // Outermost, so the auth layer's 401 and the prefix layer's 404 and 301 get the headers too.
+    // Outermost, so refusals and redirects from the layers above get the headers too.
     router = headers::layer(router, &s.headers);
 
     router
+}
+
+/// The `Host` header takes precedence over the URI authority (used by HTTP/2).
+pub(crate) fn request_host<'a>(headers: &'a HeaderMap, uri: &'a Uri) -> Option<&'a str> {
+    match headers.get(header::HOST) {
+        Some(host) => host.to_str().ok(),
+        None => uri.authority().map(|authority| authority.as_str()),
+    }
+}
+
+/// Drops the port, keeping IPv6 brackets so the literal check can tell the address family.
+fn host_name(host: &str) -> Option<&str> {
+    if host.starts_with('[') {
+        let close = host.find(']')?;
+        Some(&host[..=close])
+    } else {
+        Some(host.rsplit_once(':').map_or(host, |(name, _)| name))
+    }
+}
+
+/// Whether an anonymous write is using an IP literal, localhost or a subdomain of localhost.
+pub(crate) fn host_is_literal(headers: &HeaderMap, uri: &Uri) -> bool {
+    request_host(headers, uri)
+        .and_then(host_name)
+        .is_some_and(literal_host_name)
+}
+
+fn literal_host_name(name: &str) -> bool {
+    if let Some(v6) = name
+        .strip_prefix('[')
+        .and_then(|name| name.strip_suffix(']'))
+    {
+        return v6.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    name.parse::<std::net::Ipv4Addr>().is_ok()
+        || name == "localhost"
+        || name.ends_with(".localhost")
+}
+
+/// A hostname consists of nonempty ASCII labels with optional interior hyphens.
+pub(crate) fn valid_hostname(name: &str) -> bool {
+    name.split('.').all(|label| {
+        let bytes = label.as_bytes();
+        bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+            && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+            && bytes
+                .iter()
+                .all(|&b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+fn listed_host(host: &str, entries: &[String]) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+    valid_hostname(&host)
+        && entries.iter().any(|entry| match entry.strip_prefix('*') {
+            Some(suffix) => host.len() > suffix.len() && host.ends_with(suffix),
+            None => host == *entry,
+        })
 }
 
 /// Whether the CORS layer steps aside for a raw `PUT` or `PATCH` (a write on a file's own path),
@@ -281,10 +371,8 @@ pub fn compressible_type(content_type: &str) -> bool {
 ///
 /// The scheme is case-insensitive, the payload is standard base64, and the name and password
 /// split at the first `:`. Anything else, or no header, is `None`.
-fn sign_in(users: &Users, headers: &HeaderMap) -> Option<Caller> {
-    let raw = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())?;
+async fn sign_in(users: &Users, authorization: &header::HeaderValue) -> Option<Caller> {
+    let raw = authorization.to_str().ok()?;
     let (scheme, b64) = raw.trim().split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("basic") {
         return None;
@@ -293,7 +381,24 @@ fn sign_in(users: &Users, headers: &HeaderMap) -> Option<Caller> {
         .decode(b64.trim())
         .ok()?;
     let colon = decoded.iter().position(|&b| b == b':')?;
-    users.verify(&decoded[..colon], &decoded[colon + 1..])
+    users
+        .verify_async(&decoded[..colon], &decoded[colon + 1..])
+        .await
+}
+
+async fn authenticate(
+    users: &Users,
+    throttle: &Throttle,
+    key: throttle::ClientKey,
+    authorization: &header::HeaderValue,
+) -> Option<Caller> {
+    let caller = sign_in(users, authorization).await;
+    if caller.is_some() {
+        throttle.succeeded(&key);
+    } else {
+        throttle.failed(&key, Instant::now());
+    }
+    caller
 }
 
 /// Who may pass, by the gate table:
@@ -302,6 +407,7 @@ fn sign_in(users: &Users, headers: &HeaderMap) -> Option<Caller> {
 /// | --- | --- |
 /// | `/__serv/health` | Anonymous, whatever it carries. |
 /// | No user defined | Anonymous. `Authorization` is ignored. |
+/// | `Authorization` present and client locked out | 429 with `Retry-After`. |
 /// | `Authorization` valid | That user. |
 /// | `Authorization` present and not valid | 401 with the challenge. Never anonymous. |
 /// | No `Authorization`, and no rule grants `anyone` anything | 401. |
@@ -309,12 +415,47 @@ fn sign_in(users: &Users, headers: &HeaderMap) -> Option<Caller> {
 ///
 /// A 401 carries the challenge unless the request is the UI's own or a sub-resource's (see
 /// [`Asker`]), except for `GET /__serv?login`, which exists to start one.
-fn gate(users: &Users, open_to_anyone: bool, req: &Request) -> Result<Caller, Response> {
+async fn gate(
+    users: &Arc<Users>,
+    throttle: &Arc<Throttle>,
+    open_to_anyone: bool,
+    req: &mut Request,
+) -> Result<Caller, Response> {
     if users.is_empty() || req.uri().path() == crate::api::health::PATH {
         return Ok(Caller::Anonymous);
     }
-    if req.headers().contains_key(header::AUTHORIZATION) {
-        return sign_in(users, req.headers()).ok_or_else(|| refused(req));
+    if let Some(authorization) = req.headers().get(header::AUTHORIZATION) {
+        let key = Throttle::key_of(req);
+        let attempt = throttle.lock_client(&key).await;
+        if let Err(remaining) = throttle.check(&key, Instant::now()) {
+            let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
+            let mut res = crate::api::error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_attempts",
+                "Too many failed sign-ins. Try again after the lockout.",
+            );
+            res.headers_mut()
+                .insert(header::RETRY_AFTER, header::HeaderValue::from(seconds));
+            return Err(res);
+        }
+
+        let caller = if users.has_argon2() {
+            // Finish accounting for the attempt even if the client disconnects during Argon2id.
+            let users = users.clone();
+            let throttle = throttle.clone();
+            let authorization = authorization.clone();
+            tokio::spawn(async move {
+                let _attempt = attempt;
+                authenticate(&users, &throttle, key, &authorization).await
+            })
+            .await
+            .ok()
+            .flatten()
+        } else {
+            let _attempt = attempt;
+            authenticate(users, throttle, key, authorization).await
+        };
+        return caller.ok_or_else(|| refused(req));
     }
     if open_to_anyone {
         Ok(Caller::Anonymous)

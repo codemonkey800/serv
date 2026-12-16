@@ -1,13 +1,12 @@
-//! `POST /__serv/api/fs/move {path, dest}`: an entry goes into another folder. Needs `rename`,
-//! in the folder it leaves and in the one it goes into.
+//! `POST /__serv/api/fs/move {path, dest}`: moves an entry into another folder using
+//! the permissions in [`crate::write::mv::move_to`].
 
 use axum::extract::{Request, State};
 use axum::response::Response;
 use serde::Deserialize;
 
 use super::authz::Asker;
-use super::{blocking, ctx, guarded_json, write_error};
-use crate::access::Op;
+use super::{Door, blocking, ctx, guard_move, read_json, write_error};
 use crate::state::AppState;
 use crate::write;
 
@@ -19,7 +18,10 @@ struct MoveBody {
 
 pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
     let asker = Asker::of(&req);
-    let b: MoveBody = match guarded_json(&s, &asker, Op::Rename, req).await {
+    if let Err(r) = guard_move(&s, &asker, Door::Api, req.headers(), req.uri()) {
+        return r;
+    }
+    let b: MoveBody = match read_json(req).await {
         Ok(b) => b,
         Err(r) => return r,
     };

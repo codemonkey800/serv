@@ -64,6 +64,52 @@ fn set(names: &[&str]) -> BTreeSet<String> {
 
 const FORMATS: [&str; 3] = ["zip", "tar", "tar.gz"];
 
+#[cfg(unix)]
+#[tokio::test]
+async fn sanitized_archive_collisions_fail_the_download() {
+    let srv = standard(|_| {}).await;
+    srv.write("pub/files/a_b.txt", b"first");
+    srv.write(r"pub/files/a\b.txt", b"second");
+    srv.mkdir(r"pub/mixed/a\b");
+    srv.write("pub/mixed/a_b", b"file");
+
+    let mut completed = Vec::new();
+    for folder in ["/pub/files/", "/pub/mixed/"] {
+        for format in FORMATS {
+            let url = format!("/__serv/download?path={folder}&format={format}");
+            // A stream error can close the connection before headers reach the client.
+            if let Ok(res) = srv.client.get(srv.at(&url)).send().await {
+                assert_eq!(res.status(), 200, "{format} of {folder}");
+                if res.bytes().await.is_ok() {
+                    completed.push((folder, format));
+                }
+            }
+        }
+    }
+    assert!(
+        completed.is_empty(),
+        "colliding downloads completed: {completed:?}"
+    );
+
+    std::fs::remove_file(srv.path("pub/files/a_b.txt")).unwrap();
+    std::fs::remove_file(srv.path("pub/mixed/a_b")).unwrap();
+    srv.write("pub/mixed/a_b.txt", b"same name in another folder");
+    for format in FORMATS {
+        assert_eq!(
+            entries(&srv, "/pub/", format, None).await,
+            set(&[
+                "files",
+                "files/a_b.txt",
+                "mixed",
+                "mixed/a_b",
+                "mixed/a_b.txt",
+                "p.txt"
+            ]),
+            "{format}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn anonymous_gets_only_what_it_can_read() {
     let srv = standard(|_| {}).await;

@@ -222,6 +222,27 @@ async fn empty_query_is_400() {
 }
 
 #[tokio::test]
+async fn query_over_byte_limit_is_400() {
+    let s = spawn(|_| {}).await;
+    let response = s
+        .get(&format!("/__serv/api/search?q={}", "%C3%A9".repeat(150)))
+        .await;
+    assert_eq!(response.status(), 400);
+    let body: Value = response.json().await.expect("json");
+    assert_eq!(body["error"], "bad_request");
+}
+
+#[tokio::test]
+async fn query_over_atom_limit_is_400() {
+    let s = spawn(|_| {}).await;
+    let query = ["file"; 20].join("+");
+    let response = s.get(&format!("/__serv/api/search?q={query}")).await;
+    assert_eq!(response.status(), 400);
+    let body: Value = response.json().await.expect("json");
+    assert_eq!(body["error"], "bad_request");
+}
+
+#[tokio::test]
 async fn stale_index_rebuilds_and_picks_up_new_files() {
     let s = spawn(|c| c.search_stale_after = Duration::from_millis(500)).await;
     s.write("old.txt", b"");

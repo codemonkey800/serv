@@ -205,6 +205,27 @@ async fn a_missing_hidden_or_probe_path_is_404() {
 }
 
 #[tokio::test]
+async fn proppatch_caps_property_names() {
+    let srv = writable().await;
+    srv.write("a.txt", b"x");
+    for (count, status) in [
+        (10, StatusCode::MULTI_STATUS),
+        (1_000, StatusCode::BAD_REQUEST),
+    ] {
+        let names: String = (0..count).map(|i| format!("<p{i}/>")).collect();
+        let body = format!(
+            "<propertyupdate xmlns=\"DAV:\"><set><prop>{names}</prop></set></propertyupdate>"
+        );
+        let res = patch(&srv, "/dav/a.txt", &body).await;
+        assert_eq!(res.status(), status, "{count} property names");
+        if status == StatusCode::BAD_REQUEST {
+            let error: serde_json::Value = res.json().await.unwrap();
+            assert_eq!(error["message"], "too many property names (maximum 256)");
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_malformed_body_is_400() {
     let srv = writable().await;
     srv.write("a.txt", b"x");
@@ -220,10 +241,10 @@ async fn a_malformed_body_is_400() {
         let res = patch(&srv, "/dav/a.txt", body).await;
         assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{body}");
     }
-    // A bad body on a missing path is still a 400: the body is read first.
+    // The path lookup returns 404 before the malformed body is parsed.
     assert_eq!(
         patch(&srv, "/dav/missing", "").await.status(),
-        StatusCode::BAD_REQUEST
+        StatusCode::NOT_FOUND
     );
 }
 
@@ -279,6 +300,29 @@ async fn a_caller_with_no_write_op_in_that_folder_is_403() {
     let res = send(&srv, "bob", "PROPPATCH", "/dav/drop", WIN32, &[]).await;
     refused(res).await;
     refused(patch(&srv, "/dav/a.txt", WIN32).await).await;
+}
+
+#[tokio::test]
+async fn a_caller_without_write_is_refused_before_parsing_properties() {
+    let srv = with_rules().await;
+    srv.write("a.txt", b"x");
+    let res = send(&srv, "bob", "PROPPATCH", "/dav/a.txt", "not xml", &[]).await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert_eq!(error_code(res).await, "forbidden");
+}
+
+#[tokio::test]
+async fn a_lock_is_checked_before_parsing_properties() {
+    let srv = writable().await;
+    srv.write("a.txt", b"x");
+    let res = send(&srv, "alice", "LOCK", "/dav/a.txt", LOCKINFO, &[]).await;
+    assert_eq!(res.status(), StatusCode::OK);
+
+    for body in [WIN32, "not xml", ""] {
+        let res = patch(&srv, "/dav/a.txt", body).await;
+        assert_eq!(res.status(), StatusCode::LOCKED, "{body:?}");
+        assert_eq!(error_code(res).await, "locked");
+    }
 }
 
 #[tokio::test]

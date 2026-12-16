@@ -29,6 +29,7 @@ jobs:
     outputs:
       test-os: ${{ steps.plan.outputs.test-os }}
       lint: ${{ steps.plan.outputs.lint }}
+      deny: ${{ steps.plan.outputs.deny }}
       web: ${{ steps.plan.outputs.web }}
       crate: ${{ steps.plan.outputs.crate }}
       docker: ${{ steps.plan.outputs.docker }}
@@ -50,6 +51,10 @@ jobs:
               - 'build.rs'
               - 'Cargo.toml'
               - 'Cargo.lock'
+            deny:
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'deny.toml'
             web:
               - 'web/**'
             # tests/release_workflow.rs reads release.yml, the workflows it calls and
@@ -75,6 +80,7 @@ jobs:
         env:
           CI_CHANGED: ${{ steps.filter.outputs.ci }}
           RUST: ${{ steps.filter.outputs.rust }}
+          DENY: ${{ steps.filter.outputs.deny }}
           WEB: ${{ steps.filter.outputs.web }}
           WORKFLOWS: ${{ steps.filter.outputs.workflows }}
           CRATE: ${{ steps.filter.outputs.crate }}
@@ -96,6 +102,7 @@ jobs:
           echo "test-os=$os" >> "$GITHUB_OUTPUT"
 
           flag lint "$CI_CHANGED" "$RUST"
+          flag deny "$CI_CHANGED" "$DENY"
           flag web "$CI_CHANGED" "$WEB"
           flag crate "$CI_CHANGED" "$RUST" "$WEB" "$CRATE"
           flag docker "$CI_CHANGED" "$DOCKER"
@@ -159,6 +166,19 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --check
       - run: SERV_SKIP_WEB_BUILD=1 cargo clippy --locked --all-targets -- -D warnings
+
+  deny:
+    needs: changes
+    if: needs.changes.outputs.deny == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd # v2.1.3
+        with:
+          arguments: --locked --all-features
+          rust-version: stable
 
   web:
     needs: changes
@@ -239,7 +259,7 @@ jobs:
   # One check that is green when every job passed or was skipped by the path filters. Make this
   # the required check if main gets branch protection; a skipped job never reports on its own.
   ci-ok:
-    needs: [changes, test, lint, web, crate, docker]
+    needs: [changes, test, lint, deny, web, crate, docker]
     if: always()
     runs-on: ubuntu-latest
     steps:

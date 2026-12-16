@@ -17,6 +17,8 @@ use std::{
 };
 
 #[cfg(unix)]
+use crate::server::ConnLimits;
+#[cfg(unix)]
 use axum::Router;
 use serde::{
     Deserialize, Deserializer,
@@ -24,7 +26,11 @@ use serde::{
 };
 #[cfg(unix)]
 use socket2::{Domain, SockAddr, Socket, Type};
+#[cfg(unix)]
+use std::sync::Arc;
 use tokio::net::TcpListener;
+#[cfg(unix)]
+use tokio::sync::Semaphore;
 
 /// One address to listen on: an IP address, or the path of a Unix socket.
 ///
@@ -308,6 +314,23 @@ impl UnixSocket {
         app: Router,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> anyhow::Result<()> {
+        let limits = ConnLimits::default();
+        self.serve_with_limits(
+            app,
+            limits,
+            Arc::new(Semaphore::new(limits.max_connections)),
+            shutdown,
+        )
+        .await
+    }
+
+    pub(crate) async fn serve_with_limits(
+        self,
+        app: Router,
+        limits: ConnLimits,
+        slots: Arc<Semaphore>,
+        shutdown: impl Future<Output = ()> + Send,
+    ) -> anyhow::Result<()> {
         // The guard lives until the end of the function, so the file is removed afterwards.
         let UnixSocket {
             listener,
@@ -315,9 +338,16 @@ impl UnixSocket {
             ..
         } = self;
         let _guard = guard;
-        axum::serve(listener, app.into_make_service())
-            .with_graceful_shutdown(shutdown)
-            .await?;
+        crate::server::serve_limited(
+            listener,
+            app,
+            |_| None,
+            axum_server::accept::DefaultAcceptor::new(),
+            limits,
+            slots,
+            shutdown,
+        )
+        .await;
         Ok(())
     }
 }

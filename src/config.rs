@@ -17,6 +17,7 @@ use crate::layers::log::LogFormat;
 use crate::names::{Excluded, NameFilter, Pattern};
 use crate::prefix::PathPrefix;
 use crate::safe_path::{Root, rule_folder};
+use crate::server::ConnLimits;
 use crate::sort::Sort;
 use crate::write::UploadMode;
 
@@ -52,6 +53,8 @@ pub struct Config {
     /// `None` walks 8080..=8100 for a free port. `Some(0)` is ephemeral.
     pub port: Option<u16>,
     pub address: Vec<BindAddr>,
+    /// Transport limits shared by all listeners.
+    pub conn_limits: ConnLimits,
     /// No address was given, so `address` is the default list. Only then is a failing
     /// IPv6 listener skipped instead of fatal.
     pub address_is_default: bool,
@@ -70,6 +73,8 @@ pub struct Config {
     pub silent: bool,
     /// `--cors`: `None` = off, `Some(extra allowed headers)` = on.
     pub cors: Option<Vec<String>>,
+    /// `--allowed-hosts`: `None` = off, `Some` adds these names to the built-in hosts.
+    pub allowed_hosts: Option<Vec<String>>,
     /// Raw `--header NAME: VALUE` values, in order. Use [`Config::headers`].
     pub header: Vec<String>,
     /// `-o`: path to open in the browser after start.
@@ -264,6 +269,7 @@ impl Config {
             port: cli.port,
             address,
             address_is_default,
+            conn_limits: ConnLimits::default(),
             show_dir: cli.show_dir,
             index: cli.index,
             gzip: cli.gzip,
@@ -272,6 +278,7 @@ impl Config {
             ext,
             silent: cli.silent,
             cors,
+            allowed_hosts: cli.allowed_hosts,
             header: cli.header,
             open: optional_value(cli.open, "/"),
             cache: cli.cache,
@@ -335,6 +342,7 @@ impl Config {
             port: Some(0),
             address: vec![Ipv4Addr::LOCALHOST.into()],
             address_is_default: false,
+            conn_limits: ConnLimits::default(),
             show_dir: true,
             index: true,
             gzip: false,
@@ -343,6 +351,7 @@ impl Config {
             ext: "html".into(),
             silent: true,
             cors: None,
+            allowed_hosts: None,
             header: Vec::new(),
             open: None,
             cache: None,
@@ -425,6 +434,16 @@ impl Config {
         } else {
             bail!("{} is not a folder or a regular file", self.root.display());
         }
+        for entry in self.allowed_hosts.iter().flatten() {
+            let name = entry.strip_prefix("*.").unwrap_or(entry);
+            let name = name.strip_suffix('.').unwrap_or(name);
+            if !crate::layers::valid_hostname(name) {
+                bail!(
+                    "{} entry {entry:?} must be a hostname with an optional '*.' prefix",
+                    self.named("allowed_hosts", "--allowed-hosts")
+                );
+            }
+        }
         self.check_config_file_is_not_served()?;
         self.check_auth_file_is_not_served()?;
         let username = self.named("username", "--username");
@@ -467,6 +486,7 @@ impl Config {
                     );
                 }
             }
+            self.check_tls_key_is_not_served()?;
             if let Some(socket) = self.address.iter().find(|a| matches!(a, BindAddr::Unix(_))) {
                 bail!(
                     "--tls can't be used with {socket}; drop --tls and let the proxy terminate \
@@ -665,6 +685,37 @@ impl Config {
             served_as.display(),
             root_abs.display()
         );
+    }
+
+    /// Refuses a TLS private key that would be served, including in single-file mode.
+    fn check_tls_key_is_not_served(&self) -> Result<()> {
+        let flag = self.named("key", "-K/--key (or SERV_KEY)");
+        let location = match self.served_path(&self.key) {
+            Some((root, key)) if root != key => {
+                format!(
+                    "{} is inside the served folder {}",
+                    key.display(),
+                    root.display()
+                )
+            }
+            Some((_, key)) => format!("{} is the served file", key.display()),
+            #[cfg(any(unix, windows))]
+            None if self.root.is_file() => {
+                let same_file = same_file_identity(&self.root, &self.key).with_context(|| {
+                    format!(
+                        "could not compare {flag} {} with the served file {}",
+                        self.key.display(),
+                        self.root.display()
+                    )
+                })?;
+                if !same_file {
+                    return Ok(());
+                }
+                format!("{} is the served file", self.key.display())
+            }
+            None => return Ok(()),
+        };
+        bail!("{flag} {location}. Use a TLS private key outside the served path");
     }
 
     /// The warning for an auth file that group or others can access (Unix only), or `None`.
@@ -1121,6 +1172,63 @@ impl Config {
     pub fn scheme(&self) -> &'static str {
         if self.tls { "https" } else { "http" }
     }
+}
+
+/// Compares filesystem identities so distinct hard links still count as the same file.
+#[cfg(unix)]
+fn same_file_identity(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+
+    let a = a.metadata()?;
+    let b = b.metadata()?;
+    Ok(a.dev() == b.dev() && a.ino() == b.ino())
+}
+
+#[cfg(windows)]
+fn same_file_identity(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::fs::File;
+    use std::io;
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+
+    const FILE_ID_INFO_CLASS: i32 = 18;
+
+    #[repr(C)]
+    #[derive(Default, PartialEq)]
+    struct FileIdInfo {
+        volume: u64,
+        id: [u8; 16],
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandleEx(
+            file: RawHandle,
+            class: i32,
+            info: *mut FileIdInfo,
+            size: u32,
+        ) -> i32;
+    }
+
+    fn file_id(file: &File) -> io::Result<FileIdInfo> {
+        let mut info = FileIdInfo::default();
+        // SAFETY: the file owns the live handle, and info is a writable FILE_ID_INFO buffer.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FILE_ID_INFO_CLASS,
+                &mut info,
+                std::mem::size_of::<FileIdInfo>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info)
+    }
+
+    let a = File::open(a)?;
+    let b = File::open(b)?;
+    Ok(file_id(&a)? == file_id(&b)?)
 }
 
 /// Where a log file is, canonical: the file itself when it exists, else its canonical parent

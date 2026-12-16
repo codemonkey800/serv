@@ -6,7 +6,7 @@ pub mod plain;
 pub mod range;
 
 use std::fs::Metadata;
-use std::io::SeekFrom;
+use std::io::{self, SeekFrom};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -125,6 +125,13 @@ pub fn asks_upload_state(query: Option<&str>) -> bool {
 }
 
 pub async fn handle(State(s): State<AppState>, req: Request) -> Response {
+    if s.config.proxy.is_some() && req.uri() == "*" {
+        return crate::api::error(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "proxy requires a path",
+        );
+    }
     let method = req.method().clone();
     let asker = Asker::of(&req);
     let raw_put = crate::api::fs::raw_put_on(&s);
@@ -303,7 +310,25 @@ struct Variant {
     encoding: Option<&'static str>,
 }
 
+/// Local files may be read as scripts but may not be installed as service workers.
+pub(crate) fn refuse_service_worker(headers: &HeaderMap) -> Option<Response> {
+    headers
+        .get_all("service-worker")
+        .iter()
+        .any(|value| value == "script")
+        .then(|| {
+            crate::api::error(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "service worker scripts are not allowed",
+            )
+        })
+}
+
 async fn serve_file(s: &AppState, ctx: &Ctx, file: Resolved) -> Response {
+    if let Some(refused) = refuse_service_worker(&ctx.headers) {
+        return refused;
+    }
     let name = file.rel.rsplit('/').next().unwrap_or_default().to_string();
     let content_type = content_type_for(s, &name).await;
 
@@ -321,7 +346,7 @@ async fn serve_file(s: &AppState, ctx: &Ctx, file: Resolved) -> Response {
     }
 
     let is_html = mime::essence(&content_type) == "text/html";
-    let inject = !ctx.raw && s.config.live_reload && is_html;
+    let inject = !ctx.raw && s.config.live_reload && is_html && file.meta.len() <= WHOLE_FILE_LIMIT;
     let has_range = ctx.headers.contains_key(header::RANGE);
     // `report.pdf.gz` is another file in the folder, so it is never a sibling of the one served.
     let precompress = !ctx.raw && s.root.file.is_none() && (s.config.brotli || s.config.gzip);
@@ -364,9 +389,15 @@ async fn serve_file(s: &AppState, ctx: &Ctx, file: Resolved) -> Response {
         header::ACCEPT_RANGES,
         HeaderValue::from_static(if inject { "none" } else { "bytes" }),
     );
-    if precompress {
-        headers.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
-    }
+    // A cached file must not satisfy a later service worker script fetch.
+    headers.insert(
+        header::VARY,
+        HeaderValue::from_static(if precompress {
+            "accept-encoding, service-worker"
+        } else {
+            "service-worker"
+        }),
+    );
     if let Some(enc) = variant.encoding {
         headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static(enc));
     }
@@ -390,7 +421,13 @@ async fn serve_file(s: &AppState, ctx: &Ctx, file: Resolved) -> Response {
     }
 
     if inject {
-        return serve_injected(s, ctx, &variant, headers).await;
+        match read_whole_file(&file).await {
+            Ok(Some(html)) => return serve_injected(s, ctx, html, headers),
+            Ok(None) => {
+                headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            }
+            Err(_) => return crate::api::path_error(PathError::NotFound),
+        }
     }
 
     let len = variant.meta.len();
@@ -488,17 +525,26 @@ async fn hash_response(s: &AppState, ctx: &Ctx, file: &Resolved) -> Response {
     respond(StatusCode::OK, headers, Body::from(digest))
 }
 
-/// HTML with live reload: read it whole, inject, serve without Range support.
-async fn serve_injected(
-    s: &AppState,
-    ctx: &Ctx,
-    variant: &Variant,
-    mut headers: HeaderMap,
-) -> Response {
-    let html = match tokio::fs::read(&variant.path).await {
-        Ok(b) => Bytes::from(b),
-        Err(_) => return crate::api::path_error(PathError::NotFound),
-    };
+/// Maximum file size buffered for fallback pages or live reload injection.
+const WHOLE_FILE_LIMIT: u64 = 4 * 1024 * 1024;
+
+/// Reads a resolved file up to the limit. `None` means the file is oversized.
+pub(crate) async fn read_whole_file(file: &Resolved) -> io::Result<Option<Bytes>> {
+    if file.meta.len() > WHOLE_FILE_LIMIT {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    // Check the bytes read as well in case the file grew since resolution.
+    tokio::fs::File::open(&file.fs_path)
+        .await?
+        .take(WHOLE_FILE_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    Ok((bytes.len() as u64 <= WHOLE_FILE_LIMIT).then(|| Bytes::from(bytes)))
+}
+
+/// HTML with live reload is served without Range support.
+fn serve_injected(s: &AppState, ctx: &Ctx, html: Bytes, mut headers: HeaderMap) -> Response {
     let html = crate::livereload::maybe_inject(s, html.clone()).unwrap_or(html);
     set(
         &mut headers,
@@ -545,11 +591,21 @@ pub fn etag(len: u64, mtime: SystemTime) -> String {
     format!("\"{len:x}-{nanos:x}\"")
 }
 
-/// `private` keeps a shared cache from handing a signed-in response to someone else.
-fn cache_control(cache: Option<i64>, signed_in: bool) -> String {
+/// Applies the file cache directives to subtitle and ZIP entry responses.
+pub(crate) fn set_media_cache_control(s: &AppState, headers: &mut HeaderMap) {
+    let private = !s.config.file_access.is_empty() || !s.users.is_empty();
+    set(
+        headers,
+        header::CACHE_CONTROL,
+        &cache_control(s.config.cache, private),
+    );
+}
+
+/// `private` keeps a shared cache from handing a restricted response to someone else.
+fn cache_control(cache: Option<i64>, private: bool) -> String {
     match cache {
         None => "no-cache".into(),
-        Some(n) if n >= 0 && signed_in => format!("private, max-age={n}"),
+        Some(n) if n >= 0 && private => format!("private, max-age={n}"),
         Some(n) if n >= 0 => format!("max-age={n}"),
         Some(_) => "no-store".into(),
     }
@@ -632,6 +688,7 @@ fn content_disposition(disposition: &str, name: &str) -> String {
 /// lookup behind both [`pick_sibling`] and [`sibling_etags`].
 fn sibling_file(
     root: &Root,
+    names: &crate::names::NameFilter,
     access: &Access,
     caller: &Caller,
     follow: bool,
@@ -643,7 +700,7 @@ fn sibling_file(
     p.push(ext);
     let canon = std::fs::canonicalize(PathBuf::from(p)).ok()?;
     match root.rel_of(&canon) {
-        Some(real) if !access.can(caller, real, Op::Read) => return None,
+        Some(real) if names.hides_real(real) || !access.can(caller, real, Op::Read) => return None,
         Some(_) => {}
         None if !follow => return None,
         None => {}
@@ -657,6 +714,7 @@ fn sibling_file(
 /// these next to the file's own tag, because `GET` sends a sibling's tag when it serves one.
 pub fn sibling_etags(
     root: &Root,
+    names: &crate::names::NameFilter,
     access: &Access,
     caller: &Caller,
     follow: bool,
@@ -664,7 +722,7 @@ pub fn sibling_etags(
     exts: &[&str],
 ) -> Vec<String> {
     exts.iter()
-        .filter_map(|ext| sibling_file(root, access, caller, follow, base, ext))
+        .filter_map(|ext| sibling_file(root, names, access, caller, follow, base, ext))
         .map(|(_, meta)| etag(meta.len(), meta.modified().unwrap_or(UNIX_EPOCH)))
         .collect()
 }
@@ -693,13 +751,14 @@ async fn pick_sibling(
         return None;
     }
     let base = file.fs_path.clone();
+    let names = s.names.clone();
     let root = s.root.clone();
     let access = s.access.clone();
     let caller = caller.clone();
     let follow = s.config.follow_external_symlinks;
     tokio::task::spawn_blocking(move || {
         wanted.into_iter().find_map(|(enc, ext)| {
-            let (path, meta) = sibling_file(&root, &access, &caller, follow, &base, ext)?;
+            let (path, meta) = sibling_file(&root, &names, &access, &caller, follow, &base, ext)?;
             Some(Variant {
                 path,
                 meta,
@@ -913,7 +972,7 @@ mod tests {
         let res = raw(&s, false, &hdrs, "/a.txt").await;
         assert_eq!(res.status(), StatusCode::OK);
         assert!(!res.headers().contains_key(header::CONTENT_ENCODING));
-        assert!(!res.headers().contains_key(header::VARY));
+        assert_eq!(res.headers()[header::VARY], "service-worker");
         assert_eq!(body(res).await.as_ref(), b"plain text");
     }
 

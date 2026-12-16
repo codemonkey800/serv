@@ -197,8 +197,14 @@ pub fn resolve(root: &Root, url_path: &str, opts: &ResolveOpts) -> Result<Resolv
     }
     let (segs, trailing_slash) = segments(url_path, &opts.names)?;
     let joined = join_all(&root.canon, &segs);
+    if opts.names.hides_path(&root.canon, &joined) {
+        return Err(PathError::NotFound);
+    }
     // Missing paths, symlink loops and non-folder intermediates all read as not found.
     let canon = fs::canonicalize(&joined).map_err(|_| PathError::NotFound)?;
+    if opts.names.hides_path(&root.canon, &canon) {
+        return Err(PathError::NotFound);
+    }
     if !canon.starts_with(&root.canon) && !opts.follow_external_symlinks {
         return Err(PathError::Forbidden);
     }
@@ -235,7 +241,11 @@ pub fn asked_file(url_path: &str) -> Result<String, PathError> {
 /// empty path), with no disk access. This is the folder as asked, before any link is followed.
 pub fn asked(url_path: &str, names: &NameFilter) -> Result<PathBuf, PathError> {
     let (segs, _) = segments(url_path, names)?;
-    Ok(segs.iter().collect())
+    let rel: PathBuf = segs.iter().collect();
+    if names.hides_real(&rel) {
+        return Err(PathError::NotFound);
+    }
+    Ok(rel)
 }
 
 /// Checks every `/`-separated name of an upload's `name` (already decoded), with no disk access.
@@ -255,7 +265,7 @@ pub fn validate_rel_name(rel_name: &str) -> Result<(), PathError> {
 pub fn real_of_new(root: &Root, target: &Path) -> Result<PathBuf, PathError> {
     let mut missing = Vec::new();
     let mut cur = target;
-    let canon = loop {
+    let mut canon = loop {
         match fs::canonicalize(cur) {
             Ok(c) => break c,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -263,7 +273,7 @@ pub fn real_of_new(root: &Root, target: &Path) -> Result<PathBuf, PathError> {
                 if fs::symlink_metadata(cur).is_ok() {
                     return Err(PathError::Forbidden);
                 }
-                match (cur.file_name(), cur.parent()) {
+                match (cur.components().next_back(), cur.parent()) {
                     (Some(name), Some(parent)) => {
                         missing.push(name);
                         cur = parent;
@@ -274,12 +284,41 @@ pub fn real_of_new(root: &Root, target: &Path) -> Result<PathBuf, PathError> {
             Err(_) => return Err(PathError::Forbidden),
         }
     };
-    let mut real = root
-        .rel_of(&canon)
-        .ok_or(PathError::Forbidden)?
-        .to_path_buf();
-    real.extend(missing.iter().rev());
-    Ok(real)
+    for component in missing.into_iter().rev() {
+        match component {
+            std::path::Component::ParentDir => {
+                canon.pop();
+            }
+            std::path::Component::Normal(name) => canon.push(name),
+            _ => return Err(PathError::Forbidden),
+        }
+    }
+    root.rel_of(&canon)
+        .map(Path::to_path_buf)
+        .ok_or(PathError::Forbidden)
+}
+
+/// Whether a request URL names the cache, including through an alias. Used when a
+/// missing file would otherwise be handed off to a fallback.
+pub(crate) fn cache_request(root: &Root, names: &NameFilter, url_path: &str) -> bool {
+    names.has_hidden_cache()
+        && asked(url_path, &NameFilter::default())
+            .is_ok_and(|rel| check_cache_target(root, names, &root.canon.join(rel)).is_err())
+}
+
+/// Refuses a write target in the reserved cache, including aliases and missing paths.
+pub(crate) fn check_cache_target(
+    root: &Root,
+    names: &NameFilter,
+    target: &Path,
+) -> Result<(), PathError> {
+    if names.has_hidden_cache()
+        && (names.hides_path(&root.canon, target)
+            || real_of_new(root, target).is_ok_and(|real| names.hides_real(&real)))
+    {
+        return Err(PathError::NotFound);
+    }
+    Ok(())
 }
 
 /// Resolves a request against a root that is one file: only `/` and `/<name>` exist.

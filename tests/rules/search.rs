@@ -220,6 +220,26 @@ async fn a_missing_scope_below_a_link_into_a_closed_folder_is_not_a_404() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn a_file_scope_below_a_link_into_a_closed_folder_matches_a_missing_scope() {
+    let srv = standard(|_| {}).await;
+    symlink("../private", srv.path("pub/dlink")).unwrap();
+    for who in [None, Some(BOB)] {
+        let missing = search(&srv, "q=txt&path=/pub/dlink/nope.txt", who).await;
+        let file = search(&srv, "q=txt&path=/pub/dlink/s.txt", who).await;
+        assert_eq!(missing["results"], serde_json::json!([]));
+        assert_eq!(file, missing);
+    }
+    let response = get_as(
+        &srv,
+        "/__serv/api/search?q=txt&path=/pub/dlink/s.txt",
+        Some(ALICE),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn the_size_of_a_folder_outside_the_root_counts_its_subfolders() {
     let outside = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(outside.path().join("dir/sub")).unwrap();

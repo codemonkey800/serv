@@ -4,7 +4,7 @@ import anchor from 'markdown-it-anchor';
 import footnote from 'markdown-it-footnote';
 import taskLists from 'markdown-it-task-lists';
 import { encodePath, zipEntryUrl } from '../../api/client';
-import { stripPrefix } from '../../app/prefix';
+import { isServUrl, stripPrefix } from '../../app/prefix';
 import { browseUrl, rawUrl, viewUrl } from '../../app/router';
 import { langFor } from '../../lib/highlight';
 
@@ -51,6 +51,18 @@ function createParser(): Parser {
       space: false,
     }),
   });
+  // Keep Markdown table alignment without retaining inline styles from the document.
+  for (const rule of ['th_open', 'td_open']) {
+    md.renderer.rules[rule] = (tokens, idx, options, _env, renderer) => {
+      const token = tokens[idx];
+      const alignment = String(token.attrGet('style') ?? '').match(/^text-align:(left|center|right)$/)?.[1];
+      if (alignment) {
+        token.attrs!.splice(token.attrIndex('style'), 1);
+        token.attrJoin('class', `md-align-${alignment}`);
+      }
+      return renderer.renderToken(tokens, idx, options);
+    };
+  }
   // Every block records the source line it starts on (1-based), so the viewer can tell the editor
   // which line is at the top. Inline tokens, closing tokens and raw HTML blocks have no element of their own.
   md.core.ruler.push('src_line', (state) => {
@@ -97,6 +109,7 @@ export function sanitize(html: string): DocumentFragment {
     RETURN_DOM_FRAGMENT: true,
     SANITIZE_NAMED_PROPS: true,
     FORBID_TAGS: ['script', 'iframe', 'frame', 'frameset', 'object', 'embed', 'base', 'meta', 'link', 'style', 'form'],
+    FORBID_ATTR: ['style', 'popover', 'popovertarget', 'popovertargetaction', 'data-internal', 'data-external', 'data-hash'],
     ADD_ATTR: ['target'],
   });
 }
@@ -166,19 +179,68 @@ function isExternal(href: string): boolean {
   return /^https?:\/\//i.test(href) || href.startsWith('//');
 }
 
+function isServMediaUrl(ref: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(ref, document.baseURI);
+  } catch {
+    return false;
+  }
+  return url.origin === location.origin && isServUrl(url.pathname.split('/').map(decodeSegment).join('/'));
+}
+
+function rewriteSrcset(value: string, base: DocBase): string {
+  // Read the whole URL token, including internal commas. A trailing comma followed by whitespace
+  // separates a bare URL, and a comma after a descriptor also separates candidates.
+  const urlToken = /[\t\n\f\r ]*([^\t\n\f\r ]+)/y;
+  const descriptorAndSeparator = /([\t\n\f\r ]+(?:0*[1-9]\d*w|(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?x))?[\t\n\f\r ]*(,|$)/y;
+  const kept: string[] = [];
+  while (true) {
+    const token = urlToken.exec(value);
+    if (!token) return '';
+    const bareSeparator = token[1].endsWith(',');
+    const ref = bareSeparator ? token[1].slice(0, -1) : token[1];
+    if (!ref || ref.startsWith(',') || ref.endsWith(',')) return '';
+    try {
+      new URL(ref, document.baseURI);
+    } catch {
+      return '';
+    }
+
+    descriptorAndSeparator.lastIndex = urlToken.lastIndex;
+    const tail = bareSeparator ? null : descriptorAndSeparator.exec(value);
+    if (!bareSeparator && !tail) return '';
+
+    const u = rawRef(ref, base);
+    if (!(isServMediaUrl(ref) || (base.archive == null && u && isServMediaUrl(u)))) {
+      // A rewritten query can end in a comma after rawRef drops its fragment.
+      const url = u?.replace(/,$/, '%2C') ?? ref;
+      kept.push(url + (tail?.[1] ?? ''));
+    }
+
+    if (!bareSeparator && !tail?.[2]) return kept.join(', ');
+    if (tail) urlToken.lastIndex = descriptorAndSeparator.lastIndex;
+  }
+}
+
 /** Rewrites links and media in the sanitized fragment for this document's folder. */
 export function rewrite(frag: DocumentFragment, base: DocBase): void {
-  for (const el of frag.querySelectorAll<HTMLElement>('img[src], video[src], audio[src], source[src], video[poster]')) {
+  for (const el of frag.querySelectorAll<HTMLElement>('img[src], video[src], audio[src], source[src], video[poster], img[srcset], source[srcset]')) {
     for (const attr of ['src', 'poster']) {
       const v = el.getAttribute(attr);
       if (v == null) continue;
-      // Not a document's to fetch: `/__serv/` routes (downloads, size walks) cost real work.
-      if (base.archive == null && resolveRef(v, base)?.path.startsWith('/__serv/')) {
+      const u = rawRef(v, base);
+      // Check both the source URL and the resolved file URL. Archive-relative files use a viewer-generated ZIP URL.
+      if (isServMediaUrl(v) || (base.archive == null && u && isServMediaUrl(u))) {
         el.removeAttribute(attr);
         continue;
       }
-      const u = rawRef(v, base);
       if (u) el.setAttribute(attr, u);
+    }
+    if (el.matches('img[srcset], source[srcset]')) {
+      const srcset = rewriteSrcset(el.getAttribute('srcset')!, base);
+      if (srcset) el.setAttribute('srcset', srcset);
+      else el.removeAttribute('srcset');
     }
   }
   for (const a of frag.querySelectorAll<HTMLAnchorElement>('a[href]')) {

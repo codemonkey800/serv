@@ -169,7 +169,7 @@ pub fn destination(s: &AppState, headers: &HeaderMap) -> Result<String, Response
 /// this server's `/dav`, else `None`.
 fn local_rest(s: &AppState, headers: &HeaderMap, target: &str) -> Option<String> {
     let path = match target.split_once("://") {
-        Some((scheme, tail)) => {
+        Some((scheme, tail)) if !target.starts_with('/') => {
             let (authority, path) = match tail.find('/') {
                 Some(i) => tail.split_at(i),
                 None => (tail, ""),
@@ -181,7 +181,7 @@ fn local_rest(s: &AppState, headers: &HeaderMap, target: &str) -> Option<String>
             }
             path
         }
-        None => target,
+        _ => target,
     };
     let path = path.split(['?', '#']).next().unwrap_or(path);
     let inside = match s.config.path_prefix.strip(path) {
@@ -234,7 +234,7 @@ pub fn lock_key(rest: &str) -> Result<PathBuf, Response> {
 /// while the mount is on), or the new `name` is one of serv's upload temp files
 /// (`.serv-upload-*.part`). The segment is compared decoded, as the file server resolves it.
 /// A creating verb (`PUT`, `MKCOL`, `LOCK` on a missing path, a `MOVE` or `COPY` destination)
-/// calls this before [`lock_gate`], whose path check would answer a 404 for a `.part` name.
+/// calls this before resolving the path, so the reserved name gets a 403.
 pub fn refuse_reserved(rest: &str, name: &str) -> Result<(), Response> {
     let key = lock_key(rest).unwrap_or_default();
     let first = key.components().next().map(|c| c.as_os_str());
@@ -250,7 +250,7 @@ pub fn refuse_reserved(rest: &str, name: &str) -> Result<(), Response> {
 
 /// Whether `caller` holds a write operation at the path `key` or in the folder holding it
 /// (D29: `ops(P) ∪ ops(parent(P))`), each as asked and, when known, at its real location.
-/// What `OPTIONS` advertises for `LOCK`, `UNLOCK` and `PROPPATCH`, and what they check.
+/// The rule used by `PROPPATCH` and by the lock verbs for files.
 pub fn may_write_at(
     s: &AppState,
     caller: &Caller,
@@ -265,19 +265,17 @@ pub fn may_write_at(
     own.union(parent).any_write()
 }
 
-/// Whether `caller` may take a lock at `key`. A lock on a file, or one on a folder that doesn't
-/// reach below it (`Depth: 0`), is allowed like any write there: [`may_write_at`]. A deep lock
-/// on a folder blocks every write inside it, so it needs a write operation in the folder itself
-/// (as asked and, when known, for real), not just in the folder above it.
+/// A folder lock controls membership at either depth, so it needs a write operation in the
+/// folder itself, both as asked and at its real location when known. Files use [`may_write_at`].
 pub fn may_lock_at(
     s: &AppState,
     caller: &Caller,
     key: &Path,
     real: Option<&Path>,
     real_parent: Option<&Path>,
-    deep_folder: bool,
+    is_dir: bool,
 ) -> bool {
-    if deep_folder {
+    if is_dir {
         s.access.ops_at(caller, key, real).any_write()
     } else {
         may_write_at(s, caller, key, real, real_parent)
@@ -291,6 +289,24 @@ pub fn locked() -> Response {
         "locked",
         "the resource is locked, and the request holds no matching lock token",
     )
+}
+
+/// Parses the optional `If` header without consulting paths or locks.
+pub(super) fn parse_if_header(headers: &HeaderMap) -> Result<Option<ifheader::IfHeader>, Response> {
+    let mut lines = headers.get_all("if").iter();
+    let Some(first) = lines.next() else {
+        return Ok(None);
+    };
+    let bad = || json_error(StatusCode::BAD_REQUEST, "bad_request", "invalid If header");
+    if lines.next().is_some() {
+        return Err(bad());
+    }
+    first
+        .to_str()
+        .ok()
+        .and_then(|v| ifheader::parse(v).ok())
+        .map(Some)
+        .ok_or_else(bad)
 }
 
 /// The lock check every write verb runs after its guards (D24, D25). `request_rest` is the
@@ -309,18 +325,21 @@ pub async fn lock_gate(
     request_rest: &str,
     touches: &[(Touch, &str)],
 ) -> Result<Vec<String>, Response> {
+    let parsed = parse_if_header(headers)?;
+    lock_gate_with_parsed_if(s, asker, headers, request_rest, touches, parsed).await
+}
+
+/// Evaluates the conditions and checks the locks after the caller's path checks.
+pub(super) async fn lock_gate_with_parsed_if(
+    s: &AppState,
+    asker: &Asker,
+    headers: &HeaderMap,
+    request_rest: &str,
+    touches: &[(Touch, &str)],
+    parsed: Option<ifheader::IfHeader>,
+) -> Result<Vec<String>, Response> {
     let mut tokens = Vec::new();
-    let mut lines = headers.get_all("if").iter();
-    if let Some(first) = lines.next() {
-        let bad = || json_error(StatusCode::BAD_REQUEST, "bad_request", "invalid If header");
-        if lines.next().is_some() {
-            return Err(bad());
-        }
-        let parsed = first
-            .to_str()
-            .ok()
-            .and_then(|v| ifheader::parse(v).ok())
-            .ok_or_else(bad)?;
+    if let Some(parsed) = parsed {
         let etags = current_etags(s, asker, headers, request_rest, &parsed).await;
         let now = Instant::now();
         let holds = parsed.holds(|resource, cond| {

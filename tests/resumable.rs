@@ -6,13 +6,37 @@ mod common;
 
 use std::time::Duration;
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use common::{TestServer, spawn};
+use reqwest::header::{AUTHORIZATION, HeaderMap};
 use reqwest::{Method, StatusCode};
 use serde_json::Value;
 
-/// A server with `f` applied.
+const CREDENTIALS: &str = "me:pw-me";
+
+fn auth_value() -> String {
+    format!("Basic {}", STANDARD.encode(CREDENTIALS))
+}
+
+/// A signed-in test client so the ordinary resumable tests can still exercise tokenless uploads.
 async fn server(f: impl FnOnce(&mut serv::config::Config)) -> TestServer {
-    spawn(f).await
+    let mut t = spawn(|c| {
+        f(c);
+        c.auth.push(CREDENTIALS.into());
+    })
+    .await;
+    let mut headers = HeaderMap::new();
+    let mut auth = auth_value()
+        .parse::<reqwest::header::HeaderValue>()
+        .unwrap();
+    auth.set_sensitive(true);
+    headers.insert(AUTHORIZATION, auth);
+    t.client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .default_headers(headers)
+        .build()
+        .unwrap();
+    t
 }
 
 async fn writable() -> TestServer {
@@ -99,6 +123,57 @@ async fn wait_until(mut f: impl FnMut() -> bool) {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(f(), "condition not met in time");
+}
+
+#[tokio::test]
+async fn anonymous_resumable_uploads_require_a_strong_token() {
+    let t = spawn(|c| c.allow_upload = true).await;
+    let q = "path=/&name=drop.bin";
+    let request = |method, token| {
+        let r = req(&t, method, q);
+        match token {
+            Some(token) => r.header("Upload-Token", token),
+            None => r,
+        }
+    };
+    let chunk = |token, offset, body| {
+        request(Method::PATCH, token)
+            .header("Upload-Offset", offset)
+            .header("Upload-Length", "6")
+            .body(body)
+    };
+    for token in [None, Some("0123456789")] {
+        let r = chunk(token, "0", "abc").send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "PATCH with {token:?}");
+        let error: Value = r.json().await.unwrap();
+        assert_eq!(error["error"], "bad_request");
+        assert_eq!(
+            error["message"],
+            "anonymous resumable uploads need an Upload-Token of at least 16 characters"
+        );
+        for method in [Method::HEAD, Method::DELETE] {
+            let r = request(method.clone(), token).send().await.unwrap();
+            assert_eq!(
+                r.status(),
+                StatusCode::BAD_REQUEST,
+                "{method} with {token:?}"
+            );
+        }
+    }
+    assert!(part_files(t.root_path()).is_empty());
+
+    let token = Some("aBcDeF0123456789AbCdEf01");
+    let r = chunk(token, "0", "abc").send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    let r = request(Method::HEAD, token).send().await.unwrap();
+    assert_eq!(offset_of(&r), 3);
+    let other = Some("AbCdEf9876543210aBcDeF01");
+    let r = request(Method::HEAD, other).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    assert_eq!(offset_of(&r), 0);
+    let r = chunk(token, "3", "def").send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(std::fs::read(t.path("drop.bin")).unwrap(), b"abcdef");
 }
 
 #[tokio::test]
@@ -198,9 +273,10 @@ async fn a_dropped_connection_keeps_the_bytes_and_a_second_patch_finishes() {
     let body = data(100_000);
     let addr = t.url.trim_start_matches("http://").to_string();
     let mut sock = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    let auth = auth_value();
     let head_text = format!(
         "PATCH /__serv/api/fs/upload?path=/&name=cut.bin HTTP/1.1\r\nHost: {addr}\r\n\
-         X-Serv-Write: 1\r\nUpload-Offset: 0\r\nUpload-Length: 100000\r\n\
+         Authorization: {auth}\r\nX-Serv-Write: 1\r\nUpload-Offset: 0\r\nUpload-Length: 100000\r\n\
          Content-Length: 100000\r\n\r\n"
     );
     sock.write_all(head_text.as_bytes()).await.unwrap();
@@ -966,4 +1042,106 @@ async fn an_offset_409_creates_no_folders() {
     let r = patch(&t, q, 0, 100, body.clone()).send().await.unwrap();
     assert_eq!(r.status(), StatusCode::OK);
     assert_eq!(std::fs::read(t.path("new/deep/f.bin")).unwrap(), body);
+}
+
+#[tokio::test]
+async fn a_full_partial_registry_refuses_new_uploads() {
+    let t = server(|c| {
+        c.write = true;
+        c.conn_limits.max_partial_slots = 1;
+    })
+    .await;
+    let first = "path=/&name=first.bin";
+    let second = "path=/&name=second.bin";
+    assert_eq!(
+        patch(&t, first, 0, 3, vec![1])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    let response = patch(&t, second, 0, 2, vec![2]).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(response.headers().contains_key("retry-after"));
+    assert_eq!(error_code(response).await, "busy");
+    assert_eq!(part_files(t.root_path()).len(), 1);
+    assert_eq!(
+        patch(&t, first, 1, 3, vec![2, 3])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        patch(&t, second, 0, 2, vec![2])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+}
+
+#[tokio::test]
+async fn a_stalled_chunk_times_out_and_keeps_received_bytes() {
+    let t = server(|c| {
+        c.write = true;
+        c.conn_limits.body_idle_timeout = Duration::from_millis(300);
+    })
+    .await;
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(1);
+    tx.send(Ok(b"abc".to_vec())).await.unwrap();
+    let query = "path=/&name=idle.bin";
+    let response = req(&t, Method::PATCH, query)
+        .header("Upload-Offset", "0")
+        .header("Upload-Length", "4")
+        .body(reqwest::Body::wrap_stream(tokio_stream(rx)))
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+        .expect("server must answer while the chunk is stalled");
+    assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+    drop(tx);
+    assert_eq!(offset_of(&head(&t, query).await), 3);
+    assert_eq!(
+        patch(&t, query, 3, 4, b"d".to_vec())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(std::fs::read(t.path("idle.bin")).unwrap(), b"abcd");
+}
+
+#[tokio::test]
+async fn sweep_expires_partials_after_a_folder_rename() {
+    let t = server(|c| {
+        c.write = true;
+        c.upload_expiry = Some("1s".into());
+    })
+    .await;
+    t.mkdir("original");
+    let query = "path=/original/&name=idle.bin";
+    assert_eq!(
+        patch(&t, query, 0, 2, vec![1])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    let rename = t
+        .client
+        .post(t.at("/__serv/api/fs/rename"))
+        .header("X-Serv-Write", "1")
+        .json(&serde_json::json!({"path": "/original/", "newName": "renamed"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rename.status(), 200);
+    assert_eq!(part_files(&t.path("renamed")).len(), 1);
+    wait_until(|| part_files(&t.path("renamed")).is_empty()).await;
 }

@@ -91,6 +91,16 @@ pub struct Cli {
     #[arg(long, value_name = "HEADERS", env = "SERV_CORS", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     pub cors: Option<String>,
 
+    /// Restrict request hosts to IPs, localhost names and these comma-separated hostnames.
+    /// A leading "*." allows subdomains of a name.
+    #[arg(
+        long,
+        value_name = "HOST",
+        env = "SERV_ALLOWED_HOSTS",
+        value_delimiter = ','
+    )]
+    pub allowed_hosts: Option<Vec<String>>,
+
     /// Add a header to every response, like `--header 'X-Frame-Options: DENY'`. Repeat it for more.
     ///
     /// A header serv or a `-P` upstream already set on a response is never replaced. The same name
@@ -154,13 +164,13 @@ pub struct Cli {
     #[arg(long, env = "SERV_USERNAME")]
     pub username: Option<String>,
 
-    /// Basic auth password, or its hash as `sha256:<hex>` or `sha512:<hex>`.
+    /// Basic auth password, or its Argon2id, SHA-256 or SHA-512 hash.
     #[arg(long, env = "SERV_PASSWORD", hide_env_values = true)]
     pub password: Option<String>,
 
     /// Add a basic auth user as `USER:PASS`. Repeat it for more users.
     ///
-    /// `PASS` may be a hash, `sha256:<hex>` or `sha512:<hex>`. `--username` and `--password` are
+    /// `PASS` may be an Argon2id PHC string, `sha256:<hex>` or `sha512:<hex>`. `--username` and `--password` are
     /// shorthand for one more. `SERV_AUTH` takes one `USER:PASS` per line. `--auth-file` reads
     /// them from a file.
     #[arg(long, value_name = "USER:PASS", env = "SERV_AUTH")]
@@ -181,9 +191,9 @@ pub struct Cli {
     ///
     /// Asks for the password twice without showing it. When stdin is not a terminal it reads
     /// stdin to its end instead (not hidden): one line, with one trailing newline allowed.
-    /// Control characters are refused. `--hash-password=sha512` uses SHA-512. The `SERV_*`
-    /// variables are ignored.
-    #[arg(long, value_name = "SCHEME", num_args = 0..=1, require_equals = true, default_missing_value = "sha256")]
+    /// Control characters are refused. The default scheme is Argon2id. Select `sha256` or
+    /// `sha512` for a legacy hash. The `SERV_*` variables are ignored.
+    #[arg(long, value_name = "SCHEME", num_args = 0..=1, require_equals = true, default_missing_value = "argon2id")]
     pub hash_password: Option<Scheme>,
 
     /// Serve HTTPS.

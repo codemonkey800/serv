@@ -187,6 +187,21 @@ fn access_table(access: &Access) -> String {
     out
 }
 
+/// Warns about unencrypted sign-ins based on the bound addresses, independent of the URL list.
+pub(crate) fn plain_http_auth_warning(config: &Config) -> Option<&'static str> {
+    (!config.tls
+        && config.has_auth()
+        && config
+            .address
+            .iter()
+            .filter_map(BindAddr::ip)
+            .any(|ip| !ip.to_canonical().is_loopback()))
+    .then_some(
+        "Sign-ins use plain HTTP on a network address, so passwords cross the network in clear text. \
+         A TLS-terminating reverse proxy is fine if its connection to serv stays private.",
+    )
+}
+
 /// Renders the banner. `urls` holds origins; `config.path_prefix` is added to each one. `qr`
 /// draws a QR code of the first LAN URL when there is one.
 pub fn render(config: &Config, root: &Path, urls: &Urls, qr: bool) -> String {
@@ -306,6 +321,9 @@ pub fn render(config: &Config, root: &Path, urls: &Urls, qr: bool) -> String {
             out,
             "  ! No auth is set: anyone who can reach this server can change files."
         );
+    }
+    if let Some(warning) = plain_http_auth_warning(config) {
+        let _ = writeln!(out, "  ! {warning}");
     }
     if config.live_reload {
         let _ = writeln!(

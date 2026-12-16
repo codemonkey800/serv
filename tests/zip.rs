@@ -162,6 +162,50 @@ async fn entry_bytes_mime_and_headers() {
 }
 
 #[tokio::test]
+async fn unsupported_compression_is_listed_but_refused() {
+    let s = spawn(|_| {}).await;
+    let mut w = ZipWriter::new(Cursor::new(Vec::new()));
+    w.start_file(
+        "note.txt",
+        SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+    )
+    .expect("start stored file");
+    w.write_all(b"stored body").expect("write entry");
+    let mut zip = w.finish().expect("finish zip").into_inner();
+    s.write("stored.zip", &zip);
+
+    let res = s
+        .get("/__serv/zip/entry?path=/stored.zip&entry=note.txt")
+        .await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.bytes().await.expect("body").as_ref(), b"stored body");
+
+    // Set the compression method to bzip2 in both ZIP headers.
+    let central = zip
+        .windows(4)
+        .position(|bytes| bytes == b"PK\x01\x02")
+        .expect("central directory header");
+    let bzip2 = 12u16.to_le_bytes();
+    zip[8..10].copy_from_slice(&bzip2);
+    zip[central + 10..central + 12].copy_from_slice(&bzip2);
+    s.write("unsupported.zip", &zip);
+
+    let (status, v) = json(&s, "/__serv/api/zip/list?path=/unsupported.zip").await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(
+        names(&v),
+        vec![("note.txt".into(), false, "note.txt".into())]
+    );
+
+    let res = s
+        .get("/__serv/zip/entry?path=/unsupported.zip&entry=note.txt")
+        .await;
+    assert_eq!(res.status(), 415);
+    let v: Value = res.json().await.expect("json body");
+    assert_eq!(v["error"], "unsupported");
+}
+
+#[tokio::test]
 async fn encrypted_entry_is_unsupported() {
     let s = spawn(|_| {}).await;
     let mut w = ZipWriter::new(Cursor::new(Vec::new()));
@@ -186,6 +230,59 @@ async fn encrypted_entry_is_unsupported() {
         .get("/__serv/zip/entry?path=/enc.zip&entry=open.txt")
         .await;
     assert_eq!(res.bytes().await.expect("body").as_ref(), b"public");
+}
+
+#[tokio::test]
+async fn refuses_archive_with_too_many_name_segments() {
+    let s = spawn(|_| {}).await;
+    let name = vec!["a"; 100].join("/");
+    s.write("deep.zip", &make_zip(&[(&name, b"")]));
+
+    let (status, v) = tokio::time::timeout(
+        Duration::from_secs(5),
+        json(&s, "/__serv/api/zip/list?path=/deep.zip"),
+    )
+    .await
+    .expect("archive listing response");
+    assert_eq!((status, v["error"].as_str()), (415, Some("unsupported")));
+}
+
+#[tokio::test]
+async fn refuses_oversized_zip64_entry_count_before_reading_entries() {
+    let s = spawn(|_| {}).await;
+    let mut zip = make_zip(&[("note.txt", b"note")]);
+    let mut end = zip.split_off(zip.len() - 22);
+    assert_eq!(&end[..4], b"PK\x05\x06");
+
+    // Use the small archive's existing directory, with a ZIP64 footer declaring
+    // a count that cannot fit in the classic ZIP footer.
+    let count = serv::archive::MAX_ENTRIES as u64 + 1;
+    let offset = zip.len() as u64;
+    zip.extend_from_slice(b"PK\x06\x06");
+    zip.extend_from_slice(&44u64.to_le_bytes());
+    zip.extend_from_slice(&[45, 0, 45, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    zip.extend_from_slice(&count.to_le_bytes());
+    zip.extend_from_slice(&count.to_le_bytes());
+    for &field in end[12..20].as_chunks::<4>().0 {
+        zip.extend_from_slice(&u64::from(u32::from_le_bytes(field)).to_le_bytes());
+    }
+    zip.extend_from_slice(b"PK\x06\x07");
+    zip.extend_from_slice(&0u32.to_le_bytes());
+    zip.extend_from_slice(&offset.to_le_bytes());
+    zip.extend_from_slice(&1u32.to_le_bytes());
+    end[8..12].fill(0xff);
+    zip.extend_from_slice(&end);
+    s.write("count.zip", &zip);
+
+    let (status, v) = json(&s, "/__serv/api/zip/list?path=/count.zip").await;
+    assert_eq!((status, v["error"].as_str()), (415, Some("unsupported")));
+    assert_eq!(
+        v["message"],
+        format!(
+            "the archive has more than {} entries",
+            serv::archive::MAX_ENTRIES
+        )
+    );
 }
 
 #[tokio::test]
@@ -576,4 +673,66 @@ async fn folder_download_answers_200_by_default() {
     assert_eq!(r.status(), 200);
     let (files, _) = unzip(&r.bytes().await.expect("bytes"));
     assert!(files.contains_key("private/secret.txt") || files.contains_key("secret.txt"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn zip_download_sanitizes_entry_names() {
+    let s = spawn(|_| {}).await;
+    s.write("proj/a\\b/c\u{0085}.txt", b"hello");
+
+    let res = s.get("/__serv/download?path=/proj").await;
+    assert_eq!(res.status(), 200);
+    let (files, _) = unzip(&res.bytes().await.expect("body"));
+    assert_eq!(
+        files.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["a_b/", "a_b/c_.txt"]
+    );
+    assert_eq!(files["a_b/c_.txt"], b"hello");
+}
+
+#[tokio::test]
+async fn archive_streams_share_a_concurrency_limit() {
+    let s = spawn(|_| {}).await;
+    const LARGE: usize = 32 * 1024 * 1024;
+    s.mkdir("proj");
+    // PNG entries are stored in folder ZIPs. These bodies exceed the stream and socket buffers.
+    std::fs::File::create(s.path("proj/large.png"))
+        .unwrap()
+        .set_len(LARGE as u64)
+        .unwrap();
+    s.write("sample.zip", &make_zip(&[("large.txt", &vec![0; LARGE])]));
+
+    let routes = [
+        "/__serv/zip/entry?path=/sample.zip&entry=large.txt",
+        "/__serv/download?path=/proj",
+        "/__serv/download?path=/proj&format=tar",
+    ];
+    let mut held = Vec::new();
+    for route in routes.into_iter().cycle().take(16) {
+        let res = s.get(route).await;
+        assert_eq!(res.status(), 200);
+        held.push(res);
+    }
+    for route in routes {
+        let res = s.get(route).await;
+        assert_eq!(res.status(), 503, "{route}");
+        assert_eq!(res.headers()["retry-after"], "1");
+        assert_eq!(res.json::<Value>().await.unwrap()["error"], "busy");
+    }
+
+    // Drop a ZIP folder response while its writer is waiting for the client.
+    drop(held.remove(1));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let res = s.get(routes[0]).await;
+            if res.status() == 200 {
+                break;
+            }
+            assert_eq!(res.status(), 503);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("disconnected stream frees its slot");
 }

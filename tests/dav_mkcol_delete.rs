@@ -275,20 +275,24 @@ async fn delete_removes_a_file() {
 }
 
 #[tokio::test]
-async fn delete_removes_an_empty_folder() {
+async fn delete_of_an_empty_folder_obeys_platform_support() {
     let srv = writable().await;
     srv.mkdir("empty");
     srv.mkdir("empty2");
-    let res = as_alice(&srv, "DELETE", "/dav/empty", &[]).await;
-    assert_eq!(res.status(), StatusCode::NO_CONTENT);
-    assert!(!exists(&srv, "empty"));
-    let res = as_alice(&srv, "DELETE", "/dav/empty2/", &[]).await;
-    assert_eq!(res.status(), StatusCode::NO_CONTENT);
-    assert!(!exists(&srv, "empty2"));
+    for (path, name) in [("/dav/empty", "empty"), ("/dav/empty2/", "empty2")] {
+        let res = as_alice(&srv, "DELETE", path, &[]).await;
+        if cfg!(unix) {
+            assert_eq!(res.status(), StatusCode::NO_CONTENT);
+            assert!(!exists(&srv, name));
+        } else {
+            assert_eq!(res.status(), StatusCode::CONFLICT);
+            assert!(exists(&srv, name));
+        }
+    }
 }
 
 #[tokio::test]
-async fn delete_removes_a_folder_tree_hidden_children_too() {
+async fn delete_refuses_a_folder_tree_with_hidden_children() {
     let srv = spawn(|c| {
         c.webdav = true;
         c.write = true;
@@ -303,6 +307,28 @@ async fn delete_removes_a_folder_tree_hidden_children_too() {
     srv.write("tree/sub/x.log", b"hidden by --hide");
     srv.write("keep/k.txt", b"k");
     let res = as_alice(&srv, "DELETE", "/dav/tree/", &[("depth", "infinity")]).await;
+    assert_eq!(res.status(), StatusCode::CONFLICT);
+    for path in [
+        "tree/a.txt",
+        "tree/sub/deep/b.txt",
+        "tree/.secret",
+        "tree/sub/x.log",
+    ] {
+        assert!(exists(&srv, path), "{path}");
+    }
+    std::fs::remove_file(srv.path("tree/.secret")).unwrap();
+    let res = as_alice(&srv, "DELETE", "/dav/tree/", &[("depth", "infinity")]).await;
+    assert_eq!(res.status(), StatusCode::CONFLICT);
+    assert!(exists(&srv, "tree/sub/x.log"));
+    std::fs::remove_file(srv.path("tree/sub/x.log")).unwrap();
+    let res = as_alice(&srv, "DELETE", "/dav/tree/", &[("depth", "infinity")]).await;
+    if !cfg!(unix) {
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        assert!(exists(&srv, "tree/a.txt"));
+        assert!(exists(&srv, "tree/sub/deep/b.txt"));
+        assert!(exists(&srv, "keep/k.txt"));
+        return;
+    }
     assert_eq!(res.status(), StatusCode::NO_CONTENT);
     assert!(!exists(&srv, "tree"));
     assert!(exists(&srv, "keep/k.txt"));
@@ -396,8 +422,13 @@ async fn delete_of_a_folder_needs_depth_infinity() {
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     assert!(exists(&srv, "tree/a.txt"));
     let res = as_alice(&srv, "DELETE", "/dav/tree", &[("depth", "infinity")]).await;
-    assert_eq!(res.status(), StatusCode::NO_CONTENT);
-    assert!(!exists(&srv, "tree"));
+    if cfg!(unix) {
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        assert!(!exists(&srv, "tree"));
+    } else {
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        assert!(exists(&srv, "tree/a.txt"));
+    }
 }
 
 #[tokio::test]

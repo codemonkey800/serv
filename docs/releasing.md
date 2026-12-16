@@ -158,6 +158,14 @@ update bot, or with `nix-update`.
 
 ### Docker image (GHCR)
 
+The Dockerfile pins Alpine by its multi-architecture image index digest. That digest
+covers both `linux/amd64` and `linux/arm64`. Use `docker buildx imagetools inspect`
+on the proposed Alpine tag to verify the digest and platforms when reviewing an update.
+
+Dependabot opens weekly update pull requests grouped by ecosystem for Cargo, the web UI's
+npm dependencies, GitHub Actions, and Docker. The Docker group covers the Alpine pin in
+`packaging/docker/Dockerfile`.
+
 The first push to `ghcr.io/codemonkey800/serv` very likely creates a **private** package. After
 the first release that publishes an image, do this once by hand (it can't be done from the workflow):
 

@@ -1,21 +1,22 @@
 //! `LOCK` and `UNLOCK` under `/dav/`: exclusive write locks (D18 to D27).
 //!
 //! `LOCK` takes a lock on an existing file or folder, refreshes one (no body, the token in `If`),
-//! or, on a path that doesn't exist, takes the lock and then creates an empty file there through
-//! the `PUT` code (`OnConflict::Fail`, so it needs `upload`, or `edit`), the way Finder starts a
-//! save. The answer is the `lockdiscovery` of the new lock and a `Lock-Token` header. `UNLOCK`
+//! or, on a path that doesn't exist, prepares an empty file through the `PUT` code
+//! (`OnConflict::Fail`, so it needs `upload` or `edit`) before taking the lock and placing the
+//! file. The answer is the `lockdiscovery` of the new lock and a `Lock-Token` header. `UNLOCK`
 //! releases the caller's own lock. The table is in memory (see [`super::locks`]).
 //!
-//! The refusals come first, as for every write verb: [`door::guard_any`], the probe names, the
-//! body size, then the lock gate. Only a body of at most 64 KiB is ever read.
+//! The write door, name checks, write checks for taking a lock, and lock gate all run before
+//! reading a body. The body is limited to 64 KiB.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use axum::body::{Body, to_bytes};
+use axum::body::{Body, HttpBody};
 use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
+use http_body_util::{BodyExt, LengthLimitError, Limited};
 
 use super::door::{self, Depth, Touch, Verb};
 use super::locks::{self, LockError, Spot, UnlockError};
@@ -49,20 +50,15 @@ async fn lock(s: &AppState, req: Request) -> Response {
     if let Err(r) = door::refuse_probe(&rest, true) {
         return r;
     }
-    // The mount itself has no name; any other path is checked for the names serv keeps (before
-    // the key, whose name filter would answer a 404 for a `.part` name).
-    let target = if rest.trim_end_matches('/').is_empty() {
-        None
-    } else {
-        let (parent, name) = match door::split(&rest) {
-            Ok(p) => p,
-            Err(r) => return r,
-        };
-        if let Err(r) = door::refuse_reserved(&rest, &name) {
-            return r;
-        }
-        Some((parent, name))
+    let target = match target_of(&rest) {
+        Ok(target) => target,
+        Err(r) => return r,
     };
+    if let Some((_, name)) = &target
+        && let Err(r) = door::refuse_reserved(&rest, name)
+    {
+        return r;
+    }
     let key = match door::lock_key(&rest) {
         Ok(k) => k,
         Err(r) => return r,
@@ -80,27 +76,28 @@ async fn lock(s: &AppState, req: Request) -> Response {
         Err(r) => return r,
     };
     let timeout = locks::parse_timeout(req.headers().get("timeout").and_then(|v| v.to_str().ok()));
-    let headers = req.headers().clone();
-    let info = match read_lockinfo(req.into_body(), &headers).await {
-        Ok(i) => i,
-        Err(r) => return r,
-    };
-    match info {
-        None => refresh(s, &asker, &headers, &rest, &key, timeout).await,
-        Some(info) => {
-            let at = Lockable {
-                rest: &rest,
-                key,
-                target,
-            };
-            take(s, &asker, &headers, at, deep, timeout, info).await
+    if req.body().is_end_stream() && api_fs::content_length(req.headers()).unwrap_or(0) == 0 {
+        if let Err(r) = guard_at(s, &asker, &rest, &key, target).await {
+            return r;
         }
+        // A bodyless refresh evaluates the If header without applying write lock scopes.
+        let tokens = match door::lock_gate(s, &asker, req.headers(), &rest, &[]).await {
+            Ok(t) => t,
+            Err(r) => return r,
+        };
+        return refresh(s, &asker, &key, timeout, &tokens);
     }
+    let at = Lockable {
+        rest: &rest,
+        key,
+        target,
+    };
+    take(s, &asker, req, at, deep, timeout).await
 }
 
 /// Reads and parses the body: `None` for an empty one (a refresh). Over 64 KiB is a 413, a body
 /// that isn't a `lockinfo` a 400, and so is a `shared` scope (D18).
-async fn read_lockinfo(body: Body, headers: &HeaderMap) -> Result<Option<LockInfo>, Response> {
+async fn read_lockinfo(req: Request) -> Result<Option<LockInfo>, Response> {
     let too_large = || {
         json_error(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -108,16 +105,20 @@ async fn read_lockinfo(body: Body, headers: &HeaderMap) -> Result<Option<LockInf
             "the LOCK body is too large",
         )
     };
-    if api_fs::content_length(headers).is_some_and(|n| n > MAX_BODY as u64) {
+    if api_fs::content_length(req.headers()).is_some_and(|n| n > MAX_BODY as u64) {
         return Err(too_large());
     }
-    let bytes = to_bytes(body, MAX_BODY).await.map_err(|_| too_large())?;
     let bad = || {
         json_error(
             StatusCode::BAD_REQUEST,
             "bad_request",
             "invalid LOCK request body",
         )
+    };
+    let bytes = match Limited::new(req.into_body(), MAX_BODY).collect().await {
+        Ok(body) => body.to_bytes(),
+        Err(e) if e.downcast_ref::<LengthLimitError>().is_some() => return Err(too_large()),
+        Err(_) => return Err(bad()),
     };
     let info = xml::parse_lockinfo(&bytes).map_err(|_| bad())?;
     match info {
@@ -142,19 +143,13 @@ async fn read_lockinfo(body: Body, headers: &HeaderMap) -> Result<Option<LockInf
 }
 
 /// A `LOCK` with no body: restarts the clock on the caller's own lock named in `If` (D26).
-async fn refresh(
+fn refresh(
     s: &AppState,
     asker: &Asker,
-    headers: &HeaderMap,
-    rest: &str,
     key: &Path,
     timeout: Duration,
+    tokens: &[String],
 ) -> Response {
-    // No touches: only the `If` header is evaluated (400 malformed, 412 when no list holds).
-    let tokens = match door::lock_gate(s, asker, headers, rest, &[]).await {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
     let now = Instant::now();
     let lock = tokens
         .iter()
@@ -184,39 +179,67 @@ struct Lockable<'a> {
     target: Option<(String, String)>,
 }
 
+/// The mount has no name. Other paths identify a parent folder and a name in it.
+fn target_of(rest: &str) -> Result<Option<(String, String)>, Response> {
+    if rest.trim_end_matches('/').is_empty() {
+        Ok(None)
+    } else {
+        door::split(rest).map(Some)
+    }
+}
+
+/// Checks the current write rule at the request path before refreshing or releasing a lock.
+async fn guard_at(
+    s: &AppState,
+    asker: &Asker,
+    rest: &str,
+    key: &Path,
+    target: Option<(String, String)>,
+) -> Result<(), Response> {
+    let place = look(s, rest, target).await;
+    if place.may_lock(s, asker, key) {
+        Ok(())
+    } else {
+        Err(authz::refuse(
+            s,
+            asker,
+            "locking is not allowed here".into(),
+        ))
+    }
+}
+
 /// A `LOCK` with a `lockinfo`: a new lock on an existing path, or on a missing one, which then
 /// gets an empty file. No `read` is needed: whoever may write in the folder may lock there, as an
 /// upload-only caller must to finish a save (D6).
 async fn take(
     s: &AppState,
     asker: &Asker,
-    headers: &HeaderMap,
+    req: Request,
     at: Lockable<'_>,
     deep: bool,
     timeout: Duration,
-    info: LockInfo,
 ) -> Response {
     let Lockable { rest, key, target } = at;
-    let place = look(s, rest, target.clone()).await;
-    // Any write operation in the folder holding the path, as asked and for real (D4).
-    if place.exists
-        && !door::may_lock_at(
-            s,
-            &asker.caller,
-            &key,
-            place.real.as_deref(),
-            place.real_parent.as_deref(),
-            deep && place.is_dir,
-        )
-    {
-        return authz::refuse(
-            s,
-            asker,
-            format!("locking is not allowed at {}", rel_of(&key)),
-        );
+    let refuse = || authz::refuse(s, asker, "locking is not allowed here".into());
+    // Check the requested path before looking it up. The lookup then supplies the real paths
+    // and identifies folders requested without a trailing slash.
+    if !door::may_lock_at(
+        s,
+        &asker.caller,
+        &key,
+        None,
+        None,
+        deep && rest.ends_with('/'),
+    ) {
+        return refuse();
     }
-    let new_file = match (&target, place.exists) {
-        (Some(t), false) => {
+    let place = look(s, rest, target.clone()).await;
+    let deep = deep && place.is_dir;
+    if place.exists && !place.may_lock(s, asker, &key) {
+        return refuse();
+    }
+    let new_file = match (target, place.exists) {
+        (Some((parent, name)), false) => {
             if rest.ends_with('/') {
                 return json_error(
                     StatusCode::BAD_REQUEST,
@@ -224,7 +247,10 @@ async fn take(
                     "a lock on a new file needs a file name, not a folder URL",
                 );
             }
-            Some(t.clone())
+            match prepare_empty(s, asker, parent, name).await {
+                Ok(prepared) => Some(prepared),
+                Err(r) => return r,
+            }
         }
         _ => None,
     };
@@ -233,10 +259,21 @@ async fn take(
     } else {
         Touch::Member
     };
-    if let Err(r) = door::lock_gate(s, asker, headers, rest, &[(scope, rest)]).await {
-        return r;
-    }
+    let tokens = match door::lock_gate(s, asker, req.headers(), rest, &[(scope, rest)]).await {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let info = match read_lockinfo(req).await {
+        Ok(Some(info)) => info,
+        Ok(None) => return refresh(s, asker, &key, timeout, &tokens),
+        Err(r) => return r,
+    };
     let now = Instant::now();
+    // Taking the lock checks overlap again. Creating a member can also be blocked by a
+    // shallow parent lock acquired while the body was arriving.
+    if new_file.is_some() && s.locks.blocked(scope, &key, &asker.caller, &tokens, now) {
+        return door::locked();
+    }
     let spot = Spot {
         path: &key,
         is_dir: place.is_dir,
@@ -253,15 +290,34 @@ async fn take(
             );
         }
     };
-    let Some((parent, name)) = new_file else {
+    let Some((ctx, up)) = new_file else {
         return answer(s, &lock, &key, StatusCode::OK, true, now);
     };
-    match create_empty(s, asker, &parent, &name).await {
-        Ok(()) => answer(s, &lock, &key, StatusCode::CREATED, true, now),
-        Err(r) => {
-            // Nothing was made, so nothing stays locked.
-            let _ = s.locks.unlock(&lock.token, &key, &asker.caller, now);
-            r
+    let mut pending = PendingLock {
+        locks: &s.locks,
+        lock: Some(&lock),
+    };
+    match api_fs::stream_into_place(ctx, up, s.config.max_upload_bytes(), Body::empty()).await {
+        Ok(_) => {
+            pending.lock = None;
+            answer(s, &lock, &key, StatusCode::CREATED, true, now)
+        }
+        Err(e) => door::error(s, asker, e, Verb::Lock),
+    }
+}
+
+/// Releases a new lock if the empty upload fails or its request is dropped during placement.
+struct PendingLock<'a> {
+    locks: &'a locks::Locks,
+    lock: Option<&'a locks::Lock>,
+}
+
+impl Drop for PendingLock<'_> {
+    fn drop(&mut self) {
+        if let Some(lock) = self.lock {
+            let _ = self
+                .locks
+                .unlock(&lock.token, &lock.path, &lock.caller, Instant::now());
         }
     }
 }
@@ -280,6 +336,17 @@ struct Place {
 }
 
 impl Place {
+    fn may_lock(&self, s: &AppState, asker: &Asker, key: &Path) -> bool {
+        door::may_lock_at(
+            s,
+            &asker.caller,
+            key,
+            self.real.as_deref(),
+            self.real_parent.as_deref(),
+            self.is_dir,
+        )
+    }
+
     fn missing() -> Place {
         Place {
             exists: false,
@@ -315,6 +382,8 @@ async fn look(s: &AppState, rest: &str, target: Option<(String, String)>) -> Pla
                 // A hidden name is as good as missing: the create then refuses it.
                 dir.is_dir()
                     && !opts.names.excludes(n)
+                    && safe_path::check_cache_target(&root, &opts.names, &dir.fs_path.join(n))
+                        .is_ok()
                     && safe_path::resolve_new(&root, parent, n)
                         .is_ok_and(|p| std::fs::symlink_metadata(p).is_ok())
             }
@@ -341,36 +410,29 @@ async fn look(s: &AppState, rest: &str, target: Option<(String, String)>) -> Pla
     .unwrap_or_else(|_| Place::missing())
 }
 
-/// Makes the empty file a `LOCK` on a missing path stands for: [`write::prepare_dav_put`] with
-/// `Fail` (so an existing name is a conflict and a replace never happens), then an empty body
-/// through the same part-file path as `PUT`.
-async fn create_empty(
+/// Checks permission to create a file using the same preparation as `PUT`. With `Fail`,
+/// placement leaves a name that was taken in the meantime alone.
+async fn prepare_empty(
     s: &AppState,
     asker: &Asker,
-    parent: &str,
-    name: &str,
-) -> Result<(), Response> {
+    parent: String,
+    name: String,
+) -> Result<(write::Ctx, write::UploadTarget), Response> {
     let ctx = api_fs::ctx(s, asker.caller.clone());
-    let up = {
-        let (c, parent, name) = (ctx.clone(), parent.to_owned(), name.to_owned());
-        api_fs::blocking(move || {
-            write::prepare_dav_put(
-                &c,
-                &parent,
-                &name,
-                OnConflict::Fail,
-                Preconditions::default(),
-                true,
-            )
-        })
-        .await
-        .map_err(|e| door::error(s, asker, e, Verb::Lock))?
-        .1
-    };
-    api_fs::stream_into_place(ctx, up, s.config.max_upload_bytes(), Body::empty())
-        .await
-        .map(|_| ())
-        .map_err(|e| door::error(s, asker, e, Verb::Lock))
+    let prepare_ctx = ctx.clone();
+    let (_, up) = api_fs::blocking(move || {
+        write::prepare_dav_put(
+            &prepare_ctx,
+            &parent,
+            &name,
+            OnConflict::Fail,
+            Preconditions::default(),
+            false,
+        )
+    })
+    .await
+    .map_err(|e| door::error(s, asker, e, Verb::Lock))?;
+    Ok((ctx, up))
 }
 
 /// The answer to a taken or refreshed lock: the `lockdiscovery` of it, and its token for a new
@@ -430,6 +492,15 @@ async fn unlock(s: &AppState, req: Request) -> Response {
             "UNLOCK needs a Lock-Token header like <opaquelocktoken:...>",
         );
     };
+    // Resolve permissions for the same normalized path used to look up the lock.
+    let rest = crate::media::encode_path(&rel_of(&key));
+    let target = match target_of(&rest) {
+        Ok(target) => target,
+        Err(r) => return r,
+    };
+    if let Err(r) = guard_at(s, &asker, &rest, &key, target).await {
+        return r;
+    }
     match s.locks.unlock(&token, &key, &asker.caller, Instant::now()) {
         Ok(()) => door::empty(StatusCode::NO_CONTENT),
         Err(UnlockError::NoSuchLock) => json_error(

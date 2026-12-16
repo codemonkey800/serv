@@ -162,3 +162,73 @@ async fn with_no_users_anonymous_webdav_works_as_before() {
     let list = listed(&srv, "/dav/", None).await;
     assert!(list.contains(&"/dav/a.txt".to_owned()), "{list:?}");
 }
+
+#[tokio::test]
+async fn move_between_rules_checks_permissions_when_renaming_too() {
+    let srv = spawn_with(
+        &["from", "to"],
+        vec![
+            super::rule(
+                "/from",
+                &[("alice", "read"), ("alice", "delete"), ("bob", "rename")],
+            ),
+            super::rule("/to", &[("alice", "upload"), ("bob", "read")]),
+        ],
+        |c| c.webdav = true,
+    )
+    .await;
+    srv.write("from/file.txt", b"file");
+
+    for (who, status) in [(BOB, StatusCode::FORBIDDEN), (ALICE, StatusCode::CREATED)] {
+        let r = request_as(
+            &srv,
+            Method::from_bytes(b"MOVE").unwrap(),
+            "/dav/from/file.txt",
+            Some(who),
+        )
+        .header("Destination", "/dav/to/renamed.txt")
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(r.status(), status);
+        if who == BOB {
+            let error: serde_json::Value = r.json().await.unwrap();
+            assert_eq!(error["error"], "forbidden");
+            assert_eq!(error["message"], "read is not allowed in /from/");
+        }
+        assert_eq!(srv.path("from/file.txt").exists(), who == BOB);
+        assert_eq!(srv.path("to/renamed.txt").exists(), who == ALICE);
+    }
+    assert_eq!(std::fs::read(srv.path("to/renamed.txt")).unwrap(), b"file");
+}
+
+#[tokio::test]
+async fn move_between_rules_still_requires_read_at_the_source() {
+    let srv = spawn_with(
+        &["from", "to"],
+        vec![
+            super::rule("/from", &[("alice", "delete")]),
+            super::rule("/to", &[("alice", "upload")]),
+        ],
+        |c| c.webdav = true,
+    )
+    .await;
+    srv.write("from/file.txt", b"file");
+
+    let r = request_as(
+        &srv,
+        Method::from_bytes(b"MOVE").unwrap(),
+        "/dav/from/file.txt",
+        Some(ALICE),
+    )
+    .header("Destination", "/dav/to/file.txt")
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    let error: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(error["error"], "forbidden");
+    assert_eq!(error["message"], "read is not allowed in /from/");
+    assert!(srv.path("from/file.txt").is_file());
+    assert!(!srv.path("to/file.txt").exists());
+}

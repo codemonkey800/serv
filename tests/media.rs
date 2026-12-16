@@ -61,6 +61,26 @@ async fn meta_image_without_exif() {
 }
 
 #[tokio::test]
+async fn meta_large_tiff_skips_exif() {
+    let s = spawn(|_| {}).await;
+    // The TIFF payload of the JPEG fixture has camera metadata near the start.
+    let app1_end = 4 + usize::from(u16::from_be_bytes([EXIF_JPEG[4], EXIF_JPEG[5]]));
+    let mut tiff = EXIF_JPEG[12..app1_end].to_vec();
+    s.write("small.tiff", &tiff);
+    let (status, body) = json_of(&s, "/__serv/api/meta?path=/small.tiff").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["exif"]["Camera"], "Canon EOS R5");
+    assert_eq!(body["orientation"], 6);
+
+    tiff.resize(20 * 1024 * 1024, 0);
+    s.write("large.tiff", &tiff);
+    let (status, body) = json_of(&s, "/__serv/api/meta?path=/large.tiff").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["exif"], Value::Null);
+    assert!(body.get("orientation").is_none());
+}
+
+#[tokio::test]
 async fn meta_other_kinds_are_empty() {
     let s = spawn(|_| {}).await;
     s.write("notes.txt", b"hello");
@@ -376,6 +396,18 @@ async fn srt_decodes_windows_1252() {
     s.write("latin.srt", &srt);
     let got = vtt_text(&s, "/latin.srt").await;
     assert_eq!(got, "WEBVTT\n\n1\n00:00:00.500 --> 00:00:01.000\nCafé\n\n");
+}
+
+#[tokio::test]
+async fn vtt_converts_long_srt_line() {
+    let s = spawn(|_| {}).await;
+    let srt = format!(
+        "1\n00:00:01,000 --> 00:00:02,000\n{}\n",
+        "a".repeat(1024 * 1024)
+    );
+    s.write("long.srt", srt.as_bytes());
+    let text = vtt_text(&s, "/long.srt").await;
+    assert_eq!(text.lines().nth(4).unwrap().len(), 8 * 1024);
 }
 
 #[tokio::test]

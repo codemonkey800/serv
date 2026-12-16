@@ -72,14 +72,17 @@ fn link_note(e: &Entry) -> String {
 
 /// `YYYY-MM-DD HH:MM` in UTC, or `-` for an unknown time.
 fn modified(mtime_ms: u64) -> String {
-    i64::try_from(mtime_ms)
+    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(mtime_ms) * 1_000_000)
         .ok()
-        .filter(|&ms| ms != 0)
-        .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
-        .map_or_else(
-            || "-".to_string(),
-            |t| t.format("%Y-%m-%d %H:%M").to_string(),
-        )
+        // Keep the listing's supported year range when displaying existing metadata.
+        .filter(|date| mtime_ms != 0 && date.year() <= 262_142)
+        .and_then(|date| {
+            date.format(time::macros::format_description!(
+                "[year]-[month]-[day] [hour]:[minute]"
+            ))
+            .ok()
+        })
+        .unwrap_or_else(|| "-".to_string())
 }
 
 fn html(
@@ -295,5 +298,6 @@ mod tests {
         assert_eq!(modified(0), "-");
         assert_eq!(modified(u64::MAX), "-");
         assert_eq!(modified(1_700_000_000_000), "2023-11-14 22:13");
+        assert_eq!(modified(253_402_300_800_000), "+10000-01-01 00:00");
     }
 }

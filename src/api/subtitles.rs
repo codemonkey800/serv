@@ -11,6 +11,7 @@ use serde_json::json;
 
 use super::authz::{self, Asker};
 use crate::access::{Access, Caller, Op};
+use crate::files::set_media_cache_control;
 use crate::media::{self, SubFormat};
 use crate::prefix::PathPrefix;
 use crate::safe_path::{self, PathError, ResolveOpts, Resolved, Root};
@@ -105,7 +106,7 @@ fn find_tracks(
             if let Some(real) = std::fs::canonicalize(e.path())
                 .ok()
                 .and_then(|c| root.rel_of(&c).map(Path::to_path_buf))
-                && !access.can(caller, &real, Op::Read)
+                && (opts.names.hides_real(&real) || !access.can(caller, &real, Op::Read))
             {
                 return None;
             }
@@ -165,6 +166,14 @@ pub async fn vtt(State(s): State<AppState>, req: Request) -> Response {
             "subtitle file is too large",
         );
     }
+    let srt_permit = if format == SubFormat::Srt {
+        match s.media.srt.clone().acquire_owned().await {
+            Ok(permit) => Some(permit),
+            Err(_) => return super::path_error(PathError::NotFound),
+        }
+    } else {
+        None
+    };
     let bytes = match tokio::fs::read(&resolved.fs_path).await {
         Ok(b) => b,
         Err(e) => {
@@ -172,18 +181,31 @@ pub async fn vtt(State(s): State<AppState>, req: Request) -> Response {
             return super::path_error(PathError::NotFound);
         }
     };
-    let body = match format {
-        SubFormat::Vtt => Body::from(bytes),
-        SubFormat::Srt => {
-            match tokio::task::spawn_blocking(move || media::srt_to_vtt(&bytes)).await {
+    let body = match srt_permit {
+        None => Body::from(bytes),
+        Some(permit) => {
+            match tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                media::srt_to_vtt(&bytes)
+            })
+            .await
+            {
                 Ok(text) => Body::from(text),
                 Err(_) => return super::path_error(PathError::NotFound),
             }
         }
     };
     let mut res = body.into_response();
-    res.headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static(VTT_TYPE));
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(VTT_TYPE));
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    if authz::sandbox_file(&s, &resolved, VTT_TYPE) {
+        authz::add_sandbox(h);
+    }
+    set_media_cache_control(&s, h);
     res
 }
 

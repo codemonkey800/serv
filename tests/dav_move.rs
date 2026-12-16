@@ -131,6 +131,24 @@ async fn move_moves_a_file_to_another_folder() {
 }
 
 #[tokio::test]
+async fn move_treats_a_destination_starting_with_slash_as_a_path() {
+    let srv = writable().await;
+    srv.write("source.txt", b"content");
+    #[cfg(unix)]
+    srv.mkdir("x:");
+
+    let res = mv(&srv, "/dav/source.txt", "/dav/x://y.txt").await;
+    if cfg!(windows) {
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert!(exists(&srv, "source.txt"));
+    } else {
+        assert_eq!(res.status(), StatusCode::CREATED);
+        assert_eq!(read(&srv, "x:/y.txt"), "content");
+        assert!(!exists(&srv, "source.txt"));
+    }
+}
+
+#[tokio::test]
 async fn move_moves_and_renames_at_once() {
     let srv = writable().await;
     srv.write("a.txt", b"a");
@@ -217,6 +235,21 @@ async fn overwrite_f_on_a_taken_name_is_412_and_touches_nothing() {
 }
 
 #[tokio::test]
+async fn a_malformed_if_header_is_400_even_when_the_destination_exists() {
+    let srv = writable().await;
+    srv.write("a.txt", b"source");
+    srv.write("b.txt", b"destination");
+
+    for to in ["/dav/c.txt", "/dav/b.txt"] {
+        let res = mv_with(&srv, "/dav/a.txt", to, &[("overwrite", "F"), ("if", "(")]).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{to}");
+    }
+    assert_eq!(read(&srv, "a.txt"), "source");
+    assert_eq!(read(&srv, "b.txt"), "destination");
+    assert!(!exists(&srv, "c.txt"));
+}
+
+#[tokio::test]
 async fn overwrite_t_is_the_default_and_replaces_with_204() {
     let srv = writable().await;
     srv.write("a.txt", b"new");
@@ -253,7 +286,20 @@ async fn overwrite_replaces_folders_and_across_kinds() {
     let res = mv(&srv, "/dav/dir/", "/dav/dst/old").await;
     assert_eq!(res.status(), StatusCode::NO_CONTENT);
     assert_eq!(read(&srv, "dst/old/in.txt"), "i");
+    #[cfg(unix)]
     assert_eq!(names(&srv.path("dst")), ["old"]);
+    #[cfg(not(unix))]
+    {
+        let dst = srv.path("dst");
+        let (asides, visible): (Vec<_>, Vec<_>) = names(&dst)
+            .into_iter()
+            .partition(|name| name.starts_with(".serv-upload-") && name.ends_with(".part"));
+        assert_eq!(visible, ["old"]);
+        assert_eq!(asides.len(), 2);
+        for name in asides {
+            assert!(dst.join(&name).is_dir(), "{name} should be a folder");
+        }
+    }
 }
 
 #[tokio::test]
@@ -509,7 +555,7 @@ async fn move_works_under_a_path_prefix() {
 // ---- permissions ----
 
 #[tokio::test]
-async fn move_needs_rename_at_both_ends() {
+async fn move_with_rename_alone_stays_within_one_rule() {
     // bob may rename under /open and /also, and only read under /shut.
     let srv = with_rules(
         &["upload"],
@@ -523,19 +569,20 @@ async fn move_needs_rename_at_both_ends() {
     .await;
     srv.write("open/a.txt", b"a");
     srv.write("shut/s.txt", b"s");
-    // Within a folder he may rename in, and between two of them.
+    // A rename within one rule works, even though a move to a different rule is refused.
     let res = mv_as(&srv, BOB, "/dav/open/a.txt", "/dav/open/b.txt", &[]).await;
     assert_eq!(res.status(), StatusCode::CREATED);
     let res = mv_as(&srv, BOB, "/dav/open/b.txt", "/dav/also/b.txt", &[]).await;
-    assert_eq!(res.status(), StatusCode::CREATED);
-    // Not out of a folder where he can't, nor into one.
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert!(!exists(&srv, "also/b.txt"));
+    // Read alone also can't move across a rule boundary or rename in place.
     let res = mv_as(&srv, BOB, "/dav/shut/s.txt", "/dav/open/s.txt", &[]).await;
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
-    let res = mv_as(&srv, BOB, "/dav/also/b.txt", "/dav/shut/b.txt", &[]).await;
+    let res = mv_as(&srv, BOB, "/dav/open/b.txt", "/dav/shut/b.txt", &[]).await;
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
     let res = mv_as(&srv, BOB, "/dav/shut/s.txt", "/dav/shut/t.txt", &[]).await;
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
-    assert_eq!(read(&srv, "also/b.txt"), "a");
+    assert_eq!(read(&srv, "open/b.txt"), "a");
     assert_eq!(read(&srv, "shut/s.txt"), "s");
     assert!(!exists(&srv, "open/s.txt"));
     assert!(!exists(&srv, "shut/b.txt"));

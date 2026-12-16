@@ -8,6 +8,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -25,6 +26,14 @@ use crate::safe_path::{self, PathError, ResolveOpts, Root};
 
 /// Most entries the index holds. Past this the index is cut short and reports `truncated`.
 pub const MAX_ENTRIES: usize = 1_000_000;
+/// Most UTF-8 bytes in a decoded fuzzy query.
+const MAX_QUERY_BYTES: usize = 256;
+/// Most atoms in a parsed fuzzy query.
+const MAX_ATOMS: usize = 16;
+/// Most fuzzy query scans running at once.
+const MAX_QUERY_SCANS: usize = 4;
+/// Number of index entries between cancellation checks in each scoring thread.
+const QUERY_CANCEL_INTERVAL: usize = 2048;
 /// Default and maximum `limit` for a query.
 pub const DEFAULT_LIMIT: usize = 100;
 pub const MAX_LIMIT: usize = 1000;
@@ -88,9 +97,14 @@ pub fn build_index(root: &Path, opts: IndexOpts) -> Index {
     // `.hidden()` also skips files with the Windows hidden attribute, so it stays alongside
     // the predicate.
     let names = opts.names.clone();
+    let canon_root = root.to_path_buf();
     walk.standard_filters(false)
         .hidden(!opts.names.dotfiles())
-        .filter_entry(move |e| e.depth() == 0 || !names.excludes(&e.file_name().to_string_lossy()))
+        .filter_entry(move |e| {
+            e.depth() == 0
+                || (!names.excludes(&e.file_name().to_string_lossy())
+                    && !names.hides_path(&canon_root, e.path()))
+        })
         .follow_links(false)
         .sort_by_file_name(|a, b| a.cmp(b));
     let mut index = Index::default();
@@ -107,7 +121,9 @@ pub fn build_index(root: &Path, opts: IndexOpts) -> Index {
             let Ok(canon) = std::fs::canonicalize(entry.path()) else {
                 continue;
             };
-            if !canon.starts_with(root) && !opts.follow_external_symlinks {
+            if opts.names.hides_path(root, &canon)
+                || (!canon.starts_with(root) && !opts.follow_external_symlinks)
+            {
                 continue;
             }
             let is_dir = match std::fs::metadata(&canon) {
@@ -207,6 +223,10 @@ pub struct SearchResponse {
 pub enum QueryError {
     #[error("q is required")]
     EmptyQuery,
+    #[error("q must be at most {MAX_QUERY_BYTES} bytes")]
+    QueryTooLong,
+    #[error("q must contain at most {MAX_ATOMS} atoms")]
+    TooManyAtoms,
     #[error("path must be a folder")]
     NotAFolder,
     #[error(transparent)]
@@ -220,6 +240,13 @@ pub struct SizeResponse {
     pub bytes: u64,
     pub files: u64,
     pub partial: bool,
+}
+
+impl SizeResponse {
+    fn add_file(&mut self, bytes: u64) {
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.files += 1;
+    }
 }
 
 #[derive(Default)]
@@ -239,7 +266,17 @@ pub struct Search {
     size_deadline: Duration,
     state: Arc<Mutex<IndexState>>,
     sizes: Mutex<LruCache<SizeKey, (Instant, SizeResponse)>>,
-    size_walks: Semaphore,
+    size_walks: Arc<Semaphore>,
+    query_scans: Arc<Semaphore>,
+}
+
+/// Signals the blocking scan when its awaiting request is dropped.
+struct CancelQuery(Arc<AtomicBool>);
+
+impl Drop for CancelQuery {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 impl std::fmt::Debug for Search {
@@ -277,7 +314,8 @@ impl Search {
             sizes: Mutex::new(LruCache::new(
                 NonZeroUsize::new(SIZE_CACHE_ENTRIES).unwrap_or(NonZeroUsize::MIN),
             )),
-            size_walks: Semaphore::new(MAX_SIZE_WALKS),
+            size_walks: Arc::new(Semaphore::new(MAX_SIZE_WALKS)),
+            query_scans: Arc::new(Semaphore::new(MAX_QUERY_SCANS)),
         }
     }
 
@@ -360,9 +398,15 @@ impl Search {
         caller: &Caller,
         q: &SearchQuery,
     ) -> Result<SearchResponse, QueryError> {
+        if q.q.len() > MAX_QUERY_BYTES {
+            return Err(QueryError::QueryTooLong);
+        }
         let pattern = Pattern::parse(&q.q, CaseMatching::Smart, Normalization::Smart);
         if q.q.trim().is_empty() || pattern.atoms.is_empty() {
             return Err(QueryError::EmptyQuery);
+        }
+        if pattern.atoms.len() > MAX_ATOMS {
+            return Err(QueryError::TooManyAtoms);
         }
         let prefix = match q.path.as_deref() {
             None | Some("") => None,
@@ -398,23 +442,21 @@ impl Search {
                         None => asked_prefix(),
                         Some(found) => {
                             let resolved = found?;
-                            if !resolved.is_dir() {
-                                return Err(QueryError::NotAFolder);
-                            }
                             let readable = root
                                 .rel_of(&resolved.fs_path)
                                 .is_none_or(|real| access.can(caller, real, Op::Read));
-                            if readable {
-                                (resolved.rel != "/").then_some(resolved.rel)
-                            } else {
+                            if !readable {
                                 asked_prefix()
+                            } else if !resolved.is_dir() {
+                                return Err(QueryError::NotAFolder);
+                            } else {
+                                (resolved.rel != "/").then_some(resolved.rel)
                             }
                         }
                     }
                 }
             }
         };
-        let filter = access.read_filter(caller);
         let limit = q.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
         let hidden = q.hidden && self.names.dotfiles();
 
@@ -436,9 +478,27 @@ impl Search {
                 }
             }
         };
+        let permit = self
+            .query_scans
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| QueryError::Internal)?;
+        let filter = access.read_filter(caller);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let _cancel_on_drop = CancelQuery(cancelled.clone());
         let truncated = index.truncated;
         let results = tokio::task::spawn_blocking(move || {
-            run_query(&index, &pattern, prefix.as_deref(), hidden, limit, &filter)
+            let _permit = permit;
+            run_query(
+                &index,
+                &pattern,
+                prefix.as_deref(),
+                hidden,
+                limit,
+                &filter,
+                &cancelled,
+            )
         })
         .await
         .map_err(|_| QueryError::Internal)?;
@@ -478,19 +538,34 @@ impl Search {
         {
             return Ok(hit);
         }
-        let _permit = self
-            .size_walks
-            .acquire()
-            .await
-            .map_err(|_| QueryError::Internal)?;
-        let (dir, deadline, names) = (key.0.clone(), self.size_deadline, self.names.clone());
-        let (filter, canon) = (access.read_filter(caller), root.canon.clone());
-        let size =
-            tokio::task::spawn_blocking(move || dir_size(&dir, deadline, &names, &filter, &canon))
-                .await
-                .map_err(|_| QueryError::Internal)?;
+        let size = self
+            .measure_size(key.0.clone(), access, caller, &root.canon)
+            .await?;
         lock(&self.sizes).put(key, (Instant::now(), size));
         Ok(size)
+    }
+
+    async fn measure_size(
+        &self,
+        dir: PathBuf,
+        access: &Access,
+        caller: &Caller,
+        canon: &Path,
+    ) -> Result<SizeResponse, QueryError> {
+        let permit = self
+            .size_walks
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| QueryError::Internal)?;
+        let (deadline, names) = (self.size_deadline, self.names.clone());
+        let (filter, canon) = (access.read_filter(caller), canon.to_path_buf());
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            dir_size(&dir, deadline, &names, &filter, &canon)
+        })
+        .await
+        .map_err(|_| QueryError::Internal)
     }
 }
 
@@ -517,7 +592,8 @@ pub fn dir_size(
             if e.depth() == 0 {
                 return true;
             }
-            if names.excludes(&e.file_name().to_string_lossy()) {
+            if names.excludes(&e.file_name().to_string_lossy()) || names.hides_path(root, e.path())
+            {
                 return false;
             }
             if filter.uniform() == Some(true) || !e.file_type().is_dir() {
@@ -539,8 +615,7 @@ pub fn dir_size(
             continue;
         }
         if let Ok(meta) = entry.metadata() {
-            out.bytes += meta.len();
-            out.files += 1;
+            out.add_file(meta.len());
         }
     }
     out
@@ -561,10 +636,19 @@ fn run_query(
     hidden: bool,
     limit: usize,
     filter: &ReadFilter,
+    cancelled: &AtomicBool,
 ) -> Vec<SearchHit> {
     if filter.uniform() == Some(false) {
         return Vec::new();
     }
+    let scan = QueryScan {
+        pattern,
+        prefix,
+        hidden,
+        limit,
+        filter,
+        cancelled,
+    };
     let n = index.entries.len();
     let threads = if n < PARALLEL_QUERY_MIN {
         1
@@ -576,16 +660,15 @@ fn run_query(
     // Each chunk keeps its own best `limit`; the overall best `limit` are among them, and
     // the key includes the entry's index, so the result is the same as one pass.
     let mut keys: Vec<Key> = if threads == 1 {
-        top_keys(index, 0..n, pattern, prefix, hidden, limit, filter)
+        top_keys(index, 0..n, &scan)
     } else {
         let per = n.div_ceil(threads);
         std::thread::scope(|scope| {
+            let scan = &scan;
             let handles: Vec<_> = (0..threads)
                 .map(|t| {
                     let range = (t * per).min(n)..((t + 1) * per).min(n);
-                    scope.spawn(move || {
-                        top_keys(index, range, pattern, prefix, hidden, limit, filter)
-                    })
+                    scope.spawn(move || top_keys(index, range, scan))
                 })
                 .collect();
             handles
@@ -594,11 +677,15 @@ fn run_query(
                 .collect()
         })
     };
+    if cancelled.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
     keys.sort_unstable_by(|a, b| b.cmp(a));
     keys.truncate(limit);
     let mut matcher = Matcher::new(nucleo_matcher::Config::DEFAULT.match_paths());
     let mut buf = Vec::new();
     keys.into_iter()
+        .take_while(|_| !cancelled.load(Ordering::Relaxed))
         .filter_map(|(_, _, Reverse(i))| {
             let e = &index.entries[i];
             let mut indices = Vec::new();
@@ -615,21 +702,33 @@ fn run_query(
         .collect()
 }
 
-/// The best `limit` keys among `index.entries[range]`, unordered.
-fn top_keys(
-    index: &Index,
-    range: std::ops::Range<usize>,
-    pattern: &Pattern,
-    prefix: Option<&str>,
+struct QueryScan<'a> {
+    pattern: &'a Pattern,
+    prefix: Option<&'a str>,
     hidden: bool,
     limit: usize,
-    filter: &ReadFilter,
-) -> Vec<Key> {
+    filter: &'a ReadFilter,
+    cancelled: &'a AtomicBool,
+}
+
+/// The best keys among `index.entries[range]`, unordered.
+fn top_keys(index: &Index, range: std::ops::Range<usize>, scan: &QueryScan<'_>) -> Vec<Key> {
+    let QueryScan {
+        pattern,
+        prefix,
+        hidden,
+        limit,
+        filter,
+        cancelled,
+    } = *scan;
     let everything = filter.uniform() == Some(true);
     let mut matcher = Matcher::new(nucleo_matcher::Config::DEFAULT.match_paths());
     let mut buf = Vec::new();
     let mut heap: BinaryHeap<Reverse<Key>> = BinaryHeap::with_capacity(limit + 1);
-    for i in range {
+    for (scanned, i) in range.enumerate() {
+        if scanned.is_multiple_of(QUERY_CANCEL_INTERVAL) && cancelled.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
         let e = &index.entries[i];
         if !hidden && e.hidden {
             continue;
@@ -701,17 +800,83 @@ fn score_entry(
 mod tests {
     use super::*;
 
+    #[test]
+    fn size_walk_keeps_its_permit_after_request_is_dropped() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let root = tempfile::tempdir().unwrap();
+            let search = Search::new(&Config::for_root(root.path()), Default::default());
+            let dir = root.path().to_path_buf();
+
+            // Keep the walk queued so it cannot finish before we drop the request.
+            let (release, wait) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || wait.recv());
+            let access = open_access();
+            let mut request =
+                Box::pin(search.measure_size(dir.clone(), &access, &Caller::Anonymous, &dir));
+            let pending = futures_util::poll!(&mut request).is_pending();
+            drop(request);
+            let permits = search.size_walks.available_permits();
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+
+            assert!(pending);
+            assert_eq!(permits, MAX_SIZE_WALKS - 1);
+        });
+    }
+
+    #[test]
+    fn size_bytes_saturate_at_u64_max() {
+        let mut size = SizeResponse {
+            bytes: u64::MAX - 1,
+            files: 1,
+            partial: false,
+        };
+        size.add_file(2);
+        assert_eq!(size.bytes, u64::MAX);
+        assert_eq!(size.files, 2);
+    }
+
+    #[test]
+    fn cancelled_query_stops_without_returning_hits() {
+        let root = Path::new("/r");
+        let index = Index {
+            entries: make_entry(root, Path::new("/r/hit.txt"), false)
+                .into_iter()
+                .collect(),
+            truncated: false,
+        };
+        let pattern = Pattern::parse("hit", CaseMatching::Smart, Normalization::Smart);
+        let cancelled = AtomicBool::new(true);
+        let hits = run_query(
+            &index,
+            &pattern,
+            None,
+            false,
+            10,
+            &ReadFilter::all(),
+            &cancelled,
+        );
+        assert!(hits.is_empty(), "{hits:?}");
+    }
+
     /// One pass over the whole index, the way queries ran before they were split.
     fn single_pass(index: &Index, q: &str, prefix: Option<&str>, limit: usize) -> Vec<String> {
         let pattern = Pattern::parse(q, CaseMatching::Smart, Normalization::Smart);
         let mut keys = top_keys(
             index,
             0..index.entries.len(),
-            &pattern,
-            prefix,
-            false,
-            limit,
-            &ReadFilter::all(),
+            &QueryScan {
+                pattern: &pattern,
+                prefix,
+                hidden: false,
+                limit,
+                filter: &ReadFilter::all(),
+                cancelled: &AtomicBool::new(false),
+            },
         );
         keys.sort_unstable_by(|a, b| b.cmp(a));
         keys.into_iter()
@@ -745,11 +910,18 @@ mod tests {
             ("d", None, 1000),
         ] {
             let pattern = Pattern::parse(q, CaseMatching::Smart, Normalization::Smart);
-            let got: Vec<String> =
-                run_query(&index, &pattern, prefix, false, limit, &ReadFilter::all())
-                    .into_iter()
-                    .map(|h| h.path)
-                    .collect();
+            let got: Vec<String> = run_query(
+                &index,
+                &pattern,
+                prefix,
+                false,
+                limit,
+                &ReadFilter::all(),
+                &AtomicBool::new(false),
+            )
+            .into_iter()
+            .map(|h| h.path)
+            .collect();
             assert_eq!(got, single_pass(&index, q, prefix, limit), "{q}");
             assert!(got.len() <= limit);
         }

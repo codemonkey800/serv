@@ -17,14 +17,13 @@ use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::Response;
-use futures_util::StreamExt;
 
 use super::{
     Door, Preconditions, WriteError, WriteResult, bad_request, blocking, ctx, decode_value, guard,
     on_conflict_param, preconditions, put_response, raw_params, raw_path, upload_response,
     write_error,
 };
-use crate::access::Op;
+use crate::access::{Caller, Op};
 use crate::api::authz::Asker;
 use crate::safe_path;
 use crate::state::AppState;
@@ -34,6 +33,8 @@ use crate::write::{self, OnConflict, Placed};
 const UPLOAD_OFFSET: HeaderName = HeaderName::from_static("upload-offset");
 const UPLOAD_LENGTH: &str = "upload-length";
 const UPLOAD_TOKEN: &str = "upload-token";
+/// Minimum length of an anonymous resumable upload's token.
+const MIN_ANONYMOUS_TOKEN_LENGTH: usize = 16;
 
 /// `PATCH /__serv/api/fs/upload?path=<dir>&name=<name>&onConflict=...`.
 pub async fn patch(State(s): State<AppState>, req: Request) -> Response {
@@ -162,9 +163,17 @@ fn number(headers: &HeaderMap, name: &str) -> Result<u64, Response> {
         .map_err(|_| bad_request(&format!("{name} is too large")))
 }
 
-/// The optional `Upload-Token`, checked.
-fn token(headers: &HeaderMap) -> Result<Option<String>, Response> {
-    match single(headers, UPLOAD_TOKEN)? {
+/// Checks the `Upload-Token`, which anonymous callers must supply.
+fn token(asker: &Asker, headers: &HeaderMap) -> Result<Option<String>, Response> {
+    let token = single(headers, UPLOAD_TOKEN)?;
+    if asker.caller == Caller::Anonymous
+        && token.is_none_or(|t| t.len() < MIN_ANONYMOUS_TOKEN_LENGTH)
+    {
+        return Err(bad_request(&format!(
+            "anonymous resumable uploads need an Upload-Token of at least {MIN_ANONYMOUS_TOKEN_LENGTH} characters"
+        )));
+    }
+    match token {
         None => Ok(None),
         Some(t) if partial::valid_token(t) => Ok(Some(t.to_string())),
         Some(_) => Err(bad_request("Upload-Token is not valid")),
@@ -253,7 +262,7 @@ pub(super) async fn patch_with(
         Ok(n) => n,
         Err(r) => return r,
     };
-    let token = match token(headers) {
+    let token = match token(asker, headers) {
         Ok(t) => t,
         Err(r) => return r,
     };
@@ -319,9 +328,13 @@ pub(super) async fn patch_with(
         }
     };
     up.part = partial::part_path(&ctx, &up, token.as_deref());
-    let writer = s
+    let writer = match s
         .partials
-        .writer(up.part.clone(), ctx.upload_mode.is_some());
+        .writer(up.part.clone(), ctx.upload_mode.is_some())
+    {
+        Ok(writer) => writer,
+        Err(e) => return write_error(s, asker, e),
+    };
     // Whatever way this request ends, the handle it opened is let go.
     let _release = Release(writer.clone());
     let check = writer.clone();
@@ -331,13 +344,13 @@ pub(super) async fn patch_with(
 
     let mut stream = req.into_body().into_data_stream();
     let mut pos = offset;
-    while let Some(chunk) = stream.next().await {
-        let Ok(chunk) = chunk else {
-            return bad_request("the upload was interrupted");
+    loop {
+        let chunk = match super::next_upload_chunk(&mut stream, ctx.body_idle_timeout).await {
+            Ok(Some(Ok(chunk))) => chunk,
+            Ok(Some(Err(_))) => return bad_request("the upload was interrupted"),
+            Ok(None) => break,
+            Err(e) => return write_error(s, asker, e),
         };
-        if chunk.is_empty() {
-            continue;
-        }
         // The extra bytes are never written.
         if chunk.len() as u64 > length - pos {
             return bad_request("the body is longer than Upload-Length allows");
@@ -386,7 +399,7 @@ pub(super) async fn head_with(
     name: String,
     headers: &HeaderMap,
 ) -> Response {
-    let token = match token(headers) {
+    let token = match token(asker, headers) {
         Ok(t) => t,
         Err(r) => return r,
     };
@@ -417,7 +430,7 @@ pub(super) async fn delete_with(
     name: String,
     headers: &HeaderMap,
 ) -> Response {
-    let token = match token(headers) {
+    let token = match token(asker, headers) {
         Ok(t) => t,
         Err(r) => return r,
     };
