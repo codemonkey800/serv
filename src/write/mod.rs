@@ -26,7 +26,6 @@ use crate::files::mime;
 use crate::names::{Excluded, NameFilter};
 use crate::safe_path::{self, PathError, ResolveOpts, Resolved, Root};
 
-#[cfg(unix)]
 mod folder;
 mod mode;
 pub(crate) mod mv;
@@ -35,6 +34,9 @@ pub mod precond;
 #[cfg(unix)]
 mod remove;
 
+// TODO(#111): the unused-import allowance is lifted in task 10.
+#[allow(unused_imports)]
+pub(crate) use folder::{Folder, Stat};
 pub use mode::{ModeError, UploadMode};
 pub use mv::move_entry;
 pub use partial::{AppendError, Partials, Writer};

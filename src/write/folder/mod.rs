@@ -1,105 +1,178 @@
 //! Folder handles for writes.
 //!
-//! A [`Folder`] is a descriptor reached from `/` without following any symlink, so work done
-//! through it cannot be redirected by a component that is swapped for a link or renamed after
-//! the path was checked.
+//! A [`Folder`] is the folder a write acts in. On Unix it is a descriptor reached from `/`
+//! without following any symlink, so work done through it cannot be redirected by a component
+//! that is swapped for a link or renamed after the path was checked: every entry is touched with
+//! a `*at` call on that descriptor. Elsewhere it is the canonical path and the same `std::fs`
+//! calls as before, with the callers' existing rechecks.
+//!
+//! The one place `unsafe` and the platform `cfg`s live is this module, so call sites have the
+//! same shape on every OS.
 
-use std::ffi::{CString, OsStr};
-use std::io;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::os::unix::ffi::OsStrExt;
-use std::path::{Component, Path, PathBuf};
+use std::fs;
 
-use super::WriteResult;
-use crate::safe_path::PathError;
-
+#[cfg(unix)]
 mod unix;
-
-use unix::{DIRECTORY_FLAGS, TRANSIT_ACCESS, owned_fd};
-
+#[cfg(unix)]
+pub(crate) use unix::Folder;
+#[cfg(unix)]
 pub(super) use unix::{Directory, open_folder};
 
-/// An open folder and the canonical path it was reached by.
-pub(super) struct Folder {
-    path: PathBuf,
-    fd: OwnedFd,
+#[cfg(not(unix))]
+mod other;
+#[cfg(not(unix))]
+pub(crate) use other::Folder;
+
+#[cfg(test)]
+mod tests;
+
+/// A folder was swapped for a link, or replaced by something else, after it was checked (409).
+pub(crate) const PATH_CHANGED: &str = "the folder changed during the request";
+
+/// What kind of entry a [`Stat`] describes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    File,
+    Dir,
+    Symlink,
+    Other,
+}
+
+/// What `lstat` says about an entry: the kind, size, identity and ownership, without the
+/// timestamps. Off Unix only the kind and the size are real; the rest are zero.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Stat {
+    kind: Kind,
+    len: u64,
+    dev: u64,
+    ino: u64,
+    nlink: u64,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+}
+
+// TODO(#111): the dead-code allowance is lifted in task 10, once every accessor has a caller.
+#[allow(dead_code)]
+impl Stat {
+    pub(crate) fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    pub(crate) fn is_file(&self) -> bool {
+        self.kind == Kind::File
+    }
+
+    pub(crate) fn is_dir(&self) -> bool {
+        self.kind == Kind::Dir
+    }
+
+    pub(crate) fn is_symlink(&self) -> bool {
+        self.kind == Kind::Symlink
+    }
+
+    pub(crate) fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// The device the entry is on.
+    pub(crate) fn dev(&self) -> u64 {
+        self.dev
+    }
+
+    /// The entry's inode number.
+    pub(crate) fn ino(&self) -> u64 {
+        self.ino
+    }
+
+    pub(crate) fn nlink(&self) -> u64 {
+        self.nlink
+    }
+
+    /// The type and permission bits (`st_mode`).
+    pub(crate) fn mode(&self) -> u32 {
+        self.mode
+    }
+
+    pub(crate) fn uid(&self) -> u32 {
+        self.uid
+    }
+
+    pub(crate) fn gid(&self) -> u32 {
+        self.gid
+    }
+
+    /// Both describe the same entry: same device and inode. Always `false` off Unix, where the
+    /// identity is not known.
+    pub(crate) fn same_entry(&self, other: &Stat) -> bool {
+        cfg!(unix) && self.dev == other.dev && self.ino == other.ino
+    }
+}
+
+impl From<&fs::Metadata> for Stat {
+    fn from(meta: &fs::Metadata) -> Self {
+        let kind = if meta.is_file() {
+            Kind::File
+        } else if meta.is_dir() {
+            Kind::Dir
+        } else if meta.is_symlink() {
+            Kind::Symlink
+        } else {
+            Kind::Other
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                kind,
+                len: meta.len(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+                nlink: meta.nlink(),
+                mode: meta.mode(),
+                uid: meta.uid(),
+                gid: meta.gid(),
+            }
+        }
+        #[cfg(not(unix))]
+        Self {
+            kind,
+            len: meta.len(),
+            dev: 0,
+            ino: 0,
+            nlink: 1,
+            mode: 0,
+            uid: 0,
+            gid: 0,
+        }
+    }
 }
 
 impl Folder {
-    /// Open `dir`, a canonical path below `root`, one component at a time from `/`.
-    ///
-    /// Every component is opened with `O_NOFOLLOW | O_DIRECTORY`, so a link or a non-folder on
-    /// the way fails instead of being followed. Ancestors, and the folder itself, are opened
-    /// search-only (`O_PATH` / `O_SEARCH`) where the platform has that, so a folder that can be
-    /// entered but not read is still usable.
-    pub(super) fn open(root: &Path, dir: &Path) -> WriteResult<Self> {
-        if !dir.starts_with(root) {
-            return Err(PathError::Forbidden.into());
+    /// Canonicalize `dir` and open it as its own root, for unit tests.
+    #[cfg(test)]
+    pub(crate) fn at(dir: &std::path::Path) -> super::WriteResult<Self> {
+        let dir = dir.canonicalize()?;
+        Self::open(&dir, &dir)
+    }
+}
+
+#[cfg(test)]
+type OpenHook = Box<dyn FnOnce(&std::path::Path)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once, at the start of the next `Folder::open*` on this thread, with the path about
+    /// to be walked. Tests swap a folder for a link, or move one away, inside it.
+    pub(crate) static BEFORE_OPEN: std::cell::Cell<Option<OpenHook>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn run_before_open(path: &std::path::Path) {
+    BEFORE_OPEN.with(|hook| {
+        if let Some(hook) = hook.take() {
+            hook(path);
         }
-        let below = dir
-            .strip_prefix("/")
-            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-        // SAFETY: The pathname is NUL-terminated and the flags do not require a mode.
-        let mut fd =
-            owned_fd(unsafe { libc::open(c"/".as_ptr(), DIRECTORY_FLAGS | TRANSIT_ACCESS) })?;
-        for part in below.components() {
-            let Component::Normal(part) = part else {
-                return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
-            };
-            let part = CString::new(part.as_bytes()).map_err(io::Error::from)?;
-            fd = open_folder(fd.as_raw_fd(), &part, TRANSIT_ACCESS)?;
-        }
-        Ok(Self {
-            path: dir.to_path_buf(),
-            fd,
-        })
-    }
-
-    /// Open the folder holding `path` and return it with the final name.
-    pub(super) fn open_parent<'a>(root: &Path, path: &'a Path) -> WriteResult<(Self, &'a OsStr)> {
-        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-            return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
-        };
-        Ok((Self::open(root, parent)?, name))
-    }
-
-    /// Open the folder `name` inside this one, again without following a link.
-    #[allow(dead_code)] // TODO(#111): lifted in task 10
-    pub(super) fn open_dir(&self, name: &OsStr) -> WriteResult<Self> {
-        let cname = CString::new(name.as_bytes()).map_err(io::Error::from)?;
-        let fd = open_folder(self.fd.as_raw_fd(), &cname, TRANSIT_ACCESS)?;
-        Ok(Self {
-            path: self.path.join(name),
-            fd,
-        })
-    }
-
-    /// Open the folder `name` inside this one for reading its entries.
-    pub(super) fn open_listing(&self, name: &OsStr) -> WriteResult<OwnedFd> {
-        let name = CString::new(name.as_bytes()).map_err(io::Error::from)?;
-        open_folder(self.fd.as_raw_fd(), &name, libc::O_RDONLY)
-    }
-
-    /// Open a folder by `path`, following links, for reading its entries.
-    ///
-    /// This is the path-based open the descriptor walk replaces; it exists only for callers
-    /// that still hold a plain path.
-    pub(super) fn open_by_path(path: &Path) -> io::Result<Self> {
-        let cpath = CString::new(path.as_os_str().as_bytes()).map_err(io::Error::from)?;
-        // SAFETY: The pathname is NUL-terminated and the flags do not require a mode.
-        let fd = owned_fd(unsafe { libc::open(cpath.as_ptr(), DIRECTORY_FLAGS | libc::O_RDONLY) })?;
-        Ok(Self {
-            path: path.to_path_buf(),
-            fd,
-        })
-    }
-
-    #[allow(dead_code)] // TODO(#111): lifted in task 10
-    pub(super) fn path(&self) -> &Path {
-        &self.path
-    }
-
-    pub(super) fn fd(&self) -> RawFd {
-        self.fd.as_raw_fd()
-    }
+    });
 }

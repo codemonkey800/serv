@@ -90,7 +90,7 @@ fn remove_folder(
         // SAFETY: A successful fstatat initialized stat.
         let stat = unsafe { stat.assume_init() };
         if stat.st_mode & libc::S_IFMT == libc::S_IFDIR {
-            let child = open_folder(fd, entry, libc::O_RDONLY)?;
+            let child = open_folder(fd, entry, libc::O_RDONLY, DELETE_TREE_CONFLICT)?;
             remove_folder(fd, entry, child, names, depth + 1, entries)?;
         } else {
             unlink_entry(fd, entry, 0)?;
