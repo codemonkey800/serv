@@ -751,8 +751,8 @@ fn copy_file(
     check_size(len, max)?;
     // The part file starts private when a mode will be set on it, as an upload's does.
     let private = ctx.upload_mode.is_some();
-    let mut out = create_part(&up.part, private)?;
-    let _guard = PartGuard(up.part.clone());
+    let mut out = write::open_part(ctx, &up, private)?;
+    let _guard = PartGuard::new(ctx, &up);
     // One byte past the limit tells a file that grew while it was copied.
     let limit = budget.min(max.unwrap_or(u64::MAX)).saturating_add(1);
     let written = io::copy(&mut (&mut input).take(limit), &mut out)?;
@@ -844,19 +844,6 @@ fn recheck_source(file: &fs::File, path: &Path, folder: &Path) -> WriteResult<()
 const COPY_BYTES_EXCEEDED: &str = "the folder holds too many bytes to copy";
 const CHANGED: &str = "the source changed while it was being copied";
 const CANCELLED: &str = "the request was cancelled";
-
-fn create_part(part: &Path, private: bool) -> io::Result<fs::File> {
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    if private {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    #[cfg(not(unix))]
-    let _ = private;
-    opts.open(part)
-}
 
 #[cfg(test)]
 mod tests {

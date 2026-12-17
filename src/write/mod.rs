@@ -1277,6 +1277,8 @@ fn rename_no_replace_platform(from: &Path, to: &Path) -> io::Result<()> {
 /// it was placed (and `part` is gone); `Ok(false)` means the name is taken and `part` is still
 /// there. A hard link is atomic no-replace; filesystems without them use
 /// [`reserve_then_rename`].
+// TODO(#111): on Unix only the tests and `rename_no_replace` call this now; task 10 moves it.
+#[cfg_attr(unix, allow(dead_code))]
 fn place_no_replace(part: &Path, target: &Path) -> io::Result<bool> {
     match fs::hard_link(part, target) {
         Ok(()) => {
@@ -1293,6 +1295,8 @@ fn place_no_replace(part: &Path, target: &Path) -> io::Result<bool> {
 
 /// Fallback for filesystems without hard links: `create_new` atomically claims the name (and
 /// never follows a symlink), then the part file is renamed over the empty placeholder.
+// TODO(#111): on Unix only the tests call this now; task 10 moves it.
+#[cfg_attr(unix, allow(dead_code))]
 fn reserve_then_rename(part: &Path, target: &Path) -> io::Result<bool> {
     match fs::OpenOptions::new()
         .write(true)
@@ -1314,28 +1318,31 @@ fn reserve_then_rename(part: &Path, target: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
-/// Places `part` as `name` in `dir`, or as the first free `name (n)` up to `max`. Returns the
-/// name that was used.
+/// Places the file `part` as `name` in `dir`, or as the first free `name (n)` up to `max`.
+/// Returns the name that was used. `TargetLocks` and `reserved` are keyed by path, so they
+/// get the folder's canonical path joined with the name.
 fn place_numbered(
     locks: &TargetLocks,
-    part: &Path,
-    dir: &Path,
+    dir: &Folder,
+    part: &OsStr,
     name: &str,
     max: u32,
     reserved: impl Fn(&Path) -> bool,
 ) -> WriteResult<String> {
-    if place_no_replace(part, &dir.join(name))? {
+    if dir.place_no_replace(part, OsStr::new(name))? {
         return Ok(name.to_string());
     }
     for n in 1..=max {
         let candidate = check_numbered_name(name, n)?;
-        let target = dir.join(&candidate);
+        let target = dir.path().join(&candidate);
         if reserved(&target) {
             continue;
         }
         // The original name is already locked. Numbering always lengthens the name, so
         // another placement can never acquire these locks in reverse order.
-        if locks.with_lock(&target, || place_no_replace(part, &target))? {
+        if locks.with_lock(&target, || {
+            dir.place_no_replace(part, OsStr::new(&candidate))
+        })? {
             return Ok(candidate);
         }
     }
@@ -1416,28 +1423,34 @@ fn place_upload(ctx: &Ctx, up: &UploadTarget) -> WriteResult<Placed> {
     if !up.preconditions.holds(current.as_ref()) {
         return Err(WriteError::Precondition);
     }
+    // The folder is opened once, without following a link, and everything below acts in it: a
+    // folder swapped or renamed since the check can't redirect the placement. The part file
+    // lives in the same folder, so one that was moved away takes the part with it (404).
+    let (dir, file_name) = Folder::open_parent(&ctx.root.canon, &up.target)?;
+    let part_name = up
+        .part
+        .file_name()
+        .ok_or(WriteError::BadRequest("invalid name"))?;
     if let Some(edit_target) = &up.edit_target {
-        // TODO(#111): task 7 opens the folder once for the whole placement.
-        let (dir, name) = Folder::open_parent(&ctx.root.canon, &up.target)?;
-        edit_target.recheck(&dir, name, current.as_ref())?;
+        edit_target.recheck(&dir, file_name, current.as_ref())?;
     }
 
     let mut name = up.file_name.clone();
     let mut target = up.target.clone();
     let mut replaced = false;
     if up.preconditions.requires_absent() {
-        if !place_no_replace(&up.part, &up.target)? {
+        if !dir.place_no_replace(part_name, file_name)? {
             return Err(WriteError::Precondition);
         }
     } else if up.edit_target == Some(EditTarget::Absent) {
-        if !place_no_replace(&up.part, &up.target)? {
+        if !dir.place_no_replace(part_name, file_name)? {
             return Err(WriteError::Conflict(FILE_EXISTS));
         }
     } else {
         match up.on_conflict {
             OnConflict::Overwrite => {
                 // The folder check already looked at the target, so this is the same stat.
-                match fs::symlink_metadata(&up.target) {
+                match dir.lstat(file_name) {
                     Ok(m) if m.is_dir() => {
                         return Err(WriteError::Conflict("a folder has that name"));
                     }
@@ -1445,7 +1458,7 @@ fn place_upload(ctx: &Ctx, up: &UploadTarget) -> WriteResult<Placed> {
                     // and raw `PUT`/`PATCH` calls ignore DAV locks and may have filled it.
                     Ok(m)
                         if up.replaces_empty.is_some_and(|id| {
-                            !(m.is_file() && m.len() == 0 && file_id(&m) == id)
+                            !(m.is_file() && m.len() == 0 && (m.dev(), m.ino()) == id)
                         }) =>
                     {
                         return Err(WriteError::Conflict(FILE_EXISTS));
@@ -1453,30 +1466,27 @@ fn place_upload(ctx: &Ctx, up: &UploadTarget) -> WriteResult<Placed> {
                     Ok(_) => replaced = true,
                     Err(_) => {}
                 }
-                fs::rename(&up.part, &up.target)?;
+                dir.rename(part_name, &dir, file_name)?;
             }
             OnConflict::Fail => {
-                if !place_no_replace(&up.part, &up.target)? {
+                if !dir.place_no_replace(part_name, file_name)? {
                     return Err(WriteError::Conflict(FILE_EXISTS));
                 }
             }
             OnConflict::Rename => {
-                let Some(dir) = up.target.parent() else {
-                    return Err(WriteError::BadRequest("invalid name"));
-                };
                 name = place_numbered(
                     &ctx.target_locks,
-                    &up.part,
-                    dir,
+                    &dir,
+                    part_name,
                     &up.file_name,
                     MAX_COPIES,
                     |target| safe_path::check_cache_target(&ctx.root, &ctx.names, target).is_err(),
                 )?;
-                target = dir.join(&name);
+                target = dir.path().join(&name);
             }
         }
     }
-    sync_dir(&target);
+    dir.sync();
     let meta = fs::metadata(&target)?;
     let etag = crate::files::etag(meta.len(), meta.modified()?);
     let entry = ctx.entry(&up.dir_rel, &name, &target)?;
@@ -1487,25 +1497,42 @@ fn place_upload(ctx: &Ctx, up: &UploadTarget) -> WriteResult<Placed> {
     })
 }
 
-/// Best-effort fsync of the folder holding `path`, so the rename is durable.
-fn sync_dir(path: &Path) {
-    #[cfg(unix)]
-    if let Some(dir) = path.parent()
-        && let Ok(f) = fs::File::open(dir)
-    {
-        let _ = f.sync_all();
-    }
-    #[cfg(not(unix))]
-    let _ = path;
+/// Creates the part file of a prepared upload, in the folder it will be placed in. The folder is
+/// opened from the root without following a link, so a folder swapped for a link since
+/// [`prepare_upload`] is a `409`, and nothing is created outside. With `private` set (an upload
+/// mode is configured) it starts at `0600` on Unix, so no other local user can open it before
+/// [`finish_upload`] sets the final mode. Off Unix there are no file modes, so `private` does
+/// nothing.
+pub fn open_part(ctx: &Ctx, up: &UploadTarget, private: bool) -> WriteResult<fs::File> {
+    let (dir, name) = Folder::open_parent(&ctx.root.canon, &up.part)?;
+    Ok(dir.create_new(name, private)?)
 }
 
 /// Deletes the part file when dropped, so errors, 413s and client disconnects (which drop
 /// the handler future) leave nothing behind.
-pub struct PartGuard(pub PathBuf);
+///
+/// The folder is opened again from the root without following a link. If that fails (the folder
+/// moved or was swapped) the part is left, hidden, for the next startup scan: it is never
+/// removed through a path that changed.
+pub struct PartGuard {
+    root: PathBuf,
+    part: PathBuf,
+}
+
+impl PartGuard {
+    pub fn new(ctx: &Ctx, up: &UploadTarget) -> Self {
+        Self {
+            root: ctx.root.canon.clone(),
+            part: up.part.clone(),
+        }
+    }
+}
 
 impl Drop for PartGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        if let Ok((dir, name)) = Folder::open_parent(&self.root, &self.part) {
+            let _ = dir.unlink(name);
+        }
     }
 }
 
@@ -1795,6 +1822,217 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&outside_file).unwrap(), "outside");
         assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 1);
+    }
+
+    /// Prepares `file.txt` in `/sub` (the file exists there first for an edit), opens and fills
+    /// its part file, then moves the folder aside and plants a link to `outside` (which holds a
+    /// `file.txt` of its own) at its path. Returns the prepared target.
+    #[cfg(unix)]
+    fn upload_with_swapped_folder(
+        ctx: &Ctx,
+        outside: &Path,
+        on_conflict: OnConflict,
+        edit: bool,
+    ) -> (UploadTarget, fs::File) {
+        use std::io::Write;
+
+        let root = ctx.root.canon.clone();
+        fs::create_dir(root.join("sub")).unwrap();
+        fs::write(outside.join("file.txt"), "outside").unwrap();
+        let up = if edit {
+            fs::write(root.join("sub/file.txt"), "inside").unwrap();
+            prepare_edit(
+                ctx,
+                "/sub",
+                "file.txt",
+                on_conflict,
+                Preconditions::default(),
+            )
+        } else {
+            prepare_upload(
+                ctx,
+                "/sub",
+                "file.txt",
+                on_conflict,
+                Preconditions::default(),
+            )
+        }
+        .unwrap();
+        let mut part = open_part(ctx, &up, false).unwrap();
+        part.write_all(b"new").unwrap();
+        fs::rename(root.join("sub"), root.join("old")).unwrap();
+        std::os::unix::fs::symlink(outside, root.join("sub")).unwrap();
+        (up, part)
+    }
+
+    /// The outside folder is as it was: only its own `file.txt`, unchanged.
+    #[cfg(unix)]
+    fn assert_outside_untouched(outside: &Path) {
+        assert_eq!(fs::read_dir(outside).unwrap().count(), 1);
+        assert_eq!(
+            fs::read_to_string(outside.join("file.txt")).unwrap(),
+            "outside"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_part_refuses_a_folder_swapped_for_a_link() {
+        let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let ctx = race_ctx(dir.path());
+        let root = ctx.root.canon.clone();
+        fs::create_dir(root.join("sub")).unwrap();
+        let up = prepare_upload(
+            &ctx,
+            "/sub",
+            "file.txt",
+            OnConflict::Fail,
+            Preconditions::default(),
+        )
+        .unwrap();
+        swap_for_link(&root, outside.path())();
+
+        let result = open_part(&ctx, &up, false);
+
+        assert!(
+            matches!(result, Err(WriteError::Conflict(folder::PATH_CHANGED))),
+            "{result:?}"
+        );
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_part_makes_a_private_part_file_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = race_ctx(dir.path());
+        let up = prepare_upload(
+            &ctx,
+            "/",
+            "file.txt",
+            OnConflict::Fail,
+            Preconditions::default(),
+        )
+        .unwrap();
+
+        let private = open_part(&ctx, &up, true).unwrap();
+        assert_eq!(
+            private.metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // The part file is `create_new`: a second one with the same name is refused.
+        assert!(open_part(&ctx, &up, false).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finish_upload_places_nothing_through_a_swapped_folder() {
+        for (on_conflict, edit) in [
+            (OnConflict::Fail, false),
+            (OnConflict::Overwrite, false),
+            (OnConflict::Rename, false),
+            (OnConflict::Overwrite, true),
+        ] {
+            let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let ctx = race_ctx(dir.path());
+            let root = ctx.root.canon.clone();
+            let (up, part) = upload_with_swapped_folder(&ctx, outside.path(), on_conflict, edit);
+
+            let result = finish_upload(&ctx, &up, part);
+
+            // A name-based policy check may refuse first, so no exact status is asserted.
+            assert!(result.is_err(), "{on_conflict:?} edit={edit}: {result:?}");
+            assert_outside_untouched(outside.path());
+            // The moved folder keeps the part (the guard removes it) and gets nothing placed.
+            if edit {
+                let kept = fs::read_to_string(root.join("old/file.txt")).unwrap();
+                assert_eq!(kept, "inside");
+            } else {
+                assert!(!root.join("old/file.txt").exists(), "{on_conflict:?}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finish_upload_refuses_a_swapped_folder_with_a_conflict_without_a_policy_catch() {
+        // The link is planted after the policy pass inside `finish_upload`: the first open of the
+        // placement sees a link where the folder was.
+        let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let ctx = race_ctx(dir.path());
+        let root = ctx.root.canon.clone();
+        fs::create_dir(root.join("sub")).unwrap();
+        fs::write(outside.path().join("file.txt"), "outside").unwrap();
+        let up = prepare_upload(
+            &ctx,
+            "/sub",
+            "file.txt",
+            OnConflict::Overwrite,
+            Preconditions::default(),
+        )
+        .unwrap();
+        let part = open_part(&ctx, &up, false).unwrap();
+        folder::BEFORE_OPEN.set(Some(Box::new({
+            let (root, outside) = (root.clone(), outside.path().to_path_buf());
+            move |_| {
+                fs::rename(root.join("sub"), root.join("old")).unwrap();
+                std::os::unix::fs::symlink(&outside, root.join("sub")).unwrap();
+            }
+        })));
+
+        let result = finish_upload(&ctx, &up, part);
+
+        assert!(
+            matches!(result, Err(WriteError::Conflict(folder::PATH_CHANGED))),
+            "{result:?}"
+        );
+        assert_outside_untouched(outside.path());
+        assert!(!root.join("old/file.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_a_part_guard_after_a_swap_removes_nothing_outside() {
+        let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let ctx = race_ctx(dir.path());
+        let root = ctx.root.canon.clone();
+        let (up, part) = upload_with_swapped_folder(&ctx, outside.path(), OnConflict::Fail, false);
+        // A file of the part's name outside, which a path-based removal would hit.
+        let same_name = outside.path().join(up.part.file_name().unwrap());
+        fs::write(&same_name, "keep").unwrap();
+        let guard = PartGuard::new(&ctx, &up);
+        drop(part);
+
+        drop(guard);
+
+        assert_eq!(fs::read_to_string(&same_name).unwrap(), "keep");
+        // The part stays in the folder that was moved: hidden, for the next startup scan.
+        assert!(root.join("old").join(up.part.file_name().unwrap()).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_a_part_guard_removes_the_part_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = race_ctx(dir.path());
+        let up = prepare_upload(
+            &ctx,
+            "/",
+            "file.txt",
+            OnConflict::Fail,
+            Preconditions::default(),
+        )
+        .unwrap();
+        let part = open_part(&ctx, &up, false).unwrap();
+        let guard = PartGuard::new(&ctx, &up);
+        assert!(up.part.exists());
+        drop(part);
+
+        drop(guard);
+
+        assert!(!up.part.exists());
     }
 
     #[cfg(unix)]
@@ -2132,8 +2370,8 @@ mod tests {
         let part = part(dir.path(), "new");
         let name = place_numbered(
             &TargetLocks::default(),
-            &part,
-            dir.path(),
+            &Folder::at(dir.path()).unwrap(),
+            part.file_name().unwrap(),
             "f.txt",
             2,
             |_| false,
@@ -2154,8 +2392,8 @@ mod tests {
         let part = part(dir.path(), "new");
         let name = place_numbered(
             &TargetLocks::default(),
-            &part,
-            dir.path(),
+            &Folder::at(dir.path()).unwrap(),
+            part.file_name().unwrap(),
             "f.txt",
             2,
             |_| false,
@@ -2173,8 +2411,8 @@ mod tests {
         let part = part(dir.path(), "new");
         let err = place_numbered(
             &TargetLocks::default(),
-            &part,
-            dir.path(),
+            &Folder::at(dir.path()).unwrap(),
+            part.file_name().unwrap(),
             "f.txt",
             2,
             |_| false,
@@ -2192,9 +2430,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join("d")).unwrap();
         let part = part(dir.path(), "new");
-        let name = place_numbered(&TargetLocks::default(), &part, dir.path(), "d", 2, |_| {
-            false
-        })
+        let name = place_numbered(
+            &TargetLocks::default(),
+            &Folder::at(dir.path()).unwrap(),
+            part.file_name().unwrap(),
+            "d",
+            2,
+            |_| false,
+        )
         .unwrap();
         assert_eq!(name, "d (1)");
         assert!(dir.path().join("d").is_dir());
@@ -2207,9 +2450,14 @@ mod tests {
         let name = format!("{}.txt", "x".repeat(251));
         fs::write(dir.path().join(&name), "old").unwrap();
         let part = part(dir.path(), "new");
-        let err = place_numbered(&TargetLocks::default(), &part, dir.path(), &name, 2, |_| {
-            false
-        })
+        let err = place_numbered(
+            &TargetLocks::default(),
+            &Folder::at(dir.path()).unwrap(),
+            part.file_name().unwrap(),
+            &name,
+            2,
+            |_| false,
+        )
         .unwrap_err();
         assert!(matches!(
             err,
