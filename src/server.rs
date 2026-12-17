@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::pin::{Pin, pin};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use std::task::{Context as TaskContext, Poll, ready};
 use std::time::{Duration, Instant};
@@ -205,7 +205,7 @@ pub async fn bind_first_free(
     })
 }
 
-/// Maximum time to establish TLS or receive the first request's headers.
+/// Maximum time to establish TLS, and to receive each request's headers.
 const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum time to keep a persistent connection open between requests.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -438,18 +438,16 @@ async fn serve_http<I, S>(
         + 'static,
     S::Future: Send,
 {
-    let reads = Arc::new(AtomicUsize::new(0));
+    let header_state = Arc::new(HeaderState::default());
     let io = HeaderIo {
         inner: io,
-        reads: reads.clone(),
+        state: header_state.clone(),
     };
-    let reading_headers = Arc::new(AtomicBool::new(false));
     let mut builder = Builder::new(TokioExecutor::new());
     builder
         .http1()
         .timer(HeaderTimer {
-            reads,
-            reading_headers: reading_headers.clone(),
+            state: header_state.clone(),
         })
         .header_read_timeout(limits.header_timeout);
     builder.http2().timer(TokioTimer::new());
@@ -475,7 +473,7 @@ async fn serve_http<I, S>(
                             return;
                         }
                         // HTTP/1 headers that have started get their own deadline.
-                        if !reading_headers.load(Ordering::Relaxed) {
+                        if !header_state.reading_headers() {
                             return;
                         }
                         if activity.changed().await.is_err() {
@@ -570,11 +568,38 @@ impl HttpBody for TrackedBody {
     }
 }
 
-/// Hyper creates its HTTP/1 timer before attempting the first read of a request. Keep that
-/// timer asleep until bytes arrive so a quiet keep-alive can use the separate idle deadline.
+/// Connection state shared by [`HeaderIo`], [`HeaderTimer`] and the idle watchdog.
+#[derive(Default)]
+struct HeaderState {
+    /// Number of socket reads that delivered bytes.
+    reads: AtomicUsize,
+    /// Whether the most recent socket read delivered bytes. Cleared by a pending read, EOF or
+    /// an error.
+    unread: AtomicBool,
+    /// Id of the header sleep that is counting down, or 0 for none.
+    armed: AtomicU64,
+    /// Source of sleep ids. Ids start at 1.
+    next_id: AtomicU64,
+}
+
+impl HeaderState {
+    fn reading_headers(&self) -> bool {
+        self.armed.load(Ordering::Relaxed) != 0
+    }
+}
+
+/// Hyper creates its HTTP/1 timer before attempting the first read of a request's head. Keep
+/// that timer asleep until bytes arrive so a quiet keep-alive can use the separate idle
+/// deadline. When the connection already holds unparsed bytes for the request, no further read
+/// will happen, so the timer starts counting at once.
+///
+/// This relies on how Hyper 1.x reads: outside of parsing a head it reads the socket only
+/// when its buffer is empty, and it does one such read when a connection goes idle. So "the
+/// last read delivered bytes" at the moment Hyper creates the timer means Hyper is holding the
+/// next request's bytes. Re-check this on Hyper upgrades; the pipelining and keep-alive tests
+/// in `tests/timeouts.rs` fail if it stops holding.
 struct HeaderTimer {
-    reads: Arc<AtomicUsize>,
-    reading_headers: Arc<AtomicBool>,
+    state: Arc<HeaderState>,
 }
 
 impl Timer for HeaderTimer {
@@ -583,13 +608,19 @@ impl Timer for HeaderTimer {
     }
 
     fn sleep_until(&self, deadline: Instant) -> Pin<Box<dyn Sleep>> {
-        Box::pin(HeaderSleep {
-            reads: self.reads.clone(),
-            reading_headers: self.reading_headers.clone(),
-            initial_reads: self.reads.load(Ordering::Relaxed),
-            duration: deadline.saturating_duration_since(self.now()),
+        let duration = deadline.saturating_duration_since(self.now());
+        let id = self.state.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut sleep = HeaderSleep {
+            state: self.state.clone(),
+            id,
+            initial_reads: self.state.reads.load(Ordering::Relaxed),
+            duration,
             sleep: None,
-        })
+        };
+        if self.state.unread.load(Ordering::Relaxed) {
+            sleep.arm();
+        }
+        Box::pin(sleep)
     }
 
     fn now(&self) -> Instant {
@@ -598,11 +629,18 @@ impl Timer for HeaderTimer {
 }
 
 struct HeaderSleep {
-    reads: Arc<AtomicUsize>,
-    reading_headers: Arc<AtomicBool>,
+    state: Arc<HeaderState>,
+    id: u64,
     initial_reads: usize,
     duration: Duration,
     sleep: Option<Pin<Box<time::Sleep>>>,
+}
+
+impl HeaderSleep {
+    fn arm(&mut self) {
+        self.state.armed.store(self.id, Ordering::Relaxed);
+        self.sleep = Some(Box::pin(time::sleep(self.duration)));
+    }
 }
 
 impl Future for HeaderSleep {
@@ -610,16 +648,13 @@ impl Future for HeaderSleep {
 
     fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<()> {
         let this = self.get_mut();
-        if this.initial_reads == this.reads.load(Ordering::Relaxed) {
-            return Poll::Pending;
+        if this.sleep.is_none() {
+            if this.initial_reads == this.state.reads.load(Ordering::Relaxed) {
+                return Poll::Pending;
+            }
+            this.arm();
         }
-        this.sleep
-            .get_or_insert_with(|| {
-                this.reading_headers.store(true, Ordering::Relaxed);
-                Box::pin(time::sleep(this.duration))
-            })
-            .as_mut()
-            .poll(cx)
+        this.sleep.as_mut().expect("armed above").as_mut().poll(cx)
     }
 }
 
@@ -627,15 +662,20 @@ impl Sleep for HeaderSleep {}
 
 impl Drop for HeaderSleep {
     fn drop(&mut self) {
+        // Hyper builds a request's new timer before it drops the old one, so only clear the
+        // marker if it is still ours.
         if self.sleep.is_some() {
-            self.reading_headers.store(false, Ordering::Relaxed);
+            let _ =
+                self.state
+                    .armed
+                    .compare_exchange(self.id, 0, Ordering::Relaxed, Ordering::Relaxed);
         }
     }
 }
 
 struct HeaderIo<I> {
     inner: I,
-    reads: Arc<AtomicUsize>,
+    state: Arc<HeaderState>,
 }
 
 impl<I: AsyncRead + Unpin> AsyncRead for HeaderIo<I> {
@@ -646,8 +686,11 @@ impl<I: AsyncRead + Unpin> AsyncRead for HeaderIo<I> {
     ) -> Poll<io::Result<()>> {
         let before = buf.filled().len();
         let result = Pin::new(&mut self.inner).poll_read(cx, buf);
-        if buf.filled().len() > before {
-            self.reads.fetch_add(1, Ordering::Relaxed);
+        if matches!(result, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.state.reads.fetch_add(1, Ordering::Relaxed);
+            self.state.unread.store(true, Ordering::Relaxed);
+        } else {
+            self.state.unread.store(false, Ordering::Relaxed);
         }
         result
     }

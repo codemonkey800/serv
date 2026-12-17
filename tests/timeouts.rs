@@ -44,25 +44,32 @@ async fn connect(server: &common::TestServer) -> TcpStream {
 
 /// Read exactly one response, leaving the connection available for reuse.
 async fn health_response(stream: &mut (impl AsyncRead + Unpin)) {
-    let mut reader = tokio::io::BufReader::new(stream);
-    let mut headers = String::new();
+    health_responses(stream, 1).await;
+}
+
+/// Read exactly `count` responses, leaving the connection available for reuse.
+async fn health_responses(stream: &mut (impl AsyncRead + Unpin), count: usize) {
     use tokio::io::AsyncBufReadExt;
-    loop {
-        let mut line = String::new();
-        assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
-        if line == "\r\n" {
-            break;
+    let mut reader = tokio::io::BufReader::new(stream);
+    for _ in 0..count {
+        let mut headers = String::new();
+        loop {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            headers.push_str(&line);
         }
-        headers.push_str(&line);
+        assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
+        let length = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length: "))
+            .unwrap()
+            .parse()
+            .unwrap();
+        reader.read_exact(&mut vec![0; length]).await.unwrap();
     }
-    assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
-    let length = headers
-        .lines()
-        .find_map(|line| line.strip_prefix("content-length: "))
-        .unwrap()
-        .parse()
-        .unwrap();
-    reader.read_exact(&mut vec![0; length]).await.unwrap();
 }
 
 #[tokio::test]
@@ -222,4 +229,82 @@ async fn idle_http2_connection_times_out() {
         .await
         .expect("HTTP/2 connection should close while idle")
         .expect("HTTP/2 client task should exit");
+}
+
+/// A server where only the header timeout is short, so it can be told from the idle timeout.
+async fn header_only_limit() -> common::TestServer {
+    common::spawn(|config| {
+        config.conn_limits.header_timeout = LIMIT;
+        config.conn_limits.idle_timeout = Duration::from_secs(8);
+    })
+    .await
+}
+
+fn get_with_body(framing: &str, body: &str) -> Vec<u8> {
+    format!("GET /__serv/health HTTP/1.1\r\nHost: localhost\r\n{framing}\r\n\r\n{body}")
+        .into_bytes()
+}
+
+const PARTIAL: &[u8] = b"GET / HTTP/1";
+const CHUNKED_BODY: &str = "5\r\nhello\r\n0\r\n\r\n";
+
+#[tokio::test]
+async fn pipelined_partial_headers_time_out() {
+    let server = header_only_limit().await;
+    let mut stream = connect(&server).await;
+    stream.write_all(&[GET, PARTIAL].concat()).await.unwrap();
+    health_response(&mut stream).await;
+    assert_disconnected(stream).await;
+}
+
+#[tokio::test]
+async fn pipelined_partial_headers_after_a_length_body_time_out() {
+    let server = header_only_limit().await;
+    let mut stream = connect(&server).await;
+    let request = [&get_with_body("Content-Length: 5", "hello")[..], PARTIAL].concat();
+    stream.write_all(&request).await.unwrap();
+    health_response(&mut stream).await;
+    assert_disconnected(stream).await;
+}
+
+#[tokio::test]
+async fn pipelined_partial_headers_after_a_chunked_body_time_out() {
+    let server = header_only_limit().await;
+    let mut stream = connect(&server).await;
+    let request = [
+        &get_with_body("Transfer-Encoding: chunked", CHUNKED_BODY)[..],
+        PARTIAL,
+    ]
+    .concat();
+    stream.write_all(&request).await.unwrap();
+    health_response(&mut stream).await;
+    assert_disconnected(stream).await;
+}
+
+#[tokio::test]
+async fn third_pipelined_request_gets_the_deadline() {
+    let server = header_only_limit().await;
+    let mut stream = connect(&server).await;
+    stream
+        .write_all(&[GET, GET, PARTIAL].concat())
+        .await
+        .unwrap();
+    health_responses(&mut stream, 2).await;
+    assert_disconnected(stream).await;
+}
+
+#[tokio::test]
+async fn idle_keep_alive_after_a_body_outlives_the_header_timeout() {
+    let server = header_only_limit().await;
+    let mut stream = connect(&server).await;
+    for request in [
+        get_with_body("Content-Length: 5", "hello"),
+        get_with_body("Transfer-Encoding: chunked", CHUNKED_BODY),
+    ] {
+        stream.write_all(&request).await.unwrap();
+        health_response(&mut stream).await;
+        tokio::time::sleep(LIMIT + Duration::from_millis(100)).await;
+        stream.write_all(GET).await.unwrap();
+        health_response(&mut stream).await;
+    }
 }
