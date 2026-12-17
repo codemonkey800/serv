@@ -389,21 +389,6 @@ async fn place_upload(
     .map_err(|e| write_error(s, asker, e))
 }
 
-/// Creates the temp part file. With `private` set (an upload mode is configured), it starts at
-/// 0600 on Unix so no other local user can open it before `finish_upload` sets the final mode.
-/// Off Unix there are no file modes, so `private` does nothing.
-async fn open_part(part: &std::path::Path, private: bool) -> std::io::Result<tokio::fs::File> {
-    let mut opts = tokio::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    if private {
-        opts.mode(0o600);
-    }
-    #[cfg(not(unix))]
-    let _ = private;
-    opts.open(part).await
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn do_upload(
     ctx: Ctx,
@@ -447,9 +432,12 @@ pub(crate) async fn stream_into_place(
 ) -> WriteResult<write::Placed> {
     // The part file starts private when a mode will be set on it, so nobody can open it early.
     let private = ctx.upload_mode.is_some() || up.permissions.is_some();
-    let file = open_part(&up.part, private).await?;
-    let _guard = PartGuard(up.part.clone());
-    let mut file = file;
+    let (file, up) = {
+        let c = ctx.clone();
+        blocking(move || Ok((write::open_part(&c, &up, private)?, up))).await?
+    };
+    let _guard = PartGuard::new(&ctx, &up);
+    let mut file = tokio::fs::File::from_std(file);
     let mut stream = body.into_data_stream();
     let mut written: u64 = 0;
     while let Some(chunk) = next_upload_chunk(&mut stream, ctx.body_idle_timeout).await? {
@@ -814,19 +802,6 @@ mod tests {
 
     use super::{Door, fetch_site_allowed, guard, host_is_literal, origin_allowed, origin_matches};
     use crate::access::{Caller, Op};
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn private_part_file_is_created_0600() {
-        use std::os::unix::fs::PermissionsExt;
-
-        use super::open_part;
-        let tmp = tempfile::tempdir().unwrap();
-        let part = tmp.path().join(".serv-upload-test.part");
-        let file = open_part(&part, true).await.unwrap();
-        let mode = file.metadata().await.unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
-    }
 
     #[test]
     fn sec_fetch_site_values() {

@@ -328,13 +328,14 @@ pub(super) async fn patch_with(
         }
     };
     up.part = partial::part_path(&ctx, &up, token.as_deref());
-    let writer = match s
-        .partials
-        .writer(up.part.clone(), ctx.upload_mode.is_some())
-    {
-        Ok(writer) => writer,
-        Err(e) => return write_error(s, asker, e),
-    };
+    let writer =
+        match s
+            .partials
+            .writer(&ctx.root.canon, up.part.clone(), ctx.upload_mode.is_some())
+        {
+            Ok(writer) => writer,
+            Err(e) => return write_error(s, asker, e),
+        };
     // Whatever way this request ends, the handle it opened is let go.
     let _release = Release(writer.clone());
     let check = writer.clone();
@@ -438,7 +439,7 @@ pub(super) async fn delete_with(
     let partials = s.partials.clone();
     let done = blocking(move || -> WriteResult<()> {
         match partial::locate(&ctx, &path, &name, token.as_deref())? {
-            Some(part) => partials.discard(&part),
+            Some(part) => partials.discard(&ctx.root.canon, &part),
             None => Ok(()),
         }
     })

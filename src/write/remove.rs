@@ -1,282 +1,179 @@
-use std::ffi::{CStr, CString, OsStr};
-use std::fs;
-use std::io;
-use std::mem::MaybeUninit;
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
-use std::path::{Component, Path};
-use std::ptr::NonNull;
+use std::ffi::OsStr;
+use std::path::Path;
 
+use super::folder::{Directory, Folder, Stat};
 use super::{
     DELETE_TREE_CONFLICT, NameFilter, WriteError, WriteResult, check_delete_limits,
     check_delete_name,
 };
 
-const DIRECTORY_FLAGS: libc::c_int = libc::O_DIRECTORY | libc::O_CLOEXEC;
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const TRANSIT_ACCESS: libc::c_int = libc::O_PATH;
-#[cfg(any(
-    target_vendor = "apple",
-    target_os = "aix",
-    target_os = "freebsd",
-    target_os = "illumos",
-    target_os = "netbsd",
-    target_os = "solaris",
-))]
-const TRANSIT_ACCESS: libc::c_int = libc::O_SEARCH;
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "android",
-    target_vendor = "apple",
-    target_os = "aix",
-    target_os = "freebsd",
-    target_os = "illumos",
-    target_os = "netbsd",
-    target_os = "solaris",
-)))]
-const TRANSIT_ACCESS: libc::c_int = libc::O_RDONLY;
-
 /// Remove an internal directory without following symlinks or applying request name filters.
 pub(super) fn remove_tree_below(root: &Path, rel: &Path) -> WriteResult<()> {
-    let root = root
-        .strip_prefix("/")
-        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-    let mut parts = rel.components();
-    let Some(Component::Normal(name)) = parts.next_back() else {
-        return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
-    };
-    let name = CString::new(name.as_bytes()).map_err(io::Error::from)?;
-
-    // Start at the filesystem root so ancestors of the served root are opened without
-    // following symlinks as well.
-    // SAFETY: The pathname is NUL-terminated and the flags do not require a mode.
-    let mut parent =
-        owned_fd(unsafe { libc::open(c"/".as_ptr(), DIRECTORY_FLAGS | TRANSIT_ACCESS) })?;
-    for part in root.components().chain(parts) {
-        let Component::Normal(part) = part else {
-            return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
-        };
-        let part = CString::new(part.as_bytes()).map_err(io::Error::from)?;
-        parent = open_folder(parent.as_raw_fd(), &part, TRANSIT_ACCESS)?;
-    }
-    let folder = open_folder(parent.as_raw_fd(), &name, libc::O_RDONLY)?;
+    // The walk starts at the filesystem root, so ancestors of the served root are opened
+    // without following symlinks as well.
+    let path = root.join(rel);
+    let (parent, name) = Folder::open_parent(root, &path)?;
+    let folder = parent.open_listing(name)?;
+    let identity = folder.fstat()?;
     let mut entries = 0;
-    remove_folder(parent.as_raw_fd(), &name, folder, None, 0, &mut entries)
+    remove_folder(&parent, name, folder, &identity, None, 0, &mut entries)
 }
 
+/// Remove the folder `name` in `parent`, and everything below it, acting only through
+/// descriptors. `expect` is the folder the caller checked: a different one at `name` by now is
+/// a conflict. Every folder is emptied through its own descriptor, then removed from its parent
+/// only if the name still holds that same folder.
 pub(super) fn remove_tree(
-    parent: &Path,
+    parent: &Folder,
     name: &OsStr,
-    expect: &fs::Metadata,
+    expect: &Stat,
     names: &NameFilter,
 ) -> WriteResult<()> {
-    let parent = CString::new(parent.as_os_str().as_bytes()).map_err(io::Error::from)?;
-    let name = CString::new(name.as_bytes()).map_err(io::Error::from)?;
-    // SAFETY: The pathname is NUL-terminated and the flags do not require a mode.
-    let parent =
-        owned_fd(unsafe { libc::open(parent.as_ptr(), DIRECTORY_FLAGS | libc::O_RDONLY) })?;
-    let folder = open_folder(parent.as_raw_fd(), &name, libc::O_RDONLY)?;
-
-    let mut stat = MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: The descriptor is open and stat points to writable storage.
-    if unsafe { libc::fstat(folder.as_raw_fd(), stat.as_mut_ptr()) } < 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    // SAFETY: A successful fstat initialized stat.
-    let stat = unsafe { stat.assume_init() };
-    // Unix targets use different widths for the two fields in stat.
-    #[allow(clippy::unnecessary_cast)]
-    let same_folder = stat.st_dev as u64 == expect.dev() && stat.st_ino as u64 == expect.ino();
-    if !same_folder {
+    let folder = parent.open_listing(name)?;
+    let identity = folder.fstat()?;
+    if !identity.same_entry(expect) {
         return Err(WriteError::Conflict(DELETE_TREE_CONFLICT));
     }
-
     let mut entries = 0;
     remove_folder(
-        parent.as_raw_fd(),
-        &name,
+        parent,
+        name,
         folder,
+        &identity,
         Some(names),
         0,
         &mut entries,
     )
 }
 
-fn owned_fd(fd: RawFd) -> io::Result<OwnedFd> {
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: The successful open returned a new descriptor owned by the caller.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-}
-
-fn open_folder(parent: RawFd, name: &CStr, access: libc::c_int) -> WriteResult<OwnedFd> {
-    // O_DIRECTORY also rejects symlinks when Linux O_PATH | O_NOFOLLOW is used.
-    // SAFETY: The parent descriptor is open and the name is NUL-terminated.
-    let fd = unsafe {
-        libc::openat(
-            parent,
-            name.as_ptr(),
-            DIRECTORY_FLAGS | libc::O_NOFOLLOW | access,
-        )
-    };
-    owned_fd(fd).map_err(|error| match error.raw_os_error() {
-        Some(libc::ELOOP | libc::ENOTDIR) => WriteError::Conflict(DELETE_TREE_CONFLICT),
-        _ => error.into(),
-    })
-}
-
 fn remove_folder(
-    parent: RawFd,
-    name: &CStr,
-    folder: OwnedFd,
+    parent: &Folder,
+    name: &OsStr,
+    folder: Folder,
+    identity: &Stat,
     names: Option<&NameFilter>,
     depth: usize,
     entries: &mut usize,
 ) -> WriteResult<()> {
     let mut directory = Directory::new(folder)?;
-    let fd = directory.fd();
     while let Some(entry) = directory.next_name()? {
-        if matches!(entry.to_bytes(), b"." | b"..") {
+        // The name borrows the stream; the folder acts on it through the same descriptor.
+        let entry = entry.to_owned();
+        let entry = entry.as_os_str();
+        let folder = directory.folder();
+        if matches!(entry.as_encoded_bytes(), b"." | b"..") {
             continue;
         }
         check_delete_limits(*entries, depth + 1)?;
         *entries += 1;
         if let Some(names) = names {
-            check_delete_name(OsStr::from_bytes(entry.to_bytes()), names)?;
+            check_delete_name(entry, names)?;
         }
 
-        let mut stat = MaybeUninit::<libc::stat>::uninit();
-        // SAFETY: The directory descriptor is open, entry is NUL-terminated,
-        // and stat points to writable storage.
-        if unsafe {
-            libc::fstatat(
-                fd,
-                entry.as_ptr(),
-                stat.as_mut_ptr(),
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        } < 0
-        {
-            return Err(io::Error::last_os_error().into());
-        }
-        // SAFETY: A successful fstatat initialized stat.
-        let stat = unsafe { stat.assume_init() };
-        if stat.st_mode & libc::S_IFMT == libc::S_IFDIR {
-            let child = open_folder(fd, entry, libc::O_RDONLY)?;
-            remove_folder(fd, entry, child, names, depth + 1, entries)?;
+        if folder.lstat(entry)?.is_dir() {
+            let child = folder.open_listing(entry)?;
+            let child_identity = child.fstat()?;
+            remove_folder(
+                folder,
+                entry,
+                child,
+                &child_identity,
+                names,
+                depth + 1,
+                entries,
+            )?;
         } else {
-            unlink_entry(fd, entry, 0)?;
+            remove_file(folder, entry)?;
         }
     }
 
-    unlink_entry(parent, name, libc::AT_REMOVEDIR)
+    remove_emptied(parent, name, identity)
 }
 
-fn unlink_entry(parent: RawFd, name: &CStr, flags: libc::c_int) -> WriteResult<()> {
-    // SAFETY: The parent descriptor is open and the name is NUL-terminated.
-    if unsafe { libc::unlinkat(parent, name.as_ptr(), flags) } == 0 {
-        return Ok(());
-    }
-    let error = io::Error::last_os_error();
-    match error.raw_os_error() {
-        Some(libc::ENOTEMPTY | libc::EEXIST | libc::ENOTDIR | libc::ELOOP)
-            if flags == libc::AT_REMOVEDIR =>
+/// Remove a file or link. One that became a folder since it was listed is a conflict.
+fn remove_file(folder: &Folder, name: &OsStr) -> WriteResult<()> {
+    match folder.unlink(name) {
+        Ok(()) => Ok(()),
+        // Linux says EISDIR for a folder, others EPERM, which also means an immutable file.
+        Err(error)
+            if matches!(error.raw_os_error(), Some(libc::EISDIR | libc::EPERM))
+                && folder.lstat(name).is_ok_and(|now| now.is_dir()) =>
         {
             Err(WriteError::Conflict(DELETE_TREE_CONFLICT))
         }
-        _ => Err(error.into()),
+        Err(error) => Err(error.into()),
     }
 }
 
-struct Directory(NonNull<libc::DIR>);
-
-impl Directory {
-    fn new(folder: OwnedFd) -> io::Result<Self> {
-        // SAFETY: The descriptor refers to an open directory. fdopendir takes
-        // ownership only on success, so OwnedFd still closes it on failure.
-        let stream = unsafe { libc::fdopendir(folder.as_raw_fd()) };
-        let stream = NonNull::new(stream).ok_or_else(io::Error::last_os_error)?;
-        // The stream owns the original descriptor, one per recursion level.
-        let _ = folder.into_raw_fd();
-        Ok(Self(stream))
+/// Remove the folder `name` from `parent` after it was emptied through its descriptor.
+///
+/// The name is checked first: it must still hold the folder that was emptied (`identity`), not
+/// another one put there since. POSIX cannot unlink by descriptor, so the instant between this
+/// check and the unlink remains. In it only a different, empty folder at the same name can be
+/// removed: a link fails with `ENOTDIR` and a folder with entries with `ENOTEMPTY`, both of
+/// which are conflicts. serv's own requests cannot be that racer (`MOVE_GATE`).
+fn remove_emptied(parent: &Folder, name: &OsStr, identity: &Stat) -> WriteResult<()> {
+    #[cfg(test)]
+    tests::run_before_remove(&parent.path().join(name));
+    let now = parent.lstat(name)?;
+    if !now.is_dir() || !now.same_entry(identity) {
+        return Err(WriteError::Conflict(DELETE_TREE_CONFLICT));
     }
-
-    fn fd(&self) -> RawFd {
-        // SAFETY: The stream came from fdopendir and still owns its descriptor.
-        unsafe { libc::dirfd(self.0.as_ptr()) }
-    }
-
-    fn next_name(&mut self) -> io::Result<Option<&CStr>> {
-        // SAFETY: errno is thread-local and the stream is open and exclusively
-        // borrowed. readdir supplies a NUL-terminated name valid until the next
-        // read on this stream or until it is closed.
-        unsafe {
-            let errno = errno_location();
-            *errno = 0;
-            let entry = libc::readdir(self.0.as_ptr());
-            if !entry.is_null() {
-                Ok(Some(CStr::from_ptr((*entry).d_name.as_ptr())))
-            } else if *errno == 0 {
-                Ok(None)
-            } else {
-                Err(io::Error::from_raw_os_error(*errno))
-            }
+    match parent.rmdir(name) {
+        Ok(()) => Ok(()),
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::ENOTEMPTY | libc::EEXIST | libc::ENOTDIR | libc::ELOOP)
+            ) =>
+        {
+            Err(WriteError::Conflict(DELETE_TREE_CONFLICT))
         }
+        Err(error) => Err(error.into()),
     }
 }
 
-impl Drop for Directory {
-    fn drop(&mut self) {
-        // SAFETY: This is the only owner of the stream and its descriptor.
-        unsafe { libc::closedir(self.0.as_ptr()) };
-    }
-}
-
-#[cfg(any(target_os = "illumos", target_os = "solaris"))]
-use libc::___errno as errno_location;
-#[cfg(any(
-    target_os = "android",
-    target_os = "cygwin",
-    target_os = "espidf",
-    target_os = "helenos",
-    target_os = "netbsd",
-    target_os = "nuttx",
-    target_os = "openbsd",
-    target_env = "newlib"
-))]
-use libc::__errno as errno_location;
-#[cfg(any(
-    target_os = "dragonfly",
-    target_os = "emscripten",
-    target_os = "fuchsia",
-    target_os = "hurd",
-    target_os = "linux",
-    target_os = "l4re",
-    target_os = "qurt",
-    target_os = "redox",
-))]
-use libc::__errno_location as errno_location;
-#[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
-use libc::__error as errno_location;
-#[cfg(target_os = "nto")]
-use libc::__get_errno_ptr as errno_location;
-#[cfg(target_os = "aix")]
-use libc::_Errno as errno_location;
-#[cfg(target_os = "haiku")]
-use libc::_errnop as errno_location;
-
-#[cfg(target_os = "vxworks")]
-unsafe extern "C" {
-    #[link_name = "__errno"]
-    fn errno_location() -> *mut libc::c_int;
-}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+    use std::ffi::OsStr;
+    use std::fs;
+    use std::io;
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+
+    type RemoveHook = Box<dyn FnMut(&Path)>;
+
+    thread_local! {
+        /// Runs before each final identity check with the path of the emptied folder, so a test
+        /// can swap that folder for another entry in the gap the check closes.
+        static BEFORE_REMOVE: Cell<Option<RemoveHook>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn run_before_remove(path: &Path) {
+        if let Some(mut hook) = BEFORE_REMOVE.take() {
+            hook(path);
+            BEFORE_REMOVE.set(Some(hook));
+        }
+    }
+
+    /// Runs `swap` once, just before the folder at `at` gets removed.
+    fn before_remove(at: PathBuf, swap: impl FnOnce() + 'static) {
+        let mut swap = Some(swap);
+        BEFORE_REMOVE.set(Some(Box::new(move |path| {
+            if path == at
+                && let Some(swap) = swap.take()
+            {
+                swap();
+            }
+        })));
+    }
+
+    fn all_names() -> NameFilter {
+        NameFilter::new(true, &[]).unwrap()
+    }
 
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     #[test]
@@ -308,6 +205,47 @@ mod tests {
         assert!(root.is_dir());
     }
 
+    /// Descriptors this process holds on `tree` or anything below it.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn open_below(tree: &Path) -> usize {
+        fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|fd| fs::read_link(fd.unwrap().path()).ok())
+            .filter(|target| target.starts_with(tree))
+            .count()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_deep_delete_holds_one_descriptor_per_level() {
+        const LEVELS: usize = 40;
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let tree = base.join("tree");
+        let mut deepest = tree.clone();
+        for level in 1..LEVELS {
+            deepest.push(format!("d{level}"));
+        }
+        fs::create_dir_all(&deepest).unwrap();
+        fs::write(deepest.join("file.txt"), b"deep").unwrap();
+        let expect = Stat::from(&fs::symlink_metadata(&tree).unwrap());
+        let parent = Folder::at(&base).unwrap();
+        let held = std::rc::Rc::new(Cell::new(0));
+        let seen = held.clone();
+        let (below, at) = (tree.clone(), deepest.clone());
+        BEFORE_REMOVE.set(Some(Box::new(move |path| {
+            if path == at {
+                seen.set(open_below(&below));
+            }
+        })));
+
+        remove_tree(&parent, OsStr::new("tree"), &expect, &all_names()).unwrap();
+        BEFORE_REMOVE.set(None);
+
+        assert_eq!(held.get(), LEVELS);
+        assert!(!tree.exists());
+    }
+
     #[test]
     fn refuses_metadata_from_a_different_directory() {
         let fixture = tempfile::tempdir().unwrap();
@@ -316,10 +254,11 @@ mod tests {
         fs::create_dir(parent.join("tree")).unwrap();
         fs::write(parent.join("expected/keep.txt"), b"expected").unwrap();
         fs::write(parent.join("tree/keep.txt"), b"current").unwrap();
-        let expect = fs::symlink_metadata(parent.join("expected")).unwrap();
+        let expect = Stat::from(&fs::symlink_metadata(parent.join("expected")).unwrap());
         let names = NameFilter::new(true, &[]).unwrap();
+        let held = Folder::at(parent).unwrap();
 
-        let result = remove_tree(parent, OsStr::new("tree"), &expect, &names);
+        let result = remove_tree(&held, OsStr::new("tree"), &expect, &names);
 
         assert!(
             matches!(result, Err(WriteError::Conflict(DELETE_TREE_CONFLICT))),
@@ -335,20 +274,23 @@ mod tests {
     #[test]
     fn empties_the_open_directory_after_it_is_renamed() {
         let fixture = tempfile::tempdir().unwrap();
-        let parent = fs::File::open(fixture.path()).unwrap();
+        let parent = Folder::at(fixture.path()).unwrap();
         let tree = fixture.path().join("tree");
         let renamed = fixture.path().join("renamed");
         fs::create_dir(&tree).unwrap();
         fs::write(tree.join("file.txt"), b"visible").unwrap();
-        let folder = open_folder(parent.as_raw_fd(), c"tree", libc::O_RDONLY).unwrap();
+        let folder = parent.open_listing(OsStr::new("tree")).unwrap();
         fs::rename(&tree, &renamed).unwrap();
         let names = NameFilter::new(true, &[]).unwrap();
         let mut entries = 0;
 
+        let identity = folder.fstat().unwrap();
+
         let result = remove_folder(
-            parent.as_raw_fd(),
-            c"tree",
+            &parent,
+            OsStr::new("tree"),
             folder,
+            &identity,
             Some(&names),
             0,
             &mut entries,
@@ -372,10 +314,12 @@ mod tests {
         fs::create_dir(&target).unwrap();
         fs::write(target.join("keep.txt"), b"keep").unwrap();
         symlink(&target, tree.join("sub/link")).unwrap();
-        let expect = fs::symlink_metadata(&tree).unwrap();
+        let expect = Stat::from(&fs::symlink_metadata(&tree).unwrap());
         let names = NameFilter::new(false, &[]).unwrap();
 
-        remove_tree(fixture.path(), OsStr::new("tree"), &expect, &names).unwrap();
+        let parent = Folder::at(fixture.path()).unwrap();
+
+        remove_tree(&parent, OsStr::new("tree"), &expect, &names).unwrap();
 
         assert!(!tree.exists());
         assert_eq!(fs::read(target.join("keep.txt")).unwrap(), b"keep");
@@ -399,9 +343,11 @@ mod tests {
                 assert_eq!(e.raw_os_error(), Some(libc::EILSEQ), "{e}");
                 continue;
             }
-            let expect = fs::symlink_metadata(&tree).unwrap();
+            let expect = Stat::from(&fs::symlink_metadata(&tree).unwrap());
 
-            let result = remove_tree(fixture.path(), OsStr::new("tree"), &expect, &names);
+            let parent = Folder::at(fixture.path()).unwrap();
+
+            let result = remove_tree(&parent, OsStr::new("tree"), &expect, &names);
 
             assert!(
                 matches!(result, Err(WriteError::Conflict(DELETE_TREE_CONFLICT))),
@@ -409,5 +355,95 @@ mod tests {
             );
             assert_eq!(fs::read(file).unwrap(), b"protected");
         }
+    }
+
+    fn conflict(result: &WriteResult<()>) -> bool {
+        matches!(result, Err(WriteError::Conflict(DELETE_TREE_CONFLICT)))
+    }
+
+    #[test]
+    fn leaves_a_new_folder_put_at_the_name_after_the_walk() {
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let tree = base.join("tree");
+        fs::create_dir(&tree).unwrap();
+        fs::write(tree.join("file.txt"), b"visible").unwrap();
+        let expect = Stat::from(&fs::symlink_metadata(&tree).unwrap());
+        let parent = Folder::at(&base).unwrap();
+        let (moved, new) = (base.join("moved"), tree.clone());
+        before_remove(tree.clone(), move || {
+            fs::rename(&new, &moved).unwrap();
+            fs::create_dir(&new).unwrap();
+        });
+
+        let result = remove_tree(&parent, OsStr::new("tree"), &expect, &all_names());
+
+        assert!(conflict(&result), "{result:?}");
+        assert!(tree.is_dir());
+        assert!(base.join("moved").is_dir());
+        assert!(!tree.join("file.txt").exists());
+    }
+
+    #[test]
+    fn leaves_a_link_put_at_the_name_after_the_walk() {
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let (tree, target) = (base.join("tree"), base.join("target"));
+        fs::create_dir(&tree).unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("keep.txt"), b"keep").unwrap();
+        let expect = Stat::from(&fs::symlink_metadata(&tree).unwrap());
+        let parent = Folder::at(&base).unwrap();
+        let (moved, link, to) = (base.join("moved"), tree.clone(), target.clone());
+        before_remove(tree.clone(), move || {
+            fs::rename(&link, &moved).unwrap();
+            symlink(&to, &link).unwrap();
+        });
+
+        let result = remove_tree(&parent, OsStr::new("tree"), &expect, &all_names());
+
+        assert!(conflict(&result), "{result:?}");
+        assert!(fs::symlink_metadata(&tree).unwrap().is_symlink());
+        assert_eq!(fs::read(target.join("keep.txt")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn leaves_a_new_folder_put_at_a_nested_name() {
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let (tree, sub) = (base.join("tree"), base.join("tree/sub"));
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("file.txt"), b"visible").unwrap();
+        let expect = Stat::from(&fs::symlink_metadata(&tree).unwrap());
+        let parent = Folder::at(&base).unwrap();
+        let (moved, new) = (tree.join("moved"), sub.clone());
+        before_remove(sub.clone(), move || {
+            fs::rename(&new, &moved).unwrap();
+            fs::create_dir(&new).unwrap();
+        });
+
+        let result = remove_tree(&parent, OsStr::new("tree"), &expect, &all_names());
+
+        assert!(conflict(&result), "{result:?}");
+        assert!(sub.is_dir());
+        assert!(tree.join("moved").is_dir());
+    }
+
+    #[test]
+    fn a_file_that_became_a_folder_is_a_conflict() {
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let tree = base.join("tree");
+        fs::create_dir(&tree).unwrap();
+        let parent = Folder::at(&base).unwrap();
+        fs::write(tree.join("entry"), b"file").unwrap();
+        let folder = parent.open_listing(OsStr::new("tree")).unwrap();
+        fs::remove_file(tree.join("entry")).unwrap();
+        fs::create_dir(tree.join("entry")).unwrap();
+
+        let result = remove_file(&folder, OsStr::new("entry"));
+
+        assert!(conflict(&result), "{result:?}");
+        assert!(tree.join("entry").is_dir());
     }
 }

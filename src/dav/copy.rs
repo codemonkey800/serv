@@ -42,7 +42,9 @@ use crate::api::fs as api_fs;
 use crate::names::Excluded;
 use crate::safe_path::{self, ResolveOpts};
 use crate::state::AppState;
-use crate::write::{self, Ctx, OnConflict, PartGuard, Preconditions, WriteError, WriteResult};
+use crate::write::{
+    self, Ctx, Folder, OnConflict, PartGuard, Preconditions, WriteError, WriteResult,
+};
 
 /// The most entries (files, folders and links) one `COPY` takes on.
 pub const MAX_ENTRIES: u64 = 1_000_000;
@@ -404,7 +406,10 @@ fn copy_with(job: &Job, on_remove: impl FnOnce()) -> WriteResult<Outcome> {
             "the destination and the source contain one another",
         ));
     }
-    let existing = match fs::symlink_metadata(&target) {
+    // Looked at through the destination's folder, as the writes below are.
+    let existing = match Folder::open(&ctx.root.canon, &ctx.root.canon.join(&parent.real))?
+        .lstat(std::ffi::OsStr::new(&job.dest_name))
+    {
         Ok(m) => Some(m),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
@@ -451,7 +456,7 @@ fn copy_with(job: &Job, on_remove: impl FnOnce()) -> WriteResult<Outcome> {
             return Err(WriteError::Conflict(CANCELLED));
         }
         if !src.is_dir {
-            check_source_file(&src.fs, job.max_upload)?;
+            check_source_file(ctx, src, job.max_upload)?;
         }
         write::delete(ctx, &job.dest_rest, true)?;
         // The old locks are gone even if recreating the destination fails.
@@ -471,7 +476,7 @@ fn copy_with(job: &Job, on_remove: impl FnOnce()) -> WriteResult<Outcome> {
         };
         copy_file(
             ctx,
-            || open_source(&src.fs),
+            || open_source(ctx, src),
             &job.dest_parent,
             &job.dest_name,
             on_conflict,
@@ -641,6 +646,13 @@ fn walk(job: &Job, top: Dir, failures: &mut Vec<Failure>) {
             }
             continue;
         }
+        // On Unix its files are opened through this handle, which no link was followed to reach.
+        let Ok(held) = hold(ctx, &dir) else {
+            if !fails.add(src_rel, true, StatusCode::FORBIDDEN) {
+                return;
+            }
+            continue;
+        };
         let kids = match children(ctx, &dir) {
             Ok(k) if is_at_real(ctx, &dir) => k,
             Ok(_) => {
@@ -685,7 +697,7 @@ fn walk(job: &Job, top: Dir, failures: &mut Vec<Failure>) {
                     {
                         let result = copy_file(
                             ctx,
-                            || open_walked_source(&child.fs, &dir.fs),
+                            || open_walked_source(&held, &dir, &kid.name),
                             &dir.dest_raw,
                             &kid.name,
                             OnConflict::Fail,
@@ -751,8 +763,8 @@ fn copy_file(
     check_size(len, max)?;
     // The part file starts private when a mode will be set on it, as an upload's does.
     let private = ctx.upload_mode.is_some();
-    let mut out = create_part(&up.part, private)?;
-    let _guard = PartGuard(up.part.clone());
+    let mut out = write::open_part(ctx, &up, private)?;
+    let _guard = PartGuard::new(ctx, &up);
     // One byte past the limit tells a file that grew while it was copied.
     let limit = budget.min(max.unwrap_or(u64::MAX)).saturating_add(1);
     let written = io::copy(&mut (&mut input).take(limit), &mut out)?;
@@ -782,12 +794,88 @@ fn check_size(len: u64, max: Option<u64>) -> WriteResult<()> {
 
 /// What the copy of a file will need of its source, looked at before anything at the destination
 /// is removed: it opens, and it is within `max`.
-fn check_source_file(src: &Path, max: Option<u64>) -> WriteResult<()> {
-    check_size(open_source(src)?.metadata()?.len(), max)
+fn check_source_file(ctx: &Ctx, src: &Source, max: Option<u64>) -> WriteResult<()> {
+    check_size(open_source(ctx, src)?.metadata()?.len(), max)
+}
+
+/// The folder a walked source folder's files are opened in.
+#[cfg(unix)]
+type Held = Folder;
+#[cfg(not(unix))]
+type Held = ();
+
+/// Opens `dir` at its real place under the root without following a link on the way: a link or
+/// a folder that is gone is an error.
+#[cfg(unix)]
+fn hold(ctx: &Ctx, dir: &Dir) -> WriteResult<Held> {
+    Folder::open(&ctx.root.canon, &ctx.root.canon.join(&dir.real))
+}
+
+/// Off Unix the walk's `is_at_real` checks are what keeps the folder where it was listed.
+#[cfg(not(unix))]
+fn hold(_: &Ctx, _: &Dir) -> WriteResult<Held> {
+    Ok(())
+}
+
+/// Opens the regular file the copy was asked for, which is not a link: its folder is opened
+/// without following a link and the file is opened in it.
+#[cfg(unix)]
+fn open_source(ctx: &Ctx, src: &Source) -> WriteResult<fs::File> {
+    let path = ctx.root.canon.join(&src.real);
+    let (folder, name) = Folder::open_parent(&ctx.root.canon, &path)?;
+    open_in(&folder, name, false)
+}
+
+/// Opens a file the walk listed as a regular file, in the folder it was listed in. A link or a
+/// missing entry means it changed.
+#[cfg(unix)]
+fn open_walked_source(held: &Held, _: &Dir, name: &str) -> WriteResult<fs::File> {
+    open_in(held, std::ffi::OsStr::new(name), true)
+}
+
+/// Opens `name` in `folder` as a regular file that is not a link, and is still the entry that
+/// was looked at.
+#[cfg(unix)]
+fn open_in(folder: &Folder, name: &std::ffi::OsStr, walked: bool) -> WriteResult<fs::File> {
+    let changed = || WriteError::Conflict(CHANGED);
+    let before = match folder.lstat(name) {
+        Err(e) if walked && e.kind() == io::ErrorKind::NotFound => return Err(changed()),
+        result => result?,
+    };
+    if before.is_symlink() {
+        return Err(if walked {
+            changed()
+        } else {
+            WriteError::Forbidden("COPY never follows symlinks")
+        });
+    }
+    if !before.is_file() {
+        return Err(changed());
+    }
+    let file = match folder.open_read(name) {
+        Ok(file) => file,
+        // A link or a folder put there since it was looked at.
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
+            return Err(changed());
+        }
+        Err(e) if walked && e.kind() == io::ErrorKind::NotFound => return Err(changed()),
+        Err(e) => return Err(e.into()),
+    };
+    let now = write::Stat::from(&file.metadata()?);
+    if !now.is_file() || !now.same_entry(&before) {
+        return Err(changed());
+    }
+    Ok(file)
 }
 
 /// Opens a regular file that is not a link, and is still the one that was looked at.
-fn open_source(path: &Path) -> WriteResult<fs::File> {
+#[cfg(not(unix))]
+fn open_source(_: &Ctx, src: &Source) -> WriteResult<fs::File> {
+    open_path(&src.fs)
+}
+
+#[cfg(not(unix))]
+fn open_path(path: &Path) -> WriteResult<fs::File> {
     let before = fs::symlink_metadata(path)?;
     if before.file_type().is_symlink() {
         return Err(WriteError::Forbidden("COPY never follows symlinks"));
@@ -795,48 +883,34 @@ fn open_source(path: &Path) -> WriteResult<fs::File> {
     if !before.is_file() {
         return Err(WriteError::Conflict(CHANGED));
     }
-    let file = fs::File::open(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let now = file.metadata()?;
-        if now.dev() != before.dev() || now.ino() != before.ino() {
-            return Err(WriteError::Conflict(CHANGED));
-        }
-    }
-    Ok(file)
+    Ok(fs::File::open(path)?)
 }
 
-fn open_walked_source(path: &Path, folder: &Path) -> WriteResult<fs::File> {
-    let file = match open_source(path) {
+#[cfg(not(unix))]
+fn open_walked_source(_: &Held, dir: &Dir, name: &str) -> WriteResult<fs::File> {
+    let path = dir.fs.join(name);
+    let file = match open_path(&path) {
         // The walk listed a regular file. A link or missing entry means it changed.
         Err(WriteError::Forbidden(_)) => return Err(WriteError::Conflict(CHANGED)),
-        Err(WriteError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
+        Err(WriteError::Path(safe_path::PathError::NotFound)) => {
             return Err(WriteError::Conflict(CHANGED));
         }
         result => result?,
     };
-    recheck_source(&file, path, folder)?;
+    recheck_source(&file, &path, &dir.fs)?;
     Ok(file)
 }
 
 /// Verifies the opened file is still the regular file named inside the checked folder.
+#[cfg(not(unix))]
 fn recheck_source(file: &fs::File, path: &Path, folder: &Path) -> WriteResult<()> {
     let current = fs::symlink_metadata(path).map_err(|_| WriteError::Conflict(CHANGED))?;
     let resolved = fs::canonicalize(path).map_err(|_| WriteError::Conflict(CHANGED))?;
     if !current.is_file() || resolved != path || resolved.parent() != Some(folder) {
         return Err(WriteError::Conflict(CHANGED));
     }
-    let opened = file.metadata()?;
-    if !opened.is_file() {
+    if !file.metadata()?.is_file() {
         return Err(WriteError::Conflict(CHANGED));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if opened.dev() != current.dev() || opened.ino() != current.ino() {
-            return Err(WriteError::Conflict(CHANGED));
-        }
     }
     Ok(())
 }
@@ -844,19 +918,6 @@ fn recheck_source(file: &fs::File, path: &Path, folder: &Path) -> WriteResult<()
 const COPY_BYTES_EXCEEDED: &str = "the folder holds too many bytes to copy";
 const CHANGED: &str = "the source changed while it was being copied";
 const CANCELLED: &str = "the request was cancelled";
-
-fn create_part(part: &Path, private: bool) -> io::Result<fs::File> {
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    if private {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    #[cfg(not(unix))]
-    let _ = private;
-    opts.open(part)
-}
 
 #[cfg(test)]
 mod tests {
@@ -1065,6 +1126,19 @@ mod tests {
         assert_eq!(fs::read_dir(tmp.path().join("dst")).unwrap().count(), 1);
     }
 
+    /// The walk's view of `/src` (or `rel` below it): the folder, held, and its `Dir`.
+    #[cfg(unix)]
+    fn held_dir(ctx: &Ctx, rel: &str) -> (Held, Dir) {
+        let dir = Dir {
+            fs: ctx.root.canon.join(rel),
+            real: PathBuf::from(rel),
+            asked: PathBuf::from(rel),
+            dest_raw: "/dst".into(),
+            dest_rel: "/dst".into(),
+        };
+        (hold(ctx, &dir).unwrap(), dir)
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_source_path_replaced_with_a_symlink_fails_recheck() {
@@ -1072,16 +1146,106 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         put(tmp.path(), "src/a", "abc");
         let ctx = ctx_for(tmp.path());
-        let folder = ctx.root.canon.join("src");
-        let path = folder.join("a");
-        let file = open_source(&path).unwrap();
-        assert!(recheck_source(&file, &path, &folder).is_ok());
-        fs::rename(&path, folder.join("b")).unwrap();
+        let (held, dir) = held_dir(&ctx, "src");
+        assert!(open_walked_source(&held, &dir, "a").is_ok());
+        let path = dir.fs.join("a");
+        fs::rename(&path, dir.fs.join("b")).unwrap();
         symlink("b", &path).unwrap();
         assert!(matches!(
-            recheck_source(&file, &path, &folder),
+            open_walked_source(&held, &dir, "a"),
             Err(WriteError::Conflict(CHANGED))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_source_file_swapped_for_a_link_between_listing_and_open_is_not_copied() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        put(tmp.path(), "src/a", "abc");
+        put(tmp.path(), "outside/secret", "secret");
+        let ctx = ctx_for(tmp.path());
+        let (held, dir) = held_dir(&ctx, "src");
+        let kids = children(&ctx, &dir).unwrap();
+        assert_eq!((kids.len(), kids[0].kind), (1, Kind::File));
+        let path = dir.fs.join("a");
+        fs::remove_file(&path).unwrap();
+        symlink("../outside/secret", &path).unwrap();
+        assert!(matches!(
+            open_walked_source(&held, &dir, "a"),
+            Err(WriteError::Conflict(CHANGED))
+        ));
+        // The same swap for the one file a copy was asked for is refused, not followed.
+        let src = Source {
+            fs: path,
+            real: PathBuf::from("src/a"),
+            asked: PathBuf::from("src/a"),
+            is_dir: false,
+        };
+        assert!(matches!(
+            open_source(&ctx, &src),
+            Err(WriteError::Forbidden(_))
+        ));
+        assert_eq!(read(tmp.path(), "outside/secret"), "secret");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_walked_file_swapped_for_a_link_after_listing_fails_alone() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        put(tmp.path(), "src/a.txt", "a");
+        put(tmp.path(), "outside/secret", "secret");
+        let j = job(ctx_for(tmp.path()), Limits::default());
+        fs::create_dir(tmp.path().join("dst")).unwrap();
+        let top = held_dir(&j.ctx, "src").1;
+        // The walk holds `src` (the first open), lists it, and opens the destination's folder
+        // for the file (the second). The swap comes there: after the listing, before the open.
+        let root = tmp.path().to_path_buf();
+        write::BEFORE_OPEN.set(Some(Box::new(move |_| {
+            write::BEFORE_OPEN.set(Some(Box::new(move |_| {
+                fs::remove_file(root.join("src/a.txt")).unwrap();
+                symlink("../outside/secret", root.join("src/a.txt")).unwrap();
+            })));
+        })));
+        let mut failures = Vec::new();
+        walk(&j, top, &mut failures);
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].rel, "/src/a.txt");
+        assert_eq!(failures[0].status, StatusCode::CONFLICT);
+        assert!(!tmp.path().join("dst/a.txt").exists());
+        assert_eq!(read(tmp.path(), "outside/secret"), "secret");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_source_folder_moved_away_with_a_link_in_its_place_is_a_failed_entry() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        put(tmp.path(), "src/d/a.txt", "a");
+        put(tmp.path(), "outside/a.txt", "outside");
+        let j = job(ctx_for(tmp.path()), Limits::default());
+        fs::create_dir(tmp.path().join("dst")).unwrap();
+        let top = Dir {
+            fs: j.src.fs.join("d"),
+            real: "src/d".into(),
+            asked: "src/d".into(),
+            dest_raw: "/dst".into(),
+            dest_rel: "/dst".into(),
+        };
+        // The link appears after the walk's check of the folder, as it is opened.
+        let root = tmp.path().to_path_buf();
+        write::BEFORE_OPEN.set(Some(Box::new(move |_| {
+            fs::rename(root.join("src/d"), root.join("src/gone")).unwrap();
+            symlink("../outside", root.join("src/d")).unwrap();
+        })));
+        let mut failures = Vec::new();
+        walk(&j, top, &mut failures);
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].status, StatusCode::FORBIDDEN);
+        assert!(failures[0].is_dir);
+        assert!(!tmp.path().join("dst/a.txt").exists());
+        assert_eq!(read(tmp.path(), "outside/a.txt"), "outside");
     }
 
     #[test]
