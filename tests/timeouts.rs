@@ -527,3 +527,28 @@ async fn http2_requests_with_bodies_outlive_the_header_timeout() {
         tokio::time::sleep(LIMIT + Duration::from_millis(100)).await;
     }
 }
+
+#[tokio::test]
+async fn http2_stalled_header_block_times_out_after_the_idle_deadline() {
+    let server = common::spawn(|config| {
+        config.conn_limits.header_timeout = Duration::from_secs(2);
+        config.conn_limits.idle_timeout = Duration::from_secs(2);
+    })
+    .await;
+    let mut stream = connect(&server).await;
+    stream.write_all(&h2_start()).await.unwrap();
+    stream
+        .write_all(&h2_get(1, "/__serv/health"))
+        .await
+        .unwrap();
+    h2_read_response(&mut stream, 1).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // The block opens before the idle deadline and never finishes. The idle deadline passes
+    // while it is open, and the block's own deadline must still close the connection.
+    let block = h2_request_block("/__serv/health");
+    stream
+        .write_all(&h2_frame(H2_HEADERS, H2_END_STREAM, 3, &block))
+        .await
+        .unwrap();
+    assert_disconnected(stream).await;
+}

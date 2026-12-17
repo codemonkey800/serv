@@ -546,8 +546,10 @@ async fn expire(
                 if !header_state.reading_headers() && block_deadline.is_none() {
                     return;
                 }
-                // A header read is in progress: its own deadline decides.
+                // A header read is in progress: its own deadline decides. An HTTP/2 block
+                // deadline must stay armed here, or a stalled block would never expire.
                 tokio::select! {
+                    () = sleep_until_opt(block_deadline) => return,
                     changed = activity.changed() => {
                         if changed.is_err() {
                             return;
