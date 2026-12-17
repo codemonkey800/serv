@@ -4,8 +4,10 @@ use std::fmt::{self, Write as _};
 use std::str::FromStr;
 use std::sync::Arc;
 
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
-use argon2::{Algorithm, Argon2, MIN_SALT_LEN, Params, Version};
+use argon2::{
+    Algorithm, Argon2, MIN_SALT_LEN, Params, PasswordHash, PasswordHasher, PasswordVerifier,
+    Version,
+};
 
 use sha2::{Digest, Sha256, Sha512};
 use subtle::{Choice, ConstantTimeEq};
@@ -56,11 +58,10 @@ impl Scheme {
     pub fn hash(self, password: &[u8]) -> String {
         let digest: Vec<u8> = match self {
             Scheme::Argon2id => {
-                let salt = SaltString::encode_b64(&rand::random::<[u8; SALT_BYTES]>())
-                    .expect("a 16-byte salt fits in a PHC string");
+                let salt = rand::random::<[u8; SALT_BYTES]>();
                 // RustCrypto defaults to Argon2id v19 with the OWASP baseline (19456, 2, 1).
                 return Argon2::default()
-                    .hash_password(password, &salt)
+                    .hash_password_with_salt(password, &salt)
                     .expect("default Argon2id parameters and a generated salt are valid")
                     .to_string();
             }
@@ -198,7 +199,7 @@ impl Password {
 
 fn validate_argon2id(spec: &str) -> Option<()> {
     let hash = PasswordHash::new(spec).ok()?;
-    let salt = hash.salt?.decode_b64(&mut [0; 64]).ok()?.len();
+    let salt = hash.salt.as_ref()?.len();
     if hash.algorithm != Algorithm::Argon2id.ident()
         || hash.version != Some(Version::V0x13.into())
         || hash.hash.is_none()
@@ -270,6 +271,32 @@ mod tests {
         assert_eq!(stored.scheme(), Scheme::Argon2id);
         assert!(bool::from(stored.matches(&Presented::new(b"right"))));
         assert!(!bool::from(stored.matches(&Presented::new(b"wrong"))));
+    }
+
+    /// A hash `serv --hash-password` printed under argon2 0.5.3 / password-hash 0.5. Hashes users
+    /// already put in configs must keep verifying across argon2 upgrades.
+    #[test]
+    fn verifies_hashes_made_by_argon2_0_5() {
+        const HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$6fJsc+bIvVPLBFBgW/iEHA$oml3Gs9i14dpW5eg3sbsLM3EdsAWv+u3rVrM26/ILYY";
+        let stored = Password::parse(HASH).unwrap();
+        assert_eq!(stored.scheme(), Scheme::Argon2id);
+        assert!(bool::from(
+            stored.matches(&Presented::new(b"correct horse battery staple"))
+        ));
+        assert!(!bool::from(
+            stored.matches(&Presented::new(b"correct horse battery stapler"))
+        ));
+    }
+
+    #[test]
+    fn new_hashes_keep_the_argon2id_v19_default_format() {
+        let hash = Scheme::Argon2id.hash(b"right");
+        let rest = hash
+            .strip_prefix("$argon2id$v=19$m=19456,t=2,p=1$")
+            .expect("default Argon2id v19 parameters");
+        let (salt, digest) = rest.split_once('$').unwrap();
+        // 16 salt bytes and a 32-byte digest in unpadded B64.
+        assert_eq!((salt.len(), digest.len()), (22, 43));
     }
 
     #[test]

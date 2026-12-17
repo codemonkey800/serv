@@ -1184,10 +1184,9 @@ async fn failed_sign_ins_throttle_credentials_at_an_open_gate() {
 
 #[tokio::test]
 async fn argon2id_user_signs_in() {
-    use argon2::password_hash::{PasswordHasher, SaltString};
-    let salt = SaltString::encode_b64(b"known-test-salt!").unwrap();
+    use argon2::PasswordHasher;
     let hash = argon2::Argon2::default()
-        .hash_password(b"a-pw", &salt)
+        .hash_password_with_salt(b"a-pw", b"known-test-salt!")
         .unwrap();
     let server = common::spawn(|c| c.auth = vec![format!("alice:{hash}")]).await;
     server.write("argon2.txt", b"ok");
