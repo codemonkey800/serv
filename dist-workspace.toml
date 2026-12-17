@@ -35,10 +35,23 @@ install-path = ["$XDG_BIN_HOME/", "$XDG_DATA_HOME/../bin", "~/.local/bin"]
 install-updater = false
 # Whether to enable GitHub Attestations
 github-attestations = true
-# dist 0.34.0 emits `uses: $/.github/workflows/...` for custom jobs, which GitHub
-# rejects (startup_failure). release.yml is patched to `./.github/...` by hand, so
-# tell dist not to treat that as drift. Re-patch after every `dist generate`.
+# release.yml is patched by hand after `dist generate`, so tell dist not to treat that as
+# drift. Two patches: dist 0.34.0 emits `uses: $/.github/workflows/...` for custom jobs,
+# which GitHub rejects (startup_failure), so it becomes `./.github/...`; and dist does not
+# write the `# vX.Y.Z` comments on pinned actions, so they are re-added. While this line is
+# set, `dist generate` skips release.yml entirely: comment it out for a regeneration run.
 allow-dirty = ["ci"]
 
 [dist.github-custom-runners]
 aarch64-pc-windows-msvc = "windows-11-arm"
+
+# Commits dist writes into release.yml in place of its default floating tags (v7, v8, ...).
+# The names must match dist's own, lowercase included, or dist ignores the entry.
+# Dependabot bumps the SHAs in release.yml but can't edit this file: copy them here before
+# regenerating. tests/release_workflow.rs fails if an action in release.yml has no entry.
+[dist.github-action-commits]
+"actions/checkout" = "3d3c42e5aac5ba805825da76410c181273ba90b1" # v7.0.1
+"actions/upload-artifact" = "cf430e030ddbb5b0abf93d22962f4752f3646cd9" # v7.0.2
+"actions/download-artifact" = "9000827ccba6bdab643e8b6fd33ac0654aef8333" # v8.0.2
+"actions/attest" = "1e69f48acb82d1966a394da916b4c1698aa569d6" # v4.2.2
+"swatinem/rust-cache" = "d1527c8f67ef9af357290475d4af4b0fab8f12e0" # v2.9.3

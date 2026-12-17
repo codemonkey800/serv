@@ -164,7 +164,8 @@ on the proposed Alpine tag to verify the digest and platforms when reviewing an 
 
 Dependabot opens weekly update pull requests grouped by ecosystem for Cargo, the web UI's
 npm dependencies, GitHub Actions, and Docker. The Docker group covers the Alpine pin in
-`packaging/docker/Dockerfile`.
+`packaging/docker/Dockerfile`. The GitHub Actions group is covered under
+[Pinned actions](#pinned-actions).
 
 The first push to `ghcr.io/codemonkey800/serv` very likely creates a **private** package. After
 the first release that publishes an image, do this once by hand (it can't be done from the workflow):
@@ -225,19 +226,56 @@ them but pushes and attests nothing. It also notes:
 `publish-crates.yml` has no `workflow_dispatch` trigger. Re-run it from the failed run's page
 with "Re-run failed jobs", or publish with `packaging/crate.sh publish`.
 
+## Pinned actions
+
+Every `uses:` in `.github/workflows/*.yml` and `.github/build-setup.yml` names a full commit
+SHA followed by a `# vX.Y.Z` comment, for example
+`actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1`. Local calls such as
+`./.github/workflows/publish-crates.yml` are the only exception. A tag can be moved, and the
+release jobs hold publishing credentials, so they run only code that was reviewed.
+
+`cargo test --test release_workflow` enforces this. CI runs it whenever a workflow file,
+`.github/build-setup.yml`, `.github/dependabot.yml` or `dist-workspace.toml` changes.
+
+Dependabot's weekly `github-actions` group updates the SHA and the comment in the workflow
+files, `release.yml` included. It doesn't touch the `[dist.github-action-commits]` table in
+`dist-workspace.toml` or `.github/build-setup.yml`. Those are only read when you regenerate
+the workflow (see [Update dist](#update-dist)).
+
+To pin a new action, or bump one by hand, find the commit for its tag:
+
+```sh
+gh api repos/OWNER/REPO/git/ref/tags/vX.Y.Z --jq '.object.type + " " + .object.sha'
+```
+
+If the type is `tag` (an annotated tag), resolve it once more with
+`gh api repos/OWNER/REPO/git/tags/<sha> --jq .object.sha` and use that commit.
+
+An action that dist itself writes into `release.yml` also needs an entry in
+`[dist.github-action-commits]` in `dist-workspace.toml`, under dist's own lowercase name. The
+test fails if one is missing, because `dist generate` would then write a floating tag.
+
 ## Update dist
 
 1. Edit `dist-workspace.toml`. Change `cargo-dist-version` to move to a newer dist.
-2. Regenerate the workflow and check it:
+2. Copy the current SHAs from `release.yml` into `[dist.github-action-commits]` and
+   `.github/build-setup.yml`, because Dependabot only updates the workflow files.
+3. Comment out `allow-dirty = ["ci"]`, regenerate the workflow, then restore the line:
 
    ```sh
    dist generate
-   dist generate --check
    ```
 
-3. Commit `dist-workspace.toml` and `.github/workflows/release.yml` together. Don't edit
-   `release.yml` by hand. Custom steps belong in `.github/build-setup.yml` and the
-   `.github/workflows/publish-*.yml` and `linux-packages.yml` files.
+   While `allow-dirty` is set, dist leaves `release.yml` untouched and `dist generate --check`
+   passes without comparing it.
+4. Re-apply the two hand patches, using `git diff .github/workflows/release.yml` as the guide:
+   `uses: $/.github/workflows/...` back to `uses: ./.github/workflows/...`, and the
+   `# vX.Y.Z` comments on the pinned actions.
+5. Run `cargo test --test release_workflow`. It fails on a `$/` path, an unpinned action, a
+   missing comment or an action with no dist entry.
+6. Commit `dist-workspace.toml` and `.github/workflows/release.yml` together. Custom steps
+   belong in `.github/build-setup.yml` and the `.github/workflows/publish-*.yml` and
+   `linux-packages.yml` files. Apart from the two patches above, don't edit `release.yml` by hand.
 
 `pr-run-mode = "plan"` means pull requests only run `dist plan` in the release workflow: it
 checks that the dist config parses and lists the assets, but builds nothing. `CI` tests every
