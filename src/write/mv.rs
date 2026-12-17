@@ -1,6 +1,7 @@
 //! `POST move {path, dest}`: an entry goes into another folder, keeping its name and never
 //! replacing anything. WebDAV `MOVE` uses [`prepare_move`], which can also rename and replace.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -8,10 +9,10 @@ use std::sync::{Arc, PoisonError, RwLockWriteGuard};
 
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 
+use super::folder::Kind;
 use super::partial::{Slot, remove_folder};
 use super::{
-    Ctx, Existing, MOVE_GATE, Stat, WriteError, WriteResult, is_the_source, locate,
-    rename_no_replace, sync_dir,
+    Ctx, Existing, Folder, MOVE_GATE, Stat, WriteError, WriteResult, is_the_source, locate,
 };
 use crate::access::Op;
 use crate::api::list::Entry;
@@ -27,13 +28,6 @@ const SOURCE_CHANGED: &str = "the source changed during the move";
 const DEST_CHANGED: &str = "the destination changed during the move";
 
 type SourceId = (u64, u128);
-
-#[cfg(unix)]
-fn source_snapshot(path: &Path) -> io::Result<(fs::Metadata, SourceId)> {
-    let meta = fs::symlink_metadata(path)?;
-    let (device, inode) = super::file_id(&meta);
-    Ok((meta, (device, u128::from(inode))))
-}
 
 #[cfg(windows)]
 fn source_snapshot(path: &Path) -> io::Result<(fs::Metadata, SourceId)> {
@@ -195,16 +189,29 @@ pub(crate) struct PreparedMove {
     dest: String,
     new_name: Option<String>,
     overwrite: bool,
-    checked: CheckedMove,
+    seen: Seen,
 }
 
+/// What a prepared move saw, as plain data. No descriptor is kept between `prepare_move` and
+/// `execute` (the WebDAV lock check runs between them); `execute` walks the paths again and
+/// compares.
+struct Seen {
+    source: PathBuf,
+    id: SourceId,
+    kind: Kind,
+    target: PathBuf,
+}
+
+/// A move that passed every check, holding the folders it acts in: the source's parent (from
+/// `source`) and the destination. Only lives inside one blocking call.
 struct CheckedMove {
     source: Existing,
     id: SourceId,
+    dest: Folder,
     target: PathBuf,
     dest_rel: String,
     name: String,
-    replaced: Option<fs::Metadata>,
+    replaced: Option<Stat>,
     case_only: bool,
 }
 
@@ -223,7 +230,12 @@ pub(crate) fn prepare_move(
         dest: dest.to_owned(),
         new_name: new_name.map(str::to_owned),
         overwrite,
-        checked,
+        seen: Seen {
+            source: checked.source.path.clone(),
+            id: checked.id,
+            kind: checked.source.lmeta.kind(),
+            target: checked.target.clone(),
+        },
     })
 }
 
@@ -306,7 +318,7 @@ fn check_move(
     // A relative link keeps its text when it moves, so it may now point somewhere else. Refuse a
     // move that would aim it out of the root. Links inside a moved folder aren't checked.
     if src.lmeta.is_symlink()
-        && let Ok(link) = fs::read_link(&src.path)
+        && let Ok(link) = src.dir.read_link(OsStr::new(&src.name))
         && link.is_relative()
         && escapes_root(&ctx.root.canon, &dir.fs_path, &link)
     {
@@ -327,9 +339,11 @@ fn check_move(
     }
     let target = dir.fs_path.join(name);
     safe_path::check_cache_target(&ctx.root, &ctx.names, &target)?;
-    let (replaced, case_only) = match fs::symlink_metadata(&target) {
+    // Act in the destination folder as it is now, reached without following a link.
+    let dest_dir = Folder::open(&ctx.root.canon, &dir.fs_path)?;
+    let (replaced, case_only) = match dest_dir.lstat(OsStr::new(name)) {
         // A case-only rename on a case-insensitive filesystem sees the source itself.
-        Ok(m) if same_folder && is_the_source(&src, name, &Stat::from(&m)) => (None, true),
+        Ok(m) if same_folder && is_the_source(&src, name, &m) => (None, true),
         Ok(_) if !overwrite => return Err(WriteError::Conflict(CLASH)),
         Ok(m) => {
             check_replaceable(ctx, dest, name)?;
@@ -347,6 +361,7 @@ fn check_move(
         name: name.to_owned(),
         source: src,
         id,
+        dest: dest_dir,
         target,
         dest_rel: dir.rel,
         replaced,
@@ -359,7 +374,7 @@ impl PreparedMove {
         // The WebDAV lock check runs between blocking tasks. Recheck the paths and keep
         // serv mutations out from this lookup through commit.
         let mutation = MOVE_GATE.write().unwrap_or_else(PoisonError::into_inner);
-        verify_source(&self.checked.source, self.checked.id)?;
+        verify_path(ctx, &self.seen)?;
         let checked = check_move(
             ctx,
             &self.path,
@@ -367,13 +382,13 @@ impl PreparedMove {
             self.new_name.as_deref(),
             self.overwrite,
         )?;
-        if checked.source.path != self.checked.source.path
-            || checked.id != self.checked.id
-            || checked.source.lmeta.kind() != self.checked.source.lmeta.kind()
+        if checked.source.path != self.seen.source
+            || checked.id != self.seen.id
+            || checked.source.lmeta.kind() != self.seen.kind
         {
             return Err(WriteError::Conflict(SOURCE_CHANGED));
         }
-        if checked.target != self.checked.target {
+        if checked.target != self.seen.target {
             return Err(WriteError::Conflict(DEST_CHANGED));
         }
         checked.commit(ctx, mutation)
@@ -386,7 +401,8 @@ impl CheckedMove {
             ctx,
             &self.source,
             self.id,
-            &self.target,
+            &self.dest,
+            &self.name,
             self.replaced.as_ref(),
             self.case_only,
         )?;
@@ -396,10 +412,10 @@ impl CheckedMove {
         drop(mutation);
         let entry = ctx.entry(&self.dest_rel, &self.name, &self.target);
         if let Some(displaced) = displaced {
-            displaced.remove(ctx);
+            displaced.remove(ctx, &self.dest);
         }
-        sync_dir(&self.target);
-        sync_dir(&self.source.path);
+        self.dest.sync();
+        self.source.dir.sync();
         Ok((entry?, self.replaced.is_some()))
     }
 }
@@ -408,22 +424,28 @@ fn commit_move(
     ctx: &Ctx,
     src: &Existing,
     id: SourceId,
-    target: &Path,
-    replaced: Option<&fs::Metadata>,
+    dest: &Folder,
+    name: &str,
+    replaced: Option<&Stat>,
     case_only: bool,
 ) -> WriteResult<Option<Displaced>> {
     verify_source(src, id)?;
+    let (from, to) = (OsStr::new(&src.name), OsStr::new(name));
     match (replaced, case_only) {
         (Some(m), _) if src.lmeta.is_dir() || m.is_dir() => {
-            replace(ctx, &src.path, target, m.is_dir()).map(Some)
+            replace(ctx, src, dest, name, m.is_dir()).map(Some)
         }
         // A file over a file or link, or a case-only rename of the source itself.
         (Some(_), _) | (None, true) => {
-            fs::rename(&src.path, target).map_err(rename_error)?;
+            src.dir.rename(from, dest, to).map_err(rename_error)?;
             Ok(None)
         }
         (None, false) => {
-            if !rename_no_replace(&src.path, target).map_err(rename_error)? {
+            if !src
+                .dir
+                .rename_no_replace(from, dest, to)
+                .map_err(rename_error)?
+            {
                 return Err(WriteError::Conflict(CLASH));
             }
             Ok(None)
@@ -431,9 +453,44 @@ fn commit_move(
     }
 }
 
+/// The entry is still the one the move looked up, by identity through the held parent.
 fn verify_source(src: &Existing, id: SourceId) -> WriteResult<()> {
-    let (now, now_id) = source_snapshot(&src.path).map_err(source_error)?;
-    if now_id != id || Stat::from(&now).kind() != src.lmeta.kind() {
+    #[cfg(unix)]
+    let (kind, now_id) = {
+        let now = src.dir.lstat(OsStr::new(&src.name)).map_err(source_error)?;
+        (now.kind(), (now.dev(), u128::from(now.ino())))
+    };
+    #[cfg(not(unix))]
+    let (kind, now_id) = {
+        let (now, now_id) = source_snapshot(&src.path).map_err(source_error)?;
+        (Stat::from(&now).kind(), now_id)
+    };
+    if now_id != id || kind != src.lmeta.kind() {
+        return Err(WriteError::Conflict(SOURCE_CHANGED));
+    }
+    Ok(())
+}
+
+/// [`verify_source`] for a prepared move, which holds no descriptor: walk to the source's
+/// folder again. A folder that moved or changed since is the source having changed.
+fn verify_path(ctx: &Ctx, seen: &Seen) -> WriteResult<()> {
+    #[cfg(unix)]
+    let (kind, now_id) = {
+        let (dir, name) =
+            Folder::open_parent(&ctx.root.canon, &seen.source).map_err(|e| match e {
+                WriteError::Path(PathError::NotFound) => WriteError::Conflict(SOURCE_CHANGED),
+                e => e,
+            })?;
+        let now = dir.lstat(name).map_err(source_error)?;
+        (now.kind(), (now.dev(), u128::from(now.ino())))
+    };
+    #[cfg(not(unix))]
+    let (kind, now_id) = {
+        let _ = ctx;
+        let (now, now_id) = source_snapshot(&seen.source).map_err(source_error)?;
+        (Stat::from(&now).kind(), now_id)
+    };
+    if now_id != seen.id || kind != seen.kind {
         return Err(WriteError::Conflict(SOURCE_CHANGED));
     }
     Ok(())
@@ -472,46 +529,66 @@ fn check_replaceable(ctx: &Ctx, dest: &str, name: &str) -> WriteResult<()> {
     ctx.check_pinned(&existing)
 }
 
-/// Puts `src` at `target`, which holds something that isn't a plain file under a plain file.
-/// Moves the old target aside and restores it if the source rename fails. On success, the
+/// Puts `src` at `name` in `dest`, which holds something that isn't a plain file under a plain
+/// file. Moves the old target aside and restores it if the source rename fails. On success, the
 /// caller can remove the reserved entry after releasing the move gate.
-fn replace(ctx: &Ctx, src: &Path, target: &Path, target_is_dir: bool) -> WriteResult<Displaced> {
-    let aside = target.with_file_name(format!(".serv-upload-{:016x}.part", rand::random::<u64>()));
+fn replace(
+    ctx: &Ctx,
+    src: &Existing,
+    dest: &Folder,
+    name: &str,
+    target_is_dir: bool,
+) -> WriteResult<Displaced> {
+    let aside_name = format!(".serv-upload-{:016x}.part", rand::random::<u64>());
+    let target = dest.path().join(name);
+    let aside = dest.path().join(&aside_name);
+    let (from, to, aside_os) = (
+        OsStr::new(&src.name),
+        OsStr::new(name),
+        OsStr::new(&aside_name),
+    );
     // Reserve the folder while its path is still stable under the move gate. A later ancestor
     // move can then re-key it even if immediate cleanup has not started.
     let slot = target_is_dir
         .then(|| ctx.partials.slot(&aside, true))
         .transpose()?;
-    if let Err(e) = fs::rename(target, &aside) {
+    if let Err(e) = dest.rename(to, dest, aside_os) {
         if let Some(slot) = &slot {
             ctx.partials.forget(&aside, slot);
         }
         return Err(e.into());
     }
-    if let Err(e) = fs::rename(src, target) {
-        if fs::rename(&aside, target).is_ok() {
+    if let Err(e) = src.dir.rename(from, dest, to) {
+        if dest.rename(aside_os, dest, to).is_ok() {
             if let Some(slot) = &slot {
                 ctx.partials.forget(&aside, slot);
             }
         } else if target_is_dir {
-            ctx.partials.rekey(target, &aside);
+            ctx.partials.rekey(&target, &aside);
         }
         return Err(rename_error(e));
     }
     if target_is_dir {
-        ctx.partials.rekey(target, &aside);
+        ctx.partials.rekey(&target, &aside);
     }
-    Ok(Displaced { path: aside, slot })
+    Ok(Displaced {
+        path: aside,
+        name: aside_name,
+        slot,
+    })
 }
 
 #[derive(Debug)]
 struct Displaced {
     path: PathBuf,
+    /// The entry's name in the destination folder.
+    name: String,
     slot: Option<Arc<Slot>>,
 }
 
 impl Displaced {
-    fn remove(self, ctx: &Ctx) {
+    /// Removes what was moved aside. `dest` is the folder it sits in.
+    fn remove(self, ctx: &Ctx, dest: &Folder) {
         #[cfg(test)]
         tests::BEFORE_REPLACE_CLEANUP.with(|hook| {
             if let Some(hook) = hook.take() {
@@ -528,7 +605,7 @@ impl Displaced {
                 ctx.partials.forget(&self.path, slot);
             }
         } else {
-            let _ = fs::remove_file(&self.path);
+            let _ = dest.unlink(OsStr::new(&self.name));
         }
     }
 }
@@ -746,9 +823,9 @@ mod tests {
         write(tmp.path(), "source", "original");
         write(tmp.path(), "target", "existing");
         let (src, id) = move_source(&ctx, "/source").unwrap();
-        let target = tmp.path().join("target");
+        let dest = Folder::at(tmp.path()).unwrap();
 
-        let result = commit_move(&ctx, &src, id, &target, None, false);
+        let result = commit_move(&ctx, &src, id, &dest, "target", None, false);
         assert!(
             matches!(result, Err(WriteError::Conflict(CLASH))),
             "{result:?}"
@@ -766,8 +843,9 @@ mod tests {
         fs::rename(&src.path, tmp.path().join("original")).unwrap();
 
         let target = tmp.path().join("d/source");
+        let dest = Folder::at(&tmp.path().join("d")).unwrap();
         let assert_conflict = || {
-            let result = commit_move(&ctx, &src, id, &target, None, false);
+            let result = commit_move(&ctx, &src, id, &dest, "source", None, false);
             assert!(
                 matches!(result, Err(WriteError::Conflict(SOURCE_CHANGED))),
                 "{result:?}"
@@ -1408,5 +1486,131 @@ mod tests {
         let err = move_to(&ctx, "/plain/", "/", Some("pin"), true).unwrap_err();
         assert!(matches!(err, WriteError::Forbidden(_)), "{err:?}");
         assert_eq!(read(tmp.path(), "pin/f.txt"), "f");
+    }
+
+    /// Runs `swap` at the start of the `n`th next folder open (0 is the next), which is after
+    /// the path policy passes ran.
+    #[cfg(unix)]
+    fn before_nth_open(n: usize, swap: impl FnOnce() + 'static) {
+        use super::super::folder::BEFORE_OPEN;
+        if n == 0 {
+            BEFORE_OPEN.set(Some(Box::new(move |_| swap())));
+        } else {
+            BEFORE_OPEN.set(Some(Box::new(move |_| before_nth_open(n - 1, swap))));
+        }
+    }
+
+    /// `root/rel` replaced by a link to the folder `outside`.
+    #[cfg(unix)]
+    fn swap_for_link(root: &Path, rel: &str, outside: &Path) -> impl FnOnce() + 'static {
+        let (path, outside) = (root.join(rel), outside.to_path_buf());
+        move || {
+            fs::remove_dir_all(&path).unwrap();
+            std::os::unix::fs::symlink(&outside, &path).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    fn assert_path_changed<T: std::fmt::Debug>(result: WriteResult<T>) {
+        assert!(
+            matches!(
+                result,
+                Err(WriteError::Conflict(super::super::folder::PATH_CHANGED))
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_destination_swapped_for_a_link_is_refused() {
+        let (tmp, ctx) = setup();
+        let outside = tempfile::tempdir().unwrap();
+        let root = ctx.root.canon.clone();
+        mkdir(&root, "d");
+        write(&root, "a.txt", "hello");
+        // The first open is the source's folder, the second the destination.
+        before_nth_open(1, swap_for_link(&root, "d", outside.path()));
+
+        assert_path_changed(move_to(&ctx, "/a.txt", "/d", None, false));
+        assert_eq!(read(tmp.path(), "a.txt"), "hello");
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_source_folder_swapped_for_a_link_is_refused() {
+        let (_tmp, ctx) = setup();
+        let outside = tempfile::tempdir().unwrap();
+        let root = ctx.root.canon.clone();
+        mkdir(&root, "sub");
+        mkdir(&root, "d");
+        write(outside.path(), "a.txt", "outside");
+        write(&root, "sub/a.txt", "inside");
+        before_nth_open(0, swap_for_link(&root, "sub", outside.path()));
+
+        assert_path_changed(move_to(&ctx, "/sub/a.txt", "/d", None, false));
+        assert_eq!(read(outside.path(), "a.txt"), "outside");
+        assert!(!root.join("d/a.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_source_folder_replaced_by_a_new_one_moves_nothing() {
+        let (_tmp, ctx) = setup();
+        let root = ctx.root.canon.clone();
+        mkdir(&root, "sub");
+        mkdir(&root, "d");
+        write(&root, "sub/a.txt", "inside");
+        let (sub, old) = (root.join("sub"), root.join("old"));
+        before_nth_open(0, move || {
+            fs::rename(&sub, &old).unwrap();
+            fs::create_dir(&sub).unwrap();
+        });
+
+        let result = move_to(&ctx, "/sub/a.txt", "/d", None, false);
+        assert!(
+            matches!(result, Err(WriteError::Path(PathError::NotFound))),
+            "{result:?}"
+        );
+        assert_eq!(read(&root, "old/a.txt"), "inside");
+        assert!(!root.join("d/a.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_prepared_move_refuses_a_destination_swapped_for_a_link() {
+        let (tmp, ctx) = setup();
+        let outside = tempfile::tempdir().unwrap();
+        mkdir(tmp.path(), "d");
+        write(tmp.path(), "a.txt", "hello");
+        let prepared = prepare_move(&ctx, "/a.txt", "/d", Some("b.txt"), false).unwrap();
+        swap_for_link(&ctx.root.canon, "d", outside.path())();
+
+        // The name-based policy pass may refuse first; either way nothing leaves the root.
+        assert!(prepared.execute(&ctx).is_err());
+        assert_eq!(read(tmp.path(), "a.txt"), "hello");
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_a_folder_in_a_destination_swapped_for_a_link_changes_nothing() {
+        let (_tmp, ctx) = setup();
+        let outside = tempfile::tempdir().unwrap();
+        let root = ctx.root.canon.clone();
+        mkdir(&root, "d/a");
+        mkdir(&root, "a");
+        write(&root, "a/f.txt", "source");
+        mkdir(outside.path(), "a");
+        write(outside.path(), "a/f.txt", "outside");
+        // Opens: the source's folder, the destination, then the replaced entry's folder.
+        before_nth_open(2, swap_for_link(&root, "d", outside.path()));
+
+        assert_path_changed(move_to(&ctx, "/a", "/d", None, true));
+        assert_eq!(read(&root, "a/f.txt"), "source");
+        assert_eq!(read(outside.path(), "a/f.txt"), "outside");
+        let names: Vec<_> = fs::read_dir(outside.path()).unwrap().collect();
+        assert_eq!(names.len(), 1);
     }
 }

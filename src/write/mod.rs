@@ -1117,6 +1117,8 @@ fn check_numbered_name(name: &str, n: u32) -> WriteResult<String> {
 }
 
 /// Renames `from` to `to` unless `to` exists. `Ok(false)` means the name is taken.
+// TODO(#111): on Unix only the tests call this now; it is removed in task 10.
+#[cfg_attr(unix, allow(dead_code))]
 #[cfg(not(windows))]
 fn rename_no_replace(from: &Path, to: &Path) -> io::Result<bool> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1183,6 +1185,8 @@ fn rename_no_replace_platform(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+// TODO(#111): on Unix only the tests call this now; it is removed in task 10.
+#[cfg_attr(unix, allow(dead_code))]
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn rename_no_replace_platform(from: &Path, to: &Path) -> io::Result<()> {
     use std::ffi::CString;
