@@ -4,6 +4,7 @@
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::File;
 use std::io;
+use std::mem::ManuallyDrop;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
@@ -502,23 +503,40 @@ pub(super) fn reserve_then_rename(
     Ok(true)
 }
 
-/// The entries of a readable folder, read through a duplicate of its descriptor.
-pub(in crate::write) struct Directory(NonNull<libc::DIR>);
+/// The entries of a readable folder. The stream owns the folder's one descriptor, and the
+/// folder's `*at` operations run through that same descriptor, so a level of a deep walk costs
+/// one descriptor.
+pub(in crate::write) struct Directory {
+    stream: NonNull<libc::DIR>,
+    /// A view of the stream's descriptor. Never dropped: `closedir` closes it.
+    folder: ManuallyDrop<Folder>,
+}
 
 impl Directory {
     /// Read the entries of `folder`, which must have been opened readable (`open_listing`).
-    pub(in crate::write) fn new(folder: &Folder) -> io::Result<Self> {
-        // SAFETY: The descriptor is open. F_DUPFD_CLOEXEC returns a new descriptor that the
-        // stream can own, so `folder` stays usable.
-        let dup = unsafe { libc::fcntl(folder.fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-        let dup = owned_fd(dup)?;
+    pub(in crate::write) fn new(folder: Folder) -> io::Result<Self> {
+        let Folder { path, fd } = folder;
         // SAFETY: The descriptor refers to an open directory. fdopendir takes
         // ownership only on success, so OwnedFd still closes it on failure.
-        let stream = unsafe { libc::fdopendir(dup.as_raw_fd()) };
+        let stream = unsafe { libc::fdopendir(fd.as_raw_fd()) };
         let stream = NonNull::new(stream).ok_or_else(io::Error::last_os_error)?;
-        // The stream owns the duplicate now.
-        let _ = dup.into_raw_fd();
-        Ok(Self(stream))
+        // The stream owns the descriptor now.
+        let raw = fd.into_raw_fd();
+        // SAFETY: The descriptor is open until `closedir`, which `Drop` runs after the view
+        // is gone. The view is wrapped in ManuallyDrop, so it is not closed twice.
+        let view = Folder {
+            path,
+            fd: unsafe { OwnedFd::from_raw_fd(raw) },
+        };
+        Ok(Self {
+            stream,
+            folder: ManuallyDrop::new(view),
+        })
+    }
+
+    /// The folder being read, for acting on its entries.
+    pub(in crate::write) fn folder(&self) -> &Folder {
+        &self.folder
     }
 
     /// The next entry name, `.` and `..` included, or `None` at the end.
@@ -529,7 +547,7 @@ impl Directory {
         unsafe {
             let errno = errno_location();
             *errno = 0;
-            let entry = libc::readdir(self.0.as_ptr());
+            let entry = libc::readdir(self.stream.as_ptr());
             if !entry.is_null() {
                 let name = CStr::from_ptr((*entry).d_name.as_ptr());
                 Ok(Some(OsStr::from_bytes(name.to_bytes())))
@@ -545,7 +563,7 @@ impl Directory {
 impl Drop for Directory {
     fn drop(&mut self) {
         // SAFETY: This is the only owner of the stream and its descriptor.
-        unsafe { libc::closedir(self.0.as_ptr()) };
+        unsafe { libc::closedir(self.stream.as_ptr()) };
     }
 }
 

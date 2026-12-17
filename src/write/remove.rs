@@ -55,8 +55,12 @@ fn remove_folder(
     depth: usize,
     entries: &mut usize,
 ) -> WriteResult<()> {
-    let mut directory = Directory::new(&folder)?;
+    let mut directory = Directory::new(folder)?;
     while let Some(entry) = directory.next_name()? {
+        // The name borrows the stream; the folder acts on it through the same descriptor.
+        let entry = entry.to_owned();
+        let entry = entry.as_os_str();
+        let folder = directory.folder();
         if matches!(entry.as_encoded_bytes(), b"." | b"..") {
             continue;
         }
@@ -70,7 +74,7 @@ fn remove_folder(
             let child = folder.open_listing(entry)?;
             let child_identity = child.fstat()?;
             remove_folder(
-                &folder,
+                folder,
                 entry,
                 child,
                 &child_identity,
@@ -79,7 +83,7 @@ fn remove_folder(
                 entries,
             )?;
         } else {
-            remove_file(&folder, entry)?;
+            remove_file(folder, entry)?;
         }
     }
 
@@ -199,6 +203,47 @@ mod tests {
         result.unwrap();
         assert!(!tree.exists());
         assert!(root.is_dir());
+    }
+
+    /// Descriptors this process holds on `tree` or anything below it.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn open_below(tree: &Path) -> usize {
+        fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|fd| fs::read_link(fd.unwrap().path()).ok())
+            .filter(|target| target.starts_with(tree))
+            .count()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_deep_delete_holds_one_descriptor_per_level() {
+        const LEVELS: usize = 40;
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let tree = base.join("tree");
+        let mut deepest = tree.clone();
+        for level in 1..LEVELS {
+            deepest.push(format!("d{level}"));
+        }
+        fs::create_dir_all(&deepest).unwrap();
+        fs::write(deepest.join("file.txt"), b"deep").unwrap();
+        let expect = Stat::from(&fs::symlink_metadata(&tree).unwrap());
+        let parent = Folder::at(&base).unwrap();
+        let held = std::rc::Rc::new(Cell::new(0));
+        let seen = held.clone();
+        let (below, at) = (tree.clone(), deepest.clone());
+        BEFORE_REMOVE.set(Some(Box::new(move |path| {
+            if path == at {
+                seen.set(open_below(&below));
+            }
+        })));
+
+        remove_tree(&parent, OsStr::new("tree"), &expect, &all_names()).unwrap();
+        BEFORE_REMOVE.set(None);
+
+        assert_eq!(held.get(), LEVELS);
+        assert!(!tree.exists());
     }
 
     #[test]
