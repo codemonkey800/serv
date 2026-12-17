@@ -5,7 +5,7 @@ use std::path::Path;
 
 use super::*;
 use crate::safe_path::PathError;
-use crate::write::{WriteError, WriteResult};
+use crate::write::WriteError;
 
 fn name(name: &str) -> &OsStr {
     OsStr::new(name)
@@ -219,16 +219,6 @@ fn a_walk_outside_the_root_is_refused() {
 }
 
 #[test]
-fn open_dir_and_path_follow_the_folder() {
-    let dir = tempfile::tempdir().unwrap();
-    let folder = Folder::at(dir.path()).unwrap();
-    fs::create_dir(dir.path().join("sub")).unwrap();
-
-    let sub = folder.open_dir(name("sub")).unwrap();
-    assert_eq!(sub.path(), folder.path().join("sub"));
-}
-
-#[test]
 fn the_before_open_hook_runs_once_with_the_path() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -249,6 +239,7 @@ mod race {
     use std::os::unix::fs::symlink;
 
     use super::*;
+    use crate::write::WriteResult;
 
     struct Fixture {
         _tmp: tempfile::TempDir,
@@ -297,11 +288,6 @@ mod race {
 
         for entry in ["link", "file"] {
             let result = Folder::open(&f.root, &f.root.join(entry));
-            assert!(is_path_changed(&result), "{entry}: {result:?}");
-        }
-        let folder = Folder::at(&f.root).unwrap();
-        for entry in ["link", "file"] {
-            let result = folder.open_dir(name(entry));
             assert!(is_path_changed(&result), "{entry}: {result:?}");
         }
     }

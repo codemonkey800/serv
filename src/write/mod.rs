@@ -9,6 +9,13 @@
 //! The filesystem side of the `/__serv/api/fs/*` routes. Everything here is blocking; the
 //! handlers in [`crate::api::fs`] call it from `spawn_blocking`. Every path is resolved with
 //! the follow flag off, so writes never leave the root through a symlink.
+//!
+//! Policy stays name-based: the rule checks run on the path as asked and on its canonical real
+//! path. The write itself then opens that real folder as a [`Folder`], reached from `/` without
+//! following a link, and changes entries only through that handle. On Unix a folder swapped for
+//! a link or renamed after the check therefore cannot redirect the write (`409`); elsewhere a
+//! [`Folder`] is a canonical path and the callers' rechecks apply. What is left name-based on
+//! purpose (response building, preconditions, advisory pre-passes) reads but does not mutate.
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -34,11 +41,9 @@ pub mod precond;
 #[cfg(unix)]
 mod remove;
 
-// TODO(#111): the unused-import allowance is lifted in task 10.
-#[allow(unused_imports)]
 pub(crate) use folder::{Folder, Stat};
-// Tests in other modules swap a folder for a link as it is opened.
-#[cfg(test)]
+// Unix tests in other modules swap a folder for a link as it is opened.
+#[cfg(all(test, unix))]
 pub(crate) use folder::BEFORE_OPEN;
 pub use mode::{ModeError, UploadMode};
 pub use mv::move_entry;
@@ -1176,151 +1181,6 @@ fn check_numbered_name(name: &str, n: u32) -> WriteResult<String> {
     Ok(numbered)
 }
 
-/// Renames `from` to `to` unless `to` exists. `Ok(false)` means the name is taken.
-// TODO(#111): on Unix only the tests call this now; it is removed in task 10.
-#[cfg_attr(unix, allow(dead_code))]
-#[cfg(not(windows))]
-fn rename_no_replace(from: &Path, to: &Path) -> io::Result<bool> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    match rename_no_replace_platform(from, to) {
-        Ok(()) => return Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
-        Err(e)
-            if matches!(
-                e.raw_os_error(),
-                Some(libc::ENOSYS | libc::EINVAL | libc::ENOTSUP)
-            ) => {}
-        Err(e) => return Err(e),
-    }
-
-    // The upload placement fallback applies to regular files. Keep check-then-rename
-    // for other entry types on filesystems without native support.
-    if fs::symlink_metadata(from)?.is_file() {
-        return place_no_replace(from, to);
-    }
-    match fs::symlink_metadata(to) {
-        Ok(_) => Ok(false),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => fs::rename(from, to).map(|()| true),
-        Err(e) => Err(e),
-    }
-}
-
-/// Renames `from` to `to` unless `to` exists. `Ok(false)` means the name is taken.
-#[cfg(windows)]
-fn rename_no_replace(from: &Path, to: &Path) -> io::Result<bool> {
-    match rename_no_replace_platform(from, to) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
-        Err(e) => Err(e),
-    }
-}
-
-#[cfg(windows)]
-fn rename_no_replace_platform(from: &Path, to: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
-    }
-
-    let wide_path = |path: &Path| -> io::Result<Vec<u16>> {
-        // The write paths are built from canonical parent directories, which already
-        // carry the extended-length prefix on Windows.
-        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-        if wide.contains(&0) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"));
-        }
-        wide.push(0);
-        Ok(wide)
-    };
-    let from = wide_path(from)?;
-    let to = wide_path(to)?;
-    // SAFETY: Both buffers are NUL-terminated and live throughout the call.
-    // Zero flags forbid both destination replacement and a cross-volume copy.
-    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-// TODO(#111): on Unix only the tests call this now; it is removed in task 10.
-#[cfg_attr(unix, allow(dead_code))]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn rename_no_replace_platform(from: &Path, to: &Path) -> io::Result<()> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
-    let from = CString::new(from.as_os_str().as_bytes()).map_err(io::Error::other)?;
-    let to = CString::new(to.as_os_str().as_bytes()).map_err(io::Error::other)?;
-    // Both pointers remain valid NUL-terminated paths throughout the call.
-    #[cfg(target_os = "linux")]
-    let result = unsafe {
-        // Use the syscall directly so older C libraries need no renameat2 symbol.
-        libc::syscall(
-            libc::SYS_renameat2,
-            libc::AT_FDCWD,
-            from.as_ptr(),
-            libc::AT_FDCWD,
-            to.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    #[cfg(target_os = "macos")]
-    let result = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-/// Moves `part` to `target` without ever replacing something already there. `Ok(true)` means
-/// it was placed (and `part` is gone); `Ok(false)` means the name is taken and `part` is still
-/// there. A hard link is atomic no-replace; filesystems without them use
-/// [`reserve_then_rename`].
-// TODO(#111): on Unix only the tests and `rename_no_replace` call this now; task 10 moves it.
-#[cfg_attr(unix, allow(dead_code))]
-fn place_no_replace(part: &Path, target: &Path) -> io::Result<bool> {
-    match fs::hard_link(part, target) {
-        Ok(()) => {
-            let _ = fs::remove_file(part);
-            Ok(true)
-        }
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
-        // The part file is gone (a client disconnect dropped its guard): nothing to place, and
-        // the fallback must not create anything in the folder.
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(e),
-        Err(_) => reserve_then_rename(part, target),
-    }
-}
-
-/// Fallback for filesystems without hard links: `create_new` atomically claims the name (and
-/// never follows a symlink), then the part file is renamed over the empty placeholder.
-// TODO(#111): on Unix only the tests call this now; task 10 moves it.
-#[cfg_attr(unix, allow(dead_code))]
-fn reserve_then_rename(part: &Path, target: &Path) -> io::Result<bool> {
-    match fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(target)
-    {
-        Ok(placeholder) => drop(placeholder),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
-        Err(e) => return Err(e),
-    }
-    if let Err(e) = fs::rename(part, target) {
-        // Only undo our own placeholder: an empty regular file. Anything else was put there by
-        // someone else after we claimed the name.
-        if fs::symlink_metadata(target).is_ok_and(|m| m.is_file() && m.len() == 0) {
-            let _ = fs::remove_file(target);
-        }
-        return Err(e);
-    }
-    Ok(true)
-}
-
 /// Places the file `part` as `name` in `dir`, or as the first free `name (n)` up to `max`.
 /// Returns the name that was used. `TargetLocks` and `reserved` are keyed by path, so they
 /// get the folder's canonical path joined with the name.
@@ -2262,107 +2122,6 @@ mod tests {
         let p = dir.join(".serv-upload-test.part");
         fs::write(&p, body).unwrap();
         p
-    }
-
-    #[test]
-    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-    fn rename_placement_preserves_a_late_destination() {
-        let dir = tempfile::tempdir().unwrap();
-        let parent = fs::canonicalize(dir.path()).unwrap();
-        let from = parent.join("from");
-        let to = parent.join("to");
-        fs::write(&from, "source").unwrap();
-        assert_eq!(
-            fs::symlink_metadata(&to).unwrap_err().kind(),
-            io::ErrorKind::NotFound
-        );
-        fs::write(&to, "destination").unwrap();
-
-        let result = rename_no_replace_platform(&from, &to);
-        assert_eq!(fs::read_to_string(&to).unwrap(), "destination");
-        assert_eq!(fs::read_to_string(&from).unwrap(), "source");
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
-    }
-
-    #[test]
-    fn rename_no_replace_refuses_an_existing_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let from = dir.path().join("from");
-        let to = dir.path().join("to");
-        fs::write(&from, "source").unwrap();
-        fs::write(&to, "destination").unwrap();
-
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        assert_eq!(
-            rename_no_replace_platform(&from, &to).unwrap_err().kind(),
-            io::ErrorKind::AlreadyExists
-        );
-        assert!(!rename_no_replace(&from, &to).unwrap());
-        assert_eq!(fs::read_to_string(&from).unwrap(), "source");
-        assert_eq!(fs::read_to_string(&to).unwrap(), "destination");
-    }
-
-    #[test]
-    fn rename_no_replace_refuses_an_existing_folder() {
-        let dir = tempfile::tempdir().unwrap();
-        let from = dir.path().join("from");
-        let to = dir.path().join("to");
-        fs::create_dir(&from).unwrap();
-        fs::create_dir(&to).unwrap();
-        fs::write(from.join("file"), "source").unwrap();
-
-        assert!(!rename_no_replace(&from, &to).unwrap());
-        assert_eq!(fs::read_to_string(from.join("file")).unwrap(), "source");
-        assert_eq!(fs::read_dir(&to).unwrap().count(), 0);
-    }
-
-    #[test]
-    fn rename_no_replace_places_on_a_free_name() {
-        let dir = tempfile::tempdir().unwrap();
-        let from = dir.path().join("from");
-        let to = dir.path().join("to");
-        fs::write(&from, "source").unwrap();
-
-        assert!(rename_no_replace(&from, &to).unwrap());
-        assert!(!from.exists());
-        assert_eq!(fs::read_to_string(&to).unwrap(), "source");
-    }
-
-    #[test]
-    fn reserve_then_rename_places_on_a_free_name() {
-        let dir = tempfile::tempdir().unwrap();
-        let part = part(dir.path(), "new");
-        let target = dir.path().join("f.txt");
-        assert!(reserve_then_rename(&part, &target).unwrap());
-        assert_eq!(fs::read_to_string(&target).unwrap(), "new");
-        assert!(!part.exists());
-    }
-
-    #[test]
-    fn reserve_then_rename_leaves_a_taken_name_alone() {
-        let dir = tempfile::tempdir().unwrap();
-        let part = part(dir.path(), "new");
-        let target = dir.path().join("f.txt");
-        fs::write(&target, "old").unwrap();
-        assert!(!reserve_then_rename(&part, &target).unwrap());
-        assert_eq!(fs::read_to_string(&target).unwrap(), "old");
-        assert_eq!(fs::read_to_string(&part).unwrap(), "new");
-    }
-
-    #[test]
-    fn place_no_replace_with_a_missing_part_leaves_the_folder_untouched() {
-        let dir = tempfile::tempdir().unwrap();
-        let part = dir.path().join(".serv-upload-gone.part");
-        let target = dir.path().join("f.txt");
-        let err = place_no_replace(&part, &target).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::NotFound);
-        assert!(!target.exists());
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
-
-        // A taken name is also left alone.
-        fs::write(&target, "old").unwrap();
-        assert!(place_no_replace(&part, &target).is_err());
-        assert_eq!(fs::read_to_string(&target).unwrap(), "old");
     }
 
     #[test]

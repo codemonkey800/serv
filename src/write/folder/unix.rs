@@ -111,9 +111,6 @@ impl Stat {
             dev: stat.st_dev as u64,
             ino: stat.st_ino as u64,
             nlink: stat.st_nlink as u64,
-            mode: stat.st_mode as u32,
-            uid: stat.st_uid as u32,
-            gid: stat.st_gid as u32,
         }
     }
 }
@@ -141,7 +138,6 @@ impl Folder {
     /// Like [`open`](Self::open), but the last `create` components of `dir` are made with
     /// `mkdirat` when they are missing. Another request making one first is fine. A component
     /// before those that is missing fails with `NotFound`.
-    #[allow(dead_code)] // TODO(#111): lifted in task 10
     pub(crate) fn open_creating(root: &Path, dir: &Path, create: usize) -> WriteResult<Self> {
         #[cfg(test)]
         super::run_before_open(dir);
@@ -228,25 +224,12 @@ impl Folder {
         Ok(Stat::from_raw(&unsafe { stat.assume_init() }))
     }
 
-    #[allow(dead_code)] // TODO(#111): lifted in task 10
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 }
 
-// TODO(#111): the dead-code allowance is lifted in task 10, once every caller uses these.
-#[allow(dead_code)]
 impl Folder {
-    /// Open the folder `name` inside this one, again without following a link.
-    pub(crate) fn open_dir(&self, name: &OsStr) -> WriteResult<Self> {
-        let path = self.path.join(name);
-        #[cfg(test)]
-        super::run_before_open(&path);
-        let cname = cname(name)?;
-        let fd = open_folder(self.fd.as_raw_fd(), &cname, TRANSIT_ACCESS, PATH_CHANGED)?;
-        Ok(Self { path, fd })
-    }
-
     /// What `name` is, without following a link in it.
     pub(crate) fn lstat(&self, name: &OsStr) -> io::Result<Stat> {
         let name = cname(name)?;

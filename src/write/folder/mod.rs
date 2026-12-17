@@ -38,22 +38,18 @@ pub(crate) enum Kind {
     Other,
 }
 
-/// What `lstat` says about an entry: the kind, size, identity and ownership, without the
-/// timestamps. Off Unix only the kind and the size are real; the rest are zero.
+/// What `lstat` says about an entry: the kind, size and identity, without the
+/// timestamps and ownership. Off Unix only the kind and the size are real; the rest are zero.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Stat {
     kind: Kind,
     len: u64,
     dev: u64,
     ino: u64,
+    #[cfg(unix)]
     nlink: u64,
-    mode: u32,
-    uid: u32,
-    gid: u32,
 }
 
-// TODO(#111): the dead-code allowance is lifted in task 10, once every accessor has a caller.
-#[allow(dead_code)]
 impl Stat {
     pub(crate) fn kind(&self) -> Kind {
         self.kind
@@ -85,21 +81,9 @@ impl Stat {
         self.ino
     }
 
+    #[cfg(unix)]
     pub(crate) fn nlink(&self) -> u64 {
         self.nlink
-    }
-
-    /// The type and permission bits (`st_mode`).
-    pub(crate) fn mode(&self) -> u32 {
-        self.mode
-    }
-
-    pub(crate) fn uid(&self) -> u32 {
-        self.uid
-    }
-
-    pub(crate) fn gid(&self) -> u32 {
-        self.gid
     }
 
     /// Both describe the same entry: same device and inode. Always `false` off Unix, where the
@@ -129,9 +113,6 @@ impl From<&fs::Metadata> for Stat {
                 dev: meta.dev(),
                 ino: meta.ino(),
                 nlink: meta.nlink(),
-                mode: meta.mode(),
-                uid: meta.uid(),
-                gid: meta.gid(),
             }
         }
         #[cfg(not(unix))]
@@ -140,10 +121,6 @@ impl From<&fs::Metadata> for Stat {
             len: meta.len(),
             dev: 0,
             ino: 0,
-            nlink: 1,
-            mode: 0,
-            uid: 0,
-            gid: 0,
         }
     }
 }
