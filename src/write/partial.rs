@@ -466,6 +466,7 @@ impl Partials {
         let mut entries = WalkDir::new(root)
             .follow_links(false)
             .follow_root_links(false)
+            .max_open(crate::WALK_MAX_OPEN)
             .into_iter();
         while let Some(entry) = entries.next() {
             let Ok(entry) = entry else { continue };

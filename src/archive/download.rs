@@ -335,6 +335,7 @@ fn walk_with_limits(
         .follow_links(true)
         .min_depth(1)
         .max_depth(max_depth + 1)
+        .max_open(crate::WALK_MAX_OPEN)
         .sort_by_file_name()
         .into_iter();
     let mut seen = 0;
@@ -389,7 +390,7 @@ fn walk_with_limits(
             ));
         }
         #[cfg(unix)]
-        let mode = std::os::unix::fs::PermissionsExt::mode(&meta.permissions());
+        let mode = walkdir::os::unix::MetadataExt::mode(&meta);
         #[cfg(not(unix))]
         let mode = 0;
         let item = Item {

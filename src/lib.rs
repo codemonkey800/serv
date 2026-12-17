@@ -28,6 +28,12 @@ pub mod thumbs;
 pub mod ui;
 pub mod write;
 
+/// Directories a request-driven `walkdir` walk keeps open at once. walkdir 3 holds every
+/// ancestor open by default (one descriptor per level, two when following links), so a deep
+/// tree could exhaust the process's descriptors. This is walkdir 2's default; deeper levels
+/// fall back to full paths.
+pub(crate) const WALK_MAX_OPEN: usize = 10;
+
 use std::net::SocketAddr;
 use std::time::Duration;
 
