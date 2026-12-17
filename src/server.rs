@@ -39,7 +39,9 @@ use tokio_util::sync::{CancellationToken, PollSemaphore};
 use crate::bind::BindAddr;
 use crate::config::{AUTO_PORT_END, AUTO_PORT_START, Config};
 
+mod h2_headers;
 mod protocol;
+use h2_headers::HeaderBlockIo;
 use protocol::{Protocol, Replay};
 
 /// Why [`bind`] or [`bind_first_free`] failed.
@@ -430,7 +432,7 @@ async fn serve_http<I, S>(
     service: S,
     limits: ConnLimits,
     activity_tx: watch::Sender<Activity>,
-    mut activity: watch::Receiver<Activity>,
+    activity: watch::Receiver<Activity>,
     draining: CancellationToken,
 ) where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -449,7 +451,6 @@ async fn serve_http<I, S>(
         Ok(Ok(Some(sniffed))) => sniffed,
         Ok(Ok(None)) | Ok(Err(_)) | Err(_) => return,
     };
-    let io = Replay::new(sniffed.prefix, io);
     let service = TowerToHyperService::new(LeaseService {
         inner: service,
         activity: activity_tx,
@@ -457,47 +458,27 @@ async fn serve_http<I, S>(
     });
 
     let header_state = Arc::new(HeaderState::default());
-    let expire = async {
-        loop {
-            let state = *activity.borrow_and_update();
-            if state.active == 0 {
-                let deadline = state.deadline.unwrap_or(first_request);
-                tokio::select! {
-                    biased;
-                    changed = activity.changed() => {
-                        if changed.is_err() {
-                            return;
-                        }
-                    }
-                    () = time::sleep_until(deadline) => {
-                        if state.deadline.is_none() {
-                            return;
-                        }
-                        // HTTP/1 headers that have started get their own deadline.
-                        if !header_state.reading_headers() {
-                            return;
-                        }
-                        if activity.changed().await.is_err() {
-                            return;
-                        }
-                    }
-                }
-            } else if activity.changed().await.is_err() {
-                return;
-            }
-        }
-    };
+    // HTTP/1 never publishes a header-block deadline; its header sleep is tracked by
+    // `header_state`. HTTP/2 never arms that sleep and publishes its deadline here.
+    let (block_tx, block_rx) = watch::channel(None);
+    let expire = expire(
+        first_request,
+        limits.idle_timeout,
+        activity,
+        block_rx,
+        header_state.clone(),
+    );
 
     match sniffed.protocol {
         Protocol::Http1 => {
             let io = HeaderIo {
-                inner: io,
+                inner: Replay::new(sniffed.prefix, io),
                 state: header_state.clone(),
             };
             let mut builder = http1::Builder::new();
             builder
                 .timer(HeaderTimer {
-                    state: header_state.clone(),
+                    state: header_state,
                 })
                 .header_read_timeout(limits.header_timeout);
             let conn = builder
@@ -506,11 +487,90 @@ async fn serve_http<I, S>(
             drive(conn, |conn| conn.graceful_shutdown(), &draining, expire).await;
         }
         Protocol::Http2 => {
+            // The scanner sits under the replay, so it starts exactly at the first frame after
+            // the preface.
+            let io = Replay::new(
+                sniffed.prefix,
+                HeaderBlockIo::new(io, limits.header_timeout, block_tx),
+            );
             let mut builder = http2::Builder::new(TokioExecutor::new());
             builder.timer(TokioTimer::new());
             let conn = builder.serve_connection(TokioIo::new(io), service);
             drive(conn, |conn| conn.graceful_shutdown(), &draining, expire).await;
         }
+    }
+}
+
+/// The connection watchdog: resolves when the connection must be dropped.
+///
+/// - A published HTTP/2 header-block deadline is enforced in every state.
+/// - With no request in flight, the idle deadline (the first-request deadline until a request
+///   has finished) closes the connection, unless a header read is in progress: then the header
+///   deadline decides and the watchdog waits for the next change instead. The first-request
+///   deadline is a hard cap and is never deferred.
+/// - A header block that completes counts as activity: h2 hands the request to the service a
+///   moment later, and in that gap the connection must not look idle with a stale deadline.
+async fn expire(
+    first_request: time::Instant,
+    idle_timeout: Duration,
+    mut activity: watch::Receiver<Activity>,
+    mut block: watch::Receiver<Option<time::Instant>>,
+    header_state: Arc<HeaderState>,
+) {
+    let mut block_open = false;
+    let mut block_ended = None;
+    loop {
+        let state = *activity.borrow_and_update();
+        let block_deadline = *block.borrow_and_update();
+        if block_open && block_deadline.is_none() {
+            block_ended = Some(time::Instant::now() + idle_timeout);
+        }
+        block_open = block_deadline.is_some();
+        let idle_deadline = (state.active == 0).then(|| match state.deadline {
+            Some(deadline) => deadline.max(block_ended.unwrap_or(deadline)),
+            None => first_request,
+        });
+        tokio::select! {
+            biased;
+            () = sleep_until_opt(block_deadline) => return,
+            changed = activity.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+            () = changed_or_never(&mut block) => {}
+            () = sleep_until_opt(idle_deadline) => {
+                if state.deadline.is_none() {
+                    return;
+                }
+                if !header_state.reading_headers() && block_deadline.is_none() {
+                    return;
+                }
+                // A header read is in progress: its own deadline decides.
+                tokio::select! {
+                    changed = activity.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                    () = changed_or_never(&mut block) => {}
+                }
+            }
+        }
+    }
+}
+
+async fn sleep_until_opt(deadline: Option<time::Instant>) {
+    match deadline {
+        Some(deadline) => time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Resolves when the value changes. A closed channel never resolves, so it cannot spin.
+async fn changed_or_never<T>(rx: &mut watch::Receiver<T>) {
+    if rx.changed().await.is_err() {
+        std::future::pending::<()>().await;
     }
 }
 
