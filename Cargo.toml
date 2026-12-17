@@ -41,7 +41,7 @@ httpdate = "1.0.3"
 hyper = "1.13.0"
 hyper-rustls = "0.27.10"
 hyper-util = { version = "0.1.21", features = ["client-legacy", "server-auto", "tokio"] }
-if-addrs = "0.15.0"
+if-addrs = "0.16.0"
 ignore = "0.4.35"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff", "ico"] }
 jiff = "1.0.3"
@@ -71,7 +71,7 @@ tower = "0.5.3"
 tower-http = { version = "0.7.1", features = ["fs", "compression-gzip", "compression-br", "cors", "trace", "set-header", "limit"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-walkdir = "2.5.1"
+walkdir = "3.1.1"
 which = "8.0.6"
 xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
