@@ -196,7 +196,7 @@ password = "pw1"
 
 [[user]]
 name = "bob"
-password = "sha256:93915a0a4bf8f634cb1856494dd4304472ad46b9827f541f76b6761c49cc55b0"
+password = "$argon2id$v=19$m=19456,t=2,p=1$FGtwg6GiEsfbZQbTn1c1uQ$Gu/HqWkqS4/IQAvfO1o65bqjslvMfe0y1S6yEx/c78k"
 ```
 
 The key is the flag's name without the dashes in front, so `--no-dotfiles` is `no-dotfiles`. As with variables, a short-only flag uses its field name, as the flag table shows: `show-dir`, `index`, `open` and `cache`. The folder is `path`. There is no key for `--config`, `-v`, `-h`, `--hash-password`, `--completions` or `--manpage`.
