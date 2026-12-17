@@ -1,6 +1,8 @@
 //! Guards against dist's invalid `uses: $/.github/...` output in release.yml, and checks that
 //! every publish job in `dist-workspace.toml` is wired into release.yml by hand (it is patched
-//! with `allow-dirty = ["ci"]`, so a listed job can otherwise be silently missing).
+//! with `allow-dirty = ["ci"]`, so a listed job can otherwise be silently missing). It also
+//! fails on any action that is not pinned to a full commit SHA with a `# vX.Y.Z` comment, and on
+//! an action in release.yml that `[dist.github-action-commits]` doesn't cover.
 
 #[test]
 fn release_workflow_local_jobs_use_valid_paths() {
@@ -218,4 +220,175 @@ fn dependabot_covers_each_package_ecosystem() {
         assert!(entry.contains("interval: \"weekly\""));
         assert!(entry.contains("groups:"));
     }
+}
+
+/// The `uses:` references in a workflow or composite-action file, as
+/// `(1-based line, value, trailing comment)`. The value has its surrounding quotes removed.
+/// `str::lines` drops `\r`, so CRLF checkouts parse the same.
+fn action_refs(text: &str) -> Vec<(usize, String, Option<String>)> {
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let t = line.trim();
+        let t = t.strip_prefix("- ").unwrap_or(t).trim_start();
+        let Some(rest) = ["uses:", "\"uses\":", "'uses':"]
+            .iter()
+            .find_map(|key| t.strip_prefix(key))
+        else {
+            continue;
+        };
+        let (value, comment) = match rest.split_once(" #") {
+            Some((v, c)) => (v, Some(c.trim().to_string())),
+            None => (rest, None),
+        };
+        let value = value.trim();
+        let value = ['"', '\'']
+            .iter()
+            .find_map(|q| value.strip_prefix(*q).and_then(|v| v.strip_suffix(*q)))
+            .unwrap_or(value);
+        out.push((i + 1, value.to_string(), comment));
+    }
+    out
+}
+
+fn is_commit_sha(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Every non-local `uses:` is `owner/repo@<40-char SHA>` followed by a `# vX.Y.Z` comment, in
+/// every workflow and in `.github/build-setup.yml` (dist copies its steps into release.yml).
+#[test]
+fn every_action_is_pinned_to_a_commit() {
+    let root = env!("CARGO_MANIFEST_DIR");
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(format!("{root}/.github/workflows"))
+        .expect("read .github/workflows")
+        .map(|entry| entry.expect("read dir entry").path())
+        .filter(|p| matches!(p.extension().and_then(|e| e.to_str()), Some("yml" | "yaml")))
+        .collect();
+    files.sort();
+    files.push(format!("{root}/.github/build-setup.yml").into());
+
+    let mut failures = Vec::new();
+    let mut pinned_per_file = Vec::new();
+    for path in files {
+        let name = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {name}: {e}"));
+        let mut pinned = 0;
+        for (line, value, comment) in action_refs(&text) {
+            if value.starts_with("./") {
+                continue;
+            }
+            let ok = value.rsplit_once('@').is_some_and(|(action, rev)| {
+                action.contains('/')
+                    && is_commit_sha(rev)
+                    && comment.as_deref().is_some_and(|c| {
+                        c.strip_prefix('v')
+                            .is_some_and(|v| v.starts_with(|ch: char| ch.is_ascii_digit()))
+                    })
+            });
+            if ok {
+                pinned += 1;
+            } else {
+                failures.push(format!(
+                    "{name}:{line}: `uses: {value}` must be pinned as \
+                     `owner/repo@<40-char commit SHA> # vX.Y.Z` (docs/releasing.md, \"Pinned actions\")"
+                ));
+            }
+        }
+        pinned_per_file.push((name, pinned));
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+
+    // A helper that silently matches nothing must not pass.
+    for file in [".github/workflows/release.yml", ".github/build-setup.yml"] {
+        assert!(
+            pinned_per_file.iter().any(|(n, c)| n == file && *c > 0),
+            "found no pinned actions in {file}"
+        );
+    }
+}
+
+/// Every action release.yml uses is covered by `[dist.github-action-commits]` (or pinned in
+/// build-setup.yml), so `dist generate` never writes a floating tag. Only coverage is checked,
+/// not equal SHAs: Dependabot bumps release.yml but cannot edit the TOML or build-setup.yml, so
+/// an equality check would fail every Dependabot actions PR.
+#[test]
+fn dist_config_pins_every_action_in_release_workflow() {
+    let root = env!("CARGO_MANIFEST_DIR");
+    let dist = std::fs::read_to_string(format!("{root}/dist-workspace.toml"))
+        .expect("read dist-workspace.toml");
+    let release = std::fs::read_to_string(format!("{root}/.github/workflows/release.yml"))
+        .expect("read release.yml");
+    let build_setup = std::fs::read_to_string(format!("{root}/.github/build-setup.yml"))
+        .expect("read build-setup.yml");
+
+    let mut in_table = false;
+    let mut found_table = false;
+    let mut entries: Vec<(String, String)> = Vec::new();
+    for line in dist.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            in_table = t == "[dist.github-action-commits]";
+            found_table |= in_table;
+            continue;
+        }
+        if !in_table || t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let (key, value) = t
+            .split_once('=')
+            .unwrap_or_else(|| panic!("bad line in [dist.github-action-commits]: `{t}`"));
+        let value = value.split_once(" #").map_or(value, |(v, _)| v);
+        entries.push((
+            key.trim().trim_matches('"').to_string(),
+            value.trim().trim_matches('"').to_string(),
+        ));
+    }
+    assert!(
+        found_table,
+        "dist-workspace.toml has no [dist.github-action-commits] table"
+    );
+    assert!(
+        !entries.is_empty(),
+        "[dist.github-action-commits] in dist-workspace.toml is empty"
+    );
+    for (name, sha) in &entries {
+        assert_eq!(
+            name,
+            &name.to_lowercase(),
+            "`{name}` in [dist.github-action-commits] must be lowercase: dist matches names exactly"
+        );
+        assert!(
+            is_commit_sha(sha),
+            "`{name}` in [dist.github-action-commits] must be a 40-char commit SHA, got `{sha}`"
+        );
+    }
+
+    let action_name = |value: &str| {
+        value
+            .rsplit_once('@')
+            .map_or(value, |(n, _)| n)
+            .to_lowercase()
+    };
+    let setup_actions: Vec<String> = action_refs(&build_setup)
+        .iter()
+        .map(|(_, value, _)| action_name(value))
+        .collect();
+    let mut checked = 0;
+    for (line, value, _) in action_refs(&release) {
+        if value.starts_with("./") {
+            continue;
+        }
+        let name = action_name(&value);
+        assert!(
+            entries.iter().any(|(key, _)| *key == name) || setup_actions.contains(&name),
+            "release.yml:{line} uses `{name}` but dist-workspace.toml has no \
+             `[dist.github-action-commits]` entry for it, so `dist generate` would write a floating tag"
+        );
+        checked += 1;
+    }
+    assert!(checked > 0, "no actions found in release.yml");
 }
