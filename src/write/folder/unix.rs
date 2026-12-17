@@ -204,38 +204,33 @@ impl Folder {
         Ok((Self::open(root, parent)?, name))
     }
 
-    /// Open the folder `name` inside this one for reading its entries.
-    pub(crate) fn open_listing(&self, name: &OsStr) -> WriteResult<OwnedFd> {
-        let name = cname(name)?;
-        open_folder(
+    /// Open the folder `name` inside this one for reading its entries, without following a
+    /// link. A link or non-folder at `name` fails with [`DELETE_TREE_CONFLICT`]: this is the
+    /// recursive delete's open.
+    pub(crate) fn open_listing(&self, name: &OsStr) -> WriteResult<Self> {
+        let path = self.path.join(name);
+        let cname = cname(name)?;
+        let fd = open_folder(
             self.fd.as_raw_fd(),
-            &name,
+            &cname,
             libc::O_RDONLY,
             DELETE_TREE_CONFLICT,
-        )
+        )?;
+        Ok(Self { path, fd })
     }
 
-    /// Open a folder by `path`, following links, for reading its entries.
-    ///
-    /// This is the path-based open the descriptor walk replaces; it exists only for callers
-    /// that still hold a plain path.
-    pub(crate) fn open_by_path(path: &Path) -> io::Result<Self> {
-        let cpath = CString::new(path.as_os_str().as_bytes()).map_err(io::Error::from)?;
-        // SAFETY: The pathname is NUL-terminated and the flags do not require a mode.
-        let fd = owned_fd(unsafe { libc::open(cpath.as_ptr(), DIRECTORY_FLAGS | libc::O_RDONLY) })?;
-        Ok(Self {
-            path: path.to_path_buf(),
-            fd,
-        })
+    /// What this folder itself is, by its descriptor: it stays true after the folder is renamed.
+    pub(crate) fn fstat(&self) -> io::Result<Stat> {
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: The descriptor is open and stat points to writable storage.
+        check(unsafe { libc::fstat(self.fd.as_raw_fd(), stat.as_mut_ptr()) })?;
+        // SAFETY: A successful fstat initialized stat.
+        Ok(Stat::from_raw(&unsafe { stat.assume_init() }))
     }
 
     #[allow(dead_code)] // TODO(#111): lifted in task 10
     pub(crate) fn path(&self) -> &Path {
         &self.path
-    }
-
-    pub(crate) fn fd(&self) -> RawFd {
-        self.fd.as_raw_fd()
     }
 }
 
@@ -524,25 +519,27 @@ pub(super) fn reserve_then_rename(
     Ok(true)
 }
 
+/// The entries of a readable folder, read through a duplicate of its descriptor.
 pub(in crate::write) struct Directory(NonNull<libc::DIR>);
 
 impl Directory {
-    pub(in crate::write) fn new(folder: OwnedFd) -> io::Result<Self> {
+    /// Read the entries of `folder`, which must have been opened readable (`open_listing`).
+    pub(in crate::write) fn new(folder: &Folder) -> io::Result<Self> {
+        // SAFETY: The descriptor is open. F_DUPFD_CLOEXEC returns a new descriptor that the
+        // stream can own, so `folder` stays usable.
+        let dup = unsafe { libc::fcntl(folder.fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+        let dup = owned_fd(dup)?;
         // SAFETY: The descriptor refers to an open directory. fdopendir takes
         // ownership only on success, so OwnedFd still closes it on failure.
-        let stream = unsafe { libc::fdopendir(folder.as_raw_fd()) };
+        let stream = unsafe { libc::fdopendir(dup.as_raw_fd()) };
         let stream = NonNull::new(stream).ok_or_else(io::Error::last_os_error)?;
-        // The stream owns the original descriptor, one per recursion level.
-        let _ = folder.into_raw_fd();
+        // The stream owns the duplicate now.
+        let _ = dup.into_raw_fd();
         Ok(Self(stream))
     }
 
-    pub(in crate::write) fn fd(&self) -> RawFd {
-        // SAFETY: The stream came from fdopendir and still owns its descriptor.
-        unsafe { libc::dirfd(self.0.as_ptr()) }
-    }
-
-    pub(in crate::write) fn next_name(&mut self) -> io::Result<Option<&CStr>> {
+    /// The next entry name, `.` and `..` included, or `None` at the end.
+    pub(in crate::write) fn next_name(&mut self) -> io::Result<Option<&OsStr>> {
         // SAFETY: errno is thread-local and the stream is open and exclusively
         // borrowed. readdir supplies a NUL-terminated name valid until the next
         // read on this stream or until it is closed.
@@ -551,7 +548,8 @@ impl Directory {
             *errno = 0;
             let entry = libc::readdir(self.0.as_ptr());
             if !entry.is_null() {
-                Ok(Some(CStr::from_ptr((*entry).d_name.as_ptr())))
+                let name = CStr::from_ptr((*entry).d_name.as_ptr());
+                Ok(Some(OsStr::from_bytes(name.to_bytes())))
             } else if *errno == 0 {
                 Ok(None)
             } else {

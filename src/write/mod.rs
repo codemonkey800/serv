@@ -551,7 +551,7 @@ fn check_delete_tree(path: &Path, names: &NameFilter) -> WriteResult<()> {
 
 #[cfg(unix)]
 fn remove_delete_tree(
-    parent: &Path,
+    parent: &Folder,
     name: &OsStr,
     expect: &Stat,
     names: &NameFilter,
@@ -560,7 +560,7 @@ fn remove_delete_tree(
 }
 
 #[cfg(not(unix))]
-fn remove_delete_tree(_: &Path, _: &OsStr, _: &Stat, _: &NameFilter) -> WriteResult<()> {
+fn remove_delete_tree(_: &Folder, _: &OsStr, _: &Stat, _: &NameFilter) -> WriteResult<()> {
     // Removing descendants safely requires holding their ancestor directories open.
     Err(WriteError::Conflict(
         "recursive folder deletion is unavailable on this platform",
@@ -576,26 +576,24 @@ pub fn delete(ctx: &Ctx, path: &str, recursive: bool) -> WriteResult<()> {
         if recursive {
             #[cfg(unix)]
             check_delete_tree(&src.path, &ctx.names)?;
-            remove_delete_tree(
-                &src.parent.fs_path,
-                OsStr::new(&src.name),
-                &src.lmeta,
-                &ctx.names,
-            )?;
+            remove_delete_tree(&src.dir, OsStr::new(&src.name), &src.lmeta, &ctx.names)?;
         } else {
-            fs::remove_dir(&src.path).map_err(|e| match e.kind() {
-                io::ErrorKind::DirectoryNotEmpty => {
-                    WriteError::Conflict("the folder isn't empty; pass recursive")
-                }
-                _ => e.into(),
-            })?;
+            src.dir
+                .rmdir(OsStr::new(&src.name))
+                .map_err(|e| match e.kind() {
+                    io::ErrorKind::DirectoryNotEmpty => {
+                        WriteError::Conflict("the folder isn't empty; pass recursive")
+                    }
+                    _ => e.into(),
+                })?;
         }
         return Ok(());
     }
-    match fs::remove_file(&src.path) {
+    let name = OsStr::new(&src.name);
+    match src.dir.unlink(name) {
         Ok(()) => Ok(()),
         // Windows folder symlinks are removed like folders.
-        Err(_) if cfg!(windows) && src.lmeta.is_symlink() => Ok(fs::remove_dir(&src.path)?),
+        Err(_) if cfg!(windows) && src.lmeta.is_symlink() => Ok(src.dir.rmdir(name)?),
         Err(e) => Err(e.into()),
     }
 }
@@ -1463,7 +1461,8 @@ mod tests {
         fs::write(&child, b"keep").unwrap();
         let expect = Stat::from(&fs::symlink_metadata(&tree).unwrap());
 
-        let result = remove_delete_tree(dir.path(), OsStr::new("tree"), &expect, &names);
+        let parent = Folder::at(dir.path()).unwrap();
+        let result = remove_delete_tree(&parent, OsStr::new("tree"), &expect, &names);
 
         assert!(matches!(result, Err(WriteError::Conflict(_))), "{result:?}");
         assert_eq!(fs::read(child).unwrap(), b"keep");
@@ -1489,7 +1488,8 @@ mod tests {
             }
 
             let expect = Stat::from(&fs::symlink_metadata(&tree).unwrap());
-            let result = remove_delete_tree(dir.path(), OsStr::new("tree"), &expect, &names);
+            let parent = Folder::at(dir.path()).unwrap();
+            let result = remove_delete_tree(&parent, OsStr::new("tree"), &expect, &names);
             assert!(
                 matches!(
                     result,
@@ -1631,6 +1631,52 @@ mod tests {
             "outside"
         );
         assert!(!outside.path().join("renamed").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_refuses_a_parent_swapped_for_a_link() {
+        let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let ctx = race_ctx(dir.path());
+        let root = ctx.root.canon.clone();
+        fs::create_dir(root.join("sub")).unwrap();
+        fs::write(root.join("sub/file"), "inside").unwrap();
+        fs::write(outside.path().join("file"), "outside").unwrap();
+        before_open(swap_for_link(&root, outside.path()));
+
+        let result = delete(&ctx, "/sub/file", false);
+
+        assert!(
+            matches!(result, Err(WriteError::Conflict(folder::PATH_CHANGED))),
+            "{result:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(outside.path().join("file")).unwrap(),
+            "outside"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_removes_from_the_folder_now_at_the_path_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = race_ctx(dir.path());
+        let root = ctx.root.canon.clone();
+        fs::create_dir_all(root.join("sub/tree")).unwrap();
+        fs::write(root.join("sub/tree/file"), "old").unwrap();
+        before_open(swap_for_new_folder(&root));
+
+        // The folder at `/sub` is now a new, empty one: the tree went with the old folder.
+        let result = delete(&ctx, "/sub/tree", true);
+
+        assert!(
+            matches!(result, Err(WriteError::Path(PathError::NotFound))),
+            "{result:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("old/tree/file")).unwrap(),
+            "old"
+        );
     }
 
     #[cfg(unix)]

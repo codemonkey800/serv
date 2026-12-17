@@ -14,9 +14,9 @@ use std::fs;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
-pub(crate) use unix::Folder;
+pub(super) use unix::Directory;
 #[cfg(unix)]
-pub(super) use unix::{Directory, open_folder};
+pub(crate) use unix::Folder;
 
 #[cfg(not(unix))]
 mod other;
