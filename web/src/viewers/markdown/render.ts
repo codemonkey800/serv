@@ -103,15 +103,19 @@ export function hasMermaid(src: string): boolean {
   return /^ {0,3}(`{3,}|~{3,})\s*mermaid\b/im.test(src);
 }
 
-/** Drops script, iframe and the like, plus every event handler. Ids get `ID_PREFIX`. */
+/**
+ * Drops script, iframe and the like, plus every event handler. Ids get `ID_PREFIX`.
+ * DOMPurify's types allow a null fragment; that case yields an empty fragment, so it fails closed.
+ */
 export function sanitize(html: string): DocumentFragment {
-  return DOMPurify.sanitize(html, {
+  const frag = DOMPurify.sanitize(html, {
     RETURN_DOM_FRAGMENT: true,
     SANITIZE_NAMED_PROPS: true,
     FORBID_TAGS: ['script', 'iframe', 'frame', 'frameset', 'object', 'embed', 'base', 'meta', 'link', 'style', 'form'],
     FORBID_ATTR: ['style', 'popover', 'popovertarget', 'popovertargetaction', 'data-internal', 'data-external', 'data-hash'],
     ADD_ATTR: ['target'],
   });
+  return frag ?? document.createDocumentFragment();
 }
 
 /** Where a document lives: its folder, and the archive holding it if it's a zip entry. */
