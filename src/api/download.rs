@@ -53,16 +53,28 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
         Some(n) if !n.is_empty() => n.to_owned(),
         _ => root_name(&s),
     };
+    let limit = s.config.conn_limits.max_dir_children;
     let opts = WalkOpts {
         root: s.root.canon.clone(),
         names: s.names.clone(),
         follow_external_symlinks: s.config.follow_external_symlinks,
         filter: s.access.read_filter(&asker.caller),
         real_base: s.root.rel_of(&resolved.fs_path).map(Path::to_path_buf),
+        max_dir_children: limit,
     };
     let Ok(permit) = s.archive_streams.clone().try_acquire_owned() else {
         return busy();
     };
+    // Refuse a folder that is itself over the bound before the stream starts. A folder deeper in
+    // the tree is found mid-walk and fails the stream.
+    let fs_path = resolved.fs_path.clone();
+    let counted =
+        tokio::task::spawn_blocking(move || crate::dir_limit::check(&fs_path, limit)).await;
+    if let Ok(Err(e)) = counted
+        && let Some(limit) = crate::dir_limit::too_many(&e)
+    {
+        return super::too_many_entries(limit);
+    }
     let body = match format {
         Format::Zip => Body::from_stream(download::stream_folder(resolved.fs_path, opts, permit)),
         Format::Tar | Format::TarGz => Body::from_stream(tarball::stream_folder(

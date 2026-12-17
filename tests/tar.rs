@@ -425,3 +425,55 @@ async fn folder_downloads_error_beyond_the_depth_limit() {
         }
     }
 }
+
+#[tokio::test]
+async fn folder_downloads_refuse_a_folder_over_the_entry_bound() {
+    let s = spawn(|c| c.conn_limits.max_dir_children = 3).await;
+    s.mkdir("small");
+    s.write("small/f", b"hi");
+    s.mkdir("full");
+    s.mkdir("big");
+    for n in ["a", "b", "c"] {
+        s.write(&format!("full/{n}"), b"x");
+        s.write(&format!("big/{n}"), b"x");
+    }
+    s.write("big/d", b"x");
+    for format in ["zip", "tar", "tar.gz"] {
+        let res = s
+            .get(&format!("/__serv/download?path=/big&format={format}"))
+            .await;
+        assert_eq!(res.status(), 507, "{format}");
+        let body: Value = res.json().await.unwrap();
+        assert_eq!(body["error"], "too_many_entries", "{format}");
+        assert_eq!(body["message"], "the folder has more than 3 entries");
+
+        // The stream slot was released, and a folder at the bound downloads completely.
+        let res = s
+            .get(&format!("/__serv/download?path=/small&format={format}"))
+            .await;
+        assert_eq!(res.status(), 200, "{format}");
+        assert!(res.bytes().await.is_ok(), "{format}");
+        let res = s
+            .get(&format!("/__serv/download?path=/full&format={format}"))
+            .await;
+        assert_eq!(res.status(), 200, "{format}");
+        assert!(res.bytes().await.unwrap().len() > 100, "{format}");
+    }
+}
+
+#[tokio::test]
+async fn folder_downloads_fail_on_a_nested_folder_over_the_entry_bound() {
+    let s = spawn(|c| c.conn_limits.max_dir_children = 3).await;
+    s.mkdir("proj/big");
+    for n in ["a", "b", "c", "d"] {
+        s.write(&format!("proj/big/{n}"), b"x");
+    }
+    for format in ["zip", "tar", "tar.gz"] {
+        let route = format!("/__serv/download?path=/proj&format={format}");
+        // A fast body error can close the connection before HTTP/1 flushes the headers.
+        if let Ok(res) = s.client.get(s.at(&route)).send().await {
+            assert_eq!(res.status(), 200, "{format}");
+            assert!(res.bytes().await.is_err(), "{format}");
+        }
+    }
+}
