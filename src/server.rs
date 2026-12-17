@@ -451,11 +451,11 @@ async fn serve_http<I, S>(
         Ok(Ok(Some(sniffed))) => sniffed,
         Ok(Ok(None)) | Ok(Err(_)) | Err(_) => return,
     };
-    let service = TowerToHyperService::new(LeaseService {
-        inner: service,
+    let service = LeaseService {
+        inner: TowerToHyperService::new(service),
         activity: activity_tx,
         idle_timeout: limits.idle_timeout,
-    });
+    };
 
     let header_state = Arc::new(HeaderState::default());
     // HTTP/1 never publishes a header-block deadline; its header sleep is tracked by
@@ -508,8 +508,10 @@ async fn serve_http<I, S>(
 ///   has finished) closes the connection, unless a header read is in progress: then the header
 ///   deadline decides and the watchdog waits for the next change instead. The first-request
 ///   deadline is a hard cap and is never deferred.
-/// - A header block that completes counts as activity: h2 hands the request to the service a
-///   moment later, and in that gap the connection must not look idle with a stale deadline.
+/// - A header block that was open across reads and completes counts as activity, so a block
+///   that ends without a request for the service (trailers, a rejected stream) does not leave
+///   the connection looking idle with a stale deadline. A request itself takes its lease inside
+///   Hyper's `call` on the connection task, before the watchdog is polled again.
 async fn expire(
     first_request: time::Instant,
     idle_timeout: Duration,
@@ -601,11 +603,13 @@ async fn drive<C>(
     }
 }
 
-/// Takes the in-flight lease when Hyper calls the service. On HTTP/2 the handler runs in a
-/// spawned task, so a lease taken only once the handler is polled would leave a gap in which
-/// the connection looks idle, with its idle deadline possibly already passed. The lease rides in
-/// the request extensions to the per-connection middleware, which attaches it to the bodies; a
-/// request dropped before it is polled drops the lease with it.
+/// Takes the in-flight lease inside Hyper's `Service::call`. Hyper makes that call on the
+/// connection task as soon as a request is ready, for HTTP/1 and HTTP/2 alike, and only then
+/// hands the returned future to a spawned stream task. A lease taken later, when the handler
+/// is first polled (which is what a tower-to-Hyper adapter does), would leave a gap in which
+/// the connection looks idle, with its idle deadline possibly already passed. The lease rides
+/// in the request extensions to the per-connection middleware, which attaches it to the
+/// bodies; a request dropped before it is polled drops the lease with it.
 #[derive(Clone)]
 struct LeaseService<S> {
     inner: S,
@@ -613,19 +617,15 @@ struct LeaseService<S> {
     idle_timeout: Duration,
 }
 
-impl<S> tower::Service<Request<hyper::body::Incoming>> for LeaseService<S>
+impl<S, B> hyper::service::Service<Request<B>> for LeaseService<S>
 where
-    S: tower::Service<Request<hyper::body::Incoming>>,
+    S: hyper::service::Service<Request<B>>,
 {
     type Response = S::Response;
     type Error = S::Error;
     type Future = S::Future;
 
-    fn poll_ready(&mut self, cx: &mut TaskContext<'_>) -> Poll<Result<(), Self::Error>> {
-        self.inner.poll_ready(cx)
-    }
-
-    fn call(&mut self, mut req: Request<hyper::body::Incoming>) -> Self::Future {
+    fn call(&self, mut req: Request<B>) -> Self::Future {
         let in_flight = InFlight::new(self.activity.clone(), self.idle_timeout);
         req.extensions_mut().insert(in_flight);
         self.inner.call(req)
@@ -975,5 +975,31 @@ mod tests {
 
         let err = bind_all(&[V4_ALL, V6_ALL], port, true).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+    }
+
+    #[tokio::test]
+    async fn lease_is_taken_when_the_service_is_called_not_when_the_future_is_polled() {
+        use hyper::service::service_fn;
+
+        let (tx, rx) = watch::channel(Activity {
+            active: 0,
+            deadline: None,
+        });
+        let lease = LeaseService {
+            inner: service_fn(|req: Request<http_body_util::Empty<Bytes>>| async move {
+                let _req = req;
+                Ok::<_, std::convert::Infallible>(hyper::Response::new(String::new()))
+            }),
+            activity: tx,
+            idle_timeout: Duration::from_secs(60),
+        };
+        let future =
+            hyper::service::Service::call(&lease, Request::new(http_body_util::Empty::new()));
+        assert_eq!(rx.borrow().active, 1, "lease taken by `call` itself");
+        // A future dropped without ever being polled releases the lease and starts the idle clock.
+        drop(future);
+        let state = *rx.borrow();
+        assert_eq!(state.active, 0);
+        assert!(state.deadline.is_some());
     }
 }
