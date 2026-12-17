@@ -143,7 +143,7 @@ when `can` holds any write operation. A folder outside the served folder, reache
 | `unauthorized`    | 401    | basic auth missing or wrong, or an anonymous caller lacks a permission and a user is defined |
 | `forbidden`       | 403    | the path is outside what serv may serve, the operation isn't allowed (`--allow-*`), the operation isn't allowed in that folder, the folder is pinned, or a rule refuses a caller who can't sign in or is signed in (`read is not allowed at <path>`) |
 | `not_found`       | 404    | nothing there after the applicable path permission checks |
-| `conflict`        | 409, 412 | the target exists, or a folder isn't empty (409); a folder swapped for a symlink or renamed while a write was running on Unix (`the folder changed during the request`, 409); recursive folder deletion on Windows and other non-Unix platforms, including WebDAV `DELETE` on a folder and `COPY` over a folder (`recursive folder deletion is unavailable on this platform`, 409); an edit's target is a symlink, over 1 MiB, not UTF-8 or has a precompressed copy (409); a resumable upload's `Upload-Offset` isn't what the server holds (409, with the real offset in an `Upload-Offset` header); an upload's or an edit's `If-Match`, `If-None-Match` or `If-Unmodified-Since` doesn't hold (412 with `read` in the target folder, otherwise 409) |
+| `conflict`        | 409, 412 | the target exists, or a folder isn't empty (409); a folder swapped for a symlink or replaced by something that isn't a folder while a write was running on Unix (`the folder changed during the request`, 409); recursive folder deletion on Windows and other non-Unix platforms, including WebDAV `DELETE` on a folder and `COPY` over a folder (`recursive folder deletion is unavailable on this platform`, 409); an edit's target is a symlink, over 1 MiB, not UTF-8 or has a precompressed copy (409); a resumable upload's `Upload-Offset` isn't what the server holds (409, with the real offset in an `Upload-Offset` header); an upload's or an edit's `If-Match`, `If-None-Match` or `If-Unmodified-Since` doesn't hold (412 with `read` in the target folder, otherwise 409) |
 | `too_large`       | 413    | the upload exceeds `--max-upload`, an edit's text is over 1 MiB (or `--max-upload`), or a subtitle file is over 32 MiB |
 | `unsupported`     | 415    | an archive that is unreadable, encrypted, uses an unsupported compression method, or exceeds the ZIP browsing limits; a WebDAV `MKCOL` with a body |
 | `write_disabled`  | 403    | a write route with no write operation on, or a failed write guard |
@@ -472,9 +472,10 @@ At startup, `--write` or any `--allow-*` flag, with or without a folder, on a no
   both locations gets the detailed responses.
 - **A folder that changed.** On Unix, a write opens the folder it was checked in from the root
   without following a symlink and changes entries only through it. A folder on the way that was
-  swapped for a symlink, or renamed or replaced by something that isn't a folder, after the check
+  swapped for a symlink, or replaced by something that isn't a folder, after the check
   gives 409 `conflict` (`the folder changed during the request`), and nothing is written
-  elsewhere. This covers every write route and the WebDAV verbs, and it happens only when
+  elsewhere. A folder that was moved away before the write reached it gives 404, and one moved
+  after it was opened finishes the write in its new place. This covers every write route and the WebDAV verbs, and it happens only when
   something changes the tree at the same moment. On Windows and other non-Unix platforms the
   checks are by name.
 - **mkdir**: `name` is a single segment. An existing name gives 409.
@@ -957,7 +958,7 @@ A reader sees the locks that exist but an empty `supportedlock`. Any property th
 | 403 | `Depth: infinity` on a `PROPFIND`; a symlink out of the root; a folder serv can't read; a rule that refuses a signed-in caller (`read is not allowed at <path>`), or an anonymous one when no user is defined; a failed write guard (`write_disabled`); a pinned folder; a reserved or probe name; a `MOVE` or `COPY` onto the source or inside it; a `COPY` over the entry cap; `UNLOCK` of another user's lock |
 | 404 | nothing there, a probe name, a dotfile with `--no-dotfiles`, or a name matching `--hide` |
 | 405 | the write verbs for a caller the door is closed to; `MKCOL` on a name that exists; any other method |
-| 409 | a missing parent folder (`PUT`, `MKCOL`, `LOCK`, `MOVE`, `COPY`); the name is a folder; `onConflict=fail`; a folder swapped for a link or renamed during the request on Unix (`the folder changed during the request`); an upload or edit precondition fails without `read` in the target folder; `UNLOCK` with a token that names no lock on the path |
+| 409 | a missing parent folder (`PUT`, `MKCOL`, `LOCK`, `MOVE`, `COPY`); the name is a folder; `onConflict=fail`; a folder swapped for a link or replaced by a non-folder during the request on Unix (`the folder changed during the request`; a folder moved away is a 404); an upload or edit precondition fails without `read` in the target folder; `UNLOCK` with a token that names no lock on the path |
 | 412 | an `If` header that doesn't hold; `If-Match`, `If-None-Match` or `If-Unmodified-Since` on a `PUT` with `read` in the target folder; `Overwrite: F` on an existing destination; a refresh of a lock that isn't the caller's |
 | 413 | a PROPFIND, PROPPATCH or LOCK body over 64 KiB; a `PUT` over `--max-upload`; a `COPY` entry over it |
 | 415 | `MKCOL` with a body |
