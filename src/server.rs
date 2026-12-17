@@ -23,9 +23,9 @@ use axum_server::accept::{Accept, DefaultAcceptor};
 use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
 use hyper::body::{Body as HttpBody, Frame, SizeHint};
 use hyper::rt::{Sleep, Timer};
+use hyper::server::conn::{http1, http2};
 use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
-    server::conn::auto::Builder,
     service::TowerToHyperService,
 };
 use socket2::SockRef;
@@ -38,6 +38,9 @@ use tokio_util::sync::{CancellationToken, PollSemaphore};
 
 use crate::bind::BindAddr;
 use crate::config::{AUTO_PORT_END, AUTO_PORT_START, Config};
+
+mod protocol;
+use protocol::{Protocol, Replay};
 
 /// Why [`bind`] or [`bind_first_free`] failed.
 #[derive(Debug, thiserror::Error)]
@@ -423,7 +426,7 @@ pub(crate) async fn serve_limited<L, A>(
 }
 
 async fn serve_http<I, S>(
-    io: I,
+    mut io: I,
     service: S,
     limits: ConnLimits,
     activity_tx: watch::Sender<Activity>,
@@ -440,30 +443,21 @@ async fn serve_http<I, S>(
         + 'static,
     S::Future: Send,
 {
-    let header_state = Arc::new(HeaderState::default());
-    let io = HeaderIo {
-        inner: io,
-        state: header_state.clone(),
+    // The first request, including the protocol bytes, has `header_timeout` from now.
+    let first_request = time::Instant::now() + limits.header_timeout;
+    let sniffed = match time::timeout_at(first_request, protocol::sniff(&mut io, &draining)).await {
+        Ok(Ok(Some(sniffed))) => sniffed,
+        Ok(Ok(None)) | Ok(Err(_)) | Err(_) => return,
     };
-    let mut builder = Builder::new(TokioExecutor::new());
-    builder
-        .http1()
-        .timer(HeaderTimer {
-            state: header_state.clone(),
-        })
-        .header_read_timeout(limits.header_timeout);
-    builder.http2().timer(TokioTimer::new());
-    let service = LeaseService {
+    let io = Replay::new(sniffed.prefix, io);
+    let service = TowerToHyperService::new(LeaseService {
         inner: service,
         activity: activity_tx,
         idle_timeout: limits.idle_timeout,
-    };
-    let conn =
-        builder.serve_connection_with_upgrades(TokioIo::new(io), TowerToHyperService::new(service));
-    let mut conn = pin!(conn);
+    });
 
+    let header_state = Arc::new(HeaderState::default());
     let expire = async {
-        let first_request = time::Instant::now() + limits.header_timeout;
         loop {
             let state = *activity.borrow_and_update();
             if state.active == 0 {
@@ -493,10 +487,48 @@ async fn serve_http<I, S>(
             }
         }
     };
+
+    match sniffed.protocol {
+        Protocol::Http1 => {
+            let io = HeaderIo {
+                inner: io,
+                state: header_state.clone(),
+            };
+            let mut builder = http1::Builder::new();
+            builder
+                .timer(HeaderTimer {
+                    state: header_state.clone(),
+                })
+                .header_read_timeout(limits.header_timeout);
+            let conn = builder
+                .serve_connection(TokioIo::new(io), service)
+                .with_upgrades();
+            drive(conn, |conn| conn.graceful_shutdown(), &draining, expire).await;
+        }
+        Protocol::Http2 => {
+            let mut builder = http2::Builder::new(TokioExecutor::new());
+            builder.timer(TokioTimer::new());
+            let conn = builder.serve_connection(TokioIo::new(io), service);
+            drive(conn, |conn| conn.graceful_shutdown(), &draining, expire).await;
+        }
+    }
+}
+
+/// Runs a connection until it ends, `expire` resolves (the connection is then dropped) or
+/// the server drains (`shutdown` asks it to finish its requests first).
+async fn drive<C>(
+    conn: C,
+    shutdown: impl FnOnce(Pin<&mut C>),
+    draining: &CancellationToken,
+    expire: impl Future<Output = ()>,
+) where
+    C: Future<Output = hyper::Result<()>>,
+{
+    let mut conn = pin!(conn);
     let result = tokio::select! {
         biased;
         () = draining.cancelled() => {
-            conn.as_mut().graceful_shutdown();
+            shutdown(conn.as_mut());
             conn.await
         }
         result = conn.as_mut() => result,

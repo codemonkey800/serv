@@ -308,3 +308,21 @@ async fn idle_keep_alive_after_a_body_outlives_the_header_timeout() {
         health_response(&mut stream).await;
     }
 }
+
+#[tokio::test]
+async fn silent_connection_times_out() {
+    let server = common::spawn(limits).await;
+    let stream = connect(&server).await;
+    assert_disconnected(stream).await;
+}
+
+#[tokio::test]
+async fn partial_http2_preface_times_out() {
+    let server = common::spawn(limits).await;
+    let mut stream = connect(&server).await;
+    stream
+        .write_all(&b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"[..10])
+        .await
+        .unwrap();
+    assert_disconnected(stream).await;
+}
