@@ -143,7 +143,7 @@ when `can` holds any write operation. A folder outside the served folder, reache
 | `unauthorized`    | 401    | basic auth missing or wrong, or an anonymous caller lacks a permission and a user is defined |
 | `forbidden`       | 403    | the path is outside what serv may serve, the operation isn't allowed (`--allow-*`), the operation isn't allowed in that folder, the folder is pinned, or a rule refuses a caller who can't sign in or is signed in (`read is not allowed at <path>`) |
 | `not_found`       | 404    | nothing there after the applicable path permission checks |
-| `conflict`        | 409, 412 | the target exists, or a folder isn't empty (409); recursive folder deletion on Windows and other non-Unix platforms, including WebDAV `DELETE` on a folder and `COPY` over a folder (`recursive folder deletion is unavailable on this platform`, 409); an edit's target is a symlink, over 1 MiB, not UTF-8 or has a precompressed copy (409); a resumable upload's `Upload-Offset` isn't what the server holds (409, with the real offset in an `Upload-Offset` header); an upload's or an edit's `If-Match`, `If-None-Match` or `If-Unmodified-Since` doesn't hold (412 with `read` in the target folder, otherwise 409) |
+| `conflict`        | 409, 412 | the target exists, or a folder isn't empty (409); a folder swapped for a symlink or renamed while a write was running on Unix (`the folder changed during the request`, 409); recursive folder deletion on Windows and other non-Unix platforms, including WebDAV `DELETE` on a folder and `COPY` over a folder (`recursive folder deletion is unavailable on this platform`, 409); an edit's target is a symlink, over 1 MiB, not UTF-8 or has a precompressed copy (409); a resumable upload's `Upload-Offset` isn't what the server holds (409, with the real offset in an `Upload-Offset` header); an upload's or an edit's `If-Match`, `If-None-Match` or `If-Unmodified-Since` doesn't hold (412 with `read` in the target folder, otherwise 409) |
 | `too_large`       | 413    | the upload exceeds `--max-upload`, an edit's text is over 1 MiB (or `--max-upload`), or a subtitle file is over 32 MiB |
 | `unsupported`     | 415    | an archive that is unreadable, encrypted, uses an unsupported compression method, or exceeds the ZIP browsing limits; a WebDAV `MKCOL` with a body |
 | `write_disabled`  | 403    | a write route with no write operation on, or a failed write guard |
@@ -467,8 +467,16 @@ At startup, `--write` or any `--allow-*` flag, with or without a folder, on a no
   gives the usual 401 or 403.
 - **Upload and edit conflicts.** A caller without `read` at either the requested or real target
   folder gets 409 `conflict` with `the target can't be written` for a refused name collision,
-  an existing target that can't be edited, or a failed precondition. A caller with `read` at
+  an existing target that can't be edited, a folder that changed during the request, or a failed
+  precondition. A caller with `read` at
   both locations gets the detailed responses.
+- **A folder that changed.** On Unix, a write opens the folder it was checked in from the root
+  without following a symlink and changes entries only through it. A folder on the way that was
+  swapped for a symlink, or renamed or replaced by something that isn't a folder, after the check
+  gives 409 `conflict` (`the folder changed during the request`), and nothing is written
+  elsewhere. This covers every write route and the WebDAV verbs, and it happens only when
+  something changes the tree at the same moment. On Windows and other non-Unix platforms the
+  checks are by name.
 - **mkdir**: `name` is a single segment. An existing name gives 409.
 - **rename**: within the same folder, never replacing anything: an existing `newName` gives
   409. A case-only rename works on case-insensitive filesystems.
@@ -478,7 +486,9 @@ At startup, `--write` or any `--allow-*` flag, with or without a folder, on a no
   path in `dest`, as requested (`/dest/doc one.txt`), so a `dest` that is a symlink to a folder in
   the root is reported as asked, though the entry lands in the real folder. A move never replaces
   anything: the name is checked just before the move, like `rename`, so a request that takes the
-  same name in that instant can still win the race:
+  same name in that instant can still win the race. On Unix the move acts inside the source and
+  destination folders opened without following a link, so a folder swapped meanwhile is a 409
+  (`the folder changed during the request`):
   - A name already taken in `dest` (a file, folder, symlink or broken link) gives 409
     `conflict`, and so does a `dest` that is the folder the entry is already in.
   - A folder moved into itself or its own subtree gives 400 `bad_request`, and so does a `dest`
@@ -502,7 +512,11 @@ At startup, `--write` or any `--allow-*` flag, with or without a folder, on a no
     at their real locations. `can` has no separate `move` field.
 - **delete**: permanent. `recursive` defaults to false. With `recursive: false`, an empty folder
   can be deleted and a non-empty folder gives 409 (`the folder isn't empty; pass recursive`).
-  On Unix, a recursive delete refuses a folder that contains hidden names. On Windows and other
+  On Unix, a recursive delete refuses a folder that contains hidden names. It removes entries
+  through open folders, and before each folder is removed it checks that the name still holds the
+  folder it emptied, else 409 and the entry is left. A local process can still put a different
+  empty folder at that name in the instant before the removal; see
+  [write mode](write-mode.md#write-mode). On Windows and other
   non-Unix platforms, `recursive: true` on any folder gives `409 Conflict`
   (`recursive folder deletion is unavailable on this platform`), even if the folder is empty.
   A symlink loses only the link.
@@ -694,7 +708,7 @@ be 204, and only the complete one has an `ETag`.
 - **Compare and append.** A chunk is stored only when `Upload-Offset` is the number of bytes held, checked and written under one lock per partial. A dead connection can leave a handler running for a while; when it and the client's retry both write, one wins and the other gets the 409 with the real offset and carries on from it.
 - **Chunks.** Any number of sequential `PATCH`es work. Each starts where the last ended, and the one that reaches `Upload-Length` completes the file. A client can also send the rest in a single `PATCH`.
 - **An empty body is allowed.** At the right offset it stores nothing. At `Upload-Offset == Upload-Length` it completes the file, which is how a zero-byte file is uploaded (`Upload-Length: 0`, `Upload-Offset: 0`) and how a client retries a completion that failed with a 409 or 412, with another `onConflict` and without sending the bytes again.
-- **Completion** is the code of `upload`: the folder rules, `onConflict`, the preconditions and `--upload-mode` are checked again, and the partial is moved into place in one step, on the same filesystem. With `--upload-mode` the partial is created private (0600) and gets the mode before it moves.
+- **Completion** is the code of `upload`: the folder rules, `onConflict`, the preconditions and `--upload-mode` are checked again, and the partial is moved into place in one step, on the same filesystem. On Unix the move is made inside the target folder opened without following a link, so a folder swapped for a link meanwhile is a 409 (`the folder changed during the request`). With `--upload-mode` the partial is created private (0600) and gets the mode before it moves.
 - **A lost answer.** When the last `PATCH` of an upload that sent a token is answered but the answer never arrives, `HEAD` says `Upload-Offset: <total>` and an empty `PATCH` at that offset gets the same answer again, for 10 minutes (the last 1024 such uploads are kept). Without a token nothing is remembered, so a new upload of that name is a new upload.
 
 ##### `HEAD` and `DELETE`
@@ -858,7 +872,7 @@ Both take a `Destination` header with an absolute URI or an absolute path under 
 **`COPY`** copies a file or a folder tree, built only from the upload and `mkdir` code, so every file is written to a `.serv-upload-*.part` file and moved into place, and the destination's rules, `--upload-mode` and `--max-upload` apply per file. A source needs `read`, as asked and for real. `Depth: 0` on a folder copies the folder alone, `infinity` or absent copies the tree, and `1` is 400.
 
 - **Walked like a listing.** Names that `--hide` or `--no-dotfiles` hide, macOS probe names, and folders the caller can't read are skipped silently, since reporting them would leak their names.
-- **Never follows symlinks.** A source that is a symlink is 403. A symlink inside the tree is a failed entry (403), and so is a folder swapped for a link while the copy runs. A source outside the shared root is 403, and so is a destination that holds the source or lies inside it. A pinned destination folder can't be replaced (403).
+- **Never follows symlinks.** A source that is a symlink is 403. A symlink inside the tree is a failed entry (403), and so is a folder swapped for a link while the copy runs. On Unix each source folder is opened without following a link and its files are opened in it, so a file that was swapped for a link, turned into a folder or removed after it was listed is a failed entry (409, `the source changed while it was being copied`) and its target is never read. A source outside the shared root is 403, and so is a destination that holds the source or lies inside it. A pinned destination folder can't be replaced (403).
 - **Caps.** A tree over 1,000,000 entries (files, folders and links) is refused up front with 403, and nothing is copied. A tree that grows past it while copying stops with a 507 entry. A file over `--max-upload` is a 413 entry. At most 1,000 failed entries are collected, then the copy stops. A client that disconnects stops it between entries.
 - **Answer.** 201 with `Location` when the destination is new, 204 when it replaced one, and when every entry copied. When some entries under the top one failed it is a `207` with one `<D:response>` per failure (an `href` and a status), the rest having been copied. The failure is reported at the source URL when the source failed (a symlink, the entry cap) and at the destination URL otherwise. A failure of the top entry itself is a plain error status.
 - **Locks** on a destination that is replaced stay on the path, since it keeps its name.
@@ -943,7 +957,7 @@ A reader sees the locks that exist but an empty `supportedlock`. Any property th
 | 403 | `Depth: infinity` on a `PROPFIND`; a symlink out of the root; a folder serv can't read; a rule that refuses a signed-in caller (`read is not allowed at <path>`), or an anonymous one when no user is defined; a failed write guard (`write_disabled`); a pinned folder; a reserved or probe name; a `MOVE` or `COPY` onto the source or inside it; a `COPY` over the entry cap; `UNLOCK` of another user's lock |
 | 404 | nothing there, a probe name, a dotfile with `--no-dotfiles`, or a name matching `--hide` |
 | 405 | the write verbs for a caller the door is closed to; `MKCOL` on a name that exists; any other method |
-| 409 | a missing parent folder (`PUT`, `MKCOL`, `LOCK`, `MOVE`, `COPY`); the name is a folder; `onConflict=fail`; an upload or edit precondition fails without `read` in the target folder; `UNLOCK` with a token that names no lock on the path |
+| 409 | a missing parent folder (`PUT`, `MKCOL`, `LOCK`, `MOVE`, `COPY`); the name is a folder; `onConflict=fail`; a folder swapped for a link or renamed during the request on Unix (`the folder changed during the request`); an upload or edit precondition fails without `read` in the target folder; `UNLOCK` with a token that names no lock on the path |
 | 412 | an `If` header that doesn't hold; `If-Match`, `If-None-Match` or `If-Unmodified-Since` on a `PUT` with `read` in the target folder; `Overwrite: F` on an existing destination; a refresh of a lock that isn't the caller's |
 | 413 | a PROPFIND, PROPPATCH or LOCK body over 64 KiB; a `PUT` over `--max-upload`; a `COPY` entry over it |
 | 415 | `MKCOL` with a body |
