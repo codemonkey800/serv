@@ -58,5 +58,6 @@ For `MOVE`, a rule boundary in either the requested paths or the real locations 
 ## Limits
 
 - **Flag conflicts.** `--webdav` can't be combined with `-d false`, because PROPFIND is a folder listing. It can't be used when serving a [single file](configuration.md#serve-one-file) either.
+- **Big folders.** A `PROPFIND` with `Depth: 1` on a folder with more than 100,000 entries gets `507 Insufficient Storage` with a JSON `too_many_entries` error, so a client can't list it. `Depth: 0` on the folder, and `GET` of its files by URL, still work.
 - **A folder named `dav`.** While the flag is on, a `dav` folder in the root is shadowed at its regular URLs. The banner warns about it.
 - **Original bytes.** `GET /dav/<path>` returns a file without the script that `--live-reload` adds to HTML. See [Upload from a script](write-mode.md#upload-from-a-script).
