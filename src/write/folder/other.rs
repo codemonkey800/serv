@@ -27,7 +27,7 @@ impl Folder {
     }
 
     /// Like [`open`](Self::open), but missing folders are created first, and the result must
-    /// still be `dir` once every link is resolved: a link swapped in meanwhile fails closed.
+    /// still be `dir` once every link is resolved (`checked`): a link swapped in meanwhile fails closed.
     /// `create` only matters on Unix, where it bounds which components may be made.
     pub(crate) fn open_creating(root: &Path, dir: &Path, create: usize) -> WriteResult<Self> {
         #[cfg(test)]
@@ -37,14 +37,16 @@ impl Folder {
             return Err(PathError::Forbidden.into());
         }
         fs::create_dir_all(dir)?;
-        if fs::canonicalize(dir)? != dir {
-            return Err(PathError::Forbidden.into());
-        }
         Self::checked(root, dir)
     }
 
+    /// `dir` must still be itself once every link and junction is resolved: one swapped in
+    /// since the caller canonicalized fails closed (`403`), as it did before folder handles.
     fn checked(root: &Path, dir: &Path) -> WriteResult<Self> {
         if !dir.starts_with(root) {
+            return Err(PathError::Forbidden.into());
+        }
+        if fs::canonicalize(dir)? != dir {
             return Err(PathError::Forbidden.into());
         }
         if !fs::metadata(dir)?.is_dir() {
