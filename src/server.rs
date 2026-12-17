@@ -359,6 +359,21 @@ pub(crate) async fn serve_limited<L, A>(
         + 'static,
     <A::Service as tower::Service<Request<hyper::body::Incoming>>>::Future: Send,
 {
+    // The lease itself is created by `LeaseService` when Hyper calls the service; this layer
+    // only attaches it to the request and response bodies.
+    let app = app.layer(middleware::from_fn(
+        |mut req: Request, next: middleware::Next| async move {
+            let Some(in_flight) = req.extensions_mut().remove::<Arc<InFlight>>() else {
+                return next.run(req).await;
+            };
+            let body = std::mem::replace(req.body_mut(), Body::empty());
+            *req.body_mut() = in_flight.track(body);
+            let mut response = next.run(req).await;
+            let body = std::mem::replace(response.body_mut(), Body::empty());
+            *response.body_mut() = in_flight.track(body);
+            response
+        },
+    ));
     let mut slots = PollSemaphore::new(slots);
     let draining = CancellationToken::new();
     let mut connections = JoinSet::new();
@@ -387,20 +402,6 @@ pub(crate) async fn serve_limited<L, A>(
                 active: 0,
                 deadline: None,
             });
-            let app = app.layer(middleware::from_fn(
-                move |mut req: Request, next: middleware::Next| {
-                    let activity = activity.clone();
-                    async move {
-                        let in_flight = InFlight::new(activity, limits.idle_timeout);
-                        let body = std::mem::replace(req.body_mut(), Body::empty());
-                        *req.body_mut() = in_flight.track(body);
-                        let mut response = next.run(req).await;
-                        let body = std::mem::replace(response.body_mut(), Body::empty());
-                        *response.body_mut() = in_flight.track(body);
-                        response
-                    }
-                },
-            ));
             let (io, service) = tokio::select! {
                 biased;
                 () = draining.cancelled() => return,
@@ -413,7 +414,7 @@ pub(crate) async fn serve_limited<L, A>(
                 }
             };
             // TLS gets its own handshake deadline. Start the HTTP deadline after it completes.
-            serve_http(io, service, limits, idle, draining).await;
+            serve_http(io, service, limits, activity, idle, draining).await;
         });
     }
     drop(listener);
@@ -425,6 +426,7 @@ async fn serve_http<I, S>(
     io: I,
     service: S,
     limits: ConnLimits,
+    activity_tx: watch::Sender<Activity>,
     mut activity: watch::Receiver<Activity>,
     draining: CancellationToken,
 ) where
@@ -451,6 +453,11 @@ async fn serve_http<I, S>(
         })
         .header_read_timeout(limits.header_timeout);
     builder.http2().timer(TokioTimer::new());
+    let service = LeaseService {
+        inner: service,
+        activity: activity_tx,
+        idle_timeout: limits.idle_timeout,
+    };
     let conn =
         builder.serve_connection_with_upgrades(TokioIo::new(io), TowerToHyperService::new(service));
     let mut conn = pin!(conn);
@@ -497,6 +504,37 @@ async fn serve_http<I, S>(
     };
     if let Err(err) = result {
         tracing::trace!("failed to serve connection: {err:#}");
+    }
+}
+
+/// Takes the in-flight lease when Hyper calls the service. On HTTP/2 the handler runs in a
+/// spawned task, so a lease taken only once the handler is polled would leave a gap in which
+/// the connection looks idle, with its idle deadline possibly already passed. The lease rides in
+/// the request extensions to the per-connection middleware, which attaches it to the bodies; a
+/// request dropped before it is polled drops the lease with it.
+#[derive(Clone)]
+struct LeaseService<S> {
+    inner: S,
+    activity: watch::Sender<Activity>,
+    idle_timeout: Duration,
+}
+
+impl<S> tower::Service<Request<hyper::body::Incoming>> for LeaseService<S>
+where
+    S: tower::Service<Request<hyper::body::Incoming>>,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = S::Future;
+
+    fn poll_ready(&mut self, cx: &mut TaskContext<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, mut req: Request<hyper::body::Incoming>) -> Self::Future {
+        let in_flight = InFlight::new(self.activity.clone(), self.idle_timeout);
+        req.extensions_mut().insert(in_flight);
+        self.inner.call(req)
     }
 }
 
