@@ -734,11 +734,17 @@ impl EditTarget {
         })
     }
 
-    fn recheck(&self, target: &Path, current: Option<&Current>) -> WriteResult<()> {
-        match fs::symlink_metadata(target) {
+    /// Checks that the target in `dir` is still what the edit was approved against: the same
+    /// file, still editable, or still absent.
+    fn recheck(&self, dir: &Folder, name: &OsStr, current: Option<&Current>) -> WriteResult<()> {
+        match dir.lstat(name) {
             Err(e) if e.kind() == io::ErrorKind::NotFound && *self == Self::Absent => Ok(()),
-            Ok(m) if m.is_file() && Self::file(&m)? == *self => {
-                check_editable(target, &m, current)?;
+            Ok(stat) if stat.is_file() => {
+                let (file, meta) = open_editable(dir, name, &stat, current)?;
+                if Self::file(&meta)? != *self {
+                    return Err(WriteError::Conflict("the file changed during the edit"));
+                }
+                read_editable(file)?;
                 Ok(())
             }
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
@@ -912,15 +918,19 @@ fn prepare(
     let real_dir = safe_path::real_of_new(&ctx.root, target_dir)?;
     ctx.check_real(op, &asked_dir, &real_dir)?;
 
-    // Every folder the upload has to create needs `mkdir` in its parent.
-    let mut creating = false;
+    // Every folder the upload has to create needs `mkdir` in its parent. `missing` counts the
+    // trailing folders of the target folder that don't exist yet.
+    let mut missing = 0;
     let mut cur_fs = dir.fs_path.clone();
     let mut cur_asked = asked_base;
-    for name in &subdirs {
-        creating = creating
-            || matches!(fs::symlink_metadata(cur_fs.join(name)),
-                Err(e) if e.kind() == io::ErrorKind::NotFound);
-        if creating {
+    for (index, name) in subdirs.iter().enumerate() {
+        if missing == 0
+            && matches!(fs::symlink_metadata(cur_fs.join(name)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound)
+        {
+            missing = subdirs.len() - index;
+        }
+        if missing > 0 {
             let cur_real = safe_path::real_of_new(&ctx.root, &cur_fs)?;
             if !ctx.holds(Op::Mkdir, &cur_asked, &cur_real) {
                 return Err(mkdir_refused(ctx, &cur_asked));
@@ -930,13 +940,30 @@ fn prepare(
         cur_asked.push(name);
     }
 
+    // The folder the file goes in, as it really is, opened without following a link on the way.
+    // The target is looked at through this handle, so it is the entry in the folder that was
+    // checked above. A folder still to be made has no target yet.
+    let target_dir = ctx.root.canon.join(&real_dir);
+    let held = if missing == 0 {
+        Some(Folder::open(&ctx.root.canon, &target_dir)?)
+    } else {
+        None
+    };
+    let target_name = OsStr::new(file_name);
+    let found = match &held {
+        Some(held) => held.lstat(target_name).map(|stat| (held, stat)),
+        None => Err(io::ErrorKind::NotFound.into()),
+    };
+
     // An edit replaces with `edit` alone; an upload needs `delete` to replace, bar the empty file
     // the caller's own lock covers (`over_empty`). That file is remembered, so the move can check
     // it is still the same empty file.
     let empty_file = if over_empty {
-        fs::symlink_metadata(&target)
+        found
+            .as_ref()
             .ok()
-            .filter(|m| m.is_file() && m.len() == 0)
+            .map(|(_, stat)| stat)
+            .filter(|stat| stat.is_file() && stat.len() == 0)
     } else {
         None
     };
@@ -944,8 +971,8 @@ fn prepare(
     let on_conflict = match on_conflict {
         OnConflict::Overwrite if !editing && !ctx.holds(Op::Delete, &asked_dir, &real_dir) => {
             match &empty_file {
-                Some(m) => {
-                    replaces_empty = Some(file_id(m));
+                Some(stat) => {
+                    replaces_empty = Some((stat.dev(), stat.ino()));
                     OnConflict::Overwrite
                 }
                 None => OnConflict::Fail,
@@ -961,23 +988,25 @@ fn prepare(
     let mut permissions = None;
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut owner: Option<(u32, u32)> = None;
-    match fs::symlink_metadata(&target) {
+    match found {
         Ok(_) if on_conflict == OnConflict::Rename => {
             check_numbered_name(&file_name, 1)?;
         }
-        Ok(m) if m.is_dir() => {
+        Ok((_, stat)) if stat.is_dir() => {
             return Err(public_error(WriteError::Conflict("a folder has that name")));
         }
         Ok(_) if on_conflict != OnConflict::Overwrite => {
             return Err(public_error(WriteError::Conflict(FILE_EXISTS)));
         }
-        Ok(m) if editing => {
-            permissions = check_editable(&target, &m, current.as_ref()).map_err(public_error)?;
-            edit_target = Some(EditTarget::file(&m)?);
+        Ok((held, stat)) if editing => {
+            let editable =
+                check_editable(held, target_name, &stat, current.as_ref()).map_err(public_error)?;
+            permissions = editable.permissions;
+            edit_target = Some(EditTarget::file(&editable.meta)?);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
-                owner = Some((m.uid(), m.gid()));
+                owner = Some((editable.meta.uid(), editable.meta.gid()));
             }
         }
         Err(e) if editing && e.kind() == io::ErrorKind::NotFound => {
@@ -989,20 +1018,12 @@ fn prepare(
     if !preconditions.holds(current.as_ref()) {
         return Err(public_error(WriteError::Precondition));
     }
-    if creating {
-        fs::create_dir_all(target_dir)?;
+    if missing > 0 {
+        // The missing folders are made inside the folder that was checked, one `mkdirat` at a
+        // time, and the walk refuses a link anywhere on the way: a folder swapped for a link
+        // since the check is a conflict, and nothing is made outside.
+        Folder::open_creating(&ctx.root.canon, &target_dir, missing)?;
     }
-    // Re-check after creating folders, in case a link was swapped in meanwhile.
-    let target_dir = fs::canonicalize(target_dir)?;
-    let Some(real_now) = ctx.root.rel_of(&target_dir) else {
-        return Err(WriteError::Path(PathError::Forbidden));
-    };
-    // The mkdir and overwrite decisions above were made for `real_dir`, so a folder that
-    // resolves anywhere else now (a link swapped in meanwhile) fails closed.
-    if real_now != real_dir {
-        return Err(WriteError::Path(PathError::Forbidden));
-    }
-    ctx.check_real(op, &asked_dir, real_now)?;
     let mut dir_rel = dir.rel;
     if !subdirs.is_empty() {
         dir_rel.push_str(&subdirs.join("/"));
@@ -1023,66 +1044,102 @@ fn prepare(
     })
 }
 
-/// Whether the existing `target` (with `lmeta` from `symlink_metadata`) may be replaced by an
+/// What [`check_editable`] found: the permission bits to keep and the opened file's metadata.
+#[derive(Debug)]
+struct Editable {
+    /// Unix only; `None` elsewhere.
+    permissions: Option<fs::Permissions>,
+    meta: fs::Metadata,
+}
+
+/// Whether the existing file `name` in `dir` (with `stat` from `dir.lstat`) may be replaced by an
 /// edit: a regular file, no larger than [`EDIT_MAX_BYTES`], holding UTF-8 text, with no
-/// precompressed sibling. Gives the permission bits to keep (Unix; `None` elsewhere).
+/// precompressed sibling. The file is opened through `dir` and must be the one `stat` saw, so a
+/// file swapped for a link or another file since is a conflict. The permissions and the
+/// metadata to compare later come from the opened file.
 fn check_editable(
-    target: &Path,
-    lmeta: &fs::Metadata,
+    dir: &Folder,
+    name: &OsStr,
+    stat: &Stat,
     current: Option<&Current>,
-) -> WriteResult<Option<fs::Permissions>> {
-    use io::Read;
-    const SYMLINK: &str = "the file is a symlink, which can't be edited";
-    if lmeta.file_type().is_symlink() {
-        return Err(WriteError::Conflict(SYMLINK));
+) -> WriteResult<Editable> {
+    let (file, meta) = open_editable(dir, name, stat, current)?;
+    read_editable(file)?;
+    Ok(Editable {
+        permissions: kept_permissions(&meta),
+        meta,
+    })
+}
+
+const EDIT_SYMLINK: &str = "the file is a symlink, which can't be edited";
+const EDIT_TOO_BIG: &str = "the file is over 1 MiB, too big to edit";
+
+/// The checks of [`check_editable`] that need no content, then the open. Gives the file and its
+/// metadata, read from the handle.
+fn open_editable(
+    dir: &Folder,
+    name: &OsStr,
+    stat: &Stat,
+    current: Option<&Current>,
+) -> WriteResult<(fs::File, fs::Metadata)> {
+    if stat.is_symlink() {
+        return Err(WriteError::Conflict(EDIT_SYMLINK));
     }
-    if !lmeta.is_file() {
+    if !stat.is_file() {
         return Err(WriteError::Conflict("the target isn't a regular file"));
     }
-    if lmeta.len() > EDIT_MAX_BYTES {
-        return Err(WriteError::Conflict(
-            "the file is over 1 MiB, too big to edit",
-        ));
+    if stat.len() > EDIT_MAX_BYTES {
+        return Err(WriteError::Conflict(EDIT_TOO_BIG));
     }
     if current.is_some_and(|c| !c.alt_etags.is_empty()) {
         return Err(WriteError::Conflict(
             "a precompressed copy of the file is served in its place, so it can't be edited",
         ));
     }
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = opts.open(target).map_err(|e| -> WriteError {
+    let file = dir.open_read(name).map_err(|e| -> WriteError {
         #[cfg(unix)]
         if e.raw_os_error() == Some(libc::ELOOP) {
-            return WriteError::Conflict(SYMLINK);
+            return WriteError::Conflict(EDIT_SYMLINK);
         }
         e.into()
     })?;
+    let meta = file.metadata()?;
+    // What was opened must be the file that was looked at: a swap since the stat is a conflict.
+    if !meta.is_file() || (cfg!(unix) && !Stat::from(&meta).same_entry(stat)) {
+        return Err(WriteError::Conflict("the file changed during the edit"));
+    }
+    Ok((file, meta))
+}
+
+/// Reads the opened file (at most [`EDIT_MAX_BYTES`] + 1 bytes) and requires UTF-8 text.
+fn read_editable(file: fs::File) -> WriteResult<()> {
+    use io::Read;
     let mut bytes = Vec::new();
     file.take(EDIT_MAX_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > EDIT_MAX_BYTES {
-        return Err(WriteError::Conflict(
-            "the file is over 1 MiB, too big to edit",
-        ));
+        return Err(WriteError::Conflict(EDIT_TOO_BIG));
     }
     if std::str::from_utf8(&bytes).is_err() {
         return Err(WriteError::Conflict("the file isn't UTF-8 text"));
     }
+    Ok(())
+}
+
+/// The permission bits an edit keeps: only the low nine, so setuid, setgid and sticky are not
+/// carried over. `None` off Unix.
+fn kept_permissions(meta: &fs::Metadata) -> Option<fs::Permissions> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        // Only the permission bits: setuid, setgid and sticky are not carried over.
-        Ok(Some(fs::Permissions::from_mode(
-            lmeta.permissions().mode() & 0o777,
-        )))
+        Some(fs::Permissions::from_mode(
+            meta.permissions().mode() & 0o777,
+        ))
     }
     #[cfg(not(unix))]
-    Ok(None)
+    {
+        let _ = meta;
+        None
+    }
 }
 
 /// The refusal for an upload that needs a new folder in `parent` (as asked). Without `mkdir`
@@ -1360,7 +1417,9 @@ fn place_upload(ctx: &Ctx, up: &UploadTarget) -> WriteResult<Placed> {
         return Err(WriteError::Precondition);
     }
     if let Some(edit_target) = &up.edit_target {
-        edit_target.recheck(&up.target, current.as_ref())?;
+        // TODO(#111): task 7 opens the folder once for the whole placement.
+        let (dir, name) = Folder::open_parent(&ctx.root.canon, &up.target)?;
+        edit_target.recheck(&dir, name, current.as_ref())?;
     }
 
     let mut name = up.file_name.clone();
@@ -1509,6 +1568,12 @@ mod tests {
         }
     }
 
+    /// `check_editable` on `name` in `dir` as it was seen (`stat`), whatever it is now.
+    #[cfg(unix)]
+    fn editable_as_seen(dir: &Path, name: &str, stat: &Stat) -> WriteResult<Editable> {
+        check_editable(&Folder::at(dir).unwrap(), OsStr::new(name), stat, None)
+    }
+
     #[cfg(unix)]
     #[test]
     fn check_editable_refuses_a_replaced_file() {
@@ -1518,13 +1583,52 @@ mod tests {
         fs::write(&file, "unchanged").unwrap();
         let path = root.path().join("edit.txt");
         fs::write(&path, "original").unwrap();
-        let metadata = fs::symlink_metadata(&path).unwrap();
+        let stat = Folder::at(root.path())
+            .unwrap()
+            .lstat(OsStr::new("edit.txt"))
+            .unwrap();
         fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink(&file, &path).unwrap();
 
-        let result = check_editable(&path, &metadata, None);
+        let result = editable_as_seen(root.path(), "edit.txt", &stat);
         assert!(matches!(result, Err(WriteError::Conflict(_))), "{result:?}");
         assert_eq!(fs::read_to_string(&file).unwrap(), "unchanged");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_editable_refuses_a_file_swapped_for_another() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("edit.txt");
+        fs::write(&path, "original").unwrap();
+        let stat = Folder::at(root.path())
+            .unwrap()
+            .lstat(OsStr::new("edit.txt"))
+            .unwrap();
+        // The other file exists while the first does, so it can't share its inode.
+        fs::write(root.path().join("other.txt"), "other").unwrap();
+        fs::rename(root.path().join("other.txt"), &path).unwrap();
+
+        let result = editable_as_seen(root.path(), "edit.txt", &stat);
+        assert!(
+            matches!(result, Err(WriteError::Conflict(_))),
+            "{:?}",
+            result.map(|_| ())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_editable_reads_the_file_it_opened() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("edit.txt"), "text").unwrap();
+        let dir = Folder::at(root.path()).unwrap();
+        let stat = dir.lstat(OsStr::new("edit.txt")).unwrap();
+
+        let editable = check_editable(&dir, OsStr::new("edit.txt"), &stat, None).unwrap();
+
+        assert_eq!(editable.meta.len(), 4);
+        assert!(editable.permissions.is_some());
     }
 
     /// A write context over `dir` with the usual policy, for the race tests.
@@ -1610,6 +1714,154 @@ mod tests {
         assert_eq!(
             fs::read_to_string(root.join("old/kept.txt")).unwrap(),
             "kept"
+        );
+    }
+
+    /// What `prepare_upload` refused with when a folder it was about to use was swapped for a link
+    /// to `outside`: a conflict, and nothing made or written there.
+    #[cfg(unix)]
+    fn assert_path_changed<T: std::fmt::Debug>(result: &WriteResult<T>, outside: &Path) {
+        assert!(
+            matches!(result, Err(WriteError::Conflict(folder::PATH_CHANGED))),
+            "{result:?}"
+        );
+        assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upload_refuses_a_folder_swapped_for_a_link_before_it_is_opened() {
+        let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let ctx = race_ctx(dir.path());
+        let root = ctx.root.canon.clone();
+        fs::create_dir(root.join("sub")).unwrap();
+        before_open(swap_for_link(&root, outside.path()));
+
+        let result = prepare_upload(
+            &ctx,
+            "/sub",
+            "file.txt",
+            OnConflict::Fail,
+            Preconditions::default(),
+        );
+
+        assert_path_changed(&result, outside.path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upload_creates_no_folder_through_a_link_swapped_in_after_the_check() {
+        let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let ctx = race_ctx(dir.path());
+        let root = ctx.root.canon.clone();
+        fs::create_dir(root.join("sub")).unwrap();
+        before_open(swap_for_link(&root, outside.path()));
+
+        let result = prepare_upload(
+            &ctx,
+            "/",
+            "sub/new/file.txt",
+            OnConflict::Fail,
+            Preconditions::default(),
+        );
+
+        assert_path_changed(&result, outside.path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edit_refuses_a_folder_swapped_for_a_link_to_a_same_named_file() {
+        let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let ctx = race_ctx(dir.path());
+        let root = ctx.root.canon.clone();
+        fs::create_dir(root.join("sub")).unwrap();
+        fs::write(root.join("sub/file.txt"), "inside").unwrap();
+        // Swapped for a folder that has the file too, so only the link check can refuse.
+        let outside_file = outside.path().join("file.txt");
+        fs::write(&outside_file, "outside").unwrap();
+        before_open(swap_for_link(&root, outside.path()));
+
+        let result = prepare_edit(
+            &ctx,
+            "/sub",
+            "file.txt",
+            OnConflict::Overwrite,
+            Preconditions::default(),
+        );
+
+        assert!(
+            matches!(result, Err(WriteError::Conflict(folder::PATH_CHANGED))),
+            "{result:?}"
+        );
+        assert_eq!(fs::read_to_string(&outside_file).unwrap(), "outside");
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upload_accepts_a_folder_another_upload_made_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = race_ctx(dir.path());
+        let root = ctx.root.canon.clone();
+        let made = root.join("a/b");
+        folder::BEFORE_OPEN.set(Some(Box::new(move |_| fs::create_dir_all(made).unwrap())));
+
+        let up = prepare_upload(
+            &ctx,
+            "/",
+            "a/b/file.txt",
+            OnConflict::Fail,
+            Preconditions::default(),
+        )
+        .unwrap();
+
+        assert!(root.join("a/b").is_dir());
+        assert_eq!(up.target, root.join("a/b/file.txt"));
+        assert_eq!(up.dir_rel, "/a/b/");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upload_fails_closed_when_a_folder_it_expected_vanished() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = race_ctx(dir.path());
+        let root = ctx.root.canon.clone();
+        fs::create_dir(root.join("sub")).unwrap();
+        let sub = root.join("sub");
+        folder::BEFORE_OPEN.set(Some(Box::new(move |_| fs::remove_dir(sub).unwrap())));
+
+        let result = prepare_upload(
+            &ctx,
+            "/",
+            "sub/new/file.txt",
+            OnConflict::Fail,
+            Preconditions::default(),
+        );
+
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upload_into_an_existing_folder_looks_at_the_target_through_the_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = race_ctx(dir.path());
+        let root = ctx.root.canon.clone();
+        fs::create_dir(root.join("sub")).unwrap();
+        fs::write(root.join("sub/file.txt"), "kept").unwrap();
+
+        let result = prepare_upload(
+            &ctx,
+            "/sub",
+            "file.txt",
+            OnConflict::Fail,
+            Preconditions::default(),
+        );
+
+        assert!(
+            matches!(result, Err(WriteError::Conflict(FILE_EXISTS))),
+            "{result:?}"
         );
     }
 
