@@ -37,6 +37,9 @@ mod remove;
 // TODO(#111): the unused-import allowance is lifted in task 10.
 #[allow(unused_imports)]
 pub(crate) use folder::{Folder, Stat};
+// Tests in other modules swap a folder for a link as it is opened.
+#[cfg(test)]
+pub(crate) use folder::BEFORE_OPEN;
 pub use mode::{ModeError, UploadMode};
 pub use mv::move_entry;
 pub use partial::{AppendError, Partials, Writer};
