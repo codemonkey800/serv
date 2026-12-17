@@ -83,8 +83,6 @@ pub fn error(status: StatusCode, code: &str, message: impl Into<String>) -> Resp
 }
 
 /// The 507 answer when a folder holds more than `limit` entries (see `crate::dir_limit`).
-// Unused until the listing, PROPFIND and download handlers call it.
-#[allow(dead_code)]
 pub(crate) fn too_many_entries(limit: usize) -> Response {
     error(
         StatusCode::INSUFFICIENT_STORAGE,

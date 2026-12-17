@@ -3,7 +3,9 @@
 //! The request is checked in a fixed order (depth, body, probe filter, path), then answered
 //! with a `207 Multi-Status`. A folder at Depth 1 is streamed: a blocking walker appends one
 //! `<D:response>` per child to a buffer and hands it over a bounded channel in ~32 KiB
-//! chunks, so memory follows the chunk size rather than the folder size.
+//! chunks, so memory follows the chunk size rather than the folder size. The folder is counted
+//! first (`dir_limit::check`) and refused with a 507 when it has more children than the
+//! bound, so the status is decided before the 207 starts.
 
 use std::collections::HashMap;
 use std::fs;
@@ -74,10 +76,14 @@ pub async fn handle(s: &AppState, req: Request) -> Response {
     let mimetypes = s.config.mimetypes.clone();
     let list = is_dir && depth == Depth::One;
     let fs_path = resolved.fs_path.clone();
+    let limit = s.config.conn_limits.max_dir_children;
     let prepared = tokio::task::spawn_blocking(move || {
         let overrides = mimetypes.as_deref().map(mime::load_overrides);
         let dir = if list {
-            Some(fs::read_dir(&fs_path))
+            Some(
+                crate::dir_limit::check(&fs_path, limit)
+                    .and_then(|()| crate::dir_limit::read_dir(&fs_path, limit)),
+            )
         } else {
             None
         };
@@ -89,6 +95,9 @@ pub async fn handle(s: &AppState, req: Request) -> Response {
     };
     let dir = match dir.transpose() {
         Ok(d) => d,
+        Err(e) if crate::dir_limit::too_many(&e).is_some() => {
+            return crate::api::too_many_entries(limit);
+        }
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
             return crate::api::path_error(PathError::Forbidden);
         }
@@ -460,7 +469,7 @@ struct Walk {
 /// listed child. The walker runs on a blocking thread and stops as soon as a send fails,
 /// which is when the client has gone away.
 fn stream(
-    dir: fs::ReadDir,
+    dir: crate::dir_limit::Bounded,
     walk: Walk,
     head: String,
 ) -> impl futures_util::Stream<Item = io::Result<Bytes>> {
@@ -473,7 +482,12 @@ fn stream(
     }))
 }
 
-fn walk_dir(dir: fs::ReadDir, walk: &Walk, mut buf: String, tx: &mpsc::Sender<io::Result<Bytes>>) {
+fn walk_dir(
+    dir: crate::dir_limit::Bounded,
+    walk: &Walk,
+    mut buf: String,
+    tx: &mpsc::Sender<io::Result<Bytes>>,
+) {
     let flush = |buf: &mut String| {
         let chunk = Bytes::from(std::mem::take(buf));
         tx.blocking_send(Ok(chunk)).is_ok()
@@ -483,8 +497,9 @@ fn walk_dir(dir: fs::ReadDir, walk: &Walk, mut buf: String, tx: &mpsc::Sender<io
             Ok(i) => i,
             Err(e) => {
                 // End the body with an error so a truncated listing is never taken for a
-                // complete one.
-                tracing::warn!("PROPFIND listing failed: {e}");
+                // complete one. This is also where a folder that grew past the bound
+                // since it was counted ends up.
+                tracing::warn!("PROPFIND listing failed (or the folder passed its bound): {e}");
                 let _ = tx.blocking_send(Err(e));
                 return;
             }

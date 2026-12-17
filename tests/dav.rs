@@ -1651,3 +1651,43 @@ async fn prefix_options_and_outside_paths() {
         assert_eq!(res.status(), StatusCode::NOT_FOUND, "{m} {path}");
     }
 }
+
+// ---------- the per-folder entry bound ----------
+
+async fn bounded_dav_server() -> TestServer {
+    spawn(|c| {
+        c.webdav = true;
+        c.conn_limits.max_dir_children = 3;
+    })
+    .await
+}
+
+#[tokio::test]
+async fn propfind_depth_one_over_the_bound_is_507() {
+    let srv = bounded_dav_server().await;
+    for f in ["a", "b", "c", "d"] {
+        srv.write(&format!("big/{f}"), b"x");
+    }
+    let res = propfind_raw(&srv, "/dav/big/", Some("1"), "").await;
+    assert_eq!(res.status().as_u16(), 507);
+    let body: serde_json::Value = res.json().await.unwrap();
+    assert_eq!(body["error"], "too_many_entries");
+    assert_eq!(body["message"], "the folder has more than 3 entries");
+
+    // Depth 0 never reads the children.
+    let zero = propfind(&srv, "/dav/big/", Some("0"), "").await;
+    assert_eq!(hrefs(&zero), ["/dav/big/"]);
+}
+
+#[tokio::test]
+async fn propfind_depth_one_at_the_bound_lists_everything() {
+    let srv = bounded_dav_server().await;
+    for f in ["a", "b", "c"] {
+        srv.write(&format!("big/{f}"), b"x");
+    }
+    let one = propfind(&srv, "/dav/big/", Some("1"), "").await;
+    assert_eq!(
+        sorted(hrefs(&one)),
+        ["/dav/big/", "/dav/big/a", "/dav/big/b", "/dav/big/c"]
+    );
+}
