@@ -1,13 +1,11 @@
 use std::ffi::{CStr, CString, OsStr};
-use std::fs;
 use std::io;
 use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-use super::folder::{Directory, Folder, open_folder};
+use super::folder::{Directory, Folder, Stat, open_folder};
 use super::{
     DELETE_TREE_CONFLICT, NameFilter, WriteError, WriteResult, check_delete_limits,
     check_delete_name,
@@ -28,7 +26,7 @@ pub(super) fn remove_tree_below(root: &Path, rel: &Path) -> WriteResult<()> {
 pub(super) fn remove_tree(
     parent: &Path,
     name: &OsStr,
-    expect: &fs::Metadata,
+    expect: &Stat,
     names: &NameFilter,
 ) -> WriteResult<()> {
     let parent = Folder::open_by_path(parent)?;
@@ -119,6 +117,7 @@ fn unlink_entry(parent: RawFd, name: &CStr, flags: libc::c_int) -> WriteResult<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::os::unix::fs::symlink;
 
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
@@ -159,7 +158,7 @@ mod tests {
         fs::create_dir(parent.join("tree")).unwrap();
         fs::write(parent.join("expected/keep.txt"), b"expected").unwrap();
         fs::write(parent.join("tree/keep.txt"), b"current").unwrap();
-        let expect = fs::symlink_metadata(parent.join("expected")).unwrap();
+        let expect = Stat::from(&fs::symlink_metadata(parent.join("expected")).unwrap());
         let names = NameFilter::new(true, &[]).unwrap();
 
         let result = remove_tree(parent, OsStr::new("tree"), &expect, &names);
@@ -208,7 +207,7 @@ mod tests {
         fs::create_dir(&target).unwrap();
         fs::write(target.join("keep.txt"), b"keep").unwrap();
         symlink(&target, tree.join("sub/link")).unwrap();
-        let expect = fs::symlink_metadata(&tree).unwrap();
+        let expect = Stat::from(&fs::symlink_metadata(&tree).unwrap());
         let names = NameFilter::new(false, &[]).unwrap();
 
         remove_tree(fixture.path(), OsStr::new("tree"), &expect, &names).unwrap();
@@ -235,7 +234,7 @@ mod tests {
                 assert_eq!(e.raw_os_error(), Some(libc::EILSEQ), "{e}");
                 continue;
             }
-            let expect = fs::symlink_metadata(&tree).unwrap();
+            let expect = Stat::from(&fs::symlink_metadata(&tree).unwrap());
 
             let result = remove_tree(fixture.path(), OsStr::new("tree"), &expect, &names);
 

@@ -255,7 +255,7 @@ impl Ctx {
         }
         if self.access.has_rule_within(&asked)
             || self.access.has_rule_within(&real)
-            || is_rule_folder_or_ancestor(&self.root, &self.access, &src.path)
+            || is_rule_folder_or_ancestor(&self.root, &self.access, &src.path, &src.lmeta)
         {
             return Err(WriteError::Forbidden(PINNED));
         }
@@ -383,12 +383,16 @@ const PINNED: &str =
 /// link itself.
 struct Existing {
     parent: Resolved,
+    /// The folder holding the entry, opened without following a link once the path was checked.
+    /// Everything done to the entry goes through it, so the folder can't be swapped meanwhile.
+    dir: Folder,
     /// The folder holding the entry as asked, and where it really is (both root-relative).
     asked_parent: PathBuf,
     real_parent: PathBuf,
     name: String,
     path: PathBuf,
-    lmeta: fs::Metadata,
+    /// What the entry is, read through `dir` without following a link in its name.
+    lmeta: Stat,
 }
 
 /// Locates an existing entry from a percent-encoded request path, after checking that the
@@ -422,9 +426,11 @@ fn locate(ctx: &Ctx, op: Op, url_path: &str) -> WriteResult<Existing> {
     }
     let path = parent.fs_path.join(&name);
     safe_path::check_cache_target(&ctx.root, &ctx.names, &path)?;
-    let lmeta = fs::symlink_metadata(&path)?;
+    let dir = Folder::open(&ctx.root.canon, &parent.fs_path)?;
+    let lmeta = dir.lstat(OsStr::new(&name))?;
     Ok(Existing {
         parent,
+        dir,
         asked_parent,
         real_parent,
         name,
@@ -448,8 +454,11 @@ pub fn mkdir(ctx: &Ctx, path: &str, name: &str) -> WriteResult<Entry> {
         return Err(PathError::BadRequest.into());
     }
     let target = dir.fs_path.join(name);
+    // Act in the folder as it is now, reached without following a link.
+    let holder = Folder::open(&ctx.root.canon, &dir.fs_path)?;
+    let name_os = OsStr::new(name);
     // Keep the existing refusal for a dangling or out-of-root link at the new name.
-    match fs::symlink_metadata(&target) {
+    match holder.lstat(name_os) {
         Ok(meta) if meta.is_symlink() => {
             let dest = fs::canonicalize(&target).map_err(|_| PathError::Forbidden)?;
             if ctx.root.rel_of(&dest).is_none() {
@@ -460,7 +469,7 @@ pub fn mkdir(ctx: &Ctx, path: &str, name: &str) -> WriteResult<Entry> {
         _ => {}
     }
     safe_path::check_cache_target(&ctx.root, &ctx.names, &target)?;
-    fs::create_dir(&target).map_err(|e| match e.kind() {
+    holder.mkdir(name_os).map_err(|e| match e.kind() {
         io::ErrorKind::AlreadyExists => WriteError::Conflict("the name already exists"),
         _ => e.into(),
     })?;
@@ -477,13 +486,14 @@ pub fn rename(ctx: &Ctx, path: &str, new_name: &str) -> WriteResult<Entry> {
     ctx.check_pinned(&src)?;
     let dst = src.parent.fs_path.join(new_name);
     safe_path::check_cache_target(&ctx.root, &ctx.names, &dst)?;
-    match fs::symlink_metadata(&dst) {
+    let (from, to) = (OsStr::new(&src.name), OsStr::new(new_name));
+    match src.dir.lstat(to) {
         // A case-only rename on a case-insensitive filesystem sees the source itself.
         Ok(m) if is_the_source(&src, new_name, &m) => {
-            fs::rename(&src.path, &dst)?;
+            src.dir.rename(from, &src.dir, to)?;
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            if !rename_no_replace(&src.path, &dst)? {
+            if !src.dir.rename_no_replace(from, &src.dir, to)? {
                 return Err(WriteError::Conflict("the new name already exists"));
             }
         }
@@ -543,14 +553,14 @@ fn check_delete_tree(path: &Path, names: &NameFilter) -> WriteResult<()> {
 fn remove_delete_tree(
     parent: &Path,
     name: &OsStr,
-    expect: &fs::Metadata,
+    expect: &Stat,
     names: &NameFilter,
 ) -> WriteResult<()> {
     remove::remove_tree(parent, name, expect, names)
 }
 
 #[cfg(not(unix))]
-fn remove_delete_tree(_: &Path, _: &OsStr, _: &fs::Metadata, _: &NameFilter) -> WriteResult<()> {
+fn remove_delete_tree(_: &Path, _: &OsStr, _: &Stat, _: &NameFilter) -> WriteResult<()> {
     // Removing descendants safely requires holding their ancestor directories open.
     Err(WriteError::Conflict(
         "recursive folder deletion is unavailable on this platform",
@@ -585,9 +595,7 @@ pub fn delete(ctx: &Ctx, path: &str, recursive: bool) -> WriteResult<()> {
     match fs::remove_file(&src.path) {
         Ok(()) => Ok(()),
         // Windows folder symlinks are removed like folders.
-        Err(_) if cfg!(windows) && src.lmeta.file_type().is_symlink() => {
-            Ok(fs::remove_dir(&src.path)?)
-        }
+        Err(_) if cfg!(windows) && src.lmeta.is_symlink() => Ok(fs::remove_dir(&src.path)?),
         Err(e) => Err(e.into()),
     }
 }
@@ -595,11 +603,9 @@ pub fn delete(ctx: &Ctx, path: &str, recursive: bool) -> WriteResult<()> {
 /// Whether the folder at `path` is a rule's folder or one above it, judged by what is on disk
 /// and not by the names typed: on a case-insensitive filesystem `/INBOX` is the folder `inbox`.
 /// Each rule folder, and each of its ancestors below the root, is compared by file identity
-/// (device and inode on Unix, canonical path elsewhere).
-fn is_rule_folder_or_ancestor(root: &Root, access: &Access, path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
+/// (device and inode on Unix, canonical path elsewhere). `folder` is the entry at `path`, as read
+/// without following a link.
+fn is_rule_folder_or_ancestor(root: &Root, access: &Access, path: &Path, folder: &Stat) -> bool {
     let canon = if cfg!(unix) {
         None
     } else {
@@ -617,7 +623,7 @@ fn is_rule_folder_or_ancestor(root: &Root, access: &Access, path: &Path) -> bool
             let full = root.canon.join(&cur);
             let same = match &canon {
                 Some(c) => fs::canonicalize(&full).is_ok_and(|f| &f == c),
-                None => fs::metadata(&full).is_ok_and(|m| same_file(&meta, &m)),
+                None => fs::metadata(&full).is_ok_and(|m| folder.same_entry(&Stat::from(&m))),
             };
             if same {
                 return true;
@@ -627,32 +633,19 @@ fn is_rule_folder_or_ancestor(root: &Root, access: &Access, path: &Path) -> bool
     false
 }
 
-#[cfg(unix)]
-fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    a.dev() == b.dev() && a.ino() == b.ino()
-}
-
-#[cfg(not(unix))]
-fn same_file(_a: &fs::Metadata, _b: &fs::Metadata) -> bool {
-    false
-}
-
 /// Whether the destination lookup in the same parent found the source under another spelling.
 #[cfg(unix)]
-fn is_the_source(src: &Existing, name: &str, found: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-
+fn is_the_source(src: &Existing, name: &str, found: &Stat) -> bool {
     // With multiple hard links, confirm the destination spelling has no entry of its own.
     src.name != name
-        && same_file(&src.lmeta, found)
+        && src.lmeta.same_entry(found)
         && (src.lmeta.is_dir()
             || (src.lmeta.nlink() == 1 && found.nlink() == 1)
             || has_case_alias(&src.parent.fs_path, &src.name, name))
 }
 
 #[cfg(not(unix))]
-fn is_the_source(src: &Existing, name: &str, _found: &fs::Metadata) -> bool {
+fn is_the_source(src: &Existing, name: &str, _found: &Stat) -> bool {
     has_case_alias(&src.parent.fs_path, &src.name, name)
 }
 
@@ -1468,7 +1461,7 @@ mod tests {
         fs::create_dir_all(tree.join("sub")).unwrap();
         let child = tree.join("sub/visible.txt");
         fs::write(&child, b"keep").unwrap();
-        let expect = fs::symlink_metadata(&tree).unwrap();
+        let expect = Stat::from(&fs::symlink_metadata(&tree).unwrap());
 
         let result = remove_delete_tree(dir.path(), OsStr::new("tree"), &expect, &names);
 
@@ -1495,7 +1488,7 @@ mod tests {
                 fs::write(file, b"protected").unwrap();
             }
 
-            let expect = fs::symlink_metadata(&tree).unwrap();
+            let expect = Stat::from(&fs::symlink_metadata(&tree).unwrap());
             let result = remove_delete_tree(dir.path(), OsStr::new("tree"), &expect, &names);
             assert!(
                 matches!(
@@ -1530,6 +1523,137 @@ mod tests {
         assert_eq!(fs::read_to_string(&file).unwrap(), "unchanged");
     }
 
+    /// A write context over `dir` with the usual policy, for the race tests.
+    #[cfg(unix)]
+    fn race_ctx(dir: &Path) -> Ctx {
+        use crate::access::Ops;
+        Ctx {
+            root: Arc::new(Root::new(dir).unwrap()),
+            target_locks: Arc::default(),
+            partials: Arc::default(),
+            body_idle_timeout: crate::server::BODY_IDLE_TIMEOUT,
+            access: Arc::new(Access::from_flags(Ops::WRITE, &[], false)),
+            caller: Caller::Anonymous,
+            names: Arc::new(NameFilter::new(true, &[]).unwrap()),
+            show_dir: true,
+            follow_external: false,
+            mimetypes: None,
+            upload_mode: None,
+            sibling_exts: Vec::new(),
+            webdav: false,
+        }
+    }
+
+    /// Runs `swap` when the next folder is opened for a write, which is after the path was
+    /// resolved and checked.
+    #[cfg(unix)]
+    fn before_open(swap: impl FnOnce() + 'static) {
+        folder::BEFORE_OPEN.set(Some(Box::new(move |_| swap())));
+    }
+
+    /// `root/sub` replaced by a link to a folder outside, which holds a `file`.
+    #[cfg(unix)]
+    fn swap_for_link(root: &Path, outside: &Path) -> impl FnOnce() + 'static {
+        let (sub, outside) = (root.join("sub"), outside.to_path_buf());
+        move || {
+            fs::remove_dir_all(&sub).unwrap();
+            std::os::unix::fs::symlink(&outside, &sub).unwrap();
+        }
+    }
+
+    /// `root/sub` moved to `root/old` and an empty folder put at its path.
+    #[cfg(unix)]
+    fn swap_for_new_folder(root: &Path) -> impl FnOnce() + 'static {
+        let (sub, old) = (root.join("sub"), root.join("old"));
+        move || {
+            fs::rename(&sub, &old).unwrap();
+            fs::create_dir(&sub).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mkdir_refuses_a_parent_swapped_for_a_link() {
+        let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let ctx = race_ctx(dir.path());
+        let root = ctx.root.canon.clone();
+        fs::create_dir(root.join("sub")).unwrap();
+        before_open(swap_for_link(&root, outside.path()));
+
+        let result = mkdir(&ctx, "/sub", "made");
+
+        assert!(
+            matches!(result, Err(WriteError::Conflict(folder::PATH_CHANGED))),
+            "{result:?}"
+        );
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mkdir_acts_in_the_folder_now_at_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = race_ctx(dir.path());
+        let root = ctx.root.canon.clone();
+        fs::create_dir(root.join("sub")).unwrap();
+        fs::write(root.join("sub/kept.txt"), "kept").unwrap();
+        before_open(swap_for_new_folder(&root));
+
+        mkdir(&ctx, "/sub", "made").unwrap();
+
+        assert!(root.join("sub/made").is_dir());
+        assert!(!root.join("old/made").exists());
+        assert_eq!(
+            fs::read_to_string(root.join("old/kept.txt")).unwrap(),
+            "kept"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_refuses_a_parent_swapped_for_a_link() {
+        let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let ctx = race_ctx(dir.path());
+        let root = ctx.root.canon.clone();
+        fs::create_dir(root.join("sub")).unwrap();
+        fs::write(root.join("sub/file"), "inside").unwrap();
+        fs::write(outside.path().join("file"), "outside").unwrap();
+        before_open(swap_for_link(&root, outside.path()));
+
+        let result = rename(&ctx, "/sub/file", "renamed");
+
+        assert!(
+            matches!(result, Err(WriteError::Conflict(folder::PATH_CHANGED))),
+            "{result:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(outside.path().join("file")).unwrap(),
+            "outside"
+        );
+        assert!(!outside.path().join("renamed").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_reports_not_found_when_the_folder_was_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = race_ctx(dir.path());
+        let root = ctx.root.canon.clone();
+        fs::create_dir(root.join("sub")).unwrap();
+        fs::write(root.join("sub/file"), "inside").unwrap();
+        before_open(swap_for_new_folder(&root));
+
+        let result = rename(&ctx, "/sub/file", "renamed");
+
+        assert!(
+            matches!(result, Err(WriteError::Path(PathError::NotFound))),
+            "{result:?}"
+        );
+        assert_eq!(fs::read_to_string(root.join("old/file")).unwrap(), "inside");
+        assert!(!root.join("old/renamed").exists());
+        assert!(!root.join("sub/renamed").exists());
+    }
+
     #[test]
     fn target_locks_drop_unused_entries() {
         let locks = TargetLocks::default();
@@ -1560,7 +1684,11 @@ mod tests {
             &[(PathBuf::from("a/b"), Ops::of(Op::Upload))],
             false,
         );
-        let pinned = |p: &str| is_rule_folder_or_ancestor(&root, &access, &root.canon.join(p));
+        let pinned = |p: &str| {
+            let path = root.canon.join(p);
+            fs::metadata(&path)
+                .is_ok_and(|m| is_rule_folder_or_ancestor(&root, &access, &path, &Stat::from(&m)))
+        };
         assert!(pinned("a/b"));
         assert!(pinned("a"));
         assert!(pinned("plain/../a/b"));

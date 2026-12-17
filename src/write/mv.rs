@@ -10,8 +10,8 @@ use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode
 
 use super::partial::{Slot, remove_folder};
 use super::{
-    Ctx, Existing, MOVE_GATE, WriteError, WriteResult, is_the_source, locate, rename_no_replace,
-    sync_dir,
+    Ctx, Existing, MOVE_GATE, Stat, WriteError, WriteResult, is_the_source, locate,
+    rename_no_replace, sync_dir,
 };
 use crate::access::Op;
 use crate::api::list::Entry;
@@ -138,7 +138,7 @@ fn escapes_root(root: &Path, dir: &Path, target: &Path) -> bool {
 
 /// Locate the source with either set of permissions before looking up the destination.
 fn move_source(ctx: &Ctx, path: &str) -> WriteResult<(Existing, SourceId)> {
-    let mut src = match locate(ctx, Op::Rename, path) {
+    let src = match locate(ctx, Op::Rename, path) {
         Err(WriteError::Denied { .. }) => {
             let src = locate(ctx, Op::Read, path)?;
             ctx.check_asked(Op::Delete, &src.asked_parent)?;
@@ -147,8 +147,21 @@ fn move_source(ctx: &Ctx, path: &str) -> WriteResult<(Existing, SourceId)> {
         }
         result => result,
     }?;
-    let (meta, id) = source_snapshot(&src.path).map_err(source_error)?;
-    src.lmeta = meta;
+    // The entry was read through the held parent, so its identity comes from there. Off Unix the
+    // snapshot is what names the entry.
+    #[cfg(unix)]
+    let id = (src.lmeta.dev(), u128::from(src.lmeta.ino()));
+    #[cfg(not(unix))]
+    let (src, id) = {
+        let (meta, id) = source_snapshot(&src.path).map_err(source_error)?;
+        (
+            Existing {
+                lmeta: Stat::from(&meta),
+                ..src
+            },
+            id,
+        )
+    };
     Ok((src, id))
 }
 
@@ -292,7 +305,7 @@ fn check_move(
     }
     // A relative link keeps its text when it moves, so it may now point somewhere else. Refuse a
     // move that would aim it out of the root. Links inside a moved folder aren't checked.
-    if src.lmeta.file_type().is_symlink()
+    if src.lmeta.is_symlink()
         && let Ok(link) = fs::read_link(&src.path)
         && link.is_relative()
         && escapes_root(&ctx.root.canon, &dir.fs_path, &link)
@@ -316,7 +329,7 @@ fn check_move(
     safe_path::check_cache_target(&ctx.root, &ctx.names, &target)?;
     let (replaced, case_only) = match fs::symlink_metadata(&target) {
         // A case-only rename on a case-insensitive filesystem sees the source itself.
-        Ok(m) if same_folder && is_the_source(&src, name, &m) => (None, true),
+        Ok(m) if same_folder && is_the_source(&src, name, &Stat::from(&m)) => (None, true),
         Ok(_) if !overwrite => return Err(WriteError::Conflict(CLASH)),
         Ok(m) => {
             check_replaceable(ctx, dest, name)?;
@@ -356,7 +369,7 @@ impl PreparedMove {
         )?;
         if checked.source.path != self.checked.source.path
             || checked.id != self.checked.id
-            || checked.source.lmeta.file_type() != self.checked.source.lmeta.file_type()
+            || checked.source.lmeta.kind() != self.checked.source.lmeta.kind()
         {
             return Err(WriteError::Conflict(SOURCE_CHANGED));
         }
@@ -420,7 +433,7 @@ fn commit_move(
 
 fn verify_source(src: &Existing, id: SourceId) -> WriteResult<()> {
     let (now, now_id) = source_snapshot(&src.path).map_err(source_error)?;
-    if now_id != id || now.file_type() != src.lmeta.file_type() {
+    if now_id != id || Stat::from(&now).kind() != src.lmeta.kind() {
         return Err(WriteError::Conflict(SOURCE_CHANGED));
     }
     Ok(())
@@ -651,7 +664,7 @@ mod tests {
             // On a case-sensitive test volume, supply the metadata an alias lookup would return.
             fs::symlink_metadata(&src.path).unwrap()
         });
-        assert!(is_the_source(&src, "Source", &found));
+        assert!(is_the_source(&src, "Source", &Stat::from(&found)));
 
         let entry = super::super::rename(&ctx, "/source", "Source").unwrap();
         assert_eq!(entry.name, "Source");
