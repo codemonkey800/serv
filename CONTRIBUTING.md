@@ -71,7 +71,7 @@ pnpm --dir web typecheck
 
 Install cargo-deny with `cargo install cargo-deny --locked`. The CI `deny` job checks Rust dependency advisories, licenses, duplicate versions, and sources when `Cargo.toml`, `Cargo.lock`, `deny.toml`, or the CI workflow changes.
 
-CI also builds the crates.io package with `packaging/crate.sh check`. [`docs/releasing.md`](docs/releasing.md) covers releases.
+CI also builds the crates.io package with `packaging/crate.sh check`. [`docs/releasing.md`](docs/releasing.md) covers releases. Workflow files pin every action by commit SHA, and a test enforces it: see [Pinned actions](docs/releasing.md#pinned-actions).
 
 There is also a small load generator for quick performance checks:
 
