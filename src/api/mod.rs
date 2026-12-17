@@ -82,6 +82,17 @@ pub fn error(status: StatusCode, code: &str, message: impl Into<String>) -> Resp
     res
 }
 
+/// The 507 answer when a folder holds more than `limit` entries (see `crate::dir_limit`).
+// Unused until the listing, PROPFIND and download handlers call it.
+#[allow(dead_code)]
+pub(crate) fn too_many_entries(limit: usize) -> Response {
+    error(
+        StatusCode::INSUFFICIENT_STORAGE,
+        "too_many_entries",
+        format!("the folder has more than {limit} entries"),
+    )
+}
+
 /// A 200 JSON response. Every serv JSON body goes through here: `<`, `>` and `&` inside
 /// strings are written as `\u003c`, `\u003e` and `\u0026`, and `nosniff` is set, so a file
 /// name like `<script>` can never be read as HTML. `Cache-Control: no-store` is set too, so a
