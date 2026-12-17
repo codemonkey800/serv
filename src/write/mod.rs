@@ -26,6 +26,8 @@ use crate::files::mime;
 use crate::names::{Excluded, NameFilter};
 use crate::safe_path::{self, PathError, ResolveOpts, Resolved, Root};
 
+#[cfg(unix)]
+mod folder;
 mod mode;
 pub(crate) mod mv;
 pub mod partial;
