@@ -158,15 +158,24 @@ pub async fn listing_json(
     match res {
         Ok(Ok(Ok(body))) => super::json_bytes(body),
         Ok(Ok(Err(e))) => super::serialization_failed(e),
-        Ok(Err(e)) if e.kind() == io::ErrorKind::PermissionDenied => {
-            super::path_error(PathError::Forbidden)
-        }
-        Ok(Err(_)) => super::path_error(PathError::NotFound),
+        Ok(Err(e)) => io_error(&e),
         Err(_) => super::error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal",
             "listing failed",
         ),
+    }
+}
+
+/// The answer for a listing that failed to read: 507 over the entry bound, 403 when the
+/// folder can't be read, 404 for anything else.
+fn io_error(e: &io::Error) -> Response {
+    if let Some(limit) = crate::dir_limit::too_many(e) {
+        super::too_many_entries(limit)
+    } else if e.kind() == io::ErrorKind::PermissionDenied {
+        super::path_error(PathError::Forbidden)
+    } else {
+        super::path_error(PathError::NotFound)
     }
 }
 
@@ -250,6 +259,8 @@ struct ListOpts {
     caller: Caller,
     /// The folder's real root-relative location, `None` when it is outside the root.
     real_dir: Option<PathBuf>,
+    /// Most children read from the folder (see `crate::dir_limit`).
+    max_children: usize,
 }
 
 fn list_opts(s: &AppState, dir: &Resolved, include_hidden: bool, caller: &Caller) -> ListOpts {
@@ -262,6 +273,7 @@ fn list_opts(s: &AppState, dir: &Resolved, include_hidden: bool, caller: &Caller
         access: s.access.clone(),
         caller: caller.clone(),
         real_dir: s.root.rel_of(&dir.fs_path).map(Path::to_path_buf),
+        max_children: s.config.conn_limits.max_dir_children,
     }
 }
 
@@ -382,8 +394,12 @@ fn read_listing(root: &Root, fs_path: &Path, rel: &str, opts: &ListOpts) -> io::
     let overrides = overrides.as_deref();
     // Pass 1: names and types straight from the directory stream, no stat yet.
     let mut items: Vec<(String, bool)> = Vec::new();
-    for item in fs::read_dir(fs_path)? {
-        let Ok(item) = item else { continue };
+    for item in crate::dir_limit::read_dir(fs_path, opts.max_children)? {
+        let item = match item {
+            Ok(item) => item,
+            Err(e) if crate::dir_limit::too_many(&e).is_some() => return Err(e),
+            Err(_) => continue,
+        };
         let Some(name) = visible_name(item.file_name(), &opts.names, opts.hidden) else {
             continue;
         };
@@ -506,10 +522,7 @@ where
     .await;
     match res {
         Ok(Ok(res)) => res,
-        Ok(Err(e)) if e.kind() == io::ErrorKind::PermissionDenied => {
-            super::path_error(PathError::Forbidden)
-        }
-        Ok(Err(_)) => super::path_error(PathError::NotFound),
+        Ok(Err(e)) => io_error(&e),
         Err(_) => super::error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal",

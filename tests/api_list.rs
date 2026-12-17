@@ -863,3 +863,82 @@ async fn listing_can_is_read_only_in_an_external_folder() {
     assert_eq!(body["can"], serde_json::json!(["read"]));
     assert_eq!(body["writable"], false);
 }
+
+// ---------- the per-folder entry bound ----------
+
+async fn bounded() -> common::TestServer {
+    common::spawn(|c| c.conn_limits.max_dir_children = 3).await
+}
+
+fn assert_too_many(status: u16, body: &Value, what: &str) {
+    assert_eq!(status, 507, "{what}");
+    assert_eq!(body["error"], "too_many_entries", "{what}");
+    assert_eq!(
+        body["message"], "the folder has more than 3 entries",
+        "{what}"
+    );
+}
+
+#[tokio::test]
+async fn a_folder_at_the_bound_lists_and_one_over_is_507() {
+    let srv = bounded().await;
+    for f in ["a", "b", "c"] {
+        srv.write(&format!("big/{f}"), b"x");
+    }
+    let (status, body) = list(&srv, "?path=/big/").await;
+    assert_eq!(status, 200);
+    assert_eq!(names(&body), ["a", "b", "c"]);
+
+    srv.write("big/d", b"x");
+    let (status, body) = list(&srv, "?path=/big/").await;
+    assert_too_many(status, &body, "api list");
+}
+
+#[tokio::test]
+async fn hidden_names_count_towards_the_bound() {
+    let srv = bounded().await;
+    for f in ["a", "b", "c", ".dot"] {
+        srv.write(&format!("big/{f}"), b"x");
+    }
+    let (status, body) = list(&srv, "?path=/big/").await;
+    assert_too_many(status, &body, "hidden=0");
+}
+
+#[tokio::test]
+async fn every_folder_listing_route_answers_the_same_507() {
+    let srv = bounded().await;
+    for f in ["a", "b", "c", "d"] {
+        srv.write(&format!("big/{f}"), b"x");
+    }
+    for q in ["", "?raw", "?simple"] {
+        let res = srv
+            .client
+            .get(srv.at(&format!("/big/{q}")))
+            .header("accept", "application/json")
+            .send()
+            .await
+            .unwrap();
+        let status = res.status().as_u16();
+        let body: Value = res.json().await.unwrap();
+        assert_too_many(status, &body, q);
+    }
+    // `?raw` and `?simple` without the JSON `Accept` header too.
+    for q in ["?raw", "?simple"] {
+        let res = srv.get(&format!("/big/{q}")).await;
+        let status = res.status().as_u16();
+        let body: Value = res.json().await.unwrap();
+        assert_too_many(status, &body, q);
+    }
+}
+
+#[tokio::test]
+async fn the_parent_of_an_oversized_folder_still_lists_it() {
+    let srv = bounded().await;
+    for f in ["a", "b", "c", "d"] {
+        srv.write(&format!("big/{f}"), b"x");
+    }
+    let (status, body) = list(&srv, "?path=/").await;
+    assert_eq!(status, 200);
+    assert_eq!(names(&body), ["big"]);
+    assert_eq!(entry(&body, "big")["isDir"], true);
+}

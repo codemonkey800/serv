@@ -214,7 +214,7 @@ pub(crate) const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Maximum open connections across the server's listeners, including TLS handshakes.
 const MAX_CONNECTIONS: usize = 4096;
 
-/// Transport limits for all listeners. Tests can override the production defaults.
+/// Transport and resource limits. Tests can override the production defaults.
 #[derive(Debug, Clone, Copy)]
 pub struct ConnLimits {
     pub header_timeout: Duration,
@@ -222,6 +222,7 @@ pub struct ConnLimits {
     pub max_connections: usize,
     pub body_idle_timeout: Duration,
     pub max_partial_slots: usize,
+    pub max_dir_children: usize,
 }
 
 impl Default for ConnLimits {
@@ -232,6 +233,7 @@ impl Default for ConnLimits {
             max_connections: MAX_CONNECTIONS,
             body_idle_timeout: BODY_IDLE_TIMEOUT,
             max_partial_slots: crate::write::partial::MAX_SLOTS,
+            max_dir_children: crate::dir_limit::MAX_DIR_CHILDREN,
         }
     }
 }

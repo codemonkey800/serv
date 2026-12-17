@@ -9,6 +9,7 @@ pub mod cli;
 pub mod config;
 pub mod config_file;
 pub mod dav;
+pub mod dir_limit;
 pub mod fallback;
 pub mod files;
 pub mod generate;

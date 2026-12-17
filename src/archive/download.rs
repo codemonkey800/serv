@@ -1,7 +1,8 @@
 //! The folder walker shared by every folder download, and the zip writer.
 //!
 //! [`walk`] lists the folders and regular files of a download, and [`Format`] names the archive
-//! formats. The tar writers live in [`super::tarball`].
+//! formats. The tar writers live in [`super::tarball`]. The walk reads each folder through
+//! [`crate::dir_limit`], so no folder holds more than a bounded number of names in memory.
 //!
 //! For a zip, a blocking walker feeds a bounded channel; an async task writes each file into an
 //! async_zip writer over a duplex pipe, and the pipe's read half is the response body. Every
@@ -9,6 +10,7 @@
 //! which ends the writer task, which closes the channel, which stops the walker.
 
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -33,7 +35,8 @@ const PIPE_BYTES: usize = 64 * 1024;
 const READ_CHUNK: usize = 64 * 1024;
 const WALK_QUEUE: usize = 64;
 
-/// Maximum entries visited below the folder being downloaded, including skipped entries.
+/// Maximum entries read below the folder being downloaded, including skipped entries. They
+/// count when their folder is read, so the cap bounds the names held in memory.
 const MAX_ENTRIES: usize = 1_000_000;
 /// Maximum depth of an included entry relative to the folder being downloaded.
 const MAX_DEPTH: usize = 256;
@@ -53,6 +56,8 @@ pub struct WalkOpts {
     /// The root-relative real location of the folder being archived, or `None` when it lies
     /// outside the root.
     pub real_base: Option<PathBuf>,
+    /// Most children read from any one folder; a folder over it fails the download.
+    pub max_dir_children: usize,
 }
 
 impl WalkOpts {
@@ -68,6 +73,7 @@ impl WalkOpts {
             follow_external_symlinks,
             filter: ReadFilter::all(),
             real_base: None,
+            max_dir_children: crate::dir_limit::MAX_DIR_CHILDREN,
         }
     }
 }
@@ -314,6 +320,77 @@ pub(super) fn walk(
     walk_with_limits(dir, opts, MAX_ENTRIES, MAX_DEPTH, cancelled, sink)
 }
 
+/// One open directory of the depth-first walk.
+struct Frame {
+    path: PathBuf,
+    /// The directory's real location, when known: a path under a followed link isn't one.
+    real: Option<PathBuf>,
+    /// The children still to visit, in name order: name, is a symlink, is a folder (not
+    /// following links).
+    children: std::vec::IntoIter<(OsString, bool, bool)>,
+    /// Archive names already used by this directory's children.
+    names: HashSet<String>,
+}
+
+/// Why reading a directory failed.
+enum ReadError {
+    /// The walk can't go on; the error is the download's.
+    Fatal(io::Error),
+    /// The directory couldn't be opened.
+    Unreadable(io::Error),
+}
+
+/// Reads the names in `path` and charges them to `seen`. Nothing is kept past `max_entries`,
+/// nor past `opts.max_dir_children` for this one directory.
+fn open_frame(
+    path: PathBuf,
+    real: Option<PathBuf>,
+    opts: &WalkOpts,
+    max_entries: usize,
+    seen: &mut usize,
+) -> Result<Frame, ReadError> {
+    let left = max_entries - *seen;
+    let limit = opts.max_dir_children.min(left);
+    let mut children = Vec::new();
+    match crate::dir_limit::read_dir(&path, limit) {
+        Ok(iter) => {
+            for item in iter {
+                match item {
+                    Ok(entry) => {
+                        let Ok(kind) = entry.file_type() else {
+                            continue;
+                        };
+                        children.push((entry.file_name(), kind.is_symlink(), kind.is_dir()));
+                    }
+                    Err(e) if crate::dir_limit::too_many(&e).is_some() => {
+                        return Err(ReadError::Fatal(io::Error::other(
+                            if left <= opts.max_dir_children {
+                                format!("folder download exceeds {max_entries} entries")
+                            } else {
+                                format!(
+                                    "folder download has a folder with more than {} entries",
+                                    opts.max_dir_children
+                                )
+                            },
+                        )));
+                    }
+                    // Unreadable entries are skipped.
+                    Err(_) => {}
+                }
+            }
+        }
+        Err(e) => return Err(ReadError::Unreadable(e)),
+    }
+    children.sort_by(|a, b| a.0.cmp(&b.0));
+    *seen += children.len();
+    Ok(Frame {
+        path,
+        real,
+        children: children.into_iter(),
+        names: HashSet::new(),
+    })
+}
+
 fn walk_with_limits(
     dir: &Path,
     opts: &WalkOpts,
@@ -322,49 +399,64 @@ fn walk_with_limits(
     cancelled: impl Fn() -> bool,
     mut sink: impl FnMut(Item) -> io::Result<()>,
 ) -> io::Result<()> {
-    // A path under a followed link isn't a real path. Track the real location by depth.
     let check = opts.names.has_hidden_cache() || opts.filter.uniform() != Some(true);
-    let mut reals = vec![Some(
-        opts.real_base
-            .as_ref()
-            .map_or_else(|| dir.to_path_buf(), |rel| opts.root.join(rel)),
-    )];
-    // Keep one set per active parent in the depth-first walk.
-    let mut sibling_names = Vec::new();
-    let mut entries = walkdir::WalkDir::new(dir)
-        .follow_links(true)
-        .min_depth(1)
-        .max_depth(max_depth + 1)
-        .max_open(crate::WALK_MAX_OPEN)
-        .sort_by_file_name()
-        .into_iter();
+    let top_real = opts
+        .real_base
+        .as_ref()
+        .map_or_else(|| dir.to_path_buf(), |rel| opts.root.join(rel));
     let mut seen = 0;
+    let mut stack = Vec::new();
+    match open_frame(
+        dir.to_path_buf(),
+        Some(top_real),
+        opts,
+        max_entries,
+        &mut seen,
+    ) {
+        Ok(frame) => stack.push(frame),
+        Err(ReadError::Fatal(e)) => return Err(e),
+        Err(ReadError::Unreadable(_)) => return Ok(()),
+    }
     loop {
         if cancelled() {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        let Some(entry) = entries.next() else {
+        // Children of the folder at depth `n` are at depth `n + 1`.
+        let depth = stack.len();
+        let Some(frame) = stack.last_mut() else {
             return Ok(());
         };
-        if seen == max_entries {
-            return Err(io::Error::other(format!(
-                "folder download exceeds {max_entries} entries"
-            )));
+        let Some((name, is_symlink, mut is_dir)) = frame.children.next() else {
+            stack.pop();
+            continue;
+        };
+        let path = frame.path.join(&name);
+        if opts.names.excludes(&name.to_string_lossy()) {
+            continue;
         }
-        seen += 1;
-        // Unreadable entries and symlink loops are skipped.
-        let Ok(entry) = entry else { continue };
-        let depth = entry.depth();
-        sibling_names.truncate(depth);
-        if opts.names.excludes(&entry.file_name().to_string_lossy())
-            || (entry.path_is_symlink()
-                && !opts.follow_external_symlinks
-                && !fs::canonicalize(entry.path()).is_ok_and(|c| c.starts_with(&opts.root)))
-            || (check && !readable(&entry, opts, &mut reals))
-        {
-            if entry.file_type().is_dir() {
-                entries.skip_current_dir();
+        // A symlink is judged by what it points at; it is canonicalized once.
+        let mut meta = None;
+        let canon = if is_symlink {
+            let canon = fs::canonicalize(&path).ok();
+            if !opts.follow_external_symlinks
+                && !canon.as_ref().is_some_and(|c| c.starts_with(&opts.root))
+            {
+                continue;
             }
+            // A broken link has nothing to archive.
+            let Ok(m) = fs::metadata(&path) else { continue };
+            is_dir = m.is_dir();
+            meta = Some(m);
+            canon
+        } else {
+            None
+        };
+        let real = if is_symlink {
+            canon.clone()
+        } else {
+            frame.real.as_ref().map(|parent| parent.join(&name))
+        };
+        if check && !readable(is_symlink, is_dir, real.as_deref(), opts) {
             continue;
         }
         if depth > max_depth {
@@ -372,62 +464,69 @@ fn walk_with_limits(
                 "folder download exceeds depth {max_depth}"
             )));
         }
-        let Ok(meta) = entry.metadata() else { continue };
+        let meta = match meta {
+            Some(m) => m,
+            None => match fs::metadata(&path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            },
+        };
         // Only folders and regular files: never block on a FIFO or a device.
         if !meta.is_dir() && !meta.is_file() {
             continue;
         }
-        let Some(rel) = archive_path(entry.path(), dir) else {
+        let Some(rel) = archive_path(&path, dir) else {
             continue;
         };
         // A file and a directory with the same archive name also collide.
-        let name = rel.rsplit_once('/').map_or(rel.as_str(), |(_, name)| name);
-        sibling_names.resize_with(depth, HashSet::new);
-        if !sibling_names[depth - 1].insert(name.to_owned()) {
+        let leaf = rel.rsplit_once('/').map_or(rel.as_str(), |(_, name)| name);
+        if !frame.names.insert(leaf.to_owned()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("folder download has colliding archive path {rel:?}"),
             ));
         }
         #[cfg(unix)]
-        let mode = walkdir::os::unix::MetadataExt::mode(&meta);
+        let mode = std::os::unix::fs::MetadataExt::mode(&meta);
         #[cfg(not(unix))]
         let mode = 0;
         let item = Item {
             rel,
-            path: entry.path().to_path_buf(),
+            path: path.clone(),
             is_dir: meta.is_dir(),
             mtime: meta.modified().ok(),
             mode,
         };
         sink(item)?;
+        if !meta.is_dir() {
+            continue;
+        }
+        // A link back to a folder being walked is sent as a folder but not opened.
+        if is_symlink
+            && let Some(c) = &canon
+            && stack.iter().any(|f| f.real.as_ref() == Some(c))
+        {
+            continue;
+        }
+        match open_frame(path, real, opts, max_entries, &mut seen) {
+            Ok(frame) => stack.push(frame),
+            Err(ReadError::Fatal(e)) => return Err(e),
+            Err(ReadError::Unreadable(e)) => {
+                tracing::debug!("skipping an unreadable folder in a download: {e}");
+            }
+        }
     }
 }
 
-/// Whether the caller may read what `e` really is, and records its real location in `reals`.
-/// A plain file takes its folder's answer, which was checked when the walk entered the folder.
-fn readable(e: &walkdir::DirEntry, opts: &WalkOpts, reals: &mut Vec<Option<PathBuf>>) -> bool {
-    let depth = e.depth();
-    reals.truncate(depth);
-    let real = if e.path_is_symlink() {
-        fs::canonicalize(e.path()).ok()
-    } else {
-        reals
-            .get(depth - 1)
-            .cloned()
-            .flatten()
-            .map(|parent| parent.join(e.file_name()))
-    };
-    let rel = real
-        .as_deref()
-        .and_then(|path| path.strip_prefix(&opts.root).ok());
-    let allowed = match rel {
+/// Whether the caller may read what an entry really is. `real` is its real location, when
+/// known. A plain file takes its folder's answer, which was checked when the walk entered it.
+fn readable(is_symlink: bool, is_dir: bool, real: Option<&Path>, opts: &WalkOpts) -> bool {
+    let rel = real.and_then(|path| path.strip_prefix(&opts.root).ok());
+    match rel {
         Some(rel) if opts.names.hides_real(rel) => false,
-        Some(rel) if e.path_is_symlink() || e.file_type().is_dir() => opts.filter.allows_path(rel),
+        Some(rel) if is_symlink || is_dir => opts.filter.allows_path(rel),
         _ => true,
-    };
-    reals.push(real);
-    allowed
+    }
 }
 
 /// The `/`-separated path of `path` under `base`.
@@ -489,6 +588,106 @@ mod tests {
             assert_eq!(seen, expected);
             assert_eq!(result.err().map(|e| e.to_string()).as_deref(), error);
         }
+    }
+
+    fn opts_in(dir: &Path, max_dir_children: usize) -> WalkOpts {
+        let mut opts = WalkOpts::unfiltered(
+            dir.to_path_buf(),
+            Arc::new(NameFilter::new(true, &[]).unwrap()),
+            false,
+        );
+        opts.max_dir_children = max_dir_children;
+        opts
+    }
+
+    /// Walks `dir`: the archive names sent, and the error text.
+    fn walked(dir: &Path, opts: &WalkOpts, max_entries: usize) -> (Vec<String>, Option<String>) {
+        let mut seen = Vec::new();
+        let result = walk_with_limits(
+            dir,
+            opts,
+            max_entries,
+            MAX_DEPTH,
+            || false,
+            |item| {
+                seen.push(item.rel);
+                Ok(())
+            },
+        );
+        (seen, result.err().map(|e| e.to_string()))
+    }
+
+    fn touch(dir: &Path, names: &[&str]) {
+        fs::create_dir_all(dir).unwrap();
+        for n in names {
+            fs::write(dir.join(n), b"x").unwrap();
+        }
+    }
+
+    #[test]
+    fn a_folder_over_the_bound_fails_without_sending_its_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        touch(&dir, &["a", "b", "c", "d"]);
+        let (sent, error) = walked(&dir, &opts_in(&dir, 3), 1_000);
+        assert!(sent.is_empty());
+        assert_eq!(
+            error.as_deref(),
+            Some("folder download has a folder with more than 3 entries")
+        );
+        // Exactly at the bound is fine.
+        let (sent, error) = walked(&dir, &opts_in(&dir, 4), 1_000);
+        assert_eq!(sent, ["a", "b", "c", "d"]);
+        assert_eq!(error, None);
+    }
+
+    #[test]
+    fn a_nested_folder_over_the_bound_fails_after_the_entries_before_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        touch(&dir, &["a"]);
+        touch(&dir.join("big"), &["1", "2", "3", "4"]);
+        touch(&dir, &["z"]);
+        let (sent, error) = walked(&dir, &opts_in(&dir, 3), 1_000);
+        assert_eq!(sent, ["a", "big"]);
+        assert_eq!(
+            error.as_deref(),
+            Some("folder download has a folder with more than 3 entries")
+        );
+    }
+
+    #[test]
+    fn the_entry_cap_is_charged_when_a_folder_is_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        touch(&dir, &["a", "b", "c"]);
+        let (sent, error) = walked(&dir, &opts_in(&dir, 100), 2);
+        assert!(sent.is_empty());
+        assert_eq!(error.as_deref(), Some("folder download exceeds 2 entries"));
+    }
+
+    #[test]
+    fn names_are_sorted_and_parents_come_before_their_contents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        touch(&dir, &["b", "a.txt"]);
+        touch(&dir.join("a"), &["y", "x"]);
+        touch(&dir.join("c"), &["m"]);
+        let (sent, error) = walked(&dir, &opts_in(&dir, 100), 1_000);
+        assert_eq!(error, None);
+        assert_eq!(sent, ["a", "a/x", "a/y", "a.txt", "b", "c", "c/m"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_an_ancestor_is_sent_once_and_not_opened() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        touch(&dir.join("sub"), &["file"]);
+        std::os::unix::fs::symlink(&dir, dir.join("sub/up")).unwrap();
+        let (sent, error) = walked(&dir, &opts_in(&dir, 100), 1_000);
+        assert_eq!(error, None);
+        assert_eq!(sent, ["sub", "sub/file", "sub/up"]);
     }
 
     #[test]

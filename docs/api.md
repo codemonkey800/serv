@@ -149,6 +149,7 @@ when `can` holds any write operation. A folder outside the served folder, reache
 | `write_disabled`  | 403    | a write route with no write operation on, or a failed write guard |
 | `locked`          | 423    | a WebDAV write meets a lock whose token the request doesn't carry, or another user holds it |
 | `too_many_locks`  | 507    | `LOCK` when 4096 locks are live |
+| `too_many_entries` | 507   | a listing, a Depth-1 `PROPFIND` or a folder download of a folder with more than 100,000 entries |
 | `internal`        | 500    | unexpected server error                         |
 | `bad_gateway`     | 502    | proxy upstream unreachable                      |
 | `not_implemented` | 501    | the route isn't built yet; no v1 route returns it |
@@ -215,6 +216,7 @@ method returns 405 with code `bad_request`.
   first, then natural case-insensitive name order. `--sort` and `--order` don't change this order. Names that aren't UTF-8, broken symlinks,
   and symlinks leaving the root (without `--follow-external-symlinks`) are left out. A folder
   serv can't read gives 403 `forbidden`.
+  A folder with more than 100,000 entries is refused with 507 `too_many_entries` (`the folder has more than 100000 entries`), never a shorter list. The count is of every name in the folder, hidden, unreadable and filtered ones included, so `hidden=1` and `--hide` don't change it. The folder is still listed in its parent, and its files are still served by URL.
   With permissions, the caller needs `read` on the folder (401 or 403 otherwise). Child folders the caller can't read are left out, judged at their real location, and so are symlinks whose target they can't read. A link that is left out never shows its `linkTarget`. Plain files are never left out. `parent` is `null` when the caller can't read the parent. A folder that is hidden from its parent can still be listed by URL, and has `parent: null`.
 - **search**: `q` is required. An empty query, a decoded query longer than 256 UTF-8 bytes,
   or a query with more than 16 fuzzy search atoms gives 400. `limit` defaults to 100 and is
@@ -281,9 +283,12 @@ method returns 405 with code `bad_request`.
   - With permissions, the caller needs `read` on the folder. The archive leaves out every subfolder, and every symlink to a folder or file, that the caller can't read, judged at the real location (a link to `/people` holds `bob/` only when the caller can read `/people/bob`). Plain files follow their folder.
   - Entry names in every format replace backslashes and control characters with underscores,
     including the top-level folder name in tar and tar.gz.
-  - A download walks up to 1,000,000 entries below the chosen folder, including skipped
-    entries, and includes entries up to 256 levels below that folder. When a limit is
-    exceeded, serv logs the reason and the download stream fails.
+  - A download reads up to 1,000,000 entries below the chosen folder, including skipped
+    entries, and includes entries up to 256 levels below that folder. At most 100,000 entries
+    are read from any one folder. A chosen folder over that is 507 `too_many_entries` before the
+    download starts. A folder deeper in the tree is only found while walking, so the stream
+    fails. When any other limit is exceeded, serv logs the reason and the download stream fails
+    too. An archive is never silently short.
   - A file that changes size while it is read is cut, or padded with zeros, to the size in its
     header. A read error mid-file ends the stream early, so the client sees a failed download.
 - **livereload**: both routes return 404 `not_found` without `--live-reload`. Changes are
@@ -305,7 +310,7 @@ method returns 405 with code `bad_request`.
   - **Trigger.** Only the bare key counts, as with `?hash`. `?raw=1` and `?simple=1` are ordinary query strings. On a file both are ignored and the file is served as usual. They win over `index.html`, `?browse` and `Accept: application/json`. With both, `?simple` wins. `?hash` on a folder is still a 400.
   - **`?raw`.** `text/html; charset=utf-8`. A table with one row per entry: name, size in bytes and modification time in UTC. A symlink row ends its name cell with ` -> /root/relative/target` after the name link, or ` (link)` when it has no `linkTarget`. That text is plain, not a link, so `wget -r` has nothing extra to walk. Folder links keep `?raw`, file links are the raw file, and a `../` row links to the parent except at the root. Hrefs are absolute paths, percent-encoded, and start with the path prefix. Names are HTML-escaped, with control characters shown as U+FFFD. With `--title`, `<title>` and the heading read `<title text> - Index of <path>`, escaped the same way. There is no script or style. It is sent with `Content-Security-Policy: default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'`.
   - **`?simple`.** `text/plain; charset=utf-8`. One name per line, each line ending in a line feed, folders with a trailing `/`. Names are as on disk, not URL-encoded. A name with a control character, such as a line break, is left out. An empty folder gives an empty body.
-  - **Rules.** The same entries as `list`. The order is `list`'s, unless `--sort` or `--order` is set. Then it is that order, with folders first and ties in name order. `kind` orders by the text of the browser's Kind column. The plain order matches the browser's, except for some names and labels with symbols or accented letters. `hidden=1` adds dotfiles, and the links in `?raw` keep it. `--no-dotfiles`, `--hide`, symlinks and basic auth apply as for `list`. With `-d false` the request takes the fallback chain, so 404 by default. A folder serv can't read gives 403 `forbidden`, as a JSON error. Both send `Cache-Control: no-cache` and `X-Content-Type-Options: nosniff`.
+  - **Rules.** The same entries as `list`. The order is `list`'s, unless `--sort` or `--order` is set. Then it is that order, with folders first and ties in name order. `kind` orders by the text of the browser's Kind column. The plain order matches the browser's, except for some names and labels with symbols or accented letters. `hidden=1` adds dotfiles, and the links in `?raw` keep it. `--no-dotfiles`, `--hide`, symlinks and basic auth apply as for `list`. With `-d false` the request takes the fallback chain, so 404 by default. A folder serv can't read gives 403 `forbidden`, as a JSON error, and a folder with more than 100,000 entries gives the same 507 `too_many_entries` JSON error as `list` (so does `Accept: application/json` on a folder URL). Both send `Cache-Control: no-cache` and `X-Content-Type-Options: nosniff`.
   - **Shell.** The UI shell carries a `<noscript>` link to `?raw`. It is a relative link, so it works under any path prefix. With `--title` the shell's `<title>` is that text, HTML-escaped. Otherwise it is `serv`. With `--sort` or `--order` it also carries `<meta name="serv-sort" content="date desc" />`, with the content as `<key> <order>` in the flags' words (`name`, `size`, `date` or `kind`, then `asc` or `desc`). It is left out for `name asc`, so the shell is unchanged without the flags.
 - `?download` adds `Content-Disposition: attachment`.
 - **Permissions on raw files.** The **Permissions** convention above applies to the file, to a folder page and to `?raw` and `?simple`. A signed-in caller sees what its rules allow, so two callers can get different answers at one URL.
@@ -908,7 +913,7 @@ Malformed XML, any other structure, and any `DOCTYPE` (which also rules out enti
 
 A reader sees the locks that exist but an empty `supportedlock`. Any property the response can't give, such as an unknown name, another namespace, or `getcontentlength` on a folder, comes back in a second `propstat` with `HTTP/1.1 404 Not Found`. That includes names listed under `include`. `propname` lists only the properties that apply. A property of a different namespace is echoed as `<name xmlns="ns"/>`.
 
-**Response.** `207` with `Content-Type: application/xml; charset=utf-8`, `Cache-Control: no-cache` and `X-Content-Type-Options: nosniff`. A folder at Depth 1 is streamed, with no `Content-Length`, so memory doesn't grow with the folder size. A folder asked for without its trailing slash is answered, not redirected, with `Content-Location` set to the slash form. Conditional headers are ignored.
+**Response.** `207` with `Content-Type: application/xml; charset=utf-8`, `Cache-Control: no-cache` and `X-Content-Type-Options: nosniff`. A folder at Depth 1 is streamed, with no `Content-Length`, so memory doesn't grow with the folder size. A folder with more than 100,000 entries is refused first with 507 `too_many_entries`, as a JSON error, before the 207 starts; Depth 0 on it still answers. If the folder grows past that while the answer is streaming, the body ends with an error. A folder asked for without its trailing slash is answered, not redirected, with `Content-Location` set to the slash form. Conditional headers are ignored.
 
 ### Hrefs and names
 
@@ -944,7 +949,7 @@ A reader sees the locks that exist but an empty `supportedlock`. Any property th
 | 415 | `MKCOL` with a body |
 | 423 | a lock covers a path the verb changes and its token isn't in `If`, or another user holds it; `LOCK` on a path a lock covers |
 | 502 | the `Destination` of a `MOVE` or `COPY` is on another host or outside `/dav` |
-| 507 | more than 4096 live locks; in a `COPY` 207, a tree that grew past the entry cap |
+| 507 | more than 4096 live locks; a Depth-1 `PROPFIND` of a folder with more than 100,000 entries (`too_many_entries`); in a `COPY` 207, a tree that grew past the entry cap |
 
 ### What doesn't apply
 
