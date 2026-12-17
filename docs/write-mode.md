@@ -1,6 +1,6 @@
 # Write mode
 
-`--write` turns the browser into a simple file manager. You can drag and drop files or pick them to upload, create folders, rename, move, and delete. To move something, drag a row onto a folder, or use "Move to…" in its menu. Uploads show live progress, speed and time left, and you can cancel them.
+`--write` turns the browser into a simple file manager. You can drag and drop files or pick them to upload, create folders, rename, move, and delete. To move something, drag a row onto a folder, or use "Move to…" in its menu (`Shift+M`). Uploads show live progress, speed and time left, and you can cancel them.
 
 ```sh
 serv -a 127.0.0.1 --write ~/inbox

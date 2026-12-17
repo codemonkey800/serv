@@ -15,6 +15,7 @@
 | `Shift+P`              | New paste, in write mode |
 | `Shift+F`              | New file, in write mode |
 | `F2`                   | Rename the selected entry, in write mode |
+| `Shift+M`              | Move the selected entry to another folder, in write mode |
 | `Delete`, `mod+Backspace` | Delete the selected entry, in write mode |
 
 ## Search

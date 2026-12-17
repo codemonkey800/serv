@@ -103,7 +103,7 @@ sudoedit /etc/serv-files.env
 ```sh
 # /etc/serv-files.env
 SERV_USERNAME=me
-SERV_PASSWORD=sha256:2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b
+SERV_PASSWORD=$argon2id$v=19$m=19456,t=2,p=1$<salt>$<hash>
 ```
 
 ```ini
@@ -111,7 +111,7 @@ SERV_PASSWORD=sha256:2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf52
 EnvironmentFile=/etc/serv-files.env
 ```
 
-systemd reads the file as root, so the service user doesn't need access to it. The password can be a `sha256:` hash, as above: run `serv --hash-password` and paste what it prints. The file then never holds the password itself, though it is still a secret, because a short password can be guessed from its hash.
+systemd reads the file as root, so the service user doesn't need access to it. The password can be an Argon2id hash, as above: run `serv --hash-password` and paste what it prints. systemd doesn't expand `$` in this file, so the hash needs no quotes. The file then never holds the password itself, though it is still a secret, because a short password can be guessed from its hash.
 
 For several logins, use `SERV_AUTH`. It is one double-quoted value with one `USER:PASS` per real line. A `\n` in the value doesn't work:
 
@@ -124,7 +124,7 @@ bob:pw2"
 
 A [config file](configuration.md#config-file) works too. Set `SERV_CONFIG` to it. Unlike an `EnvironmentFile=`, which systemd reads as root, serv reads the config file itself, as the service user. A file only root can read stops serv with `cannot read config file`, and a file the throwaway user can read is readable by every other user too.
 
-A `password` in the file can be a `sha256:` hash from `serv --hash-password` too. When the file holds passwords (`[[user]]` or `auth`), hashed or not, hand it over as a credential. systemd reads it as root and gives this instance alone a private copy, under a path that `%d` stands for:
+A `password` in the file can be an Argon2id hash from `serv --hash-password` too. When the file holds passwords (`[[user]]` or `auth`), hashed or not, hand it over as a credential. systemd reads it as root and gives this instance alone a private copy, under a path that `%d` stands for:
 
 ```sh
 sudo install -m 600 /dev/null /etc/serv-files.toml
@@ -138,7 +138,7 @@ no-dotfiles = true
 
 [[user]]
 name = "alice"
-password = "sha256:c592df4a86933b92addc9842402ddf198c638ea9be58916ee6e3734e1e3152f8"
+password = "$argon2id$v=19$m=19456,t=2,p=1$<salt>$<hash>"
 ```
 
 ```ini

@@ -84,7 +84,7 @@ Don't take the last hint (`-a 127.0.0.1`) in a container: it binds the container
     ghcr.io/codemonkey800/serv --write
   ```
 
-  The password can be a `sha256:` hash: run `docker run --rm -it ghcr.io/codemonkey800/serv --hash-password` and paste what it prints. See [Logins](auth.md#logins).
+  The password can be a hash: run `docker run --rm -it ghcr.io/codemonkey800/serv --hash-password` and paste the Argon2id string it prints, unquoted, after `SERV_PASSWORD=`. `docker run --env-file` takes every character literally, so quotes would become part of the password. Compose is different; see [Compose](#compose). More in [Hashed passwords](auth.md#hashed-passwords).
 
 - **Skip the check** with `--unsafe-open-write`, on a network you trust and with the port published only where you want it (`-p 127.0.0.1:8080:8080`). Anyone who can reach the port can change and delete files.
 
@@ -152,6 +152,12 @@ services:
     read_only: true
     tmpfs:
       - /var/cache/serv
+```
+
+Compose expands `$` in `env_file` values, which breaks an Argon2id hash. Single-quote the hash in `serv.env`, and Compose passes it through unchanged:
+
+```sh
+SERV_PASSWORD='$argon2id$v=19$m=19456,t=2,p=1$<salt>$<hash>'
 ```
 
 ## Behind a reverse proxy

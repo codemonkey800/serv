@@ -254,10 +254,10 @@ The [full comparison](docs/comparison.md) has 24 rows. Need only a quick listing
 | [File browser](docs/file-browser.md) | Views, sorting, the README panel, `--title`, plain listings, `--hide`, search |
 | [Viewers](docs/viewers.md) | Every supported format and browser codec limits |
 | [Write mode](docs/write-mode.md) | `--write`, the `--allow-*` switches, editing, uploads from scripts, resumable uploads, safety checks |
-| [Logins and permissions](docs/auth.md) | `--auth`, `--auth-file`, hashed passwords, `--anonymous`, `[[access]]` rules |
+| [Logins and permissions](docs/auth.md) | `--auth`, `--auth-file`, Argon2id password hashes, failed sign-in limits, `--anonymous`, `[[access]]` rules |
 | [WebDAV](docs/webdav.md) | Mounting the folder, who can write, locks, client notes |
 | [Configuration](docs/configuration.md) | Every flag, environment variables, the config file, URLs, single-file mode, random route, headers, health check |
-| [Behind a reverse proxy](docs/reverse-proxy.md) | `--path-prefix`, nginx and Caddy, Unix sockets |
+| [Behind a reverse proxy](docs/reverse-proxy.md) | `--path-prefix`, `--allowed-hosts`, nginx and Caddy, Unix sockets |
 | [Keyboard shortcuts](docs/keyboard-shortcuts.md) | Browser, search, viewers and editor |
 | [Request log](docs/logging.md) | Formats, templates, JSON, log files |
 | [Docker](docs/docker.md) and [systemd](docs/systemd.md) | Running serv as a service |
@@ -269,8 +269,8 @@ The [full comparison](docs/comparison.md) has 24 rows. Need only a quick listing
 serv is built for your own machine and your local network. Keep these in mind before you share it more widely:
 
 - It listens on every interface by default, over IPv4 and IPv6, so anyone on your network can browse the folder. `-a 127.0.0.1` keeps it local. See [Ports and addresses](docs/configuration.md#ports-and-addresses).
-- It isn't hardened for the public internet. To expose it, put it [behind a reverse proxy](docs/reverse-proxy.md) with TLS and turn on logins.
-- Basic auth over plain HTTP sends the password in clear text, and a password given as a flag shows up in `ps`. See [Keeping passwords safe](docs/auth.md#keeping-passwords-safe).
+- It isn't hardened for the public internet. To expose it, put it [behind a reverse proxy](docs/reverse-proxy.md) with TLS, turn on logins and list its public hostname with [`--allowed-hosts`](docs/configuration.md#allowed-hosts).
+- Basic auth over plain HTTP sends the password in clear text, so serv warns at startup when logins are on and it listens beyond loopback without TLS. A password given as a flag shows up in `ps`. See [Keeping passwords safe](docs/auth.md#keeping-passwords-safe).
 - Every login has the same rights until you write [per-folder rules](docs/auth.md#permissions), and rules cover what happens through serv, not hard links or the rest of the disk.
 - Delete is permanent, with no trash or undo. See the write-mode [safety checks](docs/write-mode.md#safety-checks).
 
