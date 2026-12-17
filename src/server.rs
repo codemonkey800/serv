@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::pin::{Pin, pin};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use std::task::{Context as TaskContext, Poll, ready};
 use std::time::{Duration, Instant};
@@ -23,9 +23,9 @@ use axum_server::accept::{Accept, DefaultAcceptor};
 use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
 use hyper::body::{Body as HttpBody, Frame, SizeHint};
 use hyper::rt::{Sleep, Timer};
+use hyper::server::conn::{http1, http2};
 use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
-    server::conn::auto::Builder,
     service::TowerToHyperService,
 };
 use socket2::SockRef;
@@ -38,6 +38,11 @@ use tokio_util::sync::{CancellationToken, PollSemaphore};
 
 use crate::bind::BindAddr;
 use crate::config::{AUTO_PORT_END, AUTO_PORT_START, Config};
+
+mod h2_headers;
+mod protocol;
+use h2_headers::HeaderBlockIo;
+use protocol::{Protocol, Replay};
 
 /// Why [`bind`] or [`bind_first_free`] failed.
 #[derive(Debug, thiserror::Error)]
@@ -205,7 +210,7 @@ pub async fn bind_first_free(
     })
 }
 
-/// Maximum time to establish TLS or receive the first request's headers.
+/// Maximum time to establish TLS, and to receive each request's headers.
 const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum time to keep a persistent connection open between requests.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -359,6 +364,21 @@ pub(crate) async fn serve_limited<L, A>(
         + 'static,
     <A::Service as tower::Service<Request<hyper::body::Incoming>>>::Future: Send,
 {
+    // The lease itself is created by `LeaseService` when Hyper calls the service; this layer
+    // only attaches it to the request and response bodies.
+    let app = app.layer(middleware::from_fn(
+        |mut req: Request, next: middleware::Next| async move {
+            let Some(in_flight) = req.extensions_mut().remove::<Arc<InFlight>>() else {
+                return next.run(req).await;
+            };
+            let body = std::mem::replace(req.body_mut(), Body::empty());
+            *req.body_mut() = in_flight.track(body);
+            let mut response = next.run(req).await;
+            let body = std::mem::replace(response.body_mut(), Body::empty());
+            *response.body_mut() = in_flight.track(body);
+            response
+        },
+    ));
     let mut slots = PollSemaphore::new(slots);
     let draining = CancellationToken::new();
     let mut connections = JoinSet::new();
@@ -387,20 +407,6 @@ pub(crate) async fn serve_limited<L, A>(
                 active: 0,
                 deadline: None,
             });
-            let app = app.layer(middleware::from_fn(
-                move |mut req: Request, next: middleware::Next| {
-                    let activity = activity.clone();
-                    async move {
-                        let in_flight = InFlight::new(activity, limits.idle_timeout);
-                        let body = std::mem::replace(req.body_mut(), Body::empty());
-                        *req.body_mut() = in_flight.track(body);
-                        let mut response = next.run(req).await;
-                        let body = std::mem::replace(response.body_mut(), Body::empty());
-                        *response.body_mut() = in_flight.track(body);
-                        response
-                    }
-                },
-            ));
             let (io, service) = tokio::select! {
                 biased;
                 () = draining.cancelled() => return,
@@ -413,7 +419,7 @@ pub(crate) async fn serve_limited<L, A>(
                 }
             };
             // TLS gets its own handshake deadline. Start the HTTP deadline after it completes.
-            serve_http(io, service, limits, idle, draining).await;
+            serve_http(io, service, limits, activity, idle, draining).await;
         });
     }
     drop(listener);
@@ -422,10 +428,11 @@ pub(crate) async fn serve_limited<L, A>(
 }
 
 async fn serve_http<I, S>(
-    io: I,
+    mut io: I,
     service: S,
     limits: ConnLimits,
-    mut activity: watch::Receiver<Activity>,
+    activity_tx: watch::Sender<Activity>,
+    activity: watch::Receiver<Activity>,
     draining: CancellationToken,
 ) where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -438,60 +445,154 @@ async fn serve_http<I, S>(
         + 'static,
     S::Future: Send,
 {
-    let reads = Arc::new(AtomicUsize::new(0));
-    let io = HeaderIo {
-        inner: io,
-        reads: reads.clone(),
+    // The first request, including the protocol bytes, has `header_timeout` from now.
+    let first_request = time::Instant::now() + limits.header_timeout;
+    let sniffed = match time::timeout_at(first_request, protocol::sniff(&mut io, &draining)).await {
+        Ok(Ok(Some(sniffed))) => sniffed,
+        Ok(Ok(None)) | Ok(Err(_)) | Err(_) => return,
     };
-    let reading_headers = Arc::new(AtomicBool::new(false));
-    let mut builder = Builder::new(TokioExecutor::new());
-    builder
-        .http1()
-        .timer(HeaderTimer {
-            reads,
-            reading_headers: reading_headers.clone(),
-        })
-        .header_read_timeout(limits.header_timeout);
-    builder.http2().timer(TokioTimer::new());
-    let conn =
-        builder.serve_connection_with_upgrades(TokioIo::new(io), TowerToHyperService::new(service));
-    let mut conn = pin!(conn);
+    let service = LeaseService {
+        inner: TowerToHyperService::new(service),
+        activity: activity_tx,
+        idle_timeout: limits.idle_timeout,
+    };
 
-    let expire = async {
-        let first_request = time::Instant::now() + limits.header_timeout;
-        loop {
-            let state = *activity.borrow_and_update();
-            if state.active == 0 {
-                let deadline = state.deadline.unwrap_or(first_request);
+    let header_state = Arc::new(HeaderState::default());
+    // HTTP/1 never publishes a header-block deadline; its header sleep is tracked by
+    // `header_state`. HTTP/2 never arms that sleep and publishes its deadline here.
+    let (block_tx, block_rx) = watch::channel(None);
+    let expire = expire(
+        first_request,
+        limits.idle_timeout,
+        activity,
+        block_rx,
+        header_state.clone(),
+    );
+
+    match sniffed.protocol {
+        Protocol::Http1 => {
+            let io = HeaderIo {
+                inner: Replay::new(sniffed.prefix, io),
+                state: header_state.clone(),
+            };
+            let mut builder = http1::Builder::new();
+            builder
+                .timer(HeaderTimer {
+                    state: header_state,
+                })
+                .header_read_timeout(limits.header_timeout);
+            let conn = builder
+                .serve_connection(TokioIo::new(io), service)
+                .with_upgrades();
+            drive(conn, |conn| conn.graceful_shutdown(), &draining, expire).await;
+        }
+        Protocol::Http2 => {
+            // The scanner sits under the replay, so it starts exactly at the first frame after
+            // the preface.
+            let io = Replay::new(
+                sniffed.prefix,
+                HeaderBlockIo::new(io, limits.header_timeout, block_tx),
+            );
+            let mut builder = http2::Builder::new(TokioExecutor::new());
+            builder.timer(TokioTimer::new());
+            let conn = builder.serve_connection(TokioIo::new(io), service);
+            drive(conn, |conn| conn.graceful_shutdown(), &draining, expire).await;
+        }
+    }
+}
+
+/// The connection watchdog: resolves when the connection must be dropped.
+///
+/// - A published HTTP/2 header-block deadline is enforced in every state.
+/// - With no request in flight, the idle deadline (the first-request deadline until a request
+///   has finished) closes the connection, unless a header read is in progress: then the header
+///   deadline decides and the watchdog waits for the next change instead. The first-request
+///   deadline is a hard cap and is never deferred.
+/// - A header block that was open across reads and completes counts as activity, so a block
+///   that ends without a request for the service (trailers, a rejected stream) does not leave
+///   the connection looking idle with a stale deadline. A request itself takes its lease inside
+///   Hyper's `call` on the connection task, before the watchdog is polled again.
+async fn expire(
+    first_request: time::Instant,
+    idle_timeout: Duration,
+    mut activity: watch::Receiver<Activity>,
+    mut block: watch::Receiver<Option<time::Instant>>,
+    header_state: Arc<HeaderState>,
+) {
+    let mut block_open = false;
+    let mut block_ended = None;
+    loop {
+        let state = *activity.borrow_and_update();
+        let block_deadline = *block.borrow_and_update();
+        if block_open && block_deadline.is_none() {
+            block_ended = Some(time::Instant::now() + idle_timeout);
+        }
+        block_open = block_deadline.is_some();
+        let idle_deadline = (state.active == 0).then(|| match state.deadline {
+            Some(deadline) => deadline.max(block_ended.unwrap_or(deadline)),
+            None => first_request,
+        });
+        tokio::select! {
+            biased;
+            () = sleep_until_opt(block_deadline) => return,
+            changed = activity.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+            () = changed_or_never(&mut block) => {}
+            () = sleep_until_opt(idle_deadline) => {
+                if state.deadline.is_none() {
+                    return;
+                }
+                if !header_state.reading_headers() && block_deadline.is_none() {
+                    return;
+                }
+                // A header read is in progress: its own deadline decides. An HTTP/2 block
+                // deadline must stay armed here, or a stalled block would never expire.
                 tokio::select! {
-                    biased;
+                    () = sleep_until_opt(block_deadline) => return,
                     changed = activity.changed() => {
                         if changed.is_err() {
                             return;
                         }
                     }
-                    () = time::sleep_until(deadline) => {
-                        if state.deadline.is_none() {
-                            return;
-                        }
-                        // HTTP/1 headers that have started get their own deadline.
-                        if !reading_headers.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        if activity.changed().await.is_err() {
-                            return;
-                        }
-                    }
+                    () = changed_or_never(&mut block) => {}
                 }
-            } else if activity.changed().await.is_err() {
-                return;
             }
         }
-    };
+    }
+}
+
+async fn sleep_until_opt(deadline: Option<time::Instant>) {
+    match deadline {
+        Some(deadline) => time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Resolves when the value changes. A closed channel never resolves, so it cannot spin.
+async fn changed_or_never<T>(rx: &mut watch::Receiver<T>) {
+    if rx.changed().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Runs a connection until it ends, `expire` resolves (the connection is then dropped) or
+/// the server drains (`shutdown` asks it to finish its requests first).
+async fn drive<C>(
+    conn: C,
+    shutdown: impl FnOnce(Pin<&mut C>),
+    draining: &CancellationToken,
+    expire: impl Future<Output = ()>,
+) where
+    C: Future<Output = hyper::Result<()>>,
+{
+    let mut conn = pin!(conn);
     let result = tokio::select! {
         biased;
         () = draining.cancelled() => {
-            conn.as_mut().graceful_shutdown();
+            shutdown(conn.as_mut());
             conn.await
         }
         result = conn.as_mut() => result,
@@ -499,6 +600,35 @@ async fn serve_http<I, S>(
     };
     if let Err(err) = result {
         tracing::trace!("failed to serve connection: {err:#}");
+    }
+}
+
+/// Takes the in-flight lease inside Hyper's `Service::call`. Hyper makes that call on the
+/// connection task as soon as a request is ready, for HTTP/1 and HTTP/2 alike, and only then
+/// hands the returned future to a spawned stream task. A lease taken later, when the handler
+/// is first polled (which is what a tower-to-Hyper adapter does), would leave a gap in which
+/// the connection looks idle, with its idle deadline possibly already passed. The lease rides
+/// in the request extensions to the per-connection middleware, which attaches it to the
+/// bodies; a request dropped before it is polled drops the lease with it.
+#[derive(Clone)]
+struct LeaseService<S> {
+    inner: S,
+    activity: watch::Sender<Activity>,
+    idle_timeout: Duration,
+}
+
+impl<S, B> hyper::service::Service<Request<B>> for LeaseService<S>
+where
+    S: hyper::service::Service<Request<B>>,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = S::Future;
+
+    fn call(&self, mut req: Request<B>) -> Self::Future {
+        let in_flight = InFlight::new(self.activity.clone(), self.idle_timeout);
+        req.extensions_mut().insert(in_flight);
+        self.inner.call(req)
     }
 }
 
@@ -570,11 +700,38 @@ impl HttpBody for TrackedBody {
     }
 }
 
-/// Hyper creates its HTTP/1 timer before attempting the first read of a request. Keep that
-/// timer asleep until bytes arrive so a quiet keep-alive can use the separate idle deadline.
+/// Connection state shared by [`HeaderIo`], [`HeaderTimer`] and the idle watchdog.
+#[derive(Default)]
+struct HeaderState {
+    /// Number of socket reads that delivered bytes.
+    reads: AtomicUsize,
+    /// Whether the most recent socket read delivered bytes. Cleared by a pending read, EOF or
+    /// an error.
+    unread: AtomicBool,
+    /// Id of the header sleep that is counting down, or 0 for none.
+    armed: AtomicU64,
+    /// Source of sleep ids. Ids start at 1.
+    next_id: AtomicU64,
+}
+
+impl HeaderState {
+    fn reading_headers(&self) -> bool {
+        self.armed.load(Ordering::Relaxed) != 0
+    }
+}
+
+/// Hyper creates its HTTP/1 timer before attempting the first read of a request's head. Keep
+/// that timer asleep until bytes arrive so a quiet keep-alive can use the separate idle
+/// deadline. When the connection already holds unparsed bytes for the request, no further read
+/// will happen, so the timer starts counting at once.
+///
+/// This relies on how Hyper 1.x reads: outside of parsing a head it reads the socket only
+/// when its buffer is empty, and it does one such read when a connection goes idle. So "the
+/// last read delivered bytes" at the moment Hyper creates the timer means Hyper is holding the
+/// next request's bytes. Re-check this on Hyper upgrades; the pipelining and keep-alive tests
+/// in `tests/timeouts.rs` fail if it stops holding.
 struct HeaderTimer {
-    reads: Arc<AtomicUsize>,
-    reading_headers: Arc<AtomicBool>,
+    state: Arc<HeaderState>,
 }
 
 impl Timer for HeaderTimer {
@@ -583,13 +740,19 @@ impl Timer for HeaderTimer {
     }
 
     fn sleep_until(&self, deadline: Instant) -> Pin<Box<dyn Sleep>> {
-        Box::pin(HeaderSleep {
-            reads: self.reads.clone(),
-            reading_headers: self.reading_headers.clone(),
-            initial_reads: self.reads.load(Ordering::Relaxed),
-            duration: deadline.saturating_duration_since(self.now()),
+        let duration = deadline.saturating_duration_since(self.now());
+        let id = self.state.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut sleep = HeaderSleep {
+            state: self.state.clone(),
+            id,
+            initial_reads: self.state.reads.load(Ordering::Relaxed),
+            duration,
             sleep: None,
-        })
+        };
+        if self.state.unread.load(Ordering::Relaxed) {
+            sleep.arm();
+        }
+        Box::pin(sleep)
     }
 
     fn now(&self) -> Instant {
@@ -598,11 +761,18 @@ impl Timer for HeaderTimer {
 }
 
 struct HeaderSleep {
-    reads: Arc<AtomicUsize>,
-    reading_headers: Arc<AtomicBool>,
+    state: Arc<HeaderState>,
+    id: u64,
     initial_reads: usize,
     duration: Duration,
     sleep: Option<Pin<Box<time::Sleep>>>,
+}
+
+impl HeaderSleep {
+    fn arm(&mut self) {
+        self.state.armed.store(self.id, Ordering::Relaxed);
+        self.sleep = Some(Box::pin(time::sleep(self.duration)));
+    }
 }
 
 impl Future for HeaderSleep {
@@ -610,16 +780,13 @@ impl Future for HeaderSleep {
 
     fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<()> {
         let this = self.get_mut();
-        if this.initial_reads == this.reads.load(Ordering::Relaxed) {
-            return Poll::Pending;
+        if this.sleep.is_none() {
+            if this.initial_reads == this.state.reads.load(Ordering::Relaxed) {
+                return Poll::Pending;
+            }
+            this.arm();
         }
-        this.sleep
-            .get_or_insert_with(|| {
-                this.reading_headers.store(true, Ordering::Relaxed);
-                Box::pin(time::sleep(this.duration))
-            })
-            .as_mut()
-            .poll(cx)
+        this.sleep.as_mut().expect("armed above").as_mut().poll(cx)
     }
 }
 
@@ -627,15 +794,20 @@ impl Sleep for HeaderSleep {}
 
 impl Drop for HeaderSleep {
     fn drop(&mut self) {
+        // Hyper builds a request's new timer before it drops the old one, so only clear the
+        // marker if it is still ours.
         if self.sleep.is_some() {
-            self.reading_headers.store(false, Ordering::Relaxed);
+            let _ =
+                self.state
+                    .armed
+                    .compare_exchange(self.id, 0, Ordering::Relaxed, Ordering::Relaxed);
         }
     }
 }
 
 struct HeaderIo<I> {
     inner: I,
-    reads: Arc<AtomicUsize>,
+    state: Arc<HeaderState>,
 }
 
 impl<I: AsyncRead + Unpin> AsyncRead for HeaderIo<I> {
@@ -646,8 +818,11 @@ impl<I: AsyncRead + Unpin> AsyncRead for HeaderIo<I> {
     ) -> Poll<io::Result<()>> {
         let before = buf.filled().len();
         let result = Pin::new(&mut self.inner).poll_read(cx, buf);
-        if buf.filled().len() > before {
-            self.reads.fetch_add(1, Ordering::Relaxed);
+        if matches!(result, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.state.reads.fetch_add(1, Ordering::Relaxed);
+            self.state.unread.store(true, Ordering::Relaxed);
+        } else {
+            self.state.unread.store(false, Ordering::Relaxed);
         }
         result
     }
@@ -800,5 +975,31 @@ mod tests {
 
         let err = bind_all(&[V4_ALL, V6_ALL], port, true).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+    }
+
+    #[tokio::test]
+    async fn lease_is_taken_when_the_service_is_called_not_when_the_future_is_polled() {
+        use hyper::service::service_fn;
+
+        let (tx, rx) = watch::channel(Activity {
+            active: 0,
+            deadline: None,
+        });
+        let lease = LeaseService {
+            inner: service_fn(|req: Request<http_body_util::Empty<Bytes>>| async move {
+                let _req = req;
+                Ok::<_, std::convert::Infallible>(hyper::Response::new(String::new()))
+            }),
+            activity: tx,
+            idle_timeout: Duration::from_secs(60),
+        };
+        let future =
+            hyper::service::Service::call(&lease, Request::new(http_body_util::Empty::new()));
+        assert_eq!(rx.borrow().active, 1, "lease taken by `call` itself");
+        // A future dropped without ever being polled releases the lease and starts the idle clock.
+        drop(future);
+        let state = *rx.borrow();
+        assert_eq!(state.active, 0);
+        assert!(state.deadline.is_some());
     }
 }

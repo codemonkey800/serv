@@ -64,9 +64,29 @@ The heavier features keep work off the request path:
 
 Plain TCP, TLS and Unix listeners share a cap of 4,096 accepted connections, including connections still negotiating TLS. At capacity, serv pauses accepting so pending connections wait in the operating system's listener backlog.
 
-A TLS handshake and the first HTTP request's headers each have a 30-second deadline. Later HTTP/1 requests have 30 seconds once a socket read starts delivering their headers. A persistent connection can wait 60 seconds between requests. The idle clock starts after the handler and its streaming bodies finish, or after the last active stream finishes for HTTP/2. Active uploads, downloads and live-reload streams can run across these deadlines.
+A TLS handshake has a 30-second deadline, and so do the headers of every HTTP request, on HTTP/1 and HTTP/2. The headers' clock starts at a different point in each case:
 
-HTTP/2 uses the first-request and idle deadlines at the connection level. Hyper's HTTP/1 header timer observes new socket reads, so partial pipelined headers already buffered by Hyper are bounded by the connection idle timeout until another read delivers header bytes.
+| Case | Clock starts | Clock stops |
+|---|---|---|
+| First request on a connection (both protocols) | when the connection is accepted (after TLS) | when the request reaches the router |
+| HTTP/1, next request already buffered (pipelining) | when the previous exchange finishes | head parsed |
+| HTTP/1, next request not yet arrived | when a socket read delivers its first bytes | head parsed |
+| HTTP/2, every header block (request headers and trailers) | when serv reads the first byte of the HEADERS frame | when serv has read the last byte of the frame that carries `END_HEADERS`; CONTINUATION frames do not move the clock |
+
+The first-request deadline is a hard cap from the start of the connection, and it includes the HTTP/2 preface. On expiry the connection is closed and nothing is written, with no 408 on HTTP/1 and no GOAWAY on HTTP/2. On HTTP/2 that ends every stream on the connection, since a half-sent header block blocks all other inbound frames.
+
+serv picks the protocol itself: HTTP/2 is chosen when the first 24 bytes of the connection are the HTTP/2 preface (a preface split across TCP segments is waited for), and anything else is HTTP/1. Leading blank lines before the preface are not accepted. Hyper's HTTP/1 and HTTP/2 connection builders are used directly.
+
+A persistent connection can wait 60 seconds between requests. The idle clock starts after the handler and its streaming bodies finish, or after the last active stream finishes for HTTP/2. A request is counted as active from the moment Hyper calls the service on the connection task, before its handler is first polled, so a request that arrives just as the idle deadline passes is not dropped. On HTTP/2 the idle clock also restarts when a header block that spanned several reads completes. An idle deadline that passes while a header read is in progress does not close the connection; the header deadline decides. Active uploads, downloads and live-reload streams can run across these deadlines.
+
+The header deadline has limits:
+
+- **HTTP/1 pipelining behind a running exchange.** Hyper does not read the next request until the current exchange ends, so a partial head sent behind a long download or upload is not on the clock until that exchange finishes. It then gets the full 30 seconds.
+- **HTTP/1 detection of buffered requests** relies on how Hyper reads (only when its buffer is empty, outside head parsing), not on a documented API. Tests pin it, and it needs a re-check when Hyper is upgraded.
+- **The clock counts from when serv reads the bytes**, not from when the kernel receives them.
+- **Only header blocks are covered.** A stall inside an HTTP/2 DATA, PING or SETTINGS payload, or inside an HTTP/1 body, is governed by the body idle (60 seconds) and idle timeouts.
+- **A client that stops draining its responses.** While serv cannot write to an HTTP/2 connection, h2 stops reading from it, so a header block that straddles a read boundary keeps its clock running without serv being able to read the rest. A client that stopped reading a large download and then sent a split header block can lose the connection after 30 seconds.
+- **A client that stalls inside the 9-byte HTTP/2 frame header** counts as a header block starting, and is closed after 30 seconds.
 
 ## Project layout
 
