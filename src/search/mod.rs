@@ -587,6 +587,7 @@ pub fn dir_size(
     };
     let walk = walkdir::WalkDir::new(dir)
         .follow_links(false)
+        .max_open(crate::WALK_MAX_OPEN)
         .into_iter()
         .filter_entry(|e| {
             if e.depth() == 0 {

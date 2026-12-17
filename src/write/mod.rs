@@ -525,7 +525,8 @@ fn check_delete_tree(path: &Path, names: &NameFilter) -> WriteResult<()> {
         .follow_links(false)
         .follow_root_links(false)
         .min_depth(1)
-        .max_depth(MAX_DELETE_DEPTH + 1);
+        .max_depth(MAX_DELETE_DEPTH + 1)
+        .max_open(crate::WALK_MAX_OPEN);
     for (index, entry) in entries.into_iter().enumerate() {
         let entry = entry.map_err(io::Error::from)?;
         check_delete_limits(index, entry.depth())?;

@@ -71,7 +71,7 @@ tower = "0.5.3"
 tower-http = { version = "0.7.1", features = ["fs", "compression-gzip", "compression-br", "cors", "trace", "set-header", "limit"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-walkdir = "2.5.1"
+walkdir = "3.1.1"
 which = "8.0.6"
 xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
