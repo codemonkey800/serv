@@ -794,7 +794,7 @@ impl Users {
             .map(|user| {
                 let password = Password::parse(&user.password)?;
                 let argon2_profile = if let Some(hash) = password.argon2id() {
-                    let phc = argon2::password_hash::PasswordHash::new(hash)
+                    let phc = argon2::PasswordHash::new(hash)
                         .expect("stored Argon2id hash was validated");
                     let params = argon2::Params::try_from(&phc)
                         .expect("stored Argon2id parameters were validated");
@@ -950,7 +950,7 @@ impl fmt::Debug for Users {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use argon2::password_hash::{PasswordHasher, SaltString};
+    use argon2::PasswordHasher;
 
     fn users_with_argon2_memory(memory_kib: u32) -> Result<Users, UserError> {
         Users::new(vec![User {
@@ -1047,10 +1047,9 @@ mod tests {
     #[test]
     fn failed_sign_ins_verify_all_argon2_cost_profiles() {
         let hash = |passes, password: &[u8]| {
-            let salt = SaltString::encode_b64(b"test salt").unwrap();
             let params = argon2::Params::new(32, passes, 1, None).unwrap();
             argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
-                .hash_password(password, &salt)
+                .hash_password_with_salt(password, b"test salt")
                 .unwrap()
                 .to_string()
         };

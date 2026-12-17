@@ -610,10 +610,9 @@ fn crlf_line_endings_still_work() {
 
 #[tokio::test]
 async fn argon2id_user_signs_in() {
-    use argon2::password_hash::{PasswordHasher, SaltString};
-    let salt = SaltString::encode_b64(b"known-test-salt!").unwrap();
+    use argon2::PasswordHasher;
     let hash = argon2::Argon2::default()
-        .hash_password(b"a-pw", &salt)
+        .hash_password_with_salt(b"a-pw", b"known-test-salt!")
         .unwrap();
     let (_dir, file) = users_file(&format!("alice:{hash}\n"));
     let server = common::spawn(|c| c.auth_file = Some(AuthFile::load(&file).unwrap())).await;
