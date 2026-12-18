@@ -27,6 +27,6 @@ The README shows the rows where serv, miniserve and dufs differ most. This is th
 | Edit text files in the browser | ✅ With a conflict check | — | ✅ | — |
 | Custom response headers | ✅ | ✅ | CORS only | — |
 | Request log format | Presets, JSON or a template, to a file | On or off | Template or JSON, to a file | Fixed |
-| Hashed passwords | SHA-256 or SHA-512 | SHA-256 or SHA-512 | SHA-512 crypt | — |
+| Hashed passwords | Argon2id, or SHA-256 or SHA-512 | SHA-256 or SHA-512 | SHA-512 crypt | — |
 
 Need only a quick listing with nothing to install? `python -m http.server` is already on most machines. Comparison checked against miniserve 0.35.0, dufs 0.47.0 and Python 3.15, in December 2026.

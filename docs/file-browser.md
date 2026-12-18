@@ -9,7 +9,7 @@ Folders open in a browser with list and grid views. This page covers the listing
 - **Views.** List and grid. Grid view shows thumbnails for images, and for videos when `ffmpeg` is on your `PATH`. `--no-thumbs` turns thumbnails off, and `--cache-dir` sets where they are cached.
 - **Sort and filter.** Sort by name, size, date or kind, filter by kind, and show hidden files.
 - **Folder downloads.** Download any folder as a zip, a tar or a gzipped tar. The same menu copies a ready-to-run `curl` or `wget` command for the folder, written for POSIX shells (sh, bash, zsh and fish), with a `USER` placeholder when logins are on, so the password is asked for and never lands in your shell history. See [The `wget` command](#the-wget-command).
-- **Big folders.** Rows are virtualized, so folders with tens of thousands of entries scroll smoothly. A folder with more than 100,000 entries isn't listed: the browser shows the server's error instead (`the folder has more than 100000 entries`). Its files are still served by URL.
+- **Big folders.** Rows are virtualized, so folders with tens of thousands of entries scroll smoothly. A folder with more than 100,000 entries isn't listed: the browser shows the server's error instead (`the folder has more than 100000 entries`). It can't be downloaded as a zip or tar either, and a folder download stops partway if a folder inside it is that big. Its files are still served by URL.
 - **Symlinks.** A symlink shows a link icon, and the list and grid also show where it points, as a path relative to the served folder. Paths outside the served folder are never shown.
 
 ## README panel
