@@ -4,11 +4,11 @@
 //! ([`item_name`]). Inside it the entry sits at its real root-relative path, so restoring it is
 //! a copy back into the root. Every step acts through [`Folder`] handles, and the move is one
 //! rename that never replaces anything. It never falls back to a copy or a permanent delete.
-//! A folder that holds another device, such as a mount, is not moved.
+//! A folder that is or holds a folder on another device, such as a mount, is not moved.
 //!
 //! [`run_purger`] removes item folders for good once the time in their name is `--trash-expiry`
-//! old. It removes nothing else from the trash, and nothing on another device than the trash
-//! folder's.
+//! old. It removes nothing else from the trash, and empties no folder on another device than the
+//! trash folder's.
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -154,7 +154,8 @@ pub(super) fn discard(ctx: &Ctx, src: &Existing, recursive: bool) -> WriteResult
 
 /// Refuses a folder that can't be moved to a trash on `device`. The rename alone would take
 /// along whatever is mounted further down, and the purge would delete the files there. A file
-/// needs no check: the rename itself refuses one on another filesystem.
+/// needs no check: the rename itself refuses one on another filesystem, and one that is a mount
+/// point can't be unlinked.
 fn check_folder(ctx: &Ctx, src: &Existing, recursive: bool, device: u64) -> WriteResult<()> {
     if src.lmeta.dev() != device {
         return Err(WriteError::Conflict(TRASH_OTHER_FS));
@@ -569,10 +570,14 @@ mod tests {
         fs::create_dir_all(root.join("tree/sub")).unwrap();
         fs::write(root.join("tree/sub/file"), b"data").unwrap();
         fs::create_dir(root.join("empty")).unwrap();
+        fs::create_dir(root.join("flat")).unwrap();
+        fs::write(root.join("flat/file"), b"data").unwrap();
+        symlink("file", root.join("flat/link")).unwrap();
         let ctx = ctx_for(&root);
         let here = fs::metadata(&root).unwrap().dev();
         let tree = locate(&ctx, Op::Delete, "/tree").unwrap();
         let empty = locate(&ctx, Op::Delete, "/empty").unwrap();
+        let flat = locate(&ctx, Op::Delete, "/flat").unwrap();
 
         check_folder(&ctx, &tree, true, here).unwrap();
         check_folder(&ctx, &empty, false, here).unwrap();
@@ -582,7 +587,9 @@ mod tests {
             let result = check_folder(&ctx, src, recursive, here + 1);
             assert!(is_conflict(&result, TRASH_OTHER_FS), "{result:?}");
         }
-        // Something below it is, as with a mount further down.
+        // Files aren't compared: on an overlayfs one can report another device than its folder.
+        check_delete_tree(&flat.path, &ctx.names, Some(here + 1)).unwrap();
+        // A folder below it is, as with a mount further down.
         check_delete_tree(&tree.path, &ctx.names, Some(here)).unwrap();
         let result = check_delete_tree(&tree.path, &ctx.names, Some(here + 1));
         assert!(is_conflict(&result, TRASH_HOLDS_OTHER_FS), "{result:?}");

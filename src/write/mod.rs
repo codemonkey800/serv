@@ -537,7 +537,7 @@ const DELETE_TREE_CONFLICT: &str = "the folder holds entries that can't be delet
 struct Limits {
     entries: usize,
     depth: usize,
-    /// `Some` refuses anything on another device. A delete on request doesn't care.
+    /// `Some` refuses folders on another device. A delete on request doesn't care.
     device: Option<u64>,
 }
 
@@ -570,7 +570,7 @@ fn check_delete_name(name: &OsStr, names: &NameFilter) -> WriteResult<()> {
 }
 
 /// Refuses, before anything is touched, a tree a recursive delete can't take as a whole. With
-/// a `device`, that includes one holding an entry on another device, such as a mount.
+/// a `device`, that includes one holding a folder on another device, such as a mount.
 #[cfg(unix)]
 fn check_delete_tree(path: &Path, names: &NameFilter, device: Option<u64>) -> WriteResult<()> {
     use walkdir::os::unix::MetadataExt;
@@ -585,7 +585,10 @@ fn check_delete_tree(path: &Path, names: &NameFilter, device: Option<u64>) -> Wr
         let entry = entry.map_err(io::Error::from)?;
         check_delete_limits(Limits::DELETE, index, entry.depth())?;
         check_delete_name(entry.file_name(), names)?;
+        // Folders only: on an overlayfs with layers on different filesystems a file can report
+        // another device than its folder.
         if let Some(device) = device
+            && entry.file_type().is_dir()
             && entry.metadata().map_err(io::Error::from)?.dev() != device
         {
             return Err(WriteError::Conflict(trash::TRASH_HOLDS_OTHER_FS));

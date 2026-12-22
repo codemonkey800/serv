@@ -21,8 +21,8 @@ pub(super) fn remove_tree_below(root: &Path, rel: &Path) -> WriteResult<()> {
 /// recursive delete accepts below it. There is no limit on entries, so no item is too big to
 /// ever go.
 ///
-/// Nothing on another device than `device`, the trash folder's, is entered or removed. The item
-/// is walked once before anything goes, so one holding a mount is left as it is.
+/// No folder on another device than `device`, the trash folder's, is emptied or removed. The
+/// item is walked once before anything goes, so one holding a mounted folder is left as it is.
 pub(super) fn remove_trash_item(root: &Path, rel: &Path, device: u64) -> WriteResult<()> {
     let limits = Limits {
         entries: usize::MAX,
@@ -35,15 +35,17 @@ pub(super) fn remove_trash_item(root: &Path, rel: &Path, device: u64) -> WriteRe
     remove_below(root, rel, limits)
 }
 
-/// Refuses an entry the walk must not leave its device for.
-fn check_same_device(limits: Limits, found: &Stat) -> WriteResult<()> {
-    if limits.device.is_some_and(|device| found.dev() != device) {
+/// Refuses a folder the walk must not leave its device for. Folders only: on an overlayfs with
+/// layers on different filesystems a file can report another device than its folder. A file
+/// that is itself a mount point is still safe, because it can't be unlinked (`EBUSY`).
+fn check_same_device(limits: Limits, folder: &Stat) -> WriteResult<()> {
+    if limits.device.is_some_and(|device| folder.dev() != device) {
         return Err(WriteError::Conflict(OTHER_DEVICE));
     }
     Ok(())
 }
 
-/// The walk of [`remove_folder`] with nothing removed: is every entry on the device of `limits`?
+/// The walk of [`remove_folder`] with nothing removed: is every folder on the device of `limits`?
 fn check_device(
     folder: Folder,
     limits: Limits,
@@ -61,9 +63,7 @@ fn check_device(
         }
         check_delete_limits(limits, *entries, depth + 1)?;
         *entries += 1;
-        let found = folder.lstat(entry)?;
-        check_same_device(limits, &found)?;
-        if found.is_dir() {
+        if folder.lstat(entry)?.is_dir() {
             check_device(folder.open_listing(entry)?, limits, depth + 1, entries)?;
         }
     }
@@ -146,9 +146,7 @@ fn remove_folder(
             check_delete_name(entry, names)?;
         }
 
-        let found = folder.lstat(entry)?;
-        check_same_device(limits, &found)?;
-        if found.is_dir() {
+        if folder.lstat(entry)?.is_dir() {
             let child = folder.open_listing(entry)?;
             let child_identity = child.fstat()?;
             remove_folder(
