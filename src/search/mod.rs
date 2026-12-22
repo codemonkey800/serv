@@ -4,6 +4,8 @@
 //! background when a query arrives after it went stale. Queries score every entry with
 //! `nucleo-matcher` on a blocking thread and keep the best `limit` with a bounded heap.
 
+pub mod filter;
+
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::num::NonZeroUsize;
