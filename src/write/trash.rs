@@ -4,18 +4,25 @@
 //! ([`item_name`]). Inside it the entry sits at its real root-relative path, so restoring it is
 //! a copy back into the root. Every step acts through [`Folder`] handles, and the move is one
 //! rename that never replaces anything. It never falls back to a copy or a permanent delete.
+//!
+//! [`run_purger`] removes item folders for good once the time in their name is `--trash-expiry`
+//! old. It removes nothing else from the trash.
 
 use std::ffi::OsStr;
 use std::io;
-use std::path::Path;
-use std::time::SystemTime;
+use std::path::{Path, PathBuf};
+use std::sync::PoisonError;
+use std::time::{Duration, SystemTime};
 
 use time::macros::format_description;
 use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time};
+use tracing::debug;
 
 use super::folder::{Directory, Folder, PATH_CHANGED};
+use super::partial::sweep_interval;
 use super::{
-    Ctx, DELETE_TREE_CONFLICT, Existing, NOT_EMPTY, WriteError, WriteResult, check_delete_tree,
+    Ctx, DELETE_TREE_CONFLICT, Existing, MOVE_GATE, NOT_EMPTY, WriteError, WriteResult,
+    check_delete_tree, remove,
 };
 use crate::names::TRASH_DIR;
 use crate::safe_path::PathError;
@@ -44,7 +51,6 @@ fn item_name(now: SystemTime, random: u64) -> String {
 }
 
 /// When the item folder `name` was made, or `None` if serv didn't write that name.
-#[cfg_attr(not(test), expect(dead_code, reason = "only the purge reads it"))]
 fn item_time(name: &str) -> Option<SystemTime> {
     let bytes = name.as_bytes();
     if bytes.len() != 33 || bytes[8] != b'T' || &bytes[15..17] != b"Z-" {
@@ -221,13 +227,80 @@ fn remove_empty_item(root: &Path, trash: &Folder, made: &Path) {
     }
 }
 
+/// Removes the items of the trash of `root`, the canonical served folder, that are at least
+/// `expiry` old at `now`, and returns how many went. Only a real folder with a name serv writes
+/// is an item: everything else in the trash is left alone, as is an item from the future. An
+/// item that can't be removed is tried again on the next call.
+pub(crate) fn purge(root: &Path, now: SystemTime, expiry: Duration) -> usize {
+    let expired = |name: &str| {
+        item_time(name)
+            .and_then(|made| now.duration_since(made).ok())
+            .is_some_and(|age| age >= expiry)
+    };
+    let (trash, names) = match list(root, expired) {
+        Ok(listed) => listed,
+        Err(WriteError::Path(PathError::NotFound)) => return 0,
+        Err(e) => {
+            debug!("cannot read the trash folder: {e:?}");
+            return 0;
+        }
+    };
+    let mut removed = 0;
+    for name in names {
+        let _mutation = MOVE_GATE.read().unwrap_or_else(PoisonError::into_inner);
+        let is_folder = trash
+            .folder()
+            .lstat(OsStr::new(&name))
+            .is_ok_and(|found| found.is_dir());
+        if !is_folder {
+            continue;
+        }
+        match remove::remove_trash_item(root, &Path::new(TRASH_DIR).join(&name)) {
+            Ok(()) => {
+                debug!(item = %name, "removed an expired trash item");
+                removed += 1;
+            }
+            Err(e) => debug!(item = %name, "cannot remove an expired trash item: {e:?}"),
+        }
+    }
+    removed
+}
+
+/// The trash of `root`, open for reading, and the names in it that `wanted` picks. A link or a
+/// non-folder at the trash's name is an error.
+fn list(root: &Path, wanted: impl Fn(&str) -> bool) -> WriteResult<(Directory, Vec<String>)> {
+    let listing = Folder::open(root, root)?.open_listing(OsStr::new(TRASH_DIR))?;
+    let mut trash = Directory::new(listing)?;
+    let mut names = Vec::new();
+    while let Some(entry) = trash.next_name()? {
+        if let Some(name) = entry.to_str().filter(|name| wanted(name)) {
+            names.push(name.to_owned());
+        }
+    }
+    Ok((trash, names))
+}
+
+/// Purges the trash of `root` at once, then every [`sweep_interval`] of `expiry`.
+pub(crate) async fn run_purger(root: PathBuf, expiry: Duration) {
+    let mut tick = tokio::time::interval(sweep_interval(expiry));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        // The first tick is immediate.
+        tick.tick().await;
+        let root = root.clone();
+        let purged = tokio::task::spawn_blocking(move || purge(&root, SystemTime::now(), expiry));
+        if let Err(e) = purged.await {
+            debug!("trash purge failed: {e}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
-    use std::path::PathBuf;
     use std::sync::Arc;
-    use std::time::{Duration, UNIX_EPOCH};
+    use std::time::UNIX_EPOCH;
 
     use super::super::{BEFORE_OPEN, locate};
     use super::*;
@@ -461,5 +534,114 @@ mod tests {
         fs::write(at("flat/moved"), b"data").unwrap();
         remove_empty_item(&root, &trash, &Path::new("flat").join(""));
         assert_eq!(fs::read(at("flat/moved")).unwrap(), b"data");
+    }
+
+    const DAY: Duration = Duration::from_secs(24 * 3600);
+
+    /// The time the purge tests run at.
+    fn purge_time() -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(1_798_366_530)
+    }
+
+    /// The name of an item deleted `age` before [`purge_time`].
+    fn aged(age: Duration, random: u64) -> String {
+        item_name(purge_time() - age, random)
+    }
+
+    #[test]
+    fn purge_removes_only_expired_items() {
+        let (_dir, root) = fixture();
+        let trash = root.join(TRASH_DIR);
+        let expired = aged(2 * DAY, 1);
+        let on_the_dot = aged(DAY, 2);
+        let fresh = aged(DAY - Duration::from_secs(1), 3);
+        let future = item_name(purge_time() + 2 * DAY, 4);
+        for name in [&expired, &on_the_dot, &fresh, &future] {
+            fs::create_dir_all(trash.join(name).join("docs")).unwrap();
+            fs::write(trash.join(name).join("docs/a.txt"), b"data").unwrap();
+        }
+
+        assert_eq!(purge(&root, purge_time(), DAY), 2);
+
+        assert!(!trash.join(&expired).exists());
+        assert!(!trash.join(&on_the_dot).exists());
+        assert!(trash.join(&fresh).join("docs/a.txt").is_file());
+        assert!(trash.join(&future).join("docs/a.txt").is_file());
+    }
+
+    #[test]
+    fn purge_leaves_what_serv_did_not_make() {
+        let (_dir, root) = fixture();
+        let (_out, outside) = fixture();
+        fs::write(outside.join("keep.txt"), b"outside").unwrap();
+        let trash = root.join(TRASH_DIR);
+        fs::create_dir(&trash).unwrap();
+        let file = aged(2 * DAY, 1);
+        fs::write(trash.join(&file), b"mine").unwrap();
+        let link = aged(2 * DAY, 2);
+        symlink(&outside, trash.join(&link)).unwrap();
+        fs::write(trash.join("notes.txt"), b"mine").unwrap();
+        let upper = aged(2 * DAY, 0xabc).replace("abc", "ABC");
+        for folder in ["keep", upper.as_str()] {
+            fs::create_dir(trash.join(folder)).unwrap();
+        }
+
+        assert_eq!(purge(&root, purge_time(), DAY), 0);
+
+        assert_eq!(entries(&trash), 5);
+        assert_eq!(fs::read(trash.join(&file)).unwrap(), b"mine");
+        assert!(
+            fs::symlink_metadata(trash.join(&link))
+                .unwrap()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"outside");
+    }
+
+    #[test]
+    fn purge_removes_a_link_in_an_item_and_not_its_target() {
+        let (_dir, root) = fixture();
+        let (_out, outside) = fixture();
+        fs::write(outside.join("keep.txt"), b"outside").unwrap();
+        let item = root.join(TRASH_DIR).join(aged(2 * DAY, 1));
+        fs::create_dir_all(item.join("docs")).unwrap();
+        symlink(&outside, item.join("docs/link")).unwrap();
+
+        assert_eq!(purge(&root, purge_time(), DAY), 1);
+
+        assert!(!item.exists());
+        assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"outside");
+    }
+
+    #[test]
+    fn purge_follows_nothing_at_the_trash_name() {
+        let (_dir, root) = fixture();
+        let (_out, outside) = fixture();
+        assert_eq!(purge(&root, purge_time(), DAY), 0);
+
+        let item = outside.join(aged(2 * DAY, 1));
+        fs::create_dir(&item).unwrap();
+        fs::write(item.join("keep.txt"), b"outside").unwrap();
+        symlink(&outside, root.join(TRASH_DIR)).unwrap();
+
+        assert_eq!(purge(&root, purge_time(), DAY), 0);
+
+        assert_eq!(fs::read(item.join("keep.txt")).unwrap(), b"outside");
+    }
+
+    #[test]
+    fn purge_removes_an_item_deeper_than_a_delete_accepts() {
+        let (_dir, root) = fixture();
+        let item = root.join(TRASH_DIR).join(aged(2 * DAY, 1));
+        let mut deepest = item.clone();
+        for _ in 0..300 {
+            deepest.push("d");
+        }
+        fs::create_dir_all(&deepest).unwrap();
+        fs::write(deepest.join("file.txt"), b"deep").unwrap();
+
+        assert_eq!(purge(&root, purge_time(), DAY), 1);
+
+        assert!(!item.exists());
     }
 }

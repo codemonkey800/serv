@@ -530,9 +530,26 @@ const MAX_DELETE_DEPTH: usize = 256;
 #[cfg(unix)]
 const DELETE_TREE_CONFLICT: &str = "the folder holds entries that can't be deleted here";
 
+/// How much one walk for a delete may take on: entries in all, and levels below its folder.
 #[cfg(unix)]
-fn check_delete_limits(index: usize, depth: usize) -> WriteResult<()> {
-    if index >= MAX_DELETE_ENTRIES || depth > MAX_DELETE_DEPTH {
+#[derive(Clone, Copy)]
+struct Limits {
+    entries: usize,
+    depth: usize,
+}
+
+#[cfg(unix)]
+impl Limits {
+    /// What a delete on request is held to.
+    const DELETE: Self = Self {
+        entries: MAX_DELETE_ENTRIES,
+        depth: MAX_DELETE_DEPTH,
+    };
+}
+
+#[cfg(unix)]
+fn check_delete_limits(limits: Limits, index: usize, depth: usize) -> WriteResult<()> {
+    if index >= limits.entries || depth > limits.depth {
         return Err(WriteError::Conflict(
             "the folder exceeds the inspection limits for recursive delete",
         ));
@@ -558,7 +575,7 @@ fn check_delete_tree(path: &Path, names: &NameFilter) -> WriteResult<()> {
         .max_open(crate::WALK_MAX_OPEN);
     for (index, entry) in entries.into_iter().enumerate() {
         let entry = entry.map_err(io::Error::from)?;
-        check_delete_limits(index, entry.depth())?;
+        check_delete_limits(Limits::DELETE, index, entry.depth())?;
         check_delete_name(entry.file_name(), names)?;
     }
     Ok(())

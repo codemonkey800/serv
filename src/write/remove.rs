@@ -2,13 +2,30 @@ use std::ffi::OsStr;
 use std::path::Path;
 
 use super::folder::{Directory, Folder, Stat};
+use super::trash::MAX_TRASH_PARENT_DEPTH;
 use super::{
-    DELETE_TREE_CONFLICT, NameFilter, WriteError, WriteResult, check_delete_limits,
-    check_delete_name,
+    DELETE_TREE_CONFLICT, Limits, MAX_DELETE_DEPTH, NameFilter, WriteError, WriteResult,
+    check_delete_limits, check_delete_name,
 };
 
 /// Remove an internal directory without following symlinks or applying request name filters.
 pub(super) fn remove_tree_below(root: &Path, rel: &Path) -> WriteResult<()> {
+    remove_below(root, rel, Limits::DELETE)
+}
+
+/// Remove an expired item of the trash, like [`remove_tree_below`] but with room for all a
+/// delete can put in one: the recreated parent folders, the entry, and a tree as deep as a
+/// recursive delete accepts below it. There is no limit on entries, so no item is too big to
+/// ever go.
+pub(super) fn remove_trash_item(root: &Path, rel: &Path) -> WriteResult<()> {
+    let limits = Limits {
+        entries: usize::MAX,
+        depth: MAX_DELETE_DEPTH + MAX_TRASH_PARENT_DEPTH + 2,
+    };
+    remove_below(root, rel, limits)
+}
+
+fn remove_below(root: &Path, rel: &Path, limits: Limits) -> WriteResult<()> {
     // The walk starts at the filesystem root, so ancestors of the served root are opened
     // without following symlinks as well.
     let path = root.join(rel);
@@ -16,7 +33,16 @@ pub(super) fn remove_tree_below(root: &Path, rel: &Path) -> WriteResult<()> {
     let folder = parent.open_listing(name)?;
     let identity = folder.fstat()?;
     let mut entries = 0;
-    remove_folder(&parent, name, folder, &identity, None, 0, &mut entries)
+    remove_folder(
+        &parent,
+        name,
+        folder,
+        &identity,
+        None,
+        limits,
+        0,
+        &mut entries,
+    )
 }
 
 /// Remove the folder `name` in `parent`, and everything below it, acting only through
@@ -41,17 +67,20 @@ pub(super) fn remove_tree(
         folder,
         &identity,
         Some(names),
+        Limits::DELETE,
         0,
         &mut entries,
     )
 }
 
+#[allow(clippy::too_many_arguments)] // One recursive walk; the last two are its progress.
 fn remove_folder(
     parent: &Folder,
     name: &OsStr,
     folder: Folder,
     identity: &Stat,
     names: Option<&NameFilter>,
+    limits: Limits,
     depth: usize,
     entries: &mut usize,
 ) -> WriteResult<()> {
@@ -64,7 +93,7 @@ fn remove_folder(
         if matches!(entry.as_encoded_bytes(), b"." | b"..") {
             continue;
         }
-        check_delete_limits(*entries, depth + 1)?;
+        check_delete_limits(limits, *entries, depth + 1)?;
         *entries += 1;
         if let Some(names) = names {
             check_delete_name(entry, names)?;
@@ -79,6 +108,7 @@ fn remove_folder(
                 child,
                 &child_identity,
                 names,
+                limits,
                 depth + 1,
                 entries,
             )?;
@@ -292,6 +322,7 @@ mod tests {
             folder,
             &identity,
             Some(&names),
+            Limits::DELETE,
             0,
             &mut entries,
         );
@@ -355,6 +386,25 @@ mod tests {
             );
             assert_eq!(fs::read(file).unwrap(), b"protected");
         }
+    }
+
+    #[test]
+    fn refuses_a_tree_deeper_than_a_delete_accepts() {
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let tree = base.join("tree");
+        let mut deepest = tree.clone();
+        for _ in 0..=MAX_DELETE_DEPTH {
+            deepest.push("d");
+        }
+        fs::create_dir_all(&deepest).unwrap();
+        let expect = Stat::from(&fs::symlink_metadata(&tree).unwrap());
+        let parent = Folder::at(&base).unwrap();
+
+        let result = remove_tree(&parent, OsStr::new("tree"), &expect, &all_names());
+
+        assert!(matches!(result, Err(WriteError::Conflict(_))), "{result:?}");
+        assert!(deepest.is_dir());
     }
 
     fn conflict(result: &WriteResult<()>) -> bool {
