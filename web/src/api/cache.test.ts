@@ -93,6 +93,7 @@ describe('info()', () => {
     lanUrls: [],
     maxUpload: null,
     maxEdit: 1048576,
+    trashExpiry: null,
     file: null,
   };
   beforeEach(() => resetInfo());

@@ -401,7 +401,14 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
             );
           if (v.type === 'move')
             return <MoveDialog entry={v.entry} onMove={(d) => moveEntry(h, v.entry, d)} onClose={close} />;
-          return <DeleteDialog entry={v.entry} onDelete={() => deleteEntry(h, v.entry)} onClose={close} />;
+          return (
+            <DeleteDialog
+              entry={v.entry}
+              trashExpiry={currentInfo()?.trashExpiry}
+              onDelete={() => deleteEntry(h, v.entry)}
+              onClose={close}
+            />
+          );
         }}
       </Show>
       <Show when={!dialog() && conflict()}>

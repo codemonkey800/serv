@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { formatRelativeTime, formatSize, naturalCompare } from './format';
+import { formatRelativeTime, formatRetention, formatSize, naturalCompare } from './format';
 
 describe('formatSize', () => {
   it.each([
@@ -15,6 +15,16 @@ describe('formatSize', () => {
     expect(formatSize(-1)).toBe('');
     expect(formatSize(NaN)).toBe('');
   });
+});
+
+describe('formatRetention', () => {
+  it.each([
+    [30 * 86400, '30 days'],
+    [86400, '1 day'],
+    [12 * 3600, '12 hours'],
+    [90 * 60, '90 minutes'],
+    [45, '45 seconds'],
+  ])('%d -> %s', (n, s) => expect(formatRetention(n)).toBe(s));
 });
 
 describe('formatRelativeTime', () => {

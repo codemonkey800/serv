@@ -37,13 +37,18 @@ interface WriteCall {
  */
 const ALL_OPS: Op[] = ['read', 'upload', 'mkdir', 'rename', 'delete'];
 
-function server(initial: Entry[], opts: { writable?: boolean; maxUpload?: number | null; can?: Op[] } = {}) {
+function server(initial: Entry[], opts: { writable?: boolean; maxUpload?: number | null; can?: Op[]; trashExpiry?: number | null } = {}) {
   const state = { entries: [...initial], fail: null as null | { status: number; error: string; message: string } };
   const lists: Record<string, Listing> = {};
   const sync = () => (lists[D] = listing(D, state.entries, opts.can ?? ALL_OPS));
   sync();
   const base = stubServer({
-    info: { ...INFO, writable: opts.writable ?? true, maxUpload: opts.maxUpload ?? null },
+    info: {
+      ...INFO,
+      writable: opts.writable ?? true,
+      maxUpload: opts.maxUpload ?? null,
+      trashExpiry: opts.trashExpiry ?? null,
+    },
     lists,
     size: () => ({ bytes: 5 * 1024 * 1024, files: 12, partial: false }),
   });
@@ -399,6 +404,45 @@ describe('delete', () => {
     fireEvent.click(screen.getByRole('button', { name: /Delete permanently/ }));
     await settle();
     expect(toasts().some((t) => t?.includes("the folder isn't empty"))).toBe(true);
+  });
+});
+
+describe('delete with the trash on', () => {
+  const opts = { trashExpiry: 30 * 86400 };
+
+  it('a file: says it goes to the trash and for how long, then sends the same delete', async () => {
+    const { container, writes } = await mount(files(), opts);
+    press('j');
+    press('j');
+    press('Delete');
+    const dlg = screen.getByRole('alertdialog');
+    expect(dlg.querySelector('h2')!.textContent).toBe('Delete “a.txt”?');
+    expect(dlg).toHaveTextContent('It goes to the trash.');
+    expect(dlg).toHaveTextContent("The file is moved to serv's trash and removed for good after 30 days.");
+    expect(dlg).toHaveTextContent('Until then, whoever runs this server can restore it from disk.');
+    expect(dlg.textContent).not.toContain("can't be undone");
+    expect(dlg.textContent).not.toContain('permanently');
+    expect(writes).toHaveLength(0);
+    fireEvent.click(screen.getByRole('button', { name: /Move to trash/ }));
+    await settle();
+    expect(writes[0].body).toEqual({ path: '/d/a.txt', recursive: false });
+    expect(writes[0].headers['X-Serv-Write']).toBe('1');
+    expect(names(container)).not.toContain('/d/a.txt');
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+  });
+
+  it('a folder: says the folder and everything in it are moved', async () => {
+    const { writes } = await mount(files(), opts);
+    press('j');
+    press('Delete');
+    await settle();
+    const dlg = screen.getByRole('alertdialog');
+    expect(dlg.querySelector('h2')!.textContent).toBe('Delete “sub”?');
+    expect(dlg).toHaveTextContent("The folder and everything in it are moved to serv's trash and removed for good after 30 days.");
+    expect(dlg.textContent).not.toContain('permanently');
+    fireEvent.click(screen.getByRole('button', { name: /Move to trash/ }));
+    await settle();
+    expect(writes[0].body).toEqual({ path: '/d/sub/', recursive: true });
   });
 });
 
