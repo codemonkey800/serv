@@ -31,6 +31,7 @@ jobs:
       lint: ${{ steps.plan.outputs.lint }}
       deny: ${{ steps.plan.outputs.deny }}
       web: ${{ steps.plan.outputs.web }}
+      site: ${{ steps.plan.outputs.site }}
       crate: ${{ steps.plan.outputs.crate }}
       docker: ${{ steps.plan.outputs.docker }}
     steps:
@@ -57,6 +58,10 @@ jobs:
               - 'deny.toml'
             web:
               - 'web/**'
+            site:
+              - 'site/**'
+              - 'docs/images/**'
+              - 'README.md'
             # tests/release_workflow.rs reads the workflows, build-setup.yml, dependabot.yml
             # and dist-workspace.toml;
             # tests/homebrew_formula.rs runs packaging/homebrew/add-completions.sh;
@@ -84,6 +89,7 @@ jobs:
           RUST: ${{ steps.filter.outputs.rust }}
           DENY: ${{ steps.filter.outputs.deny }}
           WEB: ${{ steps.filter.outputs.web }}
+          SITE: ${{ steps.filter.outputs.site }}
           WORKFLOWS: ${{ steps.filter.outputs.workflows }}
           CRATE: ${{ steps.filter.outputs.crate }}
           DOCKER: ${{ steps.filter.outputs.docker }}
@@ -106,6 +112,7 @@ jobs:
           flag lint "$CI_CHANGED" "$RUST"
           flag deny "$CI_CHANGED" "$DENY"
           flag web "$CI_CHANGED" "$WEB"
+          flag site "$CI_CHANGED" "$SITE"
           flag crate "$CI_CHANGED" "$RUST" "$WEB" "$CRATE"
           flag docker "$CI_CHANGED" "$DOCKER"
           cat "$GITHUB_OUTPUT"
@@ -202,6 +209,21 @@ jobs:
       - run: pnpm --dir web run typecheck
       - run: pnpm --dir web test
 
+  site:
+    needs: changes
+    if: needs.changes.outputs.site == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+      - run: node --test "site/scripts/*.test.mjs"
+      - run: node site/scripts/build.mjs
+      - run: node site/scripts/check.mjs
+
   crate:
     needs: changes
     if: needs.changes.outputs.crate == 'true'
@@ -261,7 +283,7 @@ jobs:
   # One check that is green when every job passed or was skipped by the path filters. Make this
   # the required check if main gets branch protection; a skipped job never reports on its own.
   ci-ok:
-    needs: [changes, test, lint, deny, web, crate, docker]
+    needs: [changes, test, lint, deny, web, site, crate, docker]
     if: always()
     runs-on: ubuntu-latest
     steps:
