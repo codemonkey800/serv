@@ -380,6 +380,99 @@ async fn video_thumbnail_from_ffmpeg() {
     assert_404(&s, "/broken.mp4", 128).await;
 }
 
+/// Runs ffmpeg with `args`, writing `out`.
+fn ffmpeg(args: &[&str], out: &Path) {
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error"])
+        .args(args)
+        .arg(out)
+        .status()
+        .expect("run ffmpeg");
+    assert!(status.success(), "ffmpeg failed for {}", out.display());
+}
+
+/// Writes a second of audio to `out` with a `w` x `h` JPEG as its embedded cover art.
+fn audio_with_cover(out: &Path, w: u32, h: u32) {
+    let dir = tempfile::tempdir().unwrap();
+    let cover = dir.path().join("cover.jpg");
+    std::fs::write(&cover, encoded(&rgb(w, h), ImageFormat::Jpeg)).unwrap();
+    ffmpeg(
+        &[
+            "-f",
+            "lavfi",
+            "-t",
+            "1",
+            "-i",
+            "sine=frequency=440",
+            "-i",
+            cover.to_str().unwrap(),
+            "-map",
+            "0:a",
+            "-map",
+            "1:v",
+            "-c:v",
+            "copy",
+            "-disposition:v",
+            "attached_pic",
+        ],
+        out,
+    );
+}
+
+#[tokio::test]
+async fn audio_cover_thumbnail_from_ffmpeg() {
+    if which::which("ffmpeg").is_err() {
+        eprintln!("skipping audio_cover_thumbnail_from_ffmpeg: ffmpeg is not on PATH");
+        return;
+    }
+    let s = spawn(|_| {}).await;
+    for name in ["song.flac", "song.m4a"] {
+        audio_with_cover(&s.path(name), 600, 400);
+        let path = format!("/{name}");
+        let (ctype, t, etag) = fetch(&s, &path, 128).await;
+        assert_eq!(ctype, "image/jpeg", "{name}");
+        assert_eq!(t.width(), 128, "{name}");
+        assert!(matches!(t.height(), 85 | 86), "{name}: {}", t.height());
+        // Fitted inside the square, not upscaled past the 600 px source.
+        let (_, t, _) = fetch(&s, &path, 512).await;
+        assert_eq!(t.width(), 512, "{name}");
+        let (_, _, again) = fetch(&s, &path, 128).await;
+        assert_eq!(again, etag, "{name}");
+    }
+    assert_eq!(cached(s.cache.path()).len(), 4);
+}
+
+#[tokio::test]
+async fn audio_cover_is_not_upscaled() {
+    if which::which("ffmpeg").is_err() {
+        eprintln!("skipping audio_cover_is_not_upscaled: ffmpeg is not on PATH");
+        return;
+    }
+    let s = spawn(|_| {}).await;
+    audio_with_cover(&s.path("small.flac"), 90, 60);
+    let (_, t, _) = fetch(&s, "/small.flac", 128).await;
+    assert_eq!((t.width(), t.height()), (90, 60));
+}
+
+#[tokio::test]
+async fn audio_without_cover_art_is_404() {
+    if which::which("ffmpeg").is_err() {
+        eprintln!("skipping audio_without_cover_art_is_404: ffmpeg is not on PATH");
+        return;
+    }
+    let s = spawn(|_| {}).await;
+    ffmpeg(
+        &["-f", "lavfi", "-t", "1", "-i", "sine=frequency=440"],
+        &s.path("plain.wav"),
+    );
+    s.write("broken.mp3", b"not really audio");
+    for _ in 0..2 {
+        assert_404(&s, "/plain.wav", 128).await;
+    }
+    assert_404(&s, "/broken.mp3", 128).await;
+    assert!(cached(s.cache.path()).is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_identical_requests_generate_once() {
     use serv::config::Config;
