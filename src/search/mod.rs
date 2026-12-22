@@ -3,6 +3,8 @@
 //! The index is built lazily on the first query, in a blocking task, and rebuilt in the
 //! background when a query arrives after it went stale. Queries score every entry with
 //! `nucleo-matcher` on a blocking thread and keep the best `limit` with a bounded heap.
+//! Size and date [`filter`]s in the query drop entries before they are scored, using the sizes
+//! and times stored in the index, and order the results of a query that has no name part.
 
 pub mod filter;
 
@@ -12,7 +14,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lru::LruCache;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
@@ -25,6 +27,7 @@ use crate::config::Config;
 use crate::kind::{self, Kind};
 use crate::names::NameFilter;
 use crate::safe_path::{self, PathError, ResolveOpts, Root};
+use filter::Resolved;
 
 /// Most entries the index holds. Past this the index is cut short and reports `truncated`.
 pub const MAX_ENTRIES: usize = 1_000_000;
@@ -253,6 +256,8 @@ pub struct SearchResponse {
     pub results: Vec<SearchHit>,
     pub truncated: bool,
     pub indexing: bool,
+    /// The query's tokens that were taken as filters, lowercased, in query order.
+    pub filters: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -437,13 +442,23 @@ impl Search {
         if q.q.len() > MAX_QUERY_BYTES {
             return Err(QueryError::QueryTooLong);
         }
-        let pattern = Pattern::parse(&q.q, CaseMatching::Smart, Normalization::Smart);
-        if q.q.trim().is_empty() || pattern.atoms.is_empty() {
+        let parsed = filter::parse(&q.q);
+        let pattern = Pattern::parse(&parsed.name, CaseMatching::Smart, Normalization::Smart);
+        // `None` for a query of filters only. Blank text beside them is not a name: nucleo
+        // splits on spaces alone, so it can make an atom of a lone tab.
+        let pattern =
+            (!parsed.name.trim().is_empty() && !pattern.atoms.is_empty()).then_some(pattern);
+        if pattern.is_none() && parsed.filters.is_empty() {
             return Err(QueryError::EmptyQuery);
         }
-        if pattern.atoms.len() > MAX_ATOMS {
+        if pattern.as_ref().is_some_and(|p| p.atoms.len() > MAX_ATOMS) {
             return Err(QueryError::TooManyAtoms);
         }
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+        let resolved_filters = parsed.filters.resolve(now_ms);
+        let filters = parsed.filters.tokens().to_vec();
         let prefix = match q.path.as_deref() {
             None | Some("") => None,
             Some(p) => {
@@ -509,6 +524,7 @@ impl Search {
                             results: Vec::new(),
                             truncated: false,
                             indexing: true,
+                            filters,
                         });
                     }
                 }
@@ -528,7 +544,8 @@ impl Search {
             let _permit = permit;
             run_query(
                 &index,
-                &pattern,
+                pattern.as_ref(),
+                resolved_filters,
                 prefix.as_deref(),
                 hidden,
                 limit,
@@ -542,6 +559,7 @@ impl Search {
             results,
             truncated,
             indexing: false,
+            filters,
         })
     }
 
@@ -658,17 +676,22 @@ pub fn dir_size(
     out
 }
 
-/// Ordering key: higher score first, then shorter path, then index order.
-type Key = (u32, Reverse<usize>, Reverse<usize>);
+/// Ordering key: higher rank first, then shorter path, then index order. The rank is the fuzzy
+/// score, or [`Resolved::rank`] for a query of filters only.
+type Key = (u64, Reverse<usize>, Reverse<usize>);
 
 /// Indexes with more entries than this are scanned on several threads.
 const PARALLEL_QUERY_MIN: usize = 32_768;
 /// Most threads one query uses.
 const MAX_QUERY_THREADS: usize = 4;
 
+/// The best `limit` hits. `pattern` is `None` for a query of filters only, whose hits have no
+/// score or indices.
+#[allow(clippy::too_many_arguments)]
 fn run_query(
     index: &Index,
-    pattern: &Pattern,
+    pattern: Option<&Pattern>,
+    filters: Option<Resolved>,
     prefix: Option<&str>,
     hidden: bool,
     limit: usize,
@@ -680,6 +703,7 @@ fn run_query(
     }
     let scan = QueryScan {
         pattern,
+        filters,
         prefix,
         hidden,
         limit,
@@ -726,7 +750,12 @@ fn run_query(
         .filter_map(|(_, _, Reverse(i))| {
             let e = &index.entries[i];
             let mut indices = Vec::new();
-            let score = score_entry(e, pattern, &mut matcher, &mut buf, Some(&mut indices))?;
+            let score = match pattern {
+                Some(pattern) => {
+                    score_entry(e, pattern, &mut matcher, &mut buf, Some(&mut indices))?
+                }
+                None => 0,
+            };
             Some(SearchHit {
                 path: e.path.clone(),
                 name: e.name().to_owned(),
@@ -743,7 +772,8 @@ fn run_query(
 }
 
 struct QueryScan<'a> {
-    pattern: &'a Pattern,
+    pattern: Option<&'a Pattern>,
+    filters: Option<Resolved>,
     prefix: Option<&'a str>,
     hidden: bool,
     limit: usize,
@@ -755,6 +785,7 @@ struct QueryScan<'a> {
 fn top_keys(index: &Index, range: std::ops::Range<usize>, scan: &QueryScan<'_>) -> Vec<Key> {
     let QueryScan {
         pattern,
+        filters,
         prefix,
         hidden,
         limit,
@@ -783,10 +814,18 @@ fn top_keys(index: &Index, range: std::ops::Range<usize>, scan: &QueryScan<'_>) 
         {
             continue;
         }
-        let Some(score) = score_entry(e, pattern, &mut matcher, &mut buf, None) else {
+        // Only now that the caller can read the entry do its size and time matter.
+        if filters.is_some_and(|f| !f.matches(e.is_dir, e.size, e.mtime_ms)) {
             continue;
+        }
+        let rank = match pattern {
+            Some(pattern) => match score_entry(e, pattern, &mut matcher, &mut buf, None) {
+                Some(score) => u64::from(score),
+                None => continue,
+            },
+            None => filters.map_or(0, |f| f.rank(e.size, e.mtime_ms)),
         };
-        let key = (score, Reverse(e.path.len()), Reverse(i));
+        let key = (rank, Reverse(e.path.len()), Reverse(i));
         if heap.len() < limit {
             heap.push(Reverse(key));
         } else if heap.peek().is_some_and(|min| key > min.0) {
@@ -893,7 +932,8 @@ mod tests {
         let cancelled = AtomicBool::new(true);
         let hits = run_query(
             &index,
-            &pattern,
+            Some(&pattern),
+            None,
             None,
             false,
             10,
@@ -922,7 +962,8 @@ mod tests {
         let pattern = Pattern::parse("hit", CaseMatching::Smart, Normalization::Smart);
         let hits = run_query(
             &index,
-            &pattern,
+            Some(&pattern),
+            None,
             None,
             false,
             10,
@@ -931,6 +972,31 @@ mod tests {
         );
         assert_eq!(hits.len(), 1);
         assert_eq!((hits[0].size, hits[0].mtime), (0, 0));
+    }
+
+    #[test]
+    fn entry_without_metadata_matches_names_but_no_filter() {
+        let root = Path::new("/r");
+        let index = Index {
+            entries: [("/r/hit.txt", false), ("/r/hits", true)]
+                .into_iter()
+                .filter_map(|(path, is_dir)| make_entry(root, Path::new(path), is_dir))
+                .collect(),
+            truncated: false,
+        };
+        assert_eq!(found(&index, "hit", None, 10).len(), 2);
+        for filters in [
+            "size:>=0",
+            "size:<1tb",
+            "newer:99999999999y",
+            "older:0m",
+            "older:99999999999y",
+        ] {
+            for q in [filters.to_owned(), format!("hit {filters}")] {
+                let hits = found(&index, &q, None, 10);
+                assert!(hits.is_empty(), "{q}: {hits:?}");
+            }
+        }
     }
 
     #[test]
@@ -966,14 +1032,44 @@ mod tests {
         assert!(folder.mtime_ms > 0, "{}", folder.mtime_ms);
     }
 
+    /// The pattern and filters of `q`, as `query_as` hands them on.
+    fn split_query(q: &str) -> (Option<Pattern>, Option<Resolved>) {
+        let parsed = filter::parse(q);
+        let pattern = Pattern::parse(&parsed.name, CaseMatching::Smart, Normalization::Smart);
+        let now_ms = 1_800_000_000_000;
+        (
+            (!pattern.atoms.is_empty()).then_some(pattern),
+            parsed.filters.resolve(now_ms),
+        )
+    }
+
+    /// The paths `run_query` returns for `q`, for a caller who reads everything.
+    fn found(index: &Index, q: &str, prefix: Option<&str>, limit: usize) -> Vec<String> {
+        let (pattern, filters) = split_query(q);
+        run_query(
+            index,
+            pattern.as_ref(),
+            filters,
+            prefix,
+            false,
+            limit,
+            &ReadFilter::all(),
+            &AtomicBool::new(false),
+        )
+        .into_iter()
+        .map(|h| h.path)
+        .collect()
+    }
+
     /// One pass over the whole index, the way queries ran before they were split.
     fn single_pass(index: &Index, q: &str, prefix: Option<&str>, limit: usize) -> Vec<String> {
-        let pattern = Pattern::parse(q, CaseMatching::Smart, Normalization::Smart);
+        let (pattern, filters) = split_query(q);
         let mut keys = top_keys(
             index,
             0..index.entries.len(),
             &QueryScan {
-                pattern: &pattern,
+                pattern: pattern.as_ref(),
+                filters,
                 prefix,
                 hidden: false,
                 limit,
@@ -1005,26 +1101,23 @@ mod tests {
             }
         }
         assert!(index.entries.len() > PARALLEL_QUERY_MIN);
+        // Sizes and times that repeat, so a filter-only order has ties across chunks.
+        for (i, e) in index.entries.iter_mut().enumerate() {
+            e.size = (i % 1009) as u64;
+            e.mtime_ms = (i % 997) as i64;
+        }
         for (q, prefix, limit) in [
             ("needle3", None, 100),
             ("file 7", None, 1),
             ("sub1 txt", Some("/dir4/"), 1000),
             ("zzzz", None, 100),
             ("d", None, 1000),
+            ("size:>500", None, 100),
+            ("size:<3", Some("/dir4/"), 1000),
+            ("older:1d", None, 1000),
+            ("needle3 size:>1000", None, 100),
         ] {
-            let pattern = Pattern::parse(q, CaseMatching::Smart, Normalization::Smart);
-            let got: Vec<String> = run_query(
-                &index,
-                &pattern,
-                prefix,
-                false,
-                limit,
-                &ReadFilter::all(),
-                &AtomicBool::new(false),
-            )
-            .into_iter()
-            .map(|h| h.path)
-            .collect();
+            let got = found(&index, q, prefix, limit);
             assert_eq!(got, single_pass(&index, q, prefix, limit), "{q}");
             assert!(got.len() <= limit);
         }

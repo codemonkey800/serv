@@ -2,10 +2,10 @@
 
 mod common;
 
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::{TestServer, spawn};
-use serde_json::Value;
+use serde_json::{Value, json};
 use serv::config::Config;
 use serv::safe_path::Root;
 use serv::search::{Search, SearchQuery};
@@ -388,6 +388,328 @@ async fn index_cap_reports_truncated() {
     let r = search.query(&root, &q).await.expect("query");
     assert!(r.truncated);
     assert_eq!(r.results.len(), 3);
+}
+
+/// Percent-encodes a whole query string, for a `q` with `<`, `>`, `:` or spaces in it.
+fn encode(q: &str) -> String {
+    q.bytes().map(|b| format!("%{b:02X}")).collect()
+}
+
+/// The answer to the query `q`, which needs no escaping by the caller.
+async fn answer(s: &TestServer, q: &str) -> Value {
+    search(s, &format!("q={}", encode(q))).await
+}
+
+/// The paths found for `q`, sorted.
+async fn found(s: &TestServer, q: &str) -> Vec<String> {
+    let mut p = paths(&answer(s, q).await);
+    p.sort();
+    p
+}
+
+fn set_mtime(s: &TestServer, rel: &str, time: SystemTime) {
+    std::fs::File::options()
+        .write(true)
+        .open(s.path(rel))
+        .expect("open")
+        .set_modified(time)
+        .expect("set modified");
+}
+
+#[tokio::test]
+async fn filter_only_query_is_accepted() {
+    let s = spawn(|_| {}).await;
+    s.write("full.txt", b"x");
+    s.write("empty.txt", b"");
+    s.mkdir("folder");
+    let body = answer(&s, "size:>0").await;
+    assert_eq!(paths(&body), ["/full.txt"]);
+    assert_eq!(body["filters"], json!(["size:>0"]));
+    assert_eq!(body["truncated"], false);
+    // Blank text beside a filter is no name query, though nucleo makes an atom of a tab.
+    for q in ["size:>0 \t", "\t size:>0", " size:>0 ", "size:>0 !"] {
+        let body = answer(&s, q).await;
+        assert_eq!(paths(&body), ["/full.txt"], "{q:?}");
+        assert_eq!(body["results"][0]["score"], 0, "{q:?}");
+    }
+    assert_eq!(answer(&s, "full").await["filters"], json!([]));
+    for q in ["", "?q=", "?q=%20", "?q=%09", "?q=%09+%09", "?q=!"] {
+        let r = s.get(&format!("/__serv/api/search{q}")).await;
+        assert_eq!(r.status(), 400, "{q}");
+        let body: Value = r.json().await.expect("json");
+        assert_eq!(body["message"], "q is required", "{q}");
+    }
+}
+
+#[tokio::test]
+async fn size_operators_and_units() {
+    let s = spawn(|_| {}).await;
+    for size in [0, 1023, 1024, 1025, 1536] {
+        s.write(&format!("b{size}"), &vec![0; size]);
+    }
+    let cases: [(&str, &[usize]); 9] = [
+        ("size:>1kb", &[1025, 1536]),
+        ("size:>=1kb", &[1024, 1025, 1536]),
+        ("size:<1kb", &[0, 1023]),
+        ("size:<=1kb", &[0, 1023, 1024]),
+        ("size:1kb", &[1024]),
+        ("size:=1024", &[1024]),
+        ("size:0", &[0]),
+        ("size:>=1.5k", &[1536]),
+        ("SIZE:>1KB", &[1025, 1536]),
+    ];
+    for (q, sizes) in cases {
+        let mut want: Vec<String> = sizes.iter().map(|n| format!("/b{n}")).collect();
+        want.sort();
+        assert_eq!(found(&s, q).await, want, "{q}");
+    }
+}
+
+#[tokio::test]
+async fn date_filters() {
+    const HOUR: Duration = Duration::from_secs(3600);
+    const DAY: Duration = Duration::from_secs(86_400);
+    let s = spawn(|_| {}).await;
+    let now = SystemTime::now();
+    for (name, time) in [
+        ("hour", now - HOUR),
+        ("days3", now - 3 * DAY),
+        ("days40", now - 40 * DAY),
+        ("days400", now - 400 * DAY),
+        ("future", now + HOUR),
+    ] {
+        s.write(name, b"");
+        set_mtime(&s, name, time);
+    }
+    let cases: [(&str, &[&str]); 6] = [
+        ("newer:1d", &["/future", "/hour"]),
+        ("older:1d", &["/days3", "/days40", "/days400"]),
+        ("newer:7d older:1d", &["/days3"]),
+        ("older:1y", &["/days400"]),
+        ("NEWER:1D", &["/future", "/hour"]),
+        ("newer:1d older:7d", &[]),
+    ];
+    for (q, mut want) in cases.map(|(q, want)| (q, want.to_vec())) {
+        want.sort();
+        assert_eq!(found(&s, q).await, want, "{q}");
+    }
+}
+
+#[tokio::test]
+async fn filters_combine_with_a_name_query() {
+    let s = spawn(|_| {}).await;
+    s.write("report.txt", &[0; 2000]);
+    s.write("old/report-draft.txt", &[0; 3000]);
+    s.write("report-small.txt", &[0; 10]);
+    s.write("big.bin", &[0; 4000]);
+    let mut want = paths(&answer(&s, "report").await);
+    want.retain(|p| p != "/report-small.txt");
+    assert_eq!(want.len(), 2);
+    for q in ["report size:>1kb", "size:>1kb report"] {
+        let body = answer(&s, q).await;
+        assert_eq!(paths(&body), want, "{q}");
+        assert_eq!(body["filters"], json!(["size:>1kb"]), "{q}");
+        for hit in body["results"].as_array().expect("results") {
+            assert!(hit["score"].as_u64().expect("score") > 0, "{q}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn filter_text_is_never_highlighted() {
+    let s = spawn(|_| {}).await;
+    s.write("size-report.txt", b"x");
+    let body = answer(&s, "report size:>0").await;
+    let path: Vec<char> = "/size-report.txt".chars().collect();
+    let picked: String = body["results"][0]["indices"]
+        .as_array()
+        .expect("indices")
+        .iter()
+        .map(|v| path[v.as_u64().expect("u64") as usize])
+        .collect();
+    assert_eq!(picked, "report");
+}
+
+#[tokio::test]
+async fn invalid_filter_is_a_name_query() {
+    let s = spawn(|_| {}).await;
+    s.write("size-of-big.txt", b"");
+    let body = answer(&s, "size:big").await;
+    assert_eq!(body["filters"], json!([]));
+    // A space ends the filter, so `mb` is a name atom beside it.
+    let body = answer(&s, "size:>1 mb").await;
+    assert_eq!(body["filters"], json!(["size:>1"]));
+    assert!(paths(&body).is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn names_that_look_like_filters_stay_searchable() {
+    let s = spawn(|_| {}).await;
+    s.write("newer:7", b"");
+    s.write("newer:7d", b"");
+    let body = answer(&s, "newer:7").await;
+    assert_eq!(body["filters"], json!([]));
+    assert_eq!(found(&s, "newer:7").await, ["/newer:7", "/newer:7d"]);
+    let body = answer(&s, "'newer:7d").await;
+    assert_eq!(body["filters"], json!([]));
+    assert_eq!(paths(&body), ["/newer:7d"]);
+    assert_eq!(answer(&s, "newer:7d").await["filters"], json!(["newer:7d"]));
+}
+
+#[tokio::test]
+async fn folders_under_filters() {
+    let s = spawn(|_| {}).await;
+    s.mkdir("folder");
+    s.write("empty.txt", b"");
+    assert!(found(&s, "newer:1d").await.contains(&"/folder/".to_owned()));
+    assert_eq!(found(&s, "size:>=0").await, ["/empty.txt"]);
+    assert_eq!(found(&s, "size:0").await, ["/empty.txt"]);
+}
+
+#[tokio::test]
+async fn filter_only_ranking() {
+    const HOUR: Duration = Duration::from_secs(3600);
+    let s = spawn(|_| {}).await;
+    let now = SystemTime::now();
+    // Size order and time order differ.
+    for (name, size, hours) in [("small", 10, 3), ("medium", 300, 4), ("large", 2000, 2)] {
+        s.write(name, &vec![0; size]);
+        set_mtime(&s, name, now - hours * HOUR);
+    }
+    let cases = [
+        ("size:>0", ["/large", "/medium", "/small"]),
+        ("size:<1mb", ["/small", "/medium", "/large"]),
+        ("newer:1y", ["/large", "/small", "/medium"]),
+        ("older:1h", ["/medium", "/small", "/large"]),
+        ("newer:1y size:>0", ["/large", "/small", "/medium"]),
+        ("size:>0 newer:1y", ["/large", "/medium", "/small"]),
+    ];
+    for (q, want) in cases {
+        let body = answer(&s, q).await;
+        assert_eq!(paths(&body), want, "{q}");
+        for hit in body["results"].as_array().expect("results") {
+            assert_eq!(hit["score"], 0, "{q}");
+            assert_eq!(hit["indices"], json!([]), "{q}");
+        }
+        let cut = search(&s, &format!("q={}&limit=2", encode(q))).await;
+        assert_eq!(paths(&cut), want[..2], "{q}");
+    }
+}
+
+#[tokio::test]
+async fn filters_respect_scope_and_hidden() {
+    let s = spawn(|_| {}).await;
+    s.write("sub/in.txt", b"x");
+    s.write("sub/.dot.txt", b"x");
+    s.write("out.txt", b"x");
+    let q = encode("size:>0");
+    let scoped = search(&s, &format!("q={q}&path=/sub/")).await;
+    assert_eq!(paths(&scoped), ["/sub/in.txt"]);
+    let hidden = search(&s, &format!("q={q}&path=/sub/&hidden=1")).await;
+    assert_eq!(paths(&hidden), ["/sub/in.txt", "/sub/.dot.txt"]);
+
+    let s = spawn(|c| {
+        c.dotfiles = false;
+        hide_logs_and_modules(c);
+    })
+    .await;
+    s.write(".dot.txt", b"x");
+    s.write("a.log", b"x");
+    s.write("node_modules/index.js", b"x");
+    s.write("kept.txt", b"x");
+    let body = search(&s, &format!("q={q}&hidden=1")).await;
+    assert_eq!(paths(&body), ["/kept.txt"]);
+}
+
+#[tokio::test]
+async fn limits_count_name_atoms_only() {
+    let s = spawn(|_| {}).await;
+    let atoms = |n| ["a"; 20][..n].join(" ");
+    for (q, status) in [
+        (["size:>0"; 40].join(" "), 400),
+        (format!("{} size:>0 newer:1d", atoms(16)), 200),
+        (format!("{} size:>0", atoms(17)), 400),
+    ] {
+        let r = s.get(&format!("/__serv/api/search?q={}", encode(&q))).await;
+        assert_eq!(r.status(), status, "{q}");
+    }
+}
+
+#[tokio::test]
+async fn overflowing_numbers_saturate() {
+    let s = spawn(|_| {}).await;
+    s.write("file.txt", b"x");
+    let cases: [(&str, &[&str]); 4] = [
+        ("size:>99999999999999999999tb", &[]),
+        ("size:<99999999999999999999tb", &["/file.txt"]),
+        ("newer:99999999999y", &["/file.txt"]),
+        ("older:99999999999y", &[]),
+    ];
+    for (q, want) in cases {
+        assert_eq!(found(&s, q).await, want, "{q}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlink_is_filtered_by_its_target() {
+    let s = spawn(|_| {}).await;
+    s.write("real/target.bin", &[0; 2000]);
+    std::os::unix::fs::symlink(s.path("real/target.bin"), s.path("shortcut")).expect("symlink");
+    assert_eq!(
+        found(&s, "size:>1kb").await,
+        ["/real/target.bin", "/shortcut"]
+    );
+}
+
+#[tokio::test]
+async fn rebuild_refreshes_size_after_in_place_change() {
+    let s = spawn(|c| c.search_stale_after = Duration::from_millis(500)).await;
+    s.write("file.txt", &[0; 10]);
+    assert_eq!(found(&s, "size:>5").await, ["/file.txt"]);
+    s.write("file.txt", &[0; 1]);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let mut moved = false;
+    for _ in 0..100 {
+        if found(&s, "size:>5").await.is_empty() {
+            moved = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(moved, "rebuild never picked up the new size");
+    assert_eq!(found(&s, "size:<5").await, ["/file.txt"]);
+}
+
+#[tokio::test]
+async fn filter_only_query_reports_indexing_and_truncated() {
+    let root = tempfile::tempdir().expect("root");
+    for i in 0..10 {
+        std::fs::write(root.path().join(format!("f{i}.txt")), b"").expect("write");
+    }
+    let config = Config::for_root(root.path());
+    let root = Root::new(root.path()).expect("root");
+    let query = |q: &str| SearchQuery {
+        q: q.into(),
+        ..Default::default()
+    };
+
+    let search = Search::new(&config, Default::default())
+        .with_max_entries(3)
+        .with_first_wait(Duration::from_secs(10));
+    let r = search
+        .query(&root, &query("size:>1tb"))
+        .await
+        .expect("query");
+    assert!(r.truncated);
+    assert!(r.results.is_empty());
+
+    let search = Search::new(&config, Default::default()).with_first_wait(Duration::ZERO);
+    let r = search.query(&root, &query("SIZE:>0")).await.expect("query");
+    assert!(r.indexing);
+    assert!(r.results.is_empty());
+    assert_eq!(r.filters, ["size:>0"]);
 }
 
 #[tokio::test]
