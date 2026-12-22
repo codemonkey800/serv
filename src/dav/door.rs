@@ -26,7 +26,7 @@ use crate::access::{Caller, Op, Ops};
 use crate::api::authz::{self, Asker};
 use crate::api::fs::{self as api_fs, Door};
 use crate::api::{error as json_error, path_error};
-use crate::names::{NameFilter, is_upload_temp};
+use crate::names::{NameFilter, is_reserved};
 use crate::prefix::Stripped;
 use crate::safe_path::{self, PathError};
 use crate::state::AppState;
@@ -231,14 +231,14 @@ pub fn lock_key(rest: &str) -> Result<PathBuf, Response> {
 }
 
 /// A 403 when the first segment of `rest` is a name serv answers itself (`__serv`, and `dav`
-/// while the mount is on), or the new `name` is one of serv's upload temp files
-/// (`.serv-upload-*.part`). The segment is compared decoded, as the file server resolves it.
+/// while the mount is on), or the new `name` is one serv reserves for itself
+/// ([`is_reserved`]: upload temp files and the trash folder). The segment is compared decoded, as the file server resolves it.
 /// A creating verb (`PUT`, `MKCOL`, `LOCK` on a missing path, a `MOVE` or `COPY` destination)
 /// calls this before resolving the path, so the reserved name gets a 403.
 pub fn refuse_reserved(rest: &str, name: &str) -> Result<(), Response> {
     let key = lock_key(rest).unwrap_or_default();
     let first = key.components().next().map(|c| c.as_os_str());
-    if is_upload_temp(name) || first.is_some_and(|f| f == "__serv" || f == "dav") {
+    if is_reserved(name) || first.is_some_and(|f| f == "__serv" || f == "dav") {
         return Err(json_error(
             StatusCode::FORBIDDEN,
             "forbidden",
