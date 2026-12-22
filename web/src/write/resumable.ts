@@ -1,9 +1,9 @@
 // The resumable upload sender. It speaks the PATCH scheme of docs/api.md (`Upload-Offset`,
 // `Upload-Length`, `Upload-Token`) on the API door: the file goes up in pieces of `PIECE_SIZE`,
 // one PATCH each, one after the other, each starting at the offset the server answered. When the
-// connection drops, a laptop sleeps or a proxy answers 502/503/504 it waits, asks the server how
-// many bytes it holds (HEAD) and continues from there. A 409 carries the server's real offset, so
-// two tabs or a zombie request just re-sync.
+// connection drops, a laptop sleeps or a proxy answers 499/502/503/504 it waits, asks the server
+// how many bytes it holds (HEAD) and continues from there. A 409 carries the server's real offset,
+// so two tabs or a zombie request just re-sync.
 //
 // Only types come from `uploads.ts`, so the queue can import this file without a cycle.
 import { encodePath, servUrl } from '../api/client';
@@ -66,13 +66,19 @@ export interface ResumableOptions {
   sleep?: (ms: number) => Promise<void>;
   /** Bytes of the file sent per `PATCH`. Default 8 MiB. */
   pieceSize?: number;
-  /** Abort a PATCH that has sent nothing for this long while bytes of its piece remain. Default 30 s. */
+  /**
+   * Abort a PATCH that has started sending and then reports nothing for this long while bytes of its
+   * piece remain. Default 30 s.
+   */
   stallMs?: number;
   /** Abort a HEAD that gets no answer for this long. Default 30 s. */
   headMs?: number;
-  /** Abort a PATCH whose piece is all sent and that gets no answer for this long. Default 5 min. */
+  /**
+   * Abort a PATCH that reports no bytes sent for this long from its start (it may still be queued in
+   * the browser), or whose piece is all sent and that gets no answer for this long. Default 5 min.
+   */
   responseMs?: number;
-  /** Failures in a row, with no progress, before the error goes to the queue. Default 10. */
+  /** Failures with the upload getting no further than before, before the error goes to the queue. Default 10. */
   maxFailures?: number;
 }
 
@@ -86,13 +92,19 @@ export const HEAD_MS = 30_000;
 /**
  * How long the server may take to answer a PATCH whose piece is all sent. The one that completes
  * the file fsyncs it first; earlier pieces are answered once their bytes are stored, and share the limit.
+ * A PATCH that has not reported any bytes sent yet gets as long: the browser may be holding it back
+ * until a connection is free.
  */
 export const RESPONSE_MS = 300_000;
 export const MAX_FAILURES = 10;
-/** Consecutive 409s with an offset that moves nothing forward, followed before the sender gives up. */
+/**
+ * 409s whose offset is no further than the upload has already been, followed before the sender gives
+ * up. Getting further starts the count again.
+ */
 export const MAX_RESYNCS = 5;
 
-const TRANSIENT: ReadonlySet<number> = new Set([0, 408, 429, 502, 503, 504]);
+// 499: Traefik may answer it when its read timeout cuts a request body off.
+const TRANSIENT: ReadonlySet<number> = new Set([0, 408, 429, 499, 502, 503, 504]);
 
 function route(t: WireTarget): string {
   return servUrl(`/api/fs/upload?path=${encodePath(t.dir)}&name=${encodeURIComponent(t.name)}`);
@@ -179,6 +191,8 @@ export function resumableSender(opts: ResumableOptions = {}): ResumableSender {
     let aborted = false;
     let resuming = false;
     let offset = 0;
+    /** The furthest offset the server has answered. */
+    let highest = 0;
     let failures = 0;
     let resyncs = 0;
     let current: WireCall | null = null;
@@ -190,9 +204,13 @@ export function resumableSender(opts: ResumableOptions = {}): ResumableSender {
       onState?.(v);
     };
 
-    /** Moves to the server's offset; progress made since the last failure clears the failure and re-sync counts. */
+    /**
+     * Moves to the server's offset. Only an offset past every earlier one is progress and clears the
+     * failure and re-sync counts: sending again what the server had and lost is not.
+     */
     const advance = (to: number) => {
-      if (to > offset) {
+      if (to > highest) {
+        highest = to;
         failures = 0;
         resyncs = 0;
       }
@@ -219,11 +237,12 @@ export function resumableSender(opts: ResumableOptions = {}): ResumableSender {
     };
 
     /**
-     * One request (so one per piece), with its watchdogs: a PATCH that stalls while still sending,
-     * and any request that gets no answer (a HEAD, or a PATCH whose body is all sent) within
-     * `waitMs`, which is what a half-open connection after a sleep looks like. An `online` event
-     * aborts it too: the connection it used is gone. All three come back as a network error
-     * (status 0).
+     * One request (so one per piece), with its watchdogs: a PATCH that stalls after it has started
+     * sending, and any request that gets no answer (a HEAD, or a PATCH whose body is all sent) within
+     * `waitMs`, which is what a half-open connection after a sleep looks like. Until the first upload
+     * progress event a PATCH gets `waitMs` too: it may be waiting in the browser's queue for a free
+     * connection. An `online` event aborts it: the connection it used is gone. All three come back as
+     * a network error (status 0).
      * Progress counts from the offset the request started at, never past the end of its body.
      */
     const call = async (
@@ -233,7 +252,6 @@ export function resumableSender(opts: ResumableOptions = {}): ResumableSender {
     ): Promise<WireResult> => {
       let timer: ReturnType<typeof setTimeout> | undefined;
       let lost = false;
-      let sentAll = bodySize === 0;
       let settled = false;
       const base = offset;
       const arm = (ms: number) => {
@@ -252,12 +270,12 @@ export function resumableSender(opts: ResumableOptions = {}): ResumableSender {
         if (settled) return;
         const n = Math.min(sent, bodySize);
         if (resuming && n > 0) setResuming(false);
-        sentAll = n >= bodySize;
-        arm(sentAll ? waitMs : stallMs);
+        arm(n >= bodySize ? waitMs : stallMs);
         onProgress(Math.min(base + n, size));
       });
       current = c;
-      arm(sentAll ? waitMs : stallMs);
+      // Unless the request reported progress while starting, which armed it already.
+      if (timer === undefined) arm(waitMs);
       globalThis.addEventListener?.('online', onOnline);
       const r = await c.done;
       settled = true;
@@ -324,7 +342,7 @@ export function resumableSender(opts: ResumableOptions = {}): ResumableSender {
               setResuming(false);
               return fail('The upload kept going out of step with the server. Retry it.');
             }
-            const progressed = held > offset;
+            const progressed = held > highest;
             advance(held);
             if (!progressed) resyncs++;
             continue;

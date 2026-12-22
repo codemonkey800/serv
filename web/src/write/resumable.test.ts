@@ -14,7 +14,7 @@ import {
 
 const res = (status: number, offset: number | null = null, body = ''): WireResult => ({ status, body, offset });
 
-type Step = WireResult | 'hang' | ((a: PatchArgs, onSent: (n: number) => void) => WireResult | 'hang');
+type Step = WireResult | 'hang' | ((a: PatchArgs, onSent: (n: number) => void) => WireResult | Promise<WireResult> | 'hang');
 
 /** A wire that answers from scripts, in order, and records what it was asked. */
 function scripted(patches: Step[], heads: (WireResult | 'hang')[] = []) {
@@ -27,7 +27,7 @@ function scripted(patches: Step[], heads: (WireResult | 'hang')[] = []) {
     const gone = new Promise<WireResult>((ok) => (aborted = () => ok(res(-1))));
     const r = typeof step === 'function' ? step(a!, onSent) : step;
     if (!r) throw new Error('script ran out');
-    return { abort: aborted, done: r === 'hang' ? gone : Promise.resolve(r) };
+    return { abort: aborted, done: r === 'hang' ? gone : Promise.race([Promise.resolve(r), gone]) };
   };
   const wire: Wire = {
     patch(a, onSent) {
@@ -182,8 +182,8 @@ describe('resumableSender', () => {
     }
   });
 
-  it('retries on 408, 429, 502, 503 and 504', async () => {
-    for (const status of [408, 429, 502, 503, 504]) {
+  it('retries on 408, 429, 499, 502, 503 and 504', async () => {
+    for (const status of [408, 429, 499, 502, 503, 504]) {
       const { wire, log } = scripted([res(status), res(200, 10)], [res(204, 0)]);
       const t = resumableSender({ wire, sleep: instant() })(request(), () => undefined);
       expect((await t.done).status).toBe(200);
@@ -414,6 +414,42 @@ describe('resumableSender in pieces', () => {
     expect(await patched[2].body.text()).toBe('6789');
   });
 
+  it('after a 499 in the middle of a file, continues from the offset the server holds', async () => {
+    const { wire, log, patched } = scripted([res(204, 4), res(499), res(200, 10)], [res(204, 7)]);
+    const sleep = instant();
+    expect((await pieces(wire, { sleep })(request(), () => undefined).done).status).toBe(200);
+    expect(log).toEqual(['PATCH 0', 'PATCH 4', 'HEAD', 'PATCH 7']);
+    expect(await patched[2].body.text()).toBe('789');
+    expect(sleep.mock.calls).toEqual([[1000]]);
+  });
+
+  it('gives up when stored pieces keep being taken back by a 409', async () => {
+    // Each piece is stored, and the next one finds the server back at 0.
+    const rounds = Array.from({ length: 20 }, () => [res(204, 4), res(409, 0)]).flat();
+    const { wire, log } = scripted(rounds);
+    const r = await pieces(wire)(request(), () => undefined).done;
+    expect(JSON.parse(r.body).message).toMatch(/out of step/);
+    expect(log).toHaveLength(12);
+  });
+
+  it('counts a 409 that only returns to where the upload has already been', async () => {
+    const swings = Array.from({ length: 20 }, () => [res(409, 0), res(409, 4)]).flat();
+    const { wire, log } = scripted([res(204, 4), ...swings]);
+    const r = await pieces(wire)(request(), () => undefined).done;
+    expect(JSON.parse(r.body).message).toMatch(/out of step/);
+    expect(log).toHaveLength(7);
+  });
+
+  it('gives up when stored pieces keep being gone at the HEAD after a failure', async () => {
+    const rounds = Array.from({ length: 20 }, () => [res(204, 4), res(0)]).flat();
+    const { wire, log } = scripted(
+      rounds,
+      Array.from({ length: 20 }, () => res(204, 0)),
+    );
+    expect(await pieces(wire)(request(), () => undefined).done).toEqual({ status: 0, body: '' });
+    expect(log.filter((l) => l === 'PATCH 4')).toHaveLength(10);
+  });
+
   it('follows a 409 offset in the middle of a file, also backwards', async () => {
     const { wire, log, patched } = scripted([res(204, 4), res(409, 2), res(204, 6), res(200, 10)]);
     const sleep = instant();
@@ -526,6 +562,34 @@ describe('resumableSender in pieces', () => {
     expect(log).toEqual(['PATCH 0', 'PATCH 4', 'HEAD', 'PATCH 5', 'PATCH 9']);
   });
 
+  it('does not count a piece that has not started sending as stalled', async () => {
+    vi.useFakeTimers();
+    // The request waits a minute for a free connection, then goes through.
+    const queued: Step = (a, onSent) =>
+      new Promise((ok) =>
+        setTimeout(() => {
+          onSent(a.body.size);
+          ok(res(204, 8));
+        }, 60_000),
+      );
+    const { wire, log } = scripted([res(204, 4), queued, res(200, 10)]);
+    const t = pieces(wire, { stallMs: 1000, responseMs: 120_000 })(request(), () => undefined);
+    await vi.advanceTimersByTimeAsync(61_000);
+    expect((await t.done).status).toBe(200);
+    expect(log).toEqual(['PATCH 0', 'PATCH 4', 'PATCH 8']);
+  });
+
+  it('drops a piece that never starts sending after responseMs', async () => {
+    vi.useFakeTimers();
+    const { wire, log } = scripted(['hang', res(200, 10)], [res(204, 8)]);
+    const t = pieces(wire, { stallMs: 1000, responseMs: 120_000 })(request(), () => undefined);
+    await vi.advanceTimersByTimeAsync(119_000);
+    expect(log).toEqual(['PATCH 0']);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect((await t.done).status).toBe(200);
+    expect(log).toEqual(['PATCH 0', 'HEAD', 'PATCH 8']);
+  });
+
   it('waits responseMs for a piece that is all sent, then asks where the upload stands', async () => {
     vi.useFakeTimers();
     const { wire, log } = scripted([hangAfter(4), res(204, 8), res(200, 10)], [res(204, 4)]);
@@ -588,6 +652,16 @@ describe('resumableSender in pieces', () => {
     expect((await pieces(wire, { sleep })(request(), () => undefined).done).status).toBe(200);
     expect(log).toEqual(['PATCH 0', 'HEAD', 'PATCH 4', 'PATCH 8']);
     expect(sleep).toHaveBeenCalledTimes(1);
+  });
+
+  it('a 2xx whose Upload-Offset did not move forward is a failure, then HEAD', async () => {
+    for (const held of [4, 2]) {
+      const { wire, log } = scripted([res(204, 4), res(204, held), res(204, 9), res(200, 10)], [res(204, 5)]);
+      const sleep = instant();
+      expect((await pieces(wire, { sleep })(request(), () => undefined).done).status).toBe(200);
+      expect(log).toEqual(['PATCH 0', 'PATCH 4', 'HEAD', 'PATCH 5', 'PATCH 9']);
+      expect(sleep.mock.calls).toEqual([[1000]]);
+    }
   });
 
   it('hands a 409 without an offset on a later piece to the queue', async () => {
