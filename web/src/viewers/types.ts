@@ -14,6 +14,8 @@ export interface ViewerProps {
   src: string;
   /** Files in the same folder or archive prefix, in the current sort order. */
   siblings: Entry[];
+  /** True until the folder or archive listing is in, while `siblings` holds only this file. */
+  pending?: boolean;
   /** Advance to the next file (audio, slideshow). */
   onEnded: () => void;
   /** Toolbar buttons this viewer adds. */

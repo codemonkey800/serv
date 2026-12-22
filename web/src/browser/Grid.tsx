@@ -53,12 +53,18 @@ function Thumb(props: { entry: Entry; height: number }) {
     const s = thumbSrc(props.entry, currentInfo());
     return s && !thumbFailed(props.entry.path) ? s : null;
   };
+  // Cover art is optional, so an audio tile keeps its icon under the picture.
+  const under = () => props.entry.kind === 'audio';
+  const icon = () => !src() || under();
   return (
     <div
-      class={'thumb' + (props.entry.isDir ? ' fold' : src() ? '' : ' ico')}
+      class={'thumb' + (props.entry.isDir ? ' fold' : icon() ? ' ico' : '')}
       style={{ height: `${props.height}px` }}
     >
-      <Show when={src()} fallback={<KindIcon kind={props.entry.isDir ? 'directory' : props.entry.kind} class="xl" />}>
+      <Show when={icon()}>
+        <KindIcon kind={props.entry.isDir ? 'directory' : props.entry.kind} class="xl" />
+      </Show>
+      <Show when={src()}>
         {(s) => (
           <img
             src={s()}

@@ -1,4 +1,4 @@
-//! Image and video thumbnails with an on-disk cache.
+//! Image, video and audio cover art thumbnails with an on-disk cache.
 //!
 //! Thumbnails live at `<cache_dir>/thumbs/<key>.<jpg|png>`, where the key is the xxh3 of the
 //! source's canonical path, length, mtime and the requested size. Writes go through a temp
@@ -22,7 +22,7 @@ use tokio::sync::{Mutex, Semaphore, SemaphorePermit};
 
 use crate::config::Config;
 use crate::kind::{Kind, classify};
-use crate::media::FFMPEG_INPUT_GUARD;
+use crate::media::{FFMPEG_AUDIO_INPUT_GUARD, FFMPEG_INPUT_GUARD};
 use crate::safe_path::Resolved;
 
 /// The thumbnail edge lengths a client may ask for.
@@ -67,6 +67,7 @@ pub struct Thumb {
 enum Source {
     Image,
     Video,
+    Audio,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,7 +146,7 @@ impl Thumbs {
         self.enabled
     }
 
-    /// Shares the video subprocess budget with metadata requests.
+    /// Shares the ffmpeg subprocess budget with metadata requests.
     pub(crate) async fn ffmpeg_permit(&self) -> Option<SemaphorePermit<'_>> {
         self.ffmpeg.acquire().await.ok()
     }
@@ -162,15 +163,16 @@ impl Thumbs {
     }
 
     /// The cache key for `src` at `size`, or `None` when `src` can't have a thumbnail
-    /// (a folder, or a kind serv doesn't thumbnail).
+    /// (a folder, a kind serv doesn't thumbnail, or video or audio without ffmpeg).
     pub fn key_for(&self, src: &Resolved, size: u32, ffmpeg: Option<&Path>) -> Option<String> {
         source_kind(src, ffmpeg.is_some())?;
         Some(cache_key(src, size))
     }
 
     /// Returns the cached thumbnail for `src`, generating it first on a miss.
-    /// `None` means there is no thumbnail: unsupported kind, corrupt or oversized input, or a
-    /// failed ffmpeg run. Failures are logged as warnings.
+    /// `None` means there is no thumbnail: unsupported kind, corrupt or oversized input, an
+    /// audio file without cover art, or a failed ffmpeg run. Failures are logged as warnings;
+    /// missing cover art is normal and only logged at debug level.
     pub async fn get(
         &self,
         src: &Resolved,
@@ -283,6 +285,18 @@ impl Thumbs {
                     Ok(bytes) => (bytes, Ext::Jpg),
                     Err(e) => {
                         tracing::warn!("no video thumbnail for {shown}: {e}");
+                        return None;
+                    }
+                }
+            }
+            Source::Audio => {
+                let ffmpeg = ffmpeg?;
+                let _permit = self.ffmpeg_permit().await?;
+                match cover_thumb(ffmpeg, &src.fs_path, size, FFMPEG_TIMEOUT).await {
+                    Ok(Some(bytes)) => (bytes, Ext::Jpg),
+                    Ok(None) => return None,
+                    Err(e) => {
+                        tracing::warn!("no cover thumbnail for {shown}: {e}");
                         return None;
                     }
                 }
@@ -430,7 +444,11 @@ fn source_kind(src: &Resolved, have_ffmpeg: bool) -> Option<Source> {
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "ico" => {
             Some(Source::Image)
         }
-        _ if classify(name, false) == Kind::Video && have_ffmpeg => Some(Source::Video),
+        _ if have_ffmpeg => match classify(name, false) {
+            Kind::Video => Some(Source::Video),
+            Kind::Audio => Some(Source::Audio),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -571,18 +589,78 @@ async fn video_thumb(
         .args(["-f", "image2", "-c:v", "mjpeg", "pipe:1"]);
     let out = run_with_timeout(cmd, FFMPEG_TIMEOUT).await?;
     if !out.status.success() {
-        let preview = String::from_utf8_lossy(&out.stderr[..out.stderr.len().min(MAX_LOG_STDERR)]);
-        let preview = &preview[..preview.floor_char_boundary(MAX_LOG_STDERR)];
         return Err(ThumbError::Ffmpeg(format!(
             "ffmpeg exited with {}: {}",
             out.status,
-            preview.trim()
+            stderr_preview(&out.stderr)
         )));
     }
     if !out.stdout.starts_with(&[0xFF, 0xD8]) {
         return Err(ThumbError::Ffmpeg("ffmpeg produced no frame".into()));
     }
     Ok(out.stdout)
+}
+
+/// Extracts an audio file's embedded cover art with ffmpeg as a JPEG that fits inside
+/// `size` x `size`: the picture tagged as the front cover, else the first one. `None` when
+/// ffmpeg exits with an error for both, which is what a file without a picture does; its exit
+/// code and message differ by version, so neither is inspected. The two runs share `limit`.
+async fn cover_thumb(
+    ffmpeg: &Path,
+    path: &Path,
+    size: u32,
+    limit: Duration,
+) -> Result<Option<Vec<u8>>, ThumbError> {
+    let started = Instant::now();
+    let front = cover_command(ffmpeg, path, size, "v:m:comment:Cover (front)");
+    let mut out = run_with_timeout(front, limit).await?;
+    if !out.status.success() {
+        // No picture is tagged as the front cover, or that one can't be decoded.
+        let first = cover_command(ffmpeg, path, size, "v:0");
+        out = run_with_timeout(first, limit.saturating_sub(started.elapsed())).await?;
+    }
+    if !out.status.success() {
+        tracing::debug!(
+            path = %path.display(),
+            "no cover art: ffmpeg exited with {}: {}",
+            out.status,
+            stderr_preview(&out.stderr)
+        );
+        return Ok(None);
+    }
+    if !out.stdout.starts_with(&[0xFF, 0xD8]) {
+        return Err(ThumbError::Ffmpeg("ffmpeg produced no cover".into()));
+    }
+    Ok(Some(out.stdout))
+}
+
+/// The ffmpeg run that scales one picture of an audio file, picked by the stream specifier
+/// `stream`. A filtergraph input takes only the first stream that matches; `-map` would take
+/// every picture with the same tag and fail on the second.
+fn cover_command(ffmpeg: &Path, path: &Path, size: u32, stream: &str) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(ffmpeg);
+    cmd.args(["-nostdin", "-v", "error"])
+        .args(FFMPEG_AUDIO_INPUT_GUARD)
+        .arg("-max_pixels")
+        .arg(MAX_PIXELS.to_string())
+        .arg("-i")
+        .arg(path)
+        .arg("-filter_complex")
+        // Fit inside the square, keeping the aspect ratio and never upscaling.
+        .arg(format!(
+            "[0:{stream}]scale=w='min({size},iw)':h='min({size},ih)':force_original_aspect_ratio=decrease[cover]"
+        ))
+        .args(["-map", "[cover]", "-frames:v", "1"])
+        .args(["-f", "image2", "-c:v", "mjpeg", "pipe:1"]);
+    cmd
+}
+
+/// The start of a subprocess's stderr, short enough for a log line.
+fn stderr_preview(stderr: &[u8]) -> String {
+    let preview = String::from_utf8_lossy(&stderr[..stderr.len().min(MAX_LOG_STDERR)]);
+    preview[..preview.floor_char_boundary(MAX_LOG_STDERR)]
+        .trim()
+        .to_string()
 }
 
 /// The container duration in seconds, from ffprobe.
@@ -735,13 +813,18 @@ mod tests {
     }
 
     fn corrupt_image() -> (tempfile::TempDir, Thumbs, Resolved) {
+        source_file("bad.png", b"not a PNG")
+    }
+
+    /// A root holding one file called `name`, with the thumbnail cache inside it.
+    fn source_file(name: &str, bytes: &[u8]) -> (tempfile::TempDir, Thumbs, Resolved) {
         let root = tempfile::tempdir().unwrap();
         let mut config = Config::for_root(root.path());
         config.cache_dir = root.path().join("cache");
-        std::fs::write(root.path().join("bad.png"), b"not a PNG").unwrap();
+        std::fs::write(root.path().join(name), bytes).unwrap();
         let src = resolve(
             &Root::new(root.path()).unwrap(),
-            "/bad.png",
+            &format!("/{name}"),
             &ResolveOpts {
                 names: Default::default(),
                 follow_external_symlinks: false,
@@ -784,6 +867,138 @@ mod tests {
             assert!(thumbs.get(&src, 128, None, None).await.is_none());
         }
         assert_eq!(thumbs.generated(), 1);
+    }
+
+    #[tokio::test]
+    async fn audio_needs_ffmpeg() {
+        let (_root, thumbs, src) = source_file("song.mp3", b"ID3");
+        assert_eq!(source_kind(&src, true), Some(Source::Audio));
+        assert_eq!(source_kind(&src, false), None);
+        assert_eq!(thumbs.key_for(&src, 128, None), None);
+        assert!(thumbs.get(&src, 128, None, None).await.is_none());
+        assert_eq!(thumbs.generated(), 0);
+    }
+
+    /// An executable shell script standing in for ffmpeg.
+    #[cfg(unix)]
+    fn fake_ffmpeg(dir: &Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = dir.join("ffmpeg");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    /// How many times a fake ffmpeg that appends a line to `ffmpeg.runs` has run.
+    #[cfg(unix)]
+    fn runs(dir: &Path) -> usize {
+        std::fs::read_to_string(dir.join("ffmpeg.runs")).map_or(0, |runs| runs.lines().count())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn audio_without_cover_is_remembered() {
+        let (root, thumbs, src) = source_file("song.mp3", b"ID3");
+        let ffmpeg = fake_ffmpeg(root.path(), "echo run >> \"$0.runs\"\nexit 1");
+        for _ in 0..2 {
+            assert!(thumbs.get(&src, 128, Some(&ffmpeg), None).await.is_none());
+        }
+        assert_eq!(thumbs.generated(), 1);
+        // The front cover and then the first picture, and neither again.
+        assert_eq!(runs(root.path()), 2);
+        assert!(!thumbs.dir().exists(), "nothing was cached on disk");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn audio_cover_is_cached_and_guarded() {
+        let (root, thumbs, src) = source_file("song.mp3", b"ID3");
+        let ffmpeg = fake_ffmpeg(
+            root.path(),
+            r#"printf '%s\n' "$@" >> "$0.args"
+printf '\377\330\377\331'"#,
+        );
+        let first = thumbs.get(&src, 256, Some(&ffmpeg), None).await.unwrap();
+        assert_eq!(first.mime, "image/jpeg");
+        let second = thumbs.get(&src, 256, Some(&ffmpeg), None).await.unwrap();
+        assert_eq!(second.key, first.key);
+        assert_eq!(second.mime, "image/jpeg");
+        assert_eq!(thumbs.generated(), 1);
+
+        let recorded = std::fs::read_to_string(root.path().join("ffmpeg.args")).unwrap();
+        let args: Vec<&str> = recorded.lines().collect();
+        let at = |flag: &str, value: &str| {
+            args.windows(2)
+                .position(|pair| pair == [flag, value])
+                .unwrap_or_else(|| panic!("no {flag} {value} in {args:?}"))
+        };
+        let formats = at("-format_whitelist", "mp3,mov,flac,ogg,wav,aac,matroska");
+        let pixels = at("-max_pixels", "100000000");
+        let input = at("-i", src.fs_path.to_str().unwrap());
+        let graph = at(
+            "-filter_complex",
+            "[0:v:m:comment:Cover (front)]scale=w='min(256,iw)':h='min(256,ih)':force_original_aspect_ratio=decrease[cover]",
+        );
+        assert!(
+            formats < pixels && pixels < input && input < graph,
+            "{args:?}"
+        );
+        at("-protocol_whitelist", "file");
+        at("-map", "[cover]");
+        let inputs = args.iter().filter(|arg| **arg == "-i").count();
+        assert_eq!(inputs, 1, "one run when there is a front cover");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn audio_cover_falls_back_to_the_first_picture() {
+        let (root, thumbs, src) = source_file("song.mp3", b"ID3");
+        let ffmpeg = fake_ffmpeg(
+            root.path(),
+            r#"echo "$*" >> "$0.args"
+case "$*" in *"Cover (front)"*) exit 1 ;; esac
+printf '\377\330\377\331'"#,
+        );
+        assert!(thumbs.get(&src, 128, Some(&ffmpeg), None).await.is_some());
+        assert_eq!(thumbs.generated(), 1);
+
+        let recorded = std::fs::read_to_string(root.path().join("ffmpeg.args")).unwrap();
+        let [front, first] = recorded.lines().collect::<Vec<_>>()[..] else {
+            panic!("expected two runs: {recorded}");
+        };
+        // The same guard, pixel cap and output options; only the picture differs.
+        assert_eq!(
+            front.replace("[0:v:m:comment:Cover (front)]", "[0:v:0]"),
+            first
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn audio_cover_runs_share_one_time_limit() {
+        let (root, _thumbs, src) = source_file("song.mp3", b"ID3");
+        // Each run fits the limit on its own, both together don't.
+        let ffmpeg = fake_ffmpeg(
+            root.path(),
+            r#"echo run >> "$0.runs"
+sleep 2
+case "$*" in *"Cover (front)"*) exit 1 ;; esac
+printf '\377\330\377\331'"#,
+        );
+        let out = cover_thumb(&ffmpeg, &src.fs_path, 128, Duration::from_secs(3)).await;
+        assert!(matches!(out, Err(ThumbError::Ffmpeg(_))), "{out:?}");
+        assert_eq!(runs(root.path()), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn audio_cover_timeout_does_not_start_the_second_run() {
+        let (root, _thumbs, src) = source_file("song.mp3", b"ID3");
+        let ffmpeg = fake_ffmpeg(root.path(), "echo run >> \"$0.runs\"\nexec sleep 30");
+        let out = cover_thumb(&ffmpeg, &src.fs_path, 128, Duration::from_secs(2)).await;
+        assert!(matches!(out, Err(ThumbError::Ffmpeg(_))), "{out:?}");
+        assert_eq!(runs(root.path()), 1);
     }
 
     #[test]

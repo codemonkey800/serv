@@ -474,7 +474,7 @@ docker run --rm -p 8080:8080 -v "$PWD:/data:ro" -v serv-cache:/var/cache/serv gh
 
 With `--read-only` and no volume there, add `--tmpfs /var/cache/serv`. If the cache folder isn't writable, serv still starts, but every thumbnail is a 404 and the log shows a `could not cache the thumbnail` warning. `SERV_NO_THUMBS=1` turns thumbnails off.
 
-**`ffmpeg` isn't in the image.** It is optional: without it you get image thumbnails but no video thumbnails or video metadata. To add it, build a small image of your own on top of the official one:
+**`ffmpeg` isn't in the image.** It is optional: without it you get image thumbnails but no video thumbnails, no audio cover art thumbnails and no video metadata. To add it, build a small image of your own on top of the official one:
 
 ```dockerfile
 FROM ghcr.io/codemonkey800/serv:latest

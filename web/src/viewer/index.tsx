@@ -409,6 +409,8 @@ export function ViewerFrame() {
               entry={current()}
               src={src()}
               siblings={siblings()}
+              // A single file has no listing, so there is nothing to wait for.
+              pending={!entries() && !(single() && archive() == null)}
               onEnded={() => step(1)}
               setActions={setActions}
               edit={editable()}

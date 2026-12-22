@@ -4183,6 +4183,64 @@ async fn video_thumbnails_refuse_playlists() {
     }
 }
 
+#[tokio::test]
+async fn audio_thumbnails_refuse_playlists() {
+    if which::which("ffmpeg").is_err() {
+        eprintln!("skipping audio_thumbnails_refuse_playlists: ffmpeg is not on PATH");
+        return;
+    }
+    let fx = fixture(|_| {}).await;
+    let outside_video = fx.outer.join("outside/real.mp4");
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=64x64:rate=5",
+            "-t",
+            "2",
+        ])
+        .args(["-pix_fmt", "yuv420p"])
+        .arg(&outside_video)
+        .status()
+        .expect("run ffmpeg");
+    assert!(status.success());
+    let abs = outside_video.display().to_string();
+    let hls = format!(
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2,\n{abs}\n#EXT-X-ENDLIST\n"
+    );
+    for name in ["hls.mp3", "hls.m4a", "hls.ogg"] {
+        write(&fx.root.join(name), hls.as_bytes());
+    }
+    for name in ["concat.flac", "concat.wav"] {
+        write(
+            &fx.root.join(name),
+            format!("ffconcat version 1.0\nfile {abs}\n").as_bytes(),
+        );
+    }
+    write(
+        &fx.root.join("concat.mp3"),
+        b"ffconcat version 1.0\nfile ../outside/real.mp4\n",
+    );
+    for name in [
+        "hls.mp3",
+        "hls.m4a",
+        "hls.ogg",
+        "concat.flac",
+        "concat.wav",
+        "concat.mp3",
+    ] {
+        let res = get(&fx, &format!("/__serv/thumb?path=/{name}&size=128")).await;
+        assert_eq!(res.status, 404, "{name}");
+    }
+    let cached: Vec<_> = std::fs::read_dir(fx.ts.cache.path().join("thumbs"))
+        .map(|rd| rd.flatten().collect())
+        .unwrap_or_default();
+    assert!(cached.is_empty(), "{cached:?}");
+}
+
 // ---------------------------------------------------------------------------------------
 // Single write switches
 // ---------------------------------------------------------------------------------------

@@ -1,10 +1,12 @@
 import { For, Show } from '@solidjs/web';
 import { createEffect, createMemo, createSignal, onCleanup } from 'solid-js';
 import { listings } from '../../api/cache';
-import { zipEntryUrl } from '../../api/client';
+import { thumbUrl, zipEntryUrl } from '../../api/client';
+import { currentInfo } from '../../api/info';
 import type { Entry } from '../../api/types';
 import { dir, entry as zipEntryParam, navigate, path, rawUrl, viewUrl } from '../../app/router';
 import { showHidden } from '../../browser/order';
+import { markThumbFailed, thumbFailed } from '../../browser/sizes';
 import { Icon, KindIcon } from '../../lib/icons';
 import { useShortcut } from '../../lib/keys';
 import { createVirtualizer } from '../../lib/virtual';
@@ -47,9 +49,38 @@ export default function AudioViewer(props: ViewerProps) {
     const l = listings.get(dir(), showHidden()) ?? listings.get(dir(), true);
     return l ? findCover(l.entries) : null;
   });
+
+  // Without a folder image, the track's embedded art (the server's thumbnail of it) is used. It is
+  // loaded off the page first, so the icon stays until there is a picture to show.
+  const [embedded, setEmbedded] = createSignal<string | null>(null, { ownedWrite: true });
+  // A memo, so that the effect runs only when the URL changes: `thumbFailed` also changes when any
+  // other file's thumbnail fails.
+  const probeUrl = createMemo(() => {
+    // Until the listing is in, a folder image can't be ruled out.
+    if (props.pending || cover() || zipEntryParam() != null) return null;
+    const i = currentInfo();
+    if (!i?.thumbs || !i.ffmpeg) return null;
+    const p = props.entry.path;
+    const url = thumbUrl(p, 512);
+    // This player's failures are recorded under the URL, so they don't take the grid's thumbnail away.
+    return thumbFailed(p) || thumbFailed(url) ? null : url;
+  });
+  createEffect(probeUrl, (url) => {
+    setEmbedded(null);
+    if (url == null) return;
+    const probe = new Image();
+    probe.onload = () => setEmbedded(url);
+    probe.onerror = () => markThumbFailed(url);
+    probe.src = url;
+    // A late answer for a previous track is ignored.
+    return () => {
+      probe.onload = null;
+      probe.onerror = null;
+    };
+  });
   const coverSrc = () => {
     const c = cover();
-    return c ? bytesUrl(c) : null;
+    return c ? bytesUrl(c) : embedded();
   };
 
   // ---- navigation ----

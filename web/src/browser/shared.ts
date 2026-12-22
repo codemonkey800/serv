@@ -38,7 +38,7 @@ export function thumbSrc(e: Entry, info: Info | undefined): string | null {
   if (e.isDir || !info?.thumbs) return null;
   if (e.mime === 'image/svg+xml' || /\.svg$/i.test(e.name)) return rawUrl(e.path);
   if (e.kind === 'image') return thumbUrl(e.path, 256);
-  if (e.kind === 'video' && info.ffmpeg) return thumbUrl(e.path, 256);
+  if ((e.kind === 'video' || e.kind === 'audio') && info.ffmpeg) return thumbUrl(e.path, 256);
   return null;
 }
 

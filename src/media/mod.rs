@@ -40,14 +40,24 @@ impl Default for Media {
 /// How long ffprobe may run before it is killed.
 pub const FFPROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Input options for every ffmpeg and ffprobe run on a served file. Only plain local file
-/// reads and the demuxers of serv's video kinds are allowed, so a crafted "video" (an HLS or
-/// ffconcat playlist, for one) can't pull in files outside the root or reach the network.
+/// Input options for every ffmpeg and ffprobe run on a served video file. Only plain local
+/// file reads and the demuxers of serv's video kinds are allowed, so a crafted "video" (an HLS
+/// or ffconcat playlist, for one) can't pull in files outside the root or reach the network.
 pub const FFMPEG_INPUT_GUARD: [&str; 4] = [
     "-protocol_whitelist",
     "file",
     "-format_whitelist",
     "mov,matroska,ogg,avi",
+];
+
+/// Input options for ffmpeg runs on a served audio file. Only plain local file reads and the
+/// demuxers of serv's audio kinds are allowed, so a playlist under an audio name can't pull in
+/// other files.
+pub const FFMPEG_AUDIO_INPUT_GUARD: [&str; 4] = [
+    "-protocol_whitelist",
+    "file",
+    "-format_whitelist",
+    "mp3,mov,flac,ogg,wav,aac,matroska",
 ];
 
 /// Characters escaped in one path segment of a URL path or a query value.

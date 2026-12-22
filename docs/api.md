@@ -167,7 +167,7 @@ GET  /__serv/api/meta?path=          {width?, height?, exif: {label: value}|null
 GET  /__serv/api/subtitles?path=     {tracks:[{path, src, lang|null, label, format: "vtt"|"srt"}]}
 GET  /__serv/api/zip/list?path=&prefix=   {prefix, entries:[{name, entry, isDir, size, compressedSize, mtime|null, kind}]}
 GET  /__serv/zip/entry?path=&entry=  raw decompressed entry bytes
-GET  /__serv/thumb?path=&size=128|256|512   image/jpeg or image/png; 404 = no thumbnail
+GET  /__serv/thumb?path=&size=128|256|512   image/jpeg or image/png; images, plus videos and audio cover art with ffmpeg; 404 = no thumbnail
 GET  /__serv/vtt?path=               text/vtt (converts .srt)
 GET  /__serv/download?path=&format=zip|tar|tar.gz   a folder as a streamed zip, tar or tar.gz
 PUT  /__serv/api/fs/upload?path=<dir>&name=<rel name>&onConflict=fail|overwrite|rename   raw body -> Entry
@@ -204,7 +204,7 @@ method returns 405 with code `bad_request`.
 - **info**: `rootName` is the root folder's name, or its full path when it has none. `auth` is true when at least one user is defined.
   `user` is the caller's name, or `null` for an anonymous caller. `signIn` is the URL that starts a sign-in, `/__serv?login` (`/files/__serv?login` under a path prefix), and is `null` unless the caller is anonymous and a user is defined. The UI adds `&next=` and links to it. `info` needs no permission beyond the gate.
   `file` is `null` when serving a folder. When serving a single file it is that file's Entry, with `path` set to `/<name>`, and `rootName` is the served name (the link's name for a symlink).
-  `thumbs` is false with `--no-thumbs`. `readme` is false with `--no-readme`. `ffmpeg` is true when ffmpeg was found on PATH.
+  `thumbs` is false with `--no-thumbs`. `readme` is false with `--no-readme`. `ffmpeg` is true when ffmpeg was found on PATH; it enables video thumbnails and audio cover art thumbnails.
   `title` is the `--title` text, trimmed and not escaped. It is left out when the flag isn't set. It is a label only: `rootName`, download names and the WebDAV display name don't change.
   `writable` is true when the caller holds a write operation in any folder, even when `can` has none, so the UI loads its write layer when only a subfolder is writable. `can` lists the caller's operations at the root, in the same
   order as a Listing's `can`; each Listing's `can` gives them per folder.
@@ -256,7 +256,11 @@ method returns 405 with code `bad_request`.
   ZIP entry streams and folder downloads share 16 concurrent stream slots per server.
   When all slots are in use, either endpoint returns a JSON error with status 503,
   code `busy` and `Retry-After: 1`.
-- **thumb**: any other `size` gives 400. With `--no-thumbs`, every request gets 404.
+- **thumb**: png, jpg, jpeg, gif, webp, bmp, tif, tiff and ico images have thumbnails without ffmpeg. Videos, and
+  audio files with embedded cover art, have them when ffmpeg is on PATH. An audio file's thumbnail is its
+  front cover, or else its first picture. An audio file without cover art gets 404, as does any other
+  file without a thumbnail.
+  Any other `size` gives 400. With `--no-thumbs`, every request gets 404.
   Thumbnail responses carry an `ETag`, `Cache-Control: private, max-age=86400`, and
   `X-Content-Type-Options: nosniff`. A matching `If-None-Match` gets 304 with the same headers.
 - **download**:
