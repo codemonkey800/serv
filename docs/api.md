@@ -256,9 +256,10 @@ method returns 405 with code `bad_request`.
   ZIP entry streams and folder downloads share 16 concurrent stream slots per server.
   When all slots are in use, either endpoint returns a JSON error with status 503,
   code `busy` and `Retry-After: 1`.
-- **thumb**: png, jpg, jpeg, gif, webp, bmp, tif, tiff and ico images always have thumbnails. Videos, and
-  audio files with embedded cover art, have them when ffmpeg is on PATH. An audio file without
-  cover art gets 404, as does any other file without a thumbnail.
+- **thumb**: png, jpg, jpeg, gif, webp, bmp, tif, tiff and ico images have thumbnails without ffmpeg. Videos, and
+  audio files with embedded cover art, have them when ffmpeg is on PATH. An audio file's thumbnail is its
+  front cover, or else its first picture. An audio file without cover art gets 404, as does any other
+  file without a thumbnail.
   Any other `size` gives 400. With `--no-thumbs`, every request gets 404.
   Thumbnail responses carry an `ETag`, `Cache-Control: private, max-age=86400`, and
   `X-Content-Type-Options: nosniff`. A matching `If-None-Match` gets 304 with the same headers.

@@ -35,4 +35,4 @@ Video and images play in your browser, so your browser decides what it can decod
 
 ## Video thumbnails and metadata
 
-`ffmpeg` is optional. When it's on your `PATH`, serv adds video thumbnails in grid view and video metadata. It also makes the embedded cover art of an audio file its thumbnail in grid view, and the player shows that art when the folder has no cover image. Neither works with `--no-thumbs`, and the player looks for no embedded art in a track inside an archive.
+`ffmpeg` is optional. When it's on your `PATH`, serv adds video thumbnails in grid view and video metadata. It also makes the embedded cover art of an audio file (the front cover, or else the first picture) its thumbnail in grid view, and the player shows that art when the folder has no cover image. Neither works with `--no-thumbs`, and the player looks for no embedded art in a track inside an archive.
