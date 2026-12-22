@@ -530,12 +530,15 @@ const MAX_DELETE_DEPTH: usize = 256;
 #[cfg(unix)]
 const DELETE_TREE_CONFLICT: &str = "the folder holds entries that can't be deleted here";
 
-/// How much one walk for a delete may take on: entries in all, and levels below its folder.
+/// How much one walk for a delete may take on: entries in all, levels below its folder, and,
+/// for the trash, the one device it may not leave.
 #[cfg(unix)]
 #[derive(Clone, Copy)]
 struct Limits {
     entries: usize,
     depth: usize,
+    /// `Some` refuses anything on another device. A delete on request doesn't care.
+    device: Option<u64>,
 }
 
 #[cfg(unix)]
@@ -544,6 +547,7 @@ impl Limits {
     const DELETE: Self = Self {
         entries: MAX_DELETE_ENTRIES,
         depth: MAX_DELETE_DEPTH,
+        device: None,
     };
 }
 
@@ -565,8 +569,12 @@ fn check_delete_name(name: &OsStr, names: &NameFilter) -> WriteResult<()> {
     Ok(())
 }
 
+/// Refuses, before anything is touched, a tree a recursive delete can't take as a whole. With
+/// a `device`, that includes one holding an entry on another device, such as a mount.
 #[cfg(unix)]
-fn check_delete_tree(path: &Path, names: &NameFilter) -> WriteResult<()> {
+fn check_delete_tree(path: &Path, names: &NameFilter, device: Option<u64>) -> WriteResult<()> {
+    use walkdir::os::unix::MetadataExt;
+
     let entries = walkdir::WalkDir::new(path)
         .follow_links(false)
         .follow_root_links(false)
@@ -577,6 +585,11 @@ fn check_delete_tree(path: &Path, names: &NameFilter) -> WriteResult<()> {
         let entry = entry.map_err(io::Error::from)?;
         check_delete_limits(Limits::DELETE, index, entry.depth())?;
         check_delete_name(entry.file_name(), names)?;
+        if let Some(device) = device
+            && entry.metadata().map_err(io::Error::from)?.dev() != device
+        {
+            return Err(WriteError::Conflict(trash::TRASH_HOLDS_OTHER_FS));
+        }
     }
     Ok(())
 }
@@ -612,7 +625,7 @@ pub fn delete(ctx: &Ctx, path: &str, recursive: bool) -> WriteResult<()> {
     if src.lmeta.is_dir() {
         if recursive {
             #[cfg(unix)]
-            check_delete_tree(&src.path, &ctx.names)?;
+            check_delete_tree(&src.path, &ctx.names, None)?;
             remove_delete_tree(&src.dir, OsStr::new(&src.name), &src.lmeta, &ctx.names)?;
         } else {
             src.dir

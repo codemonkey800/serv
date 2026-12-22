@@ -4,9 +4,11 @@
 //! ([`item_name`]). Inside it the entry sits at its real root-relative path, so restoring it is
 //! a copy back into the root. Every step acts through [`Folder`] handles, and the move is one
 //! rename that never replaces anything. It never falls back to a copy or a permanent delete.
+//! A folder that holds another device, such as a mount, is not moved.
 //!
 //! [`run_purger`] removes item folders for good once the time in their name is `--trash-expiry`
-//! old. It removes nothing else from the trash.
+//! old. It removes nothing else from the trash, and nothing on another device than the trash
+//! folder's.
 
 use std::ffi::OsStr;
 use std::io;
@@ -35,6 +37,8 @@ const TRASH_NOT_FOLDER: &str = "the trash folder (.serv-trash) is not a folder, 
                                 deleted while --trash is on";
 const TRASH_OTHER_FS: &str = "this is on a different filesystem than the trash folder, so it can't \
                               be deleted while --trash is on";
+pub(super) const TRASH_HOLDS_OTHER_FS: &str = "this folder holds another filesystem, such as a \
+                                               mount, so it can't be deleted while --trash is on";
 const TRASH_BUSY: &str = "this is in use or is a mount point, so it can't be moved to the trash";
 const TRASH_TOO_DEEP: &str = "this is nested too deeply to move to the trash";
 
@@ -131,25 +135,34 @@ pub(crate) fn ensure(root: &Path) -> io::Result<()> {
 /// The delete of `src` with `--trash`: the same checks as a permanent delete, then a move into
 /// a new item folder. The caller holds `MOVE_GATE` and has run `check_pinned`.
 pub(super) fn discard(ctx: &Ctx, src: &Existing, recursive: bool) -> WriteResult<()> {
-    let name = OsStr::new(&src.name);
-    if src.lmeta.is_dir() {
-        if recursive {
-            check_delete_tree(&src.path, &ctx.names)?;
-        } else {
-            check_empty(&src.dir, name)?;
-        }
-    }
     if src.real_parent.components().count() > MAX_TRASH_PARENT_DEPTH {
         return Err(WriteError::Conflict(TRASH_TOO_DEEP));
     }
     let root = &ctx.root.canon;
     let trash = open(root, true)?;
+    if src.lmeta.is_dir() {
+        check_folder(ctx, src, recursive, trash.fstat()?.dev())?;
+    }
     let item = new_item(&trash)?;
     let moved = move_into(root, &trash, &item, src);
     if moved.is_err() {
         remove_empty_item(root, &trash, &Path::new(&item).join(&src.real_parent));
     }
     moved
+}
+
+/// Refuses a folder that can't be moved to a trash on `device`. The rename alone would take
+/// along whatever is mounted further down, and the purge would delete the files there. A file
+/// needs no check: the rename itself refuses one on another filesystem.
+fn check_folder(ctx: &Ctx, src: &Existing, recursive: bool, device: u64) -> WriteResult<()> {
+    if src.lmeta.dev() != device {
+        return Err(WriteError::Conflict(TRASH_OTHER_FS));
+    }
+    if recursive {
+        check_delete_tree(&src.path, &ctx.names, Some(device))
+    } else {
+        check_empty(&src.dir, OsStr::new(&src.name))
+    }
 }
 
 /// A delete without `recursive` takes an empty folder only.
@@ -230,7 +243,7 @@ fn remove_empty_item(root: &Path, trash: &Folder, made: &Path) {
 /// Removes the items of the trash of `root`, the canonical served folder, that are at least
 /// `expiry` old at `now`, and returns how many went. Only a real folder with a name serv writes
 /// is an item: everything else in the trash is left alone, as is an item from the future. An
-/// item that can't be removed is tried again on the next call.
+/// item that can't be removed, such as one holding a mount, is tried again on the next call.
 pub(crate) fn purge(root: &Path, now: SystemTime, expiry: Duration) -> usize {
     let expired = |name: &str| {
         item_time(name)
@@ -245,6 +258,13 @@ pub(crate) fn purge(root: &Path, now: SystemTime, expiry: Duration) -> usize {
             return 0;
         }
     };
+    let device = match trash.folder().fstat() {
+        Ok(found) => found.dev(),
+        Err(e) => {
+            debug!("cannot read the trash folder: {e}");
+            return 0;
+        }
+    };
     let mut removed = 0;
     for name in names {
         let _mutation = MOVE_GATE.read().unwrap_or_else(PoisonError::into_inner);
@@ -255,7 +275,7 @@ pub(crate) fn purge(root: &Path, now: SystemTime, expiry: Duration) -> usize {
         if !is_folder {
             continue;
         }
-        match remove::remove_trash_item(root, &Path::new(TRASH_DIR).join(&name)) {
+        match remove::remove_trash_item(root, &Path::new(TRASH_DIR).join(&name), device) {
             Ok(()) => {
                 debug!(item = %name, "removed an expired trash item");
                 removed += 1;
@@ -298,7 +318,7 @@ pub(crate) async fn run_purger(root: PathBuf, expiry: Duration) {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::sync::Arc;
     use std::time::UNIX_EPOCH;
 
@@ -503,6 +523,33 @@ mod tests {
         assert_eq!(fs::read(root.join("sub/file")).unwrap(), b"newer");
         assert_eq!(fs::read(kept).unwrap(), b"inside");
         assert_eq!(entries(&root.join(TRASH_DIR)), 0);
+    }
+
+    #[test]
+    fn a_folder_on_or_holding_another_device_is_refused() {
+        let (_dir, root) = fixture();
+        fs::create_dir_all(root.join("tree/sub")).unwrap();
+        fs::write(root.join("tree/sub/file"), b"data").unwrap();
+        fs::create_dir(root.join("empty")).unwrap();
+        let ctx = ctx_for(&root);
+        let here = fs::metadata(&root).unwrap().dev();
+        let tree = locate(&ctx, Op::Delete, "/tree").unwrap();
+        let empty = locate(&ctx, Op::Delete, "/empty").unwrap();
+
+        check_folder(&ctx, &tree, true, here).unwrap();
+        check_folder(&ctx, &empty, false, here).unwrap();
+
+        // The folder itself is elsewhere, as a mount point is.
+        for (src, recursive) in [(&tree, true), (&empty, true), (&empty, false)] {
+            let result = check_folder(&ctx, src, recursive, here + 1);
+            assert!(is_conflict(&result, TRASH_OTHER_FS), "{result:?}");
+        }
+        // Something below it is, as with a mount further down.
+        check_delete_tree(&tree.path, &ctx.names, Some(here)).unwrap();
+        let result = check_delete_tree(&tree.path, &ctx.names, Some(here + 1));
+        assert!(is_conflict(&result, TRASH_HOLDS_OTHER_FS), "{result:?}");
+        // A permanent delete doesn't look at devices.
+        check_delete_tree(&tree.path, &ctx.names, None).unwrap();
     }
 
     #[test]

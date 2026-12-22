@@ -559,7 +559,9 @@ At startup, `--write` or any `--allow-*` flag, with or without a folder, on a no
   With `--trash`, the entry is moved to the [trash](write-mode.md#trash) in one rename, with the
   same checks and the same answers. It also gives 409 `conflict` when the entry is on a different
   filesystem than the trash folder (`this is on a different filesystem than the trash folder, so
-  it can't be deleted while --trash is on`), is a mount point or in use (`this is in use or is a
+  it can't be deleted while --trash is on`), is a folder that holds another filesystem, such as a
+  mount (`this folder holds another filesystem, such as a mount, so it can't be deleted while
+  --trash is on`; a bind mount of the same filesystem can't be detected), is a mount point or in use (`this is in use or is a
   mount point, so it can't be moved to the trash`), is in a folder more than 128 levels below the
   root (`this is nested too deeply to move to the trash`), or `.serv-trash` isn't a folder (`the
   trash folder (.serv-trash) is not a folder, so nothing can be deleted while --trash is on`).
