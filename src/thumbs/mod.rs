@@ -292,7 +292,7 @@ impl Thumbs {
             Source::Audio => {
                 let ffmpeg = ffmpeg?;
                 let _permit = self.ffmpeg_permit().await?;
-                match cover_thumb(ffmpeg, &src.fs_path, size).await {
+                match cover_thumb(ffmpeg, &src.fs_path, size, FFMPEG_TIMEOUT).await {
                     Ok(Some(bytes)) => (bytes, Ext::Jpg),
                     Ok(None) => return None,
                     Err(e) => {
@@ -602,23 +602,23 @@ async fn video_thumb(
 }
 
 /// Extracts an audio file's embedded cover art with ffmpeg as a JPEG that fits inside
-/// `size` x `size`. `None` when ffmpeg exits with an error, which is what a file without a
-/// picture does; its exit code and message differ by version, so neither is inspected.
-async fn cover_thumb(ffmpeg: &Path, path: &Path, size: u32) -> Result<Option<Vec<u8>>, ThumbError> {
-    let mut cmd = tokio::process::Command::new(ffmpeg);
-    cmd.args(["-nostdin", "-v", "error"])
-        .args(FFMPEG_AUDIO_INPUT_GUARD)
-        .arg("-max_pixels")
-        .arg(MAX_PIXELS.to_string())
-        .arg("-i")
-        .arg(path)
-        .args(["-map", "0:v:0", "-frames:v", "1", "-vf"])
-        // Fit inside the square, keeping the aspect ratio and never upscaling.
-        .arg(format!(
-            "scale=w='min({size},iw)':h='min({size},ih)':force_original_aspect_ratio=decrease"
-        ))
-        .args(["-f", "image2", "-c:v", "mjpeg", "pipe:1"]);
-    let out = run_with_timeout(cmd, FFMPEG_TIMEOUT).await?;
+/// `size` x `size`: the picture tagged as the front cover, else the first one. `None` when
+/// ffmpeg exits with an error for both, which is what a file without a picture does; its exit
+/// code and message differ by version, so neither is inspected. The two runs share `limit`.
+async fn cover_thumb(
+    ffmpeg: &Path,
+    path: &Path,
+    size: u32,
+    limit: Duration,
+) -> Result<Option<Vec<u8>>, ThumbError> {
+    let started = Instant::now();
+    let front = cover_command(ffmpeg, path, size, "v:m:comment:Cover (front)");
+    let mut out = run_with_timeout(front, limit).await?;
+    if !out.status.success() {
+        // No picture is tagged as the front cover, or that one can't be decoded.
+        let first = cover_command(ffmpeg, path, size, "v:0");
+        out = run_with_timeout(first, limit.saturating_sub(started.elapsed())).await?;
+    }
     if !out.status.success() {
         tracing::debug!(
             path = %path.display(),
@@ -632,6 +632,27 @@ async fn cover_thumb(ffmpeg: &Path, path: &Path, size: u32) -> Result<Option<Vec
         return Err(ThumbError::Ffmpeg("ffmpeg produced no cover".into()));
     }
     Ok(Some(out.stdout))
+}
+
+/// The ffmpeg run that scales one picture of an audio file, picked by the stream specifier
+/// `stream`. A filtergraph input takes only the first stream that matches; `-map` would take
+/// every picture with the same tag and fail on the second.
+fn cover_command(ffmpeg: &Path, path: &Path, size: u32, stream: &str) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(ffmpeg);
+    cmd.args(["-nostdin", "-v", "error"])
+        .args(FFMPEG_AUDIO_INPUT_GUARD)
+        .arg("-max_pixels")
+        .arg(MAX_PIXELS.to_string())
+        .arg("-i")
+        .arg(path)
+        .arg("-filter_complex")
+        // Fit inside the square, keeping the aspect ratio and never upscaling.
+        .arg(format!(
+            "[0:{stream}]scale=w='min({size},iw)':h='min({size},ih)':force_original_aspect_ratio=decrease[cover]"
+        ))
+        .args(["-map", "[cover]", "-frames:v", "1"])
+        .args(["-f", "image2", "-c:v", "mjpeg", "pipe:1"]);
+    cmd
 }
 
 /// The start of a subprocess's stderr, short enough for a log line.
@@ -869,15 +890,23 @@ mod tests {
         path
     }
 
+    /// How many times a fake ffmpeg that appends a line to `ffmpeg.runs` has run.
+    #[cfg(unix)]
+    fn runs(dir: &Path) -> usize {
+        std::fs::read_to_string(dir.join("ffmpeg.runs")).map_or(0, |runs| runs.lines().count())
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn audio_without_cover_is_remembered() {
         let (root, thumbs, src) = source_file("song.mp3", b"ID3");
-        let ffmpeg = fake_ffmpeg(root.path(), "exit 1");
+        let ffmpeg = fake_ffmpeg(root.path(), "echo run >> \"$0.runs\"\nexit 1");
         for _ in 0..2 {
             assert!(thumbs.get(&src, 128, Some(&ffmpeg), None).await.is_none());
         }
         assert_eq!(thumbs.generated(), 1);
+        // The front cover and then the first picture, and neither again.
+        assert_eq!(runs(root.path()), 2);
         assert!(!thumbs.dir().exists(), "nothing was cached on disk");
     }
 
@@ -887,7 +916,7 @@ mod tests {
         let (root, thumbs, src) = source_file("song.mp3", b"ID3");
         let ffmpeg = fake_ffmpeg(
             root.path(),
-            r#"printf '%s\n' "$@" > "$0.args"
+            r#"printf '%s\n' "$@" >> "$0.args"
 printf '\377\330\377\331'"#,
         );
         let first = thumbs.get(&src, 256, Some(&ffmpeg), None).await.unwrap();
@@ -907,16 +936,69 @@ printf '\377\330\377\331'"#,
         let formats = at("-format_whitelist", "mp3,mov,flac,ogg,wav,aac,matroska");
         let pixels = at("-max_pixels", "100000000");
         let input = at("-i", src.fs_path.to_str().unwrap());
-        let map = at("-map", "0:v:0");
+        let graph = at(
+            "-filter_complex",
+            "[0:v:m:comment:Cover (front)]scale=w='min(256,iw)':h='min(256,ih)':force_original_aspect_ratio=decrease[cover]",
+        );
         assert!(
-            formats < pixels && pixels < input && input < map,
+            formats < pixels && pixels < input && input < graph,
             "{args:?}"
         );
         at("-protocol_whitelist", "file");
-        at(
-            "-vf",
-            "scale=w='min(256,iw)':h='min(256,ih)':force_original_aspect_ratio=decrease",
+        at("-map", "[cover]");
+        let inputs = args.iter().filter(|arg| **arg == "-i").count();
+        assert_eq!(inputs, 1, "one run when there is a front cover");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn audio_cover_falls_back_to_the_first_picture() {
+        let (root, thumbs, src) = source_file("song.mp3", b"ID3");
+        let ffmpeg = fake_ffmpeg(
+            root.path(),
+            r#"echo "$*" >> "$0.args"
+case "$*" in *"Cover (front)"*) exit 1 ;; esac
+printf '\377\330\377\331'"#,
         );
+        assert!(thumbs.get(&src, 128, Some(&ffmpeg), None).await.is_some());
+        assert_eq!(thumbs.generated(), 1);
+
+        let recorded = std::fs::read_to_string(root.path().join("ffmpeg.args")).unwrap();
+        let [front, first] = recorded.lines().collect::<Vec<_>>()[..] else {
+            panic!("expected two runs: {recorded}");
+        };
+        // The same guard, pixel cap and output options; only the picture differs.
+        assert_eq!(
+            front.replace("[0:v:m:comment:Cover (front)]", "[0:v:0]"),
+            first
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn audio_cover_runs_share_one_time_limit() {
+        let (root, _thumbs, src) = source_file("song.mp3", b"ID3");
+        // Each run fits the limit on its own, both together don't.
+        let ffmpeg = fake_ffmpeg(
+            root.path(),
+            r#"echo run >> "$0.runs"
+sleep 2
+case "$*" in *"Cover (front)"*) exit 1 ;; esac
+printf '\377\330\377\331'"#,
+        );
+        let out = cover_thumb(&ffmpeg, &src.fs_path, 128, Duration::from_secs(3)).await;
+        assert!(matches!(out, Err(ThumbError::Ffmpeg(_))), "{out:?}");
+        assert_eq!(runs(root.path()), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn audio_cover_timeout_does_not_start_the_second_run() {
+        let (root, _thumbs, src) = source_file("song.mp3", b"ID3");
+        let ffmpeg = fake_ffmpeg(root.path(), "echo run >> \"$0.runs\"\nexec sleep 30");
+        let out = cover_thumb(&ffmpeg, &src.fs_path, 128, Duration::from_secs(2)).await;
+        assert!(matches!(out, Err(ThumbError::Ffmpeg(_))), "{out:?}");
+        assert_eq!(runs(root.path()), 1);
     }
 
     #[test]
