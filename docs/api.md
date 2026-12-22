@@ -794,14 +794,16 @@ tail -c +$((off + 1)) big.iso | curl -u me -X PATCH -T - \
 Run the `off=` and `tail` lines again after an interruption to continue. The web UI sends a file in pieces of
 8 MiB, one `PATCH` each and one after the other, each from the `Upload-Offset` of the answer before it, with a
 random token per queued file. A file of up to 8 MiB is one `PATCH`. The web UI starts each retry with a
-`HEAD`, retries a network error, 408, 429, 502, 503 and 504 after 1, 2, 4, 8, 15 and then 30 seconds (the
+`HEAD`, retries a network error, 408, 429, 499, 502, 503 and 504 after 1, 2, 4, 8, 15 and then 30 seconds (the
 `online` event cuts the wait short and drops the request in flight), counts a request that gets no answer as a
-network error (30 seconds for a `HEAD`, 5 minutes once a `PATCH`'s piece is all sent, or 30 seconds without
-progress while sending), re-syncs on a 409 with an `Upload-Offset` (a 409 that keeps repeating with no
-progress is shown as a failure, never as a name conflict), frees the partial with a `DELETE` on Cancel and on
-Skip, and gives up after 10 failures in a row with no progress (a stored piece is progress). The row shows
-`Resuming…` meanwhile. The token lives with the queue item, so Retry and the Overwrite, Skip and Keep both
-choices continue the same upload, but a page reload starts again.
+network error (30 seconds for a `HEAD`; for a `PATCH`, 5 minutes while no byte of it is reported sent, as when
+it waits in the browser for a free connection, 30 seconds without progress once sending has started, and
+5 minutes once its piece is all sent), re-syncs on a 409 with an `Upload-Offset` (a 409 that keeps repeating
+with no progress is shown as a failure, never as a name conflict), frees the partial with a `DELETE` on Cancel
+and on Skip, and gives up after 10 failures in a row with no progress (progress means the server holds more of
+the file than it did at any earlier point of the attempt). The row shows `Resuming…` meanwhile. The token lives
+with the queue item, so Retry and the Overwrite, Skip and Keep both choices continue the same upload, but a
+page reload starts again.
 
 ##### Expiry and cleanup
 
