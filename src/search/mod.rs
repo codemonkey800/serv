@@ -148,7 +148,7 @@ pub fn build_index(root: &Path, opts: IndexOpts) -> Index {
             link_canon = Some(canon);
             (meta.is_dir(), Some(meta))
         } else {
-            (file_type.is_dir(), entry.metadata().ok())
+            (file_type.is_dir(), walked_metadata(&entry))
         };
         let Some(mut entry) = make_entry(root, entry.path(), is_dir) else {
             continue;
@@ -164,6 +164,20 @@ pub fn build_index(root: &Path, opts: IndexOpts) -> Index {
         index.entries.push(entry);
     }
     index
+}
+
+/// The metadata of a walked entry that is not a link.
+#[cfg(not(windows))]
+fn walked_metadata(entry: &ignore::DirEntry) -> Option<std::fs::Metadata> {
+    entry.metadata().ok()
+}
+
+/// The metadata of a walked entry that is not a link. The walker's own is what the folder scan
+/// saw, which NTFS can leave stale for a file that is open for writing or was changed through
+/// another hard link, so this reads the file's, as listings do.
+#[cfg(windows)]
+fn walked_metadata(entry: &ignore::DirEntry) -> Option<std::fs::Metadata> {
+    std::fs::symlink_metadata(entry.path()).ok()
 }
 
 fn make_entry(root: &Path, path: &Path, is_dir: bool) -> Option<IndexEntry> {
