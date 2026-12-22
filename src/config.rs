@@ -157,6 +157,10 @@ pub struct Config {
     pub upload_mode: Option<UploadMode>,
     /// Raw `--upload-expiry` value. Use [`Config::upload_expiry`].
     pub upload_expiry: Option<String>,
+    /// `--trash`: a delete moves the entry into the trash folder. Use [`Config::trash`].
+    pub trash: bool,
+    /// Raw `--trash-expiry` value. Use [`Config::trash_expiry`].
+    pub trash_expiry: Option<String>,
     pub follow_external_symlinks: bool,
     pub cache_dir: PathBuf,
     pub thumbs: bool,
@@ -323,6 +327,8 @@ impl Config {
             max_upload: cli.max_upload,
             upload_mode: cli.upload_mode,
             upload_expiry: cli.upload_expiry,
+            trash: cli.trash,
+            trash_expiry: cli.trash_expiry,
             follow_external_symlinks: cli.follow_external_symlinks,
             cache_dir: cli.cache_dir.unwrap_or_else(default_cache_dir),
             thumbs: !cli.no_thumbs,
@@ -396,6 +402,8 @@ impl Config {
             max_upload: None,
             upload_mode: None,
             upload_expiry: None,
+            trash: false,
+            trash_expiry: None,
             follow_external_symlinks: false,
             cache_dir: std::env::temp_dir().join("serv-test-cache"),
             thumbs: true,
@@ -519,6 +527,24 @@ impl Config {
                 Some(_) => {}
             }
         }
+        if let Some(raw) = &self.trash_expiry {
+            let flag = self.named("trash_expiry", "--trash-expiry");
+            match parse_duration(raw) {
+                None => bail!(
+                    "{flag} {raw:?} is not a duration; use a number with an optional s, m, h or d suffix, like 12h, 7d or 30d"
+                ),
+                Some(d) if d.is_zero() => {
+                    bail!("{flag} can't be 0; use a duration like 30d")
+                }
+                Some(_) => {}
+            }
+        }
+        if self.trash && !cfg!(unix) {
+            let flag = self.named("trash", "--trash");
+            bail!(
+                "{flag} works only on Unix (Linux, macOS, BSD), because this system can't purge the trash safely; remove it"
+            );
+        }
         if self.webdav && !self.show_dir {
             bail!(
                 "--webdav needs directory listings, because PROPFIND is a folder listing; \
@@ -612,6 +638,10 @@ impl Config {
             let flag = self.named("webdav", "--webdav");
             bail!("{flag} needs a folder to mount, but PATH is the file {root}");
         }
+        if self.trash {
+            let flag = self.named("trash", "--trash");
+            bail!("{flag} needs a folder, but PATH is the file {root}");
+        }
         if self.spa.is_some() {
             let flag = self.named("spa", "--spa");
             bail!("{flag} needs a folder, but PATH is the file {root}");
@@ -622,7 +652,7 @@ impl Config {
             match names.why(&name) {
                 Some(Excluded::Reserved) => {
                     bail!(
-                        "{name:?} is a name serv reserves for its upload temp files, but PATH is \
+                        "{name:?} is a name serv reserves for itself, but PATH is \
                          that file ({root}): rename it, or serve its folder"
                     );
                 }
@@ -1105,6 +1135,21 @@ impl Config {
             .unwrap_or(DEFAULT_UPLOAD_EXPIRY)
     }
 
+    /// `--trash-expiry`: how long the trash keeps a deleted item. Default 30 days. An invalid
+    /// value, which `validate` rejects, also reads as the default.
+    pub fn trash_expiry(&self) -> Duration {
+        self.trash_expiry
+            .as_deref()
+            .and_then(parse_duration)
+            .filter(|d| !d.is_zero())
+            .unwrap_or(DEFAULT_TRASH_EXPIRY)
+    }
+
+    /// The trash's retention with `--trash`; `None` when deletes are permanent.
+    pub fn trash(&self) -> Option<Duration> {
+        self.trash.then(|| self.trash_expiry())
+    }
+
     /// The names serv never lists or serves: dotfiles with `--no-dotfiles`, and `--hide` matches.
     pub fn names(&self) -> Result<NameFilter> {
         NameFilter::new(self.dotfiles, &self.hide)
@@ -1285,6 +1330,9 @@ pub fn parse_size(s: &str) -> Option<u64> {
 
 /// How long an unfinished upload is kept when `--upload-expiry` is not given.
 pub const DEFAULT_UPLOAD_EXPIRY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How long the trash keeps a deleted item when `--trash-expiry` is not given.
+pub const DEFAULT_TRASH_EXPIRY: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// Parses durations like `90` (seconds), `30s`, `15m`, `24h`, `7d`. Units are case-insensitive
 /// and the number is a whole number, so `1.5h` is refused.

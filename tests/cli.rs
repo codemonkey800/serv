@@ -8,7 +8,8 @@ use std::time::Duration;
 use serv::access::Scheme;
 use serv::cli::Cli;
 use serv::config::{
-    Config, DEFAULT_ROBOTS, DEFAULT_UPLOAD_EXPIRY, default_root_in, parse_duration, parse_size,
+    Config, DEFAULT_ROBOTS, DEFAULT_TRASH_EXPIRY, DEFAULT_UPLOAD_EXPIRY, default_root_in,
+    parse_duration, parse_size,
 };
 use serv::layers::log::LogFormat;
 use serv::sort::{SortKey, SortOrder};
@@ -107,6 +108,11 @@ fn defaults() {
     assert_eq!(c.upload_expiry, None);
     assert_eq!(c.upload_expiry(), Duration::from_secs(24 * 60 * 60));
     assert_eq!(c.upload_expiry(), DEFAULT_UPLOAD_EXPIRY);
+    assert!(!c.trash);
+    assert_eq!(c.trash(), None);
+    assert_eq!(c.trash_expiry, None);
+    assert_eq!(c.trash_expiry(), Duration::from_secs(30 * 24 * 60 * 60));
+    assert_eq!(c.trash_expiry(), DEFAULT_TRASH_EXPIRY);
     assert!(!c.follow_external_symlinks);
     assert!(c.cache_dir.ends_with("serv") || c.cache_dir.ends_with("serv-cache"));
     assert!(c.thumbs && c.qr && c.readme);
@@ -1910,6 +1916,60 @@ fn validate_upload_expiry() {
 }
 
 #[test]
+fn trash_flag_and_env() {
+    let days = |n: u64| Some(Duration::from_secs(n * 86_400));
+    let c = parse(&["--trash"]);
+    assert!(c.trash);
+    assert_eq!(c.trash(), days(30));
+    assert_eq!(parse(&["--trash", "--trash-expiry", "7d"]).trash(), days(7));
+    let c = parse(&["--trash-expiry", "90"]);
+    assert_eq!(c.trash_expiry.as_deref(), Some("90"));
+    assert_eq!(c.trash_expiry(), Duration::from_secs(90));
+    assert_eq!(c.trash(), None);
+    let env = [("SERV_TRASH", "true"), ("SERV_TRASH_EXPIRY", "7d")];
+    assert_eq!(try_parse_env(&[], &env).unwrap().trash(), days(7));
+    let c = try_parse_env(&["--trash-expiry", "1d"], &env).unwrap();
+    assert_eq!(c.trash(), days(1));
+    let env = [("SERV_TRASH", ""), ("SERV_TRASH_EXPIRY", "")];
+    let c = try_parse_env(&[], &env).unwrap();
+    assert!(!c.trash);
+    assert_eq!(c.trash_expiry, None);
+}
+
+#[test]
+fn validate_trash_expiry() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = valid(&root);
+    // Checked whether or not `--trash` is set.
+    for trash in [false, cfg!(unix)] {
+        c.trash = trash;
+        for bad in ["soon", "1.5h", "5x", ""] {
+            c.trash_expiry = Some(bad.into());
+            let e = err_of(&c);
+            assert!(e.contains("--trash-expiry") && e.contains(bad), "{e}");
+        }
+        for zero in ["0", "0s", "0d"] {
+            c.trash_expiry = Some(zero.into());
+            let e = err_of(&c);
+            assert!(e.contains("--trash-expiry") && e.contains('0'), "{e}");
+        }
+        c.trash_expiry = Some("12h".into());
+        c.validate().unwrap();
+        assert_eq!(c.trash_expiry(), Duration::from_secs(12 * 3600));
+    }
+}
+
+#[cfg(not(unix))]
+#[test]
+fn trash_is_refused_off_unix() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = valid(&root);
+    c.trash = true;
+    let e = err_of(&c);
+    assert!(e.contains("--trash") && e.contains("Unix"), "{e}");
+}
+
+#[test]
 fn validate_max_upload() {
     let root = tempfile::tempdir().unwrap();
     let mut c = valid(&root);
@@ -2274,6 +2334,7 @@ fn env_vars_set_every_kind_of_value() {
         ("SERV_MIMETYPES", "my.types"),
         ("SERV_MAX_UPLOAD", "2G"),
         ("SERV_UPLOAD_EXPIRY", "12h"),
+        ("SERV_TRASH_EXPIRY", "7d"),
         ("SERV_SHOW_DIR", "false"),
         ("SERV_INDEX", "false"),
     ]);
@@ -2288,6 +2349,7 @@ fn env_vars_set_every_kind_of_value() {
     assert_eq!(c.mimetypes, Some(PathBuf::from("my.types")));
     assert_eq!(c.max_upload.as_deref(), Some("2G"));
     assert_eq!(c.upload_expiry.as_deref(), Some("12h"));
+    assert_eq!(c.trash_expiry.as_deref(), Some("7d"));
     assert!(!c.show_dir && !c.index);
 }
 
@@ -2305,6 +2367,7 @@ fn env_vars_turn_every_switch_on() {
         ("SERV_LIVE_RELOAD", "true"),
         ("SERV_WRITE", "true"),
         ("SERV_WEBDAV", "true"),
+        ("SERV_TRASH", "true"),
         ("SERV_UNSAFE_OPEN_WRITE", "true"),
         ("SERV_FOLLOW_EXTERNAL_SYMLINKS", "true"),
         ("SERV_NO_THUMBS", "true"),
@@ -2315,6 +2378,7 @@ fn env_vars_turn_every_switch_on() {
     assert!(c.random_route);
     assert!(c.gzip && c.brotli && !c.compress && c.silent && c.utc && c.log_ip && c.tls);
     assert!(!c.dotfiles && c.live_reload && c.write && c.webdav && c.unsafe_open_write);
+    assert!(c.trash);
     assert!(c.follow_external_symlinks && !c.thumbs && !c.readme && !c.qr);
 }
 
