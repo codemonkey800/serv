@@ -593,9 +593,43 @@ describe('grid thumbnails', () => {
     expect(again.container.querySelector('[data-path="/d/pic.png"] img')).toBeNull();
   });
 
+  const withSong = () => listing(D, [...basic().entries, entry(D, 'song.mp3', 'audio')]);
+  const SONG = '[data-path="/d/song.mp3"]';
+
+  it('asks for audio cover art and keeps the icon underneath', async () => {
+    setView('grid');
+    const { container } = await mount(D, { lists: { [D]: withSong() } });
+    expect(container.querySelector(`${SONG} img`)).toHaveAttribute('src', '/__serv/thumb?path=/d/song.mp3&size=256');
+    expect(container.querySelector(`${SONG} .thumb svg.glyph`)).not.toBeNull();
+    expect(container.querySelector(`${SONG} .thumb`)).toHaveClass('ico');
+    expect(container.querySelector('[data-path="/d/pic.png"] .thumb svg.glyph')).toBeNull();
+  });
+
+  it('keeps the icon on an audio file without cover art and does not ask again', async () => {
+    setView('grid');
+    const { container, unmount } = await mount(D, { lists: { [D]: withSong() } });
+    fireEvent.error(container.querySelector(`${SONG} img`)!);
+    flush();
+    expect(container.querySelector(`${SONG} img`)).toBeNull();
+    expect(container.querySelector(`${SONG} .thumb svg.glyph`)).not.toBeNull();
+    unmount();
+    const again = render(() => <Browser />);
+    await settle();
+    expect(again.container.querySelector(`${SONG} .thumb svg.glyph`)).not.toBeNull();
+    expect(again.container.querySelector(`${SONG} img`)).toBeNull();
+  });
+
+  it('does not ask for audio cover art without ffmpeg', async () => {
+    setView('grid');
+    const { container } = await mount(D, { lists: { [D]: withSong() }, info: { ...INFO, ffmpeg: false } });
+    expect(container.querySelector(`${SONG} img`)).toBeNull();
+    expect(container.querySelector(`${SONG} .thumb svg.glyph`)).not.toBeNull();
+    expect(container.querySelector('[data-path="/d/pic.png"] img')).not.toBeNull();
+  });
+
   it('skips thumbnails when info.thumbs is false', async () => {
     setView('grid');
-    const { container } = await mount(D, { lists: { [D]: basic() }, info: { ...INFO, thumbs: false } });
+    const { container } = await mount(D, { lists: { [D]: withSong() }, info: { ...INFO, thumbs: false } });
     expect(container.querySelector('img')).toBeNull();
   });
 });
