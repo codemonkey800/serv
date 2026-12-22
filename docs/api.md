@@ -255,7 +255,7 @@ method returns 405 with code `bad_request`.
   - An entry whose metadata could not be read matches no filter, but still matches by name.
   - A number too large to hold counts as the largest possible instead of failing.
 
-  With filters and no name, every `score` is 0, `indices` is empty, and the first filter sets the order: `size:` with `>`, `>=`, `=` or no operator is largest first, `size:` with `<` or `<=` smallest first, `newer:` newest first and `older:` oldest first. Ties go to the shorter path. With a name, the order is the name match's, as without filters.
+  With filters and no name, every `score` is 0, `indices` is empty, and the first filter sets the order: `size:` with `>`, `>=`, `=` or no operator is largest first, `size:` with `<` or `<=` smallest first, `newer:` newest first and `older:` oldest first. Ties go to the shorter path. Negated words (`!tmp`) exclude results but don't change the filter's order, so a name made only of them is ordered this way too. With any other word in the name, the order is the name match's, as without filters.
 
   Files over 100 MB modified in the last 7 days: `curl 'http://127.0.0.1:8080/__serv/api/search?q=size:%3E100mb+newer:7d'`
 - **size**: totals for a folder, recursive, without following symlinks. `path` defaults to

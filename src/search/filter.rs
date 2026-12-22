@@ -14,7 +14,7 @@ const DAY_MS: u64 = 24 * HOUR_MS;
 /// An inclusive size range that holds nothing, and stays empty when intersected.
 const NO_SIZE: (u64, u64) = (1, 0);
 
-/// What a filter-only query is sorted by. The first filter in the query picks it.
+/// What a query with no words to match is sorted by. The first filter in the query picks it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Order {
     Largest,

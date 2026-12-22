@@ -4,7 +4,8 @@
 //! background when a query arrives after it went stale. Queries score every entry with
 //! `nucleo-matcher` on a blocking thread and keep the best `limit` with a bounded heap.
 //! Size and date [`filter`]s in the query drop entries before they are scored, using the sizes
-//! and times stored in the index, and order the results of a query that has no name part.
+//! and times stored in the index, and order the results of a query with no words to match: no
+//! name part, or only negated words.
 
 pub mod filter;
 
@@ -687,7 +688,7 @@ pub fn dir_size(
 }
 
 /// Ordering key: higher rank first, then shorter path, then index order. The rank is the fuzzy
-/// score, or [`Resolved::rank`] for a query of filters only.
+/// score, or [`Resolved::rank`] for filters with no words to match.
 type Key = (u64, Reverse<usize>, Reverse<usize>);
 
 /// Indexes with more entries than this are scanned on several threads.
@@ -803,6 +804,10 @@ fn top_keys(index: &Index, range: std::ops::Range<usize>, scan: &QueryScan<'_>) 
         cancelled,
     } = *scan;
     let everything = filter.uniform() == Some(true);
+    // A negated word only excludes and scores 0, so with no other word every hit would tie:
+    // the filters order those, as they do a query of filters only.
+    let filter_order =
+        filters.filter(|_| pattern.is_none_or(|p| p.atoms.iter().all(|atom| atom.negative)));
     let mut matcher = Matcher::new(nucleo_matcher::Config::DEFAULT.match_paths());
     let mut buf = Vec::new();
     let mut heap: BinaryHeap<Reverse<Key>> = BinaryHeap::with_capacity(limit + 1);
@@ -828,13 +833,14 @@ fn top_keys(index: &Index, range: std::ops::Range<usize>, scan: &QueryScan<'_>) 
         if filters.is_some_and(|f| !f.matches(e.is_dir, e.size, e.mtime_ms)) {
             continue;
         }
-        let rank = match pattern {
+        let score = match pattern {
             Some(pattern) => match score_entry(e, pattern, &mut matcher, &mut buf, None) {
-                Some(score) => u64::from(score),
+                Some(score) => score,
                 None => continue,
             },
-            None => filters.map_or(0, |f| f.rank(e.size, e.mtime_ms)),
+            None => 0,
         };
+        let rank = filter_order.map_or(u64::from(score), |f| f.rank(e.size, e.mtime_ms));
         let key = (rank, Reverse(e.path.len()), Reverse(i));
         if heap.len() < limit {
             heap.push(Reverse(key));
@@ -1094,6 +1100,49 @@ mod tests {
     }
 
     #[test]
+    fn filters_order_a_query_of_only_negated_words() {
+        let root = Path::new("/r");
+        let now_ms: i64 = 1_800_000_000_000;
+        let day_ms: i64 = 86_400_000;
+        // The shorter the path, the older and smaller the file.
+        let index = Index {
+            entries: [
+                ("/r/a.txt", 10, 3),
+                ("/r/middle.txt", 20, 2),
+                ("/r/the-longest.txt", 30, 1),
+                ("/r/tmp.txt", 40, 0),
+            ]
+            .into_iter()
+            .filter_map(|(path, size, days_old)| {
+                let mut e = make_entry(root, Path::new(path), false)?;
+                e.size = size;
+                e.mtime_ms = now_ms - days_old * day_ms;
+                Some(e)
+            })
+            .collect(),
+            truncated: false,
+        };
+        let longest_first = ["/the-longest.txt", "/middle.txt", "/a.txt"];
+        let shortest_first = ["/a.txt", "/middle.txt", "/the-longest.txt"];
+        for (q, want) in [
+            ("newer:7d !tmp", longest_first),
+            ("newer:7d !tmp !zzz", longest_first),
+            ("size:>0 !tmp", longest_first),
+            ("size:<1kb !tmp", shortest_first),
+            ("older:0m !tmp", shortest_first),
+        ] {
+            assert_eq!(found(&index, q, None, 10), want, "{q}");
+            assert_eq!(found(&index, q, None, 1), want[..1], "{q}");
+        }
+        // A word to match keeps the score's order, and so does a query with no filter.
+        assert_eq!(
+            found(&index, "txt !tmp newer:7d", None, 10),
+            found(&index, "txt !tmp", None, 10)
+        );
+        assert_eq!(found(&index, "!tmp", None, 10), shortest_first);
+    }
+
+    #[test]
     fn parallel_query_matches_single_pass() {
         let root = Path::new("/r");
         let mut index = Index::default();
@@ -1126,6 +1175,8 @@ mod tests {
             ("size:<3", Some("/dir4/"), 1000),
             ("older:1d", None, 1000),
             ("needle3 size:>1000", None, 100),
+            ("size:>500 !needle3", None, 100),
+            ("older:1d !sub1", Some("/dir4/"), 1),
         ] {
             let got = found(&index, q, prefix, limit);
             assert_eq!(got, single_pass(&index, q, prefix, limit), "{q}");
