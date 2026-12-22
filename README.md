@@ -210,7 +210,7 @@ Homebrew and the Linux packages (`.deb`, `.rpm` and AUR) also install shell comp
 
 </details>
 
-`ffmpeg` is optional. When it's on your `PATH`, serv adds video thumbnails and video metadata.
+`ffmpeg` is optional. When it's on your `PATH`, serv adds video thumbnails, audio cover art thumbnails and video metadata.
 
 ## Quick start
 
@@ -234,7 +234,7 @@ There are plenty of good file servers. serv is for when you want to *look at* wh
 
 | | serv | [miniserve](https://github.com/svenstaro/miniserve) | [dufs](https://github.com/sigoden/dufs) |
 | --- | --- | --- | --- |
-| Grid view with thumbnails | ✅ Images and video | — | — |
+| Grid view with thumbnails | ✅ Images, video and audio cover art | — | — |
 | In-browser viewers | ✅ 12 kinds | README only | Plain-text editor |
 | Search | Fuzzy, recursive | Name filter, one folder | Recursive name match |
 | Upload, rename, move, delete | ✅ | Upload, new folder, delete | ✅ |

@@ -10,7 +10,7 @@ The code, text and Markdown viewers can also edit the file. See [Editing in the 
 | --------- | ------- | ----- |
 | Image     | png, jpg, jpeg, gif, webp, avif, bmp, ico, svg, apng, tif, tiff, heic, heif | Zoom, rotate, EXIF info, slideshow. TIFF shows only in browsers that decode it, such as Safari |
 | Video     | mp4, m4v, webm, mov, mkv, ogv, avi | Subtitles from same-folder `.vtt` and `.srt` files, playback speed, picture in picture, resume |
-| Audio     | mp3, m4a, aac, ogg, oga, opus, wav, flac, weba | Plays the folder as a playlist |
+| Audio     | mp3, m4a, aac, ogg, oga, opus, wav, flac, weba | Plays the folder as a playlist. Shows the folder's cover image (`cover`, `folder` or `front`), or else the track's [embedded cover art](#video-thumbnails-and-metadata) |
 | PDF       | pdf | pdf.js, with find, outline, zoom, passwords and a dark-mode invert |
 | Markdown  | md, markdown, mdx | Rendered and sanitized, with Mermaid diagrams, footnotes and task lists |
 | Code      | rs, ts, js, py, go, c, sh, toml, yaml, css, sql and many more, plus Dockerfile and Makefile | Syntax highlighting for dozens of languages with Shiki, line wrap and copy |
@@ -35,4 +35,4 @@ Video and images play in your browser, so your browser decides what it can decod
 
 ## Video thumbnails and metadata
 
-`ffmpeg` is optional. When it's on your `PATH`, serv adds video thumbnails in grid view and video metadata.
+`ffmpeg` is optional. When it's on your `PATH`, serv adds video thumbnails in grid view and video metadata. It also makes the embedded cover art of an audio file its thumbnail in grid view, and the player shows that art when the folder has no cover image. Neither works with `--no-thumbs`, and the player looks for no embedded art in a track inside an archive.

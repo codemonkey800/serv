@@ -5,7 +5,7 @@ The README shows the rows where serv, miniserve and dufs differ most. This is th
 | | serv | [miniserve](https://github.com/svenstaro/miniserve) | [dufs](https://github.com/sigoden/dufs) | `python -m http.server` |
 | --- | --- | --- | --- | --- |
 | Single binary, no runtime | ✅ | ✅ | ✅ | Needs Python |
-| Grid view with thumbnails | ✅ Images and video | — | — | — |
+| Grid view with thumbnails | ✅ Images, video and audio cover art | — | — | — |
 | In-browser viewers | ✅ 12 kinds | README only | Plain-text editor | — |
 | Search | Fuzzy, recursive | Name filter, one folder | Recursive name match | — |
 | Upload, rename, move, delete | ✅ | Upload, new folder, delete | ✅ | — |
