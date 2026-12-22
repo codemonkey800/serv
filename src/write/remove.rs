@@ -190,7 +190,8 @@ fn remove_file(folder: &Folder, name: &OsStr) -> WriteResult<()> {
 /// another one put there since. POSIX cannot unlink by descriptor, so the instant between this
 /// check and the unlink remains. In it only a different, empty folder at the same name can be
 /// removed: a link fails with `ENOTDIR` and a folder with entries with `ENOTEMPTY`, both of
-/// which are conflicts. serv's own requests cannot be that racer (`MOVE_GATE`).
+/// which are conflicts. serv's own requests cannot be that racer: a delete holds `MOVE_GATE`,
+/// and no request reaches into the trash items the purge removes.
 fn remove_emptied(parent: &Folder, name: &OsStr, identity: &Stat) -> WriteResult<()> {
     #[cfg(test)]
     tests::run_before_remove(&parent.path().join(name));

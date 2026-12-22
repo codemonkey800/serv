@@ -279,9 +279,14 @@ pub(crate) fn purge(
     };
     let listed: HashSet<&str> = names.iter().map(String::as_str).collect();
     stuck.retain(|name| listed.contains(name.as_str()));
+    // A delete holds the gate for writing from before it makes its item folder until the entry
+    // is in it, so taking the gate once after the listing means every listed item is complete.
+    // It is let go before anything is removed: nothing in an item is reachable through serv and
+    // a new delete makes a new item folder, while holding it through the walks of a big item
+    // would stall every delete and, behind a waiting delete, every other write.
+    drop(MOVE_GATE.read().unwrap_or_else(PoisonError::into_inner));
     let mut removed = 0;
     for name in names {
-        let _mutation = MOVE_GATE.read().unwrap_or_else(PoisonError::into_inner);
         let is_folder = trash
             .folder()
             .lstat(OsStr::new(&name))
@@ -347,9 +352,12 @@ pub(crate) async fn run_purger(root: PathBuf, expiry: Duration) {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::fs;
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
-    use std::sync::{Arc, Mutex};
+    use std::rc::Rc;
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::thread;
     use std::time::UNIX_EPOCH;
 
     use super::super::{BEFORE_OPEN, locate};
@@ -657,6 +665,63 @@ mod tests {
                 .map(str::to_owned)
                 .collect()
         }
+    }
+
+    #[test]
+    fn purge_waits_for_a_delete_in_flight() {
+        let (_dir, root) = fixture();
+        let item = root.join(TRASH_DIR).join(aged(2 * DAY, 1));
+        fs::create_dir_all(&item).unwrap();
+        let (sent, done) = mpsc::channel();
+
+        // As `delete` holds it while the entry isn't in its item yet.
+        let delete = MOVE_GATE.write().unwrap_or_else(PoisonError::into_inner);
+        let purging = {
+            let root = root.clone();
+            thread::spawn(move || sent.send(purge_once(&root)).unwrap())
+        };
+        assert!(done.recv_timeout(Duration::from_millis(200)).is_err());
+        assert!(item.is_dir());
+        drop(delete);
+
+        assert_eq!(done.recv_timeout(Duration::from_secs(30)), Ok(1));
+        purging.join().unwrap();
+    }
+
+    /// Runs `check` at the start of the `n`th next folder open on this thread, 0 being the next.
+    fn before_nth_open(n: usize, check: impl FnOnce() + 'static) {
+        if n == 0 {
+            BEFORE_OPEN.set(Some(Box::new(move |_| check())));
+        } else {
+            BEFORE_OPEN.set(Some(Box::new(move |_| before_nth_open(n - 1, check))));
+        }
+    }
+
+    #[test]
+    fn purge_does_not_hold_the_gate_while_it_removes() {
+        let (_dir, root) = fixture();
+        let item = root.join(TRASH_DIR).join(aged(2 * DAY, 1));
+        fs::create_dir_all(item.join("docs")).unwrap();
+        fs::write(item.join("docs/a.txt"), b"data").unwrap();
+        let taken = Rc::new(Cell::new(None));
+        let (seen, inside) = (taken.clone(), item.clone());
+        // The opens are the root's for the listing, then two of the removal's: the second is
+        // between its look for another device and the removing.
+        before_nth_open(2, move || {
+            assert!(inside.join("docs/a.txt").is_file());
+            let (sent, got) = mpsc::channel();
+            thread::spawn(move || {
+                drop(MOVE_GATE.write().unwrap_or_else(PoisonError::into_inner));
+                let _ = sent.send(());
+            });
+            // Other tests hold the gate for a moment only; a purge holding it never lets go.
+            seen.set(Some(got.recv_timeout(Duration::from_secs(30)).is_ok()));
+        });
+
+        assert_eq!(purge_once(&root), 1);
+
+        assert_eq!(taken.get(), Some(true));
+        assert!(!item.exists());
     }
 
     #[test]
