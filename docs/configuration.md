@@ -99,7 +99,7 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `-e`, `--ext <EXT>`               | Extension tried for extension-less paths. Default `html` | `SERV_EXT` |
 | `-s`, `--silent`                  | No banner and no request log on the terminal. A `--log-file` is still written | `SERV_SILENT` |
 | `--cors[=HEADERS]`                | Enable CORS, optionally with extra allowed headers | `SERV_CORS` |
-| `--allowed-hosts <HOST>[,<HOST>...]` | Protect against DNS rebinding by allowing only literal IPs, localhost names, and [listed hostnames](#allowed-hosts) | `SERV_ALLOWED_HOSTS` |
+| `--allowed-hosts <HOST>[,<HOST>...]` | Protect against DNS rebinding by allowing only literal IPs, localhost names, and [listed hostnames](#allowed-hosts). Writes that aren't signed in also work on the listed hostnames | `SERV_ALLOWED_HOSTS` |
 | `--header <NAME: VALUE>`          | Add a [header](#custom-headers) to every response, like `--header 'X-Frame-Options: DENY'`. Repeat it for more. It never replaces a header serv sets | `SERV_HEADER` |
 | `-o[=PATH]`                       | Open the browser after starting | `SERV_OPEN` |
 | `-c <SECS>`                       | Cache-Control max-age. `-1` sends `no-store`. Unset sends `no-cache` with an ETag | `SERV_CACHE` |
@@ -317,6 +317,25 @@ matches subdomains at any depth and excludes the apex.
 IP literals, `localhost` and subdomains of `localhost` always pass the check. When enabled, a
 missing host or a host outside the allowlist receives HTTP 403. A config file with
 `allowed-hosts = []` enables the check with only the built-in hosts.
+
+**Writes without a login.** Without `--allowed-hosts`, a write that isn't signed in works only through
+an IP address, `localhost` or a `*.localhost` name, which blocks DNS rebinding. With the flag, it also
+works on the listed hostnames, because serv has already refused every other name with 403
+`host_not_allowed`. That covers a proxy that does its own authentication, with no logins in serv:
+
+```sh
+serv -a 127.0.0.1 --allow-upload --allowed-hosts files.example.com
+```
+
+- **A wildcard trusts every subdomain.** `*.example.com` lets these writes through on any subdomain of
+  `example.com`. List exact names unless you control every subdomain and its DNS.
+- **serv doesn't check who is asking.** Anyone who can reach serv at a listed name can use the write
+  operations open to `anyone`. Behind a reverse proxy with no serv logins, the proxy's authentication
+  is the only login.
+- **The rest is unchanged.** Writes still need the `X-Serv-Write: 1` header, and an `Origin` that is
+  sent must match the host. A non-loopback address still needs a login or `--unsafe-open-write` to
+  start (loopback and a Unix socket count as local). `curl -T` and WebDAV writes still need a login.
+- **An empty list adds nothing.** `allowed-hosts = []` lists no names.
 
 ## Custom headers
 

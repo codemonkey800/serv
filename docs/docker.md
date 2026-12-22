@@ -167,7 +167,7 @@ Put serv and the proxy on one Compose network and point the proxy at the service
 - **Don't strip the prefix.** serv expects `/files/a.txt` and removes `/files` itself.
 - **Pass the original `Host` header on.** Both examples below do.
 - **No buffering** for uploads and live reload. Traefik and Caddy stream by default.
-- **Write mode needs a login.** Behind a proxy the host is a domain name, so `--write` also needs `--auth` (or `SERV_USERNAME` and `SERV_PASSWORD`).
+- **Write mode needs a login or a listed domain.** Behind a proxy the host is a domain name, so `--write` also needs `--auth` (or `SERV_USERNAME` and `SERV_PASSWORD`), or the domain in `--allowed-hosts` (`SERV_ALLOWED_HOSTS`). The container binds `0.0.0.0`, so without a login serv also needs `--unsafe-open-write`. See [Writes without a serv login](reverse-proxy.md#writes-without-a-serv-login).
 - **Prefix examples carry a `healthcheck:` override.** The image's health check asks for `/__serv/health`, which is a 404 under `--path-prefix`. Docker then marks the container unhealthy, and Traefik drops unhealthy containers from its routing (Compose's `depends_on: condition: service_healthy` waits for it too).
 
 ### Traefik

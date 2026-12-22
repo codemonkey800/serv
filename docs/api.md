@@ -399,9 +399,12 @@ The `/__serv/api/fs/*` routes check these guards in order. Each failure is 403
 5. For a request that isn't signed in, the host must be an IPv4 or bracketed IPv6 literal, `localhost`,
    or a `*.localhost` name, compared case-insensitively with the port and a trailing dot
    dropped. It comes from `Host`, else the URI authority; none at all fails. This blocks DNS
-   rebinding, where an attacker's hostname resolves to serv and so looks same-origin. It applies to every
+   rebinding, where an attacker's hostname resolves to serv and so looks same-origin. It covers every
    anonymous write, with or without users defined: a signed-in request is safe, because browsers bind
-   basic credentials to the hostname.
+   basic credentials to the hostname. With [`--allowed-hosts`](configuration.md#allowed-hosts) set, this
+   guard is skipped: a request whose host isn't an IP literal, a localhost name or a listed name was
+   already answered 403 `host_not_allowed`. So a listed hostname passes, the subdomains of a wildcard
+   entry included.
 
 They never get CORS headers, even with `--cors`. That holds for a [`PUT` on a file's own path](#put-on-a-files-own-path) and its preflight too.
 

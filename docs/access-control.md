@@ -389,7 +389,7 @@ allow = { anyone = "upload", alice = "all" }
 
 - **It works through the API only, for now.** Uploads go through `fs/upload`. `curl -T` ([#22](https://github.com/codemonkey800/serv/issues/22)) is for signed-in callers only, so a visitor can't use it: a raw `PUT` that isn't signed in is a 401 even where a rule gives `anyone` `upload`. The browser UI can't use it: the folder page and `list` need `read`, so a visitor who opens `/drop/` gets a 401 and a login prompt. See [open question 11](#open-questions).
 - **It needs `--unsafe-open-write` on the default addresses (`0.0.0.0` and `::`).** It grants `anyone` a write operation ([startup checks](#startup-checks)).
-- **It needs an IP address or `localhost` in the URL.** Write guard 4 applies to every anonymous write, so a drop box reached by hostname always fails ([write guards](#write-guards)).
+- **It needs an IP address or `localhost` in the URL.** Write guard 4 applies to every anonymous write, so a drop box reached by hostname fails unless the hostname is listed in `--allowed-hosts`, which passes since [#128](https://github.com/codemonkey800/serv/issues/128) ([write guards](#write-guards)).
 - **It still answers 409** when a name is taken, so an uploader without `read` can learn that a name exists. With `onConflict=rename` the answer is a numbered name instead, which tells the uploader the same thing.
 
 ## Startup checks
@@ -459,7 +459,7 @@ On Unix, serv also warns, once on stderr and even with `--silent`, when group or
 The four guards in [`api.md`](api.md) stay, in the same order, with two changes.
 
 - **Guard 1** was "`--write` is on". It becomes "some rule grants a write operation", followed by the permission check for this caller and path.
-- **Guard 4**, the DNS rebinding check, applied "without `--username`". It now applies to every anonymous request, so an anonymous write needs an IP address or `localhost` in the URL. A signed-in request is safe, because browsers bind basic credentials to the hostname.
+- **Guard 4**, the DNS rebinding check, applied "without `--username`". It now applies to every anonymous request, so an anonymous write needs an IP address or `localhost` in the URL. A signed-in request is safe, because browsers bind basic credentials to the hostname. Since [#128](https://github.com/codemonkey800/serv/issues/128), a hostname listed in `--allowed-hosts` passes too.
 
 The raw `PUT` door ([#22](https://github.com/codemonkey800/serv/issues/22)) runs the same guards, with the header check swapped for two others:
 

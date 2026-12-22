@@ -169,7 +169,7 @@ Give `anyone` `upload` and nothing else, and visitors can put files in a folder 
 
 - **API only.** The folder page and the listing need `read`, so a visitor who opens `/drop/` gets a 401. Upload with `fs/upload`. `curl -T` needs a login, so it is not for visitors.
 - **Off loopback, it needs `--unsafe-open-write`.** A rule that gives `anyone` a write operation counts as an open write, so on the default addresses serv refuses to start without it.
-- **An IP address or `localhost` in the URL.** Writes that aren't signed in are refused for any other host name, whatever the rule says.
+- **An IP address or `localhost` in the URL, or a hostname listed in [`--allowed-hosts`](configuration.md#allowed-hosts).** Writes that aren't signed in are refused for any other host name, whatever the rule says.
 
 A name that is taken answers 409, so a visitor can learn that a name exists. With `onConflict=rename` the answer is a numbered name, which tells them the same.
 

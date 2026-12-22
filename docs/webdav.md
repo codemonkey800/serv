@@ -35,7 +35,7 @@ For `MOVE`, a rule boundary in either the requested paths or the real locations 
 - **Folder removal.** On Windows and other non-Unix platforms, `DELETE` on a folder and `COPY` with `Overwrite: T` (the default) over a folder return `409 Conflict` (`recursive folder deletion is unavailable on this platform`). This applies even to an empty folder. `MOVE` can still replace a folder and leaves the old folder hidden on disk.
 - **Trash.** With [`--trash`](write-mode.md#trash), `DELETE` moves the entry to the trash. What `PUT`, `MOVE` or `COPY` replaces doesn't go there.
 - **Folder swaps.** On Unix, a write that finds its folder swapped for a link, or replaced by something that isn't a folder, gets `409 Conflict` (`the folder changed during the request`) and changes nothing elsewhere. See the write-mode [safety checks](write-mode.md#safety-checks).
-- **No anonymous writes.** Anonymous visitors never write over WebDAV, even with `--write` on localhost or a rule that gives `anyone` upload.
+- **No anonymous writes.** Anonymous visitors never write over WebDAV, even with `--write` on localhost or on a host in `--allowed-hosts`, or with a rule that gives `anyone` upload.
 - **Login prompt.** Once a user is defined, an anonymous request under `/dav/` always gets a 401 with a challenge, even when `anyone` can read. See [Logins and permissions](auth.md#what-a-caller-without-read-sees).
 
 ## Per-folder permissions
