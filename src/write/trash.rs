@@ -10,6 +10,7 @@
 //! old. It removes nothing else from the trash, and nothing on another device than the trash
 //! folder's.
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -18,7 +19,7 @@ use std::time::{Duration, SystemTime};
 
 use time::macros::format_description;
 use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use super::folder::{Directory, Folder, PATH_CHANGED};
 use super::partial::sweep_interval;
@@ -242,9 +243,17 @@ fn remove_empty_item(root: &Path, trash: &Folder, made: &Path) {
 
 /// Removes the items of the trash of `root`, the canonical served folder, that are at least
 /// `expiry` old at `now`, and returns how many went. Only a real folder with a name serv writes
-/// is an item: everything else in the trash is left alone, as is an item from the future. An
-/// item that can't be removed, such as one holding a mount, is tried again on the next call.
-pub(crate) fn purge(root: &Path, now: SystemTime, expiry: Duration) -> usize {
+/// is an item: everything else in the trash is left alone, as is an item from the future.
+///
+/// An item that can't be removed, such as one holding a mount or a folder without write
+/// permission, is tried again on the next call. `stuck` holds the names of those already warned
+/// about, so each is warned about once; names that are no longer listed leave it.
+pub(crate) fn purge(
+    root: &Path,
+    now: SystemTime,
+    expiry: Duration,
+    stuck: &mut HashSet<String>,
+) -> usize {
     let expired = |name: &str| {
         item_time(name)
             .and_then(|made| now.duration_since(made).ok())
@@ -252,7 +261,10 @@ pub(crate) fn purge(root: &Path, now: SystemTime, expiry: Duration) -> usize {
     };
     let (trash, names) = match list(root, expired) {
         Ok(listed) => listed,
-        Err(WriteError::Path(PathError::NotFound)) => return 0,
+        Err(WriteError::Path(PathError::NotFound)) => {
+            stuck.clear();
+            return 0;
+        }
         Err(e) => {
             debug!("cannot read the trash folder: {e:?}");
             return 0;
@@ -265,6 +277,8 @@ pub(crate) fn purge(root: &Path, now: SystemTime, expiry: Duration) -> usize {
             return 0;
         }
     };
+    let listed: HashSet<&str> = names.iter().map(String::as_str).collect();
+    stuck.retain(|name| listed.contains(name.as_str()));
     let mut removed = 0;
     for name in names {
         let _mutation = MOVE_GATE.read().unwrap_or_else(PoisonError::into_inner);
@@ -280,7 +294,18 @@ pub(crate) fn purge(root: &Path, now: SystemTime, expiry: Duration) -> usize {
                 debug!(item = %name, "removed an expired trash item");
                 removed += 1;
             }
-            Err(e) => debug!(item = %name, "cannot remove an expired trash item: {e:?}"),
+            Err(e) if stuck.contains(&name) => {
+                debug!(item = %name, "cannot remove an expired trash item: {e:?}");
+            }
+            Err(e) => {
+                let item = root.join(TRASH_DIR).join(&name);
+                warn!(
+                    item = %item.display(),
+                    "cannot remove an expired trash item, so it stays until this is fixed or it \
+                     is removed by hand: {e:?}"
+                );
+                stuck.insert(name);
+            }
         }
     }
     removed
@@ -304,14 +329,19 @@ fn list(root: &Path, wanted: impl Fn(&str) -> bool) -> WriteResult<(Directory, V
 pub(crate) async fn run_purger(root: PathBuf, expiry: Duration) {
     let mut tick = tokio::time::interval(sweep_interval(expiry));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut stuck = HashSet::new();
     loop {
         // The first tick is immediate.
         tick.tick().await;
         let root = root.clone();
-        let purged = tokio::task::spawn_blocking(move || purge(&root, SystemTime::now(), expiry));
-        if let Err(e) = purged.await {
+        let purged = tokio::task::spawn_blocking(move || {
+            purge(&root, SystemTime::now(), expiry, &mut stuck);
+            stuck
+        });
+        stuck = purged.await.unwrap_or_else(|e| {
             debug!("trash purge failed: {e}");
-        }
+            HashSet::new()
+        });
     }
 }
 
@@ -319,7 +349,7 @@ pub(crate) async fn run_purger(root: PathBuf, expiry: Duration) {
 mod tests {
     use std::fs;
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::time::UNIX_EPOCH;
 
     use super::super::{BEFORE_OPEN, locate};
@@ -590,6 +620,82 @@ mod tests {
         UNIX_EPOCH + Duration::from_secs(1_798_366_530)
     }
 
+    /// One purge at [`purge_time`] with nothing warned about yet.
+    fn purge_once(root: &Path) -> usize {
+        purge(root, purge_time(), DAY, &mut HashSet::new())
+    }
+
+    /// Collects what is logged while it is the subscriber.
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Log {
+        /// Runs `f` and returns the lines it logged.
+        fn during(f: impl FnOnce()) -> Vec<String> {
+            let log = Self::default();
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            tracing::subscriber::with_default(subscriber, f);
+            let bytes = log.0.lock().unwrap();
+            String::from_utf8_lossy(&bytes)
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+    }
+
+    #[test]
+    fn purge_warns_once_about_an_item_it_cannot_remove() {
+        let (_dir, root) = fixture();
+        let name = aged(2 * DAY, 1);
+        let item = root.join(TRASH_DIR).join(&name);
+        let locked = item.join("docs/locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(locked.join("kept.txt"), b"data").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+        let unlock = || fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        // Privileged runners write any folder, so no item gets stuck.
+        if fs::write(locked.join("probe"), b"").is_ok() {
+            unlock();
+            return;
+        }
+
+        let mut stuck = HashSet::new();
+        let mut removed = Vec::new();
+        let ticks: Vec<Vec<String>> = (0..2)
+            .map(|_| Log::during(|| removed.push(purge(&root, purge_time(), DAY, &mut stuck))))
+            .collect();
+        unlock();
+
+        assert_eq!(removed, [0, 0]);
+        for (tick, level) in ticks.iter().zip([" WARN ", "DEBUG "]) {
+            let about: Vec<&String> = tick.iter().filter(|line| line.contains(&name)).collect();
+            assert_eq!(about.len(), 1, "{tick:?}");
+            assert!(about[0].contains(level), "{about:?}");
+        }
+        assert_eq!(stuck, HashSet::from([name]));
+
+        // Removed by hand: the name is forgotten.
+        fs::remove_dir_all(&item).unwrap();
+        assert_eq!(purge(&root, purge_time(), DAY, &mut stuck), 0);
+        assert!(stuck.is_empty());
+    }
+
     /// The name of an item deleted `age` before [`purge_time`].
     fn aged(age: Duration, random: u64) -> String {
         item_name(purge_time() - age, random)
@@ -608,7 +714,7 @@ mod tests {
             fs::write(trash.join(name).join("docs/a.txt"), b"data").unwrap();
         }
 
-        assert_eq!(purge(&root, purge_time(), DAY), 2);
+        assert_eq!(purge_once(&root), 2);
 
         assert!(!trash.join(&expired).exists());
         assert!(!trash.join(&on_the_dot).exists());
@@ -633,7 +739,7 @@ mod tests {
             fs::create_dir(trash.join(folder)).unwrap();
         }
 
-        assert_eq!(purge(&root, purge_time(), DAY), 0);
+        assert_eq!(purge_once(&root), 0);
 
         assert_eq!(entries(&trash), 5);
         assert_eq!(fs::read(trash.join(&file)).unwrap(), b"mine");
@@ -654,7 +760,7 @@ mod tests {
         fs::create_dir_all(item.join("docs")).unwrap();
         symlink(&outside, item.join("docs/link")).unwrap();
 
-        assert_eq!(purge(&root, purge_time(), DAY), 1);
+        assert_eq!(purge_once(&root), 1);
 
         assert!(!item.exists());
         assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"outside");
@@ -664,14 +770,14 @@ mod tests {
     fn purge_follows_nothing_at_the_trash_name() {
         let (_dir, root) = fixture();
         let (_out, outside) = fixture();
-        assert_eq!(purge(&root, purge_time(), DAY), 0);
+        assert_eq!(purge_once(&root), 0);
 
         let item = outside.join(aged(2 * DAY, 1));
         fs::create_dir(&item).unwrap();
         fs::write(item.join("keep.txt"), b"outside").unwrap();
         symlink(&outside, root.join(TRASH_DIR)).unwrap();
 
-        assert_eq!(purge(&root, purge_time(), DAY), 0);
+        assert_eq!(purge_once(&root), 0);
 
         assert_eq!(fs::read(item.join("keep.txt")).unwrap(), b"outside");
     }
@@ -687,7 +793,7 @@ mod tests {
         fs::create_dir_all(&deepest).unwrap();
         fs::write(deepest.join("file.txt"), b"deep").unwrap();
 
-        assert_eq!(purge(&root, purge_time(), DAY), 1);
+        assert_eq!(purge_once(&root), 1);
 
         assert!(!item.exists());
     }

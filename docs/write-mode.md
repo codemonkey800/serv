@@ -190,6 +190,7 @@ Check that nothing is at the old path first, because `mv` puts a folder inside a
 - **When.** serv removes expired items at startup, then every quarter of the expiry (at least every 250 ms, at most every 60 s). This happens only while serv runs with `--trash`, whatever the write flags say.
 - **Age.** It counts from the time in the item folder's name, not from any file's modification time.
 - **Only its own.** serv removes only the item folders it made. Anything else you put in `.serv-trash` stays, and stays hidden. A symlink inside an item is removed, never followed.
+- **Stuck items.** An item serv can't remove, such as one holding a folder without write permission, stays until its permissions are fixed or you remove it by hand. serv logs a warning for it, once for as long as it runs, and keeps trying.
 
 ### Hidden with or without the flag
 
