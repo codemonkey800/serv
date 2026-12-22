@@ -155,13 +155,7 @@ pub fn build_index(root: &Path, opts: IndexOpts) -> Index {
         if let Some(meta) = &meta {
             set_meta(&mut entry, meta);
         }
-        entry.link_real = link_canon.and_then(|canon| {
-            // A target at the root itself is `/`, which `make_entry` does not build.
-            if canon == root {
-                return Some("/".to_owned());
-            }
-            make_entry(root, &canon, is_dir).map(|e| e.path)
-        });
+        entry.link_real = link_canon.and_then(|canon| real_path(root, &canon, is_dir));
         if index.entries.len() >= opts.max_entries {
             index.truncated = true;
             break;
@@ -208,6 +202,22 @@ fn make_entry(root: &Path, path: &Path, is_dir: bool) -> Option<IndexEntry> {
         size: SIZE_UNKNOWN,
         mtime_ms: MTIME_UNKNOWN,
     })
+}
+
+/// A link target's location in [`ReadFilter`] form, `None` outside the root. A name that is not
+/// UTF-8 is converted lossily rather than given up on: the target must still be judged where it
+/// is.
+fn real_path(root: &Path, canon: &Path, is_dir: bool) -> Option<String> {
+    let mut out = String::from("/");
+    for comp in canon.strip_prefix(root).ok()?.components() {
+        out.push_str(&comp.as_os_str().to_string_lossy());
+        out.push('/');
+    }
+    // The root itself is `/`.
+    if !is_dir && out.len() > 1 {
+        out.pop();
+    }
+    Some(out)
 }
 
 /// Fills an entry's size and modified time from `meta`, which follows symlinks for a link.
