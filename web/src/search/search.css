@@ -14,10 +14,19 @@
 .pr .pn b{display:block;font-weight:var(--fw-regular);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pr .pn small{display:block;color:var(--c-text-3);font:var(--fw-regular) var(--fs-xs) var(--font-mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pr .pk{font-size:var(--fs-xs);color:var(--c-text-3)}
+/* Size and date, only on the results of a filtered search. */
+.pr.meta{grid-template-columns:28px minmax(0,1fr) auto auto}
+.pr .pm{font:var(--fw-regular) var(--fs-xs) var(--font-mono);color:var(--c-text-3);white-space:nowrap}
+/* Holds the room for "↵ Open", so the size and date stay put as the selection moves. */
+.pr.meta .pk{min-width:7ch}
 .pal-none{padding:var(--s-6) var(--s-5);color:var(--c-text-2);line-height:1.6}
 .pal-none b{color:var(--c-text);font-weight:var(--fw-medium)}
 .pal-foot{display:flex;align-items:center;gap:var(--s-3);padding:10px var(--s-4);border-top:1px solid var(--c-border);background:var(--c-surface-2);font-size:var(--fs-xs);color:var(--c-text-2)}
 .pal-sp{flex:1}
+.pal-filters{display:flex;gap:var(--s-2);flex:1;min-width:0;overflow:hidden}
+.pal-filters .chip{height:22px;padding:0 8px;font-family:var(--font-mono)}
+.pal-tip{flex:1;min-width:0;color:var(--c-text-3)}
+.pal-tip code{font-family:var(--font-mono)}
 .idx{display:flex;flex-direction:column;gap:6px;flex:1;min-width:0}
 .idx span{display:flex;align-items:center;gap:var(--s-2)}
 .idx b{font-weight:var(--fw-medium);color:var(--c-text)}
@@ -29,7 +38,7 @@
 @keyframes pal-spin{to{transform:rotate(360deg)}}
 @keyframes pal-bar{0%{margin-left:-35%}100%{margin-left:100%}}
 @media (prefers-reduced-motion:reduce){.spin,.bar.ind i{animation:none}}
-@container (max-width:480px){.pal-in{gap:var(--s-2);padding:0 var(--s-3)}.pal-scope button{padding:0 6px}}
+@container (max-width:480px){.pal-in{gap:var(--s-2);padding:0 var(--s-3)}.pal-scope button{padding:0 6px}.pr.meta{grid-template-columns:28px minmax(0,1fr) auto}.pr .pm{display:none}.pr.meta .pk{min-width:0}}
 
 /* Header search trigger, from docs/design/mockups/browser.html (.search-trigger).
    Doubled with .btn so it wins over base.css's button rules regardless of load order. */

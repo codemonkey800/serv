@@ -81,11 +81,17 @@ export interface SearchResult {
   isDir: boolean;
   score: number;
   indices: number[];
+  /** Bytes; 0 for a folder or when unknown. */
+  size: number;
+  /** Epoch ms; 0 when unknown. */
+  mtime: number;
 }
 export interface SearchResponse {
   results: SearchResult[];
   truncated: boolean;
   indexing: boolean;
+  /** The query tokens the server took as filters, lowercased, in order. */
+  filters: string[];
 }
 
 export interface SizeResponse {

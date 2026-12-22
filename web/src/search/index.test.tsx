@@ -16,7 +16,7 @@ import {
 
 const res = (p: string, indices: number[] = [], isDir = false): SearchResult => {
   const name = p.replace(/\/$/, '').split('/').pop() ?? '';
-  return { path: p, name, kind: isDir ? 'directory' : 'video', isDir, score: 1, indices };
+  return { path: p, name, kind: isDir ? 'directory' : 'video', isDir, score: 1, indices, size: 0, mtime: 0 };
 };
 
 interface Call {
@@ -74,7 +74,7 @@ async function openAndSearch(q: string) {
 beforeEach(() => {
   vi.useFakeTimers();
   calls = [];
-  respond = () => ({ results: [], truncated: false, indexing: false });
+  respond = () => ({ results: [], truncated: false, indexing: false, filters: [] });
   stubFetch();
   localStorage.clear();
   history.replaceState(null, '', '/photos/2024/');
@@ -173,7 +173,7 @@ describe('SearchPalette', () => {
     let release!: () => void;
     respond = () =>
       new Promise((r) => {
-        release = () => r({ results: [res('/photos/old.mp4')], truncated: false, indexing: false });
+        release = () => r({ results: [res('/photos/old.mp4')], truncated: false, indexing: false, filters: [] });
       });
     render(() => <SearchPalette />);
     await openAndSearch('a');
@@ -193,6 +193,7 @@ describe('SearchPalette', () => {
       results: [res('/photos/2024/tram-28.mp4', [13, 14, 16, 18, 19])],
       truncated: false,
       indexing: false,
+      filters: [],
     });
     const { container } = render(() => <SearchPalette />);
     await openAndSearch('trm28');
@@ -214,8 +215,8 @@ describe('SearchPalette', () => {
     let n = 0;
     respond = () =>
       ++n < 3
-        ? { results: [], truncated: false, indexing: true }
-        : { results: [res('/photos/a.mp4', [8])], truncated: false, indexing: false };
+        ? { results: [], truncated: false, indexing: true, filters: [] }
+        : { results: [res('/photos/a.mp4', [8])], truncated: false, indexing: false, filters: [] };
     render(() => <SearchPalette />);
     await openAndSearch('a');
     expect(calls).toHaveLength(1);
@@ -236,7 +237,7 @@ describe('SearchPalette', () => {
   });
 
   it('stops retrying when closed', async () => {
-    respond = () => ({ results: [], truncated: false, indexing: true });
+    respond = () => ({ results: [], truncated: false, indexing: true, filters: [] });
     render(() => <SearchPalette />);
     await openAndSearch('a');
     press('Escape');
@@ -249,6 +250,7 @@ describe('SearchPalette', () => {
       results: [res('/photos/a.mp4'), res('/photos/b.mp4'), res('/photos/c.mp4')],
       truncated: false,
       indexing: false,
+      filters: [],
     });
     render(() => <SearchPalette />);
     await openAndSearch('x');
@@ -272,6 +274,7 @@ describe('SearchPalette', () => {
       results: [res('/photos/a b.mp4'), res('/photos/sub/', [], true)],
       truncated: false,
       indexing: false,
+      filters: [],
     });
     render(() => <SearchPalette />);
     await openAndSearch('x');
@@ -288,7 +291,7 @@ describe('SearchPalette', () => {
   });
 
   it('Cmd/Ctrl+Enter opens the containing folder with the file selected', async () => {
-    respond = () => ({ results: [res('/photos/2024/deep/f#1.mp4')], truncated: false, indexing: false });
+    respond = () => ({ results: [res('/photos/2024/deep/f#1.mp4')], truncated: false, indexing: false, filters: [] });
     render(() => <SearchPalette />);
     await openAndSearch('f');
     press('Enter', { metaKey: true });
@@ -349,5 +352,107 @@ describe('SearchPalette', () => {
     press('j', {}, document.body);
     expect(j).toHaveBeenCalledTimes(1);
     off();
+  });
+});
+
+describe('search filters', () => {
+  const HOUR = 3_600_000;
+  const answer = (results: SearchResult[], filters: string[]): SearchResponse => ({
+    results,
+    truncated: false,
+    indexing: false,
+    filters,
+  });
+  const chips = () => {
+    const group = screen.queryByRole('group', { name: 'Active filters' });
+    return Array.from(group?.querySelectorAll('.chip') ?? []).map((c) => c.textContent);
+  };
+  const tip = () => document.querySelector('.pal-tip');
+
+  async function typeAndSettle(q: string) {
+    type(q);
+    await vi.advanceTimersByTimeAsync(DEBOUNCE_MS);
+    await settle();
+  }
+
+  it('sends filter text to the server unchanged', async () => {
+    render(() => <SearchPalette />);
+    await openAndSearch('tram size:>100mb');
+    expect(calls[0].url.searchParams.get('q')).toBe('tram size:>100mb');
+  });
+
+  it('shows a chip for each filter the server understood', async () => {
+    respond = (url) => answer([], url.searchParams.get('q') === 'x' ? [] : ['size:>100mb', 'newer:7d']);
+    render(() => <SearchPalette />);
+    await openAndSearch('SIZE:>100MB newer:7d');
+    expect(screen.getByRole('group', { name: 'Active filters' })).toBeInTheDocument();
+    expect(chips()).toEqual(['size:>100mb', 'newer:7d']);
+    await typeAndSettle('x');
+    expect(screen.queryByRole('group', { name: 'Active filters' })).toBeNull();
+    expect(document.querySelector('.chip')).toBeNull();
+  });
+
+  it('shows a tip about filters only while the query is empty', async () => {
+    render(() => <SearchPalette />);
+    press('/', {}, document.body);
+    expect(tip()).toHaveTextContent('Filter with size:>100mb or newer:7d');
+    expect(tip()).toHaveClass('hide-sm');
+    await typeAndSettle('a');
+    expect(tip()).toBeNull();
+    await typeAndSettle('');
+    expect(tip()).not.toBeNull();
+  });
+
+  it('shows size and time on filtered rows, and no size for a folder', async () => {
+    const now = Date.now();
+    const file = { ...res('/photos/big.mp4'), size: 1.5 * 1024 * 1024, mtime: now - 2 * HOUR };
+    const folder = { ...res('/photos/sub/', [], true), mtime: now - 3 * HOUR };
+    const undated = { ...res('/photos/old.mp4'), size: 2048 };
+    respond = () => answer([file, folder, undated], ['newer:7d']);
+    render(() => <SearchPalette />);
+    await openAndSearch('newer:7d');
+    const rows = screen.getAllByRole('option');
+    expect(rows.map((r) => r.querySelector('.pm')?.textContent)).toEqual(['1.5 MB · 2 h ago', '3 h ago', '2.0 KB']);
+    expect(rows.every((r) => r.classList.contains('meta'))).toBe(true);
+  });
+
+  it('leaves rows of a name-only search as they were', async () => {
+    respond = () => answer([{ ...res('/photos/a.mp4'), size: 10, mtime: Date.now() }], []);
+    render(() => <SearchPalette />);
+    await openAndSearch('a');
+    const row = screen.getByRole('option');
+    expect(row.querySelector('.pm')).toBeNull();
+    expect(row.className).toBe('pr on');
+  });
+
+  it('marks only the indices the server sent, never filter text', async () => {
+    respond = (url) =>
+      url.searchParams.get('q') === 'size:>0'
+        ? answer([res('/photos/size-0.mp4')], ['size:>0'])
+        : answer([res('/photos/size-report.mp4', [13, 14, 15, 16, 17, 18])], ['size:>0']);
+    render(() => <SearchPalette />);
+    await openAndSearch('size:>0');
+    expect(screen.getByRole('option').querySelector('mark')).toBeNull();
+    await typeAndSettle('report size:>0');
+    const row = screen.getByRole('option');
+    expect(Array.from(row.querySelectorAll('mark')).map((m) => m.textContent)).toEqual(['report']);
+    expect(row.textContent).not.toContain('size:>0');
+  });
+
+  it('clears the chips when the query is emptied and when a request fails', async () => {
+    respond = () => answer([], ['size:>0']);
+    render(() => <SearchPalette />);
+    await openAndSearch('size:>0');
+    expect(chips()).toEqual(['size:>0']);
+    await typeAndSettle('');
+    expect(chips()).toEqual([]);
+    expect(tip()).not.toBeNull();
+
+    await typeAndSettle('size:>0');
+    expect(chips()).toEqual(['size:>0']);
+    vi.stubGlobal('fetch', vi.fn(() => Promise.reject(new TypeError('down'))));
+    await typeAndSettle('size:>1');
+    expect(screen.getByRole('alert')).toBeInTheDocument();
+    expect(chips()).toEqual([]);
   });
 });

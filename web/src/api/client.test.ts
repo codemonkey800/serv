@@ -144,9 +144,15 @@ describe('requests', () => {
   });
 
   it('search sends q, scope, limit and hidden', async () => {
-    const f = stubFetch(json({ results: [], truncated: false, indexing: false }));
+    const f = stubFetch(json({ results: [], truncated: false, indexing: false, filters: [] }));
     await search('a&b', { path: '/x y/', limit: 5, hidden: true });
     expect(lastUrl(f)).toBe('/__serv/api/search?q=a%26b&path=/x%20y/&limit=5&hidden=1');
+  });
+
+  it('search sends filters inside q, encoded', async () => {
+    const f = stubFetch(json({ results: [], truncated: false, indexing: false, filters: [] }));
+    await search('size:>100mb newer:7d');
+    expect(lastUrl(f)).toBe('/__serv/api/search?q=size%3A%3E100mb%20newer%3A7d');
   });
 
   it('size, meta, subtitles and zip list hit their routes', async () => {
