@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use common::{TestServer, spawn};
 use serde_json::Value;
@@ -108,6 +108,54 @@ async fn folders_have_a_trailing_slash_and_directory_kind() {
     assert_eq!(hit["name"], "summer");
     assert_eq!(hit["isDir"], true);
     assert_eq!(hit["kind"], "directory");
+}
+
+#[tokio::test]
+async fn hits_carry_size_and_mtime() {
+    let s = spawn(|_| {}).await;
+    s.write("docs/report.txt", b"seven b");
+    let file = std::fs::File::options()
+        .write(true)
+        .open(s.path("docs/report.txt"))
+        .expect("open");
+    file.set_modified(UNIX_EPOCH + Duration::from_millis(1_700_000_000_123))
+        .expect("set modified");
+
+    let listing: Value = s
+        .get("/__serv/api/list?path=/docs/")
+        .await
+        .json()
+        .await
+        .expect("json");
+    let entry = &listing["entries"][0];
+    let body = search(&s, "q=report").await;
+    let hit = &body["results"][0];
+    assert_eq!(hit["path"], "/docs/report.txt");
+    assert_eq!(hit["size"], 7);
+    assert_eq!(hit["mtime"], 1_700_000_000_123_u64);
+    assert_eq!(hit["size"], entry["size"]);
+    assert_eq!(hit["mtime"], entry["mtime"]);
+
+    let body = search(&s, "q=docs").await;
+    let folder = body["results"]
+        .as_array()
+        .expect("results")
+        .iter()
+        .find(|r| r["path"] == "/docs/")
+        .expect("folder hit");
+    assert_eq!(folder["size"], 0);
+    assert!(folder["mtime"].as_u64().expect("mtime") > 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlink_hit_reports_the_size_of_its_target() {
+    let s = spawn(|_| {}).await;
+    s.write("real/target.bin", &[0; 1234]);
+    std::os::unix::fs::symlink(s.path("real/target.bin"), s.path("shortcut")).expect("symlink");
+    let body = search(&s, "q=shortcut").await;
+    assert_eq!(body["results"][0]["path"], "/shortcut");
+    assert_eq!(body["results"][0]["size"], 1234);
 }
 
 #[tokio::test]

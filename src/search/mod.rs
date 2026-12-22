@@ -10,7 +10,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use lru::LruCache;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
@@ -44,6 +44,9 @@ pub const SIZE_TTL: Duration = Duration::from_secs(30);
 /// Most folder size walks running at once.
 pub const MAX_SIZE_WALKS: usize = 2;
 const SIZE_CACHE_ENTRIES: usize = 4096;
+/// [`IndexEntry`]'s size and modified time when its metadata could not be read.
+const SIZE_UNKNOWN: u64 = u64::MAX;
+const MTIME_UNKNOWN: i64 = i64::MIN;
 
 /// A cached size is per folder and per caller: who is asking changes what is counted.
 type SizeKey = (PathBuf, Option<String>);
@@ -54,8 +57,8 @@ pub struct IndexEntry {
     /// Root-relative path with a leading `/`, and a trailing `/` for folders.
     pub path: String,
     /// Byte range of the name within `path`.
-    name_start: usize,
-    name_end: usize,
+    name_start: u32,
+    name_end: u32,
     /// Char offset of the name within `path`, for match indices.
     name_char_start: u32,
     pub is_dir: bool,
@@ -66,11 +69,17 @@ pub struct IndexEntry {
     /// [`ReadFilter`] form (leading `/`, trailing `/` for a folder). The index never descends
     /// into links, so every other entry's path is its real location.
     pub link_real: Option<String>,
+    /// File size in bytes, 0 for a folder, [`SIZE_UNKNOWN`] when the metadata could not be
+    /// read. A symlink has its target's.
+    size: u64,
+    /// Modified time in ms since the Unix epoch, negative before it, [`MTIME_UNKNOWN`] when
+    /// unknown. A symlink has its target's.
+    mtime_ms: i64,
 }
 
 impl IndexEntry {
     pub fn name(&self) -> &str {
-        &self.path[self.name_start..self.name_end]
+        &self.path[self.name_start as usize..self.name_end as usize]
     }
 }
 
@@ -117,7 +126,7 @@ pub fn build_index(root: &Path, opts: IndexOpts) -> Index {
             continue;
         };
         let mut link_canon = None;
-        let is_dir = if file_type.is_symlink() {
+        let (is_dir, meta) = if file_type.is_symlink() {
             let Ok(canon) = std::fs::canonicalize(entry.path()) else {
                 continue;
             };
@@ -126,18 +135,21 @@ pub fn build_index(root: &Path, opts: IndexOpts) -> Index {
             {
                 continue;
             }
-            let is_dir = match std::fs::metadata(&canon) {
-                Ok(m) => m.is_dir(),
+            let meta = match std::fs::metadata(&canon) {
+                Ok(m) => m,
                 Err(_) => continue,
             };
             link_canon = Some(canon);
-            is_dir
+            (meta.is_dir(), Some(meta))
         } else {
-            file_type.is_dir()
+            (file_type.is_dir(), entry.metadata().ok())
         };
         let Some(mut entry) = make_entry(root, entry.path(), is_dir) else {
             continue;
         };
+        if let Some(meta) = &meta {
+            set_meta(&mut entry, meta);
+        }
         entry.link_real = link_canon.and_then(|canon| {
             // A target at the root itself is `/`, which `make_entry` does not build.
             if canon == root {
@@ -178,16 +190,34 @@ fn make_entry(root: &Path, path: &Path, is_dir: bool) -> Option<IndexEntry> {
     if is_dir {
         out.push('/');
     }
+    // A path is far shorter than 4 GiB, so the offsets fit.
     Some(IndexEntry {
         path: out,
-        name_start,
-        name_end,
+        name_start: name_start as u32,
+        name_end: name_end as u32,
         name_char_start,
         is_dir,
         kind,
         hidden,
         link_real: None,
+        size: SIZE_UNKNOWN,
+        mtime_ms: MTIME_UNKNOWN,
     })
+}
+
+/// Fills an entry's size and modified time from `meta`, which follows symlinks for a link.
+fn set_meta(entry: &mut IndexEntry, meta: &std::fs::Metadata) {
+    entry.size = if entry.is_dir { 0 } else { meta.len() };
+    let Ok(modified) = meta.modified() else {
+        return;
+    };
+    entry.mtime_ms = match modified.duration_since(UNIX_EPOCH) {
+        Ok(after) => i64::try_from(after.as_millis()).unwrap_or(i64::MAX),
+        // Clamped above `MTIME_UNKNOWN`.
+        Err(before) => {
+            i64::try_from(before.duration().as_millis()).map_or(MTIME_UNKNOWN + 1, |ms| -ms)
+        }
+    };
 }
 
 /// Query parameters, already decoded except `path`.
@@ -210,6 +240,10 @@ pub struct SearchHit {
     pub score: u32,
     /// Char positions within `path` that matched, sorted.
     pub indices: Vec<u32>,
+    /// File size in bytes; 0 for a folder or when unknown.
+    pub size: u64,
+    /// Modified time in ms since the Unix epoch; 0 when unknown or before 1970.
+    pub mtime: u64,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -698,6 +732,9 @@ fn run_query(
                 is_dir: e.is_dir,
                 score,
                 indices,
+                size: if e.size == SIZE_UNKNOWN { 0 } else { e.size },
+                // Both a time before 1970 and `MTIME_UNKNOWN` are negative.
+                mtime: u64::try_from(e.mtime_ms).unwrap_or(0),
             })
         })
         .collect()
@@ -862,6 +899,69 @@ mod tests {
             &cancelled,
         );
         assert!(hits.is_empty(), "{hits:?}");
+    }
+
+    // The index holds up to `MAX_ENTRIES` (1,000,000) of them.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn index_entry_stays_small() {
+        assert!(std::mem::size_of::<IndexEntry>() <= 80);
+    }
+
+    #[test]
+    fn hit_without_metadata_has_zero_size_and_mtime() {
+        let root = Path::new("/r");
+        let index = Index {
+            entries: make_entry(root, Path::new("/r/hit.txt"), false)
+                .into_iter()
+                .collect(),
+            truncated: false,
+        };
+        let pattern = Pattern::parse("hit", CaseMatching::Smart, Normalization::Smart);
+        let hits = run_query(
+            &index,
+            &pattern,
+            None,
+            false,
+            10,
+            &ReadFilter::all(),
+            &AtomicBool::new(false),
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!((hits[0].size, hits[0].mtime), (0, 0));
+    }
+
+    #[test]
+    fn build_index_stores_size_and_modified_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("folder")).unwrap();
+        let set = |name: &str, time| {
+            let path = root.join(name);
+            std::fs::write(&path, b"hello").unwrap();
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(time).unwrap();
+        };
+        set(
+            "new.txt",
+            UNIX_EPOCH + Duration::from_millis(1_700_000_000_123),
+        );
+        set("old.txt", UNIX_EPOCH - Duration::from_secs(60));
+        let index = build_index(
+            &root,
+            IndexOpts {
+                names: Default::default(),
+                follow_external_symlinks: false,
+                max_entries: MAX_ENTRIES,
+            },
+        );
+        let entry = |path: &str| index.entries.iter().find(|e| e.path == path).unwrap();
+        let new = entry("/new.txt");
+        assert_eq!((new.size, new.mtime_ms), (5, 1_700_000_000_123));
+        assert_eq!(entry("/old.txt").mtime_ms, -60_000);
+        let folder = entry("/folder/");
+        assert_eq!(folder.size, 0);
+        assert!(folder.mtime_ms > 0, "{}", folder.mtime_ms);
     }
 
     /// One pass over the whole index, the way queries ran before they were split.
