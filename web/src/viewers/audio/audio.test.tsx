@@ -1,8 +1,11 @@
 import { fireEvent, render } from '@solidjs/testing-library';
 import { createSignal, flush } from 'solid-js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Entry } from '../../api/types';
+import { info, resetInfo } from '../../api/info';
+import type { Entry, Info } from '../../api/types';
 import { navigate } from '../../app/router';
+import { resetThumbFailures } from '../../browser/sizes';
+import { INFO, stubServer } from '../../browser/testutil';
 import { synthEntry } from '../../viewer/kind';
 import type { ViewerProps } from '../types';
 import AudioViewer from '.';
@@ -20,6 +23,8 @@ let play: ReturnType<typeof vi.fn>;
 beforeEach(() => {
   localStorage.clear();
   resetAudio();
+  resetInfo();
+  resetThumbFailures();
   navigate('/m/a.mp3?view');
   play = vi.fn(() => Promise.resolve());
   vi.spyOn(HTMLMediaElement.prototype, 'play').mockImplementation(play as never);
@@ -206,3 +211,87 @@ describe('audio viewer', () => {
   });
 });
 
+describe('embedded cover art', () => {
+  const PROBE = '/__serv/thumb?path=/m/a.mp3&size=512';
+  let probes: FakeImage[];
+
+  /** Stands in for the off-page image, so a test decides whether it loads. */
+  class FakeImage {
+    onload: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    src = '';
+    constructor() {
+      probes.push(this);
+    }
+  }
+
+  async function loadInfo(over: Partial<Info> = {}) {
+    stubServer({ info: { ...INFO, ...over } });
+    await info();
+    flush();
+  }
+
+  function show(current: Entry, siblings: Entry[] = [current]) {
+    const r = render(() => <AudioViewer {...props(current, siblings)} />);
+    flush();
+    return r;
+  }
+
+  beforeEach(() => {
+    probes = [];
+    vi.stubGlobal('Image', FakeImage);
+  });
+
+  it('shows the track art once it has loaded, the icon until then', async () => {
+    await loadInfo();
+    const { container } = show(e('a.mp3'));
+    expect(probes.map((p) => p.src)).toEqual([PROBE]);
+    expect(container.querySelector('.art img')).toBeNull();
+    expect(container.querySelector('.art svg')).not.toBeNull();
+    probes[0].onload?.();
+    flush();
+    expect(container.querySelector('.art img')).toHaveAttribute('src', PROBE);
+  });
+
+  it('keeps the icon for a track without art, and does not ask again', async () => {
+    await loadInfo();
+    const first = show(e('a.mp3'));
+    probes[0].onerror?.();
+    flush();
+    expect(first.container.querySelector('.art img')).toBeNull();
+    expect(first.container.querySelector('.art svg')).not.toBeNull();
+    first.unmount();
+    show(e('a.mp3'));
+    expect(probes).toHaveLength(1);
+  });
+
+  it('ignores a late answer for a previous track', async () => {
+    await loadInfo();
+    const a = e('a.mp3');
+    const b = e('b.mp3');
+    const [cur, setCur] = createSignal(a, { ownedWrite: true });
+    const { container } = render(() => <AudioViewer {...props(a, [a, b])} entry={cur()} />);
+    flush();
+    const late = probes[0];
+    setCur(() => b);
+    flush();
+    expect(probes).toHaveLength(2);
+    expect(late.onload).toBeNull();
+    expect(late.onerror).toBeNull();
+    expect(container.querySelector('.art img')).toBeNull();
+  });
+
+  it('prefers the folder cover and does not ask for the track art', async () => {
+    await loadInfo();
+    const a = e('a.mp3');
+    const { container } = show(a, [a, e('cover.jpg')]);
+    expect(probes).toHaveLength(0);
+    expect(container.querySelector('.art img')).toHaveAttribute('src', '/m/cover.jpg');
+  });
+
+  it.each([{ ffmpeg: false }, { thumbs: false }])('does not ask when the server has %o', async (over) => {
+    await loadInfo(over);
+    show(e('a.mp3'));
+    expect(probes).toHaveLength(0);
+  });
+});
