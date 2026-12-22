@@ -23,8 +23,9 @@
 .pal-none b{color:var(--c-text);font-weight:var(--fw-medium)}
 .pal-foot{display:flex;align-items:center;gap:var(--s-3);padding:10px var(--s-4);border-top:1px solid var(--c-border);background:var(--c-surface-2);font-size:var(--fs-xs);color:var(--c-text-2)}
 .pal-sp{flex:1}
-.pal-filters{display:flex;gap:var(--s-2);flex:1;min-width:0;overflow:hidden}
-.pal-filters .chip{height:22px;padding:0 8px;font-family:var(--font-mono)}
+/* Chips wrap. Past three rows they scroll, and a chip wider than its row ends in an ellipsis. */
+.pal-filters{display:flex;flex-wrap:wrap;gap:var(--s-2);flex:1;min-width:0;max-height:calc(3 * 22px + 2 * var(--s-2));overflow-y:auto}
+.pal-filters .chip{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;height:22px;line-height:20px;padding:0 8px;font-family:var(--font-mono)}
 .pal-tip{flex:1;min-width:0;color:var(--c-text-3)}
 .pal-tip code{font-family:var(--font-mono)}
 .idx{display:flex;flex-direction:column;gap:6px;flex:1;min-width:0}
