@@ -193,6 +193,8 @@ pub fn apply(router: Router, s: &AppState) -> Router {
 
     router = crate::prefix::mount(router, &config.path_prefix);
 
+    // The write guard in `crate::api::fs` skips its own host check when this layer is on, so the
+    // layer must stay in front of every route, the prefix mount included.
     if let Some(entries) = &config.allowed_hosts {
         let entries: Arc<[String]> = entries
             .iter()

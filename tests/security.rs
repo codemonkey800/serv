@@ -1670,11 +1670,15 @@ async fn writes_without_auth_refuse_rebindable_hosts() {
         (format!("evil.example:{port}"), None),
         (format!("127.0.0.1.nip.io:{port}"), None),
         (format!("localhost.evil.example:{port}"), None),
+        (format!("files.example:{port}"), None),
     ] {
         let res = send(host_hdr.clone(), origin).await;
         assert_eq!(res.status, 403, "Host {host_hdr}");
         assert!(!fx.root.join("made").exists(), "Host {host_hdr}");
     }
+    let res = send(format!("files.example:{port}"), None).await;
+    assert!(contains(&res.body, b"write_disabled"), "{}", res.head);
+    assert!(contains(&res.body, b"--allowed-hosts"), "{}", res.head);
     let res = send(
         format!("localhost:{port}"),
         Some(format!("http://localhost:{port}")),
@@ -1682,6 +1686,174 @@ async fn writes_without_auth_refuse_rebindable_hosts() {
     .await;
     assert_eq!(res.status, 200, "{}", res.head);
     assert!(fx.root.join("made").is_dir());
+}
+
+/// A writable server with no users, behind `--allowed-hosts`.
+async fn listed_hosts_fixture() -> Fx {
+    fixture(|c| {
+        c.write = true;
+        c.allowed_hosts = Some(vec!["files.example".into(), "*.wild.example".into()]);
+    })
+    .await
+}
+
+/// `mkdir` of `/name`. `headers` is whole header lines, the `Host` line included (or not).
+async fn mkdir_with_headers(fx: &Fx, headers: &str, name: &str) -> Raw {
+    let body = serde_json::to_vec(&json!({"path": "/", "name": name})).expect("json");
+    let mut req = format!(
+        "POST /__serv/api/fs/mkdir HTTP/1.1\r\n{headers}Connection: close\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    req.extend_from_slice(&body);
+    raw_bytes(&host(fx), &req).await
+}
+
+#[tokio::test]
+async fn anonymous_writes_work_on_hosts_in_allowed_hosts() {
+    let fx = listed_hosts_fixture().await;
+    let h = host(&fx);
+    let port = h.rsplit(':').next().unwrap().to_string();
+    let send = async |host_hdr: &str, origin: Option<&str>, name: &str| {
+        let origin = origin
+            .map(|o| format!("Origin: {o}\r\n"))
+            .unwrap_or_default();
+        let headers = format!("Host: {host_hdr}\r\n{WRITE_HDR}{origin}");
+        mkdir_with_headers(&fx, &headers, name).await
+    };
+
+    let accepted = [
+        (
+            format!("files.example:{port}"),
+            Some(format!("http://files.example:{port}")),
+        ),
+        ("files.example".to_string(), None),
+        (format!("FILES.EXAMPLE.:{port}"), None),
+        (
+            format!("a.wild.example:{port}"),
+            Some(format!("http://a.wild.example:{port}")),
+        ),
+        ("b.a.wild.example".to_string(), None),
+        (format!("127.0.0.1:{port}"), None),
+        (format!("localhost:{port}"), None),
+    ];
+    for (i, (host_hdr, origin)) in accepted.iter().enumerate() {
+        let name = format!("ok{i}");
+        let res = send(host_hdr, origin.as_deref(), &name).await;
+        assert_eq!(res.status, 200, "Host {host_hdr}: {}", res.head);
+        assert!(fx.root.join(&name).is_dir(), "Host {host_hdr}");
+    }
+
+    let unlisted = [
+        (
+            format!("evil.example:{port}"),
+            Some(format!("http://evil.example:{port}")),
+        ),
+        (format!("evil.example:{port}"), None),
+        ("sub.files.example".to_string(), None),
+        ("wild.example".to_string(), None),
+        ("notwild.example".to_string(), None),
+        ("files.example.evil.example".to_string(), None),
+        (format!("127.0.0.1.nip.io:{port}"), None),
+    ];
+    for (i, (host_hdr, origin)) in unlisted.iter().enumerate() {
+        let name = format!("unlisted{i}");
+        let res = send(host_hdr, origin.as_deref(), &name).await;
+        assert_eq!(res.status, 403, "Host {host_hdr}: {}", res.head);
+        assert!(
+            contains(&res.body, b"host_not_allowed"),
+            "Host {host_hdr}: {}",
+            res.head
+        );
+        assert!(!fx.root.join(&name).exists(), "Host {host_hdr}");
+    }
+
+    let malformed = [
+        ("no Host", ""),
+        ("empty Host", "Host:\r\n"),
+        ("two ports", "Host: files.example:1:2\r\n"),
+        ("unclosed bracket", "Host: [::1\r\n"),
+        ("userinfo", "Host: user@files.example\r\n"),
+    ];
+    for (i, (what, host_line)) in malformed.iter().enumerate() {
+        let name = format!("bad{i}");
+        let res = mkdir_with_headers(&fx, &format!("{host_line}{WRITE_HDR}"), &name).await;
+        assert!(
+            res.status == 403 || res.status == 400,
+            "{what}: {}",
+            res.head
+        );
+        assert!(!fx.root.join(&name).exists(), "{what}");
+    }
+}
+
+#[tokio::test]
+async fn the_other_write_guards_hold_on_a_listed_host() {
+    let fx = listed_hosts_fixture().await;
+    let h = host(&fx);
+    let port = h.rsplit(':').next().unwrap().to_string();
+    let listed = format!("files.example:{port}");
+
+    let refused = [
+        ("no X-Serv-Write", String::new()),
+        (
+            "foreign Origin",
+            format!("{WRITE_HDR}Origin: http://evil.example\r\n"),
+        ),
+        (
+            "foreign Origin, same port",
+            format!("{WRITE_HDR}Origin: http://evil.example:{port}\r\n"),
+        ),
+        ("null Origin", format!("{WRITE_HDR}Origin: null\r\n")),
+        (
+            "other port",
+            format!("{WRITE_HDR}Origin: http://files.example:1\r\n"),
+        ),
+    ];
+    for (i, (what, extra)) in refused.iter().enumerate() {
+        let name = format!("guard{i}");
+        let res = mkdir_with_headers(&fx, &format!("Host: {listed}\r\n{extra}"), &name).await;
+        assert_eq!(res.status, 403, "{what}: {}", res.head);
+        assert!(
+            contains(&res.body, b"write_disabled"),
+            "{what}: {}",
+            res.head
+        );
+        assert!(!fx.root.join(&name).exists(), "{what}");
+    }
+
+    // The raw doors need a signed-in caller, and no users are defined: the listed name is
+    // answered the same way as an IP address.
+    for (method, target, made) in [
+        ("PUT", "/raw.txt", "raw.txt"),
+        ("PUT", "/dav/raw.txt", "raw.txt"),
+        ("MKCOL", "/dav/made", "made"),
+    ] {
+        let mut statuses = Vec::new();
+        for host_hdr in [&h, &listed] {
+            let body: &[u8] = if method == "PUT" { b"x" } else { b"" };
+            let mut req = format!(
+                "{method} {target} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\
+                 Content-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            req.extend_from_slice(body);
+            let res = raw_bytes(&h, &req).await;
+            assert!(
+                !(200..300).contains(&res.status),
+                "{method} {target}, Host {host_hdr}: {}",
+                res.head
+            );
+            assert!(
+                !fx.root.join(made).exists(),
+                "{method} {target}, Host {host_hdr}"
+            );
+            statuses.push(res.status);
+        }
+        assert_eq!(statuses[0], statuses[1], "{method} {target}");
+    }
 }
 
 // ---------------------------------------------------------------------------------------

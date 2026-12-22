@@ -138,6 +138,86 @@ async fn an_anonymous_upload_needs_an_ip_or_localhost_even_with_users_defined() 
 }
 
 #[tokio::test]
+async fn an_anonymous_upload_works_on_a_listed_host_and_the_raw_doors_stay_shut() {
+    let srv = standard(|c| {
+        c.allowed_hosts = Some(vec!["files.example.com".into()]);
+        c.webdav = true;
+    })
+    .await;
+    let send = |method: Method, path: &str, host: &str| {
+        srv.client
+            .request(method, format!("{}{path}", srv.url))
+            .header("Host", host)
+            .body("x")
+    };
+    let upload_to = |path: &str, host: &str| {
+        send(
+            Method::PUT,
+            &format!("/__serv/api/fs/upload?path={path}&name=h.txt"),
+            host,
+        )
+    };
+    let listed = "files.example.com";
+
+    // The other guards still hold, so these go first, while the name is free.
+    let r = upload_to("/drop/", listed).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN, "no X-Serv-Write");
+    assert_eq!(error_of(r).await.0, "write_disabled");
+    let r = upload_to("/drop/", listed)
+        .header("X-Serv-Write", "1")
+        .header("Origin", "http://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN, "foreign Origin");
+    assert_eq!(error_of(r).await.0, "write_disabled");
+    let r = upload_to("/drop/", "evil.example")
+        .header("X-Serv-Write", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN, "unlisted host");
+    assert_eq!(error_of(r).await.0, "host_not_allowed");
+    assert!(!srv.path("drop/h.txt").exists());
+
+    let r = upload_to("/drop/", listed)
+        .header("X-Serv-Write", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK, "listed host");
+    assert!(srv.path("drop/h.txt").exists());
+
+    // The rules still decide where an anonymous caller may upload.
+    let by_name = upload_to("/", listed)
+        .header("X-Serv-Write", "1")
+        .send()
+        .await
+        .unwrap();
+    let by_ip = upload(&srv, "path=/&name=h.txt", None).await;
+    assert_eq!(by_name.status(), by_ip.status());
+    assert!(!by_name.status().is_success(), "{}", by_name.status());
+    assert!(!srv.path("h.txt").exists());
+
+    // The raw doors need a signed-in caller, listed name or not.
+    let mkcol = Method::from_bytes(b"MKCOL").unwrap();
+    for (method, path, made) in [
+        (Method::PUT, "/drop/raw.txt", "drop/raw.txt"),
+        (Method::PUT, "/dav/drop/dav.txt", "drop/dav.txt"),
+        (mkcol, "/dav/drop/made", "drop/made"),
+    ] {
+        let r = send(method, path, listed)
+            .header("Origin", "http://files.example.com")
+            .header("Sec-Fetch-Site", "same-origin")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{path}");
+        assert!(!srv.path(made).exists(), "{path}");
+    }
+}
+
+#[tokio::test]
 async fn the_drop_box_takes_files_and_shows_nothing() {
     let srv = standard(|_| {}).await;
     // A taken name is a conflict, and `rename` picks a numbered one.
