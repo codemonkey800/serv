@@ -237,6 +237,86 @@ async fn round_trip_over_the_socket() {
 }
 
 #[tokio::test]
+async fn anonymous_writes_on_a_listed_host_work_over_the_socket() {
+    let (root, cache, dir) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let path = sock_in(&dir, "s.sock");
+    let mut config = config_in(&root, &cache);
+    config.write = true;
+    config.allowed_hosts = Some(vec!["files.example".into()]);
+    let listeners = bind_sockets(&[BindAddr::Unix(path.clone())]).unwrap();
+    let server = tokio::spawn(serv::serve_all(listeners, config));
+
+    // The client takes `Host` from the URL.
+    let client = socket_client(&path);
+    let mkdir = |client: &reqwest::Client, host: &str, name: &str| {
+        client
+            .post(format!("http://{host}/__serv/api/fs/mkdir"))
+            .json(&serde_json::json!({ "path": "/", "name": name }))
+    };
+
+    let res = mkdir(&client, "files.example", "made")
+        .header("x-serv-write", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    assert!(root.path().join("made").is_dir());
+
+    let res = mkdir(&client, "evil.example", "evil")
+        .header("x-serv-write", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 403);
+    let body: serde_json::Value = res.json().await.unwrap();
+    assert_eq!(body["error"], "host_not_allowed");
+    assert!(!root.path().join("evil").exists());
+
+    let res = mkdir(&client, "files.example", "unmarked")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 403);
+    let body: serde_json::Value = res.json().await.unwrap();
+    assert_eq!(body["error"], "write_disabled");
+    assert!(!root.path().join("unmarked").exists());
+
+    // Without `--allowed-hosts`, only a literal host takes a write that isn't signed in.
+    let (root, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let path = sock_in(&dir, "unlisted.sock");
+    let mut config = config_in(&root, &cache);
+    config.write = true;
+    let listeners = bind_sockets(&[BindAddr::Unix(path.clone())]).unwrap();
+    let unlisted = tokio::spawn(serv::serve_all(listeners, config));
+    let client = socket_client(&path);
+
+    let res = mkdir(&client, "files.example", "refused")
+        .header("x-serv-write", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 403);
+    let body: serde_json::Value = res.json().await.unwrap();
+    assert_eq!(body["error"], "write_disabled");
+    assert!(!root.path().join("refused").exists());
+
+    let res = mkdir(&client, "localhost", "local")
+        .header("x-serv-write", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    assert!(root.path().join("local").is_dir());
+
+    server.abort();
+    unlisted.abort();
+}
+
+#[tokio::test]
 async fn info_over_a_socket_only_server_has_no_lan_urls() {
     let (root, cache, dir) = (
         tempfile::tempdir().unwrap(),
