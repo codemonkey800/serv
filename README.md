@@ -68,7 +68,7 @@ Fonts, zip archives and HTML have viewers too.
 
 ### Search
 
-Press `/` to fuzzy-search the folder you're in, or everything under the root. [Search keys](docs/keyboard-shortcuts.md#search).
+Press `/` to fuzzy-search the folder you're in, or everything under the root. Add filters such as `size:>100mb` or `newer:7d` to [narrow by size and date](docs/file-browser.md#search). [Search keys](docs/keyboard-shortcuts.md#search).
 
 ![Fuzzy search palette with matching files](docs/images/search.png)
 

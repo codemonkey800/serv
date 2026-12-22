@@ -82,4 +82,17 @@ Press `/` or `Cmd+K` anywhere to open fuzzy search. Search the current folder or
 
 ![Fuzzy search palette with matching files](images/search.png)
 
+**Filters.** Type a size or date filter in the search box, alone or next to a name.
+
+| Type | To find |
+| --- | --- |
+| `size:>100mb` | Files over 100 MB |
+| `size:<=1.5gb` | Files of 1.5 GB or less |
+| `size:0` | Empty files |
+| `newer:7d` | Files and folders modified in the last 7 days |
+| `older:1y` | Files and folders not modified for a year (365 days) |
+| `report size:>1mb newer:30d` | Names matching `report`, over 1 MB and modified in the last 30 days |
+
+Size units are `b`, `kb`, `mb`, `gb` and `tb`, and sizes are 1024-based, as the browser shows them. Date units are `m` (minutes), `h`, `d`, `w` and `y`. A filter has no spaces inside; anything that isn't a valid filter is searched for as part of the name. A size filter finds files, not folders. With no name, the first filter sets the order: largest, smallest, newest or oldest first. The palette's footer shows the filters serv understood, and each result shows its size and date (on a narrow screen they are left out). Sizes and dates are as of the last index build, so a file you just changed can match its old values for a moment. The [API](api.md#notes-per-route) has the full syntax.
+
 Scripts can search through the [JSON API](api.md): `curl 'http://127.0.0.1:8080/__serv/api/search?q=invoice'`.

@@ -28,6 +28,8 @@
 | `mod+Enter`            | Show the result in its folder |
 | `Esc`                  | Close search |
 
+The search box also takes size and date filters, such as `size:>100mb` and `newer:7d`: see [Search](file-browser.md#search).
+
 ## Every viewer
 
 | Key        | Action |
