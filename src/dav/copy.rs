@@ -219,7 +219,7 @@ pub struct Job {
     pub dest_parent: String,
     /// The destination's name, decoded.
     pub dest_name: String,
-    /// The whole destination, percent-encoded after `/dav` (what `write::delete` takes).
+    /// The whole destination, percent-encoded after `/dav` (what `write::delete_replaced` takes).
     pub dest_rest: String,
     /// Copy the children too (`Depth: infinity`) rather than the folder alone.
     pub deep: bool,
@@ -458,7 +458,7 @@ fn copy_with(job: &Job, on_remove: impl FnOnce()) -> WriteResult<Outcome> {
         if !src.is_dir {
             check_source_file(ctx, src, job.max_upload)?;
         }
-        write::delete(ctx, &job.dest_rest, true)?;
+        write::delete_replaced(ctx, &job.dest_rest)?;
         // The old locks are gone even if recreating the destination fails.
         on_remove();
     }

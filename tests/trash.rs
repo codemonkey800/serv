@@ -267,6 +267,26 @@ async fn overwrites_are_not_trashed() {
     assert_eq!(r.status(), StatusCode::NO_CONTENT);
     assert_eq!(read(t.path("f.txt")), "moved");
 
+    // A COPY removes a folder or a link at its destination before writing there.
+    t.write("folder/inside.txt", b"replaced");
+    t.write("target.txt", b"target");
+    symlink("target.txt", t.path("link")).unwrap();
+    for destination in ["folder", "link"] {
+        let r = t
+            .client
+            .request(Method::from_bytes(b"COPY").unwrap(), t.at("/dav/f.txt"))
+            .basic_auth("alice", Some("pw1"))
+            .header("Destination", t.at(&format!("/dav/{destination}")))
+            .header("Overwrite", "T")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NO_CONTENT, "{destination}");
+        assert!(!t.path(destination).is_symlink(), "{destination}");
+        assert_eq!(read(t.path(destination)), "moved", "{destination}");
+    }
+    assert_eq!(read(t.path("target.txt")), "target");
+
     assert!(items(&t).is_empty());
 }
 

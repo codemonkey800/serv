@@ -616,12 +616,31 @@ fn remove_delete_tree(_: &Folder, _: &OsStr, _: &Stat, _: &NameFilter) -> WriteR
 /// into the trash folder. A symlink loses the link only.
 pub fn delete(ctx: &Ctx, path: &str, recursive: bool) -> WriteResult<()> {
     let _mutation = MOVE_GATE.write().unwrap_or_else(PoisonError::into_inner);
-    let src = locate(ctx, Op::Delete, path)?;
-    ctx.check_pinned(&src)?;
+    let src = locate_deletable(ctx, path)?;
     #[cfg(unix)]
     if ctx.trash {
         return trash::discard(ctx, &src, recursive);
     }
+    remove_for_good(ctx, &src, recursive)
+}
+
+/// Removes the destination an overwrite replaces, whole. The checks are those of [`delete`],
+/// but it is permanent even with `--trash`: the trash holds what a user asked to delete, not
+/// what was replaced.
+pub(crate) fn delete_replaced(ctx: &Ctx, path: &str) -> WriteResult<()> {
+    let _mutation = MOVE_GATE.write().unwrap_or_else(PoisonError::into_inner);
+    let src = locate_deletable(ctx, path)?;
+    remove_for_good(ctx, &src, true)
+}
+
+/// The entry at `path`, checked for everything a delete needs but what removing it takes.
+fn locate_deletable(ctx: &Ctx, path: &str) -> WriteResult<Existing> {
+    let src = locate(ctx, Op::Delete, path)?;
+    ctx.check_pinned(&src)?;
+    Ok(src)
+}
+
+fn remove_for_good(ctx: &Ctx, src: &Existing, recursive: bool) -> WriteResult<()> {
     if src.lmeta.is_dir() {
         if recursive {
             #[cfg(unix)]
