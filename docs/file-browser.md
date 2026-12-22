@@ -75,6 +75,7 @@ serv --hide '*.key,node_modules' ~/project
 - **Case.** Case is ignored, so `*.key` also hides `SERVER.KEY`. Case folding follows Unicode, so `ärger*` also hides `Ärger.txt`.
 - **Bytes, not characters.** `?` and `[...]` count one byte, so `?` doesn't match a single non-ASCII character, and `caf[éè].txt` won't match `café.txt`.
 - **Symlinks.** As with `--no-dotfiles`, a symlink with a visible name that points into a hidden folder still works, and only its target is withheld from listings.
+- **Always hidden.** serv hides its own upload temp files (`.serv-upload-*.part`) and [trash folder](write-mode.md#trash) (`.serv-trash`) whatever the flags say.
 
 ## Search
 

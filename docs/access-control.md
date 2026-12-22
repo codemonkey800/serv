@@ -250,6 +250,8 @@ A request is checked twice: once against the path as asked, and once against whe
 | Move within one rule | `rename`. |
 | Move between two rules | `read` and `delete` at the source. `upload` at the destination for a file or symlink, `mkdir` and `upload` for a folder. |
 
+[`--trash`](write-mode.md#trash) changes no permission: a delete needs `delete` as before. The entry moves to `.serv-trash` whatever the rules at `/` say, and no caller can reach the trash through serv.
+
 If either the requested paths or the real locations cross a rule boundary, the cross-rule permissions must hold at both locations. Moving across rules requires the same permissions as copying the entry and deleting the source. The request guard for both move routes accepts `rename` in any rule, or both `delete` and `upload`, which can come from different rules.
 
 ## What the model protects against
