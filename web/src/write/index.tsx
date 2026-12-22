@@ -4,7 +4,8 @@ import { Portal, Show } from '@solidjs/web';
 import type { JSX } from '@solidjs/web';
 import { createEffect, createMemo, createSignal, onCleanup, onSettled, untrack } from 'solid-js';
 import { invalidate } from '../api/cache';
-import { currentInfo } from '../api/info';
+import { isApiError } from '../api/error';
+import { currentInfo, refreshInfo } from '../api/info';
 import type { Entry, OnConflict } from '../api/types';
 import { browseUrl, mode, navigate, viewUrl } from '../app/router';
 import { browserHandle, setRowSlot, type BrowserHandle } from '../browser/hooks';
@@ -144,6 +145,19 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
     if (!e || !browsing() || !canDelete()) return;
     setMenu(null);
     setDialog({ type: 'delete', entry: e });
+  };
+  // A refused trash delete may mean serv was restarted without --trash since the page loaded.
+  // The dialog then closes, so deleting for good takes a new one that says so.
+  const doDelete = async (e: Entry, trash: boolean, close: () => void) => {
+    try {
+      await deleteEntry(h, e, trash);
+    } catch (x) {
+      if (trash && isApiError(x) && x.status === 409) {
+        const now = await refreshInfo().catch(() => undefined);
+        if (now && now.trashExpiry === null) close();
+      }
+      throw x;
+    }
   };
   const doRename = (e: Entry, name: string) =>
     name === e.name ? Promise.resolve(e) : renameEntry(h, e, name);
@@ -405,7 +419,7 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
             <DeleteDialog
               entry={v.entry}
               trashExpiry={currentInfo()?.trashExpiry}
-              onDelete={() => deleteEntry(h, v.entry)}
+              onDelete={(trash) => doDelete(v.entry, trash, close)}
               onClose={close}
             />
           );

@@ -38,17 +38,19 @@ interface WriteCall {
 const ALL_OPS: Op[] = ['read', 'upload', 'mkdir', 'rename', 'delete'];
 
 function server(initial: Entry[], opts: { writable?: boolean; maxUpload?: number | null; can?: Op[]; trashExpiry?: number | null } = {}) {
-  const state = { entries: [...initial], fail: null as null | { status: number; error: string; message: string } };
+  const info = {
+    ...INFO,
+    writable: opts.writable ?? true,
+    maxUpload: opts.maxUpload ?? null,
+    trashExpiry: opts.trashExpiry ?? null,
+  };
+  // `info` is read on every request, so a test can change it to stand for a restarted server.
+  const state = { info, entries: [...initial], fail: null as null | { status: number; error: string; message: string } };
   const lists: Record<string, Listing> = {};
   const sync = () => (lists[D] = listing(D, state.entries, opts.can ?? ALL_OPS));
   sync();
   const base = stubServer({
-    info: {
-      ...INFO,
-      writable: opts.writable ?? true,
-      maxUpload: opts.maxUpload ?? null,
-      trashExpiry: opts.trashExpiry ?? null,
-    },
+    info,
     lists,
     size: () => ({ bytes: 5 * 1024 * 1024, files: 12, partial: false }),
   });
@@ -425,10 +427,43 @@ describe('delete with the trash on', () => {
     expect(writes).toHaveLength(0);
     fireEvent.click(screen.getByRole('button', { name: /Move to trash/ }));
     await settle();
-    expect(writes[0].body).toEqual({ path: '/d/a.txt', recursive: false });
+    expect(writes[0].body).toEqual({ path: '/d/a.txt', recursive: false, trash: true });
     expect(writes[0].headers['X-Serv-Write']).toBe('1');
     expect(names(container)).not.toContain('/d/a.txt');
     expect(screen.queryByRole('alertdialog')).toBeNull();
+  });
+
+  it('a server restarted without the trash refuses, and the next dialog says it is permanent', async () => {
+    const { container, state, writes } = await mount(files(), opts);
+    press('j');
+    press('j');
+    press('Delete');
+    state.info.trashExpiry = null;
+    state.fail = { status: 409, error: 'conflict', message: "serv isn't running with --trash" };
+    fireEvent.click(screen.getByRole('button', { name: /Move to trash/ }));
+    await settle();
+    expect(toasts().some((t) => t?.includes("isn't running with --trash"))).toBe(true);
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(names(container)).toContain('/d/a.txt');
+
+    press('Delete');
+    expect(screen.getByRole('alertdialog').querySelector('h2')!.textContent).toBe('Delete “a.txt” permanently?');
+    fireEvent.click(screen.getByRole('button', { name: /Delete permanently/ }));
+    await settle();
+    expect(writes[1].body).toEqual({ path: '/d/a.txt', recursive: false });
+    expect(names(container)).not.toContain('/d/a.txt');
+  });
+
+  it('another refusal leaves the dialog open while the trash is still on', async () => {
+    const { state } = await mount(files(), opts);
+    press('j');
+    press('j');
+    press('Delete');
+    state.fail = { status: 409, error: 'conflict', message: 'this is in use' };
+    fireEvent.click(screen.getByRole('button', { name: /Move to trash/ }));
+    await settle();
+    expect(toasts().some((t) => t?.includes('this is in use'))).toBe(true);
+    expect(screen.getByRole('alertdialog').querySelector('h2')!.textContent).toBe('Delete “a.txt”?');
   });
 
   it('a folder: says the folder and everything in it are moved', async () => {
@@ -442,7 +477,7 @@ describe('delete with the trash on', () => {
     expect(dlg.textContent).not.toContain('permanently');
     fireEvent.click(screen.getByRole('button', { name: /Move to trash/ }));
     await settle();
-    expect(writes[0].body).toEqual({ path: '/d/sub/', recursive: true });
+    expect(writes[0].body).toEqual({ path: '/d/sub/', recursive: true, trash: true });
   });
 });
 

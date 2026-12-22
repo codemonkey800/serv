@@ -194,7 +194,8 @@ function folderSummary(r: SizeResponse | null): string {
 export function DeleteDialog(props: {
   entry: Entry;
   trashExpiry: number | null | undefined;
-  onDelete: () => Promise<unknown>;
+  /** `trash` is whether this dialog said the entry goes to the trash. */
+  onDelete: (trash: boolean) => Promise<unknown>;
   onClose: () => void;
 }) {
   const [size, setSize] = createSignal<SizeResponse | null | undefined>(props.entry.isDir ? undefined : null, {
@@ -218,7 +219,7 @@ export function DeleteDialog(props: {
   const go = () => {
     if (busy() || !ready()) return;
     setBusy(true);
-    props.onDelete().then(
+    props.onDelete(trash()).then(
       () => props.onClose(),
       (x) => {
         setBusy(false);

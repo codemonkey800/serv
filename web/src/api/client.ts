@@ -168,8 +168,12 @@ export const rename = (path: string, newName: string, signal?: AbortSignal) =>
 export const move = (path: string, dest: string, signal?: AbortSignal) =>
   writeJson<Entry>(servUrl('/api/fs/move'), { path, dest }, signal);
 
-export const remove = (path: string, recursive = false, signal?: AbortSignal) =>
-  writeJson<{ ok: true }>(servUrl('/api/fs/delete'), { path, recursive }, signal);
+/**
+ * Deletes `path`. With `trash`, the caller was told it goes to the trash: a server that no longer
+ * keeps one answers 409 and deletes nothing.
+ */
+export const remove = (path: string, recursive = false, trash = false, signal?: AbortSignal) =>
+  writeJson<{ ok: true }>(servUrl('/api/fs/delete'), { path, recursive, trash: trash || undefined }, signal);
 
 /** Concatenates stream chunks into one array. */
 function concat(chunks: Uint8Array[], total: number): Uint8Array {

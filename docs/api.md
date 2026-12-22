@@ -178,7 +178,7 @@ PUT  /__serv/api/fs/edit?path=<dir>&name=<name>&onConflict=fail|overwrite   UTF-
 POST /__serv/api/fs/mkdir   {path, name}         -> Entry
 POST /__serv/api/fs/rename  {path, newName}      -> Entry
 POST /__serv/api/fs/move    {path, dest}         -> Entry
-POST /__serv/api/fs/delete  {path, recursive}    -> {ok: true}
+POST /__serv/api/fs/delete  {path, recursive, trash} -> {ok: true}
 GET  /__serv/livereload      text/event-stream (event: reload | css, data: root-relative path, no leading /)
 GET  /__serv/livereload.js
 GET  /__serv/assets/*file    embedded UI assets
@@ -556,6 +556,10 @@ At startup, `--write` or any `--allow-*` flag, with or without a folder, on a no
   non-Unix platforms, `recursive: true` on any folder gives `409 Conflict`
   (`recursive folder deletion is unavailable on this platform`), even if the folder is empty.
   A symlink loses only the link.
+  `trash` is optional and defaults to false. Send `true` when the user was told the entry goes to
+  the trash: a server running without `--trash` then answers 409 `conflict` (`serv isn't running
+  with --trash, so this delete would be permanent; nothing was deleted`). With `--trash`, or
+  with `trash` absent or false, the field changes nothing.
   With `--trash`, the entry is moved to the [trash](write-mode.md#trash) in one rename, with the
   same checks and the same answers. It also gives 409 `conflict` when the entry is on a different
   filesystem than the trash folder (`this is on a different filesystem than the trash folder, so

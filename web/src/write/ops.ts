@@ -57,12 +57,13 @@ async function refreshAfterRemoval(h: BrowserHandle, at: number): Promise<void> 
 
 /**
  * Deletes an entry; folders go with `recursive: true`. The selection moves to the entry that
- * took its place in the list, or the one before it at the end.
+ * took its place in the list, or the one before it at the end. `trash` says the user was told
+ * the entry goes to the trash.
  */
-export async function deleteEntry(h: BrowserHandle, entry: Entry): Promise<void> {
+export async function deleteEntry(h: BrowserHandle, entry: Entry, trash = false): Promise<void> {
   const dir = parentDir(entry.path);
   const at = h.shown().findIndex((e) => e.path === entry.path);
-  await remove(encodePath(entry.path), entry.isDir);
+  await remove(encodePath(entry.path), entry.isDir, trash);
   invalidateAfter(dir, entry.isDir);
   if (h.dir() !== dir) return;
   await refreshAfterRemoval(h, at);

@@ -372,6 +372,43 @@ async fn a_trashed_file_is_neither_served_nor_found() {
     }
 }
 
+/// A delete that was promised the trash, as the web UI sends it.
+async fn delete_to_trash(t: &TestServer, path: &str, trash: bool) -> reqwest::Response {
+    req(t, Method::POST, "/__serv/api/fs/delete")
+        .json(&json!({ "path": path, "recursive": true, "trash": trash }))
+        .send()
+        .await
+        .expect("POST delete")
+}
+
+#[tokio::test]
+async fn a_delete_that_expects_the_trash_is_refused_without_the_flag() {
+    let t = spawn(|c| c.write = true).await;
+    t.write("docs/a.txt", b"kept");
+
+    for path in ["/docs/a.txt", "/docs/"] {
+        let r = delete_to_trash(&t, path, true).await;
+        let message = refused(r, StatusCode::CONFLICT).await;
+        assert!(message.contains("isn't running with --trash"), "{message}");
+        assert_eq!(read(t.path("docs/a.txt")), "kept", "{path}");
+    }
+
+    let r = delete_to_trash(&t, "/docs/a.txt", false).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(!t.path("docs/a.txt").exists());
+}
+
+#[tokio::test]
+async fn a_delete_that_expects_the_trash_goes_there() {
+    let t = trashing(|_| {}).await;
+    t.write("docs/a.txt", b"kept");
+
+    let r = delete_to_trash(&t, "/docs/a.txt", true).await;
+
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(read(only_item(&t).join("docs/a.txt")), "kept");
+}
+
 #[tokio::test]
 async fn without_the_flag_a_delete_is_permanent() {
     let t = spawn(|c| c.write = true).await;
