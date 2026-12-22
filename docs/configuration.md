@@ -327,6 +327,8 @@ works on the listed hostnames, because serv has already refused every other name
 serv -a 127.0.0.1 --allow-upload --allowed-hosts files.example.com
 ```
 
+Older releases refused these writes. If you already use the flag, see [Upgrading](auth.md#upgrading).
+
 - **A wildcard trusts every subdomain.** `*.example.com` lets these writes through on any subdomain of
   `example.com`. List exact names unless you control every subdomain and its DNS.
 - **serv doesn't check who is asking.** Anyone who can reach serv at a listed name can use the write

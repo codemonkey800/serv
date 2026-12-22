@@ -187,8 +187,12 @@ A name that is taken answers 409, so a visitor can learn that a name exists. Wit
 
 ## Upgrading
 
-Three changes can stop a setup that worked on an older release:
+Check these when you upgrade from an older release. Three changes can stop a setup that worked:
 
 - **`all` includes `edit`.** A grant spelled out as exactly `read`, `upload`, `mkdir`, `rename`, `delete` is not `all`: that user can't edit, and their uploaded pages are sandboxed. Add `edit`, or write `write` or `all`, to keep full rights.
 - **Passwords that start with `$argon2`, `sha256:` or `sha512:`** are always read as a hash. Such a password used to work as plain text. Give its hash instead.
 - **`anyone` and `users` are reserved.** `--username anyone` and `--username users` used to work. They now stop serv, because those names stand for groups of callers.
+
+One change opens a setup instead:
+
+- **Listed hostnames take writes that aren't signed in.** Older releases refused them at the hostnames in [`--allowed-hosts`](configuration.md#allowed-hosts) with 403 `write_disabled`. Now anyone who can reach serv there can make them. This affects you if a write flag with no login, or a rule, gives `anyone` a write operation, and serv is on a loopback or Unix-socket address or runs with `--unsafe-open-write`. For example, `serv -a 127.0.0.1 --write --allowed-hosts files.example.com` behind a proxy with no login now lets any visitor upload, overwrite and delete. To prevent that, put authentication in the proxy, or close the writes in serv. With flags, add a login or drop the write flag. With a rule, take the write operation away from `anyone`, because a login alone doesn't.

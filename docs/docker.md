@@ -88,7 +88,7 @@ Don't take the last hint (`-a 127.0.0.1`) in a container: it binds the container
 
 - **Skip the check** with `--unsafe-open-write`, on a network you trust and with the port published only where you want it (`-p 127.0.0.1:8080:8080`). Anyone who can reach the port can change and delete files.
 
-The mount must be writable, so leave off `:ro`. Write mode behind a reverse proxy also needs a login; see [Behind a reverse proxy](#behind-a-reverse-proxy).
+The mount must be writable, so leave off `:ro`. Write mode behind a reverse proxy also needs a login or the domain in `--allowed-hosts`; see [Behind a reverse proxy](#behind-a-reverse-proxy).
 
 ## File ownership
 
@@ -447,7 +447,7 @@ spec:
 - **Don't name the Service `serv`.** Kubernetes injects `SERV_PORT=tcp://10.0.0.1:80` into pods for a Service named `serv`. That replaces the image's `SERV_PORT=8080`, and serv stops because `tcp://…` isn't a port. Name the Service something else (`serv-files` above), or set `enableServiceLinks: false` on the pod, as above. See [Environment variables](configuration.md#environment-variables).
 - **`runAsNonRoot`** works because the image's user is the number `1000`. `fsGroup: 1000` makes a writable volume writable for serv.
 - **`readOnlyRootFilesystem`** needs the `emptyDir` at `/var/cache/serv`. Without it, serv still starts but every thumbnail is a 404.
-- **Write mode** needs a login (a `Secret` exposed as `SERV_USERNAME` and `SERV_PASSWORD`, or `SERV_AUTH_FILE` pointing at a mounted secret) and a writable volume. See [Write mode](#write-mode).
+- **Write mode** needs a writable volume, and a login (a `Secret` exposed as `SERV_USERNAME` and `SERV_PASSWORD`, or `SERV_AUTH_FILE` pointing at a mounted secret). If something in front of serv does the authentication instead, it needs `--unsafe-open-write` (`SERV_UNSAFE_OPEN_WRITE`), and at a domain name also the domain in `--allowed-hosts` (`SERV_ALLOWED_HOSTS`). See [Write mode](#write-mode) and [Writes without a serv login](reverse-proxy.md#writes-without-a-serv-login).
 - **Shutdown** is a normal SIGTERM and takes at most 5 seconds. See [Stopping](#stopping).
 
 ## TLS

@@ -711,7 +711,8 @@ HEAD   /<path>?upload                                the file's own path; the ba
 ```
 
 - **The API door** is what the web UI uses. It works wherever `upload` does, including anonymous
-  `--write` on localhost, and its `HEAD` and `DELETE` need the `X-Serv-Write: 1` header like `PATCH`.
+  `--write` on localhost or on a host listed in `--allowed-hosts`, and its `HEAD` and `DELETE` need the
+  `X-Serv-Write: 1` header like `PATCH`.
 - **The raw door** is for curl. It exists exactly when [the raw `PUT` door](#put-on-a-files-own-path)
   does, and follows its [guards](#put-on-a-files-own-path): a signed-in caller, no foreign `Origin` or
   `Sec-Fetch-Site`, and no CORS headers, even with `--cors`. With the door off, `PATCH` is the usual

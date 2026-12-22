@@ -72,6 +72,7 @@ On loopback or a Unix socket that is enough. On a non-loopback address serv also
 - **Everyone the proxy lets through can write.** serv doesn't check who is asking, so the proxy's authentication is the only login. Anyone who reaches serv some other way can use the write operations open to `anyone` too, so keep serv reachable only through the proxy.
 - **A wildcard trusts every subdomain.** `*.example.com` lets these writes through on any subdomain of `example.com`. List exact names unless you control every subdomain and its DNS.
 - **`curl -T` and WebDAV writes still need a serv login.**
+- **Uploaded HTML and SVG pages run script on that hostname.** serv [sandboxes uploaded pages](auth.md#limits-of-the-rules) only when callers have different rights, and without logins they don't. If the people the proxy lets in aren't equally trusted, give serv its own hostname, not a subpath next to other apps.
 
 ## Over a Unix socket
 
