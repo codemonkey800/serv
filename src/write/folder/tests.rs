@@ -179,6 +179,27 @@ fn lstat_describes_the_entry() {
     assert!(Stat::from(&meta).is_file());
 }
 
+#[cfg(unix)]
+#[test]
+fn mkdir_private_makes_an_owner_only_folder() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let folder = Folder::at(dir.path()).unwrap();
+
+    folder.mkdir_private(name("private")).unwrap();
+
+    let mode = fs::metadata(dir.path().join("private"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o700, "{mode:o}");
+    assert_eq!(
+        folder.mkdir_private(name("private")).unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+}
+
 #[test]
 fn mkdir_rmdir_unlink_and_sync_act_in_the_folder() {
     let dir = tempfile::tempdir().unwrap();

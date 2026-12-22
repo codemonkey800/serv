@@ -102,6 +102,16 @@ impl AppState {
         if names.has_hidden_cache() {
             tracing::info!("thumbnail cache is inside the served folder and is hidden");
         }
+        // Made before the reservation below, so a new trash is hidden from the first request.
+        #[cfg(unix)]
+        if root.file.is_none() && config.trash {
+            crate::write::trash::ensure(&root.canon).with_context(|| {
+                format!(
+                    "cannot prepare the trash folder of {}",
+                    root.canon.display()
+                )
+            })?;
+        }
         // An existing trash is hidden by its path as well as its name, with or without any
         // flag. This comes after the message above, which is about the cache alone.
         if root.file.is_none()

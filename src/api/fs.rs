@@ -550,6 +550,7 @@ pub(crate) fn ctx(s: &AppState, caller: Caller) -> Ctx {
             .filter_map(|(on, ext)| on.then_some(ext))
             .collect(),
         webdav: s.config.webdav,
+        trash: s.config.trash().is_some(),
     }
 }
 

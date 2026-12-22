@@ -895,6 +895,7 @@ mod tests {
             upload_mode: None,
             sibling_exts: Vec::new(),
             webdav: false,
+            trash: false,
         }
     }
 

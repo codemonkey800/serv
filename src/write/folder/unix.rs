@@ -283,6 +283,13 @@ impl Folder {
         check(unsafe { libc::mkdirat(self.fd.as_raw_fd(), name.as_ptr(), 0o777) })
     }
 
+    /// Make the folder `name`, open to its owner only (mode `0o700`).
+    pub(crate) fn mkdir_private(&self, name: &OsStr) -> io::Result<()> {
+        let name = cname(name)?;
+        // SAFETY: The descriptor is open and the name is NUL-terminated.
+        check(unsafe { libc::mkdirat(self.fd.as_raw_fd(), name.as_ptr(), 0o700) })
+    }
+
     /// Remove the empty folder `name`.
     pub(crate) fn rmdir(&self, name: &OsStr) -> io::Result<()> {
         self.unlink_flags(name, libc::AT_REMOVEDIR)

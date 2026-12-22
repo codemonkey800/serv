@@ -40,6 +40,8 @@ pub mod partial;
 pub mod precond;
 #[cfg(unix)]
 mod remove;
+#[cfg(unix)]
+pub(crate) mod trash;
 
 pub(crate) use folder::{Folder, Stat};
 // Unix tests in other modules swap a folder for a link as it is opened.
@@ -171,6 +173,8 @@ pub struct Ctx {
     pub sibling_exts: Vec<&'static str>,
     /// `--webdav`: `dav` is a route too, so no write may create an entry under it.
     pub webdav: bool,
+    /// `--trash`: a delete moves the entry into the trash folder instead of removing it.
+    pub trash: bool,
 }
 
 impl Ctx {
@@ -514,6 +518,9 @@ pub fn rename(ctx: &Ctx, path: &str, new_name: &str) -> WriteResult<Entry> {
     ctx.entry(&src.parent.rel, new_name, &dst)
 }
 
+/// A delete without `recursive` of a folder with entries.
+const NOT_EMPTY: &str = "the folder isn't empty; pass recursive";
+
 /// Maximum number of descendants checked before refusing a recursive delete.
 #[cfg(unix)]
 const MAX_DELETE_ENTRIES: usize = 1_000_000;
@@ -575,11 +582,16 @@ fn remove_delete_tree(_: &Folder, _: &OsStr, _: &Stat, _: &NameFilter) -> WriteR
     ))
 }
 
-/// `POST delete {path, recursive}`: permanent. A symlink loses the link only.
+/// `POST delete {path, recursive}`: permanent, unless `--trash` is on, which moves the entry
+/// into the trash folder. A symlink loses the link only.
 pub fn delete(ctx: &Ctx, path: &str, recursive: bool) -> WriteResult<()> {
     let _mutation = MOVE_GATE.write().unwrap_or_else(PoisonError::into_inner);
     let src = locate(ctx, Op::Delete, path)?;
     ctx.check_pinned(&src)?;
+    #[cfg(unix)]
+    if ctx.trash {
+        return trash::discard(ctx, &src, recursive);
+    }
     if src.lmeta.is_dir() {
         if recursive {
             #[cfg(unix)]
@@ -589,9 +601,7 @@ pub fn delete(ctx: &Ctx, path: &str, recursive: bool) -> WriteResult<()> {
             src.dir
                 .rmdir(OsStr::new(&src.name))
                 .map_err(|e| match e.kind() {
-                    io::ErrorKind::DirectoryNotEmpty => {
-                        WriteError::Conflict("the folder isn't empty; pass recursive")
-                    }
+                    io::ErrorKind::DirectoryNotEmpty => WriteError::Conflict(NOT_EMPTY),
                     _ => e.into(),
                 })?;
         }
@@ -1539,6 +1549,7 @@ mod tests {
             upload_mode: None,
             sibling_exts: Vec::new(),
             webdav: false,
+            trash: false,
         }
     }
 
@@ -2242,6 +2253,7 @@ mod tests {
             upload_mode: None,
             sibling_exts: Vec::new(),
             webdav: false,
+            trash: false,
         }
     }
 
