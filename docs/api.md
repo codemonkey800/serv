@@ -762,7 +762,7 @@ A client tells "stored" from "complete" by `Upload-Offset == Upload-Length`: on 
 be 204, and only the complete one has an `ETag`.
 
 - **Compare and append.** A chunk is stored only when `Upload-Offset` is the number of bytes held, checked and written under one lock per partial. A dead connection can leave a handler running for a while; when it and the client's retry both write, one wins and the other gets the 409 with the real offset and carries on from it.
-- **Chunks.** Any number of sequential `PATCH`es work. Each starts where the last ended, and the one that reaches `Upload-Length` completes the file. A client can also send the rest in a single `PATCH`.
+- **Chunks.** Any number of sequential `PATCH`es work. Each starts where the last ended, and the one that reaches `Upload-Length` completes the file. A client can also send the rest in a single `PATCH`. The web UI sends 8 MiB per `PATCH`.
 - **An empty body is allowed.** At the right offset it stores nothing. At `Upload-Offset == Upload-Length` it completes the file, which is how a zero-byte file is uploaded (`Upload-Length: 0`, `Upload-Offset: 0`) and how a client retries a completion that failed with a 409 or 412, with another `onConflict` and without sending the bytes again.
 - **Completion** is the code of `upload`: the folder rules, `onConflict`, the preconditions and `--upload-mode` are checked again, and the partial is moved into place in one step, on the same filesystem. On Unix the move is made inside the target folder opened without following a link, so a folder swapped for a link meanwhile is a 409 (`the folder changed during the request`). With `--upload-mode` the partial is created private (0600) and gets the mode before it moves.
 - **A lost answer.** When the last `PATCH` of an upload that sent a token is answered but the answer never arrives, `HEAD` says `Upload-Offset: <total>` and an empty `PATCH` at that offset gets the same answer again, for 10 minutes (the last 1024 such uploads are kept). Without a token nothing is remembered, so a new upload of that name is a new upload.
@@ -775,9 +775,10 @@ be 204, and only the complete one has an `ETag`.
 ##### Client flow
 
 1. `PATCH` from offset 0, or `HEAD` first when resuming.
-2. On a network error: wait, `HEAD`, then `PATCH` the rest from the `Upload-Offset` it gave.
-3. On a 409 with `Upload-Offset`: continue from that offset.
-4. Done when an answer's `Upload-Offset` equals `Upload-Length`.
+2. When sending in pieces: after a 204 whose `Upload-Offset` is below `Upload-Length`, send the next `PATCH` from that offset.
+3. On a network error: wait, `HEAD`, then `PATCH` the rest, or the next piece, from the `Upload-Offset` it gave.
+4. On a 409 with `Upload-Offset`: continue from that offset.
+5. Done when an answer's `Upload-Offset` equals `Upload-Length`.
 
 With curl on the raw door (`-T -` streams the rest of the file from standard input), generate
 a token once per new upload and save it for retries:
@@ -790,15 +791,17 @@ tail -c +$((off + 1)) big.iso | curl -u me -X PATCH -T - \
   -H "Upload-Token: $tok" -H "Upload-Offset: $off" -H "Upload-Length: $size" http://192.168.1.20:8080/inbox/big.iso
 ```
 
-Run the `off=` and `tail` lines again after an interruption to continue. The web UI sends the rest
-of the file in one `PATCH` with a random token per queued file, starts each retry with a `HEAD`,
-retries a network error, 408, 429, 502, 503 and 504 after 1, 2, 4, 8, 15 and then 30 seconds (the
+Run the `off=` and `tail` lines again after an interruption to continue. The web UI sends a file in pieces of
+8 MiB, one `PATCH` each and one after the other, each from the `Upload-Offset` of the answer before it, with a
+random token per queued file. A file of up to 8 MiB is one `PATCH`. The web UI starts each retry with a
+`HEAD`, retries a network error, 408, 429, 502, 503 and 504 after 1, 2, 4, 8, 15 and then 30 seconds (the
 `online` event cuts the wait short and drops the request in flight), counts a request that gets no answer as a
-network error (30 seconds for a `HEAD`, 5 minutes once the last byte of a `PATCH` is sent, or 30 seconds without
-progress while sending), re-syncs on a 409 with an `Upload-Offset` (a 409 that keeps repeating with no progress
-is shown as a failure, never as a name conflict), frees the partial with a `DELETE` on Cancel and on Skip, and
-gives up after 10 failures in a row with no progress. The row shows `Resuming…` meanwhile. The token lives with the queue item, so Retry and the
-Overwrite, Skip and Keep both choices continue the same upload, but a page reload starts again.
+network error (30 seconds for a `HEAD`, 5 minutes once a `PATCH`'s piece is all sent, or 30 seconds without
+progress while sending), re-syncs on a 409 with an `Upload-Offset` (a 409 that keeps repeating with no
+progress is shown as a failure, never as a name conflict), frees the partial with a `DELETE` on Cancel and on
+Skip, and gives up after 10 failures in a row with no progress (a stored piece is progress). The row shows
+`Resuming…` meanwhile. The token lives with the queue item, so Retry and the Overwrite, Skip and Keep both
+choices continue the same upload, but a page reload starts again.
 
 ##### Expiry and cleanup
 

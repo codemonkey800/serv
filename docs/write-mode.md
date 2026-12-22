@@ -122,7 +122,9 @@ To read a file, edit it and save it back, mind `--live-reload`. It adds a script
 
 ## Resumable uploads
 
-A large upload survives a flaky connection or a laptop that went to sleep. The browser does it by itself: when the connection drops, the row in the upload queue shows **Resuming…**, waits, asks serv how many bytes it already has and sends only the rest. Cancel, and Skip on a name conflict, free what was kept. Reloading the page starts the file again.
+A large upload survives a flaky connection or a laptop that went to sleep. The browser does it by itself: when the connection drops, the row in the upload queue shows **Resuming…**, waits, asks serv how many bytes it already has and continues from there. Cancel, and Skip on a name conflict, free what was kept. Reloading the page starts the file again.
+
+The browser sends a file in pieces of 8 MiB, one request each, one after the other. A file of up to 8 MiB still goes in one request. So a reverse proxy that limits how long or how big one request may be only has to fit one piece, not the whole file. See [Uploads through a proxy](reverse-proxy.md#uploads-through-a-proxy).
 
 From a script, send the file with `PATCH`, the position of the first byte in `Upload-Offset` and the file's whole size in `Upload-Length`. `HEAD` with `?upload` says how far serv got (curl needs `-I` for it):
 
@@ -141,6 +143,7 @@ Run the same two commands again after an interruption and it continues where it 
 - **When it's on.** A `PATCH` on a file's own path is on in the same cases as `curl -T` (a login, `--allow-upload`, no `-P`). The browser's one also works for anonymous `--write` on localhost or on a host listed in `--allowed-hosts`.
 - **Capacity.** On Unix, partial uploads and displaced folders share 4,096 slots. On Windows, each has its own limit of 4,096 slots. When the applicable limit is reached, a resumable upload that needs a new slot gets HTTP 503 (`busy`) with `Retry-After: 1`. An upload that already has a slot can continue. A folder replacement that needs a new slot gets the same response when its limit is reached. On Windows, retained folders never expire (see **Expiry**). To make room when the folder limit is reached, remove hidden `.serv-upload-<id>.part` folders by hand and restart serv. At startup, serv skips over retained folders even when the folder limit is reached, so it can still find unfinished uploads. Uploads inside retained folders can't be resumed.
 - **Expiry.** An upload nobody finishes is deleted after `--upload-expiry`, `24h` by default (`30m`, `12h`, `7d`; also `SERV_UPLOAD_EXPIRY` and `upload-expiry` in the config file). Each chunk starts the time again. On Unix, the sweeper also removes expired folders left behind by replacements. On Windows, serv leaves those folders in place because it can't safely verify their paths. They stay hidden and are never listed, served or downloaded. They take up disk space until removed by hand.
+- **Request log.** Each piece is a request, so a large browser upload writes one log line per 8 MiB.
 
 The wire format and the answer for every case are in [`api.md`](api.md#resumable-uploads).
 
