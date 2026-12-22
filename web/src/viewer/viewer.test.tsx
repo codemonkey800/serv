@@ -444,6 +444,68 @@ describe('zip entry mode', () => {
   });
 });
 
+// The audio viewer asks for a track's embedded art only when the folder has no cover image, so it
+// has to wait for the listing that says which.
+describe('embedded cover art and the folder listing', () => {
+  const M = '/m/';
+  const track = entry(M, 'a.mp3', 'audio');
+  const PROBE = '/__serv/thumb?path=/m/a.mp3&size=512';
+  const probed = () => preloaded.filter((u) => u.startsWith('/__serv/thumb'));
+
+  /** Opens the track with `info` answered and the listing held back until `release()`. */
+  async function openHeld(entries: Entry[]) {
+    const base = stubServer({ lists: { [M]: listing(M, entries) } });
+    let release = () => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (new URL(String(input), 'http://x').pathname === '/__serv/api/list') await held;
+        return base(input, init);
+      }),
+    );
+    go(viewUrl(track.path));
+    const { container } = render(() => <ViewerFrame />);
+    // The audio viewer is lazy, and its first import can take longer than settle().
+    await vi.waitFor(() => expect(container.querySelector('[data-viewer="audio"]')).not.toBeNull());
+    await settle();
+    expect(probed()).toEqual([]);
+    release();
+    await settle();
+    return container;
+  }
+
+  it('never asks when the folder has a cover image', async () => {
+    const container = await openHeld([track, entry(M, 'cover.jpg', 'image')]);
+    expect(container.querySelector('.art img')).toHaveAttribute('src', '/m/cover.jpg');
+    expect(probed()).toEqual([]);
+  });
+
+  it('asks once when the folder has none', async () => {
+    await openHeld([track]);
+    expect(probed()).toEqual([PROBE]);
+  });
+
+  it('asks when the listing fails', async () => {
+    stubServer({ lists: { [M]: 500 } });
+    go(viewUrl(track.path));
+    const { container } = render(() => <ViewerFrame />);
+    await vi.waitFor(() => expect(container.querySelector('[data-viewer="audio"]')).not.toBeNull());
+    await settle();
+    expect(probed()).toEqual([PROBE]);
+  });
+
+  it('asks in single-file mode, which has no listing to wait for', async () => {
+    setSingleForTest(true);
+    stubServer({ info: { ...INFO, rootName: 'a.mp3', file: { ...track, path: '/a.mp3' } }, lists: {} });
+    go(viewUrl('/a.mp3'));
+    const { container } = render(() => <ViewerFrame />);
+    await vi.waitFor(() => expect(container.querySelector('[data-viewer="audio"]')).not.toBeNull());
+    await settle();
+    expect(probed()).toEqual(['/__serv/thumb?path=/a.mp3&size=512']);
+  });
+});
+
 describe('single-file mode', () => {
   const F = '/notes.txt';
   const file = entry('/', 'notes.txt', 'text', { size: 2048, mtime: Math.floor(Date.now() / 1000) - 7200 });

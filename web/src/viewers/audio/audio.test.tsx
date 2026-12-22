@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { info, resetInfo } from '../../api/info';
 import type { Entry, Info } from '../../api/types';
 import { navigate } from '../../app/router';
-import { resetThumbFailures } from '../../browser/sizes';
+import { markThumbFailed, resetThumbFailures, thumbFailed } from '../../browser/sizes';
 import { INFO, stubServer } from '../../browser/testutil';
 import { synthEntry } from '../../viewer/kind';
 import type { ViewerProps } from '../types';
@@ -263,6 +263,45 @@ describe('embedded cover art', () => {
     first.unmount();
     show(e('a.mp3'));
     expect(probes).toHaveLength(1);
+  });
+
+  it('leaves the grid thumbnail alone when its own probe fails', async () => {
+    await loadInfo();
+    show(e('a.mp3'));
+    probes[0].onerror?.();
+    flush();
+    expect(thumbFailed('/m/a.mp3')).toBe(false);
+    expect(thumbFailed(PROBE)).toBe(true);
+  });
+
+  it('does not ask for a track whose grid thumbnail already failed', async () => {
+    await loadInfo();
+    markThumbFailed('/m/a.mp3');
+    show(e('a.mp3'));
+    expect(probes).toHaveLength(0);
+  });
+
+  it("keeps the shown art when another file's thumbnail fails", async () => {
+    await loadInfo();
+    const { container } = show(e('a.mp3'));
+    probes[0].onload?.();
+    flush();
+    markThumbFailed('/m/other.mp3');
+    flush();
+    expect(probes).toHaveLength(1);
+    expect(container.querySelector('.art img')).toHaveAttribute('src', PROBE);
+  });
+
+  it('does not ask while the folder listing is still pending', async () => {
+    await loadInfo();
+    const a = e('a.mp3');
+    const [pending, setPending] = createSignal(true, { ownedWrite: true });
+    render(() => <AudioViewer {...props(a, [a])} pending={pending()} />);
+    flush();
+    expect(probes).toHaveLength(0);
+    setPending(false);
+    flush();
+    expect(probes.map((p) => p.src)).toEqual([PROBE]);
   });
 
   it('ignores a late answer for a previous track', async () => {
