@@ -70,7 +70,7 @@ Fonts, zip archives and HTML have viewers too.
 
 Press `/` to fuzzy-search the folder you're in, or everything under the root. Add filters such as `size:>100mb` or `newer:7d` to [narrow by size and date](docs/file-browser.md#search). [Search keys](docs/keyboard-shortcuts.md#search).
 
-![Fuzzy search palette with matching files](docs/images/search.png)
+![Search palette filtering "mand" by size and date, with a chip for each filter and the size and age of each result](docs/images/search.png)
 
 ### Manage and edit
 
@@ -111,6 +111,7 @@ serv --write --auth you:pw ~/Pictures
 
 - Mount the folder over [WebDAV](docs/webdav.md) in Finder, Windows, rclone or davfs2, read-write with locks.
 - Give each person a folder, or let anyone look while only signed-in users change things, with [per-folder permissions](docs/auth.md#permissions).
+- Keep deleted files for a while with [`--trash`](docs/write-mode.md#trash), 30 days by default (not on Windows).
 - Share a link nobody can guess with a [random route](docs/configuration.md#random-route).
 - [Share one file](docs/configuration.md#serve-one-file) with `serv report.pdf`, and nothing else in its folder.
 - Reload open pages when files change with [live reload](docs/configuration.md#live-reload).
@@ -223,7 +224,7 @@ serv --auth alice:pw1 --auth bob:pw2 ~/share   # two logins
 ```
 
 <p align="center">
-  <img src="docs/images/terminal.png" alt="serv's startup banner with local and network URLs and a QR code" width="560">
+  <img src="docs/images/terminal.png" alt="serv's startup banner with local and network URLs and a QR code" width="600">
 </p>
 
 The banner prints a URL for every address serv listens on, and a QR code for your phone. More examples, every flag, the environment variables and the config file are in [Configuration](docs/configuration.md).
@@ -236,7 +237,7 @@ There are plenty of good file servers. serv is for when you want to *look at* wh
 | --- | --- | --- | --- |
 | Grid view with thumbnails | ✅ Images, video and audio cover art | — | — |
 | In-browser viewers | ✅ 12 kinds | README only | Plain-text editor |
-| Search | Fuzzy, recursive | Name filter, one folder | Recursive name match |
+| Search | Fuzzy, recursive, with size and date filters | Name filter, one folder | Recursive name match |
 | Upload, rename, move, delete | ✅ | Upload, new folder, delete | ✅ |
 | Edit text files in the browser | ✅ With a conflict check | — | ✅ |
 | Resume an interrupted upload | ✅ Automatic in the browser, or `PATCH` | — | ✅ `PATCH` append |
@@ -245,7 +246,7 @@ There are plenty of good file servers. serv is for when you want to *look at* wh
 | Hide names by pattern | Hidden and refused | — | Hidden, still downloadable |
 | QR code for your phone | ✅ | ✅ | — |
 
-The [full comparison](docs/comparison.md) has 24 rows. Need only a quick listing with nothing to install? `python -m http.server` is already on most machines. Comparison checked against miniserve 0.35.0, dufs 0.47.0 and Python 3.15, in December 2026.
+The [full comparison](docs/comparison.md) has 25 rows. Need only a quick listing with nothing to install? `python -m http.server` is already on most machines. Comparison checked against miniserve 0.35.0, dufs 0.47.0 and Python 3.15, in December 2026.
 
 ## Documentation
 
@@ -253,11 +254,11 @@ The [full comparison](docs/comparison.md) has 24 rows. Need only a quick listing
 | --- | --- |
 | [File browser](docs/file-browser.md) | Views, sorting, the README panel, `--title`, plain listings, `--hide`, search |
 | [Viewers](docs/viewers.md) | Every supported format and browser codec limits |
-| [Write mode](docs/write-mode.md) | `--write`, the `--allow-*` switches, editing, uploads from scripts, resumable uploads, safety checks |
+| [Write mode](docs/write-mode.md) | `--write`, the `--allow-*` switches, editing, uploads from scripts, resumable uploads, `--trash`, safety checks |
 | [Logins and permissions](docs/auth.md) | `--auth`, `--auth-file`, Argon2id password hashes, failed sign-in limits, `--anonymous`, `[[access]]` rules |
 | [WebDAV](docs/webdav.md) | Mounting the folder, who can write, locks, client notes |
 | [Configuration](docs/configuration.md) | Every flag, environment variables, the config file, URLs, single-file mode, random route, headers, health check |
-| [Behind a reverse proxy](docs/reverse-proxy.md) | `--path-prefix`, `--allowed-hosts`, nginx and Caddy, Unix sockets |
+| [Behind a reverse proxy](docs/reverse-proxy.md) | `--path-prefix`, `--allowed-hosts`, nginx and Caddy, upload limits, writes without a serv login, Unix sockets |
 | [Keyboard shortcuts](docs/keyboard-shortcuts.md) | Browser, search, viewers and editor |
 | [Request log](docs/logging.md) | Formats, templates, JSON, log files |
 | [Docker](docs/docker.md) and [systemd](docs/systemd.md) | Running serv as a service |

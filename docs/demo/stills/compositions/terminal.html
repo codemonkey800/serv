@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=1456, height=1296" />
+    <style>
+      @font-face { font-family: "Geist Mono"; src: url("assets/fonts/GeistMono-Regular.woff2") format("woff2"); }
+      * { margin: 0; padding: 0; box-sizing: border-box; }
+      html, body { width: 1456px; height: 1296px; overflow: hidden; }
+      #root { position: relative; width: 1456px; height: 1296px; background: radial-gradient(2200px 1500px at 6% -8%, rgba(124,58,237,0.42), rgba(124,58,237,0) 70%), radial-gradient(1800px 1200px at 100% 110%, rgba(37,99,235,0.30), rgba(37,99,235,0) 70%), #0a0d14; }
+      #card { position: absolute; left: 128px; top: 128px; width: 1200px; height: 1040px; border-radius: 28px; box-shadow: 0 40px 120px rgba(0,0,0,0.55), 0 0 0 2px rgba(255,255,255,0.08); overflow: hidden; }
+      #card { background: #0d111b; font-family: "Geist Mono", monospace; }
+      #bar { height: 68px; display: flex; align-items: center; gap: 14px; padding: 0 28px; background: #121726; border-bottom: 2px solid #1f2638; }
+      .dot { width: 20px; height: 20px; border-radius: 50%; background: #313b52; }
+      #body { padding: 32px 44px; font-size: 28px; line-height: 38px; color: #e9edf3; white-space: pre; }
+      .prompt { color: #a78bfa; }
+      .dim { color: #8891a1; }
+      /* 33 modules at 16 px each. */
+      #qr { display: block; width: 528px; height: 528px; margin: 24px 0; }
+    </style>
+  </head>
+  <body>
+    <div id="root" data-composition-id="terminal" data-no-timeline data-start="0" data-duration="0.04" data-width="1456" data-height="1296">
+      <div id="card">
+        <div id="bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span></div>
+        <!-- fill-terminal.py writes the banner from assets/capture/terminal.txt; don't edit it here. -->
+        <div id="body"><span class="prompt">~/projects/site $ </span>serv --live-reload dist
+<!-- banner -->serv v0.3.0
+<span class="dim">  Root:     </span>/home/you/projects/site/dist
+<span class="dim">  Local:    </span>http://127.0.0.1:8080
+<span class="dim">  Local:    </span>http://[::1]:8080
+<span class="dim">  Network:  </span>http://192.168.1.42:8080
+  ! Live reload is ON: served HTML gets a reload script injected.<!-- /banner --><img id="qr" src="assets/capture/terminal-qr.svg" alt="QR code of the network URL" />Hit Ctrl-C to stop.</div>
+      </div>
+    </div>
+  </body>
+</html>

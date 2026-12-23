@@ -61,7 +61,7 @@ curl 'http://127.0.0.1:8080/__serv/download?path=/photos/&format=tar.gz' | tar x
 - **Banner.** The banner lists a URL for every address serv listens on, IPv4 first, then IPv6. The QR code is for the first network URL, so you can open it on your phone. `--no-qr` leaves it out.
 
 <p align="center">
-  <img src="images/terminal.png" alt="serv's startup banner with local and network URLs and a QR code" width="560">
+  <img src="images/terminal.png" alt="serv's startup banner with local and network URLs and a QR code" width="600">
 </p>
 
 ## URLs
@@ -283,7 +283,7 @@ serv --random-route ~/share
 ```
 
 ```text
-serv v0.1.0
+serv v0.3.0
   Root:     /home/me/share
   Local:    http://127.0.0.1:8080/3f9a1c0e5b7d48a2c6e1f0b9d8a7c6e5/
   Network:  http://192.168.1.5:8080/3f9a1c0e5b7d48a2c6e1f0b9d8a7c6e5/
