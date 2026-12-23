@@ -26,6 +26,7 @@ use crate::config_file::{self, LoadError};
 use crate::names::Pattern;
 use crate::prefix::PathPrefix;
 use crate::sort::{SortKey, SortOrder};
+use crate::trusted_proxy::TrustedProxy;
 use crate::write::UploadMode;
 
 #[derive(Debug, Clone, Parser)]
@@ -171,22 +172,44 @@ pub struct Cli {
 
     /// Add a basic auth user as `USER:PASS`. Repeat it for more users.
     ///
+    /// `USER` alone, with no `:`, declares a user with no password for --auth-header.
+    ///
     /// `PASS` may be an Argon2id PHC string, `sha256:<hex>` or `sha512:<hex>`. `--username` and `--password` are
     /// shorthand for one more. `SERV_AUTH` takes one `USER:PASS` per line. `--auth-file` reads
     /// them from a file.
-    #[arg(long, value_name = "USER:PASS", env = "SERV_AUTH")]
+    #[arg(long, value_name = "USER[:PASS]", env = "SERV_AUTH")]
     pub auth: Vec<String>,
 
     /// Read basic auth users from a file, one `USER:PASS` per line as `--auth` takes them.
     ///
-    /// Blank lines and lines starting with `#` are skipped. The users are added to the other
-    /// sources, and the file is read once at startup.
+    /// A line with `USER` alone, with no `:`, declares a user with no password for
+    /// --auth-header. Blank lines and lines starting with `#` are skipped. The users are added to
+    /// the other sources, and the file is read once at startup.
     #[arg(long, value_name = "FILE", env = "SERV_AUTH_FILE")]
     pub auth_file: Option<PathBuf>,
 
     /// The users read from `--auth-file`. Not a flag: `try_parse_from` fills it.
     #[arg(skip)]
     pub auth_file_loaded: Option<AuthFile>,
+
+    /// Take the signed-in user's name from this request header, set by a reverse proxy that
+    /// signs people in, like `X-Forwarded-User`. Needs --trusted-proxy.
+    ///
+    /// Only a declared user can be named: add one without a password as `--auth NAME` or a
+    /// `[[user]]` entry with no password. The name works in the browser and the API, not for
+    /// `curl -T` or WebDAV writes, which need a password.
+    #[arg(long, value_name = "NAME", env = "SERV_AUTH_HEADER")]
+    pub auth_header: Option<String>,
+
+    /// Address of the reverse proxy --auth-header is trusted from: an IP address, a range like
+    /// 10.0.0.0/8, or `unix` for serv's own Unix socket. Repeat it, or separate entries with commas.
+    #[arg(
+        long,
+        value_name = "ADDR",
+        value_delimiter = ',',
+        env = "SERV_TRUSTED_PROXY"
+    )]
+    pub trusted_proxy: Vec<TrustedProxy>,
 
     /// Print the hash of a password and exit, for use as `PASS` in `--auth` or as `--password`.
     ///
@@ -481,9 +504,9 @@ fn explicit_ids(matches: &ArgMatches) -> HashSet<String> {
         .collect()
 }
 
-/// `SERV_AUTH` holds one `USER:PASS` per line (`\n` or `\r\n`), so several users fit in one
-/// variable, and `SERV_HEADER` holds one `Name: value` per line. Blank lines are dropped. A
-/// password can't hold a line break this way; use `--auth`.
+/// `SERV_AUTH` holds one `USER:PASS` or bare `USER` per line (`\n` or `\r\n`), so several users fit in one
+/// variable, and `SERV_HEADER` holds one `Name: value` per line. Blank lines are
+/// dropped. A password can't hold a line break this way; use `--auth`.
 fn split_env_lines(values: &[String]) -> Vec<String> {
     values
         .iter()
