@@ -6,7 +6,7 @@ import { folderSize } from '../api/client';
 import { isApiError } from '../api/error';
 import type { Entry, SizeResponse } from '../api/types';
 import { sizeText } from '../browser/shared';
-import { formatSize } from '../lib/format';
+import { formatRetention, formatSize } from '../lib/format';
 import { Icon, KindIcon } from '../lib/icons';
 import { useShortcut } from '../lib/keys';
 import { toast } from '../lib/toast';
@@ -186,10 +186,18 @@ function folderSummary(r: SizeResponse | null): string {
 }
 
 /**
- * Confirms a permanent delete and names the item. A folder's size is computed first, and the
- * delete button waits for it, so the user sees what goes before confirming.
+ * Confirms a delete and names the item. It says the delete is permanent, or, when `trashExpiry`
+ * is a number (the server runs with `--trash`), that the item goes to the trash for that many
+ * seconds. A folder's size is computed first, and the delete button waits for it, so the user
+ * sees what goes before confirming.
  */
-export function DeleteDialog(props: { entry: Entry; onDelete: () => Promise<unknown>; onClose: () => void }) {
+export function DeleteDialog(props: {
+  entry: Entry;
+  trashExpiry: number | null | undefined;
+  /** `trash` is whether this dialog said the entry goes to the trash. */
+  onDelete: (trash: boolean) => Promise<unknown>;
+  onClose: () => void;
+}) {
   const [size, setSize] = createSignal<SizeResponse | null | undefined>(props.entry.isDir ? undefined : null, {
     ownedWrite: true,
   });
@@ -211,7 +219,7 @@ export function DeleteDialog(props: { entry: Entry; onDelete: () => Promise<unkn
   const go = () => {
     if (busy() || !ready()) return;
     setBusy(true);
-    props.onDelete().then(
+    props.onDelete(trash()).then(
       () => props.onClose(),
       (x) => {
         setBusy(false);
@@ -220,11 +228,14 @@ export function DeleteDialog(props: { entry: Entry; onDelete: () => Promise<unkn
     );
   };
   const noun = () => (props.entry.isDir ? 'folder' : 'file');
+  const trash = () => typeof props.trashExpiry === 'number';
 
   return (
     <Scrim onClose={props.onClose}>
       <div class="dlg" role="alertdialog" aria-modal="true" aria-label={`Delete ${props.entry.name}`} aria-describedby={id}>
-        <h2>Delete “{props.entry.name}” permanently?</h2>
+        <h2>
+          Delete “{props.entry.name}”{trash() ? '?' : ' permanently?'}
+        </h2>
         <div class="dl-list">
           <div>
             <KindIcon kind={props.entry.isDir ? 'directory' : props.entry.kind} />
@@ -240,12 +251,24 @@ export function DeleteDialog(props: { entry: Entry; onDelete: () => Promise<unkn
         </div>
         <div class="warn" id={id}>
           <Icon name="alert" />
-          <span>
-            <b>This can't be undone.</b>{' '}
-            {props.entry.isDir
-              ? 'The folder and everything in it are deleted from disk right away. serv has no trash to restore them from.'
-              : 'The file is deleted from disk right away. serv has no trash to restore it from.'}
-          </span>
+          <Show
+            when={trash()}
+            fallback={
+              <span>
+                <b>This can't be undone.</b>{' '}
+                {props.entry.isDir
+                  ? 'The folder and everything in it are deleted from disk right away. serv has no trash to restore them from.'
+                  : 'The file is deleted from disk right away. serv has no trash to restore it from.'}
+              </span>
+            }
+          >
+            <span>
+              <b>It goes to the trash.</b>{' '}
+              {props.entry.isDir ? 'The folder and everything in it are' : 'The file is'} moved to serv's trash and removed
+              for good after {formatRetention(props.trashExpiry ?? 0)}. Until then, whoever runs this server can restore it
+              from disk.
+            </span>
+          </Show>
         </div>
         <div class="acts">
           <button class="btn" type="button" ref={(el: HTMLButtonElement) => (cancelBtn = el)} onClick={() => props.onClose()}>
@@ -253,7 +276,7 @@ export function DeleteDialog(props: { entry: Entry; onDelete: () => Promise<unkn
           </button>
           <button class="btn dng" type="button" disabled={busy() || !ready()} onClick={go}>
             <Icon name="trash" />
-            Delete permanently
+            {trash() ? 'Move to trash' : 'Delete permanently'}
           </button>
         </div>
       </div>

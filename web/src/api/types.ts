@@ -70,6 +70,8 @@ export interface Info {
   maxUpload: number | null;
   /** The largest text file the editor opens or saves, in bytes: the smaller of 1 MiB and `--max-upload`. */
   maxEdit: number;
+  /** Seconds a deleted item is kept in the trash, `null` when delete is permanent. */
+  trashExpiry: number | null;
   /** The served file in single-file mode (path `/<name>`), `null` when serving a folder. */
   file: Entry | null;
 }

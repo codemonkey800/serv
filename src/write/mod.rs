@@ -40,6 +40,8 @@ pub mod partial;
 pub mod precond;
 #[cfg(unix)]
 mod remove;
+#[cfg(unix)]
+pub(crate) mod trash;
 
 pub(crate) use folder::{Folder, Stat};
 // Unix tests in other modules swap a folder for a link as it is opened.
@@ -171,6 +173,8 @@ pub struct Ctx {
     pub sibling_exts: Vec<&'static str>,
     /// `--webdav`: `dav` is a route too, so no write may create an entry under it.
     pub webdav: bool,
+    /// `--trash`: a delete moves the entry into the trash folder instead of removing it.
+    pub trash: bool,
 }
 
 impl Ctx {
@@ -514,6 +518,9 @@ pub fn rename(ctx: &Ctx, path: &str, new_name: &str) -> WriteResult<Entry> {
     ctx.entry(&src.parent.rel, new_name, &dst)
 }
 
+/// A delete without `recursive` of a folder with entries.
+const NOT_EMPTY: &str = "the folder isn't empty; pass recursive";
+
 /// Maximum number of descendants checked before refusing a recursive delete.
 #[cfg(unix)]
 const MAX_DELETE_ENTRIES: usize = 1_000_000;
@@ -523,9 +530,30 @@ const MAX_DELETE_DEPTH: usize = 256;
 #[cfg(unix)]
 const DELETE_TREE_CONFLICT: &str = "the folder holds entries that can't be deleted here";
 
+/// How much one walk for a delete may take on: entries in all, levels below its folder, and,
+/// for the trash, the one device it may not leave.
 #[cfg(unix)]
-fn check_delete_limits(index: usize, depth: usize) -> WriteResult<()> {
-    if index >= MAX_DELETE_ENTRIES || depth > MAX_DELETE_DEPTH {
+#[derive(Clone, Copy)]
+struct Limits {
+    entries: usize,
+    depth: usize,
+    /// `Some` refuses folders on another device. A delete on request doesn't care.
+    device: Option<u64>,
+}
+
+#[cfg(unix)]
+impl Limits {
+    /// What a delete on request is held to.
+    const DELETE: Self = Self {
+        entries: MAX_DELETE_ENTRIES,
+        depth: MAX_DELETE_DEPTH,
+        device: None,
+    };
+}
+
+#[cfg(unix)]
+fn check_delete_limits(limits: Limits, index: usize, depth: usize) -> WriteResult<()> {
+    if index >= limits.entries || depth > limits.depth {
         return Err(WriteError::Conflict(
             "the folder exceeds the inspection limits for recursive delete",
         ));
@@ -541,8 +569,12 @@ fn check_delete_name(name: &OsStr, names: &NameFilter) -> WriteResult<()> {
     Ok(())
 }
 
+/// Refuses, before anything is touched, a tree a recursive delete can't take as a whole. With
+/// a `device`, that includes one holding a folder on another device, such as a mount.
 #[cfg(unix)]
-fn check_delete_tree(path: &Path, names: &NameFilter) -> WriteResult<()> {
+fn check_delete_tree(path: &Path, names: &NameFilter, device: Option<u64>) -> WriteResult<()> {
+    use walkdir::os::unix::MetadataExt;
+
     let entries = walkdir::WalkDir::new(path)
         .follow_links(false)
         .follow_root_links(false)
@@ -551,8 +583,16 @@ fn check_delete_tree(path: &Path, names: &NameFilter) -> WriteResult<()> {
         .max_open(crate::WALK_MAX_OPEN);
     for (index, entry) in entries.into_iter().enumerate() {
         let entry = entry.map_err(io::Error::from)?;
-        check_delete_limits(index, entry.depth())?;
+        check_delete_limits(Limits::DELETE, index, entry.depth())?;
         check_delete_name(entry.file_name(), names)?;
+        // Folders only: on an overlayfs with layers on different filesystems a file can report
+        // another device than its folder.
+        if let Some(device) = device
+            && entry.file_type().is_dir()
+            && entry.metadata().map_err(io::Error::from)?.dev() != device
+        {
+            return Err(WriteError::Conflict(trash::TRASH_HOLDS_OTHER_FS));
+        }
     }
     Ok(())
 }
@@ -575,23 +615,45 @@ fn remove_delete_tree(_: &Folder, _: &OsStr, _: &Stat, _: &NameFilter) -> WriteR
     ))
 }
 
-/// `POST delete {path, recursive}`: permanent. A symlink loses the link only.
+/// `POST delete {path, recursive}`: permanent, unless `--trash` is on, which moves the entry
+/// into the trash folder. A symlink loses the link only.
 pub fn delete(ctx: &Ctx, path: &str, recursive: bool) -> WriteResult<()> {
     let _mutation = MOVE_GATE.write().unwrap_or_else(PoisonError::into_inner);
+    let src = locate_deletable(ctx, path)?;
+    #[cfg(unix)]
+    if ctx.trash {
+        return trash::discard(ctx, &src, recursive);
+    }
+    remove_for_good(ctx, &src, recursive)
+}
+
+/// Removes the destination an overwrite replaces, whole. The checks are those of [`delete`],
+/// but it is permanent even with `--trash`: the trash holds what a user asked to delete, not
+/// what was replaced.
+pub(crate) fn delete_replaced(ctx: &Ctx, path: &str) -> WriteResult<()> {
+    let _mutation = MOVE_GATE.write().unwrap_or_else(PoisonError::into_inner);
+    let src = locate_deletable(ctx, path)?;
+    remove_for_good(ctx, &src, true)
+}
+
+/// The entry at `path`, checked for everything a delete needs but what removing it takes.
+fn locate_deletable(ctx: &Ctx, path: &str) -> WriteResult<Existing> {
     let src = locate(ctx, Op::Delete, path)?;
     ctx.check_pinned(&src)?;
+    Ok(src)
+}
+
+fn remove_for_good(ctx: &Ctx, src: &Existing, recursive: bool) -> WriteResult<()> {
     if src.lmeta.is_dir() {
         if recursive {
             #[cfg(unix)]
-            check_delete_tree(&src.path, &ctx.names)?;
+            check_delete_tree(&src.path, &ctx.names, None)?;
             remove_delete_tree(&src.dir, OsStr::new(&src.name), &src.lmeta, &ctx.names)?;
         } else {
             src.dir
                 .rmdir(OsStr::new(&src.name))
                 .map_err(|e| match e.kind() {
-                    io::ErrorKind::DirectoryNotEmpty => {
-                        WriteError::Conflict("the folder isn't empty; pass recursive")
-                    }
+                    io::ErrorKind::DirectoryNotEmpty => WriteError::Conflict(NOT_EMPTY),
                     _ => e.into(),
                 })?;
         }
@@ -1539,6 +1601,7 @@ mod tests {
             upload_mode: None,
             sibling_exts: Vec::new(),
             webdav: false,
+            trash: false,
         }
     }
 
@@ -2242,6 +2305,7 @@ mod tests {
             upload_mode: None,
             sibling_exts: Vec::new(),
             webdav: false,
+            trash: false,
         }
     }
 

@@ -3,8 +3,11 @@
 //! Two rules feed one predicate: `--no-dotfiles` (names starting with `.`) and `--hide` (glob
 //! patterns matched against a single name, never a path). Every site that lists, walks or
 //! resolves names asks [`NameFilter::excludes`], so the two flags cannot drift apart.
+//! Whatever the flags say, serv also reserves two kinds of name for itself: its upload temp
+//! files and the trash folder ([`TRASH_DIR`]).
 //! The thumbnail cache is reserved by its real root-relative path so unrelated entries with
-//! the same basename remain visible.
+//! the same basename remain visible. An existing trash folder is reserved that way too, so
+//! that an alias of it is hidden as well.
 
 use std::fmt;
 use std::fs;
@@ -115,10 +118,25 @@ pub fn is_upload_temp(name: &str) -> bool {
     name.starts_with(".serv-upload-") && name.ends_with(".part")
 }
 
+/// The folder deleted entries are kept in, at the root of the share.
+pub const TRASH_DIR: &str = ".serv-trash";
+
+/// True for [`TRASH_DIR`], at any depth and without regard to ASCII case. It is never listed,
+/// served, counted, archived or written to.
+pub fn is_trash(name: &str) -> bool {
+    name.eq_ignore_ascii_case(TRASH_DIR)
+}
+
+/// True for the names serv reserves for itself: upload temp files and the trash folder.
+pub fn is_reserved(name: &str) -> bool {
+    is_upload_temp(name) || is_trash(name)
+}
+
 /// Which rule refuses a name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Excluded {
-    /// An upload temp file (see [`is_upload_temp`]), which serv reserves for itself.
+    /// A name serv reserves for itself (see [`is_reserved`]): an upload temp file or the trash
+    /// folder.
     Reserved,
     /// A dotfile, with `--no-dotfiles`.
     Dotfile,
@@ -222,6 +240,12 @@ impl NameFilter {
         })
     }
 
+    /// Reserves the trash folder of `root` by its path, so that a symlink into it, or a name
+    /// the filesystem folds onto it, is hidden like the folder itself.
+    pub(crate) fn hide_trash(&mut self, root: &Path) {
+        self.hide_cache(PathBuf::from(TRASH_DIR), root, vec![true]);
+    }
+
     /// Reserves the cache at its real root-relative location.
     pub(crate) fn hide_cache(&mut self, real: PathBuf, root: &Path, case_modes: Vec<bool>) {
         assert_eq!(real.components().count(), case_modes.len());
@@ -232,25 +256,26 @@ impl NameFilter {
         });
     }
 
+    /// Whether any location is reserved: the reserved cache or trash.
     pub(crate) fn has_hidden_cache(&self) -> bool {
         !self.cache.is_empty()
     }
 
-    /// Whether a directory at a root-relative location holds a reserved cache.
+    /// Whether a directory at a root-relative location holds the reserved cache or trash.
     pub(crate) fn contains_cache(&self, real: &Path) -> bool {
         self.cache
             .iter()
             .any(|cache| cache.starts_with(&cache.real, real))
     }
 
-    /// Whether a root-relative location is in the reserved cache.
+    /// Whether a root-relative location is in the reserved cache or trash.
     pub(crate) fn hides_real(&self, real: &Path) -> bool {
         self.cache
             .iter()
             .any(|cache| cache.starts_with(real, &cache.real))
     }
 
-    /// Whether an absolute location is in the reserved cache. Pass the real location
+    /// Whether an absolute location is in the reserved cache or trash. Pass the real location
     /// when the path has been reached through a symlink.
     pub(crate) fn hides_path(&self, root: &Path, path: &Path) -> bool {
         self.has_hidden_cache()
@@ -261,7 +286,7 @@ impl NameFilter {
 
     /// Which rule refuses `name` (one path segment): reserved names first, then dotfiles.
     pub fn why(&self, name: &str) -> Option<Excluded> {
-        if is_upload_temp(name) {
+        if is_reserved(name) {
             return Some(Excluded::Reserved);
         }
         if !self.dotfiles && name.starts_with('.') {
@@ -412,6 +437,41 @@ mod tests {
         let f = filter(false, &[".serv-*"]);
         assert_eq!(f.why(".serv-upload-a.part"), Some(Excluded::Reserved));
         assert_eq!(f.why(".serv-other"), Some(Excluded::Dotfile));
+    }
+
+    #[test]
+    fn trash_names_are_reserved() {
+        assert!(is_trash(".serv-trash"));
+        assert!(is_trash(".SERV-Trash"));
+        assert!(!is_trash(".serv-trash2"));
+        assert!(!is_trash("serv-trash"));
+        assert!(!is_trash("x.serv-trash"));
+        assert!(is_reserved(".serv-trash"));
+        assert!(is_reserved(".serv-upload-a.part"));
+        assert!(!is_reserved(".serv-other"));
+        // Excluded by every filter, and reserved wins over a dotfile or `--hide` match.
+        for f in [
+            NameFilter::default(),
+            filter(false, &[]),
+            filter(true, &["*.log"]),
+            filter(false, &[".serv-*"]),
+        ] {
+            assert_eq!(f.why(".serv-trash"), Some(Excluded::Reserved));
+            assert_eq!(f.why(".SERV-TRASH"), Some(Excluded::Reserved));
+            assert_ne!(f.why(".serv-trash2"), Some(Excluded::Reserved));
+        }
+    }
+
+    #[test]
+    fn a_hidden_trash_is_reserved_by_path() {
+        let root = tempfile::tempdir().unwrap();
+        let mut f = NameFilter::default();
+        assert!(!f.has_hidden_cache());
+        f.hide_trash(root.path());
+        assert!(f.has_hidden_cache());
+        assert!(f.hides_real(Path::new(".serv-trash/a/b")));
+        assert!(f.hides_real(Path::new(".SERV-TRASH/a")));
+        assert!(!f.hides_real(Path::new("sub/.serv-trashx")));
     }
 
     #[test]

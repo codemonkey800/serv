@@ -291,6 +291,14 @@ pub struct Cli {
     #[arg(long, value_name = "DURATION", env = "SERV_UPLOAD_EXPIRY")]
     pub upload_expiry: Option<String>,
 
+    /// Move deleted files and folders to a hidden trash folder, and remove them for good after --trash-expiry.
+    #[arg(long, env = "SERV_TRASH")]
+    pub trash: bool,
+
+    /// How long the trash keeps a deleted item, like 12h, 7d or 30d. Default 30d.
+    #[arg(long, value_name = "DURATION", env = "SERV_TRASH_EXPIRY")]
+    pub trash_expiry: Option<String>,
+
     /// Serve symlinks that point outside the root.
     #[arg(long, env = "SERV_FOLLOW_EXTERNAL_SYMLINKS")]
     pub follow_external_symlinks: bool,

@@ -159,7 +159,7 @@ when `can` holds any write operation. A folder outside the served folder, reache
 ```
 GET|HEAD /__serv/health      text/plain "ok"; no login needed
 GET|HEAD /__serv?login&next=<path>   401 until signed in, then 303 to next (see below)
-GET  /__serv/api/info        {version, rootName, title?, file: Entry|null, writable, can, auth, user: string|null, signIn: string|null, tls, liveReload, thumbs, readme, ffmpeg, lanUrls[], maxUpload|null, maxEdit}
+GET  /__serv/api/info        {version, rootName, title?, file: Entry|null, writable, can, auth, user: string|null, signIn: string|null, tls, liveReload, thumbs, readme, ffmpeg, lanUrls[], maxUpload|null, maxEdit, trashExpiry|null}
 GET  /__serv/api/list?path=&hidden=1   Listing  (also: GET /<dir>/ with Accept: application/json)
 GET  /__serv/api/search?q=&path=&limit=&hidden=1   {results:[{path,name,kind,isDir,size,mtime,score,indices[]}], truncated, indexing, filters[]}
 GET  /__serv/api/size?path=          {bytes, files, partial}
@@ -178,7 +178,7 @@ PUT  /__serv/api/fs/edit?path=<dir>&name=<name>&onConflict=fail|overwrite   UTF-
 POST /__serv/api/fs/mkdir   {path, name}         -> Entry
 POST /__serv/api/fs/rename  {path, newName}      -> Entry
 POST /__serv/api/fs/move    {path, dest}         -> Entry
-POST /__serv/api/fs/delete  {path, recursive}    -> {ok: true}
+POST /__serv/api/fs/delete  {path, recursive, trash} -> {ok: true}
 GET  /__serv/livereload      text/event-stream (event: reload | css, data: root-relative path, no leading /)
 GET  /__serv/livereload.js
 GET  /__serv/assets/*file    embedded UI assets
@@ -208,7 +208,7 @@ method returns 405 with code `bad_request`.
   `title` is the `--title` text, trimmed and not escaped. It is left out when the flag isn't set. It is a label only: `rootName`, download names and the WebDAV display name don't change.
   `writable` is true when the caller holds a write operation in any folder, even when `can` has none, so the UI loads its write layer when only a subfolder is writable. `can` lists the caller's operations at the root, in the same
   order as a Listing's `can`; each Listing's `can` gives them per folder.
-  `lanUrls` is the list the banner prints: IPv4 URLs first, then IPv6 ones when serv listens on IPv6. A Unix socket adds no URL, so the list is empty when serv listens only on sockets. `maxUpload` is in bytes, or `null` when unlimited. `maxEdit` is the most bytes a text file may hold to be edited with [`fs/edit`](#write-routes): 1 MiB, or `maxUpload` when that is smaller. `can` may hold `edit`, always last: `["read", "upload", "mkdir", "rename", "delete", "edit"]`.
+  `lanUrls` is the list the banner prints: IPv4 URLs first, then IPv6 ones when serv listens on IPv6. A Unix socket adds no URL, so the list is empty when serv listens only on sockets. `maxUpload` is in bytes, or `null` when unlimited. `maxEdit` is the most bytes a text file may hold to be edited with [`fs/edit`](#write-routes): 1 MiB, or `maxUpload` when that is smaller. `trashExpiry` is how many seconds the [trash](write-mode.md#trash) keeps a deleted item, or `null` when `--trash` is off and a delete is permanent; every caller gets it. `can` may hold `edit`, always last: `["read", "upload", "mkdir", "rename", "delete", "edit"]`.
   There is no README route. The UI picks the README from the `Listing` entries (so hidden-file and symlink rules apply) and fetches it as a raw file.
 - **list**: `path` defaults to `/` and must be a folder; a file gives 400 `bad_request`.
   Dotfiles are listed only with `hidden=1`, and never with `--no-dotfiles`. Names matching
@@ -328,7 +328,7 @@ method returns 405 with code `bad_request`.
     header. A read error mid-file ends the stream early, so the client sees a failed download.
 - **livereload**: both routes return 404 `not_found` without `--live-reload`. Changes are
   debounced for 100 ms into one event. The event is `css` when every changed file is a
-  `.css`, else `reload`. Upload temp files are ignored, and so is a path with a name that `--hide` matches or that `--no-dotfiles` excludes, so its name is never sent. With `--live-reload`, served HTML
+  `.css`, else `reload`. Upload temp files and `.serv-trash` are ignored, and so is a path with a name that `--hide` matches or that `--no-dotfiles` excludes, so its name is never sent. With `--live-reload`, served HTML
   gets `<script src="/__serv/livereload.js">` before `</body>`; under a path prefix the
   `src` starts with it (`/files/__serv/livereload.js`). The script finds the event stream
   next to itself, so it works under any prefix. With permissions, each subscriber's event is built from the changed paths of the batch it can read, so a change under a folder it can't read is never sent, and a batch with none left sends nothing.
@@ -546,7 +546,7 @@ At startup, `--write` or any `--allow-*` flag, with or without a folder, on a no
     under a hidden folder, gives 404, as for the other writes.
   - `move` checks [move permissions](#folder-limits) at the source and in `dest`, both as asked and
     at their real locations. `can` has no separate `move` field.
-- **delete**: permanent. `recursive` defaults to false. With `recursive: false`, an empty folder
+- **delete**: permanent, unless `--trash` is on. `recursive` defaults to false. With `recursive: false`, an empty folder
   can be deleted and a non-empty folder gives 409 (`the folder isn't empty; pass recursive`).
   On Unix, a recursive delete refuses a folder that contains hidden names. It removes entries
   through open folders, and before each folder is removed it checks that the name still holds the
@@ -556,6 +556,22 @@ At startup, `--write` or any `--allow-*` flag, with or without a folder, on a no
   non-Unix platforms, `recursive: true` on any folder gives `409 Conflict`
   (`recursive folder deletion is unavailable on this platform`), even if the folder is empty.
   A symlink loses only the link.
+  `trash` is optional and defaults to false. Send `true` when the user was told the entry goes to
+  the trash: a server running without `--trash` then answers 409 `conflict` (`serv isn't running
+  with --trash, so this delete would be permanent; nothing was deleted`). With `--trash`, or
+  with `trash` absent or false, the field changes nothing.
+  With `--trash`, the entry is moved to the [trash](write-mode.md#trash) in one rename, with the
+  same checks and the same answers. It also gives 409 `conflict` when the entry is on a different
+  filesystem than the trash folder (`this is on a different filesystem than the trash folder, so
+  it can't be deleted while --trash is on`), is a folder that holds another filesystem, such as a
+  mount (`this folder holds another filesystem, such as a mount, so it can't be deleted while
+  --trash is on`; a bind mount of the same filesystem can't be detected), is a mount point or in use (`this is in use or is a
+  mount point, so it can't be moved to the trash`), is in a folder more than 128 levels below the
+  root (`this is nested too deeply to move to the trash`), or `.serv-trash` isn't a folder (`the
+  trash folder (.serv-trash) is not a folder, so nothing can be deleted while --trash is on`).
+- **`.serv-trash`** is reserved at any depth, ignoring ASCII case, with or without `--trash`. It
+  is never listed, served, searched, counted in a size or archived. A request for it is a 404,
+  and a new name of that shape is a 403 `forbidden` (`that name is reserved for serv`).
 - The root can't be renamed, moved or deleted (400). With `--no-dotfiles`, new dotfile names give
   403 `forbidden`, and with `--hide`, so do new names that match a pattern (`the name matches a --hide pattern`). Renaming, moving or deleting an existing hidden entry, or writing under a hidden folder, gives 404. JSON bodies are limited to 64 KiB; a bigger or malformed one gives 400.
 
@@ -892,12 +908,12 @@ With the door open, serv looks at what the caller holds at the path as asked and
 - **No folders are created.** A missing parent folder is 409; `MKCOL` it first.
 - **Query and headers.** `?onConflict=fail` or `?onConflict=rename` works as on the raw door (the default is `overwrite`, which acts as `fail` without `delete`). `If-Match`, `If-None-Match` and `If-Unmodified-Since` use the same [precondition responses](#preconditions) as an upload. `Content-Range` is 400 `partial uploads are not supported`, and so is a URL ending in `/`. Without a `Content-Length`, `X-Expected-Entity-Length` (what Finder sends with a chunked body) counts as the declared size against `--max-upload`, which is a 413 before the body is read.
 - **Answer.** 201 for a new file, with `Location` (the `/dav` URL) and `ETag`, and an empty body; 204 for a replaced one, with `ETag`.
-- **Refused names.** A first segment of `__serv` or `dav`, and any `.serv-upload-*.part` name, matched without regard to ASCII case, is 403 `forbidden`, so `PUT /dav/dav/x` is refused though `GET /dav/dav/x` reads. macOS probe names are 403 too, see [Hidden files and symlinks](#hidden-files-and-symlinks).
+- **Refused names.** A first segment of `__serv` or `dav`, and any `.serv-upload-*.part` or `.serv-trash` name, matched without regard to ASCII case, is 403 `forbidden`, so `PUT /dav/dav/x` is refused though `GET /dav/dav/x` reads. macOS probe names are 403 too, see [Hidden files and symlinks](#hidden-files-and-symlinks).
 
 ### MKCOL and DELETE
 
 - **`MKCOL`** creates one folder, as `fs/mkdir` does: 201 with `Location`. A name that exists, files included, is 405; a missing parent 409; a request body 415 `unsupported`; a reserved or probe name 403.
-- **`DELETE`** removes a file, or a folder with everything in it, as `fs/delete` with `recursive` on: 204. A symlink goes alone, never its target. A missing path is 404, the mount root 400, and a [pinned folder](#folder-limits) 403. `Depth` on a folder must be `infinity` or absent (else 400); on a file it is ignored. Locks on the path, and below it, are dropped.
+- **`DELETE`** removes a file, or a folder with everything in it, as `fs/delete` with `recursive` on: 204. A symlink goes alone, never its target. With `--trash` it is moved to the [trash](write-mode.md#trash) instead, with the same extra 409s as [`fs/delete`](#write-routes). A missing path is 404, the mount root 400, and a [pinned folder](#folder-limits) 403. `Depth` on a folder must be `infinity` or absent (else 400); on a file it is ignored. Locks on the path, and below it, are dropped.
 
 ### MOVE and COPY
 

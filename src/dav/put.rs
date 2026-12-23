@@ -20,7 +20,7 @@ use crate::access::Op;
 use crate::api::authz::Asker;
 use crate::api::error as json_error;
 use crate::api::fs as api_fs;
-use crate::names::is_upload_temp;
+use crate::names::is_reserved;
 use crate::state::AppState;
 use crate::write::{self, OnConflict};
 
@@ -66,7 +66,7 @@ pub async fn handle(s: &AppState, req: Request) -> Response {
         Err(r) => return r,
     };
     // The lock gate's path check answers a 404 for these names; a refused create is a 403.
-    if is_upload_temp(&name) {
+    if is_reserved(&name) {
         return json_error(
             StatusCode::FORBIDDEN,
             "forbidden",

@@ -11,7 +11,7 @@ serv -a 127.0.0.1 --write ~/inbox
 On a network address, write mode needs a login. See [Safety checks](#safety-checks).
 
 > [!WARNING]
-> Delete is permanent. There is no trash and no undo. The browser asks before every delete.
+> Delete is permanent, with no undo, unless [`--trash`](#trash) is on. The browser asks before every delete.
 
 On Unix, recursive delete, including WebDAV `DELETE` on a folder, refuses the whole folder with `409 Conflict` if it contains entries hidden by `--no-dotfiles` or `--hide`, upload temporary files, or names that cannot be addressed as UTF-8. It also refuses trees with more than 1,000,000 entries or entries more than 256 levels below the folder. The inspection leaves the tree intact on refusal and checks symlinks by their own names without following their targets. A concurrent change during removal can stop the delete partway with `409 Conflict`. Entries already removed stay deleted, and hidden entries and upload temporary files are never removed by recursive delete. The removal walk holds each folder open, so swapping a folder for a symlink mid-delete can’t redirect it. Before each folder is removed, serv checks that its name in the parent still holds the folder it just emptied. If another folder or a link was put there meanwhile, the delete stops with `409 Conflict` and leaves it alone. Unix can't remove a folder through a descriptor, so a gap of a few instructions is left between that check and the removal. In it, a local process could put a different, empty folder at the same name in the same parent, and that folder would be removed. A folder with entries or a link there is refused instead. Requests to serv can't do this to each other.
 
@@ -26,6 +26,7 @@ On Windows and other non-Unix platforms, serv can't hold the folders open for sa
 - [Editing in the browser](#editing-in-the-browser)
 - [Upload from a script](#upload-from-a-script)
 - [Resumable uploads](#resumable-uploads)
+- [Trash](#trash)
 - [Safety checks](#safety-checks)
 
 ## Choosing what's allowed
@@ -142,6 +143,69 @@ Run the same two commands again after an interruption and it continues where it 
 - **Expiry.** An upload nobody finishes is deleted after `--upload-expiry`, `24h` by default (`30m`, `12h`, `7d`; also `SERV_UPLOAD_EXPIRY` and `upload-expiry` in the config file). Each chunk starts the time again. On Unix, the sweeper also removes expired folders left behind by replacements. On Windows, serv leaves those folders in place because it can't safely verify their paths. They stay hidden and are never listed, served or downloaded. They take up disk space until removed by hand.
 
 The wire format and the answer for every case are in [`api.md`](api.md#resumable-uploads).
+
+## Trash
+
+With `--trash`, a delete moves the file or folder into a hidden `.serv-trash` folder at the top of the served folder, and serv removes it for good after `--trash-expiry`, `30d` by default.
+
+```sh
+serv -a 127.0.0.1 --write --trash --trash-expiry 7d ~/inbox
+```
+
+The expiry is written like `--upload-expiry` (`30m`, `12h`, `7d`), and `0` is refused. Both are also variables (`SERV_TRASH`, `SERV_TRASH_EXPIRY`) and config file keys (`trash`, `trash-expiry`). `--trash` allows nothing new: what a caller may delete stays the same.
+
+- **What goes there.** A delete in the browser or through the API, and a WebDAV `DELETE`.
+- **What doesn't.** A file or folder that is replaced, by an upload, an edit, or a WebDAV `PUT`, `MOVE` or `COPY`, is gone as before.
+- **Same checks.** A delete is refused for the same reasons as without `--trash`, so a folder with hidden entries stays where it is. The move is a single rename, so it never stops partway.
+
+### Layout
+
+Each delete gets its own folder, named after the time of the delete (UTC) and a random part. Inside it, the entry is at the path it had in the served folder:
+
+```
+<served folder>/
+  .serv-trash/
+    20261222T101530Z-3f9a1c2b5d6e7f80/
+      docs/reports/q3.pdf                  the deleted file, at its original path
+    20261222T101544Z-0a1b2c3d4e5f6071/
+      docs/reports/q3.pdf                  the same path deleted again, no clash
+```
+
+serv makes `.serv-trash` and these folders with mode `0700`, so other local users can't read what is in them. A `.serv-trash` folder that already exists keeps its mode.
+
+### Restoring
+
+There is no restore in the browser or the API. Move the entry back on disk, as the user serv runs as or as root:
+
+```sh
+cd ~/inbox
+ls -d .serv-trash/*/docs/reports/q3.pdf   # every deleted copy, named by time
+mv -i .serv-trash/20261222T101530Z-3f9a1c2b5d6e7f80/docs/reports/q3.pdf docs/reports/
+```
+
+Check that nothing is at the old path first, because `mv` puts a folder inside an existing one of the same name. If the folder above was deleted too, make it with `mkdir -p`. Don't copy a whole item folder over the served folder with `cp -a`: that also gives the served folder, and the folders in it, the permissions of the copies in the trash, including `0700`.
+
+### Cleanup
+
+- **When.** serv removes expired items at startup, then every quarter of the expiry (at least every 250 ms, at most every 60 s). This happens only while serv runs with `--trash`, whatever the write flags say.
+- **Age.** It counts from the time in the item folder's name, not from any file's modification time.
+- **Only its own.** serv removes only the item folders it made. Anything else you put in `.serv-trash` stays, and stays hidden. A symlink inside an item is removed, never followed.
+- **Stuck items.** An item serv can't remove, such as one holding a folder without write permission, stays until its permissions are fixed or you remove it by hand. serv logs a warning for it, once for as long as it runs, and keeps trying.
+
+### Hidden with or without the flag
+
+`.serv-trash` is never listed, served, searched, downloaded or written to through serv, whether `--trash` is on or not. Without `--trash`, a trash left by an earlier run is neither filled nor cleaned, and deletes are permanent. Remove it by hand to empty it.
+
+### Limits
+
+- **Unix only.** On Windows and other non-Unix platforms serv refuses to start with `--trash`. It also refuses when you serve a single file.
+- **No size cap.** Deleted data uses disk space until it expires.
+- **One filesystem.** Deleting something on a different filesystem than `.serv-trash`, such as inside a mount or a btrfs subvolume within the served folder, gives 409 (`this is on a different filesystem than the trash folder, so it can't be deleted while --trash is on`). serv never copies it or deletes it for good instead. On an overlayfs, such as a container's own filesystem, a folder that comes from a lower layer can give the same 409, because it can't be renamed in one step.
+- **Mount points.** A folder that is itself a mount point, or is in use, gives 409 (`this is in use or is a mount point, so it can't be moved to the trash`).
+- **Mounts deeper inside.** A folder that holds another filesystem further down, such as a mount or a btrfs subvolume, gives 409 (`this folder holds another filesystem, such as a mount, so it can't be deleted while --trash is on`) and nothing moves. An expired item that holds one, say after something was mounted inside the trash, is left whole and tried again later. serv tells filesystems apart by device number, so it can't detect a bind mount of the same filesystem: deleting a folder that holds one moves the mount into the trash too, and the files in it are deleted when the item expires. Unmount it first. A single file that is itself a mount point isn't checked either: it can be moved to the trash with its folder, where serv can't remove it, so it and the folders above it stay until it is unmounted.
+- **Depth.** Deleting from a folder more than 128 levels below the served folder gives 409 (`this is nested too deeply to move to the trash`).
+- **Something else at the name.** If `.serv-trash` is a symlink or a file, serv refuses to start with `--trash`. If that happens while it runs, deletes give 409 and nothing is removed.
+- **Write access.** serv makes `.serv-trash` at startup, even when nothing grants delete, so it won't start if the folder is missing and can't be made.
 
 ## Safety checks
 

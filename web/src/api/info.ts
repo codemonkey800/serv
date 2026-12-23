@@ -26,6 +26,12 @@ export function info(): Promise<Info> {
   return pending;
 }
 
+/** Fetches info again, for when the server turns out to have changed since the page loaded it. */
+export function refreshInfo(): Promise<Info> {
+  pending = undefined;
+  return info();
+}
+
 /** Test hook. */
 export function resetInfo() {
   pending = undefined;

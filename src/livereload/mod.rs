@@ -772,6 +772,18 @@ mod tests {
     }
 
     #[test]
+    fn events_in_the_trash_are_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let names = NameFilter::default();
+        let relative = |path: &str| event_relative(&root.join(path), &[&root], false, &names);
+        assert_eq!(relative(".serv-trash/item/docs/a.html"), None);
+        assert_eq!(relative("sub/.SERV-TRASH/a.css"), None);
+        assert_eq!(relative(".serv-trash"), None);
+        assert_eq!(relative("docs/a.html").as_deref(), Some("docs/a.html"));
+    }
+
+    #[test]
     fn watcher_queue_is_bounded_while_worker_is_busy() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();

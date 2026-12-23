@@ -2,13 +2,75 @@ use std::ffi::OsStr;
 use std::path::Path;
 
 use super::folder::{Directory, Folder, Stat};
+use super::trash::MAX_TRASH_PARENT_DEPTH;
 use super::{
-    DELETE_TREE_CONFLICT, NameFilter, WriteError, WriteResult, check_delete_limits,
-    check_delete_name,
+    DELETE_TREE_CONFLICT, Limits, MAX_DELETE_DEPTH, NameFilter, WriteError, WriteResult,
+    check_delete_limits, check_delete_name,
 };
+
+/// Why the purge keeps an item: part of it is on another device than the trash folder.
+const OTHER_DEVICE: &str = "the item holds another filesystem, such as a mount";
 
 /// Remove an internal directory without following symlinks or applying request name filters.
 pub(super) fn remove_tree_below(root: &Path, rel: &Path) -> WriteResult<()> {
+    remove_below(root, rel, Limits::DELETE)
+}
+
+/// Remove an expired item of the trash, like [`remove_tree_below`] but with room for all a
+/// delete can put in one: the recreated parent folders, the entry, and a tree as deep as a
+/// recursive delete accepts below it. There is no limit on entries, so no item is too big to
+/// ever go.
+///
+/// No folder on another device than `device`, the trash folder's, is emptied or removed. The
+/// item is walked once before anything goes, so one holding a mounted folder is left as it is.
+pub(super) fn remove_trash_item(root: &Path, rel: &Path, device: u64) -> WriteResult<()> {
+    let limits = Limits {
+        entries: usize::MAX,
+        depth: MAX_DELETE_DEPTH + MAX_TRASH_PARENT_DEPTH + 2,
+        device: Some(device),
+    };
+    let path = root.join(rel);
+    let (parent, name) = Folder::open_parent(root, &path)?;
+    check_device(parent.open_listing(name)?, limits, 0, &mut 0)?;
+    remove_below(root, rel, limits)
+}
+
+/// Refuses a folder the walk must not leave its device for. Folders only: on an overlayfs with
+/// layers on different filesystems a file can report another device than its folder. A file
+/// that is itself a mount point is still safe, because it can't be unlinked (`EBUSY`).
+fn check_same_device(limits: Limits, folder: &Stat) -> WriteResult<()> {
+    if limits.device.is_some_and(|device| folder.dev() != device) {
+        return Err(WriteError::Conflict(OTHER_DEVICE));
+    }
+    Ok(())
+}
+
+/// The walk of [`remove_folder`] with nothing removed: is every folder on the device of `limits`?
+fn check_device(
+    folder: Folder,
+    limits: Limits,
+    depth: usize,
+    entries: &mut usize,
+) -> WriteResult<()> {
+    check_same_device(limits, &folder.fstat()?)?;
+    let mut directory = Directory::new(folder)?;
+    while let Some(entry) = directory.next_name()? {
+        let entry = entry.to_owned();
+        let entry = entry.as_os_str();
+        let folder = directory.folder();
+        if matches!(entry.as_encoded_bytes(), b"." | b"..") {
+            continue;
+        }
+        check_delete_limits(limits, *entries, depth + 1)?;
+        *entries += 1;
+        if folder.lstat(entry)?.is_dir() {
+            check_device(folder.open_listing(entry)?, limits, depth + 1, entries)?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_below(root: &Path, rel: &Path, limits: Limits) -> WriteResult<()> {
     // The walk starts at the filesystem root, so ancestors of the served root are opened
     // without following symlinks as well.
     let path = root.join(rel);
@@ -16,7 +78,16 @@ pub(super) fn remove_tree_below(root: &Path, rel: &Path) -> WriteResult<()> {
     let folder = parent.open_listing(name)?;
     let identity = folder.fstat()?;
     let mut entries = 0;
-    remove_folder(&parent, name, folder, &identity, None, 0, &mut entries)
+    remove_folder(
+        &parent,
+        name,
+        folder,
+        &identity,
+        None,
+        limits,
+        0,
+        &mut entries,
+    )
 }
 
 /// Remove the folder `name` in `parent`, and everything below it, acting only through
@@ -41,20 +112,25 @@ pub(super) fn remove_tree(
         folder,
         &identity,
         Some(names),
+        Limits::DELETE,
         0,
         &mut entries,
     )
 }
 
+#[allow(clippy::too_many_arguments)] // One recursive walk; the last two are its progress.
 fn remove_folder(
     parent: &Folder,
     name: &OsStr,
     folder: Folder,
     identity: &Stat,
     names: Option<&NameFilter>,
+    limits: Limits,
     depth: usize,
     entries: &mut usize,
 ) -> WriteResult<()> {
+    // Here and below, in case something was mounted after the item was checked.
+    check_same_device(limits, identity)?;
     let mut directory = Directory::new(folder)?;
     while let Some(entry) = directory.next_name()? {
         // The name borrows the stream; the folder acts on it through the same descriptor.
@@ -64,7 +140,7 @@ fn remove_folder(
         if matches!(entry.as_encoded_bytes(), b"." | b"..") {
             continue;
         }
-        check_delete_limits(*entries, depth + 1)?;
+        check_delete_limits(limits, *entries, depth + 1)?;
         *entries += 1;
         if let Some(names) = names {
             check_delete_name(entry, names)?;
@@ -79,6 +155,7 @@ fn remove_folder(
                 child,
                 &child_identity,
                 names,
+                limits,
                 depth + 1,
                 entries,
             )?;
@@ -111,7 +188,8 @@ fn remove_file(folder: &Folder, name: &OsStr) -> WriteResult<()> {
 /// another one put there since. POSIX cannot unlink by descriptor, so the instant between this
 /// check and the unlink remains. In it only a different, empty folder at the same name can be
 /// removed: a link fails with `ENOTDIR` and a folder with entries with `ENOTEMPTY`, both of
-/// which are conflicts. serv's own requests cannot be that racer (`MOVE_GATE`).
+/// which are conflicts. serv's own requests cannot be that racer: a delete holds `MOVE_GATE`,
+/// and no request reaches into the trash items the purge removes.
 fn remove_emptied(parent: &Folder, name: &OsStr, identity: &Stat) -> WriteResult<()> {
     #[cfg(test)]
     tests::run_before_remove(&parent.path().join(name));
@@ -141,7 +219,7 @@ mod tests {
     use std::fs;
     use std::io;
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{MetadataExt, symlink};
     use std::path::PathBuf;
 
     type RemoveHook = Box<dyn FnMut(&Path)>;
@@ -292,6 +370,7 @@ mod tests {
             folder,
             &identity,
             Some(&names),
+            Limits::DELETE,
             0,
             &mut entries,
         );
@@ -355,6 +434,73 @@ mod tests {
             );
             assert_eq!(fs::read(file).unwrap(), b"protected");
         }
+    }
+
+    #[test]
+    fn refuses_a_tree_deeper_than_a_delete_accepts() {
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let tree = base.join("tree");
+        let mut deepest = tree.clone();
+        for _ in 0..=MAX_DELETE_DEPTH {
+            deepest.push("d");
+        }
+        fs::create_dir_all(&deepest).unwrap();
+        let expect = Stat::from(&fs::symlink_metadata(&tree).unwrap());
+        let parent = Folder::at(&base).unwrap();
+
+        let result = remove_tree(&parent, OsStr::new("tree"), &expect, &all_names());
+
+        assert!(matches!(result, Err(WriteError::Conflict(_))), "{result:?}");
+        assert!(deepest.is_dir());
+    }
+
+    /// A planted item with a file two folders down, and the device it is on.
+    fn item() -> (tempfile::TempDir, PathBuf, u64) {
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        fs::create_dir_all(base.join("item/a/b")).unwrap();
+        fs::write(base.join("item/a/b/file.txt"), b"data").unwrap();
+        fs::write(base.join("item/top.txt"), b"data").unwrap();
+        let device = fs::metadata(&base).unwrap().dev();
+        (fixture, base, device)
+    }
+
+    #[test]
+    fn a_trash_item_on_the_trash_device_is_removed() {
+        let (_fixture, base, device) = item();
+
+        remove_trash_item(&base, Path::new("item"), device).unwrap();
+
+        assert!(!base.join("item").exists());
+    }
+
+    #[test]
+    fn a_trash_item_on_another_device_is_left_whole() {
+        let (_fixture, base, device) = item();
+        let other =
+            |result: &WriteResult<()>| matches!(result, Err(WriteError::Conflict(OTHER_DEVICE)));
+
+        let result = remove_trash_item(&base, Path::new("item"), device + 1);
+
+        assert!(other(&result), "{result:?}");
+        assert!(base.join("item/a/b/file.txt").is_file());
+        assert!(base.join("item/top.txt").is_file());
+
+        // The remover refuses on its own too, for what is mounted after the first walk.
+        let parent = Folder::at(&base).unwrap();
+        let folder = parent.open_listing(OsStr::new("item")).unwrap();
+        let identity = folder.fstat().unwrap();
+        let limits = Limits {
+            device: Some(device + 1),
+            ..Limits::DELETE
+        };
+        let name = OsStr::new("item");
+        let result = remove_folder(&parent, name, folder, &identity, None, limits, 0, &mut 0);
+
+        assert!(other(&result), "{result:?}");
+        assert!(base.join("item/a/b/file.txt").is_file());
+        assert!(base.join("item/top.txt").is_file());
     }
 
     fn conflict(result: &WriteResult<()>) -> bool {

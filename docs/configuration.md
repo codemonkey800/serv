@@ -136,6 +136,8 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `--max-upload <SIZE>`             | Upload size limit, like `500M` or `2G`. Default unlimited | `SERV_MAX_UPLOAD` |
 | `--upload-mode <OCTAL>`           | File mode for uploaded files, like `644`. Unix only. Default: the umask decides | `SERV_UPLOAD_MODE` |
 | `--upload-expiry <DURATION>`      | How long an unfinished upload is kept for [resuming](write-mode.md#resumable-uploads), like `30m`, `24h` or `7d`. Default `24h` | `SERV_UPLOAD_EXPIRY` |
+| `--trash`                         | A delete moves the entry to a hidden [trash folder](write-mode.md#trash) in the served folder instead of removing it. Unix only | `SERV_TRASH` |
+| `--trash-expiry <DURATION>`       | How long the [trash](write-mode.md#trash) keeps a deleted item, like `12h` or `7d`. Default `30d` | `SERV_TRASH_EXPIRY` |
 | `--follow-external-symlinks`      | Serve symlinks that point outside the root | `SERV_FOLLOW_EXTERNAL_SYMLINKS` |
 | `--cache-dir <DIR>`               | Thumbnail cache. Defaults to the OS cache folder plus `/serv`. If its real location is at or inside the served folder, serv hides it and any symlinks to it from reads, listings, search, folder downloads, live reload and WebDAV, and refuses writes to it. Folders that contain the cache cannot be renamed, moved or deleted. Above 512 MiB, a background task removes the oldest thumbnails by modification time until usage reaches about 80% of the cap. | `SERV_CACHE_DIR` |
 | `--no-thumbs`                     | Turn off thumbnails | `SERV_NO_THUMBS` |
@@ -218,6 +220,7 @@ The key is the flag's name without the dashes in front, so `--no-dotfiles` is `n
 - **Mistakes stop serv.** An unknown key, a wrong type or a syntax error is an error with the file, line and column. It never prints the line itself or a password.
 - **`upload-mode` is a string.** Write `upload-mode = "644"`. A bare number is refused, because TOML reads it as decimal.
 - **`upload-expiry` is a string.** Write `upload-expiry = "12h"`. A bare number is refused.
+- **`trash-expiry` is a string.** Write `trash-expiry = "30d"`. A bare number is refused.
 - **Put top-level keys before the first `[[user]]` or `[[access]]`.** TOML reads a key after either header as part of that table, so serv refuses it.
 - **Passwords can be hashes.** A `password` or `auth` value can be an Argon2id, `sha256:` or `sha512:` [hash](auth.md#hashed-passwords), as `bob` is above.
 - **Keep passwords out of the served folder.** Hashed or not, treat a file with passwords as a secret: keep it out of version control and out of the served folder. serv refuses to start when a file with `[[user]]`, `auth` or `password` is inside the folder it serves, even if a flag overrides those keys. Move the file out, give the passwords with `SERV_AUTH`, or move them to an `auth-file` outside the folder. A file without passwords can sit in the folder, but it is served like any other file, so `/serv.toml` is downloadable.
@@ -262,6 +265,7 @@ How other flags behave with a file:
 | `--write`, `--allow-upload`, `--allow-mkdir`, `--allow-rename`, `--allow-delete`, `--allow-edit`, with or without `=DIR` | serv refuses to start. An upload would add files to the folder, editing would change the one you share, and renaming, moving or deleting the file would end the share |
 | `--anonymous=DIR`, an `[[access]]` rule for any folder but `/`, and a rule that grants a write operation | serv refuses to start. There is no folder to scope to, and writes are refused already. A bare `--anonymous` works |
 | `--webdav` | serv refuses to start, because a WebDAV mount is a folder |
+| `--trash` | serv refuses to start, because there is no folder to hold a trash |
 | `--spa` | serv refuses to start, because there is no other file to fall back to |
 | `-d`, `-i` | No effect. There are no listings or folders |
 | `-g`, `-b` | The `.gz` and `.br` siblings are never used, because they are other files. Compression on the fly still applies |

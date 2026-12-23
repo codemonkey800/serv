@@ -283,6 +283,13 @@ impl Folder {
         check(unsafe { libc::mkdirat(self.fd.as_raw_fd(), name.as_ptr(), 0o777) })
     }
 
+    /// Make the folder `name`, open to its owner only (mode `0o700`).
+    pub(crate) fn mkdir_private(&self, name: &OsStr) -> io::Result<()> {
+        let name = cname(name)?;
+        // SAFETY: The descriptor is open and the name is NUL-terminated.
+        check(unsafe { libc::mkdirat(self.fd.as_raw_fd(), name.as_ptr(), 0o700) })
+    }
+
     /// Remove the empty folder `name`.
     pub(crate) fn rmdir(&self, name: &OsStr) -> io::Result<()> {
         self.unlink_flags(name, libc::AT_REMOVEDIR)
@@ -336,7 +343,7 @@ impl Folder {
         // The upload placement fallback applies to regular files. Keep check-then-rename
         // for other entry types on filesystems without native support.
         if self.lstat(from)?.is_file() {
-            return place_between(self, from, to, to_name);
+            return place_between(self, from, to, to_name, OldName::MustGo);
         }
         match to.lstat(to_name) {
             Ok(_) => Ok(false),
@@ -386,7 +393,7 @@ impl Folder {
     /// and `part` is still there. A hard link is atomic no-replace; filesystems without them
     /// claim the name with a placeholder first.
     pub(crate) fn place_no_replace(&self, part: &OsStr, name: &OsStr) -> io::Result<bool> {
-        place_between(self, part, self, name)
+        place_between(self, part, self, name, OldName::MayStay)
     }
 
     /// Create the file `name`, which must not exist and is not followed if it is a link.
@@ -447,9 +454,26 @@ impl Folder {
     }
 }
 
-/// Move `from` in `from_dir` to `to` in `to_dir` without replacing anything. See
-/// [`Folder::place_no_replace`].
-fn place_between(from_dir: &Folder, from: &OsStr, to_dir: &Folder, to: &OsStr) -> io::Result<bool> {
+/// What a placement by hard link does when the old name can't be removed afterwards.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum OldName {
+    /// An upload's part file: the file is in place, and a leftover part does no harm.
+    MayStay,
+    /// A rename or a move: the new name is taken back and the failure reported, so an entry
+    /// that is still where it was is never reported moved or deleted.
+    MustGo,
+}
+
+/// Move `from` in `from_dir` to `to` in `to_dir` without replacing anything: by a hard link,
+/// or through [`reserve_then_rename`] where the link can't be made. `Ok(false)` means the name
+/// is taken and nothing moved.
+pub(super) fn place_between(
+    from_dir: &Folder,
+    from: &OsStr,
+    to_dir: &Folder,
+    to: &OsStr,
+    old: OldName,
+) -> io::Result<bool> {
     let linked = (|| {
         let (cfrom, cto) = (cname(from)?, cname(to)?);
         // SAFETY: Both descriptors are open and both names are NUL-terminated.
@@ -464,16 +488,37 @@ fn place_between(from_dir: &Folder, from: &OsStr, to_dir: &Folder, to: &OsStr) -
         })
     })();
     match linked {
-        Ok(()) => {
-            let _ = from_dir.unlink(from);
-            Ok(true)
-        }
+        Ok(()) => match (from_dir.unlink(from), old) {
+            (Err(e), OldName::MustGo) => undo_link(from_dir, from, to_dir, to, e),
+            _ => Ok(true),
+        },
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
         // The part file is gone (a client disconnect dropped its guard): nothing to place, and
         // the fallback must not create anything in the folder.
         Err(e) if e.kind() == io::ErrorKind::NotFound => Err(e),
         Err(_) => reserve_then_rename(from_dir, from, to_dir, to),
     }
+}
+
+/// After the link from `from` to `to` was made and removing `from` failed with `error`: takes
+/// the link back and returns the error. The link is only removed while `from` still names the
+/// same file, so the last name of a file is never removed.
+fn undo_link(
+    from_dir: &Folder,
+    from: &OsStr,
+    to_dir: &Folder,
+    to: &OsStr,
+    error: io::Error,
+) -> io::Result<bool> {
+    match (from_dir.lstat(from), to_dir.lstat(to)) {
+        // Something else removed the old name meanwhile: the move is done.
+        (Err(e), Ok(_)) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+        (Ok(old), Ok(new)) if old.same_entry(&new) => {
+            let _ = to_dir.unlink(to);
+        }
+        _ => {}
+    }
+    Err(error)
 }
 
 /// Fallback for filesystems without hard links: `create_new` atomically claims the name (and

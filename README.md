@@ -272,7 +272,7 @@ serv is built for your own machine and your local network. Keep these in mind be
 - It isn't hardened for the public internet. To expose it, put it [behind a reverse proxy](docs/reverse-proxy.md) with TLS, turn on logins and list its public hostname with [`--allowed-hosts`](docs/configuration.md#allowed-hosts).
 - Basic auth over plain HTTP sends the password in clear text, so serv warns at startup when logins are on and it listens beyond loopback without TLS. A password given as a flag shows up in `ps`. See [Keeping passwords safe](docs/auth.md#keeping-passwords-safe).
 - Every login has the same rights until you write [per-folder rules](docs/auth.md#permissions), and rules cover what happens through serv, not hard links or the rest of the disk.
-- Delete is permanent, with no trash or undo. See the write-mode [safety checks](docs/write-mode.md#safety-checks).
+- Delete is permanent, with no undo, unless [`--trash`](docs/write-mode.md#trash) is on. See the write-mode [safety checks](docs/write-mode.md#safety-checks).
 
 Found a security problem? Please report it privately through [GitHub's security advisories](https://github.com/codemonkey800/serv/security/advisories/new) rather than in a public issue.
 

@@ -216,7 +216,7 @@ EnvironmentFile=/etc/serv-files.env
 
 For an upload-only drop box, use `Environment=SERV_ALLOW_UPLOAD=1` in place of `SERV_WRITE=1`.
 
-Deleting is permanent. There is no trash and no undo.
+Deleting is permanent, with no undo, unless you also set `Environment=SERV_TRASH=1`, which moves deleted files to a [trash folder](write-mode.md#trash) in the served folder. It needs the same `ReadWritePaths=%f`.
 
 `systemctl stop` and `restart` send SIGTERM, and serv treats it like Ctrl-C: it stops accepting connections and gives open requests 5 seconds to finish, then exits with status 0. An upload still running after that is cut off. A one-shot `PUT` removes its temporary file when it is cut off, but an upload that was killed (`SIGKILL`, a crash or the stop timeout) or a [resumable upload](api.md#resumable-uploads) leaves a `.serv-upload-<id>.part` file in the served folder. serv never lists or serves it, and the next start finds it and removes it (even when no rule grants `upload`) once it is older than `--upload-expiry` (`SERV_UPLOAD_EXPIRY`, `24h` by default). That is also how an unfinished resumable upload survives a restart: its client continues from where the file stopped, until the expiry passes. The service needs write access to the served folder for this, which `ReadWritePaths=%f` above gives it.
 

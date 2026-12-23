@@ -13,6 +13,16 @@ export function formatSize(bytes: number): string {
   return `${n < 10 ? n.toFixed(1) : Math.round(n)} ${UNITS[u]}`;
 }
 
+const plural = (n: number, unit: string) => `${n} ${unit}${n === 1 ? '' : 's'}`;
+
+/** How long the trash keeps an item, in the largest unit that divides it: `30 days`, `12 hours`, `90 minutes`. */
+export function formatRetention(secs: number): string {
+  if (secs % 86400 === 0) return plural(secs / 86400, 'day');
+  if (secs % 3600 === 0) return plural(secs / 3600, 'hour');
+  if (secs % 60 === 0) return plural(secs / 60, 'minute');
+  return plural(secs, 'second');
+}
+
 const MIN = 60_000;
 const HOUR = 60 * MIN;
 const DAY = 24 * HOUR;

@@ -179,6 +179,27 @@ fn lstat_describes_the_entry() {
     assert!(Stat::from(&meta).is_file());
 }
 
+#[cfg(unix)]
+#[test]
+fn mkdir_private_makes_an_owner_only_folder() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let folder = Folder::at(dir.path()).unwrap();
+
+    folder.mkdir_private(name("private")).unwrap();
+
+    let mode = fs::metadata(dir.path().join("private"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o700, "{mode:o}");
+    assert_eq!(
+        folder.mkdir_private(name("private")).unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+}
+
 #[test]
 fn mkdir_rmdir_unlink_and_sync_act_in_the_folder() {
     let dir = tempfile::tempdir().unwrap();
@@ -432,6 +453,41 @@ mod race {
         );
         assert_eq!(read(f.root.join("f")), "new");
         assert_eq!(read(f.root.join(".part")), "newer");
+    }
+
+    /// The hard-link fallback of `rename_no_replace`, driven directly: the filesystems that
+    /// reach it can't be had in a test.
+    #[test]
+    fn a_link_fallback_that_cannot_remove_the_source_undoes_itself() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use super::super::unix::{OldName, place_between};
+
+        let f = fixture();
+        let (locked, open) = (f.root.join("locked"), f.root.join("open"));
+        fs::create_dir(&locked).unwrap();
+        fs::create_dir(&open).unwrap();
+        fs::write(locked.join("f"), "source").unwrap();
+        let from = Folder::at(&locked).unwrap();
+        let to = Folder::at(&open).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+        // Privileged runners write any folder, so the unlink can't be made to fail.
+        if fs::write(locked.join("probe"), "").is_ok() {
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
+
+        let renamed = place_between(&from, name("f"), &to, name("renamed"), OldName::MustGo);
+        let placed = place_between(&from, name("f"), &to, name("placed"), OldName::MayStay);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let error = renamed.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!open.join("renamed").exists());
+        assert_eq!(read(locked.join("f")), "source");
+        // An upload's placement stands, whatever became of the part file.
+        assert!(placed.unwrap());
+        assert_eq!(read(open.join("placed")), "source");
     }
 
     #[test]

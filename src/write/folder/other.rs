@@ -83,6 +83,12 @@ impl Folder {
         fs::create_dir(self.path.join(name))
     }
 
+    /// Like [`mkdir`](Self::mkdir): there is no mode to set here. Only Unix code calls it.
+    #[allow(dead_code)]
+    pub(crate) fn mkdir_private(&self, name: &OsStr) -> io::Result<()> {
+        self.mkdir(name)
+    }
+
     pub(crate) fn rmdir(&self, name: &OsStr) -> io::Result<()> {
         fs::remove_dir(self.path.join(name))
     }

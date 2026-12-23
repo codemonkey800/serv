@@ -517,7 +517,13 @@ struct DeleteBody {
     path: String,
     #[serde(default)]
     recursive: bool,
+    /// The caller was told the entry would go to the trash: refuse rather than delete for good.
+    #[serde(default)]
+    trash: bool,
 }
+
+const NO_TRASH: &str = "serv isn't running with --trash, so this delete would be permanent; \
+                        nothing was deleted";
 
 pub async fn delete(State(s): State<AppState>, req: Request) -> Response {
     let asker = Asker::of(&req);
@@ -526,6 +532,9 @@ pub async fn delete(State(s): State<AppState>, req: Request) -> Response {
         Err(r) => return r,
     };
     let ctx = ctx(&s, asker.caller.clone());
+    if b.trash && !ctx.trash {
+        return write_error(&s, &asker, WriteError::Conflict(NO_TRASH));
+    }
     match blocking(move || write::delete(&ctx, &b.path, b.recursive)).await {
         Ok(()) => super::json_ok(&json!({ "ok": true })),
         Err(e) => write_error(&s, &asker, e),
@@ -550,6 +559,7 @@ pub(crate) fn ctx(s: &AppState, caller: Caller) -> Ctx {
             .filter_map(|(on, ext)| on.then_some(ext))
             .collect(),
         webdav: s.config.webdav,
+        trash: s.config.trash().is_some(),
     }
 }
 

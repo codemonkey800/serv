@@ -31,7 +31,7 @@ use super::{
     finish_upload_locked,
 };
 use crate::access::{Caller, Op};
-use crate::names::is_upload_temp;
+use crate::names::{is_trash, is_upload_temp};
 use crate::safe_path::{self, PathError};
 
 /// How long a finished upload with a token is remembered.
@@ -482,6 +482,11 @@ impl Partials {
                 continue;
             }
             let kind = entry.file_type();
+            // What is in the trash is not an upload in progress, and doesn't count.
+            if kind.is_dir() && entry.file_name().to_str().is_some_and(is_trash) {
+                entries.skip_current_dir();
+                continue;
+            }
             if (kind.is_file() || kind.is_dir())
                 && entry.file_name().to_str().is_some_and(is_upload_temp)
             {
@@ -890,6 +895,7 @@ mod tests {
             upload_mode: None,
             sibling_exts: Vec::new(),
             webdav: false,
+            trash: false,
         }
     }
 
@@ -1717,6 +1723,28 @@ mod tests {
         assert!(!registered(&p, &plain));
         assert!(!registered(&p, &wrong_ext));
         assert!(registered(&p, &folder));
+    }
+
+    #[test]
+    fn scan_skips_the_trash() {
+        let dir = tempdir();
+        let root = dir.path();
+        fs::create_dir_all(root.join(".serv-trash/x")).unwrap();
+        fs::create_dir(root.join("sub")).unwrap();
+        let kept = root.join("sub/.serv-upload-a.part");
+        let trashed = root.join(".serv-trash/x/.serv-upload-b.part");
+        fs::write(&kept, "x").unwrap();
+        fs::write(&trashed, "x").unwrap();
+        for i in 0..20 {
+            fs::write(root.join(format!(".serv-trash/x/{i}.txt")), "x").unwrap();
+        }
+        let p = partials();
+        // The root, `sub`, its partial and the trash folder: nothing below the trash.
+        let scan = p.scan(root, 4);
+        assert!(!scan.capped);
+        assert_eq!(scan.registered, 1);
+        assert!(registered(&p, &kept));
+        assert!(!registered(&p, &trashed));
     }
 
     #[test]

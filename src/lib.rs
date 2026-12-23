@@ -182,6 +182,14 @@ async fn serve_with_shutdown<L: Into<Listener>>(
             state.access.any_write(),
         ))
     });
+    // Only with `--trash`, which may have nothing to fill it: an earlier run's items still
+    // expire.
+    #[cfg(unix)]
+    let purger = state
+        .config
+        .trash()
+        .filter(|_| state.root.file.is_none())
+        .map(|expiry| tokio::spawn(write::trash::run_purger(state.root.canon.clone(), expiry)));
     let app = app(state);
     // One signal future, cloned per listener, so the grace timer below starts on the same signal.
     let signal = shutdown.wait().shared();
@@ -216,6 +224,10 @@ async fn serve_with_shutdown<L: Into<Listener>>(
     };
     if let Some(sweeper) = sweeper {
         sweeper.abort();
+    }
+    #[cfg(unix)]
+    if let Some(purger) = purger {
+        purger.abort();
     }
     served?;
     Ok(())
