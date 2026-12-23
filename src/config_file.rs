@@ -236,7 +236,7 @@ impl From<FileUser> for User {
     fn from(u: FileUser) -> User {
         User {
             name: u.name,
-            password: u.password.0,
+            password: Some(u.password.0),
         }
     }
 }
@@ -796,12 +796,12 @@ mod tests {
         let users: Vec<User> = f.user.into_iter().map(User::from).collect();
         assert_eq!(users.len(), 2);
         assert_eq!(
-            (users[0].name.as_str(), users[0].password.as_str()),
-            ("alice", "a")
+            (users[0].name.as_str(), users[0].password.as_deref()),
+            ("alice", Some("a"))
         );
         assert_eq!(
-            (users[1].name.as_str(), users[1].password.as_str()),
-            ("bob", "b")
+            (users[1].name.as_str(), users[1].password.as_deref()),
+            ("bob", Some("b"))
         );
         assert!(ok("port = 1\n").user.is_empty());
     }

@@ -207,7 +207,9 @@ fn is_forbidden_title_char(c: char) -> bool {
 /// users calls it.
 fn check_user(name_source: &str, password_source: &str, user: &User) -> Result<()> {
     check_name(&user.name).map_err(|e| anyhow!("{name_source}: {e}"))?;
-    Password::parse(&user.password).map_err(|e| anyhow!("{password_source}: {e}"))?;
+    if let Some(password) = &user.password {
+        Password::parse(password).map_err(|e| anyhow!("{password_source}: {e}"))?;
+    }
     Ok(())
 }
 
@@ -818,7 +820,7 @@ impl Config {
             let password_source = self.named("password", "--password (or SERV_PASSWORD)");
             let user = User {
                 name: name.clone(),
-                password: password.clone(),
+                password: Some(password.clone()),
             };
             check_user(&source, &password_source, &user)?;
             users.push((source, user));
