@@ -847,3 +847,82 @@ fn render_without_a_title_has_no_title_line() {
     let out = render(&c, Path::new("/r"), &u, false);
     assert!(!out.contains("Title:"), "{out}");
 }
+
+/// The header turned on, trusting each of `trusted`, with `bob` who has no password.
+fn header_cfg(trusted: &[&str]) -> Config {
+    let mut c = cfg();
+    c.auth_header = Some("X-Forwarded-User".into());
+    c.trusted_proxy = trusted.iter().map(|t| t.parse().unwrap()).collect();
+    c.auth = vec!["bob".into()];
+    c
+}
+
+#[test]
+fn render_shows_where_the_sign_in_header_is_trusted_from() {
+    let one = banner_of(&header_cfg(&["127.0.0.1"]), Path::new("/r"));
+    assert!(
+        one.contains("  Sign-in:  X-Forwarded-User header from 127.0.0.1\n"),
+        "{one}"
+    );
+
+    let two = banner_of(&header_cfg(&["127.0.0.1", "::1"]), Path::new("/r"));
+    assert!(
+        two.contains("  Sign-in:  X-Forwarded-User header from 127.0.0.1 and ::1\n"),
+        "{two}"
+    );
+}
+
+/// `unix` is refused on a platform without Unix sockets.
+#[cfg(unix)]
+#[test]
+fn render_names_the_unix_socket_and_puts_the_sign_in_line_after_it() {
+    let alone = banner_of(&header_cfg(&["unix"]), Path::new("/r"));
+    assert!(
+        alone.contains("  Sign-in:  X-Forwarded-User header from the Unix socket\n"),
+        "{alone}"
+    );
+
+    let mut c = header_cfg(&["127.0.0.1", "10.0.0.0/8", "unix"]);
+    c.address.push(unix("/tmp/serv.sock"));
+    let out = banner_of(&c, Path::new("/r"));
+    assert!(
+        out.contains(
+            "  Socket:   /tmp/serv.sock\n  \
+             Sign-in:  X-Forwarded-User header from 127.0.0.1, 10.0.0.0/8 and the Unix socket\n"
+        ),
+        "{out}"
+    );
+}
+
+#[test]
+fn render_has_no_sign_in_line_without_a_sign_in_header() {
+    let mut c = cfg();
+    c.auth = vec!["alice:pw".into()];
+    let out = banner_of(&c, Path::new("/r"));
+    assert!(!out.contains("Sign-in:"), "{out}");
+}
+
+#[test]
+fn render_warns_about_plain_http_only_when_some_user_has_a_password() {
+    let mut c = header_cfg(&["127.0.0.1"]);
+    let out = banner_of(&c, Path::new("/r"));
+    assert!(!out.contains("plain HTTP"), "{out}");
+
+    c.auth.push("alice:pw".into());
+    let out = banner_of(&c, Path::new("/r"));
+    assert!(
+        out.contains("passwords cross the network in clear text"),
+        "{out}"
+    );
+}
+
+#[test]
+fn render_webdav_is_read_only_when_no_user_has_a_password() {
+    let mut c = header_cfg(&["127.0.0.1"]);
+    c.write = true;
+    c.webdav = true;
+    let out = banner_of(&c, Path::new("/r"));
+    assert!(out.contains("/dav/ (read-only)"), "{out}");
+    // The header is a way in, so the open-write warning stays away.
+    assert!(!out.contains("No auth"), "{out}");
+}

@@ -236,13 +236,13 @@ pub(crate) fn set_etag(res: &mut Response, etag: &str) {
     }
 }
 
-/// Whether a raw `PUT` on a file's own path is an upload. All four must hold: a user is
-/// defined, some rule grants `upload` (to anyone, to users or to a named user; another write
-/// operation alone would make every `PUT` a 403), there is no `-P` proxy (a `PUT` on a missing
-/// path belongs to the upstream) and the root is a folder. Fixed for the life of the server.
-/// When it is off, a `PUT` there is the usual 405 (or the proxy), as before.
+/// Whether a raw `PUT` on a file's own path is an upload. All four must hold: a user with a
+/// password is defined, some rule grants `upload` (to anyone, to users or to a named user;
+/// another write operation alone would make every `PUT` a 403), there is no `-P` proxy (a `PUT`
+/// on a missing path belongs to the upstream) and the root is a folder. Fixed for the life of
+/// the server. When it is off, a `PUT` there is the usual 405 (or the proxy), as before.
 pub fn raw_put_on(s: &AppState) -> bool {
-    !s.users.is_empty()
+    s.users.has_passwords()
         && s.access.any_upload()
         && s.config.proxy.is_none()
         && s.root.file.is_none()

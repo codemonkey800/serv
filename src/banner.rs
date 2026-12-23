@@ -13,6 +13,7 @@ use crate::access::{Access, Op, Ops, parse_dir};
 use crate::bind::BindAddr;
 use crate::config::Config;
 use crate::prefix::PathPrefix;
+use crate::trusted_proxy::TrustedProxy;
 
 /// URLs the server answers on. Each list puts IPv4 before IPv6 and holds no repeats.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,10 +140,15 @@ fn write_actions(ops: Ops) -> String {
             Op::Read => None,
         })
         .collect();
-    match names.as_slice() {
+    and_list(&names)
+}
+
+/// `a`, `a and b`, or `a, b and c`.
+fn and_list<S: std::borrow::Borrow<str>>(items: &[S]) -> String {
+    match items {
         [] => String::new(),
-        [only] => (*only).to_string(),
-        [init @ .., last] => format!("{} and {last}", init.join(", ")),
+        [only] => only.borrow().to_string(),
+        [init @ .., last] => format!("{} and {}", init.join(", "), last.borrow()),
     }
 }
 
@@ -190,7 +196,7 @@ fn access_table(access: &Access) -> String {
 /// Warns about unencrypted sign-ins based on the bound addresses, independent of the URL list.
 pub(crate) fn plain_http_auth_warning(config: &Config) -> Option<&'static str> {
     (!config.tls
-        && config.has_auth()
+        && config.has_passwords()
         && config
             .address
             .iter()
@@ -225,6 +231,20 @@ pub fn render(config: &Config, root: &Path, urls: &Urls, qr: bool) -> String {
             let _ = writeln!(out, "  Socket:   {}", path.display());
         }
     }
+    // `validate` has already stopped serv for a name or a list it refuses.
+    if let Ok(Some(header)) = config.auth_header() {
+        let from: Vec<String> = header
+            .trusted()
+            .iter()
+            .map(|entry| match entry {
+                TrustedProxy::Unix => "the Unix socket".to_string(),
+                net => net.to_string(),
+            })
+            .collect();
+        // As the admin wrote it: `HeaderName` keeps only the lower-case form.
+        let name = config.auth_header.as_deref().unwrap_or_default().trim();
+        let _ = writeln!(out, "  Sign-in:  {name} header from {}", and_list(&from));
+    }
     if config.random_route {
         let _ = writeln!(
             out,
@@ -239,9 +259,9 @@ pub fn render(config: &Config, root: &Path, urls: &Urls, qr: bool) -> String {
     }
     if config.webdav {
         if let Some(base) = urls.lan.first().or(urls.local.first()) {
-            // Read-write needs a signed-in caller (the write door never opens for anonymous) and
-            // a rule that grants a write operation.
-            let mode = if config.has_auth() && config.access().is_ok_and(|a| a.any_write()) {
+            // Read-write needs a password sign-in (the write door never opens for anonymous or a
+            // proxy's header) and a rule that grants a write operation.
+            let mode = if config.has_passwords() && config.access().is_ok_and(|a| a.any_write()) {
                 "read-write for signed-in users who may write"
             } else {
                 "read-only"
