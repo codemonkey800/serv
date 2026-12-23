@@ -628,6 +628,31 @@ impl Partials {
         self.recall_at(path, Instant::now())
     }
 
+    /// [`Partials::recall`], only while the file it answered for is still there: a regular file
+    /// of that size under the name it was placed at (a numbered one after Keep both), in the
+    /// partial's folder, opened from `root` without following a link. Otherwise the file was
+    /// deleted or changed since, and the answer is forgotten. `root` is the canonical served
+    /// root.
+    pub fn recall_placed(&self, root: &Path, path: &Path) -> Option<Done> {
+        let done = self.recall(path)?;
+        let there = Folder::open_parent(root, path)
+            .ok()
+            .and_then(|(dir, _)| dir.lstat(done.placed.entry.name.as_ref()).ok())
+            .is_some_and(|m| m.is_file() && m.len() == done.total);
+        if there {
+            return Some(done);
+        }
+        let mut memos = lock(&self.done);
+        // Unless another upload has finished here meanwhile.
+        if memos
+            .get(path)
+            .is_some_and(|m| m.done.placed.etag == done.placed.etag)
+        {
+            memos.remove(path);
+        }
+        None
+    }
+
     fn recall_at(&self, path: &Path, now: Instant) -> Option<Done> {
         let done = lock(&self.done);
         let memo = done.get(path)?;

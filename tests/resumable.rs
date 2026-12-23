@@ -901,6 +901,109 @@ async fn a_finished_upload_with_a_token_can_be_asked_again() {
     assert_eq!(offset_of(&r), 0);
 }
 
+/// Uploads 200 bytes as `q` with a token, so the server remembers the answer. Returns the name the
+/// file was placed under.
+async fn finish_with_token(t: &TestServer, q: &str) -> String {
+    let r = patch(t, q, 0, 200, data(200))
+        .header("Upload-Token", "tok-1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v: Value = r.json().await.unwrap();
+    v["name"].as_str().unwrap().to_string()
+}
+
+async fn head_offset(t: &TestServer, q: &str) -> u64 {
+    let r = req(t, Method::HEAD, q)
+        .header("Upload-Token", "tok-1")
+        .send()
+        .await
+        .unwrap();
+    offset_of(&r)
+}
+
+/// The empty `PATCH` at the end, which asks for a finished upload's answer again.
+async fn ask_again(t: &TestServer, q: &str) -> reqwest::Response {
+    patch(t, q, 200, 200, Vec::new())
+        .header("Upload-Token", "tok-1")
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_finished_answer_is_forgotten_once_the_file_is_gone_or_changed() {
+    let t = writable().await;
+    let q = "path=/&name=gone.bin";
+    let file = t.path("gone.bin");
+    let changes: [(&str, &dyn Fn()); 3] = [
+        ("removed", &|| std::fs::remove_file(&file).unwrap()),
+        ("another size", &|| std::fs::write(&file, b"short").unwrap()),
+        ("a folder", &|| {
+            std::fs::remove_file(&file).unwrap();
+            std::fs::create_dir(&file).unwrap();
+        }),
+    ];
+    for (what, change) in changes {
+        // HEAD first.
+        finish_with_token(&t, q).await;
+        change();
+        assert_eq!(head_offset(&t, q).await, 0, "HEAD, {what}");
+        clear(&file);
+
+        // The empty PATCH first: a 409, as for any new upload that starts there.
+        finish_with_token(&t, q).await;
+        change();
+        let r = ask_again(&t, q).await;
+        assert_eq!(r.status(), StatusCode::CONFLICT, "PATCH, {what}");
+        // A free name says where to start; a taken one is a name conflict, with no offset.
+        let offset = r.headers().get("upload-offset").cloned();
+        assert_eq!(offset.is_some(), !file.exists(), "PATCH, {what}");
+        assert!(offset.is_none_or(|o| o == "0"), "PATCH, {what}");
+        clear(&file);
+    }
+
+    // The answer is dropped for good: a file that comes back doesn't revive it.
+    finish_with_token(&t, q).await;
+    std::fs::rename(&file, t.path("aside")).unwrap();
+    assert_eq!(head_offset(&t, q).await, 0);
+    std::fs::rename(t.path("aside"), &file).unwrap();
+    assert_eq!(head_offset(&t, q).await, 0);
+}
+
+/// Removes whatever is at `path`, if anything.
+fn clear(path: &std::path::Path) {
+    if path.is_dir() {
+        std::fs::remove_dir(path).unwrap();
+    } else if path.exists() {
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_finished_answer_follows_the_file_where_it_was_placed() {
+    let t = writable().await;
+    std::fs::create_dir(t.path("sub")).unwrap();
+    std::fs::write(t.path("sub/again.bin"), b"older").unwrap();
+    let q = "path=/&name=sub/again.bin&onConflict=rename";
+    let placed = finish_with_token(&t, q).await;
+    assert_ne!(placed, "again.bin");
+
+    // The file at the numbered name is there, whatever happens to the one at the asked name.
+    std::fs::remove_file(t.path("sub/again.bin")).unwrap();
+    assert_eq!(head_offset(&t, q).await, 200);
+    let r = ask_again(&t, q).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["name"], placed.as_str());
+
+    // Another file of the same size at the asked name doesn't stand in for it.
+    std::fs::write(t.path("sub/again.bin"), data(200)).unwrap();
+    std::fs::remove_file(t.path("sub").join(&placed)).unwrap();
+    assert_eq!(head_offset(&t, q).await, 0);
+}
+
 #[tokio::test]
 async fn a_zero_byte_file_is_one_empty_patch() {
     let t = writable().await;
