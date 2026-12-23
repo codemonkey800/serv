@@ -31,16 +31,19 @@ export interface UploadItem {
   onConflict: OnConflict;
   startedAt: number;
   entry?: Entry;
-  /** Names this upload's partial file on the server. Stays the same across Retry and Keep both. */
-  readonly token: string;
+  /**
+   * Names this upload's partial file on the server. Stays the same across Retry and Keep both,
+   * unless another item takes the upload over.
+   */
+  token: string;
   /** How many times the upload has started. Above 0, the next start asks the server what it holds. */
   attempts: number;
   /** True while the sender waits to retry or resumes after a dropped connection. */
   resuming: boolean;
   /** The store key this item's token is remembered under, or null when it is not remembered. */
-  readonly storeKey: string | null;
+  storeKey: string | null;
   /** True when the token came from the store: an earlier page may have left bytes on the server. */
-  readonly resumed: boolean;
+  resumed: boolean;
   /** Bytes the server already held when this start began. Part of `loaded`, not counted as sent. */
   base: number;
   /** `Date.now()` of the last save of this item's entry, 0 when never saved. */
@@ -154,7 +157,7 @@ export interface QueueStats {
 
 const OPEN: ReadonlySet<UploadStatus> = new Set(['waiting', 'uploading', 'conflict']);
 
-/** The least time between two saves of one entry while it uploads. */
+/** The time between two saves of one entry while it uploads. A short upload expiry shortens it. */
 export const TOUCH_MS = 60_000;
 
 /** Bytes this page has put on the server for an item, leaving out what was there before it began. */
@@ -192,6 +195,15 @@ export class UploadQueue {
     return typeof secs === 'number' && secs > 0 ? secs * 1000 : DEFAULT_EXPIRY_MS;
   }
 
+  private touchMs(): number {
+    return Math.min(TOUCH_MS, this.maxAgeMs() / 4);
+  }
+
+  /** The age that expires an entry. Its time can be one save behind the server's last bytes. */
+  private keepMs(): number {
+    return this.maxAgeMs() + this.touchMs();
+  }
+
   /** Runs `use` on the store. A store that is off or throws changes nothing about the upload. */
   private withStore<T>(use: (s: UploadStore) => T): T | undefined {
     if (!this.store) return undefined;
@@ -213,6 +225,17 @@ export class UploadQueue {
   /** Lets a later item with the same file use the key. */
   private release(item: UploadItem) {
     if (item.storeKey && this.claims.get(item.storeKey) === item.id) this.claims.delete(item.storeKey);
+  }
+
+  /**
+   * Cuts an item off from an upload that another item now holds: its next start is a new one, not
+   * remembered, and nothing done to it reaches the other's partial or entry.
+   */
+  private detach(item: UploadItem) {
+    item.token = newUploadToken();
+    item.storeKey = null;
+    item.resumed = false;
+    item.attempts = 0;
   }
 
   private forget(item: UploadItem) {
@@ -264,7 +287,7 @@ export class UploadQueue {
     }
     if (this.store && !this.pruned) {
       this.pruned = true;
-      this.withStore((st) => st.prune(this.maxAgeMs()));
+      this.withStore((st) => st.prune(this.keepMs()));
     }
     const added = files.map<UploadItem>((f) => {
       const id = this.nextId++;
@@ -272,9 +295,15 @@ export class UploadQueue {
       // A `Blob` that isn't a `File` has no `lastModified`, so it gets no key.
       const { lastModified } = f.file as File;
       const key = this.store ? uploadKey({ user: this.opts.user?.() ?? null, dir, name: f.name, size, lastModified }) : null;
-      // The first item of a key holds it. A second one is its own upload, and is not remembered.
-      const storeKey = key !== null && !this.claims.has(key) ? key : null;
-      const saved = storeKey ? (this.withStore((st) => st.load(storeKey, this.maxAgeMs())) ?? null) : null;
+      // The first item of a key holds it, until it fails and the file is picked again. Any other
+      // item is its own upload, and is not remembered.
+      const holder = key === null ? undefined : this.claims.get(key);
+      const failed = holder === undefined ? undefined : this.items.find((i) => i.id === holder && i.status === 'failed');
+      const storeKey = holder === undefined || failed ? key : null;
+      // The token an earlier attempt used, so this one continues it.
+      let earlier = failed?.token;
+      if (failed) this.detach(failed);
+      else if (storeKey) earlier = this.withStore((st) => st.load(storeKey, this.keepMs()))?.token;
       if (storeKey) this.claims.set(storeKey, id);
       return {
         id,
@@ -288,11 +317,11 @@ export class UploadQueue {
         status: 'waiting',
         onConflict,
         startedAt: 0,
-        token: saved?.token ?? newUploadToken(),
+        token: earlier ?? newUploadToken(),
         attempts: 0,
         resuming: false,
         storeKey,
-        resumed: saved !== null,
+        resumed: earlier !== undefined,
         base: 0,
         savedAt: 0,
       };
@@ -337,7 +366,7 @@ export class UploadQueue {
         // The server can lose a partial mid-upload: what is sent again counts as sent.
         item.base = Math.min(item.base, item.loaded);
         const now = Date.now();
-        if (item.storeKey && now - item.savedAt >= TOUCH_MS) this.remember(item, now);
+        if (item.storeKey && now - item.savedAt >= this.touchMs()) this.remember(item, now);
         this.bumpSoon();
       },
       (resuming) => {
@@ -487,6 +516,13 @@ export class UploadQueue {
     }
     item.status = 'waiting';
     item.error = undefined;
+    const key = item.storeKey;
+    if (key) {
+      // Another item may have taken the file since the browser ended this one's request.
+      if ((this.claims.get(key) ?? id) !== id) this.detach(item);
+      // Held from now, not from the start: the item may wait, and the file be picked meanwhile.
+      else this.claims.set(key, id);
+    }
     this.pump();
     this.bump();
   }

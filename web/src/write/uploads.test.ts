@@ -940,6 +940,137 @@ describe('UploadQueue remembering uploads', () => {
     });
   }
 
+  /** A row whose request the browser ended, then the same file picked again: both hold one token. */
+  async function pickedAgainAfterTheBrowserStopped() {
+    const p = page();
+    const [a] = p.q.add([file('a')], '/d/');
+    p.calls[0].reply(-1);
+    await tick();
+    const [b] = p.q.add([file('a')], '/d/');
+    expect(b.token).toBe(a.token);
+    return { ...p, a, b, shared: b.token };
+  }
+
+  it('retries a row as a new upload when another row now holds its file', async () => {
+    const { q, calls, discard, a, b, shared } = await pickedAgainAfterTheBrowserStopped();
+    q.retry(a.id);
+    expect(a.token).not.toBe(shared);
+    expect(a.storeKey).toBeNull();
+    expect(a.attempts).toBe(1);
+    expect(calls[2].req).toMatchObject({ token: a.token, resume: false });
+    expect(b.token).toBe(shared);
+    q.cancel(a.id);
+    expect(discard).not.toHaveBeenCalled();
+    expect(entry('a')?.token).toBe(shared);
+  });
+
+  it('holds the file from the moment of Retry, while the row still waits', async () => {
+    const { q, calls } = page({ limit: 1 });
+    const [a] = q.add([file('a')], '/d/');
+    calls[0].reply(-1);
+    await tick();
+    q.add([file('other')], '/d/');
+    q.retry(a.id);
+    expect(a.status).toBe('waiting');
+    const [b] = q.add([file('a')], '/d/');
+    expect(b.token).not.toBe(a.token);
+    expect(b.storeKey).toBeNull();
+  });
+
+  /** A failed row, then the same file picked again while the row is still listed. */
+  async function pickedAgainAfterAFailure() {
+    const p = page();
+    const [old] = p.q.add([file('a')], '/d/');
+    const token = old.token;
+    p.calls[0].reply(500);
+    await tick();
+    const [next] = p.q.add([file('a')], '/d/');
+    return { ...p, old, next, token };
+  }
+
+  it("moves a failed row's upload to the same file picked again", async () => {
+    const { calls, old, next, token } = await pickedAgainAfterAFailure();
+    expect(next).toMatchObject({ token, resumed: true });
+    expect(next.storeKey).not.toBeNull();
+    expect(calls[1].req).toMatchObject({ token, resume: true });
+    expect(old.token).not.toBe(token);
+    expect(old.storeKey).toBeNull();
+    expect(entry('a')?.token).toBe(token);
+
+    // So a reload continues the upload that got furthest.
+    const after = page();
+    after.q.add([file('a')], '/d/');
+    expect(after.calls[0].req).toMatchObject({ token, resume: true });
+  });
+
+  it('retries the row that lost its upload from zero', async () => {
+    const { q, calls, old, token } = await pickedAgainAfterAFailure();
+    q.retry(old.id);
+    expect(calls[2].req).toMatchObject({ token: old.token, resume: false });
+    expect(old.token).not.toBe(token);
+    expect(entry('a')?.token).toBe(token);
+  });
+
+  for (const action of ['cancel', 'clear'] as const) {
+    it(`leaves the new row's upload alone on ${action} of the row that lost it`, async () => {
+      const { q, discard, old, token } = await pickedAgainAfterAFailure();
+      if (action === 'cancel') q.cancel(old.id);
+      else q.clear();
+      expect(discard).not.toHaveBeenCalled();
+      expect(entry('a')?.token).toBe(token);
+    });
+  }
+
+  it('refreshes the time of an entry four times within a short upload expiry', () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(5_000_000);
+    const { q, calls } = page({ uploadExpiry: () => 40 });
+    q.add([thousand()], '/d/');
+    vi.setSystemTime(5_000_000 + 9_999);
+    calls[0].progress(100);
+    expect(entry('big', 1000)?.at).toBe(5_000_000);
+    vi.setSystemTime(5_000_000 + 10_000);
+    calls[0].progress(200);
+    expect(entry('big', 1000)?.at).toBe(5_000_000 + 10_000);
+  });
+
+  // The saved time can be one refresh older than the server's last bytes.
+  for (const [expiry, slack] of [[40, 10_000], [3600, TOUCH_MS]]) {
+    it(`keeps an entry ${slack / 1000} s past an expiry of ${expiry} s, in load and prune`, () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(10_000_000);
+      const [a] = page().q.add([file('a')], '/d/');
+      page().q.add([file('b')], '/d/');
+      const later = () => page({ uploadExpiry: () => expiry, limit: 0 });
+
+      vi.setSystemTime(10_000_000 + expiry * 1000 + slack - 1);
+      expect(later().q.add([file('a')], '/d/')[0].token).toBe(a.token);
+      expect(entry('b')).not.toBeNull();
+
+      vi.setSystemTime(10_000_000 + expiry * 1000 + slack);
+      expect(later().q.add([file('a')], '/d/')[0].token).not.toBe(a.token);
+      expect(stored()).toEqual([]);
+    });
+  }
+
+  it('remembers uploads in localStorage with the default sender', () => {
+    class SilentXhr {
+      upload = {};
+      onabort?: () => void;
+      open() {}
+      setRequestHeader() {}
+      send() {}
+      abort() {
+        this.onabort?.();
+      }
+    }
+    vi.stubGlobal('XMLHttpRequest', SilentXhr);
+    const q = new UploadQueue();
+    const [a] = q.add([file('a')], '/d/');
+    expect(entry('a')?.token).toBe(a.token);
+    q.cancelAll();
+  });
+
   it('takes another size, time, folder, name or user as another upload', () => {
     page().q.add([file('a')], '/d/');
     const others: [PickedFile, string, string | null][] = [
@@ -967,7 +1098,8 @@ describe('UploadQueue remembering uploads', () => {
     const [kept] = page().q.add([file('a')], '/d/');
     expect(kept.token).toBe(a.token);
 
-    vi.setSystemTime(Date.now() + 60_000);
+    // The expiry and the quarter of it that the saved time may lag by.
+    vi.setSystemTime(Date.now() + 75_000);
     const [late] = page({ uploadExpiry: () => 60, limit: 0 }).q.add([file('a')], '/d/');
     expect(late.resumed).toBe(false);
     expect(late.token).not.toBe(a.token);

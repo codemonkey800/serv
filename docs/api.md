@@ -809,9 +809,9 @@ The web UI also keeps the token in `localStorage`, so that a reload, a closed ta
 lose it:
 
 - **Entry.** The key is `serv:upload:` followed by the JSON of `[path prefix, user, folder, name, size, lastModified]`, with `user` `null` for an anonymous caller. The value is `{"token": "...", "at": <ms>}`, where `at` is the browser's time of the last save.
-- **Saved** when the upload starts, not while it waits in the queue, and again at most once a minute as it progresses. A file of 0 bytes is not remembered.
-- **Reused.** Queuing the same file again takes the stored token and starts with a `HEAD`. An answer of `Upload-Offset: 0` starts from the beginning, with no error. Within one page, a second queue item for the same key gets a token of its own and is not remembered.
-- **Removed** when the upload finishes, is canceled or skipped, when a failed item is cleared from the queue, or when it is older than `uploadExpiry` (24 hours if `info` didn't give one), which is checked when its file is queued again and at the first upload of a page.
+- **Saved** when the upload starts, not while it waits in the queue, and again as it progresses, at most once a minute, or once every quarter of `uploadExpiry` when that is shorter. A file of 0 bytes is not remembered.
+- **Reused.** Queuing the same file again takes the stored token and starts with a `HEAD`. An answer of `Upload-Offset: 0` starts from the beginning, with no error. Within one page, one queue item holds a key. Queuing the file again while that item has failed moves its token to the new item, and a retry of the failed one is then a new upload. While that item is waiting, uploading or on a name conflict, a second one gets a token of its own and is not remembered. So does an item that is retried after another has taken its key.
+- **Removed** when the upload finishes, is canceled or skipped, when a failed item is cleared from the queue, or when it is older than `uploadExpiry` (24 hours if `info` didn't give one) plus the time between two saves above, which is checked when its file is queued again and at the first upload of a page.
 - **Kept** after a failure, on a name conflict, and when the browser itself ends the request. In that last case the row shows `Canceled`.
 
 ##### Expiry and cleanup
