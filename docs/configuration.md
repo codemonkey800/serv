@@ -99,7 +99,7 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `-e`, `--ext <EXT>`               | Extension tried for extension-less paths. Default `html` | `SERV_EXT` |
 | `-s`, `--silent`                  | No banner and no request log on the terminal. A `--log-file` is still written | `SERV_SILENT` |
 | `--cors[=HEADERS]`                | Enable CORS, optionally with extra allowed headers. [Never for a name from `--auth-header`](auth.md#other-websites) | `SERV_CORS` |
-| `--allowed-hosts <HOST>[,<HOST>...]` | Protect against DNS rebinding by allowing only literal IPs, localhost names, and [listed hostnames](#allowed-hosts). Writes that aren't signed in, or are signed in by `--auth-header`, also work on the listed hostnames | `SERV_ALLOWED_HOSTS` |
+| `--allowed-hosts <HOST>[,<HOST>...]` | Protect against DNS rebinding by allowing only literal IPs, localhost names, and [listed hostnames](#allowed-hosts). Writes that aren't signed in, and names from `--auth-header`, also work on the listed hostnames | `SERV_ALLOWED_HOSTS` |
 | `--header <NAME: VALUE>`          | Add a [header](#custom-headers) to every response, like `--header 'X-Frame-Options: DENY'`. Repeat it for more. It never replaces a header serv sets | `SERV_HEADER` |
 | `-o[=PATH]`                       | Open the browser after starting | `SERV_OPEN` |
 | `-c <SECS>`                       | Cache-Control max-age. `-1` sends `no-store`. Unset sends `no-cache` with an ETag | `SERV_CACHE` |
@@ -111,7 +111,7 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `--spa[=FILE]`                    | Serve this root file, default `index.html`, for unknown extension-less HTML requests | `SERV_SPA` |
 | `--auth <USER[:PASS]>`            | Add a basic auth user. `PASS` can be an Argon2id, `sha256:` or `sha512:` hash. `USER` alone is a user without a password, for `--auth-header`. Repeat it for more users. See [logins](auth.md) | `SERV_AUTH` |
 | `--auth-file <FILE>`              | Add basic auth users from a file, one `USER[:PASS]` per line | `SERV_AUTH_FILE` |
-| `--auth-header <NAME>`            | [Take the user's name from this header](auth.md#sign-in-through-a-reverse-proxy), set by a reverse proxy that signs people in. Needs `--trusted-proxy` | `SERV_AUTH_HEADER` |
+| `--auth-header <NAME>`            | [Take the user's name from this header](auth.md#sign-in-through-a-reverse-proxy), set by a reverse proxy that signs people in. Needs `--trusted-proxy`, and `--allowed-hosts` for a public hostname | `SERV_AUTH_HEADER` |
 | `--trusted-proxy <ADDR>`          | Where `--auth-header` is believed from: an IP address, a range like `10.0.0.0/8`, or `unix`. Repeat it, or separate entries with commas | `SERV_TRUSTED_PROXY` |
 | `--username <USER>`               | Basic auth user | `SERV_USERNAME` |
 | `--password <PASS>`               | Basic auth password, or its Argon2id, `sha256:` or `sha512:` hash | `SERV_PASSWORD` |
@@ -330,7 +330,7 @@ works on the listed hostnames, because serv has already refused every other name
 serv -a 127.0.0.1 --allow-upload --allowed-hosts files.example.com
 ```
 
-**Writes by a name from a proxy.** A write signed in by [`--auth-header`](auth.md#sign-in-through-a-reverse-proxy) follows the same host rule, because the proxy adds the name without the client asking. Reads don't, so list your hostnames with the flag to cover those too.
+**Names from a proxy.** A request signed in by [`--auth-header`](auth.md#sign-in-through-a-reverse-proxy) follows the same host rule, reads included, because a DNS-rebound page can send the header itself. Under any other hostname it is a 403 `host_not_allowed`, so list your public hostname with the flag ([why](auth.md#the-hostname)).
 
 Older releases refused writes that aren't signed in at listed hostnames. If you already use the flag, see [Upgrading](auth.md#upgrading).
 

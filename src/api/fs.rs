@@ -672,7 +672,8 @@ fn guard_with_ops(
     }
     // Without a password, a DNS-rebound hostname would make an attacker's page same-origin (a
     // proxy may sign a visitor in without being asked to). With `--allowed-hosts` the host layer
-    // has already refused every name that isn't listed.
+    // has already refused every name that isn't listed. The gate holds a proxy's name to this on
+    // every request; the check is repeated here so that the guard stands on its own.
     if !asker.caller.by_password()
         && s.config.allowed_hosts.is_none()
         && !host_is_literal(headers, uri)

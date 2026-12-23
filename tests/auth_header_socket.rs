@@ -197,13 +197,10 @@ async fn writes_over_the_socket_keep_the_header_off_the_raw_door() {
     assert_error(res, StatusCode::UNAUTHORIZED, "unauthorized", "raw PUT").await;
     // A socket is not a browser, but the host check is the same for every header identity.
     let req = s.over_socket(Method::POST, "/__serv/api/fs/mkdir");
-    let res = send(
-        mkdir(req, "n")
-            .header(HOST, "files.example")
-            .header(HEADER, "bob"),
-    )
-    .await;
-    assert_error(res, StatusCode::FORBIDDEN, "write_disabled", "a hostname").await;
+    for req in [mkdir(req, "n"), s.get("/private/s.txt")] {
+        let res = send(req.header(HOST, "files.example").header(HEADER, "bob")).await;
+        assert_error(res, StatusCode::FORBIDDEN, "host_not_allowed", "a hostname").await;
+    }
     assert_eq!(snapshot(s.root.path()), before);
 
     let req = s.over_socket(Method::POST, "/__serv/api/fs/mkdir");

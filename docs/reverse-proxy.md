@@ -7,7 +7,7 @@ Clients reaching serv from the same proxy address share its [failed sign-in limi
 With `--allowed-hosts`, configure the proxy to pass the original `Host` header and list the
 public hostnames in serv. For example, use `--allowed-hosts files.example.com` with nginx's
 `proxy_set_header Host $http_host;`. The Caddy example below preserves the original Host. The listed
-names also take [writes that aren't signed in](#writes-without-a-serv-login), and writes by a name
+names also take [writes that aren't signed in](#writes-without-a-serv-login), and names
 [from the proxy](#let-the-proxy-sign-people-in).
 
 ## Serving under a subpath
@@ -101,10 +101,11 @@ Before you rely on it:
 
 - **The proxy must set or remove the header on every request**, replacing any copy the client sent. That includes paths it lets through without signing anyone in. If a client's copy gets through, that client can be anyone.
 - **Make the proxy the only way in.** `--trusted-proxy 127.0.0.1` believes every process on the machine. Name the address the proxy connects from: `127.0.0.1` and `::1` are different entries, and `localhost` in the proxy's configuration can mean either.
-- **Pass the original `Host` header on, and list it in `--allowed-hosts`.** Writes by a proxy's name are refused on a hostname that isn't listed, and the list is what refuses a DNS-rebound name.
+- **Pass the original `Host` header on, and list it in `--allowed-hosts`.** serv refuses the header under a hostname that isn't listed, for reads too, so that a DNS-rebound page can't send it ([why](auth.md#the-hostname)). A proxy that sends serv its own address as `Host` takes that protection away.
 - **Some things still need a serv password:** `curl -T`, other `PUT` and `PATCH` uploads to a file's own path, and WebDAV writes. Once any user has a password, WebDAV reads need one too.
 - **You can mix both kinds of user.** One with a password can also sign in with it, if the proxy passes `Authorization` through. serv checks that header first, so a password it doesn't know is a 401, whatever the other header says.
 - **A 403 `auth_header_refused` on every request** usually means the proxy's address isn't listed. serv logs the first address it refused.
+- **A 403 `host_not_allowed`** means the hostname in the browser isn't in `--allowed-hosts`.
 - **Other websites can't read what the proxy signs in to**, even with [`--cors`](auth.md#other-websites).
 
 ### nginx with `auth_basic`
@@ -146,7 +147,7 @@ files.example.com {
 
 ### Other proxies
 
-Set `--auth-header` to the header your proxy sends:
+Set `--auth-header` to the header your proxy sends, and list the hostname people visit in `--allowed-hosts`, as in the command above:
 
 | Proxy | Header | Notes |
 | ----- | ------ | ----- |
@@ -154,7 +155,7 @@ Set `--auth-header` to the header your proxy sends:
 | [Traefik `forwardAuth`](https://doc.traefik.io/traefik/reference/routing-configuration/http/middlewares/forwardauth/) | The gateway's, such as `Remote-User` | List it in `authResponseHeaders`, which also removes the client's copy |
 | [oauth2-proxy](https://oauth2-proxy.github.io/oauth2-proxy/configuration/overview/), proxying to serv | `X-Forwarded-User` | With many providers this is an opaque ID. `--prefer-email-to-user` sends the email address instead |
 | [oauth2-proxy](https://oauth2-proxy.github.io/oauth2-proxy/configuration/overview/), answering another proxy's auth requests | `X-Auth-Request-User`, with `--set-xauthrequest` | The proxy in front has to copy it onto the request, replacing the client's |
-| [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve) | `Tailscale-User-Login` | Declare each login name, such as `alice@example.com`. Serve removes the client's copy. Tagged devices get no header. Point it at a port (`tailscale serve 8080`) and trust `127.0.0.1` |
+| [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve) | `Tailscale-User-Login` | Declare each login name, such as `alice@example.com`. Serve removes the client's copy. Tagged devices get no header. Point it at a port (`tailscale serve 8080`), trust `127.0.0.1`, and list the machine's full name, such as `files.tail1234.ts.net`, in `--allowed-hosts` |
 
 ## Writes without a serv login
 

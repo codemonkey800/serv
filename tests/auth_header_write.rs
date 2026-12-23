@@ -294,28 +294,21 @@ async fn the_api_takes_a_header_identity_with_its_guards() {
 }
 
 #[tokio::test]
-async fn a_header_identity_passes_the_host_check_like_an_anonymous_write() {
+async fn a_header_identity_on_an_unlisted_hostname_neither_writes_nor_reads() {
     let s = server(MIXED, |_| {}).await;
-    let on_a_name = |name: &str| {
-        mkdir(&s, name)
-            .header(HOST, "files.example")
-            .header("x-serv-write", "1")
-    };
+    let on_a_name = |req: RequestBuilder| req.header(HOST, "files.example");
     let before = snapshot(s.root_path());
-    let res = send(on_a_name("by-header").header(HEADER, "bob")).await;
-    let message = assert_error(res, StatusCode::FORBIDDEN, "write_disabled", "a hostname").await;
-    assert!(message.contains("proxy header"), "{message}");
+    let write = mkdir(&s, "by-header").header("x-serv-write", "1");
+    let read = request(&s, "GET", "/a.txt");
+    for (req, what) in [(write, "a write"), (read, "a read")] {
+        let res = send(on_a_name(req).header(HEADER, "bob")).await;
+        assert_error(res, StatusCode::FORBIDDEN, "host_not_allowed", what).await;
+    }
     assert_eq!(snapshot(s.root_path()), before);
 
-    // Only writes are held to it.
-    let res = send(
-        request(&s, "GET", "/a.txt")
-            .header(HOST, "files.example")
-            .header(HEADER, "bob"),
-    )
-    .await;
-    assert_eq!(res.status(), StatusCode::OK);
-    let res = send(on_a_name("by-password").basic_auth(ALICE.0, Some(ALICE.1))).await;
+    // A password is bound to the hostname by the browser.
+    let write = mkdir(&s, "by-password").header("x-serv-write", "1");
+    let res = send(on_a_name(write).basic_auth(ALICE.0, Some(ALICE.1))).await;
     assert_eq!(res.status(), StatusCode::OK);
     assert!(s.path("by-password").is_dir());
 }
@@ -418,6 +411,28 @@ async fn the_header_goes_on_to_the_upstream() {
     assert_error(res, StatusCode::FORBIDDEN, "auth_header_refused", "carol").await;
     assert_eq!(up.hits.load(Ordering::SeqCst), 3);
     assert_eq!(snapshot(s.root_path()), before);
+}
+
+#[tokio::test]
+async fn a_header_on_an_unlisted_hostname_never_reaches_the_upstream() {
+    let up = upstream().await;
+    let s = server(MIXED, |c| c.proxy = Some(up.url.clone())).await;
+    for method in ["GET", "POST", "PUT"] {
+        for name in ["bob", "carol"] {
+            let req = request(&s, method, "/missing")
+                .header(HOST, "evil.example")
+                .header(HEADER, name);
+            let what = format!("{method} {name}");
+            assert_error(
+                send(req).await,
+                StatusCode::FORBIDDEN,
+                "host_not_allowed",
+                &what,
+            )
+            .await;
+        }
+    }
+    assert_eq!(up.hits.load(Ordering::SeqCst), 0);
 }
 
 /// A `-P` upstream that lets every site read its answers, with the visitor's cookies.

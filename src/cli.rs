@@ -93,8 +93,8 @@ pub struct Cli {
     pub cors: Option<String>,
 
     /// Restrict request hosts to IPs, localhost names and these comma-separated hostnames.
-    /// A leading "*." allows subdomains of a name. Writes that aren't signed in also work on the
-    /// listed names.
+    /// A leading "*." allows subdomains of a name. Writes that aren't signed in, and names from
+    /// --auth-header, also work on the listed names.
     #[arg(
         long,
         value_name = "HOST",
@@ -198,6 +198,9 @@ pub struct Cli {
     /// Only a declared user can be named: add one without a password as `--auth NAME` or a
     /// `[[user]]` entry with no password. The name works in the browser and the API, not for
     /// `curl -T` or WebDAV writes, which need a password.
+    ///
+    /// The header is taken only under an IP address, localhost or a name in --allowed-hosts, so
+    /// list your public hostname there. A response to a name from it carries no CORS headers.
     #[arg(long, value_name = "NAME", env = "SERV_AUTH_HEADER")]
     pub auth_header: Option<String>,
 

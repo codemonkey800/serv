@@ -107,12 +107,17 @@ header. The gate checks in this order:
    403 `auth_header_refused`, whatever else the request carries, `Authorization` included.
 2. `Authorization` present: as under **Basic auth** above. A valid login is that user, signed in by
    password, and a wrong one is 401. The header from a trusted proxy isn't read.
-3. No `Authorization`, and the header is sent more than once, isn't UTF-8, or isn't exactly
+3. No `Authorization`, the header has a value, `--allowed-hosts` isn't set, and the host is
+   neither an IPv4 or bracketed IPv6 literal, `localhost` nor a `*.localhost` name: 403
+   `host_not_allowed`, whatever the value. A DNS-rebound page can send the header itself. With
+   [`--allowed-hosts`](configuration.md#allowed-hosts), an unlisted name has already had this
+   answer, and a listed one passes.
+4. No `Authorization`, and the header is sent more than once, isn't UTF-8, or isn't exactly
    the name of a declared user (case-sensitive, never split or decoded): 403
    `auth_header_refused`, never anonymous.
-4. No `Authorization`, and the header holds a declared user's name: that user, signed in by
+5. No `Authorization`, and the header holds a declared user's name: that user, signed in by
    the header.
-5. No header, or an empty one: as under **No `Authorization`** above.
+6. No header, or an empty one: as under **No `Authorization`** above.
 
 A response to a user named by the header carries no `Access-Control-*` header, whatever its
 status, preflights included: neither `--cors`'s nor a `-P` upstream's. A proxy that knows people
@@ -177,6 +182,7 @@ when `can` holds any write operation. A folder outside the served folder, reache
 | `bad_request`     | 400    | malformed path or parameter (405 for a method, 416 for an unsatisfiable `Range`) |
 | `unauthorized`    | 401    | basic auth missing or wrong, an anonymous caller lacks a permission and a user is defined, or a caller named only by the proxy header is at a door that needs a password |
 | `auth_header_refused` | 403 | the [proxy header](#proxy-header) came from a peer that isn't a trusted proxy, was sent more than once, isn't UTF-8, or names no declared user |
+| `host_not_allowed` | 403   | the request's host isn't allowed by `--allowed-hosts`, or the [proxy header](#proxy-header) came under a hostname that isn't listed there |
 | `forbidden`       | 403    | the path is outside what serv may serve, the operation isn't allowed (`--allow-*`), the operation isn't allowed in that folder, the folder is pinned, or a rule refuses a caller who can't sign in or is signed in (`read is not allowed at <path>`) |
 | `not_found`       | 404    | nothing there after the applicable path permission checks |
 | `conflict`        | 409, 412 | the target exists, or a folder isn't empty (409); a folder swapped for a symlink or replaced by something that isn't a folder while a write was running on Unix (`the folder changed during the request`, 409); recursive folder deletion on Windows and other non-Unix platforms, including WebDAV `DELETE` on a folder and `COPY` over a folder (`recursive folder deletion is unavailable on this platform`, 409); an edit's target is a symlink, over 1 MiB, not UTF-8 or has a precompressed copy (409); a resumable upload's `Upload-Offset` isn't what the server holds (409, with the real offset in an `Upload-Offset` header); an upload's or an edit's `If-Match`, `If-None-Match` or `If-Unmodified-Since` doesn't hold (412 with `read` in the target folder, otherwise 409) |
@@ -436,9 +442,10 @@ The `/__serv/api/fs/*` routes check these guards in order. Each failure is 403
    or a `*.localhost` name, compared case-insensitively with the port and a trailing dot
    dropped. It comes from `Host`, else the URI authority; none at all fails. This blocks DNS
    rebinding, where an attacker's hostname resolves to serv and so looks same-origin. It covers every
-   anonymous write, with or without users defined, and every write by a caller named by the
-   [proxy header](#proxy-header). A password sign-in is safe, because browsers bind basic credentials
-   to the hostname, but a proxy may sign a visitor in whatever hostname reached it. With [`--allowed-hosts`](configuration.md#allowed-hosts) set, this
+   anonymous write, with or without users defined. A caller named by the
+   [proxy header](#proxy-header) is held to the same rule on every request, reads included, before
+   any route runs. A password sign-in is safe, because browsers bind basic credentials
+   to the hostname. With [`--allowed-hosts`](configuration.md#allowed-hosts) set, this
    guard is skipped: a request whose host isn't an IP literal, a localhost name or a listed name was
    already answered 403 `host_not_allowed`. So a listed hostname passes, the subdomains of a wildcard
    entry included.

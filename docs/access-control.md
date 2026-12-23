@@ -128,11 +128,12 @@ With `--auth-header NAME` and `--trusted-proxy`, a reverse proxy that already si
 - **`Authorization` wins over the header.** It is checked as if there were no header: a valid one is that user, signed in by password, and an invalid one is a 401, never the header's name. A credential serv verified itself beats a claim passed along, and one that fails never falls back to anything. A proxy that does its own basic auth forwards the client's `Authorization` unless told not to, and serv checks it against its own users. Clear it at the proxy, or keep it on purpose where the serv password is the same and `curl -T` or WebDAV writes go through the proxy.
 - **Only declared users can be named**, with or without a password. serv never creates a user from the header, so a rule that names an unknown user still stops serv. The first name it doesn't know is logged, once. A user without a password is a `[[user]]` with no `password`, or a bare `USER` in `--auth`, `SERV_AUTH`, the `auth` key or an auth file line. All need `--auth-header`, so without it a missing `:` is still caught as a mistake. `USER:` is a user with an empty password, not a user without one.
 - **A header identity is ambient, like a cookie.** A browser sends the proxy's sign-in along with requests that other sites start. So the name reads, and writes through `/__serv/api/fs/*` with every [write guard](#write-guards), but never opens the raw `PUT` door or the WebDAV write verbs.
+- **The hostname has to be one DNS can't rebind.** A page that points its own name at serv is same-origin, so its script can set the header itself, from a browser on a trusted address. So without `--allowed-hosts`, a header with a value and no `Authorization` is taken only under an IP address, `localhost` or `*.localhost`, and anything else is a 403 `host_not_allowed`, for reads and writes alike. It is checked before the name, so such a page can't find out who is declared. A proxy that replaces `Host` with serv's address hides the visitor's hostname from this check, so it has to pass the original on.
 - **No CORS for a header identity.** A proxy that knows people by their connection, like Tailscale Serve, adds the header to any site's `fetch`, and `--cors` would let that site read the answer. So no response to a header identity carries an `Access-Control-*` header, preflights included. A `-P` upstream's are removed too, with or without `--cors`, because serv can't tell whether the upstream allowed for a sign-in that any site's request picks up. A header from `--header` is the admin's own and still sent.
 - **The throttle isn't involved.** There is no secret to guess, so a header sign-in isn't counted and doesn't clear the failure count, and it keeps working while the proxy's address is locked out. A refused header isn't counted either: one user the proxy knows and serv doesn't would lock out everyone behind that proxy.
 - **The header stays on the request**, so a `-P` upstream gets it as the trusted proxy sent it. Unlike `Authorization` it is no secret.
 
-The header's value, from a trusted proxy and with no `Authorization`:
+The header's value, from a trusted proxy, with no `Authorization` and under a hostname the header is taken on:
 
 | Value | Result | Why |
 | --- | --- | --- |
@@ -156,31 +157,33 @@ The gate is checked from the top. "Header" is the `--auth-header` header, and "t
 | 4 | `Authorization` present and client locked out | 429 with `Retry-After`. |
 | 5 | `Authorization` valid | That user, signed in by password. A header from a trusted peer is not read. |
 | 6 | `Authorization` present and not valid | 401. Never anonymous, never the header's name. Counted. |
-| 7 | No `Authorization`, trusted peer, header sent more than once or not UTF-8 | 403 `auth_header_refused`. |
-| 8 | No `Authorization`, trusted peer, header names a declared user | That user, signed in by header. The throttle is not touched. |
-| 9 | No `Authorization`, trusted peer, header names anyone else | 403 `auth_header_refused`. Never anonymous. |
-| 10 | No `Authorization`, no header (or an empty one from a trusted peer), no rule grants `anyone` anything | 401. |
-| 11 | No `Authorization`, no header (or an empty one from a trusted peer), some rule grants `anyone` something | Anonymous. Each route checks its own path. |
+| 7 | No `Authorization`, trusted peer, header with any value, `--allowed-hosts` off and a host that is neither an IP address nor `localhost` | 403 `host_not_allowed`, whatever the value. |
+| 8 | No `Authorization`, trusted peer, header sent more than once or not UTF-8 | 403 `auth_header_refused`. |
+| 9 | No `Authorization`, trusted peer, header names a declared user | That user, signed in by header. The throttle is not touched. |
+| 10 | No `Authorization`, trusted peer, header names anyone else | 403 `auth_header_refused`. Never anonymous. |
+| 11 | No `Authorization`, no header (or an empty one from a trusted peer), no rule grants `anyone` anything | 401. |
+| 12 | No `Authorization`, no header (or an empty one from a trusted peer), some rule grants `anyone` something | Anonymous. Each route checks its own path. |
 
-Every combination of peer, header and `Authorization`, for requests that reach rows 3 to 11:
+Every combination of peer, header and `Authorization`, for requests that reach rows 3 to 12:
 
 | Peer | Header | `Authorization` | Outcome | Row |
 | --- | --- | --- | --- | --- |
-| any | off (`--auth-header` unset) | any | As if it weren't sent: the header is an ordinary header. | 4-6, 10, 11 |
+| any | off (`--auth-header` unset) | any | As if it weren't sent: the header is an ordinary header. | 4-6, 11, 12 |
 | untrusted | present, any value | absent, valid, invalid or locked out | 403 | 3 |
-| untrusted | absent | absent | anonymous or 401 | 10, 11 |
+| untrusted | absent | absent | anonymous or 401 | 11, 12 |
 | untrusted | absent | valid | password user | 5 |
 | untrusted | absent | invalid | 401, counted | 6 |
 | untrusted | absent | locked out | 429 | 4 |
-| trusted | absent or empty | absent | anonymous or 401 | 10, 11 |
+| trusted | absent or empty | absent | anonymous or 401 | 11, 12 |
 | trusted | absent or empty | valid | password user | 5 |
 | trusted | absent or empty | invalid | 401, counted | 6 |
 | trusted | absent or empty | locked out | 429 | 4 |
-| trusted | declared name | absent | header user | 8 |
+| trusted | declared name | absent | header user | 9 |
 | trusted | declared name | valid (same or another name) | password user of the `Authorization` | 5 |
 | trusted | declared name | invalid | 401, counted | 6 |
 | trusted | declared name | locked out | 429 | 4 |
-| trusted | undeclared, repeated or not UTF-8 | absent | 403 | 7, 9 |
+| trusted | any value, host not taken | absent | 403 `host_not_allowed` | 7 |
+| trusted | undeclared, repeated or not UTF-8 | absent | 403 | 8, 10 |
 | trusted | undeclared, repeated or not UTF-8 | valid | password user | 5 |
 | trusted | undeclared, repeated or not UTF-8 | invalid | 401, counted | 6 |
 | trusted | undeclared, repeated or not UTF-8 | locked out | 429 | 4 |
@@ -226,8 +229,10 @@ flowchart TD
   credCheck -->|"valid"| userNode["Caller is that user,<br/>by password"]
   credCheck -->|"invalid"| deny401["401 unauthorized"]
   namedCheck -->|"no"| anonNode["Caller is anonymous"]
-  namedCheck -->|"one declared name"| proxiedNode["Caller is that user,<br/>by header"]
-  namedCheck -->|"anything else"| deny403
+  namedCheck -->|"yes"| hostCheck{"IP address, localhost,<br/>or --allowed-hosts on?"}
+  hostCheck -->|"no"| denyHost["403 host_not_allowed"]
+  hostCheck -->|"one declared name"| proxiedNode["Caller is that user,<br/>by header"]
+  hostCheck -->|"anything else"| deny403
   proxiedNode --> routeNode["Route works out<br/>the operation and path"]
   anonNode --> gateCheck{"Does any rule grant<br/>anyone anything?"}
   gateCheck -->|"no"| deny401
@@ -339,9 +344,9 @@ Rules decide who may do what through serv. They don't make a file safe to open.
 | Another site makes a visitor's browser write | Yes | Write guards 2 to 4, as today, for the API. A `PUT` on a file's own path has no header to check, so it needs a password sign-in, refuses a foreign `Origin` or a `Sec-Fetch-Site` that isn't `same-origin` or `none`, and never gets an approved CORS preflight. |
 | A client sends the proxy's header itself | Yes | The header counts only from a peer in `--trusted-proxy`. From anyone else the request is a 403. |
 | Another site makes a browser write with a proxy's sign-in | Yes | The API keeps write guards 2 to 4, and the doors with no `X-Serv-Write` refuse a header identity. |
-| Another site reads with a proxy's sign-in | Yes | No response to a header identity carries an `Access-Control-*` header. |
 | Anyone who can connect from a trusted address | No | To serv they are the proxy. `127.0.0.1` trusts every process on the machine, and `unix` every process that can open the socket. |
-| DNS rebinding of reads through a proxy that signs people in by network address | No | serv checks the hostname of a header identity on writes only. Use `--allowed-hosts`, which refuses every unlisted name on every request. |
+| A DNS-rebound page sends the proxy's header itself | Yes | The header is taken only under an IP address, `localhost` or, with `--allowed-hosts`, a listed name. A proxy has to pass the original `Host` on. |
+| Another site reads with a proxy's sign-in | Yes | No response to a header identity carries an `Access-Control-*` header. |
 | Hard links | No | See [Paths and symlinks](#paths-and-symlinks). |
 | Files outside the root with `--follow-external-symlinks` | No | Only the link's path is checked. |
 | Uploaded active content | Yes, where a limited caller can upload | `Content-Security-Policy: sandbox` on raw files there. See below. |
@@ -544,13 +549,14 @@ On Unix, serv also warns, once on stderr and even with `--silent`, when group or
 | `forbidden` | 403 | Unchanged code. Now also sent when a rule refuses a signed-in caller. |
 | `write_disabled` | 403 | Narrowed: no rule grants any write operation to anyone, or a write guard failed. |
 | `auth_header_refused` | 403 | New. The proxy's header came from an untrusted peer, was sent more than once, isn't UTF-8, or names no declared user. |
+| `host_not_allowed` | 403 | Unchanged code. Now also sent when the proxy's header comes under a hostname that DNS could rebind and `--allowed-hosts` doesn't list. |
 
 ### Write guards
 
 The four guards in [`api.md`](api.md) stay, in the same order, with two changes.
 
 - **Guard 1** was "`--write` is on". It becomes "some rule grants a write operation", followed by the permission check for this caller and path.
-- **Guard 4**, the DNS rebinding check, applied "without `--username`". It now applies to every request that isn't signed in by password, so an anonymous write needs an IP address or `localhost` in the URL, and so does a write by a header identity, since a proxy may sign a visitor in whatever hostname reached it. A password sign-in is safe, because browsers bind basic credentials to the hostname. Since [#128](https://github.com/codemonkey800/serv/issues/128), a hostname listed in `--allowed-hosts` passes too.
+- **Guard 4**, the DNS rebinding check, applied "without `--username`". It now applies to every request that isn't signed in by password, so an anonymous write needs an IP address or `localhost` in the URL. A header identity is held to the same rule by [the gate](#the-gate), on reads too. A password sign-in is safe, because browsers bind basic credentials to the hostname. Since [#128](https://github.com/codemonkey800/serv/issues/128), a hostname listed in `--allowed-hosts` passes too.
 
 The raw `PUT` door ([#22](https://github.com/codemonkey800/serv/issues/22)) runs the same guards, with the header check swapped for two others:
 
@@ -630,7 +636,7 @@ Each has a recommendation, and every one is now decided. The design above follow
 | 16 | Ignore or refuse the header from an untrusted peer? | Decided, and built in #134. Refuse, with a 403. | Ignoring fails quietly: a wrong `--trusted-proxy` would turn every user anonymous, and a spoofer would keep the anonymous view. Neither choice can grant an identity. |
 | 17 | Which wins, the header or `Authorization`? | Decided, and built in #134. `Authorization`. | A sent password would otherwise mean nothing, and it is the one way to use `curl -T` or WebDAV writes through a proxy that always sets the header. The cost is that a proxy with its own basic auth has to clear the header. |
 | 18 | What is a trusted proxy on a Unix socket? | Decided, and built in #134. The word `unix` in `--trusted-proxy`. | One rule covers every listener: the header needs a named, trusted peer. |
-| 19 | Should `--auth-header` require `--allowed-hosts`? | Decided, and built in #134. No. | Header writes already get the host check, and the usual proxy sign-ins (a cookie, basic auth, a client certificate) are tied to the hostname by the browser. A proxy that signs people in by network address is the exception, so use `--allowed-hosts` there. |
+| 19 | Should `--auth-header` require `--allowed-hosts`? | Decided, and built in #134. No, but without it the header is refused under any hostname that isn't an IP address or `localhost`, on reads too. | A server reached by address needs no list. A hostname that isn't listed could be an attacker's, rebound to serv, whose page sends the header itself. The usual proxy sign-ins (a cookie, basic auth, a client certificate) are tied to the hostname by the browser. A proxy that signs people in by network address isn't, so it has to pass the original `Host` on for the rule to judge. |
 
 ## Prior art
 

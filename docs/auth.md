@@ -78,8 +78,11 @@ An empty `SERV_USERNAME`, `SERV_PASSWORD`, `SERV_AUTH` or `SERV_AUTH_FILE` stops
 If a proxy in front of serv already signs people in, it can name the caller in a request header. The [permissions](#permissions) and the [request log](logging.md) then apply to that name, with no second password in serv.
 
 ```sh
-serv -a 127.0.0.1 --auth-header X-Forwarded-User --trusted-proxy 127.0.0.1 --auth alice --auth bob ~/share
+serv -a 127.0.0.1 --auth-header X-Forwarded-User --trusted-proxy 127.0.0.1 \
+  --allowed-hosts files.example.com --auth alice --auth bob ~/share
 ```
+
+Put the hostname people visit in place of `files.example.com`, and have the proxy pass the `Host` header on: see [the hostname](#the-hostname).
 
 It is off until you set both of these:
 
@@ -100,10 +103,20 @@ The proxy adds the header without the client asking, as a browser does with a co
 | | With the header alone |
 | --- | --- |
 | Browse, search and download, in the browser or the [API](api.md) | Yes, by the rules for that name |
-| Upload, edit, rename and delete, in the browser or the API | Yes, by the rules. The [safety checks](write-mode.md#safety-checks) apply, and the URL needs an IP address, `localhost` or a hostname listed in [`--allowed-hosts`](configuration.md#allowed-hosts) |
+| Upload, edit, rename and delete, in the browser or the API | Yes, by the rules. The [safety checks](write-mode.md#safety-checks) apply |
 | `curl -T` and other `PUT` or `PATCH` uploads to a file's own path | No. They need a password: 401, or 405 when no user has one |
 | [WebDAV](webdav.md) reads | Only when no user has a password. Otherwise `/dav/` asks for one |
 | WebDAV writes and locks | No. They need a password |
+
+### The hostname
+
+serv takes the header only when the request's host is an IP address, `localhost`, a `*.localhost` name, or, with [`--allowed-hosts`](configuration.md#allowed-hosts), a listed name. Under any other name, a request with the header and no password gets a 403 `host_not_allowed`, a read as much as a write, whether or not the name is declared.
+
+Without this rule, a web page could point its own DNS name at serv's address (DNS rebinding). Its requests would then be same-origin, so its script could send the header itself, naming anyone, and be believed: the browser runs on a trusted address, or reaches serv through a proxy that knows people by their connection.
+
+- **List your public hostname** in `--allowed-hosts` when the proxy passes it on. Caddy does by default, and nginx does with `proxy_set_header Host $http_host;`.
+- **Pass it on.** A proxy that replaces `Host` with serv's address hides from serv which name the browser used, so this rule can't protect you there.
+- **Passwords don't need it.** A password sign-in, and a request without the header, work on any hostname unless `--allowed-hosts` is set, which refuses unlisted names to everyone.
 
 ### Other websites
 
@@ -122,6 +135,8 @@ These get a 403 with the error code `auth_header_refused`, and never the anonymo
 - **Not a declared user**, or not valid UTF-8, with no `Authorization`.
 
 An empty header from a trusted proxy is the same as none: the visitor gets what `anyone` may do, or a 401.
+
+Under a hostname that [serv doesn't take the header on](#the-hostname), the last two get `host_not_allowed` instead.
 
 serv warns the first time it refuses an untrusted address, naming the address, and the first time a proxy names an unknown user, naming the name. Later ones aren't logged.
 
@@ -216,6 +231,7 @@ With [`--auth-header`](#sign-in-through-a-reverse-proxy), a user can do without 
 ```toml
 auth-header = "X-Forwarded-User"
 trusted-proxy = "127.0.0.1"
+allowed-hosts = ["files.example.com"]   # the hostname people visit
 
 [[user]]
 name = "alice"
@@ -272,7 +288,7 @@ A [proxy's header](#sign-in-through-a-reverse-proxy) is only text, so it is as s
 - **Make the proxy the only way in.** Whoever connects from a trusted address is believed. `127.0.0.1` trusts every process on the machine.
 - **List an address rather than a network** where you can.
 - **With `unix`, the socket file's permissions are the only protection.** Any process that can open the socket can sign in as any declared user.
-- **List your public hostname in [`--allowed-hosts`](configuration.md#allowed-hosts).** Writes by a proxy's name need it, and it makes serv refuse reads under every other hostname too, which stops DNS rebinding.
+- **List your public hostname in [`--allowed-hosts`](configuration.md#allowed-hosts).** serv refuses the header under a hostname that isn't listed, which [stops DNS rebinding](#the-hostname).
 
 ## Upgrading
 

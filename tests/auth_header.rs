@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use reqwest::header::{
     ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_REQUEST_METHOD,
-    CACHE_CONTROL, LOCATION, ORIGIN, RETRY_AFTER, WWW_AUTHENTICATE,
+    CACHE_CONTROL, HOST, LOCATION, ORIGIN, RETRY_AFTER, WWW_AUTHENTICATE,
 };
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
 use serde_json::{Value, json};
@@ -357,6 +357,60 @@ const PRIVATE: [&str; 5] = [
     "/__serv/api/list?path=/private",
     "/__serv/api/info",
 ];
+
+#[tokio::test]
+async fn the_header_is_refused_on_a_hostname_that_isnt_listed() {
+    // What a page on `evil.example` can send once its name points at serv: it is same-origin,
+    // so it sets the header itself, from the trusted address.
+    let s = trusted().await;
+    let host = "evil.example:8080";
+    for path in PRIVATE {
+        let res = send(named(&s, path, "bob").header(HOST, host)).await;
+        assert!(!res.headers().contains_key(WWW_AUTHENTICATE), "{path}");
+        assert_error(res, StatusCode::FORBIDDEN, "host_not_allowed", path).await;
+    }
+    // The same answer for a name nobody declared, so the page can't find out who is.
+    for name in ["carol", "anyone"] {
+        let res = send(named(&s, "/a.txt", name).header(HOST, host)).await;
+        assert_error(res, StatusCode::FORBIDDEN, "host_not_allowed", name).await;
+    }
+    let res = send(named(&s, "/a.txt", "bob").header(HOST, host)).await;
+    assert!(
+        body(res).await["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("--allowed-hosts"))
+    );
+
+    // With nothing claimed, or a password, the hostname plays no part.
+    for req in [get(&s, "/a.txt"), named(&s, "/a.txt", "")] {
+        assert_eq!(send(req.header(HOST, host)).await.status(), StatusCode::OK);
+    }
+    let req = named(&s, "/private/s.txt", "bob").basic_auth(ALICE.0, Some(ALICE.1));
+    assert_eq!(send(req.header(HOST, host)).await.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_header_is_taken_on_a_host_that_dns_cant_rebind() {
+    let listed = server("127.0.0.1", |c| {
+        c.allowed_hosts = Some(vec!["files.example".into()]);
+    })
+    .await;
+    let unlisted = trusted().await;
+    for s in [&unlisted, &listed] {
+        for host in ["127.0.0.1", "[::1]:8080", "localhost:8080"] {
+            for path in PRIVATE {
+                let res = send(named(s, path, "bob").header(HOST, host)).await;
+                assert_eq!(res.status(), StatusCode::OK, "{host} {path}");
+            }
+        }
+    }
+    for path in PRIVATE {
+        let res = send(named(&listed, path, "bob").header(HOST, "files.example")).await;
+        assert_eq!(res.status(), StatusCode::OK, "{path}");
+        let res = send(named(&listed, path, "bob").header(HOST, "evil.example")).await;
+        assert_error(res, StatusCode::FORBIDDEN, "host_not_allowed", path).await;
+    }
+}
 
 fn assert_no_cors(res: &Response, what: &str) {
     for name in res.headers().keys() {

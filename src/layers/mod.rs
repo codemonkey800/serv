@@ -31,8 +31,10 @@
 //! declared user, and any other value is a 403, never anonymous. The header is left on the
 //! request: it is no secret, and a `-P` upstream is one more hop of the same chain.
 //!
-//! A response to a caller it named carries no `Access-Control-*` header, whether `--cors` or a
-//! `-P` upstream set one, because such a proxy may add its header to another site's request.
+//! The header is only taken on a host that DNS can't rebind: an IP address or `localhost`, or
+//! any name `--allowed-hosts` lets in. And a response to a caller it named carries no
+//! `Access-Control-*` header, whether `--cors` or a `-P` upstream set one, because such a proxy
+//! may add its header to another site's request.
 //!
 //! A request with no login passes as anonymous only when some access rule grants `anyone`
 //! something, and each route then checks its own path; otherwise it is a 401. A 401 carries the
@@ -176,6 +178,7 @@ pub fn apply(router: Router, s: &AppState) -> Router {
         s.users.clone(),
         s.access.open_to_anyone(),
         s.auth_header.clone(),
+        config.allowed_hosts.is_some(),
     ));
     let webdav = config.webdav;
     router = router.layer(middleware::from_fn(move |mut req: Request, next: Next| {
@@ -456,6 +459,8 @@ struct Gate {
     throttle: Arc<Throttle>,
     open_to_anyone: bool,
     auth_header: Option<Arc<AuthHeader>>,
+    /// `--allowed-hosts` is on, so its layer has refused every name that isn't listed.
+    hosts_listed: bool,
     /// Set by the first untrusted refusal and the first unknown name. Each is logged once, so a
     /// client repeating the request can't fill the log.
     warned_untrusted: AtomicBool,
@@ -463,12 +468,18 @@ struct Gate {
 }
 
 impl Gate {
-    fn new(users: Arc<Users>, open_to_anyone: bool, auth_header: Option<Arc<AuthHeader>>) -> Gate {
+    fn new(
+        users: Arc<Users>,
+        open_to_anyone: bool,
+        auth_header: Option<Arc<AuthHeader>>,
+        hosts_listed: bool,
+    ) -> Gate {
         Gate {
             users,
             throttle: Arc::new(Throttle::new()),
             open_to_anyone,
             auth_header,
+            hosts_listed,
             warned_untrusted: AtomicBool::new(false),
             warned_unknown: AtomicBool::new(false),
         }
@@ -485,6 +496,7 @@ impl Gate {
     /// | `Authorization` present and client locked out | 429 with `Retry-After`. |
     /// | `Authorization` valid | That user, signed in by password. A header from a trusted peer is not read. |
     /// | `Authorization` present and not valid | 401 with the challenge. Never anonymous, never the header's name. Counted. |
+    /// | No `Authorization`, trusted peer, header with any value, `--allowed-hosts` off and a host that is neither an IP address nor `localhost` | 403 `host_not_allowed`. |
     /// | No `Authorization`, trusted peer, header sent more than once or not UTF-8 | 403 `auth_header_refused`. |
     /// | No `Authorization`, trusted peer, header names a declared user | That user, signed in by header ([`Caller::Proxied`]). The throttle is not touched. |
     /// | No `Authorization`, trusted peer, header names anyone else | 403 `auth_header_refused`. Never anonymous. |
@@ -538,11 +550,22 @@ impl Gate {
         // A header sign-in, or its refusal, never reaches the throttle: there is no secret to
         // guess, and counting a proxy's unknown user would lock out everyone behind it.
         match named {
+            Named::Nobody if self.open_to_anyone => Ok(Caller::Anonymous),
+            Named::Nobody => Err(refused(&self.users, req)),
+            // A page whose own name was rebound to serv's address is same-origin, so its script
+            // can send the header itself, from the trusted address. Ahead of the name, so that
+            // such a page can't find out who is declared.
+            _ if !self.hosts_listed && !host_is_literal(req.headers(), req.uri()) => {
+                Err(crate::api::error(
+                    StatusCode::FORBIDDEN,
+                    "host_not_allowed",
+                    "the sign-in header is only taken on an IP address or localhost; list this \
+                     hostname with --allowed-hosts",
+                ))
+            }
             Named::User(name) => Ok(Caller::Proxied(name)),
             Named::Unknown(name) => Err(self.refuse_unknown(&name)),
             Named::Unreadable(why) => Err(header_refused(why)),
-            Named::Nobody if self.open_to_anyone => Ok(Caller::Anonymous),
-            Named::Nobody => Err(refused(&self.users, req)),
         }
     }
 
@@ -650,7 +673,12 @@ mod tests {
             let trusted: Vec<TrustedProxy> = trusted.iter().map(|t| t.parse().unwrap()).collect();
             Arc::new(AuthHeader::new("x-user", trusted).unwrap())
         });
-        Gate::new(Arc::new(Users::new(users).unwrap()), open, auth_header)
+        Gate::new(
+            Arc::new(Users::new(users).unwrap()),
+            open,
+            auth_header,
+            false,
+        )
     }
 
     fn gate(open: bool) -> Gate {
@@ -661,6 +689,7 @@ mod tests {
     fn request(from: From, values: &[&[u8]], authorization: Option<&str>) -> Request {
         let mut req = Request::builder()
             .uri("/a.txt")
+            .header(header::HOST, "127.0.0.1:8080")
             .body(Body::empty())
             .unwrap();
         match from {
@@ -845,6 +874,81 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_header_needs_a_host_that_dns_cannot_rebind() {
+        let hosts = [
+            (Some("127.0.0.1:8080"), true),
+            (Some("192.168.1.5"), true),
+            (Some("[::1]:8080"), true),
+            (Some("LocalHost.:8080"), true),
+            (Some("files.localhost"), true),
+            (Some("evil.example:8080"), false),
+            (Some("localhost.evil.example"), false),
+            (None, false),
+        ];
+        let values: [(&[&[u8]], Outcome); 4] = [
+            (&[b"bob"], proxied("bob")),
+            (&[b"carol"], header_refusal()),
+            (&[b"bob", b"bob"], header_refusal()),
+            (&[b"\xff"], header_refusal()),
+        ];
+        let at = |host: Option<&str>, lines: &[&[u8]], authorization: Option<&str>| {
+            let mut req = request(PROXY, lines, authorization);
+            req.headers_mut().remove(header::HOST);
+            if let Some(host) = host {
+                let host = HeaderValue::from_str(host).unwrap();
+                req.headers_mut().insert(header::HOST, host);
+            }
+            req
+        };
+        for listed in [false, true] {
+            // The host layer is what holds a listed server to its names, so the gate takes any.
+            let mut gate = gate(true);
+            gate.hosts_listed = listed;
+            for (host, literal) in hosts {
+                for (lines, expected) in &values {
+                    let expected = if listed || literal {
+                        expected.clone()
+                    } else {
+                        refusal(StatusCode::FORBIDDEN, "host_not_allowed")
+                    };
+                    assert_eq!(
+                        pass(&gate, at(host, lines, None)).await,
+                        expected,
+                        "listed={listed} {host:?} {lines:?}"
+                    );
+                }
+                // Nothing claimed, or a password: the hostname plays no part.
+                for lines in [&[][..], &[&b""[..]]] {
+                    assert_eq!(
+                        pass(&gate, at(host, lines, None)).await,
+                        Outcome::Passed(Caller::Anonymous),
+                        "{host:?} {lines:?}"
+                    );
+                }
+                let req = at(host, &[b"bob"], Some(&basic("alice", "pw")));
+                assert_eq!(pass(&gate, req).await, passed_as_alice(), "{host:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_http2_authority_is_the_host() {
+        let gate = gate(false);
+        for (uri, expected) in [
+            ("http://127.0.0.1:8080/a.txt", proxied("bob")),
+            (
+                "http://evil.example/a.txt",
+                refusal(StatusCode::FORBIDDEN, "host_not_allowed"),
+            ),
+        ] {
+            let mut req = request(PROXY, &[b"bob"], None);
+            req.headers_mut().remove(header::HOST);
+            *req.uri_mut() = Uri::from_static(uri);
+            assert_eq!(pass(&gate, req).await, expected, "{uri}");
         }
     }
 
