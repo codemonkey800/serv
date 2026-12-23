@@ -1,0 +1,438 @@
+//! What a name from the proxy header may write. The header is ambient, like a cookie, so it goes
+//! through the API's write routes and their guards and never through a door that only a password
+//! opens: the raw `PUT` and `PATCH` and the WebDAV write verbs.
+//!
+//! The test client connects from `127.0.0.1`. Anyone may read `/`; `alice` and `bob` may do
+//! everything there.
+
+mod common;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use axum::Router;
+use axum::extract::{Request, State};
+use reqwest::header::{ALLOW, AUTHORIZATION, HOST, ORIGIN, WWW_AUTHENTICATE};
+use reqwest::{Method, RequestBuilder, Response, StatusCode};
+use serde_json::{Value, json};
+use serv::access::FileRule;
+use serv::config::Config;
+
+use common::{TestServer, snapshot};
+
+const HEADER: &str = "X-Forwarded-User";
+const ALICE: (&str, &str) = ("alice", "pw-a");
+/// `alice` has a password and `bob` has none.
+const MIXED: [&str; 2] = ["alice:pw-a", "bob"];
+/// Nobody has a password, so there is nothing to challenge for, `/dav` included.
+const NO_PASSWORDS: [&str; 2] = ["alice", "bob"];
+/// The read verbs, which are all that a read-only mount lists.
+const READ_VERBS: &str = "OPTIONS, GET, HEAD, PROPFIND";
+
+const LOCKINFO: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<D:lockinfo xmlns:D="DAV:">
+  <D:lockscope><D:exclusive/></D:lockscope>
+  <D:locktype><D:write/></D:locktype>
+</D:lockinfo>"#;
+
+const PROPPATCH: &str = r#"<?xml version="1.0"?>
+<D:propertyupdate xmlns:D="DAV:" xmlns:Z="urn:schemas-microsoft-com:">
+  <D:set><D:prop>
+    <Z:Win32LastModifiedTime>Thu, 01 Jan 2026 00:00:00 GMT</Z:Win32LastModifiedTime>
+  </D:prop></D:set>
+</D:propertyupdate>"#;
+
+/// Every WebDAV write verb, on a file that exists and, where the verb creates one, on a new name.
+const DAV_WRITES: [(&str, &str); 10] = [
+    ("PUT", "/dav/new.txt"),
+    ("PUT", "/dav/a.txt"),
+    ("MKCOL", "/dav/newdir"),
+    ("DELETE", "/dav/a.txt"),
+    ("MOVE", "/dav/a.txt"),
+    ("COPY", "/dav/a.txt"),
+    ("LOCK", "/dav/a.txt"),
+    ("LOCK", "/dav/new.txt"),
+    ("UNLOCK", "/dav/a.txt"),
+    ("PROPPATCH", "/dav/a.txt"),
+];
+
+async fn server(users: [&str; 2], f: impl FnOnce(&mut Config)) -> TestServer {
+    let s = common::spawn(|c| {
+        c.auth_header = Some(HEADER.into());
+        c.trusted_proxy = vec!["127.0.0.1".parse().unwrap()];
+        c.auth = users.iter().map(|u| u.to_string()).collect();
+        c.file_access = vec![FileRule::new(
+            "/",
+            &[("anyone", "read"), ("alice", "all"), ("bob", "all")],
+        )];
+        f(c);
+    })
+    .await;
+    s.write("a.txt", b"a");
+    s
+}
+
+/// Moves the trusted proxy somewhere else, so the test client is a stranger.
+fn untrusted(c: &mut Config) {
+    c.trusted_proxy = vec!["10.255.255.1".parse().unwrap()];
+}
+
+fn request(s: &TestServer, method: &str, path: &str) -> RequestBuilder {
+    let method = Method::from_bytes(method.as_bytes()).expect("a method");
+    s.client.request(method, s.at(path))
+}
+
+/// `request` with what the verb needs to be a whole WebDAV request.
+fn dav(s: &TestServer, method: &str, path: &str) -> RequestBuilder {
+    let req = request(s, method, path);
+    match method {
+        "PUT" => req.body("new"),
+        "PROPFIND" => req.header("depth", "1"),
+        "MOVE" | "COPY" => req.header("destination", s.at("/dav/moved.txt")),
+        "LOCK" => req.header("depth", "0").body(LOCKINFO),
+        "UNLOCK" => req.header("lock-token", "<opaquelocktoken:none>"),
+        "PROPPATCH" => req.body(PROPPATCH),
+        _ => req,
+    }
+}
+
+/// An API `mkdir` of `name` at the root, as the web UI sends it but for `X-Serv-Write`.
+fn mkdir(s: &TestServer, name: &str) -> RequestBuilder {
+    request(s, "POST", "/__serv/api/fs/mkdir").json(&json!({"path": "/", "name": name}))
+}
+
+async fn send(req: RequestBuilder) -> Response {
+    req.send().await.expect("send")
+}
+
+/// Checks that `res` is the JSON refusal `code` with `status`, and gives its message.
+async fn assert_error(res: Response, status: StatusCode, code: &str, what: &str) -> String {
+    assert_eq!(res.status(), status, "{what}");
+    let body: Value = res.json().await.expect("a JSON body");
+    assert_eq!(body["error"], code, "{what}");
+    body["message"].as_str().unwrap_or_default().to_owned()
+}
+
+#[tokio::test]
+async fn a_raw_put_is_refused_for_a_header_identity() {
+    let s = server(MIXED, |_| {}).await;
+    let before = snapshot(s.root_path());
+    // alice has a password, but the header's word for it is not her sending it.
+    for name in ["bob", "alice"] {
+        for path in ["/new.txt", "/a.txt"] {
+            let put = request(&s, "PUT", path)
+                .header(HEADER, name)
+                .header("x-serv-write", "1")
+                .body("new");
+            let what = format!("{name} {path}");
+            assert_error(
+                send(put).await,
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                &what,
+            )
+            .await;
+        }
+    }
+    assert_eq!(snapshot(s.root_path()), before);
+
+    let put = request(&s, "PUT", "/new.txt")
+        .basic_auth(ALICE.0, Some(ALICE.1))
+        .body("new");
+    assert_eq!(send(put).await.status(), StatusCode::CREATED);
+    assert_eq!(std::fs::read(s.path("new.txt")).unwrap(), b"new");
+}
+
+#[tokio::test]
+async fn the_raw_resumable_upload_is_refused_for_a_header_identity() {
+    let s = server(MIXED, |_| {}).await;
+    let patch = |offset: u32, body: &'static str| {
+        request(&s, "PATCH", "/big.bin")
+            .header("upload-offset", offset.to_string())
+            .header("upload-length", "10")
+            .body(body)
+    };
+    let head = |path: &str| request(&s, "HEAD", &format!("{path}?upload"));
+
+    // alice starts an upload by password, which leaves a partial that the same name shares.
+    let res = send(patch(0, "01234").basic_auth(ALICE.0, Some(ALICE.1))).await;
+    assert!(res.status().is_success(), "{}", res.status());
+    let res = send(head("/big.bin").basic_auth(ALICE.0, Some(ALICE.1))).await;
+    assert_eq!(res.headers()["upload-offset"], "5");
+
+    let before = snapshot(s.root_path());
+    for name in ["alice", "bob"] {
+        for req in [patch(5, "56789"), patch(0, "xxxxx")] {
+            let res = send(req.header(HEADER, name)).await;
+            assert_error(res, StatusCode::UNAUTHORIZED, "unauthorized", name).await;
+        }
+        for path in ["/big.bin", "/a.txt"] {
+            let res = send(head(path).header(HEADER, name)).await;
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{name} {path}");
+            assert!(
+                !res.headers().contains_key("upload-offset"),
+                "{name} {path}"
+            );
+        }
+    }
+    assert_eq!(snapshot(s.root_path()), before);
+    assert!(!s.path("big.bin").exists());
+}
+
+#[tokio::test]
+async fn webdav_is_read_only_for_a_header_identity() {
+    let s = server(NO_PASSWORDS, |c| c.webdav = true).await;
+    let res = send(dav(&s, "PROPFIND", "/dav/").header(HEADER, "bob")).await;
+    assert_eq!(res.status(), StatusCode::MULTI_STATUS);
+    // With no password anywhere there is nothing to challenge for.
+    let res = send(dav(&s, "PROPFIND", "/dav/")).await;
+    assert_eq!(res.status(), StatusCode::MULTI_STATUS);
+    assert!(!res.headers().contains_key(WWW_AUTHENTICATE));
+
+    let res = send(dav(&s, "OPTIONS", "/dav/").header(HEADER, "bob")).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()[ALLOW], READ_VERBS);
+    assert_eq!(res.headers()["dav"], "1");
+
+    let before = snapshot(s.root_path());
+    for (method, path) in DAV_WRITES {
+        let res = send(dav(&s, method, path).header(HEADER, "bob")).await;
+        assert_eq!(
+            res.status(),
+            StatusCode::METHOD_NOT_ALLOWED,
+            "{method} {path}"
+        );
+        assert_eq!(res.headers()[ALLOW], READ_VERBS, "{method} {path}");
+    }
+    assert_eq!(snapshot(s.root_path()), before);
+
+    // bob does hold `mkdir` here: it is the door that is shut to the header.
+    let res = send(
+        mkdir(&s, "by-api")
+            .header(HEADER, "bob")
+            .header("x-serv-write", "1"),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(s.path("by-api").is_dir());
+}
+
+#[tokio::test]
+async fn webdav_asks_for_a_password_once_a_user_has_one() {
+    let s = server(MIXED, |c| c.webdav = true).await;
+    let before = snapshot(s.root_path());
+    let reads = [
+        ("OPTIONS", "/dav/"),
+        ("GET", "/dav/a.txt"),
+        ("PROPFIND", "/dav/"),
+    ];
+    for name in ["bob", "alice"] {
+        for (method, path) in reads.into_iter().chain(DAV_WRITES) {
+            let res = send(dav(&s, method, path).header(HEADER, name)).await;
+            let what = format!("{name} {method} {path}");
+            assert!(res.headers().contains_key(WWW_AUTHENTICATE), "{what}");
+            assert_error(res, StatusCode::UNAUTHORIZED, "unauthorized", &what).await;
+        }
+    }
+    assert_eq!(snapshot(s.root_path()), before);
+
+    let res = send(dav(&s, "PUT", "/dav/new.txt").basic_auth(ALICE.0, Some(ALICE.1))).await;
+    assert_eq!(res.status(), StatusCode::CREATED);
+    // With the header beside it, the password is still what counts.
+    let res = send(
+        dav(&s, "MKCOL", "/dav/newdir")
+            .header(HEADER, "bob")
+            .basic_auth(ALICE.0, Some(ALICE.1)),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::CREATED);
+    assert_eq!(std::fs::read(s.path("new.txt")).unwrap(), b"new");
+    assert!(s.path("newdir").is_dir());
+}
+
+#[tokio::test]
+async fn the_api_takes_a_header_identity_with_its_guards() {
+    let s = server(MIXED, |_| {}).await;
+    let before = snapshot(s.root_path());
+    let res = send(mkdir(&s, "n").header(HEADER, "bob")).await;
+    assert_error(
+        res,
+        StatusCode::FORBIDDEN,
+        "write_disabled",
+        "no X-Serv-Write",
+    )
+    .await;
+    let res = send(
+        mkdir(&s, "n")
+            .header(HEADER, "bob")
+            .header("x-serv-write", "1")
+            .header(ORIGIN, "http://evil.example"),
+    )
+    .await;
+    assert_error(
+        res,
+        StatusCode::FORBIDDEN,
+        "write_disabled",
+        "another origin",
+    )
+    .await;
+    assert_eq!(snapshot(s.root_path()), before);
+
+    let res = send(
+        mkdir(&s, "n")
+            .header(HEADER, "bob")
+            .header("x-serv-write", "1")
+            .header(ORIGIN, s.url.as_str()),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(s.path("n").is_dir());
+}
+
+#[tokio::test]
+async fn a_header_identity_passes_the_host_check_like_an_anonymous_write() {
+    let s = server(MIXED, |_| {}).await;
+    let on_a_name = |name: &str| {
+        mkdir(&s, name)
+            .header(HOST, "files.example")
+            .header("x-serv-write", "1")
+    };
+    let before = snapshot(s.root_path());
+    let res = send(on_a_name("by-header").header(HEADER, "bob")).await;
+    let message = assert_error(res, StatusCode::FORBIDDEN, "write_disabled", "a hostname").await;
+    assert!(message.contains("proxy header"), "{message}");
+    assert_eq!(snapshot(s.root_path()), before);
+
+    // Only writes are held to it.
+    let res = send(
+        request(&s, "GET", "/a.txt")
+            .header(HOST, "files.example")
+            .header(HEADER, "bob"),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let res = send(on_a_name("by-password").basic_auth(ALICE.0, Some(ALICE.1))).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(s.path("by-password").is_dir());
+}
+
+#[tokio::test]
+async fn allowed_hosts_opens_its_names_to_a_header_identity() {
+    let s = server(MIXED, |c| {
+        c.allowed_hosts = Some(vec!["files.example".into()]);
+    })
+    .await;
+    let on = |host: &str, name: &str| {
+        mkdir(&s, name)
+            .header(HOST, host)
+            .header(HEADER, "bob")
+            .header("x-serv-write", "1")
+    };
+    let before = snapshot(s.root_path());
+    let res = send(on("evil.example", "evil")).await;
+    assert_error(res, StatusCode::FORBIDDEN, "host_not_allowed", "evil").await;
+    assert_eq!(snapshot(s.root_path()), before);
+
+    let res = send(on("files.example", "listed")).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(s.path("listed").is_dir());
+}
+
+#[tokio::test]
+async fn a_stranger_writes_nothing_with_the_header() {
+    let s = server(NO_PASSWORDS, |c| {
+        untrusted(c);
+        c.webdav = true;
+    })
+    .await;
+    let before = snapshot(s.root_path());
+    let api = mkdir(&s, "n").header("x-serv-write", "1");
+    let put = request(&s, "PUT", "/new.txt").body("new");
+    let writes = DAV_WRITES
+        .into_iter()
+        .map(|(method, path)| dav(&s, method, path));
+    for req in writes.chain([api, put]) {
+        let res = send(req.header(HEADER, "bob")).await;
+        assert_error(
+            res,
+            StatusCode::FORBIDDEN,
+            "auth_header_refused",
+            "stranger",
+        )
+        .await;
+    }
+    assert_eq!(snapshot(s.root_path()), before);
+}
+
+/// A `-P` upstream that answers with the sign-in headers it was sent, and counts its requests.
+struct Upstream {
+    url: String,
+    hits: Arc<AtomicUsize>,
+}
+
+async fn upstream() -> Upstream {
+    async fn echo(State(hits): State<Arc<AtomicUsize>>, req: Request) -> String {
+        hits.fetch_add(1, Ordering::SeqCst);
+        let value = |name: &str| {
+            req.headers()
+                .get(name)
+                .map(|v| v.to_str().expect("an ASCII header").to_owned())
+        };
+        json!({
+            "user": value(HEADER),
+            "authorization": value(AUTHORIZATION.as_str()),
+        })
+        .to_string()
+    }
+    let hits = Arc::new(AtomicUsize::new(0));
+    let app = Router::new().fallback(echo).with_state(hits.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Upstream { url, hits }
+}
+
+#[tokio::test]
+async fn the_header_goes_on_to_the_upstream() {
+    let up = upstream().await;
+    let s = server(MIXED, |c| c.proxy = Some(up.url.clone())).await;
+    let before = snapshot(s.root_path());
+    // With `-P` the raw door is off, so a `PUT` on a missing path is the upstream's too.
+    for method in ["GET", "POST", "PUT"] {
+        let res = send(request(&s, method, "/missing").header(HEADER, "bob")).await;
+        assert_eq!(res.status(), StatusCode::OK, "{method}");
+        let seen: Value = res.json().await.expect("the upstream's answer");
+        assert_eq!(seen["user"], "bob", "{method}");
+        assert_eq!(seen["authorization"], Value::Null, "{method}");
+    }
+    assert_eq!(up.hits.load(Ordering::SeqCst), 3);
+
+    // A name nobody declared stops here.
+    let res = send(request(&s, "GET", "/missing").header(HEADER, "carol")).await;
+    assert_error(res, StatusCode::FORBIDDEN, "auth_header_refused", "carol").await;
+    assert_eq!(up.hits.load(Ordering::SeqCst), 3);
+    assert_eq!(snapshot(s.root_path()), before);
+}
+
+#[tokio::test]
+async fn a_strangers_header_never_reaches_the_upstream() {
+    let up = upstream().await;
+    let s = server(MIXED, |c| {
+        untrusted(c);
+        c.proxy = Some(up.url.clone());
+    })
+    .await;
+    let before = snapshot(s.root_path());
+    for method in ["GET", "POST", "PUT"] {
+        let res = send(request(&s, method, "/missing").header(HEADER, "bob")).await;
+        assert_error(res, StatusCode::FORBIDDEN, "auth_header_refused", method).await;
+    }
+    assert_eq!(up.hits.load(Ordering::SeqCst), 0);
+    assert_eq!(snapshot(s.root_path()), before);
+
+    // Without the header the same request is forwarded.
+    assert_eq!(s.get("/missing").await.status(), StatusCode::OK);
+    assert_eq!(up.hits.load(Ordering::SeqCst), 1);
+}
