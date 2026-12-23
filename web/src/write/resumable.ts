@@ -23,6 +23,11 @@ export type ResumableSender = (
   req: ResumableRequest,
   onProgress: (loaded: number) => void,
   onState?: (resuming: boolean) => void,
+  /**
+   * Called at most once, when a start with `resume` first learns from the server how many bytes it
+   * already holds, before any byte of this start is sent.
+   */
+  onResumed?: (held: number) => void,
 ) => Transfer;
 
 /** `status` 0 is a network error, -1 an abort. `offset` is the `Upload-Offset` response header, if any. */
@@ -184,7 +189,7 @@ export function resumableSender(opts: ResumableOptions = {}): ResumableSender {
   const responseMs = opts.responseMs ?? RESPONSE_MS;
   const maxFailures = opts.maxFailures ?? MAX_FAILURES;
 
-  return (req, onProgress, onState) => {
+  return (req, onProgress, onState, onResumed) => {
     const size = req.file.size;
     const token = req.token && UPLOAD_TOKEN_PATTERN.test(req.token) ? req.token : newUploadToken();
     const target: WireTarget = { dir: req.dir, name: req.name, token };
@@ -287,6 +292,8 @@ export function resumableSender(opts: ResumableOptions = {}): ResumableSender {
 
     const run = async (): Promise<{ status: number; body: string }> => {
       let needHead = !!req.resume;
+      let askingHeld = needHead;
+      if (needHead) setResuming(true);
       for (;;) {
         if (aborted) return { status: -1, body: '' };
         let r: WireResult;
@@ -296,6 +303,10 @@ export function resumableSender(opts: ResumableOptions = {}): ResumableSender {
           if (r.status >= 200 && r.status < 300 && r.offset != null) {
             if (r.offset > size) return fail('The server holds more bytes of this upload than the file has.');
             advance(r.offset);
+            if (askingHeld) {
+              askingHeld = false;
+              onResumed?.(Math.min(r.offset, size));
+            }
             needHead = false;
             continue;
           }

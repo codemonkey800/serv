@@ -91,6 +91,8 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
   const queue = new UploadQueue({
     send,
     maxUpload: () => currentInfo()?.maxUpload,
+    user: () => currentInfo()?.user,
+    uploadExpiry: () => currentInfo()?.uploadExpiry,
     onDone: (item: UploadItem) => {
       const dirs = touchedDirs(item.dir, item.name);
       dirs.forEach(invalidate);

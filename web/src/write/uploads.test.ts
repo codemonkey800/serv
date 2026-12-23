@@ -1,8 +1,19 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { setPrefixForTest } from '../app/prefix';
 import type { PickedFile } from './drop';
+import { statusText } from './Queue';
 import { resumableSender, type PatchArgs, type Wire, type WireResult } from './resumable';
-import { tooLargeMessage, UploadQueue, uploadUrl, xhrSend, type SendRequest, type Transfer } from './uploads';
+import { localUploadStore, STORE_PREFIX, uploadKey, type UploadStore } from './upload-store';
+import {
+  tooLargeMessage,
+  TOUCH_MS,
+  UploadQueue,
+  uploadUrl,
+  xhrSend,
+  type QueueOptions,
+  type SendRequest,
+  type Transfer,
+} from './uploads';
 
 /** A sender whose requests the test answers by hand. */
 function manualSender() {
@@ -10,16 +21,23 @@ function manualSender() {
     req: SendRequest;
     progress: (n: number) => void;
     state: (resuming: boolean) => void;
+    resumed: (held: number) => void;
     reply: (status: number, body?: unknown) => void;
     aborted: boolean;
   }[] = [];
-  const send = vi.fn((req: SendRequest, progress: (n: number) => void, state = (_r: boolean) => {}): Transfer => {
+  const send = vi.fn((
+    req: SendRequest,
+    progress: (n: number) => void,
+    state = (_r: boolean) => {},
+    resumed = (_held: number) => {},
+  ): Transfer => {
     let ok!: (r: { status: number; body: string }) => void;
     const done = new Promise<{ status: number; body: string }>((r) => (ok = r));
     const call = {
       req,
       progress,
       state,
+      resumed,
       aborted: false,
       reply: (status: number, body: unknown = {}) =>
         ok({ status, body: typeof body === 'string' ? body : JSON.stringify(body) }),
@@ -753,5 +771,315 @@ describe('UploadQueue with pieces', () => {
     expect(server.log).toEqual(['PATCH a@0', 'PATCH a@4', 'HEAD a', 'PATCH a@4', 'PATCH a@8']);
     expect(server.patches.map((p) => p.onConflict)).toEqual(['fail', 'fail', 'overwrite', 'overwrite']);
     expect(server.patches.every((p) => p.token === item.token)).toBe(true);
+  });
+});
+
+describe('UploadQueue remembering uploads', () => {
+  const HOUR = 60 * 60 * 1000;
+
+  afterEach(() => {
+    localStorage.clear();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  const file = (name: string, text = name, lastModified = 1000): PickedFile => ({
+    file: new File([text], name, { lastModified }),
+    name,
+  });
+  const thousand = () => file('big', 'x'.repeat(1000));
+  const stored = () => Object.keys(localStorage).filter((k) => k.startsWith(STORE_PREFIX));
+  const entry = (name: string, size = name.length, dir = '/d/') => {
+    const raw = localStorage.getItem(uploadKey({ user: null, dir, name, size, lastModified: 1000 })!);
+    return raw === null ? null : (JSON.parse(raw) as { token: string; at: number });
+  };
+
+  /** A queue as a new page would build it: its own sender, the storage of the earlier ones. */
+  function page(opts: QueueOptions = {}) {
+    const { send, calls } = manualSender();
+    const discard = vi.fn();
+    const q = new UploadQueue({ send, discard, store: localUploadStore(), ...opts });
+    return { q, calls, discard };
+  }
+
+  it('reuses the token after a reload and asks the server first', () => {
+    const first = page();
+    const [a] = first.q.add([file('a')], '/d/');
+    expect(first.calls[0].req.resume).toBe(false);
+    expect(a.resumed).toBe(false);
+
+    const second = page();
+    const [b] = second.q.add([file('a')], '/d/');
+    expect(b.resumed).toBe(true);
+    expect(second.calls[0].req).toMatchObject({ token: a.token, resume: true });
+  });
+
+  it('stores an entry when an item starts, not when it is queued', async () => {
+    const { q, calls } = page({ limit: 1 });
+    const [a] = q.add([file('a'), file('b')], '/d/');
+    expect(entry('a')?.token).toBe(a.token);
+    expect(entry('b')).toBeNull();
+    calls[0].reply(200);
+    await tick();
+    expect(entry('b')?.token).toBe(q.items[1].token);
+  });
+
+  it('removes the entry when an upload finishes', async () => {
+    const { q, calls } = page();
+    q.add([file('a')], '/d/');
+    calls[0].reply(200);
+    await tick();
+    expect(stored()).toEqual([]);
+  });
+
+  it('removes the entry on cancel, in flight or waiting', () => {
+    const before = page();
+    before.q.add([file('a'), file('b')], '/d/');
+    const { q } = page({ limit: 1 });
+    const [a, b] = q.add([file('a'), file('b')], '/d/');
+    q.cancel(b.id);
+    expect(entry('b')).toBeNull();
+    expect(entry('a')).not.toBeNull();
+    q.cancel(a.id);
+    expect(stored()).toEqual([]);
+  });
+
+  it('removes the entry on Skip', async () => {
+    const { q, calls } = page();
+    q.add([file('a')], '/d/');
+    calls[0].reply(409);
+    await tick();
+    expect(stored()).toHaveLength(1);
+    q.resolve(q.items[0].id, 'skip');
+    expect(stored()).toEqual([]);
+  });
+
+  it('cancel all removes the entries of open items', async () => {
+    const { q, calls } = page();
+    q.add([file('a'), file('b')], '/d/');
+    calls[0].reply(409);
+    await tick();
+    expect(stored()).toHaveLength(2);
+    q.cancelAll();
+    expect(stored()).toEqual([]);
+  });
+
+  it('keeps the entry when the browser, not Cancel, ends a request', async () => {
+    const { q, calls } = page();
+    const [a] = q.add([file('a')], '/d/');
+    calls[0].reply(-1);
+    await tick();
+    expect(a.status).toBe('canceled');
+    expect(entry('a')?.token).toBe(a.token);
+    const [again] = q.add([file('a')], '/d/');
+    expect(again.token).toBe(a.token);
+  });
+
+  it('keeps the entry of a failed item, which a new queue resumes and clear removes', async () => {
+    const first = page();
+    const [a] = first.q.add([file('a')], '/d/');
+    first.calls[0].reply(500, { message: 'boom' });
+    await tick();
+    expect(entry('a')?.token).toBe(a.token);
+
+    const second = page();
+    second.q.add([file('a')], '/d/');
+    expect(second.calls[0].req).toMatchObject({ token: a.token, resume: true });
+    second.calls[0].reply(500);
+    await tick();
+    second.q.clear();
+    expect(stored()).toEqual([]);
+  });
+
+  it('retries with the same token and keeps the entry', async () => {
+    const { q, calls } = page();
+    const [a] = q.add([file('a')], '/d/');
+    calls[0].reply(500);
+    await tick();
+    q.retry(a.id);
+    expect(calls[1].req).toMatchObject({ token: a.token, resume: true });
+    expect(entry('a')?.token).toBe(a.token);
+  });
+
+  for (const answer of ['overwrite', 'keep'] as const) {
+    it(`keeps the entry across a conflict answered with ${answer}`, async () => {
+      const { q, calls } = page();
+      const [a] = q.add([file('a')], '/d/');
+      calls[0].reply(409);
+      await tick();
+      expect(entry('a')?.token).toBe(a.token);
+      q.resolve(a.id, answer);
+      expect(calls[1].req).toMatchObject({ token: a.token, resume: true });
+      expect(entry('a')?.token).toBe(a.token);
+    });
+  }
+
+  it('discards and forgets a resumed item canceled before it starts', () => {
+    const first = page();
+    const [a] = first.q.add([file('a')], '/d/');
+    const { q, calls, discard } = page({ limit: 1 });
+    const [, resumed] = q.add([file('other'), file('a')], '/d/');
+    expect(resumed.attempts).toBe(0);
+    q.cancel(resumed.id);
+    expect(calls).toHaveLength(1);
+    expect(discard).toHaveBeenCalledWith({ dir: '/d/', name: 'a', token: a.token });
+    expect(entry('a')).toBeNull();
+  });
+
+  for (const end of ['finishes', 'is canceled'] as const) {
+    it(`gives a second item of one file its own upload, which leaves the entry alone when it ${end}`, async () => {
+      const { q, calls } = page();
+      const [a, b] = q.add([file('a'), file('a')], '/d/');
+      expect(b.token).not.toBe(a.token);
+      expect(b.storeKey).toBeNull();
+      expect(calls[1].req.resume).toBe(false);
+      if (end === 'finishes') calls[1].reply(200);
+      else q.cancel(b.id);
+      await tick();
+      expect(entry('a')?.token).toBe(a.token);
+    });
+  }
+
+  it('takes another size, time, folder, name or user as another upload', () => {
+    page().q.add([file('a')], '/d/');
+    const others: [PickedFile, string, string | null][] = [
+      [file('a', 'aa'), '/d/', null],
+      [file('a', 'a', 2000), '/d/', null],
+      [file('a'), '/e/', null],
+      [file('b', 'a'), '/d/', null],
+      [file('a'), '/d/', 'sam'],
+    ];
+    for (const [picked, dir, user] of others) {
+      const { q, calls } = page({ user: () => user });
+      const [item] = q.add([picked], dir);
+      expect(item.resumed).toBe(false);
+      expect(calls[0].req.resume).toBe(false);
+    }
+  });
+
+  it('ignores and removes an entry older than the upload expiry, 24 h when unknown', () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(10_000_000);
+    const [a] = page().q.add([file('a')], '/d/');
+    page().q.add([file('b')], '/d/');
+
+    vi.setSystemTime(10_000_000 + 24 * HOUR - 1);
+    const [kept] = page().q.add([file('a')], '/d/');
+    expect(kept.token).toBe(a.token);
+
+    vi.setSystemTime(Date.now() + 60_000);
+    const [late] = page({ uploadExpiry: () => 60, limit: 0 }).q.add([file('a')], '/d/');
+    expect(late.resumed).toBe(false);
+    expect(late.token).not.toBe(a.token);
+    // The first add also pruned the other expired entry.
+    expect(stored()).toEqual([]);
+  });
+
+  it('refreshes the time of an entry once TOUCH_MS has passed', () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(5_000_000);
+    const { q, calls } = page();
+    q.add([thousand()], '/d/');
+    vi.setSystemTime(5_000_000 + TOUCH_MS - 1);
+    calls[0].progress(100);
+    expect(entry('big', 1000)?.at).toBe(5_000_000);
+    vi.setSystemTime(5_000_000 + TOUCH_MS);
+    calls[0].progress(200);
+    expect(entry('big', 1000)?.at).toBe(5_000_000 + TOUCH_MS);
+  });
+
+  it('uploads as without a store when every store method throws', async () => {
+    const boom = () => {
+      throw new Error('boom');
+    };
+    const store: UploadStore = { load: boom, save: boom, remove: boom, prune: boom };
+    const { q, calls } = page({ store });
+    q.add([file('a'), file('b'), file('c')], '/d/');
+    expect(calls[0].req.resume).toBe(false);
+    calls[0].reply(200);
+    calls[1].reply(500);
+    q.cancel(q.items[2].id);
+    await tick();
+    q.clear();
+    expect(q.items).toEqual([]);
+  });
+
+  it('writes nothing with a custom sender and no store', () => {
+    const { send } = manualSender();
+    new UploadQueue({ send }).add([file('a')], '/d/');
+    expect(localStorage.length).toBe(0);
+  });
+
+  it('leaves the bytes the server already held out of the speed', () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(1_000_000);
+    const { q, calls } = page();
+    const [item] = q.add([thousand()], '/d/');
+    calls[0].resumed(600);
+    calls[0].progress(600);
+    expect(item.loaded).toBe(600);
+    expect(item.base).toBe(600);
+    expect(q.stats(1_001_000).loaded).toBe(600);
+    expect(q.stats(1_001_000).speed).toBe(0);
+    calls[0].progress(800);
+    expect(q.stats(1_001_000).speed).toBe(200);
+  });
+
+  it('times a resumed row by the bytes this start sent', () => {
+    const row = {
+      id: 1,
+      name: 'big',
+      kind: 'file' as Parameters<typeof statusText>[0]['kind'],
+      status: 'uploading' as const,
+      size: 1000,
+      loaded: 600,
+      base: 600,
+      startedAt: 1000,
+      resuming: false,
+    };
+    expect(statusText(row, 3000)).not.toContain('left');
+    expect(statusText({ ...row, loaded: 800 }, 3000)).toContain('2 s left');
+  });
+
+  it('continues a reloaded upload from the offset the server holds', async () => {
+    const answers: ((r: WireResult) => void)[] = [];
+    const log: string[] = [];
+    const tokens: string[] = [];
+    const call = (entry: string, token: string) => {
+      log.push(entry);
+      tokens.push(token);
+      let sent!: (r: WireResult) => void;
+      const done = new Promise<WireResult>((r) => (sent = r));
+      answers.push(sent);
+      return { abort: () => sent({ status: -1, body: '', offset: null }), done };
+    };
+    let flow = (_n: number) => {};
+    const wire: Wire = {
+      patch: (a, onSent) => {
+        flow = onSent;
+        return call(`PATCH ${a.offset}`, a.token);
+      },
+      head: (a) => call('HEAD', a.token),
+      del: async () => {},
+    };
+    const queue = () => new UploadQueue({ send: resumableSender({ wire, pieceSize: 4 }), store: localUploadStore() });
+    const picked = () => [file('a', '0123456789')];
+
+    const [before] = queue().add(picked(), '/d/');
+    const q = queue();
+    const [item] = q.add(picked(), '/d/');
+    expect(item.resuming).toBe(true);
+    expect(log).toEqual(['PATCH 0', 'HEAD']);
+    answers[1]({ status: 204, body: '', offset: 6 });
+    await tick();
+    expect(log.at(-1)).toBe('PATCH 6');
+    expect(item).toMatchObject({ loaded: 6, base: 6, resuming: true });
+    flow(4);
+    expect(item).toMatchObject({ loaded: 10, resuming: false });
+    answers[2]({ status: 200, body: '{}', offset: 10 });
+    await tick();
+    expect(item.status).toBe('done');
+    expect(tokens).toEqual([before.token, before.token, before.token]);
+    expect(stored()).toEqual([]);
   });
 });

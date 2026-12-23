@@ -25,6 +25,7 @@ interface Row {
   status: UploadStatus;
   size: number;
   loaded: number;
+  base: number;
   error?: string;
   startedAt: number;
   resuming: boolean;
@@ -37,6 +38,7 @@ const snap = (i: UploadItem): Row => ({
   status: i.status,
   size: i.size,
   loaded: i.loaded,
+  base: i.base,
   error: i.error,
   startedAt: i.startedAt,
   resuming: i.resuming,
@@ -44,8 +46,10 @@ const snap = (i: UploadItem): Row => ({
 
 function secondsLeft(r: Row, now: number): string {
   const secs = (now - r.startedAt) / 1000;
-  if (r.loaded <= 0 || secs <= 0) return '';
-  const left = Math.ceil((r.size - r.loaded) / (r.loaded / secs));
+  // The rate is of the bytes this start sent, not those the server already held.
+  const sent = r.loaded - r.base;
+  if (sent <= 0 || secs <= 0) return '';
+  const left = Math.ceil((r.size - r.loaded) / (sent / secs));
   return left > 0 ? ` · ${left} s left` : '';
 }
 
