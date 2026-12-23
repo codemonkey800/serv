@@ -1,9 +1,10 @@
-import { For, Show } from '@solidjs/web';
+import { For, Match, Show, Switch } from '@solidjs/web';
 import { createEffect, createSignal, onSettled } from 'solid-js';
 import { search } from '../api/client';
 import { isAbort } from '../api/error';
 import type { SearchResult } from '../api/types';
 import { browseUrl, dir, navigate, viewUrl } from '../app/router';
+import { formatRelativeTime, formatSize } from '../lib/format';
 import { Icon, KindIcon } from '../lib/icons';
 import { useShortcut } from '../lib/keys';
 import './search.css';
@@ -55,6 +56,14 @@ export function revealUrl(r: SearchResult): string {
   return browseUrl(parentOf(r.path)) + '#' + encodeURIComponent(r.name);
 }
 
+/** The size and modified time shown on a filtered result. A folder has no size. */
+function details(r: SearchResult): string {
+  const parts: string[] = [];
+  if (!r.isDir) parts.push(formatSize(r.size));
+  if (r.mtime > 0) parts.push(formatRelativeTime(r.mtime));
+  return parts.join(' · ');
+}
+
 function hiddenOn(): boolean {
   try {
     const v = localStorage.getItem(HIDDEN_KEY);
@@ -71,6 +80,8 @@ const [query, setQuery] = createSignal('');
 const [scope, setScopeSignal] = createSignal<SearchScope>('folder');
 const [results, setResults] = createSignal<SearchResult[]>([]);
 const [indexing, setIndexing] = createSignal(false);
+/** What the server took as filters in the last answer. The query is never parsed here. */
+const [filters, setFilters] = createSignal<string[]>([]);
 const [pending, setPending] = createSignal(false);
 const [error, setError] = createSignal<string | null>(null);
 const [active, setActive] = createSignal(0);
@@ -108,6 +119,7 @@ async function run() {
     controller = undefined;
     setPending(false);
     setIndexing(false);
+    setFilters([]);
     show([]);
     return;
   }
@@ -123,6 +135,7 @@ async function run() {
     if (controller !== ctl) return;
     setError(null);
     setIndexing(res.indexing);
+    setFilters(res.filters);
     show(res.results);
     if (res.indexing) {
       retry = setTimeout(() => void run(), RETRY_MS);
@@ -134,6 +147,7 @@ async function run() {
     setPending(false);
     setIndexing(false);
     setError(e instanceof Error ? e.message : 'Search failed');
+    setFilters([]);
     show([]);
   }
 }
@@ -184,6 +198,7 @@ export function resetSearch() {
   setScopeSignal('folder');
   setResults([]);
   setIndexing(false);
+  setFilters([]);
   setPending(false);
   setError(null);
   setActive(0);
@@ -206,9 +221,10 @@ function openResult(r: SearchResult | undefined, reveal: boolean) {
 
 function ResultRow(props: { r: SearchResult; index: () => number }) {
   const on = () => active() === props.index();
+  const filtered = () => filters().length > 0;
   return (
     <div
-      class={'pr' + (on() ? ' on' : '')}
+      class={'pr' + (on() ? ' on' : '') + (filtered() ? ' meta' : '')}
       role="option"
       id={`pal-opt-${props.index()}`}
       aria-selected={on() ? 'true' : 'false'}
@@ -226,6 +242,9 @@ function ResultRow(props: { r: SearchResult; index: () => number }) {
         </b>
         <small>{displayFolder(props.r.path)}</small>
       </div>
+      <Show when={filtered()}>
+        <span class="pm">{details(props.r)}</span>
+      </Show>
       <span class="pk">{on() ? '↵ Open' : ''}</span>
     </div>
   );
@@ -321,17 +340,30 @@ function Palette() {
           </Show>
         </div>
         <div class="pal-foot">
-          <Show when={indexing()} fallback={<span class="pal-sp" />}>
-            <div class="idx">
-              <span>
-                <i class="spin" />
-                <b>Indexing…</b>
-              </span>
-              <div class="bar ind" role="progressbar" aria-label="Indexing">
-                <i />
+          {/* Each of these takes the free width, so the key hints stay on the right. */}
+          <Switch fallback={<span class="pal-sp" />}>
+            <Match when={indexing()}>
+              <div class="idx">
+                <span>
+                  <i class="spin" />
+                  <b>Indexing…</b>
+                </span>
+                <div class="bar ind" role="progressbar" aria-label="Indexing">
+                  <i />
+                </div>
               </div>
-            </div>
-          </Show>
+            </Match>
+            <Match when={filters().length > 0}>
+              <div class="pal-filters" role="group" aria-label="Active filters">
+                <For each={filters()}>{(f) => <span class="chip">{f}</span>}</For>
+              </div>
+            </Match>
+            <Match when={!query().trim()}>
+              <span class="pal-tip hide-sm">
+                Filter with <code>size:&gt;100mb</code> or <code>newer:7d</code>
+              </span>
+            </Match>
+          </Switch>
           <div class="keys hide-sm">
             <span>
               <kbd>↑</kbd> <kbd>↓</kbd> move

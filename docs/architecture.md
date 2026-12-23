@@ -50,7 +50,7 @@ The default sort travels the same way. With `--sort` or `--order`, `ui.rs` adds 
 
 The heavier features keep work off the request path:
 
-- **Search** builds a recursive index the first time you search, scores matches with `nucleo-matcher` on a blocking thread, and rebuilds in the background when the index goes stale.
+- **Search** builds a recursive index the first time you search, scores matches with `nucleo-matcher` on a blocking thread, and rebuilds in the background when the index goes stale. The index keeps each entry's size and modified time, read once per build, so size and date filters need no disk access at query time.
 - **Thumbnails** are cached on disk, keyed by a hash of the file's path, size, modification time and the requested size. Image decodes and ffmpeg runs are limited by semaphores, so a big folder can't overload the machine.
 - **Zip browsing** reads an archive's central directory once and keeps it in a small LRU cache. Entries stream straight out of the archive, with nothing extracted to disk.
 - **Folder downloads** stream a zip, tar or tar.gz as it's built, without a temp file.

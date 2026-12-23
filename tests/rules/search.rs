@@ -3,7 +3,7 @@
 
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use reqwest::StatusCode;
 use serde_json::Value;
@@ -37,6 +37,16 @@ fn paths(body: &Value) -> Vec<String> {
 
 async fn found(srv: &TestServer, query: &str, who: Option<(&str, &str)>) -> Vec<String> {
     paths(&search(srv, query, who).await)
+}
+
+/// Sets the modified time of `rel` to `ago` before now.
+fn modified(srv: &TestServer, rel: &str, ago: Duration) {
+    std::fs::File::options()
+        .write(true)
+        .open(srv.path(rel))
+        .expect("open")
+        .set_modified(SystemTime::now() - ago)
+        .expect("set the modified time");
 }
 
 async fn size(srv: &TestServer, path: &str, who: Option<(&str, &str)>) -> reqwest::Response {
@@ -256,4 +266,229 @@ async fn the_size_of_a_folder_outside_the_root_counts_its_subfolders() {
         (body["bytes"].as_u64(), body["files"].as_u64()),
         (Some(5), Some(2))
     );
+}
+
+#[tokio::test]
+async fn filter_only_search_shows_each_caller_only_what_they_can_read() {
+    let srv = standard(|_| {}).await;
+    let query = "q=size:%3E0";
+    assert_eq!(
+        found(&srv, query, None).await,
+        ["/a.txt", "/pub/p.txt"],
+        "anonymous"
+    );
+    assert_eq!(
+        found(&srv, query, Some(BOB)).await,
+        ["/a.txt", "/people/bob/b.txt", "/pub/p.txt"],
+        "bob"
+    );
+    assert_eq!(
+        found(&srv, query, Some(ALICE)).await,
+        [
+            "/a.txt",
+            "/drop/d.txt",
+            "/people/bob/b.txt",
+            "/private/s.txt",
+            "/pub/p.txt",
+        ],
+        "alice"
+    );
+}
+
+#[tokio::test]
+async fn a_date_filter_shows_the_same_entries_as_a_name_search() {
+    let srv = standard(|_| {}).await;
+    // Every path holds a `/`, so the name query `/` matches all the caller can read.
+    let cases: [(_, &[&str]); 3] = [
+        (None, &["/a.txt", "/people/", "/pub/", "/pub/p.txt"]),
+        (
+            Some(BOB),
+            &[
+                "/a.txt",
+                "/people/",
+                "/people/bob/",
+                "/people/bob/b.txt",
+                "/pub/",
+                "/pub/p.txt",
+            ],
+        ),
+        (
+            Some(ALICE),
+            &[
+                "/a.txt",
+                "/drop/",
+                "/drop/d.txt",
+                "/people/",
+                "/people/bob/",
+                "/people/bob/b.txt",
+                "/private/",
+                "/private/s.txt",
+                "/pub/",
+                "/pub/p.txt",
+            ],
+        ),
+    ];
+    for (who, readable) in cases {
+        let named = found(&srv, "q=/&limit=1000", who).await;
+        assert_eq!(named, readable, "{who:?}: name");
+        let dated = found(&srv, "q=newer:1d&limit=1000", who).await;
+        assert_eq!(dated, readable, "{who:?}: date");
+    }
+}
+
+#[tokio::test]
+async fn limit_counts_only_readable_filtered_hits() {
+    let srv = standard(|_| {}).await;
+    // The largest readable file has a longer path than the other, so a tie can't pick it.
+    srv.write("pub/p.txt", &[0u8; 100]);
+    // More closed files than the limit, each larger and newer than any readable one.
+    for i in 0..5 {
+        srv.write(&format!("private/big{i}.bin"), &[0u8; 2000]);
+        srv.write(&format!("drop/big{i}.bin"), &[0u8; 2000]);
+    }
+    modified(&srv, "a.txt", Duration::from_secs(7200));
+    modified(&srv, "pub/p.txt", Duration::from_secs(3600));
+
+    for query in ["q=size:%3E0&limit=1", "q=newer:1d+size:%3E0&limit=1"] {
+        let body = search(&srv, query, None).await;
+        assert_eq!(paths(&body), ["/pub/p.txt"], "{query}");
+        assert_eq!(body["truncated"], false, "{query}");
+    }
+    assert_eq!(
+        found(&srv, "q=size:%3E0", None).await,
+        ["/a.txt", "/pub/p.txt"]
+    );
+    // Only closed files are that big.
+    let query = "q=size:%3E1kb";
+    assert_eq!(found(&srv, query, None).await, Vec::<String>::new());
+    assert_eq!(found(&srv, query, Some(ALICE)).await.len(), 10);
+}
+
+#[tokio::test]
+async fn a_closed_scope_is_empty_for_filter_only_queries() {
+    let srv = standard(|_| {}).await;
+    let existing = search(&srv, "q=size:%3E0&path=/private/", None).await;
+    let missing = search(&srv, "q=size:%3E0&path=/private/nope/", None).await;
+    assert_eq!(existing["results"], serde_json::json!([]));
+    assert_eq!(existing["truncated"], false);
+    assert_eq!(existing, missing, "nothing is learned from the answer");
+    assert_eq!(
+        found(&srv, "q=size:%3E0&path=/private/", Some(ALICE)).await,
+        ["/private/s.txt"]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_into_a_closed_folder_is_filtered_out() {
+    let srv = standard(|_| {}).await;
+    srv.write("private/s.txt", &[0u8; 2000]);
+    symlink(srv.path("private/s.txt"), srv.path("pub/link")).unwrap();
+    symlink(srv.path("private"), srv.path("pub/dlink")).unwrap();
+
+    assert_eq!(
+        found(&srv, "q=size:%3E0", None).await,
+        ["/a.txt", "/pub/p.txt"]
+    );
+    assert_eq!(
+        found(&srv, "q=newer:1d", None).await,
+        ["/a.txt", "/people/", "/pub/", "/pub/p.txt"]
+    );
+    // The link has its target's size, so the size of a closed file would show here.
+    assert_eq!(
+        found(&srv, "q=size:%3E1kb", None).await,
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        found(&srv, "q=size:%3E1kb", Some(ALICE)).await,
+        ["/private/s.txt", "/pub/link"]
+    );
+    let alice = found(&srv, "q=newer:1d", Some(ALICE)).await;
+    assert!(alice.contains(&"/pub/link".to_owned()), "{alice:?}");
+    assert!(alice.contains(&"/pub/dlink/".to_owned()), "{alice:?}");
+}
+
+/// Linux only: macOS and Windows refuse such a name.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_link_to_a_closed_target_that_is_not_utf8_is_filtered_out() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let srv = standard(|_| {}).await;
+    let name = OsStr::from_bytes(b"raw\xff");
+    let file = srv.path("private").join(name);
+    std::fs::write(&file, [0u8; 2000]).unwrap();
+    let dir = srv.path("drop").join(name);
+    std::fs::create_dir(&dir).unwrap();
+    symlink(&file, srv.path("pub/flink")).unwrap();
+    symlink(&dir, srv.path("pub/dlink")).unwrap();
+    // The same kind of target in a readable folder.
+    let open = srv.path("pub").join(name);
+    std::fs::write(&open, [0u8; 2000]).unwrap();
+    symlink(&open, srv.path("pub/open-link")).unwrap();
+
+    assert_eq!(found(&srv, "q=link", None).await, ["/pub/open-link"]);
+    assert_eq!(found(&srv, "q=size:%3E1kb", None).await, ["/pub/open-link"]);
+    assert_eq!(
+        found(&srv, "q=newer:1d+link", None).await,
+        ["/pub/open-link"]
+    );
+    assert_eq!(
+        found(&srv, "q=link", Some(ALICE)).await,
+        ["/pub/dlink/", "/pub/flink", "/pub/open-link"]
+    );
+}
+
+#[tokio::test]
+async fn the_answer_shape_is_the_same_for_every_caller() {
+    let srv = standard(|_| {}).await;
+    let anon = search(&srv, "q=SIZE:%3E0", None).await;
+    for who in [None, Some(BOB), Some(ALICE)] {
+        let body = search(&srv, "q=SIZE:%3E0", who).await;
+        let mut keys: Vec<&str> = body
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort();
+        // No count of any kind.
+        assert_eq!(
+            keys,
+            ["filters", "indexing", "results", "truncated"],
+            "{who:?}"
+        );
+        for key in ["truncated", "indexing", "filters"] {
+            assert_eq!(body[key], anon[key], "{who:?}: {key}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn hit_metadata_is_only_for_readable_hits() {
+    let srv = standard(|_| {}).await;
+    srv.write("private/.env", b"secret");
+    srv.write("pub/.env", b"open");
+    for query in [
+        "q=newer:1d",
+        "q=newer:1d&hidden=1",
+        "q=size:%3E0&hidden=1",
+        "q=txt&hidden=1",
+    ] {
+        let body = search(&srv, query, None).await;
+        let results = body["results"].as_array().expect("results");
+        assert!(!results.is_empty(), "{query}");
+        for hit in results {
+            let path = hit["path"].as_str().expect("path");
+            assert!(
+                !["/private/", "/people/bob/", "/drop/"]
+                    .iter()
+                    .any(|closed| path.starts_with(closed)),
+                "{query}: {path}"
+            );
+            assert!(hit["size"].is_u64(), "{query}: {path}");
+            assert!(hit["mtime"].as_u64() > Some(0), "{query}: {path}");
+        }
+    }
 }

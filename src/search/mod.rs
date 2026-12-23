@@ -3,6 +3,11 @@
 //! The index is built lazily on the first query, in a blocking task, and rebuilt in the
 //! background when a query arrives after it went stale. Queries score every entry with
 //! `nucleo-matcher` on a blocking thread and keep the best `limit` with a bounded heap.
+//! Size and date [`filter`]s in the query drop entries before they are scored, using the sizes
+//! and times stored in the index, and order the results of a query with no words to match: no
+//! name part, or only negated words.
+
+pub mod filter;
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -10,7 +15,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lru::LruCache;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
@@ -23,6 +28,7 @@ use crate::config::Config;
 use crate::kind::{self, Kind};
 use crate::names::NameFilter;
 use crate::safe_path::{self, PathError, ResolveOpts, Root};
+use filter::Resolved;
 
 /// Most entries the index holds. Past this the index is cut short and reports `truncated`.
 pub const MAX_ENTRIES: usize = 1_000_000;
@@ -44,6 +50,9 @@ pub const SIZE_TTL: Duration = Duration::from_secs(30);
 /// Most folder size walks running at once.
 pub const MAX_SIZE_WALKS: usize = 2;
 const SIZE_CACHE_ENTRIES: usize = 4096;
+/// [`IndexEntry`]'s size and modified time when its metadata could not be read.
+const SIZE_UNKNOWN: u64 = u64::MAX;
+const MTIME_UNKNOWN: i64 = i64::MIN;
 
 /// A cached size is per folder and per caller: who is asking changes what is counted.
 type SizeKey = (PathBuf, Option<String>);
@@ -54,8 +63,8 @@ pub struct IndexEntry {
     /// Root-relative path with a leading `/`, and a trailing `/` for folders.
     pub path: String,
     /// Byte range of the name within `path`.
-    name_start: usize,
-    name_end: usize,
+    name_start: u32,
+    name_end: u32,
     /// Char offset of the name within `path`, for match indices.
     name_char_start: u32,
     pub is_dir: bool,
@@ -66,11 +75,17 @@ pub struct IndexEntry {
     /// [`ReadFilter`] form (leading `/`, trailing `/` for a folder). The index never descends
     /// into links, so every other entry's path is its real location.
     pub link_real: Option<String>,
+    /// File size in bytes, 0 for a folder, [`SIZE_UNKNOWN`] when the metadata could not be
+    /// read. A symlink has its target's.
+    size: u64,
+    /// Modified time in ms since the Unix epoch, negative before it, [`MTIME_UNKNOWN`] when
+    /// unknown. A symlink has its target's.
+    mtime_ms: i64,
 }
 
 impl IndexEntry {
     pub fn name(&self) -> &str {
-        &self.path[self.name_start..self.name_end]
+        &self.path[self.name_start as usize..self.name_end as usize]
     }
 }
 
@@ -117,7 +132,7 @@ pub fn build_index(root: &Path, opts: IndexOpts) -> Index {
             continue;
         };
         let mut link_canon = None;
-        let is_dir = if file_type.is_symlink() {
+        let (is_dir, meta) = if file_type.is_symlink() {
             let Ok(canon) = std::fs::canonicalize(entry.path()) else {
                 continue;
             };
@@ -126,25 +141,22 @@ pub fn build_index(root: &Path, opts: IndexOpts) -> Index {
             {
                 continue;
             }
-            let is_dir = match std::fs::metadata(&canon) {
-                Ok(m) => m.is_dir(),
+            let meta = match std::fs::metadata(&canon) {
+                Ok(m) => m,
                 Err(_) => continue,
             };
             link_canon = Some(canon);
-            is_dir
+            (meta.is_dir(), Some(meta))
         } else {
-            file_type.is_dir()
+            (file_type.is_dir(), walked_metadata(&entry))
         };
         let Some(mut entry) = make_entry(root, entry.path(), is_dir) else {
             continue;
         };
-        entry.link_real = link_canon.and_then(|canon| {
-            // A target at the root itself is `/`, which `make_entry` does not build.
-            if canon == root {
-                return Some("/".to_owned());
-            }
-            make_entry(root, &canon, is_dir).map(|e| e.path)
-        });
+        if let Some(meta) = &meta {
+            set_meta(&mut entry, meta);
+        }
+        entry.link_real = link_canon.and_then(|canon| real_path(root, &canon, is_dir));
         if index.entries.len() >= opts.max_entries {
             index.truncated = true;
             break;
@@ -152,6 +164,20 @@ pub fn build_index(root: &Path, opts: IndexOpts) -> Index {
         index.entries.push(entry);
     }
     index
+}
+
+/// The metadata of a walked entry that is not a link.
+#[cfg(not(windows))]
+fn walked_metadata(entry: &ignore::DirEntry) -> Option<std::fs::Metadata> {
+    entry.metadata().ok()
+}
+
+/// The metadata of a walked entry that is not a link. The walker's own is what the folder scan
+/// saw, which NTFS can leave stale for a file that is open for writing or was changed through
+/// another hard link, so this reads the file's, as listings do.
+#[cfg(windows)]
+fn walked_metadata(entry: &ignore::DirEntry) -> Option<std::fs::Metadata> {
+    std::fs::symlink_metadata(entry.path()).ok()
 }
 
 fn make_entry(root: &Path, path: &Path, is_dir: bool) -> Option<IndexEntry> {
@@ -178,16 +204,50 @@ fn make_entry(root: &Path, path: &Path, is_dir: bool) -> Option<IndexEntry> {
     if is_dir {
         out.push('/');
     }
+    // A path is far shorter than 4 GiB, so the offsets fit.
     Some(IndexEntry {
         path: out,
-        name_start,
-        name_end,
+        name_start: name_start as u32,
+        name_end: name_end as u32,
         name_char_start,
         is_dir,
         kind,
         hidden,
         link_real: None,
+        size: SIZE_UNKNOWN,
+        mtime_ms: MTIME_UNKNOWN,
     })
+}
+
+/// A link target's location in [`ReadFilter`] form, `None` outside the root. A name that is not
+/// UTF-8 is converted lossily rather than given up on: the target must still be judged where it
+/// is.
+fn real_path(root: &Path, canon: &Path, is_dir: bool) -> Option<String> {
+    let mut out = String::from("/");
+    for comp in canon.strip_prefix(root).ok()?.components() {
+        out.push_str(&comp.as_os_str().to_string_lossy());
+        out.push('/');
+    }
+    // The root itself is `/`.
+    if !is_dir && out.len() > 1 {
+        out.pop();
+    }
+    Some(out)
+}
+
+/// Fills an entry's size and modified time from `meta`, which follows symlinks for a link.
+fn set_meta(entry: &mut IndexEntry, meta: &std::fs::Metadata) {
+    entry.size = if entry.is_dir { 0 } else { meta.len() };
+    let Ok(modified) = meta.modified() else {
+        return;
+    };
+    entry.mtime_ms = match modified.duration_since(UNIX_EPOCH) {
+        Ok(after) => i64::try_from(after.as_millis()).unwrap_or(i64::MAX),
+        // Clamped above `MTIME_UNKNOWN`.
+        Err(before) => {
+            i64::try_from(before.duration().as_millis()).map_or(MTIME_UNKNOWN + 1, |ms| -ms)
+        }
+    };
 }
 
 /// Query parameters, already decoded except `path`.
@@ -210,6 +270,10 @@ pub struct SearchHit {
     pub score: u32,
     /// Char positions within `path` that matched, sorted.
     pub indices: Vec<u32>,
+    /// File size in bytes; 0 for a folder or when unknown.
+    pub size: u64,
+    /// Modified time in ms since the Unix epoch; 0 when unknown or before 1970.
+    pub mtime: u64,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -217,6 +281,8 @@ pub struct SearchResponse {
     pub results: Vec<SearchHit>,
     pub truncated: bool,
     pub indexing: bool,
+    /// The query's tokens that were taken as filters, lowercased, in query order.
+    pub filters: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -401,13 +467,23 @@ impl Search {
         if q.q.len() > MAX_QUERY_BYTES {
             return Err(QueryError::QueryTooLong);
         }
-        let pattern = Pattern::parse(&q.q, CaseMatching::Smart, Normalization::Smart);
-        if q.q.trim().is_empty() || pattern.atoms.is_empty() {
+        let parsed = filter::parse(&q.q);
+        let pattern = Pattern::parse(&parsed.name, CaseMatching::Smart, Normalization::Smart);
+        // `None` for a query of filters only. Blank text beside them is not a name: nucleo
+        // splits on spaces alone, so it can make an atom of a lone tab.
+        let pattern =
+            (!parsed.name.trim().is_empty() && !pattern.atoms.is_empty()).then_some(pattern);
+        if pattern.is_none() && parsed.filters.is_empty() {
             return Err(QueryError::EmptyQuery);
         }
-        if pattern.atoms.len() > MAX_ATOMS {
+        if pattern.as_ref().is_some_and(|p| p.atoms.len() > MAX_ATOMS) {
             return Err(QueryError::TooManyAtoms);
         }
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+        let resolved_filters = parsed.filters.resolve(now_ms);
+        let filters = parsed.filters.tokens().to_vec();
         let prefix = match q.path.as_deref() {
             None | Some("") => None,
             Some(p) => {
@@ -473,6 +549,7 @@ impl Search {
                             results: Vec::new(),
                             truncated: false,
                             indexing: true,
+                            filters,
                         });
                     }
                 }
@@ -492,7 +569,8 @@ impl Search {
             let _permit = permit;
             run_query(
                 &index,
-                &pattern,
+                pattern.as_ref(),
+                resolved_filters,
                 prefix.as_deref(),
                 hidden,
                 limit,
@@ -506,6 +584,7 @@ impl Search {
             results,
             truncated,
             indexing: false,
+            filters,
         })
     }
 
@@ -622,17 +701,22 @@ pub fn dir_size(
     out
 }
 
-/// Ordering key: higher score first, then shorter path, then index order.
-type Key = (u32, Reverse<usize>, Reverse<usize>);
+/// Ordering key: higher rank first, then shorter path, then index order. The rank is the fuzzy
+/// score, or [`Resolved::rank`] for filters with no words to match.
+type Key = (u64, Reverse<usize>, Reverse<usize>);
 
 /// Indexes with more entries than this are scanned on several threads.
 const PARALLEL_QUERY_MIN: usize = 32_768;
 /// Most threads one query uses.
 const MAX_QUERY_THREADS: usize = 4;
 
+/// The best `limit` hits. `pattern` is `None` for a query of filters only, whose hits have no
+/// score or indices.
+#[allow(clippy::too_many_arguments)]
 fn run_query(
     index: &Index,
-    pattern: &Pattern,
+    pattern: Option<&Pattern>,
+    filters: Option<Resolved>,
     prefix: Option<&str>,
     hidden: bool,
     limit: usize,
@@ -644,6 +728,7 @@ fn run_query(
     }
     let scan = QueryScan {
         pattern,
+        filters,
         prefix,
         hidden,
         limit,
@@ -690,7 +775,12 @@ fn run_query(
         .filter_map(|(_, _, Reverse(i))| {
             let e = &index.entries[i];
             let mut indices = Vec::new();
-            let score = score_entry(e, pattern, &mut matcher, &mut buf, Some(&mut indices))?;
+            let score = match pattern {
+                Some(pattern) => {
+                    score_entry(e, pattern, &mut matcher, &mut buf, Some(&mut indices))?
+                }
+                None => 0,
+            };
             Some(SearchHit {
                 path: e.path.clone(),
                 name: e.name().to_owned(),
@@ -698,13 +788,17 @@ fn run_query(
                 is_dir: e.is_dir,
                 score,
                 indices,
+                size: if e.size == SIZE_UNKNOWN { 0 } else { e.size },
+                // Both a time before 1970 and `MTIME_UNKNOWN` are negative.
+                mtime: u64::try_from(e.mtime_ms).unwrap_or(0),
             })
         })
         .collect()
 }
 
 struct QueryScan<'a> {
-    pattern: &'a Pattern,
+    pattern: Option<&'a Pattern>,
+    filters: Option<Resolved>,
     prefix: Option<&'a str>,
     hidden: bool,
     limit: usize,
@@ -716,6 +810,7 @@ struct QueryScan<'a> {
 fn top_keys(index: &Index, range: std::ops::Range<usize>, scan: &QueryScan<'_>) -> Vec<Key> {
     let QueryScan {
         pattern,
+        filters,
         prefix,
         hidden,
         limit,
@@ -723,6 +818,10 @@ fn top_keys(index: &Index, range: std::ops::Range<usize>, scan: &QueryScan<'_>) 
         cancelled,
     } = *scan;
     let everything = filter.uniform() == Some(true);
+    // A negated word only excludes and scores 0, so with no other word every hit would tie:
+    // the filters order those, as they do a query of filters only.
+    let filter_order =
+        filters.filter(|_| pattern.is_none_or(|p| p.atoms.iter().all(|atom| atom.negative)));
     let mut matcher = Matcher::new(nucleo_matcher::Config::DEFAULT.match_paths());
     let mut buf = Vec::new();
     let mut heap: BinaryHeap<Reverse<Key>> = BinaryHeap::with_capacity(limit + 1);
@@ -744,10 +843,19 @@ fn top_keys(index: &Index, range: std::ops::Range<usize>, scan: &QueryScan<'_>) 
         {
             continue;
         }
-        let Some(score) = score_entry(e, pattern, &mut matcher, &mut buf, None) else {
+        // Only now that the caller can read the entry do its size and time matter.
+        if filters.is_some_and(|f| !f.matches(e.is_dir, e.size, e.mtime_ms)) {
             continue;
+        }
+        let score = match pattern {
+            Some(pattern) => match score_entry(e, pattern, &mut matcher, &mut buf, None) {
+                Some(score) => score,
+                None => continue,
+            },
+            None => 0,
         };
-        let key = (score, Reverse(e.path.len()), Reverse(i));
+        let rank = filter_order.map_or(u64::from(score), |f| f.rank(e.size, e.mtime_ms));
+        let key = (rank, Reverse(e.path.len()), Reverse(i));
         if heap.len() < limit {
             heap.push(Reverse(key));
         } else if heap.peek().is_some_and(|min| key > min.0) {
@@ -854,7 +962,8 @@ mod tests {
         let cancelled = AtomicBool::new(true);
         let hits = run_query(
             &index,
-            &pattern,
+            Some(&pattern),
+            None,
             None,
             false,
             10,
@@ -864,14 +973,133 @@ mod tests {
         assert!(hits.is_empty(), "{hits:?}");
     }
 
+    // The index holds up to `MAX_ENTRIES` (1,000,000) of them.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn index_entry_stays_small() {
+        assert!(std::mem::size_of::<IndexEntry>() <= 80);
+    }
+
+    #[test]
+    fn hit_without_metadata_has_zero_size_and_mtime() {
+        let root = Path::new("/r");
+        let index = Index {
+            entries: make_entry(root, Path::new("/r/hit.txt"), false)
+                .into_iter()
+                .collect(),
+            truncated: false,
+        };
+        let pattern = Pattern::parse("hit", CaseMatching::Smart, Normalization::Smart);
+        let hits = run_query(
+            &index,
+            Some(&pattern),
+            None,
+            None,
+            false,
+            10,
+            &ReadFilter::all(),
+            &AtomicBool::new(false),
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!((hits[0].size, hits[0].mtime), (0, 0));
+    }
+
+    #[test]
+    fn entry_without_metadata_matches_names_but_no_filter() {
+        let root = Path::new("/r");
+        let index = Index {
+            entries: [("/r/hit.txt", false), ("/r/hits", true)]
+                .into_iter()
+                .filter_map(|(path, is_dir)| make_entry(root, Path::new(path), is_dir))
+                .collect(),
+            truncated: false,
+        };
+        assert_eq!(found(&index, "hit", None, 10).len(), 2);
+        for filters in [
+            "size:>=0",
+            "size:<1tb",
+            "newer:99999999999y",
+            "older:0m",
+            "older:99999999999y",
+        ] {
+            for q in [filters.to_owned(), format!("hit {filters}")] {
+                let hits = found(&index, &q, None, 10);
+                assert!(hits.is_empty(), "{q}: {hits:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn build_index_stores_size_and_modified_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("folder")).unwrap();
+        let set = |name: &str, time| {
+            let path = root.join(name);
+            std::fs::write(&path, b"hello").unwrap();
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(time).unwrap();
+        };
+        set(
+            "new.txt",
+            UNIX_EPOCH + Duration::from_millis(1_700_000_000_123),
+        );
+        set("old.txt", UNIX_EPOCH - Duration::from_secs(60));
+        let index = build_index(
+            &root,
+            IndexOpts {
+                names: Default::default(),
+                follow_external_symlinks: false,
+                max_entries: MAX_ENTRIES,
+            },
+        );
+        let entry = |path: &str| index.entries.iter().find(|e| e.path == path).unwrap();
+        let new = entry("/new.txt");
+        assert_eq!((new.size, new.mtime_ms), (5, 1_700_000_000_123));
+        assert_eq!(entry("/old.txt").mtime_ms, -60_000);
+        let folder = entry("/folder/");
+        assert_eq!(folder.size, 0);
+        assert!(folder.mtime_ms > 0, "{}", folder.mtime_ms);
+    }
+
+    /// The pattern and filters of `q`, as `query_as` hands them on.
+    fn split_query(q: &str) -> (Option<Pattern>, Option<Resolved>) {
+        let parsed = filter::parse(q);
+        let pattern = Pattern::parse(&parsed.name, CaseMatching::Smart, Normalization::Smart);
+        let now_ms = 1_800_000_000_000;
+        (
+            (!pattern.atoms.is_empty()).then_some(pattern),
+            parsed.filters.resolve(now_ms),
+        )
+    }
+
+    /// The paths `run_query` returns for `q`, for a caller who reads everything.
+    fn found(index: &Index, q: &str, prefix: Option<&str>, limit: usize) -> Vec<String> {
+        let (pattern, filters) = split_query(q);
+        run_query(
+            index,
+            pattern.as_ref(),
+            filters,
+            prefix,
+            false,
+            limit,
+            &ReadFilter::all(),
+            &AtomicBool::new(false),
+        )
+        .into_iter()
+        .map(|h| h.path)
+        .collect()
+    }
+
     /// One pass over the whole index, the way queries ran before they were split.
     fn single_pass(index: &Index, q: &str, prefix: Option<&str>, limit: usize) -> Vec<String> {
-        let pattern = Pattern::parse(q, CaseMatching::Smart, Normalization::Smart);
+        let (pattern, filters) = split_query(q);
         let mut keys = top_keys(
             index,
             0..index.entries.len(),
             &QueryScan {
-                pattern: &pattern,
+                pattern: pattern.as_ref(),
+                filters,
                 prefix,
                 hidden: false,
                 limit,
@@ -883,6 +1111,49 @@ mod tests {
         keys.into_iter()
             .map(|(_, _, Reverse(i))| index.entries[i].path.clone())
             .collect()
+    }
+
+    #[test]
+    fn filters_order_a_query_of_only_negated_words() {
+        let root = Path::new("/r");
+        let now_ms: i64 = 1_800_000_000_000;
+        let day_ms: i64 = 86_400_000;
+        // The shorter the path, the older and smaller the file.
+        let index = Index {
+            entries: [
+                ("/r/a.txt", 10, 3),
+                ("/r/middle.txt", 20, 2),
+                ("/r/the-longest.txt", 30, 1),
+                ("/r/tmp.txt", 40, 0),
+            ]
+            .into_iter()
+            .filter_map(|(path, size, days_old)| {
+                let mut e = make_entry(root, Path::new(path), false)?;
+                e.size = size;
+                e.mtime_ms = now_ms - days_old * day_ms;
+                Some(e)
+            })
+            .collect(),
+            truncated: false,
+        };
+        let longest_first = ["/the-longest.txt", "/middle.txt", "/a.txt"];
+        let shortest_first = ["/a.txt", "/middle.txt", "/the-longest.txt"];
+        for (q, want) in [
+            ("newer:7d !tmp", longest_first),
+            ("newer:7d !tmp !zzz", longest_first),
+            ("size:>0 !tmp", longest_first),
+            ("size:<1kb !tmp", shortest_first),
+            ("older:0m !tmp", shortest_first),
+        ] {
+            assert_eq!(found(&index, q, None, 10), want, "{q}");
+            assert_eq!(found(&index, q, None, 1), want[..1], "{q}");
+        }
+        // A word to match keeps the score's order, and so does a query with no filter.
+        assert_eq!(
+            found(&index, "txt !tmp newer:7d", None, 10),
+            found(&index, "txt !tmp", None, 10)
+        );
+        assert_eq!(found(&index, "!tmp", None, 10), shortest_first);
     }
 
     #[test]
@@ -903,26 +1174,25 @@ mod tests {
             }
         }
         assert!(index.entries.len() > PARALLEL_QUERY_MIN);
+        // Sizes and times that repeat, so a filter-only order has ties across chunks.
+        for (i, e) in index.entries.iter_mut().enumerate() {
+            e.size = (i % 1009) as u64;
+            e.mtime_ms = (i % 997) as i64;
+        }
         for (q, prefix, limit) in [
             ("needle3", None, 100),
             ("file 7", None, 1),
             ("sub1 txt", Some("/dir4/"), 1000),
             ("zzzz", None, 100),
             ("d", None, 1000),
+            ("size:>500", None, 100),
+            ("size:<3", Some("/dir4/"), 1000),
+            ("older:1d", None, 1000),
+            ("needle3 size:>1000", None, 100),
+            ("size:>500 !needle3", None, 100),
+            ("older:1d !sub1", Some("/dir4/"), 1),
         ] {
-            let pattern = Pattern::parse(q, CaseMatching::Smart, Normalization::Smart);
-            let got: Vec<String> = run_query(
-                &index,
-                &pattern,
-                prefix,
-                false,
-                limit,
-                &ReadFilter::all(),
-                &AtomicBool::new(false),
-            )
-            .into_iter()
-            .map(|h| h.path)
-            .collect();
+            let got = found(&index, q, prefix, limit);
             assert_eq!(got, single_pass(&index, q, prefix, limit), "{q}");
             assert!(got.len() <= limit);
         }

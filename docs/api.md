@@ -161,7 +161,7 @@ GET|HEAD /__serv/health      text/plain "ok"; no login needed
 GET|HEAD /__serv?login&next=<path>   401 until signed in, then 303 to next (see below)
 GET  /__serv/api/info        {version, rootName, title?, file: Entry|null, writable, can, auth, user: string|null, signIn: string|null, tls, liveReload, thumbs, readme, ffmpeg, lanUrls[], maxUpload|null, maxEdit}
 GET  /__serv/api/list?path=&hidden=1   Listing  (also: GET /<dir>/ with Accept: application/json)
-GET  /__serv/api/search?q=&path=&limit=&hidden=1   {results:[{path,name,kind,isDir,score,indices[]}], truncated, indexing}
+GET  /__serv/api/search?q=&path=&limit=&hidden=1   {results:[{path,name,kind,isDir,size,mtime,score,indices[]}], truncated, indexing, filters[]}
 GET  /__serv/api/size?path=          {bytes, files, partial}
 GET  /__serv/api/meta?path=          {width?, height?, exif: {label: value}|null, orientation?, video?: {codec, width, height, durationMs}}
 GET  /__serv/api/subtitles?path=     {tracks:[{path, src, lang|null, label, format: "vtt"|"srt"}]}
@@ -218,15 +218,46 @@ method returns 405 with code `bad_request`.
   serv can't read gives 403 `forbidden`.
   A folder with more than 100,000 entries is refused with 507 `too_many_entries` (`the folder has more than 100000 entries`), never a shorter list. The count is of every name in the folder, hidden, unreadable and filtered ones included, so `hidden=1` and `--hide` don't change it. The folder is still listed in its parent, and its files are still served by URL.
   With permissions, the caller needs `read` on the folder (401 or 403 otherwise). Child folders the caller can't read are left out, judged at their real location, and so are symlinks whose target they can't read. A link that is left out never shows its `linkTarget`. Plain files are never left out. `parent` is `null` when the caller can't read the parent. A folder that is hidden from its parent can still be listed by URL, and has `parent: null`.
-- **search**: `q` is required. An empty query, a decoded query longer than 256 UTF-8 bytes,
-  or a query with more than 16 fuzzy search atoms gives 400. `limit` defaults to 100 and is
+- **search**: `q` is required, and a query of only filters (below) counts. An empty query, a decoded query longer than 256 UTF-8 bytes,
+  or a query with more than 16 fuzzy search atoms gives 400. Filters don't count toward the 16, but they do count toward the 256 bytes. `limit` defaults to 100 and is
   clamped to 1..1000; a non-number gives 400. `path` scopes results to a folder. A readable
   file scope gives 400.
   `hidden=1` includes dotfiles, and is ignored with `--no-dotfiles`. Names matching `--hide`, and anything under a folder that matches, are never indexed or counted in folder sizes. `indices` are sorted
   char positions within `path` that matched. `indexing` is true, with empty `results`, when
   the first index build takes longer than 300 ms. `truncated` is true when the index hit its
   cap of 1,000,000 entries, not when `limit` cut the results.
-  With permissions, search is never refused for its scope. It returns only the hits the caller can read, judged at their real location (a link hit at its target), and `limit` counts only those. When the caller can't read the `path` folder, the answer is an empty 200, built from the rules and the path as asked without touching the disk, so a missing folder and a closed one look the same. The index itself is shared.
+  Each hit has `size` in bytes (0 for a folder or when unknown) and `mtime` in epoch ms (0 when unknown or before 1970); a symlink has its target's. `filters` lists the query's tokens that were taken as filters, lowercased and in query order, `[]` when there are none. Sizes and times are as of the last index build, so a file changed in place matches its old values until a rebuild, like a new name. A query that arrives more than 10 seconds after the last build starts one, and is still answered from the old index.
+  With permissions, search is never refused for its scope. It returns only the hits the caller can read, judged at their real location (a link hit at its target), and `limit` counts only those. When the caller can't read the `path` folder, the answer is an empty 200, built from the rules and the path as asked without touching the disk, so a missing folder and a closed one look the same. The index itself is shared. Filters run after the read check, so they only ever look at entries the caller can read, and neither `filters` nor `truncated` depends on who is asking.
+
+  **Filters.** A word of `q` (split on spaces) that is exactly one of these filters by size or modified time instead of by name. A filter has no spaces inside, and case is ignored.
+
+  ```
+  size-filter = "size:" [ ">=" | "<=" | ">" | "<" | "=" ] number [ size-unit ]
+  number      = 1*DIGIT [ "." 1*9DIGIT ]
+  size-unit   = "b" | "k" | "kb" | "kib" | "m" | "mb" | "mib" | "g" | "gb" | "gib" | "t" | "tb" | "tib"
+  date-filter = ( "newer:" | "older:" ) 1*DIGIT ( "m" | "h" | "d" | "w" | "y" )
+  ```
+
+  | Part | Meaning |
+  | --- | --- |
+  | `>`, `>=`, `<`, `<=`, `=` | Compare the file's size. No operator means `=`, so `size:0` finds empty files. |
+  | no unit, `b` | Bytes. A size with a fraction is rounded down to whole bytes. |
+  | `k`, `kb`, `kib` | 1024 bytes. |
+  | `m`, `mb`, `mib` | 1024² bytes. |
+  | `g`, `gb`, `gib` | 1024³ bytes. |
+  | `t`, `tb`, `tib` | 1024⁴ bytes. |
+  | `newer:N`, `older:N` | Modified within the last N units, or longer ago than that, by the server's clock. |
+  | `m`, `h`, `d`, `w`, `y` in a date | Minutes, hours, days, weeks (7 days), years (365 days). |
+
+  - All filters must pass. A combination nothing can satisfy, such as `size:>1gb size:<1mb`, is an empty 200.
+  - A word that is not a valid filter, such as `size:big` or `newer:7`, stays part of the name query and is not an error. `'` in front searches for the literal text: `'newer:7d`.
+  - A size filter matches files only. A date filter matches files and folders, each by its own modified time.
+  - An entry whose metadata could not be read matches no filter, but still matches by name.
+  - A number too large to hold counts as the largest possible instead of failing.
+
+  With filters and no name, every `score` is 0, `indices` is empty, and the first filter sets the order: `size:` with `>`, `>=`, `=` or no operator is largest first, `size:` with `<` or `<=` smallest first, `newer:` newest first and `older:` oldest first. Ties go to the shorter path. Negated words (`!tmp`) exclude results but don't change the filter's order, so a name made only of them is ordered this way too. With any other word in the name, the order is the name match's, as without filters.
+
+  Files over 100 MB modified in the last 7 days: `curl 'http://127.0.0.1:8080/__serv/api/search?q=size:%3E100mb+newer:7d'`
 - **size**: totals for a folder, recursive, without following symlinks. `path` defaults to
   `/`; a file gives 400. `partial` is true when the walk hit its deadline. Results are cached
   for 30 seconds, per caller. With permissions, `read` on the folder is needed (401 or 403), and subtrees the caller can't read are not counted.
