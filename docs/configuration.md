@@ -98,7 +98,7 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `--no-compress`                   | Turn off on-the-fly brotli and gzip compression | `SERV_NO_COMPRESS` |
 | `-e`, `--ext <EXT>`               | Extension tried for extension-less paths. Default `html` | `SERV_EXT` |
 | `-s`, `--silent`                  | No banner and no request log on the terminal. A `--log-file` is still written | `SERV_SILENT` |
-| `--cors[=HEADERS]`                | Enable CORS, optionally with extra allowed headers | `SERV_CORS` |
+| `--cors[=HEADERS]`                | Enable CORS, optionally with extra allowed headers. [Never for a name from `--auth-header`](auth.md#other-websites) | `SERV_CORS` |
 | `--allowed-hosts <HOST>[,<HOST>...]` | Protect against DNS rebinding by allowing only literal IPs, localhost names, and [listed hostnames](#allowed-hosts). Writes that aren't signed in, or are signed in by `--auth-header`, also work on the listed hostnames | `SERV_ALLOWED_HOSTS` |
 | `--header <NAME: VALUE>`          | Add a [header](#custom-headers) to every response, like `--header 'X-Frame-Options: DENY'`. Repeat it for more. It never replaces a header serv sets | `SERV_HEADER` |
 | `-o[=PATH]`                       | Open the browser after starting | `SERV_OPEN` |
@@ -354,7 +354,7 @@ serv --header 'X-Frame-Options: DENY' --header 'Referrer-Policy: no-referrer'
 
 The headers go on every response serv sends: files, the file browser and its assets, the JSON API, WebDAV, and also errors (401, 403, 404, 405), redirects, `304 Not Modified` and responses from a `-P` upstream.
 
-- **A custom header never replaces one the response already has.** The check is per response and per name: if the response already carries a header of that name (in any case), serv adds none of your values for that name. So serv's own security headers, its CORS headers and its `Cache-Control` can't be weakened by accident. Two cases come up often:
+- **A custom header never replaces one the response already has.** The check is per response and per name: if the response already carries a header of that name (in any case), serv adds none of your values for that name. So serv's own security headers, its CORS headers and its `Cache-Control` can't be weakened by accident. A response to a name from a proxy's header has [no CORS headers of serv's](auth.md#other-websites), so a custom one does land there. Two cases come up often:
   - A custom `Content-Security-Policy` covers your files, but the file browser's own pages keep serv's policy.
   - Set `Cache-Control` with `-c`. A custom one only lands on responses where serv sends none. The JSON API (and its errors) always sends `Cache-Control: no-store`, so a custom one never makes a folder listing stale.
 - **The same name twice sends both values**, as separate header lines in the order given, on every response where serv doesn't set that name. Use it for two `Content-Security-Policy` policies or two `Link` headers.

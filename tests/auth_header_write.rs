@@ -12,7 +12,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::Router;
 use axum::extract::{Request, State};
-use reqwest::header::{ALLOW, AUTHORIZATION, HOST, ORIGIN, WWW_AUTHENTICATE};
+use axum::response::IntoResponse;
+use reqwest::header::{
+    ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS,
+    ALLOW, AUTHORIZATION, HOST, ORIGIN, WWW_AUTHENTICATE,
+};
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
 use serde_json::{Value, json};
 use serv::access::FileRule;
@@ -414,6 +418,58 @@ async fn the_header_goes_on_to_the_upstream() {
     assert_error(res, StatusCode::FORBIDDEN, "auth_header_refused", "carol").await;
     assert_eq!(up.hits.load(Ordering::SeqCst), 3);
     assert_eq!(snapshot(s.root_path()), before);
+}
+
+/// A `-P` upstream that lets every site read its answers, with the visitor's cookies.
+async fn cors_upstream() -> String {
+    async fn answer() -> impl IntoResponse {
+        (
+            [
+                (ACCESS_CONTROL_ALLOW_ORIGIN, "https://app.example"),
+                (ACCESS_CONTROL_ALLOW_CREDENTIALS, "true"),
+                (ACCESS_CONTROL_EXPOSE_HEADERS, "x-total"),
+            ],
+            "from the upstream",
+        )
+    }
+    let app = Router::new().fallback(answer);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    url
+}
+
+#[tokio::test]
+async fn an_upstreams_cors_headers_stop_at_a_header_identity() {
+    let up = cors_upstream().await;
+    for cors in [false, true] {
+        let s = server(MIXED, |c| {
+            c.proxy = Some(up.clone());
+            c.cors = cors.then(Vec::new);
+        })
+        .await;
+        for method in ["GET", "POST", "OPTIONS"] {
+            let res = send(request(&s, method, "/missing").header(HEADER, "bob")).await;
+            assert_eq!(res.status(), StatusCode::OK, "cors={cors} {method}");
+            for name in res.headers().keys() {
+                assert!(
+                    !name.as_str().starts_with("access-control-"),
+                    "cors={cors} {method}: {name}"
+                );
+            }
+        }
+        // Anyone else gets what they got before: `--cors` says any origin, over the upstream.
+        let expected = if cors { "*" } else { "https://app.example" };
+        let anonymous = request(&s, "GET", "/missing");
+        let password = request(&s, "GET", "/missing").basic_auth(ALICE.0, Some(ALICE.1));
+        for req in [anonymous, password] {
+            let res = send(req).await;
+            assert_eq!(res.headers()[ACCESS_CONTROL_ALLOW_ORIGIN], expected);
+            assert_eq!(res.headers()[ACCESS_CONTROL_ALLOW_CREDENTIALS], "true");
+        }
+    }
 }
 
 #[tokio::test]

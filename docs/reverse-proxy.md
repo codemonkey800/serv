@@ -105,6 +105,7 @@ Before you rely on it:
 - **Some things still need a serv password:** `curl -T`, other `PUT` and `PATCH` uploads to a file's own path, and WebDAV writes. Once any user has a password, WebDAV reads need one too.
 - **You can mix both kinds of user.** One with a password can also sign in with it, if the proxy passes `Authorization` through. serv checks that header first, so a password it doesn't know is a 401, whatever the other header says.
 - **A 403 `auth_header_refused` on every request** usually means the proxy's address isn't listed. serv logs the first address it refused.
+- **Other websites can't read what the proxy signs in to**, even with [`--cors`](auth.md#other-websites).
 
 ### nginx with `auth_basic`
 

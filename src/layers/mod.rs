@@ -31,6 +31,9 @@
 //! declared user, and any other value is a 403, never anonymous. The header is left on the
 //! request: it is no secret, and a `-P` upstream is one more hop of the same chain.
 //!
+//! A response to a caller it named carries no `Access-Control-*` header, whether `--cors` or a
+//! `-P` upstream set one, because such a proxy may add its header to another site's request.
+//!
 //! A request with no login passes as anonymous only when some access rule grants `anyone`
 //! something, and each route then checks its own path; otherwise it is a 401. A 401 carries the
 //! challenge only when some user has a password, as nothing could answer it otherwise. Under
@@ -200,6 +203,9 @@ pub fn apply(router: Router, s: &AppState) -> Router {
             }
             req.extensions_mut().insert(caller.clone());
             let mut res = next.run(req).await;
+            if matches!(caller, Caller::Proxied(_)) {
+                strip_cors(res.headers_mut());
+            }
             res.extensions_mut().insert(caller);
             res
         }
@@ -238,6 +244,20 @@ pub fn apply(router: Router, s: &AppState) -> Router {
     router = headers::layer(router, &s.headers);
 
     router
+}
+
+/// Removes every `Access-Control-*` header. A proxy that knows people by their connection, like
+/// Tailscale Serve, adds its header to any site's plain `fetch`, so what the caller it names
+/// gets must not be readable from another origin, whoever said it could be.
+fn strip_cors(headers: &mut HeaderMap) {
+    let names: Vec<HeaderName> = headers
+        .keys()
+        .filter(|name| name.as_str().starts_with("access-control-"))
+        .cloned()
+        .collect();
+    for name in names {
+        headers.remove(name);
+    }
 }
 
 /// The `Host` header takes precedence over the URI authority (used by HTTP/2).

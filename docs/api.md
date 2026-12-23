@@ -114,6 +114,11 @@ header. The gate checks in this order:
    the header.
 5. No header, or an empty one: as under **No `Authorization`** above.
 
+A response to a user named by the header carries no `Access-Control-*` header, whatever its
+status, preflights included: neither `--cors`'s nor a `-P` upstream's. A proxy that knows people
+by their connection adds the header to another site's `fetch`. A header given with `--header` is
+still added.
+
 The peer is the other end of the connection, never `X-Forwarded-For`, and a Unix socket is
 trusted only with `--trusted-proxy unix`. `/__serv/health` answers whatever the request
 carries, and under `/dav` the challenge above comes first. A header sign-in or refusal never

@@ -9,7 +9,10 @@ mod common;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use reqwest::header::{CACHE_CONTROL, LOCATION, RETRY_AFTER, WWW_AUTHENTICATE};
+use reqwest::header::{
+    ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_REQUEST_METHOD,
+    CACHE_CONTROL, LOCATION, ORIGIN, RETRY_AFTER, WWW_AUTHENTICATE,
+};
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
 use serde_json::{Value, json};
 use serv::access::FileRule;
@@ -344,6 +347,60 @@ async fn no_challenge_when_no_user_has_a_password() {
         );
         assert_error(res, StatusCode::UNAUTHORIZED, "unauthorized", "anonymous").await;
     }
+}
+
+/// The ways to get at the closed folder, and who is signed in.
+const PRIVATE: [&str; 5] = [
+    "/private/s.txt",
+    "/private/",
+    "/private/?simple",
+    "/__serv/api/list?path=/private",
+    "/__serv/api/info",
+];
+
+fn assert_no_cors(res: &Response, what: &str) {
+    for name in res.headers().keys() {
+        assert!(
+            !name.as_str().starts_with("access-control-"),
+            "{what}: {name}"
+        );
+    }
+}
+
+/// A preflight for a `GET` of `path` from another site.
+fn preflight(s: &TestServer, path: &str) -> RequestBuilder {
+    s.client
+        .request(Method::OPTIONS, s.at(path))
+        .header(ORIGIN, "http://other.example")
+        .header(ACCESS_CONTROL_REQUEST_METHOD, "GET")
+}
+
+#[tokio::test]
+async fn cors_never_opens_a_header_identity_to_another_site() {
+    // A proxy that knows people by their connection adds the header to any site's `fetch`.
+    let s = server("127.0.0.1", |c| c.cors = Some(Vec::new())).await;
+    for path in PRIVATE.into_iter().chain(["/a.txt", "/private/missing"]) {
+        let res = send(named(&s, path, "bob").header(ORIGIN, "http://other.example")).await;
+        assert_no_cors(&res, path);
+        let res = send(preflight(&s, path).header(HEADER, "bob")).await;
+        assert_no_cors(&res, path);
+    }
+
+    // Everyone else keeps what `--cors` gives.
+    let anonymous = get(&s, "/a.txt");
+    let password = get(&s, "/private/s.txt").basic_auth(ALICE.0, Some(ALICE.1));
+    for req in [anonymous, password] {
+        let res = send(req.header(ORIGIN, "http://other.example")).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()[ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+    }
+    let res = send(preflight(&s, "/a.txt")).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()[ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+    assert_eq!(
+        res.headers()[ACCESS_CONTROL_ALLOW_METHODS],
+        "GET,HEAD,OPTIONS"
+    );
 }
 
 #[tokio::test]

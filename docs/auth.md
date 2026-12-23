@@ -105,6 +105,14 @@ The proxy adds the header without the client asking, as a browser does with a co
 | [WebDAV](webdav.md) reads | Only when no user has a password. Otherwise `/dav/` asks for one |
 | WebDAV writes and locks | No. They need a password |
 
+### Other websites
+
+A response to a name from the header carries no `Access-Control-*` header, whatever its status, preflights included. So another website's script can't read it, even with `--cors`. That matters with a proxy that knows people by their connection, such as Tailscale Serve: it adds the header to any site's plain `fetch`.
+
+- **`-P` upstreams too.** serv removes the upstream's `Access-Control-*` headers from such a response, with or without `--cors`, because it can't tell whether the upstream allowed for a sign-in that any site's request picks up.
+- **Everyone else is unchanged.** Anonymous visitors and password sign-ins get the CORS headers they got before.
+- **`--header` is yours.** A header you add with [`--header`](configuration.md#custom-headers) is still sent, so don't add `Access-Control-Allow-Origin` that way here.
+
 ### Refused headers
 
 These get a 403 with the error code `auth_header_refused`, and never the anonymous view. The [health check](configuration.md#health-check) still answers.
