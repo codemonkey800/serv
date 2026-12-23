@@ -7,8 +7,9 @@ The README shows the rows where serv, miniserve and dufs differ most. This is th
 | Single binary, no runtime | ✅ | ✅ | ✅ | Needs Python |
 | Grid view with thumbnails | ✅ Images, video and audio cover art | — | — | — |
 | In-browser viewers | ✅ 12 kinds | README only | Plain-text editor | — |
-| Search | Fuzzy, recursive | Name filter, one folder | Recursive name match | — |
+| Search | Fuzzy, recursive, with size and date filters | Name filter, one folder | Recursive name match | — |
 | Upload, rename, move, delete | ✅ | Upload, new folder, delete | ✅ | — |
+| Trash for deleted files | ✅ With `--trash`, not on Windows | — | — | — |
 | Download a folder | Zip, tar or tar.gz | Tar or zip | Zip | — |
 | Live reload | ✅ | — | — | — |
 | Serve a single file | ✅ With its viewer | ✅ | ✅ | — |

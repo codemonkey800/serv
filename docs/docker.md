@@ -14,13 +14,13 @@ Stop it with Ctrl-C. The container removes itself (`--rm`).
 
 | Tag | Moves to |
 | --- | --- |
-| `X.Y.Z` (`0.2.0`) | Never. Pin this one in production |
-| `X.Y` (`0.2`) | The newest patch release of that minor version, when it is also the repository's latest release |
+| `X.Y.Z` (`0.3.0`) | Never. Pin this one in production |
+| `X.Y` (`0.3`) | The newest patch release of that minor version, when it is also the repository's latest release |
 | `X` (`0`) | The newest release of that major version, when it is also the repository's latest release |
 | `latest` | The newest release (never a pre-release) |
 
 - **Platforms.** `linux/amd64` and `linux/arm64`. Docker picks the one for your CPU.
-- **Pre-releases** (`0.2.0-rc.1`) get only their exact tag, and never move `X.Y`, `X` or `latest`. They are pushed by hand, so not every pre-release has an image.
+- **Pre-releases** (`0.3.0-rc.1`) get only their exact tag, and never move `X.Y`, `X` or `latest`. They are pushed by hand, so not every pre-release has an image.
 - **Attestation.** Every image is attested with GitHub's build provenance. Check one with the [GitHub CLI](https://cli.github.com/):
 
   ```sh
@@ -129,7 +129,7 @@ services:
 ```
 
 - **`read_only: true`** makes the image's root filesystem read-only. serv writes only to the thumbnail cache, so give it a `tmpfs` (thumbnails are rebuilt after a restart) or a named volume (see [Thumbnails and ffmpeg](#thumbnails-and-ffmpeg)).
-- **Pin a version** (`:0.2.0`) once it matters. `latest` changes at each release.
+- **Pin a version** (`:0.3.0`) once it matters. `latest` changes at each release.
 - **Publish on loopback only** (`"127.0.0.1:8080:8080"`) when a reverse proxy on the same host is the only way in.
 
 The same service in write mode, as your own user:
@@ -400,7 +400,7 @@ spec:
         fsGroup: 1000
       containers:
         - name: serv
-          image: ghcr.io/codemonkey800/serv:0.2.0
+          image: ghcr.io/codemonkey800/serv:0.3.0
           ports:
             - containerPort: 8080
           readinessProbe:

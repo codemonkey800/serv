@@ -81,7 +81,7 @@ serv --hide '*.key,node_modules' ~/project
 
 Press `/` or `Cmd+K` anywhere to open fuzzy search. Search the current folder or everything under the root. `Enter` opens the result, and `Cmd+Enter` shows it in its folder. The index is built on the server the first time you search, and it rebuilds in the background once it goes stale. The other keys are in [Keyboard shortcuts](keyboard-shortcuts.md#search).
 
-![Fuzzy search palette with matching files](images/search.png)
+![Search palette filtering "mand" by size and date, with a chip for each filter and the size and age of each result](images/search.png)
 
 **Filters.** Type a size or date filter in the search box, alone or next to a name.
 

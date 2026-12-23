@@ -2,18 +2,24 @@
 # Captures the real app for the README stills, at 2x. Each capture is finished in docs/demo/stills/.
 #
 #   docs/demo/capture-stills.sh [OUT]    (default OUT: docs/demo/stills/assets/capture)
+#   ONLY=search docs/demo/capture-stills.sh      (one shot; default: all of them)
 #
 # Needs a built serv (SERV, default target/release/serv), the fixture (docs/demo/fixture.sh) and playwright-cli.
 #
 #   write-upload.png   write mode in the light theme, with four uploads in the queue. Uploads are throttled
 #                      to 64 KB/s with the DevTools protocol, so the queue shows real progress mid-flight.
+#   search.png         the search palette in the light theme, with a name, a size filter and a date filter.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=${1:-$HERE/stills/assets/capture}
 FIXTURE=${FIXTURE:-/tmp/serv-demo}
 SERV=${SERV:-$HERE/../../target/release/serv}
+ONLY=${ONLY:-}
+case "$ONLY" in ""|write-upload|search) ;; *) echo "no such shot: $ONLY" >&2; exit 2 ;; esac
 mkdir -p "$OUT"
+OUT=$(cd "$OUT" && pwd)
+want() { [[ -z "$ONLY" || "$ONLY" == "$1" ]]; }
 [[ -d "$FIXTURE/Documents" ]] || "$HERE/fixture.sh" "$FIXTURE"
 DOC="$FIXTURE/Documents"
 
@@ -37,26 +43,42 @@ with open(f"{sys.argv[1]}/photos-2026.zip", "wb") as f:
     f.write(rnd.randbytes(1_200_000))
 EOF
 
+# --- the search shot's folder: the fixture, dated so results show different ages -------------
+FIND="$WORK/find"
+mkdir -p "$FIND"
+cp -r "$FIXTURE/Pictures" "$FIXTURE/Documents" "$FIND/"
+find "$FIND" -type f -exec touch -d '-40 days' {} +
+touch -d '-3 hours' "$FIND/Documents/mandelbrot-zoom.mp4"
+touch -d '-2 days' "$FIND/Pictures/mandelbrot.jpg"
+
 log=$(mktemp)
-"$SERV" -a 127.0.0.1 -p 0 --no-qr -s --write "$WORK/share" >"$log" 2>&1 &
-serv_pid=$!
 S=serv-demo-stills
-trap 'kill $serv_pid 2>/dev/null; playwright-cli -s=$S close >/dev/null 2>&1 || true; rm -rf "$WORK"' EXIT
-for _ in $(seq 50); do
-  port=$(ss -ltnp 2>/dev/null | grep "pid=$serv_pid," | grep -o '127.0.0.1:[0-9]*' | cut -d: -f2 || true)
-  [[ -n "$port" ]] && break; sleep 0.1
-done
-URL="http://127.0.0.1:$port"
+serv_pid=
+trap 'cd /; [[ -n "$serv_pid" ]] && kill "$serv_pid" 2>/dev/null; playwright-cli -s=$S close >/dev/null 2>&1 || true; rm -rf "$WORK"; rm -f "$log"' EXIT
+serve() { # serve DIR [FLAG...]: (re)starts serv on DIR and sets URL
+  local root=$1 port=; shift
+  if [[ -n "$serv_pid" ]]; then kill "$serv_pid"; wait "$serv_pid" 2>/dev/null || true; fi
+  "$SERV" -a 127.0.0.1 -p 0 --no-qr -s "$@" "$root" >"$log" 2>&1 &
+  serv_pid=$!
+  for _ in $(seq 50); do
+    port=$(ss -ltnp 2>/dev/null | grep "pid=$serv_pid," | grep -o '127.0.0.1:[0-9]*' | cut -d: -f2 || true)
+    [[ -n "$port" ]] && break; sleep 0.1
+  done
+  URL="http://127.0.0.1:$port"
+}
+cd "$WORK"   # playwright-cli writes .playwright-cli/ into the current folder
 
 P() { playwright-cli -s=$S "$@" >/dev/null; }
-shot() { # shot NAME [SETTLE_SECONDS]
+shot() { # shot NAME [SETTLE_SECONDS] [PARK_X PARK_Y]
   sleep "${2:-0.6}"
-  P mousemove 1438 808   # park the pointer where it hovers nothing
+  P mousemove "${3:-1438}" "${4:-808}"   # park the pointer where it hovers nothing
   P screenshot --hires --filename="$OUT/$1.png"
   echo "  $1.png"
 }
 
 # --- write-upload: light theme, 1440x810 -------------------------------------
+if want write-upload; then
+serve "$WORK/share" --write
 P open --config="$HERE/playwright-light.json" "$URL/docs/"
 sleep 1
 P run-code "async page => {
@@ -68,4 +90,16 @@ P run-code "async page => {
   ]);
 }"
 shot write-upload 4
+fi
+
+# --- search: light theme, 1280x600 -------------------------------------------
+if want search; then
+serve "$FIND"
+P open --config="$HERE/playwright-light.json" "$URL/"
+P resize 1280 600   # shorter than the config's viewport, so the palette fills the shot; still 2x
+sleep 1
+P press /
+P type 'mand size:>100kb newer:7d'
+shot search 1.5 1278 598
+fi
 echo "done -> $OUT"
