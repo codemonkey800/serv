@@ -10,6 +10,7 @@ import { entry, fakeLayout, go, INFO, listing, press, resetAll, settle, stubServ
 import { ToastHost } from '../lib/toast';
 import { browseUrl, navigate } from '../app/router';
 import { WriteLayer } from '.';
+import { uploadKey } from './upload-store';
 import type { SendRequest, Transfer } from './uploads';
 
 const D = '/d/';
@@ -37,12 +38,23 @@ interface WriteCall {
  */
 const ALL_OPS: Op[] = ['read', 'upload', 'mkdir', 'rename', 'delete'];
 
-function server(initial: Entry[], opts: { writable?: boolean; maxUpload?: number | null; can?: Op[]; trashExpiry?: number | null } = {}) {
+interface ServerOptions {
+  writable?: boolean;
+  maxUpload?: number | null;
+  can?: Op[];
+  trashExpiry?: number | null;
+  user?: string | null;
+  uploadExpiry?: number;
+}
+
+function server(initial: Entry[], opts: ServerOptions = {}) {
   const info = {
     ...INFO,
     writable: opts.writable ?? true,
     maxUpload: opts.maxUpload ?? null,
     trashExpiry: opts.trashExpiry ?? null,
+    user: opts.user ?? null,
+    uploadExpiry: opts.uploadExpiry ?? 86400,
   };
   // `info` is read on every request, so a test can change it to stand for a restarted server.
   const state = { info, entries: [...initial], fail: null as null | { status: number; error: string; message: string } };
@@ -123,13 +135,14 @@ function sender() {
   return { send, calls };
 }
 
-async function mount(entries: Entry[] = files(), opts: Parameters<typeof server>[1] = {}, send = sender().send) {
+/** `send: null` mounts the layer as the app does, with the real sender. */
+async function mount(entries: Entry[] = files(), opts: ServerOptions = {}, send: ReturnType<typeof sender>['send'] | null = sender().send) {
   const s = server(entries, opts);
   go(D);
   const r = render(() => (
     <div class="app">
       <Browser />
-      <WriteLayer send={send} />
+      <WriteLayer send={send ?? undefined} />
       <ToastHost />
     </div>
   ));
@@ -584,6 +597,42 @@ describe('uploads', () => {
     const panel = screen.getByRole('region', { name: 'Uploads' });
     expect(panel).toHaveTextContent('Uploading');
     expect(panel.querySelectorAll('.q-i')).toHaveLength(3);
+  });
+
+  it("continues a remembered upload for the signed-in user within the server's upload expiry", async () => {
+    const requests: { method: string; headers: Record<string, string> }[] = [];
+    class SilentXhr {
+      upload = {};
+      onabort?: () => void;
+      request = { method: '', headers: {} as Record<string, string> };
+      open(method: string) {
+        this.request.method = method;
+        requests.push(this.request);
+      }
+      setRequestHeader(k: string, v: string) {
+        this.request.headers[k] = v;
+      }
+      send() {}
+      abort() {
+        this.onabort?.();
+      }
+    }
+    vi.stubGlobal('XMLHttpRequest', SilentXhr);
+    // Two days old: kept by this server's expiry of a week, not by the 24 h default.
+    const DAY = 24 * 60 * 60;
+    const token = '0123456789abcdef0123456789abcdef';
+    const key = uploadKey({ user: 'sam', dir: D, name: 'big.bin', size: 3, lastModified: 1000 })!;
+    const { container } = await mount(files(), { user: 'sam', uploadExpiry: 7 * DAY }, null);
+    localStorage.setItem(key, JSON.stringify({ token, at: Date.now() - 2 * DAY * 1000 }));
+
+    const input = container.querySelector('[data-upload-input]') as HTMLInputElement;
+    Object.defineProperty(input, 'files', { value: [new File(['abc'], 'big.bin', { lastModified: 1000 })], configurable: true });
+    fireEvent.change(input);
+    flush();
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatchObject({ method: 'HEAD', headers: { 'Upload-Token': token } });
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel upload of big.bin' }));
+    flush();
   });
 
   it('the picker queues files, a finished upload refreshes the folder, and cancel works', async () => {

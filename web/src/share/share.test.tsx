@@ -21,6 +21,7 @@ const baseInfo = {
   maxUpload: null,
   maxEdit: 1048576,
   trashExpiry: null,
+  uploadExpiry: 86400,
   file: null,
 };
 

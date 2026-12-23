@@ -533,6 +533,7 @@ async fn info_defaults() {
     // Loopback binds have no LAN URLs, just like the banner.
     assert_eq!(body["lanUrls"], serde_json::json!([]));
     assert!(body["maxUpload"].is_null());
+    assert_eq!(body["uploadExpiry"], 86_400);
 }
 
 #[tokio::test]
@@ -543,6 +544,7 @@ async fn info_reflects_flags() {
         c.thumbs = false;
         c.readme = false;
         c.max_upload = Some("2M".into());
+        c.upload_expiry = Some("7d".into());
         c.username = Some("u".into());
         c.password = Some("p".into());
     })
@@ -562,6 +564,7 @@ async fn info_reflects_flags() {
     assert_eq!(body["thumbs"], false);
     assert_eq!(body["readme"], false);
     assert_eq!(body["maxUpload"], 2 * 1024 * 1024);
+    assert_eq!(body["uploadExpiry"], 604_800);
 }
 
 #[tokio::test]

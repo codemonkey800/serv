@@ -13,6 +13,8 @@
 //! door (`PATCH /<path>`) is a thin wrapper that runs [`guard`], reads the name from the URL and
 //! calls them. See `docs/api.md`.
 
+use std::path::Path;
+
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
@@ -27,7 +29,7 @@ use crate::access::{Caller, Op};
 use crate::api::authz::Asker;
 use crate::safe_path;
 use crate::state::AppState;
-use crate::write::partial::{self, AppendError};
+use crate::write::partial::{self, AppendError, Done};
 use crate::write::{self, OnConflict, Placed};
 
 const UPLOAD_OFFSET: HeaderName = HeaderName::from_static("upload-offset");
@@ -232,6 +234,15 @@ async fn run<T: Send + 'static>(
         .unwrap_or_else(|e| Err(AppendError::Write(WriteError::Io(std::io::Error::other(e)))))
 }
 
+/// [`partial::Partials::recall_placed`], off the async runtime: it looks at the disk.
+async fn recall_placed(s: &AppState, root: &Path, part: &Path) -> Option<Done> {
+    let (partials, root, part) = (s.partials.clone(), root.to_path_buf(), part.to_path_buf());
+    tokio::task::spawn_blocking(move || partials.recall_placed(&root, &part))
+        .await
+        .ok()
+        .flatten()
+}
+
 /// A `PATCH`, once the door's guards are done and `path` and `name` are known.
 ///
 /// Everything that can refuse comes before the body is read: the headers, `--max-upload`, the
@@ -280,6 +291,7 @@ pub(super) async fn patch_with(
         return bad_request("the body is longer than Upload-Length allows");
     }
     let ctx = ctx(s, asker.caller.clone());
+    let root = ctx.root.clone();
 
     // Before anything is created: where the partial would be. A folder that isn't there has no
     // partial, so any offset but 0 is out of step, and nothing gets made for it. A finished
@@ -291,7 +303,7 @@ pub(super) async fn patch_with(
         match blocking(move || partial::locate(&c, &p, &n, t.as_deref())).await {
             Ok(Some(part)) => {
                 if replayable
-                    && let Some(done) = s.partials.recall(&part)
+                    && let Some(done) = recall_placed(s, &root.canon, &part).await
                     && done.total == length
                 {
                     return finished(s, door, &done.placed, length);
@@ -310,7 +322,7 @@ pub(super) async fn patch_with(
             let (partials, part) = (s.partials.clone(), part.clone());
             let waited = part.clone();
             let _ = tokio::task::spawn_blocking(move || partials.settle(&waited)).await;
-            if let Some(done) = s.partials.recall(&part)
+            if let Some(done) = recall_placed(s, &root.canon, &part).await
                 && done.total == length
             {
                 return finished(s, door, &done.placed, length);
@@ -391,7 +403,8 @@ impl Drop for Release {
 }
 
 /// A `HEAD`: where the upload stands. 0 when there is no partial, or no target folder yet; the
-/// total for an upload that just finished (see [`crate::write::partial::Partials::recall`]).
+/// total for an upload that just finished and whose file is still there (see
+/// [`crate::write::partial::Partials::recall_placed`]).
 /// Creates nothing and checks no conflicts.
 pub(super) async fn head_with(
     s: &AppState,
@@ -410,7 +423,7 @@ pub(super) async fn head_with(
         let Some(part) = partial::locate(&ctx, &path, &name, token.as_deref())? else {
             return Ok(0);
         };
-        match partials.recall(&part) {
+        match partials.recall_placed(&ctx.root.canon, &part) {
             Some(done) => Ok(done.total),
             None => partial::held(&part),
         }

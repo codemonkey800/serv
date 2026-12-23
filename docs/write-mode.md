@@ -39,7 +39,7 @@ serv -a 127.0.0.1 --allow-upload ~/inbox
 
 Anonymous resumable uploads require an `Upload-Token` of at least 16 characters on every
 `PATCH`, `HEAD` and `DELETE`. The browser generates a random token for each upload and
-keeps it for retries. See the [resumable upload API](api.md#resumable-uploads) for the allowed characters.
+keeps it for retries and for [continuing after a reload](#resumable-uploads). See the [resumable upload API](api.md#resumable-uploads) for the allowed characters.
 
 The browser hides the actions that aren't allowed, and the server refuses them with 403. Some actions need two switches:
 
@@ -122,7 +122,18 @@ To read a file, edit it and save it back, mind `--live-reload`. It adds a script
 
 ## Resumable uploads
 
-A large upload survives a flaky connection or a laptop that went to sleep. The browser does it by itself: when the connection drops, the row in the upload queue shows **Resuming…**, waits, asks serv how many bytes it already has and continues from there. Cancel, and Skip on a name conflict, free what was kept. Reloading the page starts the file again.
+A large upload survives a flaky connection or a laptop that went to sleep. The browser does it by itself: when the connection drops, the row in the upload queue shows **Resuming…**, waits, asks serv how many bytes it already has and continues from there. Cancel, and Skip on a name conflict, free what was kept.
+
+An upload also survives a reload, a closed tab or a browser restart. The browser can't keep the file itself, so pick or drop the same file into the same folder again. The row shows **Resuming…**, the bar starts where serv is, and only the rest is sent. This works until `--upload-expiry` has passed since the last bytes arrived. If serv no longer has the bytes, the upload starts from zero, with no error.
+
+- **The same file** has the same name, size and last-modified time, goes into the same folder and comes from the same signed-in user (or an anonymous visitor again). In a dropped folder, the name includes the path inside it. The contents aren't compared: a file whose size or last-modified time changed is a new upload, but one that was changed without either is treated as the same file, so only the bytes serv doesn't have yet are sent.
+- **What the browser keeps.** One small `localStorage` entry for each unfinished upload that has started, with its token and its file's details, never the contents. It is removed when the upload finishes, or when you cancel or skip it. Closing the upload panel over a failed upload removes it too. An expired entry is removed at your first upload after the page loads. The browser allows up to a minute past `--upload-expiry` (a quarter of it, when that is shorter), because its note of the last bytes can lag behind serv's.
+- **Uploaded pages.** With `--allow-upload` and no users, an uploaded HTML page isn't sandboxed. A page that someone planted can then read these entries in the browser of a visitor who opens it, and delete or add to that visitor's upload while it is unfinished. Requiring a login to upload (`--auth`) avoids this: there are no anonymous uploads then, and only people with a login can add a page.
+- **Failed uploads.** While the row is there, use **Retry**. After a reload, upload the file again. Picking the file again while the failed row is still listed continues it in a new row, and **Retry** on the old row then starts a separate upload from the beginning.
+- **Name conflicts.** Overwrite or Keep both isn't remembered across a reload, so the browser asks again if the name is taken.
+- **Stopped by the browser.** If the browser itself ends the request, and not your Cancel, the row shows **Canceled**. The upload is not forgotten: uploading the file again continues it. While that new upload is unfinished, **Retry** on the old row starts a separate one.
+- **Private windows and blocked storage.** Closing a private window forgets its entries. With storage blocked or full, nothing is kept, and a reload starts the file again. Uploads work as usual otherwise.
+- **Two tabs.** A file that you upload while another tab is uploading it shares that upload on serv. The file stays intact, but canceling in one tab makes the other start from zero.
 
 The browser sends a file in pieces of 8 MiB, one request each, one after the other. A file of up to 8 MiB still goes in one request. So a reverse proxy that limits how long or how big one request may be only has to fit one piece, not the whole file. See [Uploads through a proxy](reverse-proxy.md#uploads-through-a-proxy).
 

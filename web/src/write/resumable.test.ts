@@ -361,6 +361,52 @@ describe('resumableSender', () => {
   });
 });
 
+describe('resumableSender resuming an earlier upload', () => {
+  /** Records the callbacks and the requests in one list, in order. */
+  async function run(patches: Step[], heads: WireResult[], resume = true) {
+    const { wire, log } = scripted(patches, heads);
+    const onState = vi.fn((v: boolean) => void log.push(`state ${v}`));
+    const onResumed = vi.fn((held: number) => void log.push(`resumed ${held}`));
+    const send = resumableSender({ wire, sleep: instant() });
+    const r = await send(request(undefined, { resume }), () => undefined, onState, onResumed).done;
+    return { r, log, onState, onResumed };
+  }
+  const flows = (_a: PatchArgs, onSent: (n: number) => void) => {
+    onSent(1);
+    return res(200, 10);
+  };
+
+  it('flags resuming until bytes flow and reports the held bytes once, before the first PATCH', async () => {
+    const { log, onResumed } = await run([flows], [res(204, 4)]);
+    expect(log).toEqual(['state true', 'HEAD', 'resumed 4', 'PATCH 4', 'state false']);
+    expect(onResumed).toHaveBeenCalledOnce();
+  });
+
+  it('starts from zero without an error when the server holds nothing', async () => {
+    const { r, log } = await run([res(200, 10, 'ok')], [res(204, 0)]);
+    expect(r).toEqual({ status: 200, body: 'ok' });
+    expect(log).toEqual(['state true', 'HEAD', 'resumed 0', 'PATCH 0', 'state false']);
+  });
+
+  it('completes an upload the server holds in full', async () => {
+    const { r, log, onState } = await run([res(200, 10)], [res(204, 10)]);
+    expect(r.status).toBe(200);
+    expect(log).toEqual(['state true', 'HEAD', 'resumed 10', 'PATCH 10', 'state false']);
+    expect(onState).toHaveBeenLastCalledWith(false);
+  });
+
+  it('says nothing of held bytes without resume, even when a failure leads to a HEAD', async () => {
+    const { log, onResumed } = await run([res(0), res(200, 10)], [res(204, 4)], false);
+    expect(onResumed).not.toHaveBeenCalled();
+    expect(log).toEqual(['PATCH 0', 'state true', 'HEAD', 'PATCH 4', 'state false']);
+  });
+
+  it('reports the offset of the first HEAD that answers, and only that one', async () => {
+    const { onResumed } = await run([res(0), res(200, 10)], [res(0), res(204, 4), res(204, 7)]);
+    expect(onResumed.mock.calls).toEqual([[4]]);
+  });
+});
+
 describe('resumableSender in pieces', () => {
   const pieces = (wire: Wire, extra: Parameters<typeof resumableSender>[0] = {}) =>
     resumableSender({ wire, sleep: instant(), pieceSize: 4, ...extra });

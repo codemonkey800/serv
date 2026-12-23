@@ -72,6 +72,8 @@ export interface Info {
   maxEdit: number;
   /** Seconds a deleted item is kept in the trash, `null` when delete is permanent. */
   trashExpiry: number | null;
+  /** Seconds the server keeps an unfinished upload (`--upload-expiry`). */
+  uploadExpiry: number;
   /** The served file in single-file mode (path `/<name>`), `null` when serving a folder. */
   file: Entry | null;
 }
