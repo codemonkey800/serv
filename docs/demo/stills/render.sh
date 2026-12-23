@@ -13,6 +13,7 @@ cd "$HERE"
 names=("$@")
 [[ ${#names[@]} -gt 0 ]] || names=($(ls compositions/*.html | xargs -n1 basename | sed 's/\.html$//'))
 for n in "${names[@]}"; do
+  [[ "$n" != terminal ]] || python3 fill-terminal.py
   tmp=$(mktemp -d)
   $HF render -c "compositions/$n.html" --format png-sequence -o "$tmp" >/dev/null
   cp "$tmp/frame_000001.png" "$IMAGES/$n.png" && rm -rf "$tmp"

@@ -224,7 +224,7 @@ serv --auth alice:pw1 --auth bob:pw2 ~/share   # two logins
 ```
 
 <p align="center">
-  <img src="docs/images/terminal.png" alt="serv's startup banner with local and network URLs and a QR code" width="560">
+  <img src="docs/images/terminal.png" alt="serv's startup banner with local and network URLs and a QR code" width="600">
 </p>
 
 The banner prints a URL for every address serv listens on, and a QR code for your phone. More examples, every flag, the environment variables and the config file are in [Configuration](docs/configuration.md).

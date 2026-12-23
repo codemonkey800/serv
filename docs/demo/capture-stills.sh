@@ -9,6 +9,9 @@
 #   write-upload.png   write mode in the light theme, with four uploads in the queue. Uploads are throttled
 #                      to 64 KB/s with the DevTools protocol, so the queue shows real progress mid-flight.
 #   search.png         the search palette in the light theme, with a name, a size filter and a date filter.
+#   terminal.txt, terminal-qr.svg   the banner of `serv --live-reload dist`. It runs in its own user, mount and
+#                      network namespaces (unshare, bwrap, a veth pair at 192.168.1.42), so the output is real
+#                      but shows no path or address of this machine. stills/render.sh puts it in the still.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -16,7 +19,7 @@ OUT=${1:-$HERE/stills/assets/capture}
 FIXTURE=${FIXTURE:-/tmp/serv-demo}
 SERV=${SERV:-$HERE/../../target/release/serv}
 ONLY=${ONLY:-}
-case "$ONLY" in ""|write-upload|search) ;; *) echo "no such shot: $ONLY" >&2; exit 2 ;; esac
+case "$ONLY" in ""|write-upload|search|terminal) ;; *) echo "no such shot: $ONLY" >&2; exit 2 ;; esac
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
 want() { [[ -z "$ONLY" || "$ONLY" == "$1" ]]; }
@@ -101,5 +104,25 @@ sleep 1
 P press /
 P type 'mand size:>100kb newer:7d'
 shot search 1.5 1278 598
+fi
+
+# --- terminal: the startup banner ----------------------------------------------
+if want terminal; then
+mkdir -p "$WORK/site/dist" "$WORK/bin"
+cp "$SERV" "$WORK/bin/serv"
+unshare -rn bash -euc '
+  ip link set lo up
+  ip link add lan0 type veth peer name lan1
+  ip addr add 192.168.1.42/24 dev lan0
+  ip link set lan0 up; ip link set lan1 up
+  ip route add default via 192.168.1.1
+  # A pty makes serv print the QR code. timeout ends serv, so script exits non-zero.
+  bwrap --dev-bind / / --tmpfs /home --bind "$1/site" /home/you/projects/site --bind "$1/bin" /home/you/.local/bin \
+    --setenv HOME /home/you --chdir /home/you/projects/site \
+    script -qc "timeout 1 /home/you/.local/bin/serv --live-reload dist" /dev/null || true
+' _ "$WORK" | tr -d '\r' >"$OUT/terminal.txt"
+grep -q 'Network: .*192\.168\.1\.42' "$OUT/terminal.txt" || { echo "no banner:" >&2; cat "$OUT/terminal.txt" >&2; exit 1; }
+python3 "$HERE/qr-svg.py" "$OUT/terminal.txt" "$OUT/terminal-qr.svg" >/dev/null
+echo "  terminal.txt terminal-qr.svg"
 fi
 echo "done -> $OUT"
