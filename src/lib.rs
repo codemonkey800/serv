@@ -26,6 +26,7 @@ pub mod server;
 pub mod sort;
 pub mod state;
 pub mod thumbs;
+pub mod trusted_proxy;
 pub mod ui;
 pub mod write;
 
