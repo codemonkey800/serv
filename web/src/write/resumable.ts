@@ -148,7 +148,7 @@ export function newUploadToken(): string {
 }
 
 /** Server-accepted tokens for anonymous uploads. */
-const UPLOAD_TOKEN_PATTERN = /^[A-Za-z0-9._-]{16,64}$/;
+export const UPLOAD_TOKEN_PATTERN = /^[A-Za-z0-9._-]{16,64}$/;
 
 /** The default wire: XMLHttpRequest, because fetch can't report upload progress. */
 export const xhrWire: Wire = {
