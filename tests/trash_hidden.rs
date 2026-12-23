@@ -124,25 +124,137 @@ async fn urls_into_the_trash_are_404() {
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
 }
 
+/// The paths a search answers with, once the first index is built.
+async fn search(t: &TestServer, query: &str) -> Vec<String> {
+    for _ in 0..100 {
+        let v = json_of(t, &format!("/__serv/api/search?{query}")).await;
+        if v["indexing"] != true {
+            return v["results"]
+                .as_array()
+                .expect("results")
+                .iter()
+                .map(|hit| hit["path"].as_str().expect("path").to_owned())
+                .collect();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("index never finished building");
+}
+
 #[tokio::test]
 async fn search_never_finds_trashed_entries() {
     let t = server(|_| {}).await;
-    let search = async |query: &str| -> Vec<Value> {
+    assert_eq!(search(&t, "q=visible").await, ["/visible.txt"]);
+    for query in ["q=secret", "q=inner", "q=serv-trash", "q=secret+size:%3E0"] {
+        for hidden in ["", "&hidden=1"] {
+            let found = search(&t, &format!("{query}{hidden}")).await;
+            assert!(found.is_empty(), "{query}{hidden}: {found:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn filter_only_search_never_finds_trashed_entries() {
+    let t = server(|_| {}).await;
+    for hidden in ["", "&hidden=1"] {
+        let mut found = search(&t, &format!("q=size:%3E0{hidden}")).await;
+        found.sort();
+        assert_eq!(found, ["/sub/ok.txt", "/visible.txt"], "{hidden}");
+        // A date filter matches folders too.
+        let mut found = search(&t, &format!("q=newer:1d{hidden}")).await;
+        found.sort();
+        assert_eq!(
+            found,
+            ["/empty/", "/sub/", "/sub/ok.txt", "/visible.txt"],
+            "{hidden}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn search_never_finds_entries_trashed_after_the_index_was_built() {
+    let t = server(|c| {
+        c.trash = true;
+        c.search_stale_after = Duration::from_millis(100);
+    })
+    .await;
+    assert_eq!(search(&t, "q=visible&hidden=1").await, ["/visible.txt"]);
+    let r = t
+        .client
+        .post(t.at("/__serv/api/fs/delete"))
+        .header("X-Serv-Write", "1")
+        .json(&json!({"path": "/visible.txt", "trash": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let trashed = snapshot(&t.path(".serv-trash"));
+    assert!(
+        trashed.keys().any(|p| p.ends_with("/visible.txt")),
+        "{trashed:?}"
+    );
+
+    // Until the rebuild the old index may still name the old path, but never the trash.
+    for query in ["q=visible", "q=size:%3E0", "q=newer:1d"] {
+        let query = format!("{query}&hidden=1");
+        let mut rebuilt = false;
         for _ in 0..100 {
-            let v = json_of(&t, &format!("/__serv/api/search?{query}")).await;
-            if v["indexing"] != true {
-                return v["results"].as_array().expect("results").clone();
+            let found = search(&t, &query).await;
+            assert!(
+                found.iter().all(|p| !p.contains("serv-trash")),
+                "{query}: {found:?}"
+            );
+            if found.iter().all(|p| !p.contains("visible")) {
+                rebuilt = true;
+                break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        panic!("index never finished building");
-    };
-    let found = search("q=visible").await;
-    assert_eq!(found.len(), 1, "{found:?}");
-    for query in ["q=secret", "q=inner", "q=serv-trash"] {
-        for hidden in ["", "&hidden=1"] {
-            let found = search(&format!("{query}{hidden}")).await;
-            assert!(found.is_empty(), "{query}{hidden}: {found:?}");
+        assert!(rebuilt, "{query}: the index was never rebuilt");
+    }
+}
+
+/// Writes a second of audio with a JPEG as its embedded cover art.
+fn audio_with_cover(out: &Path) {
+    let dir = tempfile::tempdir().unwrap();
+    let cover = dir.path().join("cover.jpg");
+    image::RgbImage::new(300, 300).save(&cover).unwrap();
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error", "-f", "lavfi", "-t", "1"])
+        .args(["-i", "sine=frequency=440", "-i"])
+        .arg(&cover)
+        .args(["-map", "0:a", "-map", "1:v", "-c:v", "copy"])
+        .args(["-disposition:v", "attached_pic"])
+        .arg(out)
+        .status()
+        .expect("run ffmpeg");
+    assert!(status.success());
+}
+
+#[tokio::test]
+async fn thumbnails_are_never_served_from_the_trash() {
+    let t = server(|_| {}).await;
+    let mut names = vec!["pic.png"];
+    image::RgbImage::new(300, 300)
+        .save(t.path("pic.png"))
+        .unwrap();
+    if which::which("ffmpeg").is_ok() {
+        audio_with_cover(&t.path("song.flac"));
+        names.push("song.flac");
+    } else {
+        eprintln!("skipping the audio cover: ffmpeg is not on PATH");
+    }
+    for name in names {
+        let thumb = |path: &str| format!("/__serv/thumb?path={path}&size=128");
+        let r = t.get(&thumb(&format!("/{name}"))).await;
+        assert_eq!(r.status(), StatusCode::OK, "{name}");
+        // A rename keeps the size and mtime, so only the path tells the two apart.
+        let rel = format!(".serv-trash/{ITEM}/{name}");
+        std::fs::rename(t.path(name), t.path(&rel)).unwrap();
+        for path in [format!("/{rel}"), format!("/peek/{ITEM}/{name}")] {
+            let r = t.get(&thumb(&path)).await;
+            assert_eq!(r.status(), StatusCode::NOT_FOUND, "{path}");
         }
     }
 }
