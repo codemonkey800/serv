@@ -43,6 +43,7 @@ function server(initial: Entry[], opts: { writable?: boolean; maxUpload?: number
     writable: opts.writable ?? true,
     maxUpload: opts.maxUpload ?? null,
     trashExpiry: opts.trashExpiry ?? null,
+    uploadExpiry: 86400,
   };
   // `info` is read on every request, so a test can change it to stand for a restarted server.
   const state = { info, entries: [...initial], fail: null as null | { status: number; error: string; message: string } };

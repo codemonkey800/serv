@@ -40,6 +40,8 @@ pub struct Info {
     pub max_edit: u64,
     /// Seconds a deleted item is kept in the trash, `null` when deletes are permanent.
     pub trash_expiry: Option<u64>,
+    /// Seconds an unfinished resumable upload is kept (`--upload-expiry`).
+    pub upload_expiry: u64,
     /// The served file (path `/<name>`) in single-file mode, `null` when serving a folder.
     pub file: Option<Entry>,
 }
@@ -86,6 +88,7 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
             .max_upload_bytes()
             .map_or(EDIT_MAX_BYTES, |m| m.min(EDIT_MAX_BYTES)),
         trash_expiry: c.trash().map(|d| d.as_secs()),
+        upload_expiry: c.upload_expiry().as_secs(),
         file,
     };
     super::json_ok(&info)
