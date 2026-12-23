@@ -36,6 +36,7 @@
 //! With `--header`, one more layer, [`headers`], sits outside all of the above, so the 401 and
 //! the host layer's 403 and the prefix layer's 404 and 301 carry the custom headers too.
 
+pub mod auth_header;
 pub mod headers;
 pub mod log;
 mod throttle;
