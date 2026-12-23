@@ -159,7 +159,7 @@ when `can` holds any write operation. A folder outside the served folder, reache
 ```
 GET|HEAD /__serv/health      text/plain "ok"; no login needed
 GET|HEAD /__serv?login&next=<path>   401 until signed in, then 303 to next (see below)
-GET  /__serv/api/info        {version, rootName, title?, file: Entry|null, writable, can, auth, user: string|null, signIn: string|null, tls, liveReload, thumbs, readme, ffmpeg, lanUrls[], maxUpload|null, maxEdit, trashExpiry|null}
+GET  /__serv/api/info        {version, rootName, title?, file: Entry|null, writable, can, auth, user: string|null, signIn: string|null, tls, liveReload, thumbs, readme, ffmpeg, lanUrls[], maxUpload|null, maxEdit, trashExpiry|null, uploadExpiry}
 GET  /__serv/api/list?path=&hidden=1   Listing  (also: GET /<dir>/ with Accept: application/json)
 GET  /__serv/api/search?q=&path=&limit=&hidden=1   {results:[{path,name,kind,isDir,size,mtime,score,indices[]}], truncated, indexing, filters[]}
 GET  /__serv/api/size?path=          {bytes, files, partial}
@@ -208,7 +208,7 @@ method returns 405 with code `bad_request`.
   `title` is the `--title` text, trimmed and not escaped. It is left out when the flag isn't set. It is a label only: `rootName`, download names and the WebDAV display name don't change.
   `writable` is true when the caller holds a write operation in any folder, even when `can` has none, so the UI loads its write layer when only a subfolder is writable. `can` lists the caller's operations at the root, in the same
   order as a Listing's `can`; each Listing's `can` gives them per folder.
-  `lanUrls` is the list the banner prints: IPv4 URLs first, then IPv6 ones when serv listens on IPv6. A Unix socket adds no URL, so the list is empty when serv listens only on sockets. `maxUpload` is in bytes, or `null` when unlimited. `maxEdit` is the most bytes a text file may hold to be edited with [`fs/edit`](#write-routes): 1 MiB, or `maxUpload` when that is smaller. `trashExpiry` is how many seconds the [trash](write-mode.md#trash) keeps a deleted item, or `null` when `--trash` is off and a delete is permanent; every caller gets it. `can` may hold `edit`, always last: `["read", "upload", "mkdir", "rename", "delete", "edit"]`.
+  `lanUrls` is the list the banner prints: IPv4 URLs first, then IPv6 ones when serv listens on IPv6. A Unix socket adds no URL, so the list is empty when serv listens only on sockets. `maxUpload` is in bytes, or `null` when unlimited. `maxEdit` is the most bytes a text file may hold to be edited with [`fs/edit`](#write-routes): 1 MiB, or `maxUpload` when that is smaller. `trashExpiry` is how many seconds the [trash](write-mode.md#trash) keeps a deleted item, or `null` when `--trash` is off and a delete is permanent; every caller gets it. `uploadExpiry` is how many seconds an unfinished [resumable upload](#resumable-uploads) is kept after its last bytes arrived ([`--upload-expiry`](#expiry-and-cleanup)). It is always a number, and every caller gets it. `can` may hold `edit`, always last: `["read", "upload", "mkdir", "rename", "delete", "edit"]`.
   There is no README route. The UI picks the README from the `Listing` entries (so hidden-file and symlink rules apply) and fetches it as a raw file.
 - **list**: `path` defaults to `/` and must be a folder; a file gives 400 `bad_request`.
   Dotfiles are listed only with `hidden=1`, and never with `--no-dotfiles`. Names matching
@@ -793,7 +793,7 @@ tail -c +$((off + 1)) big.iso | curl -u me -X PATCH -T - \
 
 Run the `off=` and `tail` lines again after an interruption to continue. The web UI sends a file in pieces of
 8 MiB, one `PATCH` each and one after the other, each from the `Upload-Offset` of the answer before it, with a
-random token per queued file. A file of up to 8 MiB is one `PATCH`. The web UI starts each retry with a
+random token for each new upload. A file of up to 8 MiB is one `PATCH`. The web UI starts each retry with a
 `HEAD`, retries a network error, 408, 429, 499, 502, 503 and 504 after 1, 2, 4, 8, 15 and then 30 seconds (the
 `online` event cuts the wait short and drops the request in flight), counts a request that gets no answer as a
 network error (30 seconds for a `HEAD`; for a `PATCH`, 5 minutes while no byte of it is reported sent, as when
@@ -801,9 +801,18 @@ it waits in the browser for a free connection, 30 seconds without progress once 
 5 minutes once its piece is all sent), re-syncs on a 409 with an `Upload-Offset` (a 409 that keeps repeating
 with no progress is shown as a failure, never as a name conflict), frees the partial with a `DELETE` on Cancel
 and on Skip, and gives up after 10 failures in a row with no progress (progress means the server holds more of
-the file than it did at any earlier point of the attempt). The row shows `Resuming…` meanwhile. The token lives
-with the queue item, so Retry and the Overwrite, Skip and Keep both choices continue the same upload, but a
-page reload starts again.
+the file than it did at any earlier point of the attempt). The row shows `Resuming…` meanwhile, and also during
+the first `HEAD` of an upload continued after a reload. The token stays with the queue item, so Retry and the
+Overwrite, Skip and Keep both choices continue the same upload.
+
+The web UI also keeps the token in `localStorage`, so that a reload, a closed tab or a browser restart doesn't
+lose it:
+
+- **Entry.** The key is `serv:upload:` followed by the JSON of `[path prefix, user, folder, name, size, lastModified]`, with `user` `null` for an anonymous caller. The value is `{"token": "...", "at": <ms>}`, where `at` is the browser's time of the last save.
+- **Saved** when the upload starts, not while it waits in the queue, and again at most once a minute as it progresses. A file of 0 bytes is not remembered.
+- **Reused.** Queuing the same file again takes the stored token and starts with a `HEAD`. An answer of `Upload-Offset: 0` starts from the beginning, with no error. Within one page, a second queue item for the same key gets a token of its own and is not remembered.
+- **Removed** when the upload finishes, is canceled or skipped, when a failed item is cleared from the queue, or when it is older than `uploadExpiry` (24 hours if `info` didn't give one), which is checked when its file is queued again and at the first upload of a page.
+- **Kept** after a failure, on a name conflict, and when the browser itself ends the request. In that last case the row shows `Canceled`.
 
 ##### Expiry and cleanup
 

@@ -87,7 +87,7 @@ serv --auth me:pw --write ~/notes
 
 ### Resumable uploads
 
-A big upload carries on from where it stopped after a dropped connection. Scripts can do the same with `PATCH`. [How it works](docs/write-mode.md#resumable-uploads).
+A big upload carries on from where it stopped after a dropped connection, and after a page reload when you pick the same file again. Scripts can do the same with `PATCH`. [How it works](docs/write-mode.md#resumable-uploads).
 
 <picture>
   <source type="image/webp" srcset="docs/images/resume.webp">
