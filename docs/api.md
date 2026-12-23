@@ -30,15 +30,15 @@ field is listed here. All internal routes live under `/__serv/`; every other pat
   `\u0026`, so a file name can never be read as HTML. Any JSON parser reads them back.
   They also carry `Cache-Control: no-store`, errors included, so a listing is never stale
   after a write and a custom `--header 'Cache-Control: ...'` never reaches them.
-- **Basic auth**: with any user defined (`--auth`, or `--username` and `--password`), every
-  route except `/__serv/health` goes through the gate, which sorts a request by its
-  `Authorization` header. With no user defined, `Authorization` is ignored and every caller
-  is anonymous.
-  - **Valid credentials**: the request is that user's. Its `Authorization` header is removed before the
+- **Basic auth**: with any user defined (`--auth`, `--username` and `--password`, or
+  `[[user]]`), every route except `/__serv/health` goes through the gate, which sorts a request
+  by its `Authorization` header, and with `--auth-header` by the [proxy's header](#proxy-header)
+  too. With no user defined, `Authorization` is ignored and every caller is anonymous.
+  - **Valid credentials**: the request is that user's, signed in by password. Its `Authorization` header is removed before the
     request goes further, so it never reaches a `-P` upstream.
   - **Invalid credentials**, including a header that isn't basic auth: 401 `unauthorized` with
     `WWW-Authenticate: Basic realm="serv"`, on every route. A typo never falls back to anonymous.
-  - **No header**: 401 with the challenge when no access rule grants `anyone` anything, as with
+  - **No `Authorization`**, and no name from the proxy's header: 401 when no access rule grants `anyone` anything, as with
     `--username` alone. When some rule does (`--anonymous`, or an `[[access]]` rule for
     `anyone`), the request passes as anonymous and each route checks its own path, as in the
     **Permissions** convention below. `/__serv/health` is answered either way.
@@ -47,10 +47,11 @@ field is listed here. All internal routes live under `/__serv/`; every other pat
     `EventSource`, which can't carry a custom header). Browsers show a login dialog for any
     401 with a challenge, so this keeps a background request from opening one. A request with
     neither header, such as curl, rclone or a WebDAV client, gets the challenge. `GET /__serv?login`
-    always carries it.
-  - **Under `/dav`**, with `--webdav` and a user defined, a request with no `Authorization`
-    is always a 401 with the challenge, even when the gate is open: WebDAV clients send
-    credentials only after one.
+    always carries it. No 401 carries it unless some user has a password, since nothing a
+    login dialog sent could be accepted.
+  - **Under `/dav`**, with `--webdav` and a user with a password defined, a request with no
+    `Authorization` is always a 401 with the challenge, even when the gate is open and whether
+    or not it carries the proxy's header: WebDAV clients send credentials only after one.
 - **Permissions**: with `--anonymous` or `[[access]]` rules (see `docs/access-control.md`),
   each route needs an operation for the caller on the path. The model is in that document;
   these are the parts a client sees.
@@ -73,7 +74,8 @@ field is listed here. All internal routes live under `/__serv/`; every other pat
     filtered by rule, only the folder they sit in.
   - **Every read route** (`meta`, `thumb`, `subtitles`, `vtt`, `zip/list`, `zip/entry`, `download`, `size`, `list`, raw files, `?hash`, WebDAV) runs the same check, so a refused path gives the same 401 or 403 on each. The thumbnail and zip caches are shared, since the check runs before either is used.
   - **Sign in.** Browsers send credentials only after a challenge, so the UI links to
-    [`/__serv?login`](#notes-per-route), and `info.signIn` says where.
+    [`/__serv?login`](#notes-per-route), and `info.signIn` says where. With no user who has a
+    password there is nothing to link to.
 - **Custom headers**: with `--header`, every response on this page also carries those headers,
   unless it already has a header of that name. That includes the write routes and `/dav`,
   where serv itself sends no CORS headers, so a CORS header given with `--header` reaches
@@ -93,6 +95,34 @@ field is listed here. All internal routes live under `/__serv/`; every other pat
   serv refuses to start with any write flag, `--webdav` or `--spa`, and when `--no-dotfiles` or
   `--hide` would hide the file's name. Over a `unix:` socket it works the same, and `info` has
   empty `lanUrls`.
+
+### Proxy header
+
+With `--auth-header NAME` and `--trusted-proxy`, a reverse proxy that already signs people
+in names the caller in the `NAME` header
+([setup](auth.md#sign-in-through-a-reverse-proxy)). Without `--auth-header` it is an ordinary
+header. The gate checks in this order:
+
+1. The header, with any value, even an empty one, from a peer that isn't a trusted proxy:
+   403 `auth_header_refused`, whatever else the request carries, `Authorization` included.
+2. `Authorization` present: as under **Basic auth** above. A valid login is that user, signed in by
+   password, and a wrong one is 401. The header from a trusted proxy isn't read.
+3. No `Authorization`, and the header is sent more than once, isn't UTF-8, or isn't exactly
+   the name of a declared user (case-sensitive, never split or decoded): 403
+   `auth_header_refused`, never anonymous.
+4. No `Authorization`, and the header holds a declared user's name: that user, signed in by
+   the header.
+5. No header, or an empty one: as under **No `Authorization`** above.
+
+The peer is the other end of the connection, never `X-Forwarded-For`, and a Unix socket is
+trusted only with `--trusted-proxy unix`. `/__serv/health` answers whatever the request
+carries, and under `/dav` the challenge above comes first. A header sign-in or refusal never
+counts toward the failed sign-in lockout, and header sign-ins keep working during one. The
+header stays on a request that `-P` passes on.
+
+On this page, **signed in** means either way. Where only a password counts, it says **signed
+in by password**: the [raw `PUT`](#put-on-a-files-own-path) door, the [WebDAV](#webdav) write
+verbs, and skipping the host check of the [write routes](#write-routes).
 
 ## Shapes
 
@@ -140,7 +170,8 @@ when `can` holds any write operation. A folder outside the served folder, reache
 | code              | status | meaning                                         |
 | ----------------- | ------ | ----------------------------------------------- |
 | `bad_request`     | 400    | malformed path or parameter (405 for a method, 416 for an unsatisfiable `Range`) |
-| `unauthorized`    | 401    | basic auth missing or wrong, or an anonymous caller lacks a permission and a user is defined |
+| `unauthorized`    | 401    | basic auth missing or wrong, an anonymous caller lacks a permission and a user is defined, or a caller named only by the proxy header is at a door that needs a password |
+| `auth_header_refused` | 403 | the [proxy header](#proxy-header) came from a peer that isn't a trusted proxy, was sent more than once, isn't UTF-8, or names no declared user |
 | `forbidden`       | 403    | the path is outside what serv may serve, the operation isn't allowed (`--allow-*`), the operation isn't allowed in that folder, the folder is pinned, or a rule refuses a caller who can't sign in or is signed in (`read is not allowed at <path>`) |
 | `not_found`       | 404    | nothing there after the applicable path permission checks |
 | `conflict`        | 409, 412 | the target exists, or a folder isn't empty (409); a folder swapped for a symlink or replaced by something that isn't a folder while a write was running on Unix (`the folder changed during the request`, 409); recursive folder deletion on Windows and other non-Unix platforms, including WebDAV `DELETE` on a folder and `COPY` over a folder (`recursive folder deletion is unavailable on this platform`, 409); an edit's target is a symlink, over 1 MiB, not UTF-8 or has a precompressed copy (409); a resumable upload's `Upload-Offset` isn't what the server holds (409, with the real offset in an `Upload-Offset` header); an upload's or an edit's `If-Match`, `If-None-Match` or `If-Unmodified-Since` doesn't hold (412 with `read` in the target folder, otherwise 409) |
@@ -183,7 +214,7 @@ GET  /__serv/livereload      text/event-stream (event: reload | css, data: root-
 GET  /__serv/livereload.js
 GET  /__serv/assets/*file    embedded UI assets
 OPTIONS|PROPFIND|GET|HEAD /dav, /dav/, /dav/<path>   WebDAV, with --webdav (see below)
-PUT|MKCOL|DELETE|MOVE|COPY|LOCK|UNLOCK|PROPPATCH /dav/<path>   WebDAV writes, for signed-in callers who may write (else 405)
+PUT|MKCOL|DELETE|MOVE|COPY|LOCK|UNLOCK|PROPPATCH /dav/<path>   WebDAV writes, for callers signed in by password who may write (else 405)
 GET|HEAD /<anything else>    raw files; ?view / ?browse -> UI; ?raw / ?simple -> plain folder listing; ?download -> attachment; ?hash -> SHA-256 hex
 PUT  /<path>                 upload to a file's own path, for curl -T: 201 + Location + ETag, or 204 when it replaces (see "PUT on a file's own path")
 PATCH /<path>                resumable upload to a file's own path, same door as PUT (see "Resumable uploads"); other methods are 405
@@ -197,12 +228,12 @@ method returns 405 with code `bad_request`.
 
 - **health**: 200 with the body `ok` and `Cache-Control: no-store`. `HEAD` works too. It never asks for credentials and ignores an `Authorization` header, so it also answers when the header is wrong. Only the exact path is exempt: `/__serv/health/` and every other route are checked as usual. Under a path prefix it is `/files/__serv/health`. With `--random-route` it is under the random route as well, and `/__serv/health` is a 404. Another method gets 405, except `OPTIONS` with `--cors`, which the CORS layer answers first. It says the process answers HTTP, not that the served folder is readable.
 - **sign-in** (`GET` or `HEAD /__serv?login&next=<path>`): the exact path `/__serv` with a `login` key. Browsers send credentials only after a 401 with a challenge, and an anonymous visitor never gets one, so the UI's "Sign in" link points here.
-  - An anonymous caller gets 401 `unauthorized` with the challenge, always, even with `X-Serv-UI: 1`. A signed-in caller gets 303 to `next`, with `Cache-Control: no-store` and an empty body.
+  - An anonymous caller gets 401 `unauthorized` with the challenge, always, even with `X-Serv-UI: 1`. A signed-in caller, by password or by the proxy header, gets 303 to `next`, with `Cache-Control: no-store` and an empty body.
   - The URL is at the root of the origin on purpose: a browser reuses the credentials it sent for a challenge for every path at or below the challenged URL's folder, and this one covers the whole origin.
-  - With no user defined it is 404 `not_found`, like any unknown route. Without the `login` key, or with another method, it is 404 too. Under a path prefix it is `/files/__serv?login`, and the `Location` carries the prefix. With `--random-route` it is under the random route, and so is the `Location`.
+  - With no user who has a password it is 404 `not_found`, like any unknown route (at a closed gate an anonymous request gets the gate's 401 first, without a challenge). Without the `login` key, or with another method, it is 404 too. Under a path prefix it is `/files/__serv?login`, and the `Location` carries the prefix. With `--random-route` it is under the random route, and so is the `Location`.
   - `next` is a root-relative path with its query, without the path prefix, percent-encoded once more to travel in this query. It is decoded once, and must start with `/` and hold no `//`, no backslash and no control character. Anything else, and a missing or empty `next`, goes to `/`. That stops an open redirect: browsers drop tabs and newlines from URLs, so `/%09/evil.example` would otherwise turn into `//evil.example`. Characters a URL can't hold are encoded again in `Location`.
 - **info**: `rootName` is the root folder's name, or its full path when it has none. `auth` is true when at least one user is defined.
-  `user` is the caller's name, or `null` for an anonymous caller. `signIn` is the URL that starts a sign-in, `/__serv?login` (`/files/__serv?login` under a path prefix), and is `null` unless the caller is anonymous and a user is defined. The UI adds `&next=` and links to it. `info` needs no permission beyond the gate.
+  `user` is the caller's name, from a password sign-in or the [proxy header](#proxy-header), or `null` for an anonymous caller. `signIn` is the URL that starts a sign-in, `/__serv?login` (`/files/__serv?login` under a path prefix), and is `null` unless the caller is anonymous and some user has a password. The UI adds `&next=` and links to it. `info` needs no permission beyond the gate.
   `file` is `null` when serving a folder. When serving a single file it is that file's Entry, with `path` set to `/<name>`, and `rootName` is the served name (the link's name for a symlink).
   `thumbs` is false with `--no-thumbs`. `readme` is false with `--no-readme`. `ffmpeg` is true when ffmpeg was found on PATH; it enables video thumbnails and audio cover art thumbnails.
   `title` is the `--title` text, trimmed and not escaped. It is left out when the flag isn't set. It is a label only: `rootName`, download names and the WebDAV display name don't change.
@@ -349,7 +380,7 @@ method returns 405 with code `bad_request`.
   - **Shell.** The UI shell carries a `<noscript>` link to `?raw`. It is a relative link, so it works under any path prefix. With `--title` the shell's `<title>` is that text, HTML-escaped. Otherwise it is `serv`. With `--sort` or `--order` it also carries `<meta name="serv-sort" content="date desc" />`, with the content as `<key> <order>` in the flags' words (`name`, `size`, `date` or `kind`, then `asc` or `desc`). It is left out for `name asc`, so the shell is unchanged without the flags.
 - `?download` adds `Content-Disposition: attachment`.
 - **Permissions on raw files.** The **Permissions** convention above applies to the file, to a folder page and to `?raw` and `?simple`. A signed-in caller sees what its rules allow, so two callers can get different answers at one URL.
-  - **`Cache-Control: private`.** With `-c N` (a non-negative number), a response to a signed-in request is `private, max-age=N`, and an anonymous one is `max-age=N`, so a shared cache can't hand one caller's file to another. `no-cache` and `no-store` are unchanged.
+  - **`Cache-Control: private`.** With `-c N` (a non-negative number), a response to a signed-in request, by password or by the proxy header, is `private, max-age=N`, and an anonymous one is `max-age=N`, so a shared cache can't hand one caller's file to another. `no-cache` and `no-store` are unchanged.
   - **`Content-Security-Policy: sandbox`.** A raw file under a folder where some caller holds `upload` or `edit` and either holds fewer than every operation there or holds fewer, in some rule, than a caller who can read there is sent with `Content-Security-Policy: sandbox`, so a page planted by a caller who can only upload or edit can't run script on serv's origin. It is judged at the path as asked and at the real location. It covers every status that carries the file's headers (200, 206, 304, `HEAD`), `index.html` served for a folder, the `-e` file, `.br` and `.gz` siblings, `?download`, WebDAV `GET`, the `--spa` file and `404.html` (at the root, so the root rule decides) and `zip/entry` (the rule of the zip file decides). It is not on `?hash` or on the UI shell. Two limits:
     - **Uniform rights.** No header when every caller holds the same operations in every rule, such as `serv --allow-upload` with no users, because then an uploader gains nothing. Anonymous and signed-in callers who differ in any rule are not the same.
     - **Inert types.** No header on content that can't run script as a page: `image/*` except `image/svg+xml`, `audio/*`, `video/*`, `font/*` and `application/pdf` (Chrome won't show a PDF sent with `sandbox`).
@@ -396,12 +427,13 @@ The `/__serv/api/fs/*` routes check these guards in order. Each failure is 403
 3. The header `X-Serv-Write: 1` must be present.
 4. An `Origin` header, when sent, must match the request's host: scheme defaults aside,
    the same host and port as `Host` (or the URI authority on HTTP/2). No `Origin` passes.
-5. For a request that isn't signed in, the host must be an IPv4 or bracketed IPv6 literal, `localhost`,
+5. For a request that isn't signed in by password, the host must be an IPv4 or bracketed IPv6 literal, `localhost`,
    or a `*.localhost` name, compared case-insensitively with the port and a trailing dot
    dropped. It comes from `Host`, else the URI authority; none at all fails. This blocks DNS
    rebinding, where an attacker's hostname resolves to serv and so looks same-origin. It covers every
-   anonymous write, with or without users defined: a signed-in request is safe, because browsers bind
-   basic credentials to the hostname. With [`--allowed-hosts`](configuration.md#allowed-hosts) set, this
+   anonymous write, with or without users defined, and every write by a caller named by the
+   [proxy header](#proxy-header). A password sign-in is safe, because browsers bind basic credentials
+   to the hostname, but a proxy may sign a visitor in whatever hostname reached it. With [`--allowed-hosts`](configuration.md#allowed-hosts) set, this
    guard is skipped: a request whose host isn't an IP literal, a localhost name or a listed name was
    already answered 403 `host_not_allowed`. So a listed hostname passes, the subdomains of a wildcard
    entry included.
@@ -597,7 +629,8 @@ curl -u me -T notes.txt 'http://192.168.1.20:8080/inbox/notes.txt?onConflict=ren
 
 **When it is on.** There is no flag. All four must hold, and they are fixed while serv runs:
 
-- A user is defined (`--auth`, `--username` and `--password`, or `[[user]]`).
+- A user with a password is defined (`--auth`, `--username` and `--password`, `--auth-file` or
+  `[[user]]`). Users declared only for the [proxy header](#proxy-header) don't turn it on.
 - Some rule grants `upload` to someone (`--write`, `--allow-upload`, or an `[[access]]` rule). Another
   write operation alone, such as `--allow-mkdir`, doesn't turn it on: every `PUT` would be a 403.
 - There is no `-P` proxy. A `PUT` on a missing path belongs to the upstream, and the upstream's
@@ -619,10 +652,11 @@ http://host/dav/page.html`), which serves the bytes on disk. `If-Match` still ta
 `Expect: 100-continue` never gets `100 Continue` and never sends the file.
 
 1. A write operation is on somewhere, else 403 `write_disabled`.
-2. The caller must be **signed in**, else 401 `unauthorized` (with the challenge a browser needs,
+2. The caller must be **signed in by password**, else 401 `unauthorized` (with the challenge a browser needs,
    by the same rule as everywhere). This holds even with `--anonymous`, and even in a folder
    where a rule gives `anyone` `upload` (the drop box). Only a valid `Authorization: Basic` counts: a
-   cookie or a wrong password never makes a caller signed in.
+   name from the [proxy header](#proxy-header), a cookie or a wrong password doesn't. A proxy's
+   sign-in is ambient, like a cookie: the browser sends it with requests that other sites start.
 3. The caller must hold `upload` in some folder, else 403 `forbidden`.
 4. An `Origin`, when sent, must match the request's host (guard 4 above). `null` and another site
    or port are refused.
@@ -637,7 +671,7 @@ and the preflight is a 405, so a browser fails it. (A CORS header you add with `
 every response, this one included, but it can't turn the 405 preflight into an approval.) curl sends neither `Origin` nor
 `Sec-Fetch-Site`, so it passes. Because serv has no session and no cookie, a browser could
 replay a cached login on its own for another site, which is why 4 and 5 are there. A browser
-request from the same origin is allowed. For a request with no login there is nothing for DNS
+request from the same origin is allowed. A request with no password sign-in has nothing for DNS
 rebinding to use: it is a 401 whatever the host.
 
 **Status codes.**
@@ -649,7 +683,7 @@ rebinding to use: it is a 401 whatever the host.
 | `?onConflict=rename`, name taken | 201 | | `Location` and the `Entry` carry the numbered name |
 | Existing file, caller lacks `delete`, or `?onConflict=fail` | 409 | `conflict` | As `upload` |
 | A folder has that name | 409 | `conflict` | Same message as for a file when the caller lacks `read` in the target folder |
-| Not signed in | 401 | `unauthorized` | Also for wrong credentials, even at an open gate |
+| Not signed in by password | 401 | `unauthorized` | Also for a caller named by the [proxy header](#proxy-header), and for wrong credentials, even at an open gate |
 | Holds `upload` nowhere, or the folder or `mkdir` refuses | 403 | `forbidden` | |
 | Foreign or `null` `Origin`, or `Sec-Fetch-Site` that isn't `same-origin` or `none` | 403 | `write_disabled` | |
 | `..`, bad percent-encoding, a path ending in `/`, a bad `onConflict` | 400 | `bad_request` | |
@@ -714,7 +748,7 @@ HEAD   /<path>?upload                                the file's own path; the ba
   `--write` on localhost or on a host listed in `--allowed-hosts`, and its `HEAD` and `DELETE` need the
   `X-Serv-Write: 1` header like `PATCH`.
 - **The raw door** is for curl. It exists exactly when [the raw `PUT` door](#put-on-a-files-own-path)
-  does, and follows its [guards](#put-on-a-files-own-path): a signed-in caller, no foreign `Origin` or
+  does, and follows its [guards](#put-on-a-files-own-path): a caller signed in by password, no foreign `Origin` or
   `Sec-Fetch-Site`, and no CORS headers, even with `--cors`. With the door off, `PATCH` is the usual
   405 (`Allow: GET, HEAD`, or the `-P` proxy) and `?upload` is an ordinary query string, so `HEAD`
   answers for the file itself. `?upload=1` is an ordinary query string with the door on too. The raw
@@ -736,7 +770,7 @@ Numbers are plain decimal bytes. A header is sent once: a repeated one is a 400.
 | `Upload-Length: <n>` | `PATCH`, required | The size of the whole file. The upload is complete when the server holds this many bytes. serv keeps no other metadata about the upload. |
 | `Upload-Token: <token>` | `PATCH`, `HEAD`, `DELETE`. Required for anonymous callers, optional for signed-in callers. | It identifies a resumable upload. Anonymous callers must send 16–64 characters from `[A-Za-z0-9._-]`. Signed-in callers can send 1–64 characters from the same set. |
 
-The partial belongs to the caller (anonymous, or one user), the folder, the final name and the token.
+The partial belongs to the caller (anonymous, or one user, however they signed in), the folder, the final name and the token.
 Generate a cryptographically random token for each new upload and reuse it on every request for
 that upload, as the web UI does. Keep the token private, since anonymous callers use it to identify
 their upload. A signed-in caller who omits the token has one tokenless partial per folder and name.
@@ -861,19 +895,19 @@ filesystem `/INBOX` is the pinned folder `inbox` too.
 
 ## WebDAV
 
-With `--webdav`, `/dav`, `/dav/` and `/dav/<path>` are a WebDAV mount of the root folder, class 2 (`DAV: 1, 2`): `/dav/a.txt` is `<root>/a.txt`. Everyone who may read can list and download. A signed-in caller who may write can also create, save, rename, move, copy, delete and lock, so Finder, Windows, rclone and davfs2 work as a drive. Without the flag none of this exists, and `/dav/...` is an ordinary file path. It follows the same rules as the rest of serv for path safety, auth, permissions, `--no-dotfiles`, `--hide` and symlinks, and every write goes through the same code as the [write routes](#write-routes). Errors are the JSON [Error](#error) bodies; only a 207 has an XML body.
+With `--webdav`, `/dav`, `/dav/` and `/dav/<path>` are a WebDAV mount of the root folder, class 2 (`DAV: 1, 2`): `/dav/a.txt` is `<root>/a.txt`. Everyone who may read can list and download. A caller signed in by password who may write can also create, save, rename, move, copy, delete and lock, so Finder, Windows, rclone and davfs2 work as a drive. Without the flag none of this exists, and `/dav/...` is an ordinary file path. It follows the same rules as the rest of serv for path safety, auth, permissions, `--no-dotfiles`, `--hide` and symlinks, and every write goes through the same code as the [write routes](#write-routes). Errors are the JSON [Error](#error) bodies; only a 207 has an XML body.
 
 ### The write door
 
 The write verbs (`PUT`, `MKCOL`, `DELETE`, `MOVE`, `COPY`, `LOCK`, `UNLOCK`, `PROPPATCH`) are open to a caller when all of these hold:
 
 - Some rule grants a write operation, so serv is not read-only.
-- The caller is **signed in**. An anonymous caller never writes over WebDAV, even with no user defined and `--write` on localhost, and even where a rule gives `anyone` `upload`. With a user defined an anonymous request under `/dav` is a 401 anyway. This is the same line as the [raw `PUT`](#put-on-a-files-own-path) door.
+- The caller is **signed in by password**. An anonymous caller never writes over WebDAV, even with no user defined and `--write` on localhost, and even where a rule gives `anyone` `upload`, and neither does a caller named by the [proxy header](#proxy-header). With a user who has a password, a request under `/dav` without `Authorization` is a 401 anyway. This is the same line as the [raw `PUT`](#put-on-a-files-own-path) door.
 - The caller holds a write operation in some rule.
 
 For every other caller, and with write mode off, `/dav/` behaves exactly as a read-only mount: these methods are a 405 with `Allow: OPTIONS, GET, HEAD, PROPFIND` and `DAV: 1`.
 
-For a caller the door is open to, each write verb runs the guards of the raw `PUT` door, before it reads the body: signed in, the verb's operation grants held somewhere (see [MOVE and COPY](#move-and-copy)), the `Origin` the same as the host when sent, and `Sec-Fetch-Site` `same-origin` or `none` when sent (else 403 `write_disabled`). There is no `X-Serv-Write`, since WebDAV clients can't send it. `--cors` adds no headers under `/dav`, so a cross-origin page never gets a preflight approved.
+For a caller the door is open to, each write verb runs the guards of the raw `PUT` door, before it reads the body: signed in by password, the verb's operation grants held somewhere (see [MOVE and COPY](#move-and-copy)), the `Origin` the same as the host when sent, and `Sec-Fetch-Site` `same-origin` or `none` when sent (else 403 `write_disabled`). There is no `X-Serv-Write`, since WebDAV clients can't send it. `--cors` adds no headers under `/dav`, so a cross-origin page never gets a preflight approved.
 
 ### Methods
 
@@ -1023,8 +1057,8 @@ A reader sees the locks that exist but an empty `supportedlock`. Any property th
 | 207 | `PROPFIND`; `PROPPATCH`; a `COPY` where some entries failed |
 | 302 | `GET` or `HEAD` on a folder |
 | 400 | a bad path, `Depth`, `Overwrite`, `Destination`, `If` or `Lock-Token` header, a bad XML body, `Content-Range` on a `PUT`, a shared lock, `DELETE` or `MOVE` of a folder with a `Depth` other than `infinity` |
-| 401 | basic auth missing or wrong. With a user defined, any request under `/dav` without credentials is 401 with the challenge, `OPTIONS` included, even when the gate is open to anonymous callers, because WebDAV clients send credentials only after a challenge |
-| 403 | `Depth: infinity` on a `PROPFIND`; a symlink out of the root; a folder serv can't read; a rule that refuses a signed-in caller (`read is not allowed at <path>`), or an anonymous one when no user is defined; a failed write guard (`write_disabled`); a pinned folder; a reserved or probe name; a `MOVE` or `COPY` onto the source or inside it; a `COPY` over the entry cap; `UNLOCK` of another user's lock |
+| 401 | basic auth missing or wrong. With a user who has a password, any request under `/dav` without `Authorization` is 401 with the challenge, `OPTIONS` included, even when the gate is open to anonymous callers, because WebDAV clients send credentials only after a challenge |
+| 403 | `Depth: infinity` on a `PROPFIND`; a symlink out of the root; a folder serv can't read; a rule that refuses a signed-in caller (`read is not allowed at <path>`), or an anonymous one when no user is defined; a failed write guard (`write_disabled`); a refused [proxy header](#proxy-header) (`auth_header_refused`); a pinned folder; a reserved or probe name; a `MOVE` or `COPY` onto the source or inside it; a `COPY` over the entry cap; `UNLOCK` of another user's lock |
 | 404 | nothing there, a probe name, a dotfile with `--no-dotfiles`, or a name matching `--hide` |
 | 405 | the write verbs for a caller the door is closed to; `MKCOL` on a name that exists; any other method |
 | 409 | a missing parent folder (`PUT`, `MKCOL`, `LOCK`, `MOVE`, `COPY`); the name is a folder; `onConflict=fail`; a folder swapped for a link or replaced by a non-folder during the request on Unix (`the folder changed during the request`; a folder moved away is a 404); an upload or edit precondition fails without `read` in the target folder; `UNLOCK` with a token that names no lock on the path |
