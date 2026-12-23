@@ -1,8 +1,8 @@
 //! WebDAV at `/dav/`, behind `--webdav`: OPTIONS, PROPFIND, GET and HEAD for everyone, and the
 //! write verbs (`PUT`, `MKCOL`, `DELETE`, `MOVE`, `COPY`, `LOCK`, `UNLOCK`, `PROPPATCH`) for a
-//! signed-in caller who holds a write permission somewhere (see [`door::is_open`]). For every
-//! other caller those verbs are a 405, exactly as on a read-only mount, and so is every other
-//! method.
+//! caller signed in by password who holds a write permission somewhere (see [`door::is_open`]).
+//! For every other caller those verbs are a 405, exactly as on a read-only mount, and so is
+//! every other method.
 //!
 //! One module per write verb, each with `pub async fn handle(&AppState, Request) -> Response`;
 //! [`door`] holds what they share.
