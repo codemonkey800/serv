@@ -47,6 +47,15 @@ example.com {
 
 Don't use `handle_path /files/*` in Caddy, or `proxy_pass http://127.0.0.1:8080/;` in nginx. Both strip the prefix, and every link and redirect will point at the wrong place.
 
+## Uploads through a proxy
+
+Check the proxy's limits on how long a request may take and how big its body may be.
+
+- **Browser uploads go in 8 MiB requests.** Files you drag in or pick are sent in pieces, one request each, so a time limit on a request has to fit one piece, not the file. Traefik's entrypoint option `transport.respondingTimeouts.readTimeout` covers the whole request, body included, and is 60 seconds by default. Sending 8 MiB in that time takes about 1.1 Mbit/s of upload speed. The browser sends up to three files at once over the same link, so three large files take about 3.4 Mbit/s.
+- **A slower link still finishes.** A piece that is cut off resumes from the bytes that arrived, with a short **Resuming…** each time. That only works when the proxy streams request bodies. Traefik and Caddy do by default. nginx needs `proxy_request_buffering off`, as in the example above. A proxy that buffers the body throws a cut-off piece away.
+- **A body size limit below 8 MiB breaks browser uploads of files over that limit.** nginx's default `client_max_body_size` is `1m`. Set it to `0`, as in the example above, or match `--max-upload`.
+- **Everything else still sends the whole file in one request:** `curl -T`, a one-shot `PUT`, a WebDAV `PUT`, and a script's single `PATCH`. The pieces don't help them, so raise the proxy's time and size limits for them, or have the script send the file in several `PATCH`es ([Resumable uploads](api.md#resumable-uploads)).
+
 ## What changes under a prefix
 
 - **WebDAV moves.** With `--webdav` the mount is at `https://example.com/files/dav/`.

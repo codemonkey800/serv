@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { setPrefixForTest } from '../app/prefix';
 import {
   BACKOFF_SECONDS,
+  PIECE_SIZE,
   resumableSender,
   xhrWire,
   type PatchArgs,
@@ -13,7 +14,7 @@ import {
 
 const res = (status: number, offset: number | null = null, body = ''): WireResult => ({ status, body, offset });
 
-type Step = WireResult | 'hang' | ((a: PatchArgs, onSent: (n: number) => void) => WireResult | 'hang');
+type Step = WireResult | 'hang' | ((a: PatchArgs, onSent: (n: number) => void) => WireResult | Promise<WireResult> | 'hang');
 
 /** A wire that answers from scripts, in order, and records what it was asked. */
 function scripted(patches: Step[], heads: (WireResult | 'hang')[] = []) {
@@ -26,7 +27,7 @@ function scripted(patches: Step[], heads: (WireResult | 'hang')[] = []) {
     const gone = new Promise<WireResult>((ok) => (aborted = () => ok(res(-1))));
     const r = typeof step === 'function' ? step(a!, onSent) : step;
     if (!r) throw new Error('script ran out');
-    return { abort: aborted, done: r === 'hang' ? gone : Promise.resolve(r) };
+    return { abort: aborted, done: r === 'hang' ? gone : Promise.race([Promise.resolve(r), gone]) };
   };
   const wire: Wire = {
     patch(a, onSent) {
@@ -65,7 +66,7 @@ afterEach(() => {
 });
 
 describe('resumableSender', () => {
-  it('sends the whole file in one PATCH and no HEAD on the happy path', async () => {
+  it('sends a file that fits in one piece in one PATCH and no HEAD', async () => {
     const { wire, log, patched } = scripted([res(200, 10, '{"name":"a"}')]);
     const send = resumableSender({ wire, sleep: instant() });
     const t = send(request(), () => undefined);
@@ -181,8 +182,8 @@ describe('resumableSender', () => {
     }
   });
 
-  it('retries on 408, 429, 502, 503 and 504', async () => {
-    for (const status of [408, 429, 502, 503, 504]) {
+  it('retries on 408, 429, 499, 502, 503 and 504', async () => {
+    for (const status of [408, 429, 499, 502, 503, 504]) {
       const { wire, log } = scripted([res(status), res(200, 10)], [res(204, 0)]);
       const t = resumableSender({ wire, sleep: instant() })(request(), () => undefined);
       expect((await t.done).status).toBe(200);
@@ -253,11 +254,12 @@ describe('resumableSender', () => {
     expect(patched[0]).toMatchObject({ offset: 10, length: 10 });
   });
 
-  it('sends a zero-byte file as one empty PATCH', async () => {
-    const { wire, log } = scripted([res(200, 0)]);
-    const t = resumableSender({ wire, sleep: instant() })(request(''), () => undefined);
+  it('sends a zero-byte file as one empty PATCH, whatever the piece size', async () => {
+    const { wire, log, patched } = scripted([res(200, 0)]);
+    const t = resumableSender({ wire, sleep: instant(), pieceSize: 4 })(request(''), () => undefined);
     expect((await t.done).status).toBe(200);
     expect(log).toEqual(['PATCH 0']);
+    expect(patched[0].body.size).toBe(0);
   });
 
   it('hands a HEAD error to the queue', async () => {
@@ -356,6 +358,332 @@ describe('resumableSender', () => {
     window.dispatchEvent(new Event('online'));
     expect((await t.done).status).toBe(200);
     expect(log).toEqual(['HEAD', 'HEAD', 'PATCH 0']);
+  });
+});
+
+describe('resumableSender in pieces', () => {
+  const pieces = (wire: Wire, extra: Parameters<typeof resumableSender>[0] = {}) =>
+    resumableSender({ wire, sleep: instant(), pieceSize: 4, ...extra });
+  const bodies = (patched: PatchArgs[]) => Promise.all(patched.map((p) => p.body.text()));
+  /** A step that reports `sent` bytes of its body and never answers. */
+  const hangAfter =
+    (sent: number): Step =>
+    (_a, onSent) => {
+      onSent(sent);
+      return 'hang';
+    };
+
+  it('sends a larger file as sequential PATCHes, each from the offset the server answered', async () => {
+    const { wire, log, patched } = scripted([res(204, 4), res(204, 8), res(200, 10, '{"name":"a"}')]);
+    const t = pieces(wire)(request('0123456789', { onConflict: 'overwrite' }), () => undefined);
+    expect(await t.done).toEqual({ status: 200, body: '{"name":"a"}' });
+    expect(log).toEqual(['PATCH 0', 'PATCH 4', 'PATCH 8']);
+    expect(await bodies(patched)).toEqual(['0123', '4567', '89']);
+    for (const p of patched) expect(p).toMatchObject({ length: 10, token: uploadToken, onConflict: 'overwrite' });
+  });
+
+  it('defaults to 8 MiB pieces', async () => {
+    expect(PIECE_SIZE).toBe(8 * 1024 * 1024);
+    const size = PIECE_SIZE + 1;
+    const { wire, patched } = scripted([res(204, PIECE_SIZE), res(200, size)]);
+    const big = request('', { file: new Blob([new Uint8Array(size)]) });
+    expect((await resumableSender({ wire, sleep: instant() })(big, () => undefined).done).status).toBe(200);
+    expect(patched.map((p) => p.body.size)).toEqual([PIECE_SIZE, 1]);
+  });
+
+  it('ends on the last full piece without an extra empty PATCH', async () => {
+    const two = scripted([res(204, 4), res(200, 8)]);
+    expect((await pieces(two.wire)(request('01234567'), () => undefined).done).status).toBe(200);
+    expect(two.log).toEqual(['PATCH 0', 'PATCH 4']);
+    const one = scripted([res(200, 4)]);
+    expect((await pieces(one.wire)(request('0123'), () => undefined).done).status).toBe(200);
+    expect(one.log).toEqual(['PATCH 0']);
+  });
+
+  it("cuts the next piece from the server's offset, not from the end of the piece it sent", async () => {
+    const { wire, log, patched } = scripted([res(204, 3), res(204, 7), res(200, 10)]);
+    expect((await pieces(wire)(request(), () => undefined).done).status).toBe(200);
+    expect(log).toEqual(['PATCH 0', 'PATCH 3', 'PATCH 7']);
+    expect(await patched[1].body.text()).toBe('3456');
+  });
+
+  it('after a failure in the middle of a file, asks with HEAD and continues from that offset', async () => {
+    const { wire, log, patched } = scripted([res(204, 4), res(0), res(200, 10)], [res(204, 6)]);
+    expect((await pieces(wire)(request(), () => undefined).done).status).toBe(200);
+    expect(log).toEqual(['PATCH 0', 'PATCH 4', 'HEAD', 'PATCH 6']);
+    expect(await patched[2].body.text()).toBe('6789');
+  });
+
+  it('after a 499 in the middle of a file, continues from the offset the server holds', async () => {
+    const { wire, log, patched } = scripted([res(204, 4), res(499), res(200, 10)], [res(204, 7)]);
+    const sleep = instant();
+    expect((await pieces(wire, { sleep })(request(), () => undefined).done).status).toBe(200);
+    expect(log).toEqual(['PATCH 0', 'PATCH 4', 'HEAD', 'PATCH 7']);
+    expect(await patched[2].body.text()).toBe('789');
+    expect(sleep.mock.calls).toEqual([[1000]]);
+  });
+
+  it('gives up when stored pieces keep being taken back by a 409', async () => {
+    // Each piece is stored, and the next one finds the server back at 0.
+    const rounds = Array.from({ length: 20 }, () => [res(204, 4), res(409, 0)]).flat();
+    const { wire, log } = scripted(rounds);
+    const r = await pieces(wire)(request(), () => undefined).done;
+    expect(JSON.parse(r.body).message).toMatch(/out of step/);
+    expect(log).toHaveLength(12);
+  });
+
+  it('counts a 409 that only returns to where the upload has already been', async () => {
+    const swings = Array.from({ length: 20 }, () => [res(409, 0), res(409, 4)]).flat();
+    const { wire, log } = scripted([res(204, 4), ...swings]);
+    const r = await pieces(wire)(request(), () => undefined).done;
+    expect(JSON.parse(r.body).message).toMatch(/out of step/);
+    expect(log).toHaveLength(7);
+  });
+
+  it('gives up when stored pieces keep being gone at the HEAD after a failure', async () => {
+    const rounds = Array.from({ length: 20 }, () => [res(204, 4), res(0)]).flat();
+    const { wire, log } = scripted(
+      rounds,
+      Array.from({ length: 20 }, () => res(204, 0)),
+    );
+    expect(await pieces(wire)(request(), () => undefined).done).toEqual({ status: 0, body: '' });
+    expect(log.filter((l) => l === 'PATCH 4')).toHaveLength(10);
+  });
+
+  it('follows a 409 offset in the middle of a file, also backwards', async () => {
+    const { wire, log, patched } = scripted([res(204, 4), res(409, 2), res(204, 6), res(200, 10)]);
+    const sleep = instant();
+    expect((await pieces(wire, { sleep })(request(), () => undefined).done).status).toBe(200);
+    expect(log).toEqual(['PATCH 0', 'PATCH 4', 'PATCH 2', 'PATCH 6']);
+    expect(await patched[2].body.text()).toBe('2345');
+    expect(sleep).not.toHaveBeenCalled();
+  });
+
+  it('starts with a HEAD when resume is set and continues in pieces', async () => {
+    const { wire, log, patched } = scripted([res(204, 9), res(200, 10)], [res(204, 6)]);
+    const t = pieces(wire, { pieceSize: 3 })(request('0123456789', { resume: true }), () => undefined);
+    expect((await t.done).status).toBe(200);
+    expect(log).toEqual(['HEAD', 'PATCH 6', 'PATCH 9']);
+    expect(await bodies(patched)).toEqual(['678', '9']);
+  });
+
+  it('progress rises through piece boundaries and never steps back', async () => {
+    const piece =
+      (answer: WireResult, ...sent: number[]): Step =>
+      (_a, onSent) => {
+        sent.forEach(onSent);
+        return answer;
+      };
+    const { wire } = scripted([piece(res(204, 4), 2, 4), piece(res(204, 8), 2, 4), piece(res(200, 10), 2)]);
+    const seen: number[] = [];
+    await pieces(wire)(request(), (n) => seen.push(n)).done;
+    expect(seen).toEqual([...seen].sort((a, b) => a - b));
+    expect(seen).toContain(4);
+    expect(seen).toContain(8);
+    expect(seen.at(-1)).toBe(10);
+  });
+
+  it('clamps bytes sent to the piece and ignores reports after the request ended', async () => {
+    let late!: (n: number) => void;
+    const { wire } = scripted([
+      (_a, onSent) => {
+        late = onSent;
+        onSent(99);
+        return res(204, 4);
+      },
+      () => {
+        late(3);
+        return res(204, 8);
+      },
+      res(200, 10),
+    ]);
+    const progress = vi.fn();
+    await pieces(wire)(request(), progress).done;
+    expect(progress.mock.calls).toEqual([[4], [4], [8]]);
+  });
+
+  it('does not flag resuming at a piece boundary', async () => {
+    const flowing =
+      (answer: WireResult): Step =>
+      (a, onSent) => {
+        onSent(a.body.size);
+        return answer;
+      };
+    const clean = scripted([flowing(res(204, 4)), flowing(res(204, 8)), flowing(res(200, 10))]);
+    const quiet = vi.fn();
+    await pieces(clean.wire)(request(), () => undefined, quiet).done;
+    expect(quiet).not.toHaveBeenCalled();
+
+    const broken = scripted(
+      [flowing(res(204, 4)), res(0), flowing(res(204, 8)), flowing(res(200, 10))],
+      [res(204, 4)],
+    );
+    const state = vi.fn();
+    expect((await pieces(broken.wire)(request(), () => undefined, state).done).status).toBe(200);
+    expect(state.mock.calls).toEqual([[true], [false]]);
+  });
+
+  it('a stored piece clears the failure count and restarts the backoff', async () => {
+    const { wire } = scripted(
+      [res(0), res(0), res(204, 4), res(0), res(0), res(204, 8), res(0), res(0), res(200, 12)],
+      [0, 0, 4, 4, 8, 8].map((at) => res(204, at)),
+    );
+    const sleep = instant();
+    const t = pieces(wire, { sleep, maxFailures: 3 })(request('x'.repeat(12)), () => undefined);
+    expect((await t.done).status).toBe(200);
+    expect(sleep.mock.calls.map((c) => c[0])).toEqual([1000, 2000, 1000, 2000, 1000, 2000]);
+  });
+
+  it('gives up after maxFailures in a row on one piece and frees nothing', async () => {
+    const { wire, log } = scripted(
+      [res(204, 4), ...Array.from({ length: 10 }, () => res(0))],
+      Array.from({ length: 9 }, () => res(204, 4)),
+    );
+    expect(await pieces(wire)(request(), () => undefined).done).toEqual({ status: 0, body: '' });
+    expect(log.filter((l) => l === 'PATCH 4')).toHaveLength(10);
+    expect(log).not.toContain('DELETE');
+  });
+
+  it('a stored piece clears the re-sync count', async () => {
+    const stuck = (at: number) => Array.from({ length: 4 }, () => res(409, at));
+    const { wire, log } = scripted([...stuck(0), res(204, 4), ...stuck(4), res(204, 8), res(200, 10)]);
+    expect((await pieces(wire)(request(), () => undefined).done).status).toBe(200);
+    expect(log).toHaveLength(11);
+  });
+
+  it('runs the stall watchdog on every piece', async () => {
+    vi.useFakeTimers();
+    const { wire, log } = scripted([res(204, 4), hangAfter(1), res(204, 9), res(200, 10)], [res(204, 5)]);
+    const t = pieces(wire, { stallMs: 30_000 })(request(), () => undefined);
+    await vi.advanceTimersByTimeAsync(29_000);
+    expect(log).toEqual(['PATCH 0', 'PATCH 4']);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect((await t.done).status).toBe(200);
+    expect(log).toEqual(['PATCH 0', 'PATCH 4', 'HEAD', 'PATCH 5', 'PATCH 9']);
+  });
+
+  it('does not count a piece that has not started sending as stalled', async () => {
+    vi.useFakeTimers();
+    // The request waits a minute for a free connection, then goes through.
+    const queued: Step = (a, onSent) =>
+      new Promise((ok) =>
+        setTimeout(() => {
+          onSent(a.body.size);
+          ok(res(204, 8));
+        }, 60_000),
+      );
+    const { wire, log } = scripted([res(204, 4), queued, res(200, 10)]);
+    const t = pieces(wire, { stallMs: 1000, responseMs: 120_000 })(request(), () => undefined);
+    await vi.advanceTimersByTimeAsync(61_000);
+    expect((await t.done).status).toBe(200);
+    expect(log).toEqual(['PATCH 0', 'PATCH 4', 'PATCH 8']);
+  });
+
+  it('drops a piece that never starts sending after responseMs', async () => {
+    vi.useFakeTimers();
+    const { wire, log } = scripted(['hang', res(200, 10)], [res(204, 8)]);
+    const t = pieces(wire, { stallMs: 1000, responseMs: 120_000 })(request(), () => undefined);
+    await vi.advanceTimersByTimeAsync(119_000);
+    expect(log).toEqual(['PATCH 0']);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect((await t.done).status).toBe(200);
+    expect(log).toEqual(['PATCH 0', 'HEAD', 'PATCH 8']);
+  });
+
+  it('waits responseMs for a piece that is all sent, then asks where the upload stands', async () => {
+    vi.useFakeTimers();
+    const { wire, log } = scripted([hangAfter(4), res(204, 8), res(200, 10)], [res(204, 4)]);
+    const t = pieces(wire, { stallMs: 1000, responseMs: 120_000 })(request(), () => undefined);
+    await vi.advanceTimersByTimeAsync(119_000);
+    expect(log).toEqual(['PATCH 0']);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect((await t.done).status).toBe(200);
+    expect(log).toEqual(['PATCH 0', 'HEAD', 'PATCH 4', 'PATCH 8']);
+  });
+
+  it('gives the last piece responseMs to finish the file', async () => {
+    vi.useFakeTimers();
+    const { wire, log, patched } = scripted(
+      [res(204, 4), res(204, 8), hangAfter(2), res(200, 10, '{"name":"a"}')],
+      [res(204, 10)],
+    );
+    const t = pieces(wire, { stallMs: 1000, responseMs: 120_000 })(request(), () => undefined);
+    await vi.advanceTimersByTimeAsync(119_000);
+    expect(log).toEqual(['PATCH 0', 'PATCH 4', 'PATCH 8']);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(await t.done).toEqual({ status: 200, body: '{"name":"a"}' });
+    expect(log).toEqual(['PATCH 0', 'PATCH 4', 'PATCH 8', 'HEAD', 'PATCH 10']);
+    expect(patched[3].body.size).toBe(0);
+  });
+
+  it("an online event aborts the piece in flight and the upload continues from the server's offset", async () => {
+    const { wire, log } = scripted([res(204, 4), 'hang', res(204, 9), res(200, 10)], [res(204, 5)]);
+    const t = pieces(wire)(request(), () => undefined);
+    await vi.waitFor(() => expect(log).toEqual(['PATCH 0', 'PATCH 4']));
+    window.dispatchEvent(new Event('online'));
+    expect((await t.done).status).toBe(200);
+    expect(log).toEqual(['PATCH 0', 'PATCH 4', 'HEAD', 'PATCH 5', 'PATCH 9']);
+  });
+
+  it('abort in the middle of a file stops the pieces and sends one DELETE', async () => {
+    const { wire, log } = scripted([res(204, 4), 'hang']);
+    const t = pieces(wire)(request(), () => undefined);
+    await vi.waitFor(() => expect(log).toEqual(['PATCH 0', 'PATCH 4']));
+    t.abort();
+    expect(await t.done).toEqual({ status: -1, body: '' });
+    expect(log).toEqual(['PATCH 0', 'PATCH 4', 'DELETE']);
+  });
+
+  it('a 2xx without Upload-Offset finishes the file only on the piece that reaches the end', async () => {
+    const body = '{"name":"a"}';
+    const { wire, log } = scripted(
+      [res(200, null, body), res(204, 4), res(204, 8), res(200, null, body)],
+      [res(204, 0)],
+    );
+    const sleep = instant();
+    expect(await pieces(wire, { sleep })(request(), () => undefined).done).toEqual({ status: 200, body });
+    expect(log).toEqual(['PATCH 0', 'HEAD', 'PATCH 0', 'PATCH 4', 'PATCH 8']);
+    expect(sleep).toHaveBeenCalledTimes(1);
+  });
+
+  it('a 204 without Upload-Offset on a piece is a failure, then HEAD', async () => {
+    const { wire, log } = scripted([res(204, null), res(204, 8), res(200, 10)], [res(204, 4)]);
+    const sleep = instant();
+    expect((await pieces(wire, { sleep })(request(), () => undefined).done).status).toBe(200);
+    expect(log).toEqual(['PATCH 0', 'HEAD', 'PATCH 4', 'PATCH 8']);
+    expect(sleep).toHaveBeenCalledTimes(1);
+  });
+
+  it('a 2xx whose Upload-Offset did not move forward is a failure, then HEAD', async () => {
+    for (const held of [4, 2]) {
+      const { wire, log } = scripted([res(204, 4), res(204, held), res(204, 9), res(200, 10)], [res(204, 5)]);
+      const sleep = instant();
+      expect((await pieces(wire, { sleep })(request(), () => undefined).done).status).toBe(200);
+      expect(log).toEqual(['PATCH 0', 'PATCH 4', 'HEAD', 'PATCH 5', 'PATCH 9']);
+      expect(sleep.mock.calls).toEqual([[1000]]);
+    }
+  });
+
+  it('hands a 409 without an offset on a later piece to the queue', async () => {
+    const { wire, log } = scripted([res(204, 4), res(409, null, '{"message":"exists"}')]);
+    const t = pieces(wire)(request(), () => undefined);
+    expect(await t.done).toEqual({ status: 409, body: '{"message":"exists"}' });
+    expect(log).toEqual(['PATCH 0', 'PATCH 4']);
+  });
+
+  it('hands other errors on a later piece straight to the queue', async () => {
+    for (const status of [403, 413, 500]) {
+      const { wire, log } = scripted([res(204, 4), res(status, null, 'x')]);
+      expect(await pieces(wire)(request(), () => undefined).done).toEqual({ status, body: 'x' });
+      expect(log).toEqual(['PATCH 0', 'PATCH 4']);
+    }
+  });
+
+  it('treats a piece size below 1 as 1', async () => {
+    const { wire, log, patched } = scripted([res(204, 1), res(200, 2)]);
+    expect((await pieces(wire, { pieceSize: 0 })(request('ab'), () => undefined).done).status).toBe(200);
+    expect(log).toEqual(['PATCH 0', 'PATCH 1']);
+    expect(await bodies(patched)).toEqual(['a', 'b']);
   });
 });
 

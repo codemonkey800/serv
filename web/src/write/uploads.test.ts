@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { setPrefixForTest } from '../app/prefix';
 import type { PickedFile } from './drop';
+import { resumableSender, type PatchArgs, type Wire, type WireResult } from './resumable';
 import { tooLargeMessage, UploadQueue, uploadUrl, xhrSend, type SendRequest, type Transfer } from './uploads';
 
 /** A sender whose requests the test answers by hand. */
@@ -549,5 +550,208 @@ describe('UploadQueue resumable requests', () => {
     await tick();
     q.retry(q.items[0].id);
     expect(q.items[0].resuming).toBe(false);
+  });
+});
+
+describe('UploadQueue with pieces', () => {
+  const content = '0123456789';
+  const files = (...names: string[]): PickedFile[] => names.map((n) => ({ file: new File([content], n), name: n }));
+
+  /**
+   * A wire that behaves like the server: it holds bytes per token, refuses any other offset and
+   * answers a PATCH only when the test releases it.
+   */
+  function pieceServer() {
+    const held = new Map<string, number>();
+    const log: string[] = [];
+    const patches: PatchArgs[] = [];
+    const scripted = new Map<string, WireResult>();
+    const pending: { name: string; token: string; release: () => void }[] = [];
+    const peak = { total: 0, perToken: 0 };
+    let onBytes = () => {};
+    const answer = (status: number, offset: number | null, body = ''): WireResult => ({ status, offset, body });
+
+    const wire: Wire = {
+      patch(a, onSent) {
+        const key = `${a.name}@${a.offset}`;
+        log.push(`PATCH ${key}`);
+        patches.push(a);
+        let ok!: (r: WireResult) => void;
+        const done = new Promise<WireResult>((r) => (ok = r));
+        const entry = {
+          name: a.name,
+          token: a.token,
+          release: () => {
+            pending.splice(pending.indexOf(entry), 1);
+            for (const sent of [Math.floor(a.body.size / 2), a.body.size]) {
+              onSent(sent);
+              onBytes();
+            }
+            const script = scripted.get(key);
+            if (script) {
+              scripted.delete(key);
+              return ok(script);
+            }
+            const have = held.get(a.token) ?? 0;
+            if (a.offset !== have) return ok(answer(409, have));
+            const next = have + a.body.size;
+            held.set(a.token, next);
+            if (next < a.length) return ok(answer(204, next));
+            ok(answer(200, next, JSON.stringify({ name: a.name, path: `${a.dir}${a.name}` })));
+          },
+        };
+        pending.push(entry);
+        peak.total = Math.max(peak.total, pending.length);
+        peak.perToken = Math.max(peak.perToken, pending.filter((p) => p.token === a.token).length);
+        return {
+          abort: () => {
+            const i = pending.indexOf(entry);
+            if (i >= 0) pending.splice(i, 1);
+            ok(answer(-1, null));
+          },
+          done,
+        };
+      },
+      head(a) {
+        log.push(`HEAD ${a.name}`);
+        return { abort: () => {}, done: Promise.resolve(answer(204, held.get(a.token) ?? 0)) };
+      },
+      async del(a) {
+        log.push(`DELETE ${a.name}`);
+        held.delete(a.token);
+      },
+    };
+
+    /** Answers the PATCH in flight for `name`, then lets the sender and the queue react. */
+    const release = async (name: string) => {
+      const p = pending.find((x) => x.name === name);
+      if (!p) throw new Error(`no PATCH in flight for ${name}`);
+      p.release();
+      await tick();
+    };
+
+    return {
+      wire,
+      log,
+      patches,
+      pending,
+      peak,
+      release,
+      /** Answers the request at `name@offset` with this instead, once. */
+      script: (key: string, status: number, body = '') => scripted.set(key, answer(status, null, body)),
+      watch: (f: () => void) => (onBytes = f),
+    };
+  }
+
+  function setup() {
+    const server = pieceServer();
+    const send = resumableSender({ wire: server.wire, sleep: () => Promise.resolve(), pieceSize: 4 });
+    return { server, q: new UploadQueue({ send }) };
+  }
+
+  it('uploads a file piece by piece and ends at its size', async () => {
+    const { server, q } = setup();
+    const [item] = q.add(files('a'), '/d/');
+    await server.release('a');
+    expect(item.loaded).toBe(4);
+    await server.release('a');
+    expect(item.loaded).toBe(8);
+    await server.release('a');
+    expect(item.loaded).toBe(10);
+    expect(item.status).toBe('done');
+    expect(item.entry).toEqual({ name: 'a', path: '/d/a' });
+    expect(server.log).toEqual(['PATCH a@0', 'PATCH a@4', 'PATCH a@8']);
+  });
+
+  it('loaded never drops at a piece boundary and the row never shows resuming', async () => {
+    const { server, q } = setup();
+    const [item] = q.add(files('a'), '/d/');
+    const loaded: number[] = [];
+    const resuming: boolean[] = [];
+    const sample = () => {
+      loaded.push(item.loaded);
+      resuming.push(item.resuming);
+    };
+    server.watch(sample);
+    for (let i = 0; i < 3; i++) {
+      await server.release('a');
+      sample();
+    }
+    expect(item.status).toBe('done');
+    expect(loaded).toEqual([...loaded].sort((x, y) => x - y));
+    expect(loaded.at(-1)).toBe(10);
+    expect(resuming).not.toContain(true);
+  });
+
+  it('keeps one PATCH in flight per file while three files upload side by side', async () => {
+    const { server, q } = setup();
+    q.add(files('a', 'b', 'c', 'd'), '/d/');
+    expect(server.pending.map((p) => p.name)).toEqual(['a', 'b', 'c']);
+    for (const name of ['b', 'a', 'c', 'c']) await server.release(name);
+    expect(statuses(q)).toEqual(['uploading', 'uploading', 'uploading', 'waiting']);
+    await server.release('c');
+    expect(statuses(q)).toEqual(['uploading', 'uploading', 'done', 'uploading']);
+    for (const name of ['a', 'd', 'b', 'a', 'd', 'b', 'd']) await server.release(name);
+    expect(statuses(q).every((s) => s === 'done')).toBe(true);
+    expect(server.peak).toEqual({ total: 3, perToken: 1 });
+    for (const name of ['a', 'b', 'c', 'd']) {
+      expect(server.patches.filter((p) => p.name === name).map((p) => p.offset)).toEqual([0, 4, 8]);
+    }
+  });
+
+  it('adds the pieces of every file into the total progress', async () => {
+    const { server, q } = setup();
+    q.add(files('a', 'b'), '/d/');
+    for (const name of ['a', 'b', 'a']) await server.release(name);
+    expect(q.items.map((i) => i.loaded)).toEqual([8, 4]);
+    expect(q.stats().loaded).toBe(12);
+    for (const name of ['a', 'b', 'b']) await server.release(name);
+    expect(q.stats().loaded).toBe(20);
+    expect(q.stats().bytes).toBe(20);
+  });
+
+  it('cancel in the middle of a file sends DELETE and no further piece', async () => {
+    const { server, q } = setup();
+    const [item] = q.add(files('a'), '/d/');
+    await server.release('a');
+    q.cancel(item.id);
+    await tick();
+    expect(item.status).toBe('canceled');
+    expect(server.log).toEqual(['PATCH a@0', 'PATCH a@4', 'DELETE a']);
+    expect(server.pending).toHaveLength(0);
+  });
+
+  it("Retry after a failure in the middle of a file continues from the server's offset", async () => {
+    const { server, q } = setup();
+    server.script('a@4', 500, '{"message":"boom"}');
+    const [item] = q.add(files('a'), '/d/');
+    await server.release('a');
+    await server.release('a');
+    expect(item.status).toBe('failed');
+    expect(item.error).toBe('boom');
+    q.retry(item.id);
+    await tick();
+    await server.release('a');
+    await server.release('a');
+    expect(item.status).toBe('done');
+    expect(server.log).toEqual(['PATCH a@0', 'PATCH a@4', 'HEAD a', 'PATCH a@4', 'PATCH a@8']);
+    expect(server.patches.every((p) => p.token === item.token)).toBe(true);
+  });
+
+  it('a name conflict on a later piece asks, and Overwrite continues the same upload', async () => {
+    const { server, q } = setup();
+    server.script('a@4', 409, '{"message":"exists"}');
+    const [item] = q.add(files('a'), '/d/');
+    await server.release('a');
+    await server.release('a');
+    expect(item.status).toBe('conflict');
+    q.resolve(item.id, 'overwrite');
+    await tick();
+    await server.release('a');
+    await server.release('a');
+    expect(item.status).toBe('done');
+    expect(server.log).toEqual(['PATCH a@0', 'PATCH a@4', 'HEAD a', 'PATCH a@4', 'PATCH a@8']);
+    expect(server.patches.map((p) => p.onConflict)).toEqual(['fail', 'fail', 'overwrite', 'overwrite']);
+    expect(server.patches.every((p) => p.token === item.token)).toBe(true);
   });
 });
