@@ -281,6 +281,56 @@ async fn write_routes_work_under_the_prefix() {
     assert!(s.path("made").is_dir());
 }
 
+#[tokio::test]
+async fn anonymous_writes_on_a_listed_host_work_under_the_prefix() {
+    let s = spawn_with("/files", |c| {
+        c.write = true;
+        c.allowed_hosts = Some(vec!["files.example".into()]);
+    })
+    .await;
+    let mkdir = |path: &str, host: &str, name: &str| {
+        s.client
+            .post(s.at(path))
+            .header("host", host)
+            .header("x-serv-write", "1")
+            .json(&serde_json::json!({ "path": "/", "name": name }))
+            .send()
+    };
+
+    let res = mkdir("/files/__serv/api/fs/mkdir", "files.example", "made")
+        .await
+        .unwrap();
+    assert_eq!(
+        res.status(),
+        StatusCode::OK,
+        "{}",
+        res.text().await.unwrap()
+    );
+    assert!(s.path("made").is_dir());
+
+    let res = mkdir("/files/__serv/api/fs/mkdir", "evil.example", "evil")
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["error"], "host_not_allowed");
+    assert!(!s.path("evil").exists());
+
+    // The host layer is outside the prefix: a bad host is refused before the path is looked at.
+    let res = mkdir("/__serv/api/fs/mkdir", "evil.example", "outside")
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["error"], "host_not_allowed");
+
+    let res = mkdir("/__serv/api/fs/mkdir", "files.example", "outside")
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    assert!(!s.path("outside").exists());
+}
+
 /// A raw `PUT` (`curl -T`) lives under the prefix like every other route: outside it the answer
 /// is the usual 404 before any login is looked at, and `Location` carries the prefix.
 #[tokio::test]

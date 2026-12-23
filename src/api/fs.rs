@@ -584,7 +584,9 @@ pub(crate) enum Door {
 /// 3. The `X-Serv-Write: 1` header.
 /// 4. A same-origin `Origin` when one is sent.
 /// 5. For a request that isn't signed in, a literal IP or `localhost` host (DNS rebinding).
-///    That holds for every anonymous write, with or without users defined.
+///    That holds for every anonymous write, with or without users defined. It is skipped with
+///    `--allowed-hosts`, because the host layer (`crate::layers::apply`) has already refused
+///    every other name.
 ///
 /// `Door::RawPut` (a `PUT` on a file's own path) swaps step 3 for two checks that don't need a
 /// custom header. A `PUT` can't come from a form and is always preflighted cross-origin, and
@@ -660,9 +662,16 @@ fn guard_with_ops(
     if door == Door::RawPut && !fetch_site_allowed(headers) {
         return deny("cross-origin writes are refused");
     }
-    // Without a sign-in, a DNS-rebound hostname would make an attacker's page same-origin.
-    if asker.caller == Caller::Anonymous && !host_is_literal(headers, uri) {
-        return deny("writes that aren't signed in need an IP address or localhost in the URL");
+    // Without a sign-in, a DNS-rebound hostname would make an attacker's page same-origin. With
+    // `--allowed-hosts` the host layer has already refused every name that isn't listed.
+    if asker.caller == Caller::Anonymous
+        && s.config.allowed_hosts.is_none()
+        && !host_is_literal(headers, uri)
+    {
+        return deny(
+            "writes that aren't signed in need an IP address or localhost in the URL, \
+             or a hostname listed in --allowed-hosts",
+        );
     }
     Ok(())
 }

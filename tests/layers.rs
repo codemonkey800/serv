@@ -304,6 +304,72 @@ async fn allowed_hosts_covers_router_and_fallback_before_auth() {
     }
 }
 
+/// Over HTTP/2 the host travels in `:authority` with no `Host` header: the host layer and the
+/// `Origin` check both read it, and it survives the prefix rewrite.
+#[tokio::test]
+async fn anonymous_writes_on_a_listed_host_over_http2() {
+    use axum::{body::Body, http::Request};
+    use http_body_util::BodyExt;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+
+    let server = common::spawn(|c| {
+        c.write = true;
+        c.allowed_hosts = Some(vec!["files.example".into()]);
+        c.path_prefix = serv::prefix::PathPrefix::parse("/files").unwrap();
+    })
+    .await;
+    let addr = server.url.split_once("://").unwrap().1;
+    let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (client, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+            .await
+            .unwrap();
+    let connection = tokio::spawn(conn);
+
+    for (host, origin, name, status, code) in [
+        (
+            "files.example",
+            "http://files.example",
+            "made",
+            StatusCode::OK,
+            None,
+        ),
+        (
+            "evil.example",
+            "http://evil.example",
+            "evil",
+            StatusCode::FORBIDDEN,
+            Some("host_not_allowed"),
+        ),
+        (
+            "files.example",
+            "http://evil.example",
+            "cross",
+            StatusCode::FORBIDDEN,
+            Some("write_disabled"),
+        ),
+    ] {
+        let request = Request::post(format!("http://{host}/files/__serv/api/fs/mkdir"))
+            .header("x-serv-write", "1")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ORIGIN, origin)
+            .body(Body::from(
+                serde_json::json!({ "path": "/", "name": name }).to_string(),
+            ))
+            .unwrap();
+        let response = client.clone().send_request(request).await.unwrap();
+        let got = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(got, status, "{host} from {origin}: {body}");
+        if let Some(code) = code {
+            assert!(body.contains(code), "{host} from {origin}: {body}");
+        }
+        assert_eq!(server.path(name).is_dir(), code.is_none(), "{name}");
+    }
+    connection.abort();
+}
+
 #[test]
 fn allowed_hosts_validates_entries() {
     let root = tempfile::tempdir().unwrap();

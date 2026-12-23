@@ -92,7 +92,8 @@ pub struct Cli {
     pub cors: Option<String>,
 
     /// Restrict request hosts to IPs, localhost names and these comma-separated hostnames.
-    /// A leading "*." allows subdomains of a name.
+    /// A leading "*." allows subdomains of a name. Writes that aren't signed in also work on the
+    /// listed names.
     #[arg(
         long,
         value_name = "HOST",

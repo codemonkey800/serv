@@ -6,7 +6,8 @@ Clients reaching serv from the same proxy address share its [failed sign-in limi
 
 With `--allowed-hosts`, configure the proxy to pass the original `Host` header and list the
 public hostnames in serv. For example, use `--allowed-hosts files.example.com` with nginx's
-`proxy_set_header Host $http_host;`. The Caddy example below preserves the original Host.
+`proxy_set_header Host $http_host;`. The Caddy example below preserves the original Host. The listed
+names also take [writes that aren't signed in](#writes-without-a-serv-login).
 
 ## Serving under a subpath
 
@@ -49,13 +50,29 @@ Don't use `handle_path /files/*` in Caddy, or `proxy_pass http://127.0.0.1:8080/
 ## What changes under a prefix
 
 - **WebDAV moves.** With `--webdav` the mount is at `https://example.com/files/dav/`.
-- **Write mode needs the `Host` header and auth.** serv checks the `Host` header of every write, `curl -T` included. Pass the original one on (`$http_host` in nginx; Caddy already does). Behind a proxy the host is a domain name, not an IP or `localhost`, so write mode also needs a login: `--auth`, or `--username` and `--password`.
+- **Write mode needs the `Host` header, and a login or a listed domain.** serv checks the `Host` header of every write, `curl -T` included. Pass the original one on (`$http_host` in nginx; Caddy already does). Behind a proxy the host is a domain name, not an IP or `localhost`, so write mode also needs either a serv login (`--auth`, or `--username` and `--password`) or the domain listed in [`--allowed-hosts`](configuration.md#allowed-hosts). See [Writes without a serv login](#writes-without-a-serv-login).
 - **Your own pages need relative links.** serv doesn't rewrite HTML it serves. A page with `<link href="/style.css">` asks for `/style.css` outside the prefix. Use `style.css` or `../style.css`.
 - **`robots.txt` is at `/files/robots.txt`.** Crawlers only read the host's root, so set the site's `robots.txt` at the proxy. `-r` isn't useful here.
 - **`-P` proxy fallback.** The upstream sees the path inside the prefix (`/api/x`, not `/files/api/x`) plus an `X-Forwarded-Prefix: /files` header, and any `X-Forwarded-Prefix` the client sent is dropped. serv doesn't rewrite the upstream's responses, so a redirect like `Location: /login` points outside the prefix. The upstream has to honour `X-Forwarded-Prefix` or redirect with relative URLs.
 - **Paths in the JSON API don't change.** They stay root-relative. Only URLs that serv writes, like redirects, WebDAV hrefs and the live reload script, carry the prefix. See [`api.md`](api.md).
 - **Health check.** It moves to `/files/__serv/health`. See [Health check](configuration.md#health-check).
 - **Random route.** With `--random-route`, the route goes under the prefix. See [Random route](configuration.md#random-route).
+
+## Writes without a serv login
+
+If your proxy does the authentication, serv needs no logins of its own. List the public domain, and uploads from the browser work there:
+
+```sh
+serv -a 127.0.0.1 --allow-upload --allowed-hosts files.example.com ~/share
+```
+
+On loopback or a Unix socket that is enough. On a non-loopback address serv also needs `--unsafe-open-write` to start.
+
+- **Pass the original `Host` header on.** `proxy_set_header Host $http_host;` in nginx; Caddy already does. serv checks it against the list and against the browser's `Origin`.
+- **Everyone the proxy lets through can write.** serv doesn't check who is asking, so the proxy's authentication is the only login. Anyone who reaches serv some other way can use the write operations open to `anyone` too, so keep serv reachable only through the proxy.
+- **A wildcard trusts every subdomain.** `*.example.com` lets these writes through on any subdomain of `example.com`. List exact names unless you control every subdomain and its DNS.
+- **`curl -T` and WebDAV writes still need a serv login.**
+- **Uploaded HTML and SVG pages run script on that hostname.** serv [sandboxes uploaded pages](auth.md#limits-of-the-rules) only when callers have different rights, and without logins they don't. If the people the proxy lets in aren't equally trusted, give serv its own hostname, not a subpath next to other apps.
 
 ## Over a Unix socket
 
