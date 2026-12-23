@@ -9,7 +9,7 @@ mod common;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use reqwest::header::{CACHE_CONTROL, RETRY_AFTER, WWW_AUTHENTICATE};
+use reqwest::header::{CACHE_CONTROL, LOCATION, RETRY_AFTER, WWW_AUTHENTICATE};
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
 use serde_json::{Value, json};
 use serv::access::FileRule;
@@ -343,5 +343,17 @@ async fn no_challenge_when_no_user_has_a_password() {
             "{auth:?}"
         );
         assert_error(res, StatusCode::UNAUTHORIZED, "unauthorized", "anonymous").await;
+    }
+}
+
+#[tokio::test]
+async fn the_folder_slash_redirect_is_not_kept_by_a_cache() {
+    // Only someone who may read the folder gets it, and a 301 that says nothing may be stored.
+    for cache in [None, Some(3600)] {
+        let s = server("127.0.0.1", |c| c.cache = cache).await;
+        let res = send(named(&s, "/private", "bob")).await;
+        assert_eq!(res.status(), StatusCode::MOVED_PERMANENTLY, "{cache:?}");
+        assert_eq!(res.headers()[LOCATION], "/private/");
+        assert_eq!(res.headers()[CACHE_CONTROL], "no-cache", "{cache:?}");
     }
 }
