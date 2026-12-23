@@ -126,6 +126,12 @@ impl Throttle {
     pub fn succeeded(&self, key: &ClientKey) {
         self.entries.lock().unwrap().remove(key);
     }
+
+    /// Whether no client has a failure on record.
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.lock().unwrap().is_empty()
+    }
 }
 
 #[cfg(test)]
