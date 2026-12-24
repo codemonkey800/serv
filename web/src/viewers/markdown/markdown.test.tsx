@@ -19,6 +19,10 @@ const mm = vi.hoisted(() => ({
   /** The plugin ids of each registerPlugins call. */
   registered: [] as string[][],
   failRegister: false,
+  /** The packs of each registerIconPacks call. */
+  packs: [] as { name: string; loader?: () => unknown; icons?: { icons: Record<string, unknown> } }[][],
+  /** The source whose renders warn about an icon. */
+  iconWarning: '',
 }));
 vi.mock('mermaid', () => {
   mm.imported++;
@@ -28,7 +32,8 @@ vi.mock('mermaid', () => {
       render: async (id: string, src: string) => {
         mm.renders.push(src);
         if (mm.fail) throw new Error('Parse error on line 1');
-        return { svg: `<svg id="${id}" data-theme-drawn="${mm.init.at(-1)?.theme}"><g/></svg>` };
+        const warnings = src === mm.iconWarning ? [{ code: 'ICON_NOT_RENDERED' }] : [];
+        return { svg: `<svg id="${id}" data-theme-drawn="${mm.init.at(-1)?.theme}"><g/></svg>`, warnings };
       },
       registerPlugins: async (plugins: { id: string }[]) => {
         mm.registered.push(plugins.map((p) => p.id));
@@ -37,12 +42,13 @@ vi.mock('mermaid', () => {
           throw new Error('registration failed');
         }
       },
-      registerIconPacks: () => {},
+      registerIconPacks: (packs: (typeof mm.packs)[number]) => void mm.packs.push(packs),
     },
   };
 });
 vi.mock('@mermaid-js/plugin-math', () => ({ math: { id: 'math' } }));
 vi.mock('@mermaid-js/plugin-hand-drawn', () => ({ handDrawn: { id: 'hand-drawn' } }));
+vi.mock('@mermaid-js/plugin-icons', () => ({ icons: { id: 'icons' } }));
 
 function entry(name: string, size = 100, path = '/docs/' + name): Entry {
   return { name, path, kind: 'markdown', mime: 'text/markdown', size, mtime: 0, isDir: false, isSymlink: false, hidden: false };
@@ -78,6 +84,8 @@ beforeEach(() => {
   mm.fail = false;
   mm.registered = [];
   mm.failRegister = false;
+  mm.packs = [];
+  mm.iconWarning = '';
   localStorage.clear();
   history.replaceState(null, '', '/docs/notes.md?view');
   theme().setMode('light');
@@ -855,7 +863,39 @@ describe('loading mermaid', () => {
     await drawDiagrams(doc('three'), 'light', live);
     await drawDiagrams(first, 'dark', live);
     expect(mm.renders).toHaveLength(5);
-    expect(mm.registered).toEqual([['math', 'hand-drawn']]);
+    expect(mm.registered).toEqual([['math', 'hand-drawn', 'icons']]);
+    expect(mm.packs).toHaveLength(1);
+  });
+
+  it('registers the Font Awesome pack under fa and fas, behind a loader', async () => {
+    const { loadMermaid } = await fresh();
+    await loadMermaid();
+    expect(mm.packs.map((call) => call.map((p) => p.name))).toEqual([['fa', 'fas']]);
+    for (const p of mm.packs[0]) expect(p.loader).toBeTypeOf('function');
+  });
+
+  it('blanks icons no pack has and renders once more, without looping', async () => {
+    const { drawDiagrams } = await fresh();
+    const src = 'A[fa:fa-user fa:fa-home fa:fa-nope fab:fa-github]';
+    mm.iconWarning = src;
+    const root = doc(src);
+    await drawDiagrams(root, 'light', live);
+    // The mock still warns on the second render, which is not followed by a third.
+    expect(mm.renders).toEqual([src, src]);
+    expect(root.querySelector('.mmd-out svg')).not.toBeNull();
+    const blanked = mm.packs.slice(1);
+    expect(blanked.map((call) => call.map((p) => p.name))).toEqual([['fa', 'fab']]);
+    const [fa, fab] = blanked[0].map((p) => p.icons!.icons);
+    expect(fa.nope).toEqual({ body: '' });
+    // Icons and FA5 aliases of the pack are left alone.
+    expect(fa.user).not.toEqual({ body: '' });
+    expect(fa).not.toHaveProperty('home');
+    expect(fab).toEqual({ github: { body: '' } });
+
+    // Nothing new to blank: one render, no registration.
+    await drawDiagrams(root, 'light', live);
+    expect(mm.renders).toHaveLength(3);
+    expect(mm.packs).toHaveLength(2);
   });
 
   const failImportOnce = () => {

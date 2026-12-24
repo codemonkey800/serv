@@ -2,13 +2,20 @@ type Mermaid = (typeof import('mermaid'))['default'];
 
 let mod: Promise<Mermaid> | undefined;
 
+/** The label prefixes the Font Awesome solid pack is registered under. */
+const SOLID = ['fa', 'fas'];
+const faPack = () => import('./fa-pack').then((f) => f.default);
+
 async function load(): Promise<Mermaid> {
-  const [{ default: mermaid }, { math }, { handDrawn }] = await Promise.all([
+  const [{ default: mermaid }, { math }, { handDrawn }, { icons }] = await Promise.all([
     import('mermaid'),
     import('@mermaid-js/plugin-math'),
     import('@mermaid-js/plugin-hand-drawn'),
+    import('@mermaid-js/plugin-icons'),
   ]);
-  await mermaid.registerPlugins([math, handDrawn]);
+  await mermaid.registerPlugins([math, handDrawn, icons]);
+  // Mermaid runs a loader only for a diagram that names its pack, and again after one fails.
+  mermaid.registerIconPacks(SOLID.map((name) => ({ name, loader: faPack })));
   return mermaid;
 }
 
@@ -33,6 +40,46 @@ export const mermaidTheme = (t: 'light' | 'dark') => (t === 'dark' ? 'classic-da
 let seq = 0;
 // Mermaid keeps global state while it renders, so draws run one after another.
 let queue: Promise<void> = Promise.resolve();
+
+// The icons plugin's pattern for an icon in a label.
+const LABEL_ICON = /(fa[bdklrs]?):fa-([\w-]+)/g;
+/** Icon names drawn blank, by prefix. */
+const blanks = new Map<string, Set<string>>();
+
+/**
+ * Registers a blank icon for each label icon in `src` that no pack has, so it isn't printed as
+ * text. Resolves to whether that added any. Adds none if the solid pack is needed and fails to
+ * load, so a later draw can still show it.
+ */
+async function blankUnknownIcons(m: Mermaid, src: string): Promise<boolean> {
+  const found = [...src.matchAll(LABEL_ICON)];
+  let solid: Awaited<ReturnType<typeof faPack>> | undefined;
+  if (found.some(([, prefix]) => SOLID.includes(prefix))) {
+    try {
+      solid = await faPack();
+    } catch {
+      return false;
+    }
+  }
+  const changed = new Set<string>();
+  for (const [, prefix, name] of found) {
+    const pack = SOLID.includes(prefix) ? solid : undefined;
+    if (pack && (Object.hasOwn(pack.icons, name) || Object.hasOwn(pack.aliases ?? {}, name))) continue;
+    const names = blanks.get(prefix) ?? new Set();
+    if (names.has(name)) continue;
+    blanks.set(prefix, names.add(name));
+    changed.add(prefix);
+  }
+  if (!changed.size) return false;
+  m.registerIconPacks(
+    [...changed].map((prefix) => {
+      const pack = (SOLID.includes(prefix) && solid) || { prefix, icons: {} };
+      const empty = Object.fromEntries([...blanks.get(prefix)!].map((name) => [name, { body: '' }]));
+      return { name: prefix, icons: { ...pack, icons: { ...pack.icons, ...empty } } };
+    }),
+  );
+  return true;
+}
 
 function errorText(e: unknown): string {
   if (e instanceof Error) return e.message;
@@ -70,11 +117,17 @@ async function draw(blocks: HTMLElement[], theme: 'light' | 'dark', stale: () =>
     }
     b.querySelector('.mmd-err')?.remove();
     try {
-      const { svg } = await m.render(`serv-mmd-${++seq}`, src);
+      const render = () => m.render(`serv-mmd-${++seq}`, src);
+      let res = await render();
       if (stale()) return;
+      if (res.warnings.some((w) => w.code === 'ICON_NOT_RENDERED') && (await blankUnknownIcons(m, src))) {
+        if (stale()) return;
+        res = await render();
+        if (stale()) return;
+      }
       // Mermaid has no sanitizer step: it writes the SVG from an allow-list, and the strict security
       // level drops scripts, click callbacks and unsafe URLs.
-      out.innerHTML = svg;
+      out.innerHTML = res.svg;
       b.classList.add('ok');
     } catch (e) {
       if (stale()) return;
