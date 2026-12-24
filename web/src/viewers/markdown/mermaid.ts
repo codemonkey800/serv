@@ -1,4 +1,4 @@
-import { guardServMedia } from './html-labels';
+import { dropUndrawnTags, guardServMedia } from './html-labels';
 import { isServMediaUrl } from './render';
 import { type Parsed, v12Look } from './v12-look';
 
@@ -21,7 +21,7 @@ async function load(): Promise<Mermaid> {
     import('@mermaid-js/layout-elk'),
   ]);
   // The layouts load their engines only for a diagram that names one.
-  await mermaid.registerPlugins([math, handDrawn, icons, guardServMedia(htmlLabels), grid.default, elk.default]);
+  await mermaid.registerPlugins([math, handDrawn, icons, dropUndrawnTags(guardServMedia(htmlLabels)), grid.default, elk.default]);
   // Mermaid runs a loader only for a diagram that names its pack, and again after one fails.
   mermaid.registerIconPacks(SOLID.map((name) => ({ name, loader: faPack })));
   return mermaid;
@@ -66,43 +66,45 @@ let queue: Promise<void> = Promise.resolve();
 
 // The icons plugin's pattern for an icon in a label.
 const LABEL_ICON = /(fa[bdklrs]?):fa-([\w-]+)/g;
-/** Icon names drawn blank, by prefix. */
-const blanks = new Map<string, Set<string>>();
 
 /**
  * Registers a blank icon for each label icon in `src` that no pack has, so it isn't printed as
- * text. Resolves to whether that added any. Adds none if the solid pack is needed and fails to
- * load, so a later draw can still show it.
+ * text. Resolves to a function that takes the blanks out again, or to nothing if there are none.
+ * One left in would change how a later diagram draws the same name outside a label. Adds none if
+ * the solid pack is needed and fails to load, so a later draw can still show it.
  */
-async function blankUnknownIcons(m: Mermaid, src: string): Promise<boolean> {
+async function blankUnknownIcons(m: Mermaid, src: string): Promise<(() => void) | undefined> {
   const found = [...src.matchAll(LABEL_ICON)];
   let solid: Awaited<ReturnType<typeof faPack>> | undefined;
   if (found.some(([, prefix]) => SOLID.includes(prefix))) {
     try {
       solid = await faPack();
     } catch {
-      return false;
+      return;
     }
   }
-  const changed = new Set<string>();
+  const blanks = new Map<string, Set<string>>();
   for (const [, prefix, name] of found) {
     const pack = SOLID.includes(prefix) ? solid : undefined;
     if (pack && (Object.hasOwn(pack.icons, name) || Object.hasOwn(pack.aliases ?? {}, name))) continue;
-    const names = blanks.get(prefix) ?? new Set();
-    if (names.has(name)) continue;
-    blanks.set(prefix, names.add(name));
-    changed.add(prefix);
+    blanks.set(prefix, (blanks.get(prefix) ?? new Set()).add(name));
   }
-  if (!changed.size) return false;
+  if (!blanks.size) return;
+  const packOf = (prefix: string) => (SOLID.includes(prefix) && solid) || { prefix, icons: {} };
   m.registerIconPacks(
-    [...changed].map((prefix) => {
-      const pack = (SOLID.includes(prefix) && solid) || { prefix, icons: {} };
-      const empty = Object.fromEntries([...blanks.get(prefix)!].map((name) => [name, { body: '' }]));
+    [...blanks].map(([prefix, names]) => {
+      const pack = packOf(prefix);
+      const empty = Object.fromEntries([...names].map((name) => [name, { body: '' }]));
       return { name: prefix, icons: { ...pack, icons: { ...pack.icons, ...empty } } };
     }),
   );
-  return true;
+  return () => m.registerIconPacks([...blanks.keys()].map((prefix) => ({ name: prefix, icons: packOf(prefix) })));
 }
+
+// Where Mermaid 12 drew nothing and 13 prints an icon it can't draw: a mindmap's `::icon()` as
+// written, and a `?` on a kanban board.
+const MINDMAP_ICON_TEXT = '.mindmap-nodes text.mindmap-icon, .mindmap-nodes .mindmap-icon > .mermaid-html-label';
+const KANBAN_UNKNOWN_ICON = '.kanban-icon text';
 
 /**
  * The drawn SVG as nodes ready to insert. A label's image keeps its source as written and this SVG
@@ -112,6 +114,8 @@ async function blankUnknownIcons(m: Mermaid, src: string): Promise<boolean> {
 function toNodes(svg: string): DocumentFragment {
   const t = document.createElement('template');
   t.innerHTML = svg;
+  for (const el of t.content.querySelectorAll(MINDMAP_ICON_TEXT)) el.remove();
+  for (const el of t.content.querySelectorAll(KANBAN_UNKNOWN_ICON)) el.closest('.kanban-icon')!.remove();
   for (const image of t.content.querySelectorAll('image')) {
     for (const attr of ['href', 'xlink:href']) {
       const v = image.getAttribute(attr);
@@ -155,10 +159,17 @@ async function draw(blocks: HTMLElement[], theme: 'light' | 'dark', stale: () =>
       const render = () => m.render(`serv-mmd-${++seq}`, src);
       let res = await render();
       if (stale()) return;
-      if (res.warnings.some((w) => w.code === 'ICON_NOT_RENDERED') && (await blankUnknownIcons(m, src))) {
-        if (stale()) return;
-        res = await render();
-        if (stale()) return;
+      if (res.warnings.some((w) => w.code === 'ICON_NOT_RENDERED')) {
+        const unblank = await blankUnknownIcons(m, src);
+        try {
+          if (stale()) return;
+          if (unblank) {
+            res = await render();
+            if (stale()) return;
+          }
+        } finally {
+          unblank?.();
+        }
       }
       // Mermaid has no sanitizer step: it writes the SVG from an allow-list, and the strict security
       // level drops scripts, click callbacks and unsafe URLs.

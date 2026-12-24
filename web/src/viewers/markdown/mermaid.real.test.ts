@@ -182,6 +182,112 @@ describe('Mermaid with its plugins', { timeout: 30_000 }, () => {
   });
 });
 
+/** The text of each label and other piece of text in a drawn diagram. */
+const texts = (out: Element) => [...out.querySelectorAll('text, foreignObject')].map((e) => e.textContent);
+
+describe('icons outside a label', { timeout: 30_000 }, () => {
+  const mindmap = (icon: string) => `mindmap\n  root\n    A\n    ::icon(${icon})`;
+
+  // Mermaid 12 drew only the label for each of these: it had no icons to draw.
+  it.each(['fab fa-github', 'far fa-user', 'fa fa-nope', 'mdi mdi-skull-outline', 'fab:github', 'fa:fa-nope', 'fa-book', 'star'])(
+    'draws nothing for a mindmap ::icon(%s)',
+    async (icon) => {
+      const out = await drawn(mindmap(icon));
+      expect(texts(out)).toEqual(['root', 'A']);
+      expect(out.querySelector('.mindmap-icon path')).toBeNull();
+    },
+  );
+
+  it.each([
+    ['fa fa-user', 'user'],
+    ['fas fa-user', 'user'],
+    ['fa:user', 'user'],
+    ['fa:fa-user', 'user'],
+    ['fa:fa-home', 'house'],
+  ] as const)('draws a mindmap ::icon(%s)', async (icon, name) => {
+    const out = await drawn(mindmap(icon));
+    expect(texts(out)).toEqual(['root', 'A']);
+    expect(paths(out)).toContain(iconPath(name));
+  });
+
+  it.each([
+    ['an icon shape', 'flowchart LR\n  A@{ icon: "fa:fa-user", label: "x" }'],
+    ['an architecture diagram', 'architecture-beta\n  service a(fa:fa-user)[A]'],
+    ['a kanban board', 'kanban\n  todo[Todo]\n    a[Card]@{ icon: "fa:fa-user" }'],
+  ])('draws fa:fa-user in %s', async (_, src) => {
+    expect(paths(await drawn(src))).toContain(iconPath('user'));
+  });
+
+  it('draws no ? on a kanban board for an icon the pack lacks', async () => {
+    const out = await drawn('kanban\n  todo[Todo]\n    a[One]@{ icon: "fa:user" }\n    b[Two]\n    ::icon(fab fa-github)');
+    expect(out.querySelectorAll('.kanban-icon')).toHaveLength(1);
+    expect(texts(out)).not.toContain('?');
+  });
+
+  // A blank left in the packs would change how these draw.
+  it.each([
+    ['a mindmap', 'gitlab', mindmap('fab fa-gitlab')],
+    ['an architecture diagram', 'docker', 'architecture-beta\n  service a(fab:docker)[A]'],
+    ['a kanban board', 'npm', 'kanban\n  todo[Todo]\n    a[Card]@{ icon: "fab:npm" }'],
+    ['an icon shape', 'yarn', 'flowchart LR\n  A@{ icon: "fab:yarn", label: "x" }'],
+  ])('draws %s the same after a label has named its icon', async (_, name, src) => {
+    const markup = async () => (await drawn(src)).innerHTML.replace(/serv-mmd-\d+/g, 'id');
+    const before = await markup();
+    await drawn(`flowchart LR\n  A["fab:fa-${name} Me"]`);
+    expect(await markup()).toBe(before);
+  });
+});
+
+// The HTML labels plugin declines these labels, and Mermaid's own draw only a few tags.
+describe('tags in a label with an icon or math', { timeout: 30_000 }, () => {
+  const label = (html: string) => `flowchart LR\n  A["${html}"]`;
+
+  it.each([
+    ['a line break and a small tag', 'fa:fa-user Me<br/><small>admin</small>', ['Me', 'admin']],
+    ['a styled span', "<span style='color:red'>fa:fa-user Me</span>", ['Me']],
+    ['a list', 'fa:fa-user<ul><li>one</li><li>two</li></ul>', ['one', 'two']],
+    ['tags in upper case', 'fa:fa-user <SMALL>Me</SMALL>', ['Me']],
+    ['a tag ahead of the icon', '<small>Me</small> fa:fa-user', ['Me']],
+    ['more tags than one label may have boxes', `fa:fa-user ${'<small></small>'.repeat(40)}Me`, ['Me']],
+  ])('drops them from %s', async (_, html, words) => {
+    const out = await drawn(label(html));
+    const text = texts(out).join(' ');
+    expect(text).not.toContain('<');
+    for (const word of words) expect(text).toContain(word);
+    expect(paths(out)).toContain(iconPath('user'));
+  });
+
+  it('drops them beside math', async () => {
+    const out = await drawn(label('$$x^2$$ <small>note</small>'));
+    expect(out.querySelector('[role="math"]')).not.toBeNull();
+    expect(texts(out).join(' ')).toContain('note');
+    expect(texts(out).join(' ')).not.toContain('<');
+  });
+
+  it.each([
+    ['fa:fa-user a < b', 'a < b'],
+    ['fa:fa-user List<T>', 'List<T>'],
+    ['fa:fa-user <blink>', '<blink>'],
+    ['fa:fa-user #lt;small#gt;', '<small>'],
+    ['fa:fa-user `<small>`', '`<small>`'],
+  ])('keeps the text of %s', async (html, text) => {
+    expect(texts(await drawn(label(html))).join(' ')).toContain(text);
+  });
+
+  it('keeps them in a label with neither, such as one the guard leaves to Mermaid', async () => {
+    const out = await drawn(label("<small style='background:url(/__serv/s)'>x</small>"));
+    expect(texts(out).join(' ')).toContain('<small');
+  });
+
+  it('fetches nothing from /__serv/ with them', async () => {
+    servRequests();
+    const out = await drawn(label("fa:fa-user <span style='background:url(/__serv/q)'>x</span> <img src='/__serv/r'>"));
+    expect(servRequests()).toEqual([]);
+    expect(out.querySelector('[style*="__serv"], [href*="__serv"], [src*="__serv"]')).toBeNull();
+    expect(violations(out)).toEqual([]);
+  });
+});
+
 describe("Mermaid 12's look", { timeout: 30_000 }, () => {
   const GANTT = 'gantt\n  dateFormat YYYY-MM-DD\n  section S\n  T :a1, 2026-01-01, 3d';
   const withConfig = (config: string, src: string) => `---\nconfig:\n  ${config}\n---\n${src}`;

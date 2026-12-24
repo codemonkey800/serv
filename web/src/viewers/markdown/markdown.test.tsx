@@ -14,6 +14,7 @@ import { docBase, fenceLang, hasMermaid, linkRef, rawRef, renderMarkdown, slugif
 const mm = vi.hoisted(() => ({
   imported: 0,
   init: [] as { theme?: string; securityLevel?: string }[],
+  parses: 0,
   renders: [] as string[],
   fail: false,
   /** The plugin ids of each registerPlugins call. */
@@ -35,7 +36,10 @@ vi.mock('mermaid', () => {
         const warnings = src === mm.iconWarning ? [{ code: 'ICON_NOT_RENDERED' }] : [];
         return { svg: `<svg id="${id}" data-theme-drawn="${mm.init.at(-1)?.theme}"><g/></svg>`, warnings };
       },
-      parse: async () => ({ diagramType: 'flowchart-v2', config: {}, warnings: [] }),
+      parse: async () => {
+        mm.parses++;
+        return { diagramType: 'flowchart-v2', config: {}, warnings: [] };
+      },
       registerPlugins: async (plugins: { id: string }[]) => {
         mm.registered.push(plugins.map((p) => p.id));
         if (mm.failRegister) {
@@ -84,6 +88,7 @@ const html = (md: string, b = base) => {
 
 beforeEach(() => {
   mm.init = [];
+  mm.parses = 0;
   mm.renders = [];
   mm.fail = false;
   mm.registered = [];
@@ -887,19 +892,62 @@ describe('loading mermaid', () => {
     // The mock still warns on the second render, which is not followed by a third.
     expect(mm.renders).toEqual([src, src]);
     expect(root.querySelector('.mmd-out svg')).not.toBeNull();
-    const blanked = mm.packs.slice(1);
-    expect(blanked.map((call) => call.map((p) => p.name))).toEqual([['fa', 'fab']]);
-    const [fa, fab] = blanked[0].map((p) => p.icons!.icons);
+    const [, blanked, restored] = mm.packs;
+    expect(blanked.map((p) => p.name)).toEqual(['fa', 'fab']);
+    const [fa, fab] = blanked.map((p) => p.icons!.icons);
     expect(fa.nope).toEqual({ body: '' });
     // Icons and FA5 aliases of the pack are left alone.
     expect(fa.user).not.toEqual({ body: '' });
     expect(fa).not.toHaveProperty('home');
     expect(fab).toEqual({ github: { body: '' } });
+    // The blanks go once this diagram is drawn, so the next one gets none of them.
+    expect(restored.map((p) => p.name)).toEqual(['fa', 'fab']);
+    const [faAfter, fabAfter] = restored.map((p) => p.icons!.icons);
+    expect(faAfter).not.toHaveProperty('nope');
+    expect(faAfter.user).toBe(fa.user);
+    expect(fabAfter).toEqual({});
+  });
 
-    // Nothing new to blank: one render, no registration.
-    await drawDiagrams(root, 'light', live);
-    expect(mm.renders).toHaveLength(3);
-    expect(mm.packs).toHaveLength(2);
+  // A draw found stale after any await goes no further. `at` is the call that first says stale;
+  // the rest is how far the draw had got by then.
+  it.each([
+    ['loading Mermaid', 1, 0, 0, 1],
+    ['the block before', 2, 0, 0, 1],
+    ['parsing', 3, 1, 0, 1],
+    ['the first render', 4, 1, 1, 1],
+    ['blanking icons', 5, 1, 1, 3],
+    ['the second render', 6, 1, 2, 3],
+  ])('draws nothing when stale after %s', async (_, at, parses, renders, registrations) => {
+    const { drawDiagrams } = await fresh();
+    const src = 'A[fa:fa-nope]';
+    mm.iconWarning = src;
+    const root = doc(src);
+    let calls = 0;
+    await drawDiagrams(root, 'light', () => ++calls >= at);
+    expect([mm.parses, mm.renders.length, mm.packs.length]).toEqual([parses, renders, registrations]);
+    expect(root.querySelector('svg')).toBeNull();
+    expect(root.querySelector('.mmd-err')).toBeNull();
+  });
+
+  it('draws nothing when stale after loading icons that need no blank', async () => {
+    const { drawDiagrams } = await fresh();
+    const src = 'A[fa:fa-user]';
+    mm.iconWarning = src;
+    const root = doc(src);
+    let calls = 0;
+    await drawDiagrams(root, 'light', () => ++calls >= 5);
+    expect(mm.renders).toHaveLength(1);
+    expect(root.querySelector('svg')).toBeNull();
+  });
+
+  it('shows no error when a render fails once stale', async () => {
+    const { drawDiagrams } = await fresh();
+    mm.fail = true;
+    const root = doc('graph TD');
+    let calls = 0;
+    await drawDiagrams(root, 'light', () => ++calls >= 4);
+    expect(mm.renders).toHaveLength(1);
+    expect(root.querySelector('.mmd-err')).toBeNull();
   });
 
   const failImportOnce = () => {

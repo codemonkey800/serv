@@ -22,4 +22,10 @@ describe('the Font Awesome alias map', () => {
   ])('resolves the Font Awesome 5 name %s to %s', (old, name) => {
     expect(faPack.aliases?.[old]).toEqual({ parent: name });
   });
+
+  it('adds each name with the fa- prefix, which shadows no icon', () => {
+    expect(faPack.aliases?.['fa-user']).toEqual({ parent: 'user' });
+    expect(faPack.aliases?.['fa-home']).toEqual({ parent: 'home' });
+    expect(Object.keys(solid.icons).filter((name) => name.startsWith('fa-'))).toEqual([]);
+  });
 });
