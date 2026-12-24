@@ -145,13 +145,13 @@
     const K = 1600 / 1120; // view px per CSS px of the capture
 
     // Pointer targets in the capture's CSS px (docs/demo/edit/assets/capture/targets.json).
-    const T = { edit: [977, 142], ok: [433, 376], afterZ: [266, 376], overwrite: [924, 184] };
+    const T = { edit: [977, 86], ok: [433, 320], afterZ: [266, 320], overwrite: [924, 128] };
     const at = ([x, y]) => ({ x: x * K, y: y * K });
 
     // Framings: the CSS-px corner shown at the top left of the view, and the scale.
     const WIDE = { s: 1, x: 0, y: 0 };
-    const LINE = { s: 1.7, x: 0, y: 60 };        // the file's size, "unsaved changes" and the /healthz line
-    const BAR = { s: 1.9, x: 1120 - 1120 / 1.9, y: 52 }; // Save and the conflict bar's buttons
+    const LINE = { s: 1.7, x: 0, y: 52 };        // "unsaved changes" and the /healthz line, with the conflict bar or without
+    const BAR = { s: 1.9, x: 1120 - 1120 / 1.9, y: 48 }; // Save and the conflict bar's buttons
     const cam = (f) => ({ scale: f.s, x: -f.x * K * f.s, y: -f.y * K * f.s });
     const move = (f, t, d = 0.55) => tl.to("#e-cam", { ...cam(f), duration: d, ease: "power2.inOut" }, t);
     tl.set("#e-cam", { transformOrigin: "0 0", ...cam(WIDE) }, 0);
@@ -192,7 +192,7 @@
     const show = (t) => tl.set("#e-ptr", { opacity: 1 }, t);
     hide(2.62);
 
-    // 3. mod+S (keys scene, 3.75): "unsaved changes" clears and the size and time update, in frame. Pull back to the toast.
+    // 3. mod+S (keys scene, 3.75): "unsaved changes" clears and Save greys out, in frame. Pull back to the toast.
     move(WIDE, 4.4);
 
     // 4. The file changes on disk. Back in: click after /healthz, Backspace, mod+S (7.2): the conflict bar.

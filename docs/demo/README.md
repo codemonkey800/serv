@@ -14,7 +14,7 @@ npx hyperframes preview              # optional: scrub and edit in the browser
 - `fixture.sh` needs ffmpeg and playwright-cli (for the PDF). Its output is seeded, so reruns match.
 - `capture.sh` needs playwright-cli, and bwrap so the banner reads `/home/you/Pictures`. `playwright.json` sets the viewport (1120x630 at 2x), the dark theme and reduced motion. `S=name` sets the playwright-cli session name (default `serv-demo-capture`).
 - `video/` holds one scene per file in `compositions/`: `terminal.html`, `browser.html` and `keys.html`. The key-cap times in `keys.html` line up with the cuts in `browser.html`.
-- `encode.sh` uses the shared encoder (see [Encoding](#encoding)) at quality 81 with a keyframe every 4-6 frames, then runs `check-webp.sh` and exits non-zero if a gate fails. It writes 2.96 MB, under the 3 MB budget. The clip is written to `docs/images/demo.webp` only when the check passes. `OUT=file` writes somewhere else, `FRAMES=dir` keeps the rendered frames, and `REUSE=1` with it encodes the frames already in `dir` instead of rendering (leave it off after editing a composition).
+- `encode.sh` uses the shared encoder (see [Encoding](#encoding)) at quality 81 with a keyframe every 4-6 frames, then runs `check-webp.sh` and exits non-zero if a gate fails. It writes 3.04 MB, about the 3 MB budget. The clip is written to `docs/images/demo.webp` only when the check passes. `OUT=file` writes somewhere else, `FRAMES=dir` keeps the rendered frames, and `REUSE=1` with it encodes the frames already in `dir` instead of rendering (leave it off after editing a composition).
 - **Why not the edit clip's settings?** Quality 88 with 4-7, the edit clip's first settings, is about 3.6 MB here, over budget, and it still fails the check. Quality 81 with 4-6 is the highest quality that passes every gate and fits. Wider keyframe spacing (4-7, 5-7) let the ghost of a window persist into the holds that follow it.
 - **One exit is a cut.** The browser folds back toward the terminal's URL, still opaque, and `browser.html` hides it at 8.8 s (11.1 s in the film), about two thirds through the fold. Fading it out, or cutting after the fold ended, left a faint copy of the window on the dark ground. The terminal and the key caps still fade out; the check passes with them. If a retake fails the check, cut those next.
 
@@ -50,19 +50,23 @@ docs/demo/check-webp.sh /tmp/frames /tmp/b.webp
 
 ## Stills
 
-The README screenshots are real captures, finished in HyperFrames so they share one look.
+The README screenshots are real captures. The browser and viewer ones are shown raw; the others are finished in HyperFrames so they share one look.
 
 ```sh
 cargo build --release
 docs/demo/fixture.sh                 # demo folder in /tmp/serv-demo
-docs/demo/capture-stills.sh          # 2x captures -> stills/assets/capture/
-docs/demo/stills/render.sh           # every still -> docs/images/<name>.png (or name some)
+docs/demo/launch-kit.sh              # "Launch kit" folder in /tmp/serv-launch-kit
+docs/demo/capture-stills.sh          # raw stills -> docs/images/, the other captures -> stills/assets/capture/
+docs/demo/stills/render.sh           # every framed still -> docs/images/<name>.png (or name some)
 ```
 
+- `launch-kit.sh` builds the folder behind the browser and viewer stills: a README, photos (one with EXIF data), videos with a subtitle file, music, sales data, source files, fonts and a PDF report. Its text files are committed in `launch-kit/`, and it needs a built serv and playwright-cli to print the PDF. Rerunning it gives the same folder, apart from the PDF's timestamps.
+- The browser and viewer shots are `browser-list-dark`, `browser-grid-dark` and `viewer-*`. `ONLY=kit` takes all of them. They have no composition: the script writes each capture straight to `docs/images/`, as JPEG for the three photographic ones. The two browser shots run serv with `--write`, so the header shows New folder, New file, New paste and Upload. At 1280 wide that header takes two rows.
+- **Fonts.** The UI's font stack ends in `system-ui`, which headless Chromium may take from a monospace fontconfig default. The list and viewer shots set `FONTCONFIG_FILE=fonts-sans.conf` to get a sans (Adwaita Sans), as a desktop browser shows it. The grid and the clips keep the browser's default.
 - `capture-stills.sh` takes each shot with playwright-cli. `write-upload` uses `playwright-light.json` (1440x810 at 2x, light theme) and throttles uploads to 64 KB/s, so the queue shows real progress. `search` uses the same light theme at 1280x600, on a copy of the fixture with set file dates. `ONLY=search` takes one shot.
 - `terminal` is the startup banner. `capture-stills.sh` runs serv in its own namespaces (it needs unshare, bwrap and the `veth` kernel module), so the output is real but shows no path or address of your machine. `render.sh` runs `fill-terminal.py`, which copies the captured text into the composition. The banner shows serv's version, so retake it after a release: `ONLY=terminal docs/demo/capture-stills.sh && docs/demo/stills/render.sh terminal`.
 - `stills/compositions/<name>.html` is one held frame (`data-no-timeline`) at the image's final size, with the capture placed 1:1. `render.sh` renders it as a one-frame PNG sequence, so the capture is never resampled.
-- **House look:** the demo's ground (`#0a0d14` with brand purple rising from the top left and a faint blue from the bottom right), 128 px of padding at 2x, and the capture in a card with 28 px corners, a soft drop shadow and a 2 px hairline. No window chrome, except the plain title bar on `terminal`, which matches the clips. Use it for every new still, and don't mix framed and raw shots in one README section.
+- **House look:** the demo's ground (`#0a0d14` with brand purple rising from the top left and a faint blue from the bottom right), 128 px of padding at 2x, and the capture in a card with 28 px corners, a soft drop shadow and a 2 px hairline. No window chrome, except the plain title bar on `terminal`, which matches the clips. Use it for every new still except the browser and viewer ones, which stay raw, and don't mix framed and raw shots in one README section.
 - `check` warns that each composition is not mounted from `index.html`. That is expected: each still renders on its own with `render -c`.
 
 ## Phone clip
@@ -111,7 +115,7 @@ npx hyperframes preview              # optional: scrub and edit in the browser
 ```
 
 - `capture.sh` runs serv with `--allow-edit` on a copy of the fixture's `Documents/`, takes one screenshot per state (hover, selection, each typed key, saved, conflict) and writes the pointer's click targets to `targets.json`. Between the two saves it changes `server.rs` on disk, which is what makes the second save conflict.
-- `compositions/editor.html` holds the captures, the camera and the pointer; `keys.html` holds the ⌘S and ⌫ key caps. Each cut lands on the click or key that causes it. The pointer targets in `editor.html` (`T`) are copied from `targets.json`, and the `LINE` framing is set so the punch-in shows the file's size, "unsaved changes" and the `/healthz` line together. After a recapture, copy the new targets across and check that framing with `npx hyperframes snapshot`.
+- `compositions/editor.html` holds the captures, the camera and the pointer; `keys.html` holds the ⌘S and ⌫ key caps. Each cut lands on the click or key that causes it. The pointer targets in `editor.html` (`T`) are copied from `targets.json`, and the `LINE` framing is set so the punch-in shows "unsaved changes" and the `/healthz` line together, below the viewer's header. After a recapture, copy the new targets across and check that framing with `npx hyperframes snapshot`.
 - `encode.sh` is a wrapper over the shared encoder (see [Encoding](#encoding)) at quality 86 with a keyframe every 5-8 frames, and copies frame 188 (7.8 s) to `edit.png`. It runs `check-webp.sh` and writes `edit.webp` and `edit.png` only when the check passes. `IMAGES=dir` writes there instead of `docs/images`, and `FRAMES=dir` keeps the frames (`REUSE=1` encodes the ones already there).
 - **Why q86 with 5-8.** Syntax highlighting in the editor made the clip bigger: q88 with 4-7 passes the check but is 3.5 MB. q86 with 5-8 passes at 3.2 MB, a little over the 3 MB budget. Every lower setting tried (q82 to q85, or spacing 6-9) fails the seam or held-frame gate.
 - The clip ends on the window, still opaque, shrinking away, and the loop cuts to frame 0, the empty ground. A fade to the ground left a faint copy of the window at the loop seam. Fade nothing out to the dark ground: cut instead.

@@ -1,0 +1,65 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Q3 report</title>
+<style>
+  @page { size: letter; margin: 0; }
+  * { margin: 0; padding: 0; box-sizing: border-box; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  body { font-family: Arimo, "Liberation Sans", Arial, Helvetica, sans-serif; color: #111827; font-size: 13.5px; line-height: 20px; }
+  section { width: 816px; height: 1056px; padding: 80px 81px; overflow: hidden; page-break-after: always; }
+  h1 { font-size: 30px; line-height: 36px; color: #1d4ed8; margin-bottom: 22px; }
+  h2 { font-size: 17px; line-height: 22px; margin: 28px 0 20px; }
+  .cover { padding-top: 300px; }
+  .cover h1 { font-size: 44px; line-height: 52px; }
+  .cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-top: 21px; }
+  .card { border: 1px solid #e5e7eb; border-radius: 8px; padding: 14px; height: 114px; }
+  .card span { display: block; font-size: 11px; letter-spacing: 0.04em; color: #4b5563; }
+  .card b { display: block; font-size: 27px; line-height: 34px; margin: 7px 0 6px; letter-spacing: -0.02em; }
+  .chart { display: grid; grid-template-columns: repeat(10, 1fr); gap: 14px; align-items: end; height: 169px; border-bottom: 1px solid #d1d5db; }
+  .chart i { display: block; background: #1d4ed8; border-radius: 3px 3px 0 0; }
+  .chart i:nth-child(even) { background: #60b4fa; }
+  .months { display: grid; grid-template-columns: repeat(10, 1fr); gap: 14px; text-align: center; font-size: 11px; color: #4b5563; margin-top: 7px; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid #e5e7eb; }
+  th { color: #374151; font-size: 14px; }
+  th:nth-child(n+3), td:nth-child(n+3) { text-align: right; }
+</style>
+<section class="cover">
+  <h1>Q3 2026 sales report</h1>
+  <p>Launch kit. Revenue, orders and top products across the five regions.</p>
+</section>
+<section>
+  <h1>Summary</h1>
+  <p>Revenue grew across every region this quarter, led by strong demand for the Lumen Lamp and the new Arc Desk. Central and North regions together made up more than half of all units shipped.</p>
+  <div class="cards">
+    <div class="card"><span>REVENUE</span><b>$1.92M</b>+18% vs Q2</div>
+    <div class="card"><span>ORDERS</span><b>2,500</b>+11% vs Q2</div>
+    <div class="card"><span>AVG. ORDER</span><b>$768</b>+6% vs Q2</div>
+  </div>
+  <h2>Monthly revenue</h2>
+  <div class="chart">
+    <i style="height:70px"></i><i style="height:91px"></i><i style="height:82px"></i><i style="height:106px"></i><i style="height:101px"></i>
+    <i style="height:123px"></i><i style="height:116px"></i><i style="height:140px"></i><i style="height:155px"></i><i style="height:168px"></i>
+  </div>
+  <div class="months"><span>Jan</span><span>Feb</span><span>Mar</span><span>Apr</span><span>May</span><span>Jun</span><span>Jul</span><span>Aug</span><span>Sep</span><span>Oct</span></div>
+  <h2>Top products</h2>
+  <table>
+    <tr><th>Product</th><th>Region</th><th>Units</th><th>Revenue</th></tr>
+    <tr><td>Lumen Lamp</td><td>Central</td><td>1,284</td><td>$196,450</td></tr>
+    <tr><td>Arc Desk</td><td>North</td><td>1,102</td><td>$171,900</td></tr>
+    <tr><td>Orbit Chair</td><td>East</td><td>968</td><td>$149,320</td></tr>
+    <tr><td>Lumen Lamp</td><td>West</td><td>861</td><td>$127,780</td></tr>
+  </table>
+</section>
+<section>
+  <h1>Outlook</h1>
+  <p>Orders for the launch open in October. The photos and clips for the landing page are in the launch kit, next to this report.</p>
+  <h2>Next quarter</h2>
+  <table>
+    <tr><th>Region</th><th>Lead</th><th>Target</th></tr>
+    <tr><td>North</td><td>A. Rivera</td><td>$420,000</td></tr>
+    <tr><td>South</td><td>J. Okafor</td><td>$310,000</td></tr>
+    <tr><td>East</td><td>M. Chen</td><td>$455,000</td></tr>
+    <tr><td>West</td><td>S. Patel</td><td>$380,000</td></tr>
+    <tr><td>Central</td><td>R. Novak</td><td>$465,000</td></tr>
+  </table>
+</section>

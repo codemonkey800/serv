@@ -1,0 +1,27 @@
+{
+  "name": "serv-demo",
+  "version": "1.4.0",
+  "server": {
+    "port": 8080,
+    "address": "0.0.0.0",
+    "tls": { "enabled": false, "cert": "tls/cert.pem", "key": "tls/key.pem" }
+  },
+  "features": {
+    "liveReload": true,
+    "write": false,
+    "thumbnails": { "enabled": true, "size": 320, "quality": 82 }
+  },
+  "viewers": [
+    "image",
+    "video",
+    "audio",
+    "pdf",
+    "markdown",
+    "code",
+    "csv",
+    "json",
+    "font",
+    "archive",
+    "html"
+  ]
+}
