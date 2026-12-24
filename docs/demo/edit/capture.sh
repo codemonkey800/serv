@@ -42,7 +42,12 @@ URL="http://127.0.0.1:$port"
 
 # playwright-cli writes its session files to the working directory: keep them out of the repo.
 cd "$WORK"
-P() { playwright-cli -s=$S "$@" >/dev/null; }
+# playwright-cli reports a failed step in its output and still exits 0, so look for the error.
+P() {
+  local out status=0
+  out=$(playwright-cli -s=$S "$@" 2>&1) || status=$?
+  if [[ $status != 0 || "$out" == *"### Error"* ]]; then printf '%s\n' "$out" >&2; return 1; fi
+}
 park() { P mousemove 1118 628; }   # a spot that hovers nothing
 shot() { # shot NAME [SETTLE_SECONDS]
   sleep "${2:-0.4}"

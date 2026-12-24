@@ -18,6 +18,7 @@ S=${S:-serv-demo-capture}
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
 [[ -d "$FIXTURE/Pictures" ]] || "$HERE/fixture.sh" "$FIXTURE"
+find "$FIXTURE" -exec touch -h -d "-3 hours" {} +   # every capture reads the same age
 
 # --- terminal banner -------------------------------------------------------
 # A pty makes serv print the QR code; binding one address keeps the banner to one URL.
@@ -49,7 +50,12 @@ for _ in $(seq 50); do
 done
 URL="http://127.0.0.1:$port"
 
-P() { playwright-cli -s=$S "$@" >/dev/null; }
+# playwright-cli reports a failed step in its output and still exits 0, so look for the error.
+P() {
+  local out status=0
+  out=$(playwright-cli -s=$S "$@" 2>&1) || status=$?
+  if [[ $status != 0 || "$out" == *"### Error"* ]]; then printf '%s\n' "$out" >&2; return 1; fi
+}
 shot() { # shot NAME [SETTLE_SECONDS]
   sleep "${2:-0.6}"
   P mousemove 1118 628   # park the pointer where it hovers nothing
