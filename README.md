@@ -17,6 +17,7 @@
 </p>
 
 <p align="center">
+  <a href="https://codemonkey800.github.io/serv/">Website</a> ·
   <a href="#features">Features</a> ·
   <a href="#install">Install</a> ·
   <a href="#quick-start">Quick start</a> ·
