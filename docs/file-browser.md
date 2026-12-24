@@ -7,6 +7,7 @@ Folders open in a browser with list and grid views. This page covers the listing
 ## The listing
 
 - **Views.** List and grid. Grid view shows thumbnails for images, and, when `ffmpeg` is on your `PATH`, for videos and for audio files with embedded cover art. An audio file without cover art keeps its icon. `--no-thumbs` turns thumbnails off, and `--cache-dir` sets where they are cached.
+- **Path.** The path at the top stays on one line and always shows the current folder. When it doesn't fit, the folders nearest the root fold into a `…` that lists them as links.
 - **Sort and filter.** Sort by name, size, date or kind, filter by kind, and show hidden files.
 - **Folder downloads.** Download any folder as a zip, a tar or a gzipped tar. The same menu copies a ready-to-run `curl` or `wget` command for the folder, written for POSIX shells (sh, bash, zsh and fish), with a `USER` placeholder when logins are on, so the password is asked for and never lands in your shell history. See [The `wget` command](#the-wget-command).
 - **Big folders.** Rows are virtualized, so folders with tens of thousands of entries scroll smoothly. A folder with more than 100,000 entries isn't listed: the browser shows the server's error instead (`the folder has more than 100000 entries`). It can't be downloaded as a zip or tar either, and a folder download stops partway if a folder inside it is that big. Its files are still served by URL.
@@ -18,7 +19,7 @@ A folder's README (`README.md`, `README.markdown`, `README.mdx`, `README.txt` or
 
 ## Title
 
-`--title 'Family photos'` labels the share. The text replaces `serv` as the page title and in the browser's header, the banner prints it as a `Title:` line, and the plain listing (`?raw`) puts it before `Index of /path`. It is a label only, so download names and the WebDAV name stay the folder's name.
+`--title 'Family photos'` labels the share. The text replaces `serv` as the page title and in the header of folder pages and of a single shared file, the banner prints it as a `Title:` line, and the plain listing (`?raw`) puts it before `Index of /path`. It is a label only, so download names and the WebDAV name stay the folder's name.
 
 serv stops with an error on an empty title, one with nothing visible (like only zero-width characters), or one with a line break, another control character or a text-direction control. An empty `SERV_TITLE` is ignored, like every [variable](configuration.md#environment-variables).
 

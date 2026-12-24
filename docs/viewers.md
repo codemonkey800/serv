@@ -1,6 +1,14 @@
 # Viewers
 
-Add `?view` to any file URL, or click a file in the browser, to open it in a viewer. The left and right arrow keys move to the previous and next file in the folder. Every file viewer, except for entries inside an archive, has a checksum button that shows the file's SHA-256 and copies it. `?hash` on a file URL returns the same checksum as hex.
+Add `?view` to any file URL, or click a file in the browser, to open it in a viewer. The left and right arrow keys move to the previous and next file in the folder. `?hash` on a file URL returns its SHA-256 as hex.
+
+A viewed file has one header, in place of the folder page's:
+
+- **Name and path.** The path under the name links to each folder. When it doesn't fit, the folders nearest the root fold into a `…` that lists them. On a phone the path is a single line cut from the left; tap it to see the whole path as links.
+- **Buttons.** Search, share, download and any buttons for the file type.
+- **The `⋯` menu.** Step only through files of the same type, show and copy the file's SHA-256 checksum (not for entries inside an archive), open the raw file, change the theme and sign in. It also lists the file's size, type and modified time. On a phone it holds the buttons above too.
+
+With a [single shared file](configuration.md#serve-one-file) there is no folder, so the logo or title takes the place of the close button, and the size, type and modified time take the place of the path.
 
 The code, text and Markdown viewers can also edit the file. See [Editing in the browser](write-mode.md#editing-in-the-browser).
 
