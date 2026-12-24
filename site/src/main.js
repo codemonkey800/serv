@@ -25,9 +25,9 @@
     }
 
     function reset() {
-      playing = false;
+      playing = !motion.matches;
       button.setAttribute('aria-disabled', String(motion.matches));
-      render(motion.matches ? 'Motion off' : 'Play clip');
+      render(playing ? 'Show still' : 'Motion off');
     }
 
     button.addEventListener('click', () => {

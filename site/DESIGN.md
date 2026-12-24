@@ -247,7 +247,7 @@ Small radii make controls and frames distinct without giving the page a pill sil
 - **Primary Copy** is the filled action. It pairs a drawn two-sheet icon with a 16px label in a 46px-high button. Its accent fill changes on hover, and the button spans the command strip on narrow screens.
 - **Ghost Copy** uses accent text on a transparent button with a neutral border and a surface fill on hover. It stands 32px high with a 96px minimum width. The quick-start variant is a 36px square with a visually hidden label. On narrow screens both ghost variants become 44px icon buttons.
 - **Copy feedback** swaps the icon and label to a check and “Copied” for two seconds. If copying fails, the command is selected and the control gives the keyboard fallback. With motion allowed, the icon change settles over 150ms.
-- **Clip controls** appear below the frame, aligned right. They start on “Play clip” and can return to the still. Motion preference keeps them on the still and sets the control to “Motion off”. A loading failure restores the still and offers “Retry clip”.
+- **Clip controls** appear below the frame, aligned right. Clips play on their own, so the control starts on “Show still”; after that it offers “Play clip”. A reduced-motion preference keeps them on the still and sets the control to “Motion off”. A loading failure restores the still and offers “Retry clip”.
 - **Keyboard focus** uses an accent outline (2px, offset 3px). The filter uses a flush accent outline on its wrapper.
 
 ### Fields and command strips

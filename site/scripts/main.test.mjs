@@ -66,39 +66,38 @@ function clipFixture(reduce = false) {
   return { source, image, button, motion };
 }
 
-test('proof clips start on stills and switch between playback and the still on activation', () => {
+test('proof clips autoplay and switch between the still and playback on activation', () => {
   const { source, button } = clipFixture();
-  assert.equal(source.media, 'not all');
-  assert.equal(button.hidden, false);
-  assert.equal(button.getAttribute('aria-label'), 'Play clip: file browsing');
-  button.dispatchEvent(new Event('click'));
   assert.equal(source.media, '(prefers-reduced-motion: no-preference)');
-  assert.equal(button.textContent, 'Show still');
+  assert.equal(button.hidden, false);
+  assert.equal(button.getAttribute('aria-label'), 'Show still: file browsing');
   button.dispatchEvent(new Event('click'));
   assert.equal(source.media, 'not all');
   assert.equal(button.textContent, 'Play clip');
+  button.dispatchEvent(new Event('click'));
+  assert.equal(source.media, '(prefers-reduced-motion: no-preference)');
+  assert.equal(button.textContent, 'Show still');
 });
 
-test('reduced motion keeps the still until playback is permitted and activated', () => {
+test('reduced motion keeps the still and autoplay follows the preference', () => {
   const { source, button, motion } = clipFixture(true);
   button.dispatchEvent(new Event('click'));
   assert.equal(source.media, 'not all');
+  assert.equal(button.textContent, 'Motion off');
   assert.equal(button.getAttribute('aria-disabled'), 'true');
   motion.matches = false;
   motion.dispatchEvent(new Event('change'));
-  assert.equal(source.media, 'not all');
-  button.dispatchEvent(new Event('click'));
+  assert.equal(source.media, '(prefers-reduced-motion: no-preference)');
   assert.equal(button.textContent, 'Show still');
+  assert.equal(button.getAttribute('aria-disabled'), 'false');
   motion.matches = true;
   motion.dispatchEvent(new Event('change'));
   assert.equal(source.media, 'not all');
   assert.equal(button.textContent, 'Motion off');
-  assert.equal(button.getAttribute('aria-disabled'), 'true');
 });
 
 test('a failed clip restores the still and offers a retry', () => {
   const { source, image, button } = clipFixture();
-  button.dispatchEvent(new Event('click'));
   image.dispatchEvent(new Event('error'));
   assert.equal(source.media, 'not all');
   assert.equal(button.textContent, 'Retry clip');
