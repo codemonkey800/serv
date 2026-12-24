@@ -17,7 +17,7 @@
     "markdown-it-anchor": "^10.1.0",
     "markdown-it-footnote": "^4.1.0",
     "markdown-it-task-lists": "^2.1.1",
-    "mermaid": "^13.0.0",
+    "mermaid": "^12.4.1",
     "papaparse": "^5.7.2",
     "pdfjs-dist": "^6.5.438",
     "qrcode": "^1.5.4",
