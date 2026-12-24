@@ -266,6 +266,10 @@ a.brand {
   gap: 28px;
 }
 
+.hh .nav-narrow {
+  display: none;
+}
+
 .hh .gh {
   color: var(--ink);
   text-decoration: none;
@@ -935,6 +939,26 @@ footer nav {
   object-position: top center;
 }
 
+.clip-control {
+  display: block;
+  min-height: 36px;
+  margin: 8px 0 0 auto;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--control-radius);
+  color: var(--accent);
+  font-size: 14px;
+}
+
+.clip-control[aria-disabled="true"] {
+  color: var(--muted);
+  cursor: default;
+}
+
+.clip-control:not([aria-disabled="true"]):hover {
+  background: var(--surface);
+}
+
 .copy.primary:hover {
   background: var(--accent-hover);
 }
@@ -1093,11 +1117,15 @@ footer nav {
     margin-right: -8px;
   }
 
-  .hh nav {
+  .hh .nav-wide {
+    display: none;
+  }
+
+  .hh .nav-narrow {
+    display: flex;
     gap: 0;
     padding: 0 8px;
     border-top: 1px solid var(--rule);
-    order: 3;
     flex: 0 0 100%;
   }
 
@@ -1176,6 +1204,14 @@ footer nav {
   .demo .shot {
     border-width: 1px 0;
     border-radius: 0;
+  }
+
+  .clip-control {
+    min-height: 44px;
+  }
+
+  .demo .clip-control {
+    margin-right: var(--gutter);
   }
 
   .split, .pair, .side, .qgrid {
@@ -1299,8 +1335,7 @@ footer nav {
     margin-left: var(--gutter);
   }
 
-  .hh .gh:last-child,
-  .hh .gh:has(+ [hidden]) {
+  .hh .gh:has(+ .icobtn[hidden]) {
     margin-right: var(--gutter);
   }
 

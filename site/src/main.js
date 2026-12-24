@@ -12,8 +12,41 @@
     return 'system';
   }
 
+  function setupClip(button, motion) {
+    const picture = button.ownerDocument.getElementById(button.getAttribute('aria-controls'));
+    const source = picture.querySelector('source');
+    const image = picture.querySelector('img');
+    let playing = false;
+
+    function render(action) {
+      source.media = playing ? '(prefers-reduced-motion: no-preference)' : 'not all';
+      button.textContent = action;
+      button.setAttribute('aria-label', action + ': ' + button.dataset.clipName);
+    }
+
+    function reset() {
+      playing = false;
+      button.setAttribute('aria-disabled', String(motion.matches));
+      render(motion.matches ? 'Motion off' : 'Play clip');
+    }
+
+    button.addEventListener('click', () => {
+      if (motion.matches) return;
+      playing = !playing;
+      render(playing ? 'Show still' : 'Play clip');
+    });
+    image.addEventListener('error', () => {
+      if (!playing) return;
+      playing = false;
+      render('Retry clip');
+    });
+    motion.addEventListener('change', reset);
+    reset();
+    button.hidden = false;
+  }
+
   if (typeof module !== 'undefined') {
-    module.exports = { resolveTheme, nextTheme };
+    module.exports = { resolveTheme, nextTheme, setupClip };
     return;
   }
 
@@ -365,8 +398,6 @@
   const primaryCopy = document.querySelector('.hcmd .copy');
   setupInstallTabs(setupCopy(primaryCopy));
   document.querySelectorAll('.copy.ghost').forEach(setupCopy);
-  document.querySelectorAll('.clip source').forEach((source) => {
-    source.media = '(prefers-reduced-motion: no-preference)';
-  });
+  document.querySelectorAll('.clip-control').forEach((button) => setupClip(button, reducedMotion));
   setupViewers();
 })();
