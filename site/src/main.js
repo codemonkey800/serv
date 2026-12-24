@@ -45,14 +45,15 @@
     button.hidden = false;
   }
 
+  const easing = 'cubic-bezier(.22, 1, .36, 1)';
+  const feedbackDuration = 150;
+
   if (typeof module !== 'undefined') {
-    module.exports = { resolveTheme, nextTheme, setupClip };
+    module.exports = { resolveTheme, nextTheme, setupClip, setupCopy };
     return;
   }
 
   const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
-  const easing = 'cubic-bezier(.22, 1, .36, 1)';
-  const feedbackDuration = 150;
 
   function setupTheme() {
     const key = 'serv-site-theme';
@@ -88,7 +89,8 @@
     button.hidden = false;
   }
 
-  async function copyText(text) {
+  async function copyText(text, document) {
+    const { navigator } = document.defaultView;
     try {
       if (navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(text);
@@ -116,8 +118,11 @@
     }
   }
 
-  function setupCopy(button) {
-    const command = button.parentElement.querySelector(':scope > code[data-copy]');
+  function setupCopy(button, motion) {
+    const document = button.ownerDocument;
+    const container = button.parentElement;
+    const command = container.querySelector('code[data-copy]');
+    const inList = container.tagName === 'LI';
     const label = button.querySelector('span');
     const graphic = button.querySelector('svg');
     const icon = graphic.querySelector('use');
@@ -132,7 +137,7 @@
       label.textContent = text;
       icon.setAttribute('href', glyph);
       animation?.cancel();
-      if (!reducedMotion.matches) {
+      if (!motion.matches) {
         animation = graphic.animate([{ transform: 'scale(.85)' }, { transform: 'none' }], {
           duration: feedbackDuration,
           easing,
@@ -147,12 +152,12 @@
       render('Copy', '#i-copy');
     }
 
-    reducedMotion.addEventListener('change', () => animation?.cancel());
+    motion.addEventListener('change', () => animation?.cancel());
     button.addEventListener('click', async () => {
       const currentAttempt = ++attempt;
       clearTimeout(timeout);
       status.textContent = '';
-      const copied = await copyText(command.dataset.copy);
+      const copied = await copyText(command.dataset.copy, document);
       if (currentAttempt !== attempt) return;
       message?.remove();
 
@@ -165,13 +170,17 @@
 
       const range = document.createRange();
       range.selectNodeContents(command);
-      const selection = window.getSelection();
+      const selection = document.getSelection();
       selection.removeAllRanges();
       selection.addRange(range);
-      message = document.createElement('p');
+      message = document.createElement(inList ? 'span' : 'p');
       message.className = 'copy-message';
       message.textContent = 'The command is selected. Copy it with your keyboard.';
-      button.parentElement.after(message);
+      if (inList) {
+        command.parentElement.append(message);
+      } else {
+        container.after(message);
+      }
       render('Copy failed', '#i-copy');
       status.textContent = message.textContent;
     });
@@ -396,8 +405,8 @@
 
   setupTheme();
   const primaryCopy = document.querySelector('.hcmd .copy');
-  setupInstallTabs(setupCopy(primaryCopy));
-  document.querySelectorAll('.copy.ghost').forEach(setupCopy);
+  setupInstallTabs(setupCopy(primaryCopy, reducedMotion));
+  document.querySelectorAll('.copy.ghost').forEach((button) => setupCopy(button, reducedMotion));
   document.querySelectorAll('.clip-control').forEach((button) => setupClip(button, reducedMotion));
   setupViewers();
 })();
