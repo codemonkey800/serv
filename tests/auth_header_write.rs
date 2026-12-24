@@ -183,6 +183,79 @@ async fn the_raw_resumable_upload_is_refused_for_a_header_identity() {
     assert!(!s.path("big.bin").exists());
 }
 
+/// The API door is open to the header: an upload stops, continues with its token as after a page
+/// reload, and gives its answer again. The raw door never tells or changes anything about it.
+#[tokio::test]
+async fn the_api_resumes_an_upload_for_a_header_identity() {
+    const ROUTE: &str = "/__serv/api/fs/upload?path=/&name=big.bin";
+    const TOKEN: &str = "tok-1";
+    let s = server(MIXED, |_| {}).await;
+    let api = |method: &str, name: &str| {
+        request(&s, method, ROUTE)
+            .header(HEADER, name)
+            .header("x-serv-write", "1")
+            .header("upload-token", TOKEN)
+    };
+    let patch = |req: RequestBuilder, offset: u32, body: &'static str| {
+        req.header("upload-offset", offset.to_string())
+            .header("upload-length", "10")
+            .body(body)
+    };
+    let raw_is_shut = |when: &'static str| {
+        let raw = |method: &str, path: &str| {
+            request(&s, method, path)
+                .header(HEADER, "bob")
+                .header("x-serv-write", "1")
+                .header("upload-token", TOKEN)
+        };
+        let reqs = [
+            raw("HEAD", "/big.bin?upload"),
+            patch(raw("PATCH", "/big.bin"), 5, "xxxxx"),
+            patch(raw("PATCH", "/big.bin"), 10, ""),
+            raw("PUT", "/big.bin").body("new"),
+        ];
+        let root = s.root_path();
+        async move {
+            let before = snapshot(root);
+            for req in reqs {
+                let res = send(req).await;
+                assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{when}");
+                assert!(!res.headers().contains_key("upload-offset"), "{when}");
+            }
+            assert_eq!(snapshot(root), before, "{when}");
+        }
+    };
+
+    let res = send(patch(api("PATCH", "bob"), 0, "01234")).await;
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    assert_eq!(res.headers()["upload-offset"], "5");
+    raw_is_shut("half way").await;
+
+    // The token is bob's: with it, alice has an upload of her own.
+    let res = send(api("HEAD", "alice")).await;
+    assert_eq!(res.headers()["upload-offset"], "0");
+    let res = send(api("HEAD", "bob")).await;
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    assert_eq!(res.headers()["upload-offset"], "5");
+    let res = send(patch(api("PATCH", "bob"), 5, "56789")).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let etag = res.headers()["etag"].clone();
+    assert_eq!(std::fs::read(s.path("big.bin")).unwrap(), b"0123456789");
+
+    // The answer was lost: it is given again while the file is there.
+    raw_is_shut("finished").await;
+    let res = send(api("HEAD", "bob")).await;
+    assert_eq!(res.headers()["upload-offset"], "10");
+    let res = send(patch(api("PATCH", "bob"), 10, "")).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["upload-offset"], "10");
+    assert_eq!(res.headers()["etag"], etag);
+
+    std::fs::remove_file(s.path("big.bin")).unwrap();
+    let res = send(api("HEAD", "bob")).await;
+    assert_eq!(res.headers()["upload-offset"], "0");
+}
+
 #[tokio::test]
 async fn webdav_is_read_only_for_a_header_identity() {
     let s = server(NO_PASSWORDS, |c| c.webdav = true).await;
