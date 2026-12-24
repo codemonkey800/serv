@@ -35,6 +35,7 @@ Work out what changed and what that made stale. Don't start editing until you ha
 
 - **Find the changes.** PR or issue numbers: `gh pr view N --json title,body,files` / `gh issue view N`. "wave N" or "since the last docs update": the PRs merged since the last `docs:` commit (`git log --oneline -- README.md docs/`). That's only how to find them; the output never says "wave" (see §2). A feature name: grep the code for its flag and read the PR that added it.
 - **List what each change touches.** Check the flags it added or renamed, its defaults, what the banner prints, the UI states it changed, routes and API fields, and any limits.
+- **Check the landing page.** It repeats the README's pitch, feature copy and install commands. Add `site/src/index.html` to the list when any of those change or when a retaken landing page image changes pixel size.
 - **Map each change to the docs it makes stale.** Write one row per doc or image, including the ones you checked and left alone:
 
 | Doc or image | Stale because | Action |
@@ -70,6 +71,8 @@ Rules:
 - **Voice:** match the existing docs. Short plain sentences, present tense, the second person. Lead with what the user types. Link issues as `[#N](https://github.com/codemonkey800/serv/issues/N)`.
 - **Don't duplicate.** A detail lives in one place: the README sells and orients, the guides in `docs/` hold usage detail, and the design docs and `docs/api.md` hold the internals. Link between them.
 - **Keep the README short.** About 250 lines. A new feature gets one line in Also included, or a Features block if it's a headline. Its details go in the matching guide.
+- **Keep the landing page in step.** When the README's pitch, feature copy or install commands change, update the matching copy in `site/src/index.html`. The site check fails if a `data-copy` command no longer appears in `README.md`.
+- **Check image dimensions on the landing page.** The build picks up retaken media from `docs/images/` with no extra step. If an image changes pixel size, update the `width` and `height` on its `<img>` in `site/src/index.html` too. See [`site/README.md`](../../../site/README.md).
 - **Alt text:** every image gets alt text that says what the picture shows, such as "Upload queue showing four files in progress". Update it when the picture changes.
 
 ## 3. Screenshots (stills)

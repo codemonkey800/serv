@@ -56,9 +56,21 @@ SERV_URL=http://127.0.0.1:9000 pnpm --dir web dev
 
 The proxy rewrites `Host` but keeps the browser's `Origin`, so write routes refuse requests from the dev server. Test write mode against serv's own port.
 
+### Working on the landing page
+
+Edit the static source in `site/src/`. The build pulls screenshots and clips from `docs/images/`. Run the commands below from the repo root.
+
+```sh
+node --test "site/scripts/*.test.mjs"
+node site/scripts/build.mjs
+node site/scripts/check.mjs
+```
+
+After building, run `serv site/dist` (or `cargo run -- site/dist`) and open the URL it prints. CI's `site` job runs the three commands above. Merging landing page changes into `main` deploys the site to GitHub Pages. See [`site/README.md`](site/README.md).
+
 ### Checks
 
-Run these before you open a pull request. CI runs the same checks on pull requests and pushes to `main`, on Linux, macOS and Windows. It runs only the jobs the changed files need, so a change to docs alone runs none of them.
+Run these before you open a pull request. CI runs the same checks on pull requests and pushes to `main`, on Linux, macOS and Windows. It runs only the jobs the changed files need.
 
 ```sh
 cargo fmt --check
@@ -67,6 +79,14 @@ cargo test
 cargo deny check
 pnpm --dir web test
 pnpm --dir web typecheck
+```
+
+Run these commands for changes under `site/`.
+
+```sh
+node --test "site/scripts/*.test.mjs"
+node site/scripts/build.mjs
+node site/scripts/check.mjs
 ```
 
 Install cargo-deny with `cargo install cargo-deny --locked`. The CI `deny` job checks Rust dependency advisories, licenses, duplicate versions, and sources when `Cargo.toml`, `Cargo.lock`, `deny.toml`, or the CI workflow changes.

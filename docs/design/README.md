@@ -26,3 +26,13 @@ Both files carry an identical `<style id="tokens">` block. Copy it verbatim into
 - **Type:** Geist for text and Geist Mono for sizes, dates and paths, at weights 400 and 500. Both are open-licensed (SIL OFL). The app bundles `Geist` and `Geist Mono` variable woff2 files, for example from the `@fontsource-variable` packages. The mockups do not load fonts and fall back to the system sans and mono stacks in the tokens.
 - **Palette:** Sheet and biro (`#FFFFFF`, ink `#111111`, accent `#1A4BE0`) in light, and Night and sky blue (`#0A0D14`, `#E9EDF3`, accent `#5AB9FC`) in dark.
 - **Icons:** interface glyphs are Lucide (ISC). File types are the full-colour vscode-icons set (MIT) and are never tinted. In dark they sit on a light tile so every colour reads.
+
+## Landing page
+
+- [mockups/landing-directions.html](mockups/landing-directions.html) compares Sheet and biro, Two-ink zine and Contact sheet for the landing page.
+- [mockups/landing.html](mockups/landing.html) shows the full landing page in Sheet and biro, with light and dark desktop and mobile frames, plus interaction states.
+
+The landing page follows Sheet and biro, with a headline, one command and the product at full width.
+White sheets, hairline rules, ink type and biro blue frame the viewers as a serv file list. See the [direction contract](landing-brief.md#direction-contract).
+
+This file records the web app's design system. The landing page's design system lives in [`site/DESIGN.md`](../../site/DESIGN.md).
