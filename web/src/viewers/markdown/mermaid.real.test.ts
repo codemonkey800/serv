@@ -2,6 +2,7 @@
 // Mermaid's is mocked here and no plugin is registered here, so a lost registration fails.
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import pack from '@iconify-json/fa6-solid/icons.json';
+import { setPrefixForTest } from '../../app/prefix';
 import { drawDiagrams } from './mermaid';
 
 /** The app's icon pack module, watched: whether it was imported, and a switch that breaks it. */
@@ -181,5 +182,52 @@ describe('Mermaid at the strict security level', { timeout: 30_000 }, () => {
     const out = await drawn('flowchart LR\n  A[Go]\n  click A "https://example.com/safe"');
     expect(out.querySelector('a')?.getAttribute('href')).toBe('https://example.com/safe');
     expect(violations(out)).toEqual([]);
+  });
+});
+
+describe('images in a diagram label', { timeout: 30_000 }, () => {
+  const sources = (out: Element) => [...out.querySelectorAll('image')].map((i) => i.getAttribute('href') ?? i.getAttribute('xlink:href'));
+  const label = (src: string) => `flowchart LR\n  A["<img src='${src}'>"]`;
+
+  // The browser fetches a drawn <image> by itself, and Mermaid's SVG never meets the Markdown sanitizer.
+  it.each([
+    ['a path', label('/__serv/download?path=/big')],
+    ['a relative path', label('__serv/download')],
+    ['an absolute URL', label(`${location.origin}/__serv/thumb`)],
+    ['an encoded path', label('/%5f_serv/download')],
+    ['a path with dot segments', label('/x/../__serv/download')],
+    ['a Markdown image', 'flowchart LR\n  A["`![a](/__serv/download)`"]'],
+    ['an image shape', 'flowchart LR\n  A@{ img: "/__serv/download", label: "x", w: 60, h: 60 }'],
+    ['a sequence actor', "sequenceDiagram\n  participant A as <img src='/__serv/download'>\n  A->>A: hi"],
+  ])('has no /__serv/ source from %s', async (_, src) => {
+    const found = sources(await drawn(src));
+    expect(found.length).toBeGreaterThan(0);
+    expect(found.filter((s) => s != null)).toEqual([]);
+  });
+
+  it('has no /__serv/ source under a path prefix', async () => {
+    setPrefixForTest('/files');
+    try {
+      expect(sources(await drawn(label('/files/__serv/thumb')))).toEqual([null]);
+    } finally {
+      setPrefixForTest(null);
+    }
+  });
+
+  it.each(['pic.png', 'https://example.com/__serv/a.png', 'data:image/png;base64,iVBORw0KGgo='])('keeps %s', async (src) => {
+    expect(sources(await drawn(label(src)))).toEqual([src]);
+  });
+
+  it('removes the source before the image is in the page, where it would be fetched', async () => {
+    const root = document.createElement('div');
+    root.append(block(label('/__serv/download')));
+    const changed: MutationRecord[] = [];
+    const observer = new MutationObserver((records) => changed.push(...records));
+    observer.observe(root, { subtree: true, childList: true, attributes: true, attributeFilter: ['href'] });
+    await drawDiagrams(root, 'light', () => false);
+    changed.push(...observer.takeRecords());
+    observer.disconnect();
+    expect(root.querySelector('image')).not.toBeNull();
+    expect(changed.filter((r) => r.type === 'attributes')).toEqual([]);
   });
 });

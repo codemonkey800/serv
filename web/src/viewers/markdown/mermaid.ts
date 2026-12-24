@@ -1,3 +1,5 @@
+import { isServMediaUrl } from './render';
+
 type Mermaid = (typeof import('mermaid'))['default'];
 
 let mod: Promise<Mermaid> | undefined;
@@ -81,6 +83,23 @@ async function blankUnknownIcons(m: Mermaid, src: string): Promise<boolean> {
   return true;
 }
 
+/**
+ * The drawn SVG as nodes ready to insert. A label's image keeps its source as written and this SVG
+ * never meets the Markdown sanitizer, so a source at a `/__serv/` route is removed here. Parsed in
+ * a template, which loads nothing, so no request goes out first.
+ */
+function toNodes(svg: string): DocumentFragment {
+  const t = document.createElement('template');
+  t.innerHTML = svg;
+  for (const image of t.content.querySelectorAll('image')) {
+    for (const attr of ['href', 'xlink:href']) {
+      const v = image.getAttribute(attr);
+      if (v != null && isServMediaUrl(v)) image.removeAttribute(attr);
+    }
+  }
+  return t.content;
+}
+
 function errorText(e: unknown): string {
   if (e instanceof Error) return e.message;
   if (typeof e === 'string') return e;
@@ -127,7 +146,7 @@ async function draw(blocks: HTMLElement[], theme: 'light' | 'dark', stale: () =>
       }
       // Mermaid has no sanitizer step: it writes the SVG from an allow-list, and the strict security
       // level drops scripts, click callbacks and unsafe URLs.
-      out.innerHTML = res.svg;
+      out.replaceChildren(toNodes(res.svg));
       b.classList.add('ok');
     } catch (e) {
       if (stale()) return;
