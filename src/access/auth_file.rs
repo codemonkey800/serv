@@ -1,8 +1,9 @@
 //! The auth file: users read from a file, one per line.
 //!
-//! `--auth-file <FILE>` names a text file. Every line is one entry in the same `USER:PASS`
-//! syntax `--auth` takes, and each entry is parsed later by [`User::parse`](super::User::parse),
-//! so the name rules and the hash rules live in one place. This module only turns text into
+//! `--auth-file <FILE>` names a text file. Every line is one entry in the same syntax `--auth`
+//! takes: `USER:PASS`, or with `--auth-header` a bare `USER`, who has no password. Each entry is
+//! parsed later, when [`Config`](crate::config::Config) builds the users, as an `--auth` value
+//! is, so the name rules and the hash rules live in one place. This module only turns text into
 //! entries with their line numbers.
 //!
 //! - A line that is empty or only whitespace is skipped.

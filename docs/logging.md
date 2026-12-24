@@ -155,7 +155,7 @@ serv doesn't rotate the file and has no reopen signal. Use logrotate with `copyt
 
 ## What is never logged
 
-- **Credentials.** The log layer never reads the `Authorization` header. `$remote_user` is the name of a user who signed in successfully. A failed login logs `-`, never the name that was tried.
+- **Credentials.** The log layer never reads the `Authorization` header. `$remote_user` is the name of a user who signed in successfully, with a password or by a trusted proxy's [`--auth-header`](auth.md#sign-in-through-a-reverse-proxy). A failed login or a refused header logs `-`, never the name that was tried. The request log holds that header's value only if a template asks for it with `$http_<name>`. Outside the request log, serv warns once on stderr about the first unknown name a proxy sends, and names it.
 - **Credential headers can't be named.** `$http_authorization`, `$http_proxy_authorization` and `$http_cookie` stop serv at startup, because those headers carry credentials. A `-P` upstream's session cookie counts too.
 - **Only the path and query.** The URL's user info can't reach a line, even in a request that sends a full `http://user:pass@host/` URL.
 - **The `--random-route` secret.** In every format, including `default`, the 32-digit route is written as `***` wherever it appears: in the path, in the query (the sign-in link `/__serv?login&next=/<route>/...` carries it), in `Referer` and in any `$http_<name>` header. Matching ignores case. A percent-encoded spelling of the route isn't matched, but that request is a 404 and only someone who already holds the route can send it. A proxy in front of serv still logs the route in its own log.

@@ -8,10 +8,12 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::access::{
-    Access, AuthFile, FileRule, Grants, Op, Ops, Password, Rule, User, Users, check_name, parse_dir,
+    Access, AuthFile, FileRule, Grants, Op, Ops, Password, Rule, User, UserError, Users,
+    check_name, parse_dir,
 };
 use crate::bind::{self, BindAddr};
 use crate::cli::Cli;
+use crate::layers::auth_header::AuthHeader;
 use crate::layers::headers::{self, ResponseHeaders};
 use crate::layers::log::LogFormat;
 use crate::names::{Excluded, NameFilter, Pattern};
@@ -19,6 +21,7 @@ use crate::prefix::PathPrefix;
 use crate::safe_path::{Root, rule_folder};
 use crate::server::ConnLimits;
 use crate::sort::Sort;
+use crate::trusted_proxy::TrustedProxy;
 use crate::write::UploadMode;
 
 pub const DEFAULT_ROBOTS: &str = "User-agent: *\nDisallow: /";
@@ -98,12 +101,17 @@ pub struct Config {
     pub spa: Option<String>,
     pub username: Option<String>,
     pub password: Option<String>,
-    /// Raw `--auth USER:PASS` values, in order. Use [`Config::users`].
+    /// Raw `--auth` values, `USER:PASS` or a bare `USER`, in order. Use [`Config::users`].
     pub auth: Vec<String>,
     /// `--auth-file`, read once by the CLI. Use [`Config::users`].
     pub auth_file: Option<AuthFile>,
     /// The config file's `[[user]]` entries, in order. Use [`Config::users`].
     pub file_users: Vec<User>,
+    /// `--auth-header`: the header a reverse proxy names the signed-in user in. Use
+    /// [`Config::auth_header`].
+    pub auth_header: Option<String>,
+    /// `--trusted-proxy`: the peers `auth_header` is believed from.
+    pub trusted_proxy: Vec<TrustedProxy>,
     /// The config file's `[[access]]` rules, in order. Use [`Config::access`].
     pub file_access: Vec<FileRule>,
     /// The `--config` file, for naming it in errors.
@@ -207,7 +215,9 @@ fn is_forbidden_title_char(c: char) -> bool {
 /// users calls it.
 fn check_user(name_source: &str, password_source: &str, user: &User) -> Result<()> {
     check_name(&user.name).map_err(|e| anyhow!("{name_source}: {e}"))?;
-    Password::parse(&user.password).map_err(|e| anyhow!("{password_source}: {e}"))?;
+    if let Some(password) = &user.password {
+        Password::parse(password).map_err(|e| anyhow!("{password_source}: {e}"))?;
+    }
     Ok(())
 }
 
@@ -299,6 +309,8 @@ impl Config {
             auth: cli.auth,
             auth_file: cli.auth_file_loaded,
             file_users: cli.file_users,
+            auth_header: cli.auth_header,
+            trusted_proxy: cli.trusted_proxy,
             file_access: cli.file_access,
             config_file: cli.config,
             config_file_has_passwords: cli.file_has_passwords,
@@ -374,6 +386,8 @@ impl Config {
             auth: Vec::new(),
             auth_file: None,
             file_users: Vec::new(),
+            auth_header: None,
+            trusted_proxy: Vec::new(),
             file_access: Vec::new(),
             config_file: None,
             config_file_has_passwords: false,
@@ -461,8 +475,11 @@ impl Config {
             (None, Some(_)) => bail!("{password} is set but {username} is missing"),
             _ => {}
         }
+        // Before the users: a bare `USER` is read by whether `--auth-header` is set.
+        self.check_auth_header_settings()?;
         self.users()?;
         let access = self.access()?;
+        self.check_auth_header_can_work()?;
         if (self.anonymous || self.anonymous_dir.is_some()) && !self.has_auth() {
             bail!(
                 "{} needs at least one user: add --auth USER:PASS, or drop it \
@@ -586,6 +603,79 @@ impl Config {
             );
         }
         Ok(())
+    }
+
+    /// `--auth-header` and `--trusted-proxy` come together, and the name is one serv accepts.
+    fn check_auth_header_settings(&self) -> Result<()> {
+        let header = self.named("auth_header", "--auth-header (or SERV_AUTH_HEADER)");
+        let trusted = self.named("trusted_proxy", "--trusted-proxy (or SERV_TRUSTED_PROXY)");
+        match (&self.auth_header, self.trusted_proxy.is_empty()) {
+            (Some(_), true) => bail!(
+                "{header} needs {trusted}: name your proxy's address, or unix for serv's own \
+                 Unix socket. Without it any client could send the header and pick a name"
+            ),
+            (None, false) => bail!(
+                "{trusted} does nothing without {header}: add the header your proxy names the \
+                 user in, or drop it"
+            ),
+            _ => {}
+        }
+        self.auth_header()?;
+        Ok(())
+    }
+
+    /// With `--auth-header` there must be someone to name and a peer that could name them.
+    fn check_auth_header_can_work(&self) -> Result<()> {
+        let header = self.named("auth_header", "--auth-header (or SERV_AUTH_HEADER)");
+        let trusted = self.named("trusted_proxy", "--trusted-proxy (or SERV_TRUSTED_PROXY)");
+        if self.auth_header.is_some() && !self.has_auth() {
+            bail!(
+                "{header} needs at least one user: declare each person the proxy can name, with \
+                 --auth USER or a [[user]] entry. An undeclared name is refused"
+            );
+        }
+        let is_socket = |a: &BindAddr| matches!(a, BindAddr::Unix(_));
+        let trusts_socket = self.trusted_proxy.contains(&TrustedProxy::Unix);
+        if trusts_socket && !self.address.iter().any(is_socket) {
+            bail!(
+                "{trusted} lists unix, but serv listens on no unix: address, so there is nothing \
+                 to trust: add one with -a unix:PATH, or drop unix"
+            );
+        }
+        if self.auth_header.is_some() && !trusts_socket && self.address.iter().all(is_socket) {
+            bail!(
+                "{header} is set and serv listens only on Unix sockets, but {trusted} doesn't \
+                 list unix, so nobody could ever be trusted: add unix, or listen on an IP address"
+            );
+        }
+        Ok(())
+    }
+
+    /// The `--auth-header` name with the trusted list, checked; `None` when the feature is off.
+    pub fn auth_header(&self) -> Result<Option<AuthHeader>> {
+        let Some(name) = &self.auth_header else {
+            return Ok(None);
+        };
+        let source = self.named("auth_header", "--auth-header (or SERV_AUTH_HEADER)");
+        AuthHeader::new(name, self.trusted_proxy.clone())
+            .map(Some)
+            .map_err(|e| anyhow!("{source}: {e}"))
+    }
+
+    /// Reads an `--auth` value or an auth-file line. A bare `USER` is a user without a password,
+    /// but only with `--auth-header`: without it, a value with no `:` is most likely a mistake.
+    /// `setting` is what the error calls that setting.
+    fn parse_user(&self, source: &str, spec: &str, setting: &str) -> Result<User> {
+        match User::parse(spec) {
+            Ok(user) => Ok(user),
+            Err(UserError::MissingColon) if self.auth_header.is_some() => {
+                Ok(User::passwordless(spec))
+            }
+            Err(e @ UserError::MissingColon) => Err(anyhow!(
+                "{source}: {e}. A user with no password needs {setting}"
+            )),
+            Err(e) => Err(anyhow!("{source}: {e}")),
+        }
     }
 
     /// `--title` must be visible text on one line: it goes into the page title, the header and
@@ -818,18 +908,19 @@ impl Config {
             let password_source = self.named("password", "--password (or SERV_PASSWORD)");
             let user = User {
                 name: name.clone(),
-                password: password.clone(),
+                password: Some(password.clone()),
             };
             check_user(&source, &password_source, &user)?;
             users.push((source, user));
         }
         for (i, spec) in self.auth.iter().enumerate() {
-            let source = if self.file_keys.contains(&"auth") {
-                format!("`auth` value {} in {}", i + 1, self.config_file_name())
+            let (source, setting) = if self.file_keys.contains(&"auth") {
+                let file = self.config_file_name();
+                (format!("`auth` value {} in {file}", i + 1), "`auth-header`")
             } else {
-                format!("--auth value {}", i + 1)
+                (format!("--auth value {}", i + 1), "--auth-header")
             };
-            let user = User::parse(spec).map_err(|e| anyhow!("{source}: {e}"))?;
+            let user = self.parse_user(&source, spec, setting)?;
             check_user(&source, &source, &user)?;
             users.push((source, user));
         }
@@ -849,7 +940,7 @@ impl Config {
                          part of the password. Use \\n or \\r\\n line endings"
                     );
                 }
-                let user = User::parse(spec).map_err(|e| anyhow!("{source}: {e}"))?;
+                let user = self.parse_user(&source, spec, "--auth-header")?;
                 check_user(&source, &source, &user)?;
                 users.push((source, user));
             }
@@ -858,6 +949,12 @@ impl Config {
         for (i, user) in self.file_users.iter().enumerate() {
             let source = format!("[[user]] entry {} in {file}", i + 1);
             check_user(&source, &source, user)?;
+            if user.password.is_none() && self.auth_header.is_none() {
+                bail!(
+                    "{source}: `password` is missing; a user without a password needs \
+                     `auth-header`"
+                );
+            }
             users.push((source, user.clone()));
         }
         for (i, (source, user)) in users.iter().enumerate() {
@@ -1118,6 +1215,18 @@ impl Config {
                 .as_ref()
                 .is_some_and(|f| !f.entries.is_empty())
             || !self.file_users.is_empty()
+    }
+
+    /// True when some user has a password, so that somebody can sign in with one. As cheap and
+    /// infallible as [`Config::has_auth`]: an entry with no `:` is a user without a password.
+    pub fn has_passwords(&self) -> bool {
+        (self.username.is_some() && self.password.is_some())
+            || self.auth.iter().any(|spec| spec.contains(':'))
+            || self
+                .auth_file
+                .as_ref()
+                .is_some_and(|f| f.entries.iter().any(|(_, spec)| spec.contains(':')))
+            || self.file_users.iter().any(|u| u.password.is_some())
     }
 
     /// `--max-upload` in bytes; `None` when unlimited (or invalid, which `validate` rejects).

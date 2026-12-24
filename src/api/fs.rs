@@ -11,8 +11,8 @@
 //! A second door into the upload code is [`put`]: a raw `PUT` on a file's own path (`curl -T`).
 //! It is the same request as an API upload with `path=/&name=<the path>`, so [`place_upload`]
 //! and every rule behind it apply unchanged. Its guards differ from the API's only in
-//! [`Door::RawPut`]: no `X-Serv-Write` header, a signed-in caller always, and a `Sec-Fetch-Site`
-//! check. See [`guard`] and [`raw_put_on`].
+//! [`Door::RawPut`]: no `X-Serv-Write` header, a caller signed in by password always, and a
+//! `Sec-Fetch-Site` check. See [`guard`] and [`raw_put_on`].
 
 pub mod mv;
 pub mod resume;
@@ -236,13 +236,13 @@ pub(crate) fn set_etag(res: &mut Response, etag: &str) {
     }
 }
 
-/// Whether a raw `PUT` on a file's own path is an upload. All four must hold: a user is
-/// defined, some rule grants `upload` (to anyone, to users or to a named user; another write
-/// operation alone would make every `PUT` a 403), there is no `-P` proxy (a `PUT` on a missing
-/// path belongs to the upstream) and the root is a folder. Fixed for the life of the server.
-/// When it is off, a `PUT` there is the usual 405 (or the proxy), as before.
+/// Whether a raw `PUT` on a file's own path is an upload. All four must hold: a user with a
+/// password is defined, some rule grants `upload` (to anyone, to users or to a named user;
+/// another write operation alone would make every `PUT` a 403), there is no `-P` proxy (a `PUT`
+/// on a missing path belongs to the upstream) and the root is a folder. Fixed for the life of
+/// the server. When it is off, a `PUT` there is the usual 405 (or the proxy), as before.
 pub fn raw_put_on(s: &AppState) -> bool {
-    !s.users.is_empty()
+    s.users.has_passwords()
         && s.access.any_upload()
         && s.config.proxy.is_none()
         && s.root.file.is_none()
@@ -571,6 +571,7 @@ pub(crate) enum Door {
     Api,
     /// `PUT` on a file's own path, see [`put`]. It is also the door of the WebDAV write verbs
     /// under `/dav/` (see [`crate::dav::door`]): those clients can't send `X-Serv-Write` either.
+    /// With no header to tell a script from another site, only a password sign-in opens it.
     RawPut,
 }
 
@@ -583,19 +584,22 @@ pub(crate) enum Door {
 ///    body is read. Moves use [`guard_move`] for this step.
 /// 3. The `X-Serv-Write: 1` header.
 /// 4. A same-origin `Origin` when one is sent.
-/// 5. For a request that isn't signed in, a literal IP or `localhost` host (DNS rebinding).
-///    That holds for every anonymous write, with or without users defined. It is skipped with
+/// 5. For a request that isn't signed in with a password, a literal IP or `localhost` host (DNS
+///    rebinding). That holds for every anonymous write, with or without users defined, and for a
+///    caller named by the `--auth-header` header. It is skipped with
 ///    `--allowed-hosts`, because the host layer (`crate::layers::apply`) has already refused
 ///    every other name.
 ///
 /// `Door::RawPut` (a `PUT` on a file's own path) swaps step 3 for two checks that don't need a
 /// custom header. A `PUT` can't come from a form and is always preflighted cross-origin, and
-/// serv never approves that preflight. The order is 1, then the caller must be signed in (a
-/// 401 for anyone else, even where a rule grants `anyone` the operation), then 2, 4, a
-/// `Sec-Fetch-Site` of `same-origin` or `none` when one is sent (a browser holding cached
+/// serv never approves that preflight. The order is 1, then the caller must be signed in **by
+/// password** (a 401 for anyone else, even where a rule grants `anyone` the operation), then 2,
+/// 4, a `Sec-Fetch-Site` of `same-origin` or `none` when one is sent (a browser holding cached
 /// Basic credentials would replay them for another site, as it would a cookie), then 5, which
-/// a signed-in caller never reaches a refusal in. Only a valid `Authorization` makes a caller
-/// signed in: if serv ever gets cookies, a session must not count here.
+/// such a caller never reaches a refusal in. Only a valid `Authorization` makes a caller
+/// signed in for this door: a name from the `--auth-header` header is ambient, like a cookie,
+/// and is refused with the same 401. If serv ever gets cookies, a session must not count here
+/// either.
 ///
 /// What follows is per path: [`crate::write`] checks the folder as asked, then its real
 /// location, against the folder rules. A refusal there is 401 or 403 the same way as in step 2.
@@ -639,12 +643,16 @@ fn guard_with_ops(
     if !s.access.any_write() {
         return deny("write mode is off; start serv with --write or an --allow-* flag");
     }
-    if door == Door::RawPut && asker.caller == Caller::Anonymous {
-        return Err(authz::refuse(
-            s,
-            asker,
-            format!("{op} needs a signed-in user; start serv with --auth"),
-        ));
+    if door == Door::RawPut && !asker.caller.by_password() {
+        return Err(match asker.caller {
+            Caller::Anonymous => authz::refuse(
+                s,
+                asker,
+                format!("{op} needs a signed-in user; start serv with --auth"),
+            ),
+            // `refuse` would call a named caller's refusal a 403, but a password would help.
+            Caller::User(_) | Caller::Proxied(_) => authz::unauthorized(asker.challenge),
+        });
     }
     if !permits(s.access.ops_anywhere(&asker.caller)) {
         return Err(authz::refuse(
@@ -662,16 +670,21 @@ fn guard_with_ops(
     if door == Door::RawPut && !fetch_site_allowed(headers) {
         return deny("cross-origin writes are refused");
     }
-    // Without a sign-in, a DNS-rebound hostname would make an attacker's page same-origin. With
-    // `--allowed-hosts` the host layer has already refused every name that isn't listed.
-    if asker.caller == Caller::Anonymous
+    // Without a password, a DNS-rebound hostname would make an attacker's page same-origin (a
+    // proxy may sign a visitor in without being asked to). With `--allowed-hosts` the host layer
+    // has already refused every name that isn't listed. The gate holds a proxy's name to this on
+    // every request; the check is repeated here so that the guard stands on its own.
+    if !asker.caller.by_password()
         && s.config.allowed_hosts.is_none()
         && !host_is_literal(headers, uri)
     {
-        return deny(
+        return deny(if asker.caller == Caller::Anonymous {
             "writes that aren't signed in need an IP address or localhost in the URL, \
-             or a hostname listed in --allowed-hosts",
-        );
+             or a hostname listed in --allowed-hosts"
+        } else {
+            "writes signed in by the proxy header need an IP address or localhost in the URL, \
+             or the hostname listed in --allowed-hosts"
+        });
     }
     Ok(())
 }
@@ -879,6 +892,139 @@ mod tests {
             let api = guard(&s, &asker, Op::Upload, Door::Api, &h, &uri);
             assert_eq!(api.is_ok(), host != "evil.example", "{host}");
         }
+    }
+
+    /// A server where alice has a password and every user holds every operation.
+    fn alice_may_write(root: &std::path::Path) -> crate::state::AppState {
+        use crate::access::{Access, Grants, Ops, Rule, User, Users};
+        use crate::config::Config;
+        use crate::state::AppState;
+
+        let mut s = AppState::new(Config::for_root(root), None).unwrap();
+        s.users = Users::new(vec![User::parse("alice:pw-a").unwrap()])
+            .unwrap()
+            .into();
+        s.access = Access::from_rules(vec![Rule {
+            folder: std::path::PathBuf::new(),
+            grants: Grants::users(Ops::ALL),
+        }])
+        .into();
+        s
+    }
+
+    /// A name from the proxy header writes through the API door, with all its guards, and never
+    /// through the raw door.
+    #[tokio::test]
+    async fn a_header_identity_passes_the_api_door_only() {
+        use super::guard_move;
+        use crate::api::authz::Asker;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = alice_may_write(tmp.path());
+        let proxied = Asker {
+            caller: Caller::Proxied("alice".into()),
+            challenge: true,
+        };
+        let user = Asker {
+            caller: Caller::User("alice".into()),
+            challenge: true,
+        };
+        let uri: Uri = "/n.txt".parse().unwrap();
+        let headers = |pairs: &[(&'static str, &'static str)]| {
+            let mut h = HeaderMap::new();
+            for &(name, value) in pairs {
+                h.insert(name, HeaderValue::from_static(value));
+            }
+            h
+        };
+        async fn refusal(r: Result<(), axum::response::Response>) -> (u16, serde_json::Value) {
+            let res = r.unwrap_err();
+            let status = res.status().as_u16();
+            let body = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
+            (status, serde_json::from_slice(&body).unwrap())
+        }
+
+        for h in [
+            headers(&[("host", "127.0.0.1:1")]),
+            headers(&[("host", "127.0.0.1:1"), ("origin", "http://127.0.0.1:1")]),
+            headers(&[("host", "127.0.0.1:1"), ("sec-fetch-site", "none")]),
+            headers(&[("host", "127.0.0.1:1"), ("x-serv-write", "1")]),
+        ] {
+            let r = guard(&s, &proxied, Op::Upload, Door::RawPut, &h, &uri);
+            let (status, body) = refusal(r).await;
+            assert_eq!(status, 401, "{h:?}");
+            assert_eq!(body["error"], "unauthorized", "{h:?}");
+            let r = guard_move(&s, &proxied, Door::RawPut, &h, &uri);
+            assert_eq!(refusal(r).await.0, 401, "{h:?}");
+            assert!(guard(&s, &user, Op::Upload, Door::RawPut, &h, &uri).is_ok());
+            assert!(guard_move(&s, &user, Door::RawPut, &h, &uri).is_ok());
+        }
+
+        let api = |s: &crate::state::AppState, asker: &Asker, h: &HeaderMap| {
+            guard(s, asker, Op::Upload, Door::Api, h, &uri)
+        };
+        let ok = headers(&[("host", "127.0.0.1:1"), ("x-serv-write", "1")]);
+        assert!(api(&s, &proxied, &ok).is_ok());
+
+        let h = headers(&[("host", "127.0.0.1:1")]);
+        let (status, body) = refusal(api(&s, &proxied, &h)).await;
+        assert_eq!((status, &body["error"]), (403, &"write_disabled".into()));
+
+        let h = headers(&[
+            ("host", "127.0.0.1:1"),
+            ("x-serv-write", "1"),
+            ("origin", "http://evil.example"),
+        ]);
+        assert_eq!(refusal(api(&s, &proxied, &h)).await.0, 403);
+
+        let named = headers(&[("host", "files.example"), ("x-serv-write", "1")]);
+        let (status, body) = refusal(api(&s, &proxied, &named)).await;
+        assert_eq!(status, 403);
+        assert_eq!(
+            body["message"],
+            "writes signed in by the proxy header need an IP address or localhost in the URL, \
+             or the hostname listed in --allowed-hosts"
+        );
+        assert!(api(&s, &user, &named).is_ok());
+
+        std::sync::Arc::make_mut(&mut s.config).allowed_hosts = Some(vec!["files.example".into()]);
+        assert!(api(&s, &proxied, &named).is_ok());
+    }
+
+    /// Every way into the raw door, through the dispatcher that serves it.
+    #[tokio::test]
+    async fn the_raw_routes_refuse_a_header_identity() {
+        use axum::body::Body;
+        use axum::extract::{Request, State};
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("old.txt"), "old").unwrap();
+        let s = alice_may_write(tmp.path());
+        for (method, path) in [
+            ("PUT", "/new.txt"),
+            ("PUT", "/old.txt"),
+            ("PATCH", "/new.txt"),
+            ("HEAD", "/new.txt?upload"),
+        ] {
+            let mut req = Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::HOST, "127.0.0.1:1")
+                .header("upload-offset", "0")
+                .header("upload-length", "3")
+                .body(Body::from("new"))
+                .unwrap();
+            req.extensions_mut().insert(Caller::Proxied("alice".into()));
+            let res = crate::files::handle(State(s.clone()), req).await;
+            assert_eq!(res.status(), 401, "{method} {path}");
+        }
+        let names: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["old.txt"]);
+        let old = std::fs::read_to_string(tmp.path().join("old.txt")).unwrap();
+        assert_eq!(old, "old");
     }
 
     #[test]

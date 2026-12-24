@@ -12,6 +12,9 @@
 //! Errors never print the file's source line and never echo a password: they are built from
 //! [`toml::de::Error::message`] and its span rather than its `Display`, and `password` and `auth`
 //! deserialize through [`Secret`] and [`Secrets`], whose type errors carry no value.
+//!
+//! A `[[user]]` may leave `password` out, for a user that only a reverse proxy signs in.
+//! [`Config`](crate::config::Config) allows that only with `auth-header`.
 
 use std::fmt;
 use std::fs;
@@ -27,6 +30,7 @@ use crate::cli::Cli;
 use crate::names::Patterns;
 use crate::prefix::PathPrefix;
 use crate::sort::{SortKey, SortOrder};
+use crate::trusted_proxy::TrustedProxies;
 use crate::write::UploadMode;
 
 /// Generates [`File`], [`FLAG_KEYS`], [`File::rebase`] and [`File::apply`] from one
@@ -117,6 +121,8 @@ keys! {
     password: Secret,
     auth: Secrets,
     auth_file: FilePath,
+    auth_header: String,
+    trusted_proxy: TrustedProxies,
     tls: bool,
     cert: FilePath,
     key: FilePath,
@@ -149,13 +155,15 @@ keys! {
     no_qr: bool,
 }
 
-/// One `[[user]]` entry. Both keys are required and nothing else is allowed, so a top-level key
-/// written after a `[[user]]` header (which TOML reads as part of that user) is an error.
+/// One `[[user]]` entry: `name` is required, `password` is optional. Nothing else is allowed, so
+/// a top-level key written after a `[[user]]` header (which TOML reads as part of that user) is an
+/// error.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileUser {
     name: String,
-    password: Secret,
+    #[serde(default)]
+    password: Option<Secret>,
 }
 
 const USERS_SHAPE: &str = "expected a list of `[[user]]` tables";
@@ -236,7 +244,7 @@ impl From<FileUser> for User {
     fn from(u: FileUser) -> User {
         User {
             name: u.name,
-            password: u.password.0,
+            password: u.password.map(|p| p.0),
         }
     }
 }
@@ -333,6 +341,7 @@ impl Rebase for PathPrefix {}
 impl Rebase for Flexible {}
 impl Rebase for Secret {}
 impl Rebase for Secrets {}
+impl Rebase for TrustedProxies {}
 impl Rebase for Patterns {}
 impl Rebase for UploadMode {}
 impl Rebase for SortKey {}
@@ -412,7 +421,7 @@ impl<'de> Deserialize<'de> for Secret {
     }
 }
 
-/// `USER:PASS` entries: a list of strings. Anything else is an error that does not include it.
+/// `USER:PASS` or bare `USER` entries: a list of strings. Anything else is an error that does not include it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Secrets(Vec<String>);
 
@@ -796,19 +805,24 @@ mod tests {
         let users: Vec<User> = f.user.into_iter().map(User::from).collect();
         assert_eq!(users.len(), 2);
         assert_eq!(
-            (users[0].name.as_str(), users[0].password.as_str()),
-            ("alice", "a")
+            (users[0].name.as_str(), users[0].password.as_deref()),
+            ("alice", Some("a"))
         );
         assert_eq!(
-            (users[1].name.as_str(), users[1].password.as_str()),
-            ("bob", "b")
+            (users[1].name.as_str(), users[1].password.as_deref()),
+            ("bob", Some("b"))
         );
         assert!(ok("port = 1\n").user.is_empty());
     }
 
     #[test]
-    fn user_entries_need_both_keys_and_allow_no_others() {
-        assert!(err("[[user]]\nname = \"a\"\n").contains("missing field `password`"));
+    fn user_entries_need_a_name_and_allow_no_other_keys() {
+        let users: Vec<User> = ok("[[user]]\nname = \"a\"\n")
+            .user
+            .into_iter()
+            .map(User::from)
+            .collect();
+        assert_eq!(users, [User::passwordless("a")]);
         assert!(err("[[user]]\npassword = \"a\"\n").contains("missing field `name`"));
         assert!(
             err("[[user]]\nname = \"a\"\npassword = \"p\"\nrole = \"x\"\n")

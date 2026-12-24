@@ -1095,7 +1095,7 @@ fn help_lists_the_auth_flag() {
     let out = serv_bin().arg("--help").output().unwrap();
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("--auth <USER:PASS>"), "{stdout}");
+    assert!(stdout.contains("--auth <USER[:PASS]>"), "{stdout}");
 }
 
 #[test]
@@ -1105,6 +1105,172 @@ fn help_lists_the_header_flag() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("--header <NAME: VALUE>"), "{stdout}");
     assert!(stdout.contains("SERV_HEADER"), "{stdout}");
+}
+
+/// The `--trusted-proxy` entries as they print.
+fn trusted(c: &Config) -> Vec<String> {
+    c.trusted_proxy.iter().map(ToString::to_string).collect()
+}
+
+/// `args` after a served folder of their own, so that `validate` has one to check.
+fn with_header_args(root: &tempfile::TempDir, args: &[&str], env: &[(&str, &str)]) -> Config {
+    let mut all = vec![root.path().to_str().unwrap()];
+    all.extend_from_slice(args);
+    try_parse_env(&all, env).unwrap_or_else(|e| panic!("{args:?} {env:?}: {e}"))
+}
+
+const HEADER_ON: [&str; 4] = [
+    "--auth-header",
+    "X-Forwarded-User",
+    "--trusted-proxy",
+    "127.0.0.1",
+];
+
+#[test]
+fn auth_header_and_trusted_proxy_are_unset_by_default() {
+    let c = parse(&[]);
+    assert_eq!(c.auth_header, None);
+    assert!(c.trusted_proxy.is_empty());
+}
+
+#[test]
+fn auth_header_and_trusted_proxy_are_set_by_flag() {
+    let c = parse(&HEADER_ON);
+    assert_eq!(c.auth_header.as_deref(), Some("X-Forwarded-User"));
+    assert_eq!(trusted(&c), ["127.0.0.1"]);
+
+    let c = parse(&[
+        "--trusted-proxy",
+        "127.0.0.1,10.0.0.0/8",
+        "--trusted-proxy",
+        "::1",
+    ]);
+    assert_eq!(trusted(&c), ["127.0.0.1", "10.0.0.0/8", "::1"]);
+}
+
+#[test]
+fn auth_header_and_trusted_proxy_are_set_by_variable_and_the_flag_wins() {
+    let env = [
+        ("SERV_AUTH_HEADER", "Remote-User"),
+        ("SERV_TRUSTED_PROXY", "127.0.0.1,10.0.0.0/8"),
+    ];
+    let c = parse_env(&env);
+    assert_eq!(c.auth_header.as_deref(), Some("Remote-User"));
+    assert_eq!(trusted(&c), ["127.0.0.1", "10.0.0.0/8"]);
+
+    let c = try_parse_env(&HEADER_ON, &env).unwrap();
+    assert_eq!(c.auth_header.as_deref(), Some("X-Forwarded-User"));
+    assert_eq!(trusted(&c), ["127.0.0.1"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn trusted_proxy_takes_unix_next_to_addresses() {
+    let c = parse_env(&[("SERV_TRUSTED_PROXY", "127.0.0.1,10.0.0.0/8,unix")]);
+    assert_eq!(trusted(&c), ["127.0.0.1", "10.0.0.0/8", "unix"]);
+}
+
+#[test]
+fn empty_auth_header_variables_are_unset() {
+    let c = parse_env(&[("SERV_AUTH_HEADER", ""), ("SERV_TRUSTED_PROXY", "")]);
+    assert_eq!(c.auth_header, None);
+    assert!(c.trusted_proxy.is_empty());
+}
+
+#[test]
+fn a_bad_trusted_proxy_entry_fails_with_the_reason() {
+    for (value, reason) in [
+        ("0.0.0.0/0", "would trust every client"),
+        ("10.0.0.5/8", "write 10.0.0.0/8"),
+        ("traefik", "hostnames are not looked up"),
+        ("127.0.0.1,", "use an IP address"),
+    ] {
+        let flag = parse_err(&["--trusted-proxy", value]);
+        let env = try_parse_env(&[], &[("SERV_TRUSTED_PROXY", value)]).unwrap_err();
+        for e in [flag, env] {
+            assert_eq!(e.kind(), clap::error::ErrorKind::ValueValidation);
+            let e = e.to_string();
+            assert!(e.contains("--trusted-proxy") && e.contains(reason), "{e}");
+        }
+    }
+}
+
+#[test]
+fn a_bare_auth_value_needs_the_auth_header() {
+    let root = tempfile::tempdir().unwrap();
+    let mut args = vec!["--auth", "bob"];
+    let e = err_of(&with_header_args(&root, &args, &[]));
+    assert!(
+        e.contains("--auth value 1") && e.contains("needs --auth-header"),
+        "{e}"
+    );
+
+    args.extend(HEADER_ON);
+    let c = with_header_args(&root, &args, &[]);
+    c.validate().unwrap();
+    assert!(c.has_auth() && !c.has_passwords());
+}
+
+#[test]
+fn auth_env_takes_a_bare_user_line() {
+    let root = tempfile::tempdir().unwrap();
+    let c = with_header_args(&root, &HEADER_ON, &[("SERV_AUTH", "alice:pw\nbob")]);
+    c.validate().unwrap();
+    let users = c.users().unwrap();
+    assert_eq!(users.names().collect::<Vec<_>>(), ["alice", "bob"]);
+    assert!(users.verify(b"alice", b"pw").is_some());
+    assert!(users.verify(b"bob", b"").is_none());
+}
+
+#[test]
+fn an_auth_file_takes_a_bare_user_line_only_with_the_auth_header() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("users.txt");
+    std::fs::write(&file, "bob\n").unwrap();
+    let mut args = vec!["--auth-file", file.to_str().unwrap()];
+    let e = err_of(&with_header_args(&root, &args, &[]));
+    assert!(
+        e.contains("users.txt:1") && e.contains("needs --auth-header"),
+        "{e}"
+    );
+
+    args.extend(HEADER_ON);
+    let c = with_header_args(&root, &args, &[]);
+    c.validate().unwrap();
+    assert_eq!(c.users().unwrap().names().collect::<Vec<_>>(), ["bob"]);
+}
+
+/// If the check regressed, serv would start and serve forever, so the run has a deadline.
+#[test]
+fn binary_refuses_an_auth_header_without_a_trusted_proxy() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cmd = serv_bin();
+    cmd.args(["-a", "127.0.0.1", "-p", "0", "--no-qr"])
+        .args(["--auth", "bob", "--auth-header", "X-Forwarded-User"])
+        .arg(root.path());
+    let out = run_with_deadline(cmd, b"");
+    assert!(!out.status.success());
+    assert!(
+        out.stderr.contains("--auth-header") && out.stderr.contains("needs --trusted-proxy"),
+        "{}",
+        out.stderr
+    );
+}
+
+#[test]
+fn help_lists_the_auth_header_flags() {
+    let out = serv_bin().arg("--help").output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for part in [
+        "--auth-header <NAME>",
+        "--trusted-proxy <ADDR>",
+        "SERV_AUTH_HEADER",
+        "SERV_TRUSTED_PROXY",
+    ] {
+        assert!(stdout.contains(part), "{part}: {stdout}");
+    }
 }
 
 #[test]

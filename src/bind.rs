@@ -308,7 +308,8 @@ impl UnixSocket {
 
     /// Serves `app` on the socket until `shutdown` resolves, then drains connections. The socket
     /// file is removed when this returns or the future is dropped. Requests have no client IP,
-    /// so there is no `ConnectInfo`.
+    /// so there is no `ConnectInfo`; each one carries the
+    /// [`UnixPeer`](crate::trusted_proxy::UnixPeer) marker instead.
     pub async fn serve(
         self,
         app: Router,
@@ -338,6 +339,8 @@ impl UnixSocket {
             ..
         } = self;
         let _guard = guard;
+        // Says these requests came over a socket, which a missing `ConnectInfo` alone doesn't.
+        let app = app.layer(axum::Extension(crate::trusted_proxy::UnixPeer));
         crate::server::serve_limited(
             listener,
             app,

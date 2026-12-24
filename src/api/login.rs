@@ -3,7 +3,8 @@
 //! A browser only sends basic-auth credentials after a `401` with a challenge, so the UI's
 //! "Sign in" link points here. An anonymous caller gets that challenge, always. A signed-in
 //! caller (the browser answered it and now sends the credentials unasked) is sent on to `next`.
-//! Without a user defined there is nothing to sign in to, so the route is "unknown".
+//! Without a user who has a password there is nothing a browser could sign in with, so the route
+//! is "unknown".
 
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -32,7 +33,7 @@ const UNSAFE: &AsciiSet = &CONTROLS
 pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
     let is_read = matches!(*req.method(), Method::GET | Method::HEAD);
     let query = req.uri().query().unwrap_or("");
-    if !is_read || query_value(query, "login").is_none() || s.users.is_empty() {
+    if !is_read || query_value(query, "login").is_none() || !s.users.has_passwords() {
         return unknown().await;
     }
     if Caller::of(req.extensions()) == Caller::Anonymous {

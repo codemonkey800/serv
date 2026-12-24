@@ -14,6 +14,7 @@ use crate::archive::ZipCache;
 use crate::config::Config;
 use crate::dav::locks::Locks;
 use crate::files::hash::Hashes;
+use crate::layers::auth_header::AuthHeader;
 use crate::layers::headers::ResponseHeaders;
 use crate::layers::log::AccessLog;
 use crate::livereload::Reload;
@@ -55,6 +56,8 @@ pub struct AppState {
     pub reload: Arc<Reload>,
     /// Every login. Empty when no user is defined.
     pub users: Arc<Users>,
+    /// The header a trusted proxy names the caller in, or `None` without `--auth-header`.
+    pub auth_header: Option<Arc<AuthHeader>>,
     /// Who may do what, built from the write flags.
     pub access: Arc<Access>,
     /// The partial files of resumable uploads, and their write locks.
@@ -71,6 +74,7 @@ impl AppState {
             .with_context(|| format!("cannot open {}", config.root.display()))?;
         let users = Arc::new(config.users()?);
         let access = Arc::new(config.access()?);
+        let auth_header = config.auth_header()?.map(Arc::new);
         let mut names = config.names()?;
         if root.file.is_none() {
             match cache_location(&config.cache_dir) {
@@ -124,6 +128,7 @@ impl AppState {
         let log = AccessLog::new(&config)?.map(Arc::new);
         Ok(AppState {
             users,
+            auth_header,
             access,
             root: Arc::new(root),
             names: names.clone(),

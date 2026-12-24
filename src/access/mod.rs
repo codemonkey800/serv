@@ -1,8 +1,10 @@
 //! Who is asking: the caller of a request, and the users serv knows.
 //!
-//! A [`Caller`] is either anonymous or a signed-in [`User`]. The [`Users`] list holds every
-//! login defined with `--auth`, `--auth-file` (or `--username` and `--password`), and
-//! [`Users::verify`] checks credentials against legacy digests or Argon2id PHC hashes.
+//! A [`Caller`] is anonymous, or a [`User`] signed in by password or named by a trusted
+//! proxy's header. The [`Users`] list holds every user defined with `--auth`, `--auth-file`
+//! (or `--username` and `--password`) and the config file, and [`Users::verify`] checks
+//! credentials against legacy digests or Argon2id PHC hashes. A user may have no password, and
+//! then no credentials sign them in.
 //!
 //! An [`Op`] is one thing a caller can do, and [`Ops`] is a set of them. [`Access`] says which
 //! operations a caller holds. It has a rule per folder, built from the `--write` and
@@ -35,12 +37,18 @@ pub use rules::FileRule;
 pub const RESERVED_NAMES: [&str; 2] = ["anyone", "users"];
 
 /// The party that sent a request.
+///
+/// Rules treat both named variants alike. They differ in how the name was proven, which
+/// decides the doors that have no `X-Serv-Write` guard: see [`Caller::by_password`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Caller {
     /// Nobody signed in.
     Anonymous,
-    /// A signed-in user, by name.
+    /// Signed in with a valid `Authorization` on this request.
     User(Arc<str>),
+    /// Named by the trusted proxy's header. Ambient, like a cookie: it never opens the raw
+    /// `PUT` door or the WebDAV write verbs.
+    Proxied(Arc<str>),
 }
 
 impl Caller {
@@ -48,8 +56,14 @@ impl Caller {
     pub fn name(&self) -> Option<&str> {
         match self {
             Caller::Anonymous => None,
-            Caller::User(name) => Some(name),
+            Caller::User(name) | Caller::Proxied(name) => Some(name),
         }
+    }
+
+    /// Whether the request itself proved who it is from, with a password. A browser attaches a
+    /// proxy's sign-in to requests other sites start, so a header identity does not count.
+    pub fn by_password(&self) -> bool {
+        matches!(self, Caller::User(_))
     }
 
     /// The caller the auth layer stored in `extensions`, or `Anonymous` when there is none.
@@ -260,7 +274,7 @@ impl Grants {
     pub fn for_caller(&self, caller: &Caller) -> Ops {
         match caller {
             Caller::Anonymous => self.anyone,
-            Caller::User(name) => {
+            Caller::User(name) | Caller::Proxied(name) => {
                 let own = self
                     .names
                     .iter()
@@ -617,26 +631,36 @@ pub fn check_name(name: &str) -> Result<(), UserError> {
     Ok(())
 }
 
-/// A login: a name and its password.
+/// A user: a name and, when they can sign in with one, a password.
 ///
 /// `password` is as written: plain text, a SHA digest, or an Argon2id PHC string. [`Users::new`]
 /// parses it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct User {
     pub name: String,
-    pub password: String,
+    /// `None` for a user only the proxy header can name. An empty password is `Some`.
+    pub password: Option<String>,
 }
 
 impl User {
-    /// Parses `USER:PASS`, splitting at the first `:` so the password may hold more.
+    /// Parses `USER:PASS`, splitting at the first `:` so the password may hold more. A value
+    /// with no `:` is an error: whether a bare name is allowed is the caller's decision.
     ///
     /// The name is not checked here: [`Users::new`] does that.
     pub fn parse(spec: &str) -> Result<User, UserError> {
         let (name, password) = spec.split_once(':').ok_or(UserError::MissingColon)?;
         Ok(User {
             name: name.to_string(),
-            password: password.to_string(),
+            password: Some(password.to_string()),
         })
+    }
+
+    /// A user with no password, whom no `Authorization` can sign in.
+    pub fn passwordless(name: &str) -> User {
+        User {
+            name: name.to_string(),
+            password: None,
+        }
     }
 }
 
@@ -649,11 +673,11 @@ impl fmt::Debug for User {
     }
 }
 
-/// A user with a parsed password hash.
+/// A user with a parsed password hash, if they have a password.
 #[derive(Clone)]
 struct Entry {
     name: String,
-    password: Password,
+    password: Option<Password>,
     argon2_profile: Option<usize>,
 }
 
@@ -792,8 +816,9 @@ impl Users {
         let users = users
             .into_iter()
             .map(|user| {
-                let password = Password::parse(&user.password)?;
-                let argon2_profile = if let Some(hash) = password.argon2id() {
+                let password = user.password.as_deref().map(Password::parse).transpose()?;
+                let argon2id = password.as_ref().and_then(Password::argon2id);
+                let argon2_profile = if let Some(hash) = argon2id {
                     let phc = argon2::PasswordHash::new(hash)
                         .expect("stored Argon2id hash was validated");
                     let params = argon2::Params::try_from(&phc)
@@ -854,6 +879,19 @@ impl Users {
         self.users.len()
     }
 
+    /// Whether some user has a password, so that somebody can sign in with one.
+    pub fn has_passwords(&self) -> bool {
+        self.users.iter().any(|u| u.password.is_some())
+    }
+
+    /// The declared user named exactly `name` (case-sensitive), with or without a password.
+    pub fn find(&self, name: &str) -> Option<Arc<str>> {
+        self.users
+            .iter()
+            .find(|u| u.name == name)
+            .map(|u| Arc::from(u.name.as_str()))
+    }
+
     /// The usernames, in definition order.
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.users.iter().map(|u| u.name.as_str())
@@ -904,7 +942,13 @@ impl Users {
                 argon2_index.conditional_assign(&(i as u64), name_matches);
                 argon2_match |= name_matches;
             } else {
-                let ok = name_matches & user.password.matches(&presented);
+                // A user without a password never matches, so their name takes the same
+                // path as a wrong password, dummy Argon2id work included.
+                let password_matches = user
+                    .password
+                    .as_ref()
+                    .map_or(Choice::from(0), |p| p.matches(&presented));
+                let ok = name_matches & password_matches;
                 index.conditional_assign(&(i as u64), ok);
                 sha_match |= ok;
             }
@@ -928,7 +972,8 @@ impl Users {
                     profile: entry.argon2_profile.expect("matched an Argon2id user"),
                     hash: entry
                         .password
-                        .argon2id()
+                        .as_ref()
+                        .and_then(Password::argon2id)
                         .expect("matched an Argon2id user")
                         .clone(),
                     key,
@@ -955,9 +1000,9 @@ mod tests {
     fn users_with_argon2_memory(memory_kib: u32) -> Result<Users, UserError> {
         Users::new(vec![User {
             name: "alice".into(),
-            password: format!(
+            password: Some(format!(
                 "$argon2id$v=19$m={memory_kib},t=1,p=1$dGVzdCBzYWx0$AAAAAAAAAAAAAAAAAAAAAA"
-            ),
+            )),
         }])
     }
 
@@ -993,9 +1038,9 @@ mod tests {
                     .into_iter()
                     .map(|(name, passes)| User {
                         name: name.into(),
-                        password: format!(
+                        password: Some(format!(
                             "$argon2id$v=19$m=131072,t={passes},p=1$dGVzdCBzYWx0$AAAAAAAAAAAAAAAAAAAAAA"
-                        ),
+                        )),
                     })
                     .collect(),
             )
@@ -1013,12 +1058,13 @@ mod tests {
         let users = Users::new(vec![
             User {
                 name: "bob".into(),
-                password: "$argon2id$v=19$m=131072,t=3,p=1$dGVzdCBzYWx0$AAAAAAAAAAAAAAAAAAAAAA"
-                    .into(),
+                password: Some(
+                    "$argon2id$v=19$m=131072,t=3,p=1$dGVzdCBzYWx0$AAAAAAAAAAAAAAAAAAAAAA".into(),
+                ),
             },
             User {
                 name: "alice".into(),
-                password: alice.clone(),
+                password: Some(alice.clone()),
             },
         ])
         .unwrap();
@@ -1059,19 +1105,19 @@ mod tests {
         let users = Users::new(vec![
             User {
                 name: "legacy".into(),
-                password: Scheme::Sha256.hash(b"right"),
+                password: Some(Scheme::Sha256.hash(b"right")),
             },
             User {
                 name: "alice".into(),
-                password: alice.clone(),
+                password: Some(alice.clone()),
             },
             User {
                 name: "bob".into(),
-                password: bob.clone(),
+                password: Some(bob.clone()),
             },
             User {
                 name: "carol".into(),
-                password: carol.clone(),
+                password: Some(carol.clone()),
             },
         ])
         .unwrap();
@@ -1106,7 +1152,7 @@ mod tests {
     async fn successful_argon2_credentials_are_cached() {
         let users = Users::new(vec![User {
             name: "alice".into(),
-            password: Scheme::Argon2id.hash(b"right"),
+            password: Some(Scheme::Argon2id.hash(b"right")),
         }])
         .unwrap();
 
@@ -1134,5 +1180,145 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn a_passwordless_user_is_never_verified() {
+        let users = Users::new(vec![
+            User {
+                name: "alice".into(),
+                password: Some(Scheme::Sha256.hash(b"right")),
+            },
+            User::passwordless("bob"),
+        ])
+        .unwrap();
+        for password in ["", "x", "bob", "right"] {
+            assert_eq!(
+                users.verify(b"bob", password.as_bytes()),
+                None,
+                "{password:?}"
+            );
+        }
+        assert!(users.verify(b"alice", b"right").is_some());
+    }
+
+    #[test]
+    fn a_passwordless_sign_in_still_pays_for_argon2() {
+        let params = argon2::Params::new(32, 1, 1, None).unwrap();
+        let alice =
+            argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
+                .hash_password_with_salt(b"right", b"test salt")
+                .unwrap()
+                .to_string();
+        let users = Users::new(vec![
+            User::passwordless("bob"),
+            User {
+                name: "alice".into(),
+                password: Some(alice.clone()),
+            },
+        ])
+        .unwrap();
+
+        for password in ["", "x", "bob", "right"] {
+            let Verification::Argon2 { state, credential } =
+                users.prepare_verification(b"bob", password.as_bytes())
+            else {
+                panic!("the sign-in with {password:?} skipped Argon2id work");
+            };
+            assert!(credential.is_none());
+            let mut checked = Vec::new();
+            let caller = finish_argon2(state, credential, password.as_bytes(), |hash, password| {
+                checked.push(hash.to_owned());
+                password::verify_argon2id(hash, password)
+            });
+            assert_eq!(caller, None, "{password:?}");
+            assert_eq!(checked, [alice.as_str()], "{password:?}");
+        }
+    }
+
+    #[test]
+    fn only_passwordless_users_means_nobody_can_sign_in_with_a_password() {
+        let users =
+            Users::new(vec![User::passwordless("alice"), User::passwordless("bob")]).unwrap();
+        assert!(!users.has_passwords());
+        assert!(!users.is_empty());
+        for (name, password) in [("alice", ""), ("bob", "bob"), ("carol", ""), ("", "")] {
+            assert_eq!(users.verify(name.as_bytes(), password.as_bytes()), None);
+        }
+    }
+
+    #[test]
+    fn one_password_is_enough_for_has_passwords() {
+        let users = Users::new(vec![
+            User::passwordless("alice"),
+            User {
+                name: "bob".into(),
+                password: Some(String::new()),
+            },
+        ])
+        .unwrap();
+        assert!(users.has_passwords());
+        assert!(!Users::default().has_passwords());
+    }
+
+    #[test]
+    fn find_matches_a_declared_name_exactly() {
+        let users = Users::new(vec![
+            User::passwordless("bob"),
+            User {
+                name: "Alice Smith".into(),
+                password: Some("pw".into()),
+            },
+        ])
+        .unwrap();
+        assert_eq!(users.find("bob").as_deref(), Some("bob"));
+        assert_eq!(users.find("Alice Smith").as_deref(), Some("Alice Smith"));
+        for miss in ["Bob", "bob ", " bob", "", "alice smith", "anyone", "users"] {
+            assert_eq!(users.find(miss), None, "{miss:?}");
+        }
+    }
+
+    #[test]
+    fn a_header_identity_holds_what_the_same_name_holds_by_password() {
+        let grants = Grants {
+            anyone: Ops::READ,
+            users: Ops::of(Op::Upload),
+            names: vec![("alice".into(), Ops::of(Op::Delete))],
+        };
+        let by_password = grants.for_caller(&Caller::User("alice".into()));
+        assert_eq!(
+            grants.for_caller(&Caller::Proxied("alice".into())),
+            by_password
+        );
+        assert_eq!(by_password, Ops::READ.with(Op::Upload).with(Op::Delete));
+        assert_eq!(
+            grants.for_caller(&Caller::Proxied("mallory".into())),
+            Ops::READ.with(Op::Upload)
+        );
+    }
+
+    #[test]
+    fn only_a_password_sign_in_is_by_password() {
+        let user = Caller::User("alice".into());
+        let proxied = Caller::Proxied("alice".into());
+        assert!(user.by_password());
+        assert!(!proxied.by_password());
+        assert!(!Caller::Anonymous.by_password());
+
+        assert_eq!(user.name(), Some("alice"));
+        assert_eq!(proxied.name(), Some("alice"));
+        assert_eq!(Caller::Anonymous.name(), None);
+        assert_ne!(proxied, user);
+    }
+
+    #[test]
+    fn debug_of_a_user_shows_no_password() {
+        let with = User {
+            name: "alice".into(),
+            password: Some("hunter2".into()),
+        };
+        assert!(!format!("{with:?}").contains("hunter2"));
+        let without = format!("{:?}", User::passwordless("bob"));
+        assert!(without.contains("bob"), "{without}");
     }
 }

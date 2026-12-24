@@ -7,9 +7,9 @@
 //!
 //! The request log ([`log`]) writes one line per request, with the signed-in user's name when
 //! there is one. The log layer is outside the auth layer, so it puts a [`CallerSlot`] in the
-//! request extensions and the auth layer fills it on a good login. The line is written from
-//! a drop guard that reads the slot, so a request dropped before serv answers (stalled proxy,
-//! slow handler, panic) still names its user.
+//! request extensions and the auth layer fills it when the caller is named. The line is written
+//! from a drop guard that reads the slot, so a request dropped before serv answers (stalled
+//! proxy, slow handler, panic) still names its user.
 //!
 //! Lines go to stdout, or to `--log-file` instead (append only, no colour). `--silent` silences
 //! the terminal only: a log file is still written. The `default` format is written when serv
@@ -24,10 +24,25 @@
 //! and its `Authorization` header is removed before it goes inward, so serv's credentials
 //! never reach a `-P` proxy upstream. A bad login is a 401 and counts toward a lockout. During a lockout,
 //! the gate returns 429 for requests with credentials before verifying them.
+//!
+//! With `--auth-header`, a trusted proxy (`--trusted-proxy`) can name the caller instead. A
+//! request with that header from any other peer is a 403, whatever else it carries. From a
+//! trusted one, `Authorization` still decides when there is one; without it the header names a
+//! declared user, and any other value is a 403, never anonymous. The header is left on the
+//! request: it is no secret, and a `-P` upstream is one more hop of the same chain.
+//!
+//! The header is only taken on a host that DNS can't rebind: an IP address or `localhost`, or
+//! any name `--allowed-hosts` lets in. And a response to a caller it named carries no
+//! `Access-Control-*` header, whether `--cors` or a `-P` upstream set one, because such a proxy
+//! may add its header to another site's request.
+//!
 //! A request with no login passes as anonymous only when some access rule grants `anyone`
-//! something, and each route then checks its own path; otherwise it is a 401. The one
-//! exception is `/__serv/health`, matched by exact path: it is answered without credentials
-//! and its `Authorization` header is ignored.
+//! something, and each route then checks its own path; otherwise it is a 401. A 401 carries the
+//! challenge only when some user has a password, as nothing could answer it otherwise. Under
+//! `/dav` with `--webdav`, a request with no `Authorization` is challenged before any of this
+//! once a user has a password, header or not, so WebDAV keeps using passwords. The one
+//! exception to all of it is `/__serv/health`, matched by exact path: it is answered without
+//! credentials and its `Authorization` header is ignored.
 //!
 //! CORS steps aside for the write routes under `/__serv/api/fs/`, for `/dav` under `--webdav`,
 //! and for a raw `PUT` on a file's own path and its preflight while that door is on
@@ -36,12 +51,14 @@
 //! With `--header`, one more layer, [`headers`], sits outside all of the above, so the 401 and
 //! the host layer's 403 and the prefix layer's 404 and 301 carry the custom headers too.
 
+pub mod auth_header;
 pub mod headers;
 pub mod log;
 mod throttle;
 
 pub use log::{format_local, format_utc, log_line};
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -60,13 +77,15 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use crate::access::{Caller, Users};
 use crate::api::authz::{self, Asker};
 use crate::state::AppState;
+use crate::trusted_proxy::Peer;
 
+use auth_header::{AuthHeader, Claim};
 use throttle::Throttle;
 
 /// Where the auth layer reports the signed-in [`Caller`] to the log layer outside it.
 ///
-/// The log layer puts one in the request extensions; the auth layer fills it when a login
-/// succeeds. Cloning shares the slot.
+/// The log layer puts one in the request extensions; the auth layer fills it when the caller
+/// is named. Cloning shares the slot.
 #[derive(Clone, Default)]
 pub struct CallerSlot(Arc<OnceLock<Caller>>);
 
@@ -154,26 +173,27 @@ pub fn apply(router: Router, s: &AppState) -> Router {
 
     // Always installed, so every request carries a `Caller`. With no users it never reads
     // `Authorization`: `-P` proxy setups send their own bearer tokens upstream. The health
-    // check is answered without a login, for its exact path only. See [`gate`].
-    let users = s.users.clone();
-    let throttle = Arc::new(Throttle::new());
-    let access = s.access.clone();
+    // check is answered without a login, for its exact path only. See [`Gate::pass`].
+    let gate = Arc::new(Gate::new(
+        s.users.clone(),
+        s.access.open_to_anyone(),
+        s.auth_header.clone(),
+        config.allowed_hosts.is_some(),
+    ));
     let webdav = config.webdav;
     router = router.layer(middleware::from_fn(move |mut req: Request, next: Next| {
-        let users = users.clone();
-        let throttle = throttle.clone();
-        let access = access.clone();
+        let gate = gate.clone();
         async move {
             // WebDAV clients don't send credentials unasked, so under `/dav` an anonymous
-            // request is always challenged once a user is defined, even at an open gate.
+            // request is always challenged once a user has a password, even at an open gate.
             if webdav
-                && !users.is_empty()
+                && gate.users.has_passwords()
                 && !req.headers().contains_key(header::AUTHORIZATION)
                 && crate::dav::is_dav_path(req.uri().path())
             {
                 return authz::unauthorized(true);
             }
-            let caller = match gate(&users, &throttle, access.open_to_anyone(), &mut req).await {
+            let caller = match gate.pass(&mut req).await {
                 Ok(caller) => caller,
                 Err(res) => return res,
             };
@@ -186,6 +206,9 @@ pub fn apply(router: Router, s: &AppState) -> Router {
             }
             req.extensions_mut().insert(caller.clone());
             let mut res = next.run(req).await;
+            if matches!(caller, Caller::Proxied(_)) {
+                strip_cors(res.headers_mut());
+            }
             res.extensions_mut().insert(caller);
             res
         }
@@ -224,6 +247,20 @@ pub fn apply(router: Router, s: &AppState) -> Router {
     router = headers::layer(router, &s.headers);
 
     router
+}
+
+/// Removes every `Access-Control-*` header. A proxy that knows people by their connection, like
+/// Tailscale Serve, adds its header to any site's plain `fetch`, so what the caller it names
+/// gets must not be readable from another origin, whoever said it could be.
+fn strip_cors(headers: &mut HeaderMap) {
+    let names: Vec<HeaderName> = headers
+        .keys()
+        .filter(|name| name.as_str().starts_with("access-control-"))
+        .cloned()
+        .collect();
+    for name in names {
+        headers.remove(name);
+    }
 }
 
 /// The `Host` header takes precedence over the URI authority (used by HTTP/2).
@@ -403,72 +440,191 @@ async fn authenticate(
     caller
 }
 
-/// Who may pass, by the gate table:
-///
-/// | Request | Result |
-/// | --- | --- |
-/// | `/__serv/health` | Anonymous, whatever it carries. |
-/// | No user defined | Anonymous. `Authorization` is ignored. |
-/// | `Authorization` present and client locked out | 429 with `Retry-After`. |
-/// | `Authorization` valid | That user. |
-/// | `Authorization` present and not valid | 401 with the challenge. Never anonymous. |
-/// | No `Authorization`, and no rule grants `anyone` anything | 401. |
-/// | No `Authorization`, and some rule grants `anyone` something | Anonymous. Each route checks its own path. |
-///
-/// A 401 carries the challenge unless the request is the UI's own or a sub-resource's (see
-/// [`Asker`]), except for `GET /__serv?login`, which exists to start one.
-async fn gate(
-    users: &Arc<Users>,
-    throttle: &Arc<Throttle>,
-    open_to_anyone: bool,
-    req: &mut Request,
-) -> Result<Caller, Response> {
-    if users.is_empty() || req.uri().path() == crate::api::health::PATH {
-        return Ok(Caller::Anonymous);
-    }
-    if let Some(authorization) = req.headers().get(header::AUTHORIZATION) {
-        let key = Throttle::key_of(req);
-        let attempt = throttle.lock_client(&key).await;
-        if let Err(remaining) = throttle.check(&key, Instant::now()) {
-            let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
-            let mut res = crate::api::error(
-                StatusCode::TOO_MANY_REQUESTS,
-                "too_many_attempts",
-                "Too many failed sign-ins. Try again after the lockout.",
-            );
-            res.headers_mut()
-                .insert(header::RETRY_AFTER, header::HeaderValue::from(seconds));
-            return Err(res);
-        }
+/// What the `--auth-header` header says about one request, owned so that nothing borrows the
+/// request while its `Authorization` is checked.
+enum Named {
+    /// Nobody: the feature is off, or there is no header, or an empty one from a trusted proxy.
+    Nobody,
+    /// From a trusted proxy, naming this declared user.
+    User(Arc<str>),
+    /// From a trusted proxy, naming someone who isn't declared.
+    Unknown(String),
+    /// From a trusted proxy, but no one value to read a name from: why, for the response.
+    Unreadable(&'static str),
+}
 
-        let caller = if users.has_argon2() {
-            // Finish accounting for the attempt even if the client disconnects during Argon2id.
-            let users = users.clone();
-            let throttle = throttle.clone();
-            let authorization = authorization.clone();
-            tokio::spawn(async move {
-                let _attempt = attempt;
-                authenticate(&users, &throttle, key, &authorization).await
-            })
-            .await
-            .ok()
-            .flatten()
-        } else {
-            let _attempt = attempt;
-            authenticate(users, throttle, key, authorization).await
-        };
-        return caller.ok_or_else(|| refused(req));
+/// The auth layer's decision, with what it needs for the life of the server.
+struct Gate {
+    users: Arc<Users>,
+    throttle: Arc<Throttle>,
+    open_to_anyone: bool,
+    auth_header: Option<Arc<AuthHeader>>,
+    /// `--allowed-hosts` is on, so its layer has refused every name that isn't listed.
+    hosts_listed: bool,
+    /// Set by the first untrusted refusal and the first unknown name. Each is logged once, so a
+    /// client repeating the request can't fill the log.
+    warned_untrusted: AtomicBool,
+    warned_unknown: AtomicBool,
+}
+
+impl Gate {
+    fn new(
+        users: Arc<Users>,
+        open_to_anyone: bool,
+        auth_header: Option<Arc<AuthHeader>>,
+        hosts_listed: bool,
+    ) -> Gate {
+        Gate {
+            users,
+            throttle: Arc::new(Throttle::new()),
+            open_to_anyone,
+            auth_header,
+            hosts_listed,
+            warned_untrusted: AtomicBool::new(false),
+            warned_unknown: AtomicBool::new(false),
+        }
     }
-    if open_to_anyone {
-        Ok(Caller::Anonymous)
-    } else {
-        Err(refused(req))
+
+    /// Who may pass, by the gate table, checked from the top. "Header" is the `--auth-header`
+    /// header, and "trusted" means the peer is in `--trusted-proxy`.
+    ///
+    /// | Request | Result |
+    /// | --- | --- |
+    /// | `/__serv/health` | Anonymous, whatever it carries. |
+    /// | No user defined | Anonymous. `Authorization` is ignored. |
+    /// | Header present (any value), peer not trusted | 403 `auth_header_refused`, whatever `Authorization` says. Not counted by the throttle. |
+    /// | `Authorization` present and client locked out | 429 with `Retry-After`. |
+    /// | `Authorization` valid | That user, signed in by password. A header from a trusted peer is not read. |
+    /// | `Authorization` present and not valid | 401 with the challenge. Never anonymous, never the header's name. Counted. |
+    /// | No `Authorization`, trusted peer, header with any value, `--allowed-hosts` off and a host that is neither an IP address nor `localhost` | 403 `host_not_allowed`. |
+    /// | No `Authorization`, trusted peer, header sent more than once or not UTF-8 | 403 `auth_header_refused`. |
+    /// | No `Authorization`, trusted peer, header names a declared user | That user, signed in by header ([`Caller::Proxied`]). The throttle is not touched. |
+    /// | No `Authorization`, trusted peer, header names anyone else | 403 `auth_header_refused`. Never anonymous. |
+    /// | No `Authorization`, no header (or an empty one from a trusted peer), and no rule grants `anyone` anything | 401. |
+    /// | No `Authorization`, no header (or an empty one from a trusted peer), and some rule grants `anyone` something | Anonymous. Each route checks its own path. |
+    ///
+    /// A 401 carries the challenge only when some user has a password, and then unless the
+    /// request is the UI's own or a sub-resource's (see [`Asker`]), except for
+    /// `GET /__serv?login`, which exists to start one.
+    async fn pass(&self, req: &mut Request) -> Result<Caller, Response> {
+        if self.users.is_empty() || req.uri().path() == crate::api::health::PATH {
+            return Ok(Caller::Anonymous);
+        }
+        // Ahead of `Authorization`: a header that has no business being there gets nothing,
+        // and a proxy left out of the list shows on the first request.
+        let named = self.named(req)?;
+        if let Some(authorization) = req.headers().get(header::AUTHORIZATION) {
+            let key = Throttle::key_of(req);
+            let attempt = self.throttle.lock_client(&key).await;
+            if let Err(remaining) = self.throttle.check(&key, Instant::now()) {
+                let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
+                let mut res = crate::api::error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "too_many_attempts",
+                    "Too many failed sign-ins. Try again after the lockout.",
+                );
+                res.headers_mut()
+                    .insert(header::RETRY_AFTER, header::HeaderValue::from(seconds));
+                return Err(res);
+            }
+
+            let caller = if self.users.has_argon2() {
+                // Finish accounting for the attempt even if the client disconnects during
+                // Argon2id.
+                let users = self.users.clone();
+                let throttle = self.throttle.clone();
+                let authorization = authorization.clone();
+                tokio::spawn(async move {
+                    let _attempt = attempt;
+                    authenticate(&users, &throttle, key, &authorization).await
+                })
+                .await
+                .ok()
+                .flatten()
+            } else {
+                let _attempt = attempt;
+                authenticate(&self.users, &self.throttle, key, authorization).await
+            };
+            return caller.ok_or_else(|| refused(&self.users, req));
+        }
+        // A header sign-in, or its refusal, never reaches the throttle: there is no secret to
+        // guess, and counting a proxy's unknown user would lock out everyone behind it.
+        match named {
+            Named::Nobody if self.open_to_anyone => Ok(Caller::Anonymous),
+            Named::Nobody => Err(refused(&self.users, req)),
+            // A page whose own name was rebound to serv's address is same-origin, so its script
+            // can send the header itself, from the trusted address. Ahead of the name, so that
+            // such a page can't find out who is declared.
+            _ if !self.hosts_listed && !host_is_literal(req.headers(), req.uri()) => {
+                Err(crate::api::error(
+                    StatusCode::FORBIDDEN,
+                    "host_not_allowed",
+                    "the sign-in header is only taken on an IP address or localhost; list this \
+                     hostname with --allowed-hosts",
+                ))
+            }
+            Named::User(name) => Ok(Caller::Proxied(name)),
+            Named::Unknown(name) => Err(self.refuse_unknown(&name)),
+            Named::Unreadable(why) => Err(header_refused(why)),
+        }
+    }
+
+    /// Reads the header, or refuses one that did not come from a trusted proxy.
+    fn named(&self, req: &Request) -> Result<Named, Response> {
+        let Some(auth_header) = &self.auth_header else {
+            return Ok(Named::Nobody);
+        };
+        Ok(match auth_header.claim(req) {
+            Claim::Absent => Named::Nobody,
+            Claim::Untrusted => return Err(self.refuse_untrusted(req)),
+            Claim::Repeated => Named::Unreadable("the sign-in header was sent more than once"),
+            Claim::NotUtf8 => Named::Unreadable("the sign-in header is not valid UTF-8"),
+            Claim::Name(name) => match self.users.find(name) {
+                Some(user) => Named::User(user),
+                None => Named::Unknown(name.to_string()),
+            },
+        })
+    }
+
+    fn refuse_untrusted(&self, req: &Request) -> Response {
+        if let Some(auth_header) = &self.auth_header
+            && !self.warned_untrusted.swap(true, Ordering::Relaxed)
+        {
+            let peer = match Peer::of(req.extensions()) {
+                Peer::Ip(ip) => ip.to_string(),
+                Peer::Unix => "a Unix socket".to_string(),
+                Peer::Unknown => "an unknown peer".to_string(),
+            };
+            tracing::warn!(
+                "refused the {} header from {peer}; add it to --trusted-proxy if it is your proxy",
+                auth_header.name()
+            );
+        }
+        header_refused("the sign-in header came from an address that is not a trusted proxy")
+    }
+
+    fn refuse_unknown(&self, name: &str) -> Response {
+        if !self.warned_unknown.swap(true, Ordering::Relaxed) {
+            // `{:?}` escapes control characters, so the value can't forge log lines.
+            tracing::warn!(
+                "the proxy named {name:?}, which is not a declared user; declare the user to let \
+                 them in"
+            );
+        }
+        header_refused("the proxy named a user that serv does not know")
     }
 }
 
-/// The gate's 401 for `req`.
-fn refused(req: &Request) -> Response {
-    let challenge = Asker::of(req).challenge || is_login_url(req);
+/// The 403 for a header that names nobody. It repeats neither the header's name nor its value,
+/// nor the peer's address.
+fn header_refused(message: &'static str) -> Response {
+    crate::api::error(StatusCode::FORBIDDEN, "auth_header_refused", message)
+}
+
+/// The gate's 401 for `req`. Without a user who has a password there is nothing a browser's
+/// login dialog could send.
+fn refused(users: &Users, req: &Request) -> Response {
+    let challenge = users.has_passwords() && (Asker::of(req).challenge || is_login_url(req));
     authz::unauthorized(challenge)
 }
 
@@ -484,7 +640,503 @@ fn is_login_url(req: &Request) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddr;
+
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::HeaderValue;
+
     use super::*;
+    use crate::access::User;
+    use crate::trusted_proxy::{TrustedProxy, UnixPeer};
+
+    /// The one trusted address of most tests, and one that is not.
+    const PROXY: From = From::Ip("10.0.0.1:5000");
+    const STRANGER: From = From::Ip("10.0.0.2:5000");
+
+    /// Where a test request comes from.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum From {
+        Ip(&'static str),
+        Socket,
+        Nowhere,
+    }
+
+    /// `alice` has the password `pw` and `bob` has none.
+    fn alice_and_bob() -> Vec<User> {
+        vec![User::parse("alice:pw").unwrap(), User::passwordless("bob")]
+    }
+
+    /// A gate over `users`, naming callers from `x-user` when `trusted` is not empty.
+    fn gate_of(users: Vec<User>, open: bool, trusted: &[&str]) -> Gate {
+        let auth_header = (!trusted.is_empty()).then(|| {
+            let trusted: Vec<TrustedProxy> = trusted.iter().map(|t| t.parse().unwrap()).collect();
+            Arc::new(AuthHeader::new("x-user", trusted).unwrap())
+        });
+        Gate::new(
+            Arc::new(Users::new(users).unwrap()),
+            open,
+            auth_header,
+            false,
+        )
+    }
+
+    fn gate(open: bool) -> Gate {
+        gate_of(alice_and_bob(), open, &["10.0.0.1"])
+    }
+
+    /// A `GET /a.txt` from `from`, with one `x-user` line per value.
+    fn request(from: From, values: &[&[u8]], authorization: Option<&str>) -> Request {
+        let mut req = Request::builder()
+            .uri("/a.txt")
+            .header(header::HOST, "127.0.0.1:8080")
+            .body(Body::empty())
+            .unwrap();
+        match from {
+            From::Ip(addr) => {
+                let addr: SocketAddr = addr.parse().unwrap();
+                req.extensions_mut().insert(ConnectInfo(addr));
+            }
+            From::Socket => {
+                req.extensions_mut().insert(UnixPeer);
+            }
+            From::Nowhere => {}
+        }
+        for value in values {
+            let value = HeaderValue::from_bytes(value).unwrap();
+            req.headers_mut()
+                .append(HeaderName::from_static("x-user"), value);
+        }
+        if let Some(value) = authorization {
+            let value = HeaderValue::from_str(value).unwrap();
+            req.headers_mut().insert(header::AUTHORIZATION, value);
+        }
+        req
+    }
+
+    fn basic(user: &str, password: &str) -> String {
+        let text = format!("{user}:{password}");
+        format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(text)
+        )
+    }
+
+    /// What the gate did with a request.
+    #[derive(Debug, Clone, PartialEq)]
+    enum Outcome {
+        Passed(Caller),
+        Refused(StatusCode, String),
+    }
+
+    fn passed_as_alice() -> Outcome {
+        Outcome::Passed(Caller::User("alice".into()))
+    }
+
+    fn proxied(name: &str) -> Outcome {
+        Outcome::Passed(Caller::Proxied(name.into()))
+    }
+
+    fn refusal(status: StatusCode, code: &str) -> Outcome {
+        Outcome::Refused(status, code.to_string())
+    }
+
+    fn header_refusal() -> Outcome {
+        refusal(StatusCode::FORBIDDEN, "auth_header_refused")
+    }
+
+    fn unauthorized() -> Outcome {
+        refusal(StatusCode::UNAUTHORIZED, "unauthorized")
+    }
+
+    fn locked_out() -> Outcome {
+        refusal(StatusCode::TOO_MANY_REQUESTS, "too_many_attempts")
+    }
+
+    async fn body(res: Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    async fn pass(gate: &Gate, mut req: Request) -> Outcome {
+        match gate.pass(&mut req).await {
+            Ok(caller) => Outcome::Passed(caller),
+            Err(res) => {
+                let status = res.status();
+                let code = body(res).await["error"].as_str().unwrap().to_string();
+                Outcome::Refused(status, code)
+            }
+        }
+    }
+
+    /// Records `n` failed sign-ins for the client `from`.
+    fn fail(gate: &Gate, from: From, n: usize) {
+        let key = Throttle::key_of(&request(from, &[], None));
+        for _ in 0..n {
+            gate.throttle.failed(&key, Instant::now());
+        }
+    }
+
+    /// The states of the header in the table.
+    #[derive(Debug, Clone, Copy)]
+    enum Sent {
+        Nothing,
+        Empty,
+        /// A declared name.
+        Declared(&'static str),
+        /// A name nobody declared, two lines, or bytes that aren't text.
+        Bad(&'static [&'static [u8]]),
+    }
+
+    impl Sent {
+        fn lines(self) -> Vec<&'static [u8]> {
+            match self {
+                Sent::Nothing => vec![],
+                Sent::Empty => vec![b""],
+                Sent::Declared(name) => vec![name.as_bytes()],
+                Sent::Bad(lines) => lines.to_vec(),
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Login {
+        Absent,
+        Valid,
+        Invalid,
+    }
+
+    /// The gate table for a server with users and the feature on.
+    fn table(trusted: bool, sent: Sent, login: Login, open: bool) -> Outcome {
+        let anonymous_or_401 = || {
+            if open {
+                Outcome::Passed(Caller::Anonymous)
+            } else {
+                unauthorized()
+            }
+        };
+        match (trusted, sent, login) {
+            (false, Sent::Empty | Sent::Declared(_) | Sent::Bad(_), _) => header_refusal(),
+            (_, _, Login::Valid) => passed_as_alice(),
+            (_, _, Login::Invalid) => unauthorized(),
+            (false, Sent::Nothing, Login::Absent) => anonymous_or_401(),
+            (true, Sent::Nothing | Sent::Empty, Login::Absent) => anonymous_or_401(),
+            (true, Sent::Declared(name), Login::Absent) => proxied(name),
+            (true, Sent::Bad(_), Login::Absent) => header_refusal(),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_gate_table_over_every_combination() {
+        let peers = [
+            (PROXY, true),
+            (STRANGER, false),
+            (From::Ip("[::ffff:10.0.0.1]:5000"), true),
+            (From::Socket, false),
+            (From::Nowhere, false),
+        ];
+        let headers = [
+            Sent::Nothing,
+            Sent::Empty,
+            Sent::Declared("bob"),
+            Sent::Declared("alice"),
+            Sent::Bad(&[b"carol"]),
+            Sent::Bad(&[b"anyone"]),
+            Sent::Bad(&[b"users"]),
+            Sent::Bad(&[b"Bob"]),
+            Sent::Bad(&[b"bob, alice"]),
+            Sent::Bad(&[b"bob", b"bob"]),
+            Sent::Bad(&[b"", b"bob"]),
+            Sent::Bad(&[b"\xff"]),
+        ];
+        let logins = [
+            (None, Login::Absent),
+            (Some(basic("alice", "pw")), Login::Valid),
+            (Some(basic("alice", "no")), Login::Invalid),
+            (Some(basic("bob", "")), Login::Invalid),
+            (Some(basic("bob", "x")), Login::Invalid),
+            (Some("Bearer token".to_string()), Login::Invalid),
+        ];
+        for open in [false, true] {
+            for (from, trusted) in peers {
+                for sent in headers {
+                    for (authorization, login) in &logins {
+                        // A gate each, so no case inherits another's failed sign-ins.
+                        let gate = gate(open);
+                        let req = request(from, &sent.lines(), authorization.as_deref());
+                        assert_eq!(
+                            pass(&gate, req).await,
+                            table(trusted, sent, *login, open),
+                            "open={open} {from:?} {sent:?} {authorization:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_header_needs_a_host_that_dns_cannot_rebind() {
+        let hosts = [
+            (Some("127.0.0.1:8080"), true),
+            (Some("192.168.1.5"), true),
+            (Some("[::1]:8080"), true),
+            (Some("LocalHost.:8080"), true),
+            (Some("files.localhost"), true),
+            (Some("evil.example:8080"), false),
+            (Some("localhost.evil.example"), false),
+            (None, false),
+        ];
+        let values: [(&[&[u8]], Outcome); 4] = [
+            (&[b"bob"], proxied("bob")),
+            (&[b"carol"], header_refusal()),
+            (&[b"bob", b"bob"], header_refusal()),
+            (&[b"\xff"], header_refusal()),
+        ];
+        let at = |host: Option<&str>, lines: &[&[u8]], authorization: Option<&str>| {
+            let mut req = request(PROXY, lines, authorization);
+            req.headers_mut().remove(header::HOST);
+            if let Some(host) = host {
+                let host = HeaderValue::from_str(host).unwrap();
+                req.headers_mut().insert(header::HOST, host);
+            }
+            req
+        };
+        for listed in [false, true] {
+            // The host layer is what holds a listed server to its names, so the gate takes any.
+            let mut gate = gate(true);
+            gate.hosts_listed = listed;
+            for (host, literal) in hosts {
+                for (lines, expected) in &values {
+                    let expected = if listed || literal {
+                        expected.clone()
+                    } else {
+                        refusal(StatusCode::FORBIDDEN, "host_not_allowed")
+                    };
+                    assert_eq!(
+                        pass(&gate, at(host, lines, None)).await,
+                        expected,
+                        "listed={listed} {host:?} {lines:?}"
+                    );
+                }
+                // Nothing claimed, or a password: the hostname plays no part.
+                for lines in [&[][..], &[&b""[..]]] {
+                    assert_eq!(
+                        pass(&gate, at(host, lines, None)).await,
+                        Outcome::Passed(Caller::Anonymous),
+                        "{host:?} {lines:?}"
+                    );
+                }
+                let req = at(host, &[b"bob"], Some(&basic("alice", "pw")));
+                assert_eq!(pass(&gate, req).await, passed_as_alice(), "{host:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_http2_authority_is_the_host() {
+        let gate = gate(false);
+        for (uri, expected) in [
+            ("http://127.0.0.1:8080/a.txt", proxied("bob")),
+            (
+                "http://evil.example/a.txt",
+                refusal(StatusCode::FORBIDDEN, "host_not_allowed"),
+            ),
+        ] {
+            let mut req = request(PROXY, &[b"bob"], None);
+            req.headers_mut().remove(header::HOST);
+            *req.uri_mut() = Uri::from_static(uri);
+            assert_eq!(pass(&gate, req).await, expected, "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lockout_stops_credentials_and_not_header_sign_ins() {
+        for open in [false, true] {
+            let gate = gate(open);
+            fail(&gate, PROXY, 10);
+            fail(&gate, STRANGER, 10);
+            let valid = basic("alice", "pw");
+            let invalid = basic("alice", "no");
+            for from in [PROXY, STRANGER] {
+                for authorization in [&valid, &invalid] {
+                    let req = request(from, &[], Some(authorization));
+                    assert_eq!(pass(&gate, req).await, locked_out(), "{from:?}");
+                }
+            }
+            // A trusted header changes nothing about a request with credentials.
+            for value in [&b"bob"[..], b"carol", b""] {
+                let req = request(PROXY, &[value], Some(&valid));
+                assert_eq!(pass(&gate, req).await, locked_out(), "{value:?}");
+            }
+            let req = request(PROXY, &[b"bob"], None);
+            assert_eq!(pass(&gate, req).await, proxied("bob"));
+            let req = request(STRANGER, &[b"bob"], Some(&valid));
+            assert_eq!(pass(&gate, req).await, header_refusal());
+        }
+    }
+
+    #[tokio::test]
+    async fn header_traffic_never_reaches_the_throttle() {
+        let gate = gate(true);
+        let invalid = basic("alice", "no");
+        for _ in 0..20 {
+            for (from, lines, expected) in [
+                (PROXY, &[&b"bob"[..]][..], proxied("bob")),
+                (PROXY, &[b"carol"], header_refusal()),
+                (PROXY, &[b"bob", b"bob"], header_refusal()),
+                (PROXY, &[b"\xff"], header_refusal()),
+                (STRANGER, &[b"bob"], header_refusal()),
+            ] {
+                let req = request(from, lines, None);
+                assert_eq!(pass(&gate, req).await, expected, "{from:?} {lines:?}");
+            }
+            // An untrusted header with a wrong password is refused before it is counted.
+            let req = request(STRANGER, &[b"bob"], Some(&invalid));
+            assert_eq!(pass(&gate, req).await, header_refusal());
+        }
+        assert!(gate.throttle.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_header_sign_in_does_not_clear_the_failure_count() {
+        let gate = gate(false);
+        fail(&gate, PROXY, 9);
+        let req = request(PROXY, &[b"bob"], None);
+        assert_eq!(pass(&gate, req).await, proxied("bob"));
+        let invalid = basic("alice", "no");
+        let req = request(PROXY, &[b"bob"], Some(&invalid));
+        assert_eq!(pass(&gate, req).await, unauthorized());
+        let req = request(PROXY, &[], Some(&invalid));
+        assert_eq!(pass(&gate, req).await, locked_out());
+    }
+
+    #[tokio::test]
+    async fn health_is_anonymous_whatever_it_carries() {
+        let gate = gate(false);
+        fail(&gate, STRANGER, 10);
+        let invalid = basic("alice", "no");
+        for from in [PROXY, STRANGER, From::Nowhere] {
+            for (lines, authorization) in [
+                (&[&b"bob"[..]][..], None),
+                (&[b"carol", b"bob"], None),
+                (&[], Some(invalid.as_str())),
+                (&[b"bob"], Some(invalid.as_str())),
+            ] {
+                let mut req = request(from, lines, authorization);
+                *req.uri_mut() = Uri::from_static("/__serv/health");
+                assert_eq!(
+                    pass(&gate, req).await,
+                    Outcome::Passed(Caller::Anonymous),
+                    "{from:?} {lines:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn without_users_every_caller_is_anonymous() {
+        // `validate` refuses the header with no user, so the table's row 2 has it off.
+        let gate = gate_of(Vec::new(), true, &[]);
+        let invalid = basic("alice", "no");
+        let req = request(STRANGER, &[b"bob"], Some(&invalid));
+        assert_eq!(pass(&gate, req).await, Outcome::Passed(Caller::Anonymous));
+    }
+
+    #[tokio::test]
+    async fn with_the_feature_off_the_header_is_an_ordinary_header() {
+        for open in [false, true] {
+            let gate = gate_of(alice_and_bob(), open, &[]);
+            let anonymous_or_401 = if open {
+                Outcome::Passed(Caller::Anonymous)
+            } else {
+                unauthorized()
+            };
+            for from in [PROXY, STRANGER, From::Socket, From::Nowhere] {
+                for lines in [&[&b"bob"[..]][..], &[b"carol"], &[b"bob", b"alice"]] {
+                    let req = request(from, lines, None);
+                    assert_eq!(pass(&gate, req).await, anonymous_or_401, "{from:?}");
+                    let req = request(from, lines, Some(&basic("alice", "pw")));
+                    assert_eq!(pass(&gate, req).await, passed_as_alice(), "{from:?}");
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_socket_peer_is_believed_only_with_unix_in_the_list() {
+        let gate = gate_of(alice_and_bob(), false, &["unix"]);
+        let req = request(From::Socket, &[b"bob"], None);
+        assert_eq!(pass(&gate, req).await, proxied("bob"));
+        for from in [PROXY, From::Nowhere] {
+            let req = request(from, &[b"bob"], None);
+            assert_eq!(pass(&gate, req).await, header_refusal(), "{from:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unknown_peer_is_never_believed() {
+        let gate = gate_of(alice_and_bob(), true, &["unix", "10.0.0.0/8"]);
+        let req = request(From::Nowhere, &[b"bob"], None);
+        assert_eq!(pass(&gate, req).await, header_refusal());
+    }
+
+    #[tokio::test]
+    async fn each_refusal_says_why_without_echoing_the_request() {
+        let gate = gate(true);
+        for (from, lines, message) in [
+            (
+                STRANGER,
+                &[&b"carol"[..]][..],
+                "the sign-in header came from an address that is not a trusted proxy",
+            ),
+            (
+                PROXY,
+                &[b"carol", b"carol"],
+                "the sign-in header was sent more than once",
+            ),
+            (PROXY, &[b"\xff"], "the sign-in header is not valid UTF-8"),
+            (
+                PROXY,
+                &[b"carol"],
+                "the proxy named a user that serv does not know",
+            ),
+        ] {
+            let mut req = request(from, lines, None);
+            let res = gate.pass(&mut req).await.unwrap_err();
+            assert!(!res.headers().contains_key(header::WWW_AUTHENTICATE));
+            let expected = serde_json::json!({
+                "error": "auth_header_refused",
+                "message": message,
+            });
+            assert_eq!(body(res).await, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_challenge_needs_a_user_with_a_password() {
+        let header_only = || vec![User::passwordless("bob")];
+        for (users, expected) in [(header_only(), false), (alice_and_bob(), true)] {
+            let gate = gate_of(users, false, &["10.0.0.1"]);
+            for uri in ["/a.txt", "/__serv?login"] {
+                for authorization in [None, Some(basic("bob", ""))] {
+                    let mut req = request(PROXY, &[], authorization.as_deref());
+                    *req.uri_mut() = uri.parse().unwrap();
+                    let res = gate.pass(&mut req).await.unwrap_err();
+                    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+                    assert_eq!(
+                        res.headers().contains_key(header::WWW_AUTHENTICATE),
+                        expected,
+                        "{uri} {authorization:?}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn cors_steps_aside_for_a_raw_put_and_its_preflight() {

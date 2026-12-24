@@ -168,6 +168,8 @@ fn every_key_works_under_its_kebab_case_name() {
         ("password", "\"pw\""),
         ("auth", "[\"bob:pw\", \"carol:pw\"]"),
         ("auth_file", "\"users.txt\""),
+        ("auth_header", "\"X-Forwarded-User\""),
+        ("trusted_proxy", "[\"127.0.0.1\", \"10.0.0.0/8\"]"),
         ("tls", "true"),
         ("cert", "\"c.pem\""),
         ("key", "\"k.pem\""),
@@ -242,6 +244,8 @@ fn every_key_works_under_its_kebab_case_name() {
         c.auth_file.as_ref().map(|f| f.path.clone()),
         Some(d.join("users.txt"))
     );
+    assert_eq!(c.auth_header.as_deref(), Some("X-Forwarded-User"));
+    assert_eq!(trusted(&c), ["127.0.0.1", "10.0.0.0/8"]);
     assert!(c.tls);
     assert_eq!(c.cert, d.join("c.pem"));
     assert_eq!(c.key, d.join("k.pem"));
@@ -854,15 +858,10 @@ fn an_unknown_key_in_a_user_entry_fails() {
 }
 
 #[test]
-fn a_user_entry_needs_a_name_and_a_password() {
-    for text in [
-        "[[user]]\nname = \"alice\"\n",
-        "[[user]]\npassword = \"p\"\n",
-    ] {
-        let (_dir, res) = with_config(text, &[], &[]);
-        let msg = res.unwrap_err().to_string();
-        assert!(msg.contains("missing field"), "{msg}");
-    }
+fn a_user_entry_needs_a_name() {
+    let (_dir, res) = with_config("[[user]]\npassword = \"p\"\n", &[], &[]);
+    let msg = res.unwrap_err().to_string();
+    assert!(msg.contains("missing field `name`"), "{msg}");
 }
 
 #[test]
@@ -876,6 +875,7 @@ fn a_top_level_key_after_a_user_header_fails() {
 fn a_user_password_of_the_wrong_type_does_not_echo_it() {
     let (_dir, res) = with_config("[[user]]\nname = \"alice\"\npassword = 12345\n", &[], &[]);
     let msg = res.unwrap_err().to_string();
+    assert!(msg.contains("expected a string"), "{msg}");
     assert!(!msg.contains("12345"), "{msg}");
 }
 
@@ -1630,5 +1630,113 @@ mod access_rules {
         );
         let m = check(text);
         assert!(m.contains("grants a write operation"), "{m}");
+    }
+}
+
+fn trusted(c: &Config) -> Vec<String> {
+    c.trusted_proxy.iter().map(ToString::to_string).collect()
+}
+
+const HEADER_KEYS: &str = "auth-header = \"X-Forwarded-User\"\ntrusted-proxy = \"127.0.0.1\"\n";
+
+#[test]
+fn trusted_proxy_takes_a_string_or_a_list() {
+    let c = load_ok("trusted-proxy = \"127.0.0.1\"\n", &[], &[]);
+    assert_eq!(trusted(&c), ["127.0.0.1"]);
+    let c = load_ok("trusted-proxy = [\"::1\", \"10.0.0.0/8\"]\n", &[], &[]);
+    assert_eq!(trusted(&c), ["::1", "10.0.0.0/8"]);
+    #[cfg(unix)]
+    {
+        let c = load_ok("trusted-proxy = [\"127.0.0.1\", \"unix\"]\n", &[], &[]);
+        assert_eq!(trusted(&c), ["127.0.0.1", "unix"]);
+    }
+}
+
+#[test]
+fn a_bad_auth_header_or_trusted_proxy_value_is_an_error_with_the_file_location() {
+    for (line, reason) in [
+        ("trusted-proxy = []", "at least one entry"),
+        ("trusted-proxy = 1", "a proxy address or a list of them"),
+        ("trusted-proxy = [1]", "a proxy address"),
+        ("trusted-proxy = \"traefik\"", "hostnames are not looked up"),
+        (
+            "trusted-proxy = [\"127.0.0.1\", \"10.0.0.5/8\"]",
+            "write 10.0.0.0/8",
+        ),
+        ("auth-header = 1", "expected a string"),
+    ] {
+        let (_d, res) = with_config(&format!("port = 1\n{line}\n"), &[], &[]);
+        let e = res.expect_err(line);
+        assert_eq!(e.kind(), ErrorKind::InvalidValue, "{line}");
+        let msg = e.to_string();
+        assert!(
+            msg.contains("serv.toml:2:") && msg.contains(reason),
+            "{line}: {msg}"
+        );
+    }
+}
+
+#[test]
+fn a_flag_and_a_variable_each_beat_the_files_auth_header_keys() {
+    let env = [
+        ("SERV_AUTH_HEADER", "Remote-User"),
+        ("SERV_TRUSTED_PROXY", "10.0.0.1"),
+    ];
+    let c = load_ok(HEADER_KEYS, &[], &[]);
+    assert_eq!(c.auth_header.as_deref(), Some("X-Forwarded-User"));
+    assert_eq!(trusted(&c), ["127.0.0.1"]);
+
+    let c = load_ok(HEADER_KEYS, &[], &env);
+    assert_eq!(c.auth_header.as_deref(), Some("Remote-User"));
+    assert_eq!(trusted(&c), ["10.0.0.1"]);
+
+    let args = ["--auth-header", "X-Remote-User", "--trusted-proxy", "::1"];
+    let c = load_ok(HEADER_KEYS, &args, &env);
+    assert_eq!(c.auth_header.as_deref(), Some("X-Remote-User"));
+    assert_eq!(trusted(&c), ["::1"]);
+}
+
+#[test]
+fn a_file_user_may_have_no_password_when_the_header_is_on() {
+    let user = "[[user]]\nname = \"bob\"\n";
+    let c = load_ok(&format!("{HEADER_KEYS}{user}"), &[], &[]);
+    assert_eq!(c.file_users[0].password, None);
+    assert!(c.has_auth() && !c.has_passwords());
+    assert_eq!(names(&c), ["bob"]);
+
+    // An empty password is a password, not the lack of one.
+    let c = load_ok(&format!("{HEADER_KEYS}{user}password = \"\"\n"), &[], &[]);
+    assert!(c.has_passwords());
+
+    let c = load_ok(user, &[], &[]);
+    let msg = c.users().expect_err("no auth-header").to_string();
+    assert!(msg.contains("[[user]] entry 1 in serv.toml"), "{msg}");
+    assert!(msg.contains("needs `auth-header`"), "{msg}");
+}
+
+#[test]
+fn a_user_entry_without_a_password_still_refuses_an_unknown_key() {
+    let text = format!("{HEADER_KEYS}[[user]]\nname = \"bob\"\nrole = \"admin\"\n");
+    let (_d, res) = with_config(&text, &[], &[]);
+    let msg = res.unwrap_err().to_string();
+    assert!(msg.contains("unknown field `role`"), "{msg}");
+}
+
+#[test]
+fn an_auth_header_error_from_the_file_names_the_key_and_the_file() {
+    for (text, key) in [
+        ("auth-header = \"X-Forwarded-User\"\n", "`auth-header`"),
+        ("trusted-proxy = \"127.0.0.1\"\n", "`trusted-proxy`"),
+        (
+            "auth-header = \"Cookie\"\ntrusted-proxy = \"127.0.0.1\"\n",
+            "`auth-header`",
+        ),
+    ] {
+        let (_d, res) = with_config(text, &[], &[]);
+        let msg = res.unwrap().validate().expect_err(text).to_string();
+        assert!(
+            msg.contains(&format!("{key} in serv.toml")),
+            "{text}: {msg}"
+        );
     }
 }

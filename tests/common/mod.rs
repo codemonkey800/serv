@@ -1,7 +1,9 @@
 //! Integration-test harness: a real server on 127.0.0.1:0 over a fresh temp root.
 #![allow(dead_code)]
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use serv::config::Config;
 
@@ -18,6 +20,25 @@ pub fn assert_refused(
     if let Ok(r) = sent {
         assert_eq!(r.status(), want, "{what}");
     }
+}
+
+/// Every file and folder under `dir`, `dir` included, with a file's bytes and the time of the
+/// last change. Equal before and after a request shows that it created and changed nothing.
+pub fn snapshot(dir: &Path) -> BTreeMap<PathBuf, (Option<Vec<u8>>, SystemTime)> {
+    let mut out = BTreeMap::new();
+    let mut paths = vec![dir.to_path_buf()];
+    while let Some(path) = paths.pop() {
+        let meta = std::fs::symlink_metadata(&path).expect("stat");
+        let bytes = if meta.is_dir() {
+            let entries = std::fs::read_dir(&path).expect("read folder");
+            paths.extend(entries.map(|e| e.expect("entry").path()));
+            None
+        } else {
+            Some(std::fs::read(&path).expect("read file"))
+        };
+        out.insert(path, (bytes, meta.modified().expect("mtime")));
+    }
+    out
 }
 
 pub struct TestServer {

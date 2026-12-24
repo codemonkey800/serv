@@ -27,7 +27,8 @@ pub struct Info {
     pub auth: bool,
     /// The caller's name, `null` when nobody is signed in.
     pub user: Option<String>,
-    /// Where to sign in (`<prefix>/__serv?login`) for an anonymous caller when a user is defined.
+    /// Where to sign in (`<prefix>/__serv?login`) for an anonymous caller when a user with a
+    /// password is defined.
     pub sign_in: Option<String>,
     pub tls: bool,
     pub live_reload: bool,
@@ -75,7 +76,7 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
         writable: s.access.ops_anywhere(&caller).any_write(),
         auth: c.has_auth(),
         user: caller.name().map(str::to_owned),
-        sign_in: (c.has_auth() && caller.name().is_none())
+        sign_in: (s.users.has_passwords() && caller.name().is_none())
             .then(|| c.path_prefix.join("/__serv?login")),
         tls: c.tls,
         live_reload: c.live_reload,

@@ -370,10 +370,10 @@ async fn a_custom_header_never_replaces_one_serv_sets() {
     let res = s.get("/__serv/api/list?path=/").await;
     assert_eq!(values(&res, "x-content-type-options"), ["nosniff"]);
 
-    // A 301 comes from the router with no `Cache-Control`, so the custom one lands.
+    // The slash redirect says `no-cache` itself, so no custom value lets a cache keep it.
     let res = s.get("/sub").await;
     assert_eq!(res.status(), 301);
-    assert_eq!(values(&res, "cache-control"), ["max-age=1"]);
+    assert_eq!(values(&res, "cache-control"), ["no-cache"]);
 }
 
 #[tokio::test]

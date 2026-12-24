@@ -60,16 +60,16 @@ pub enum Depth {
 }
 
 /// Whether this caller gets the write verbs at all (D1): some rule grants a write operation,
-/// the caller is signed in (D2: anonymous never writes over DAV) and holds a write operation in
-/// some rule. When this is false, a write verb is the 405 of a read-only mount.
+/// the caller is signed in by password (D2: anonymous and header identities never write over
+/// DAV) and holds a write operation in some rule. When this is false, a write verb is the 405 of
+/// a read-only mount.
 pub fn is_open(s: &AppState, caller: &Caller) -> bool {
-    s.access.any_write()
-        && *caller != Caller::Anonymous
-        && s.access.ops_anywhere(caller).any_write()
+    s.access.any_write() && caller.by_password() && s.access.ops_anywhere(caller).any_write()
 }
 
-/// The guards for a verb that needs `op`: [`api_fs::guard`] on the raw door (signed in, `op`
-/// held somewhere, same-origin `Origin`, `Sec-Fetch-Site`, no `X-Serv-Write` needed).
+/// The guards for a verb that needs `op`: [`api_fs::guard`] on the raw door (signed in by
+/// password, `op` held somewhere, same-origin `Origin`, `Sec-Fetch-Site`, no `X-Serv-Write`
+/// needed).
 pub fn guard(
     s: &AppState,
     asker: &Asker,
@@ -613,6 +613,58 @@ mod tests {
         assert!(guard(&s, &asker(alice()), Op::Upload, &h, &uri).is_err());
         let h = headers(&[("host", "127.0.0.1:1"), ("sec-fetch-site", "same-origin")]);
         assert!(guard(&s, &asker(alice()), Op::Upload, &h, &uri).is_ok());
+    }
+
+    /// A name from the proxy header holds what the same name holds by password, and still gets
+    /// the mount read-only.
+    #[tokio::test]
+    async fn a_header_identity_never_writes_over_dav() {
+        use axum::extract::{Request, State};
+
+        let (mut s, tmp) = state(vec![Grants::users(Ops::ALL)]);
+        std::sync::Arc::make_mut(&mut s.config).webdav = true;
+        std::fs::write(tmp.path().join("old.txt"), "old").unwrap();
+        let proxied = Caller::Proxied("alice".into());
+        assert!(is_open(&s, &alice()));
+        assert!(!is_open(&s, &proxied));
+
+        // The guards refuse on their own too, whatever the dispatcher decided.
+        let uri: Uri = "/dav/x".parse().unwrap();
+        let h = headers(&[("host", "127.0.0.1:1")]);
+        let r = guard_any(&s, &asker(proxied.clone()), &h, &uri).unwrap_err();
+        assert_eq!(r.status(), 401);
+        let r = guard(&s, &asker(proxied.clone()), Op::Upload, &h, &uri).unwrap_err();
+        assert_eq!(r.status(), 401);
+
+        for method in [
+            "PUT",
+            "MKCOL",
+            "DELETE",
+            "MOVE",
+            "COPY",
+            "LOCK",
+            "UNLOCK",
+            "PROPPATCH",
+        ] {
+            let mut req = Request::builder()
+                .method(method)
+                .uri("/dav/old.txt")
+                .header(header::HOST, "127.0.0.1:1")
+                .header("destination", "/dav/new.txt")
+                .body(Body::from("new"))
+                .unwrap();
+            req.extensions_mut().insert(proxied.clone());
+            let res = crate::dav::handle(State(s.clone()), req).await;
+            assert_eq!(res.status(), 405, "{method}");
+            assert_eq!(
+                res.headers()[header::ALLOW],
+                "OPTIONS, GET, HEAD, PROPFIND",
+                "{method}"
+            );
+        }
+        let old = std::fs::read_to_string(tmp.path().join("old.txt")).unwrap();
+        assert_eq!(old, "old");
+        assert!(!tmp.path().join("new.txt").exists());
     }
 
     #[test]

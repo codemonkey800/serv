@@ -98,8 +98,8 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `--no-compress`                   | Turn off on-the-fly brotli and gzip compression | `SERV_NO_COMPRESS` |
 | `-e`, `--ext <EXT>`               | Extension tried for extension-less paths. Default `html` | `SERV_EXT` |
 | `-s`, `--silent`                  | No banner and no request log on the terminal. A `--log-file` is still written | `SERV_SILENT` |
-| `--cors[=HEADERS]`                | Enable CORS, optionally with extra allowed headers | `SERV_CORS` |
-| `--allowed-hosts <HOST>[,<HOST>...]` | Protect against DNS rebinding by allowing only literal IPs, localhost names, and [listed hostnames](#allowed-hosts). Writes that aren't signed in also work on the listed hostnames | `SERV_ALLOWED_HOSTS` |
+| `--cors[=HEADERS]`                | Enable CORS, optionally with extra allowed headers. [Never for a name from `--auth-header`](auth.md#other-websites) | `SERV_CORS` |
+| `--allowed-hosts <HOST>[,<HOST>...]` | Protect against DNS rebinding by allowing only literal IPs, localhost names, and [listed hostnames](#allowed-hosts). Writes that aren't signed in, and names from `--auth-header`, also work on the listed hostnames | `SERV_ALLOWED_HOSTS` |
 | `--header <NAME: VALUE>`          | Add a [header](#custom-headers) to every response, like `--header 'X-Frame-Options: DENY'`. Repeat it for more. It never replaces a header serv sets | `SERV_HEADER` |
 | `-o[=PATH]`                       | Open the browser after starting | `SERV_OPEN` |
 | `-c <SECS>`                       | Cache-Control max-age. `-1` sends `no-store`. Unset sends `no-cache` with an ETag | `SERV_CACHE` |
@@ -109,8 +109,10 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `--log-file <FILE>`               | Write the request log to this file instead of the terminal. Append only, no colour, no rotation. See [logging](logging.md) | `SERV_LOG_FILE` |
 | `-P`, `--proxy <URL>`             | Proxy requests that resolve to nothing | `SERV_PROXY` |
 | `--spa[=FILE]`                    | Serve this root file, default `index.html`, for unknown extension-less HTML requests | `SERV_SPA` |
-| `--auth <USER:PASS>`              | Add a basic auth user. `PASS` can be an Argon2id, `sha256:` or `sha512:` hash. Repeat it for more users. See [logins](auth.md) | `SERV_AUTH` |
-| `--auth-file <FILE>`              | Add basic auth users from a file, one `USER:PASS` per line | `SERV_AUTH_FILE` |
+| `--auth <USER[:PASS]>`            | Add a basic auth user. `PASS` can be an Argon2id, `sha256:` or `sha512:` hash. `USER` alone is a user without a password, for `--auth-header`. Repeat it for more users. See [logins](auth.md) | `SERV_AUTH` |
+| `--auth-file <FILE>`              | Add basic auth users from a file, one `USER[:PASS]` per line | `SERV_AUTH_FILE` |
+| `--auth-header <NAME>`            | [Take the user's name from this header](auth.md#sign-in-through-a-reverse-proxy), set by a reverse proxy that signs people in. Needs `--trusted-proxy`, and `--allowed-hosts` for a public hostname | `SERV_AUTH_HEADER` |
+| `--trusted-proxy <ADDR>`          | Where `--auth-header` is believed from: an IP address, a range like `10.0.0.0/8`, or `unix`. Repeat it, or separate entries with commas | `SERV_TRUSTED_PROXY` |
 | `--username <USER>`               | Basic auth user | `SERV_USERNAME` |
 | `--password <PASS>`               | Basic auth password, or its Argon2id, `sha256:` or `sha512:` hash | `SERV_PASSWORD` |
 | `--hash-password[=SCHEME]`        | Print the hash of a password, and exit. Asked for without echo on a terminal, else read from stdin (not hidden, one line). `SCHEME` is `argon2id` (default), `sha256` or `sha512` |  |
@@ -171,9 +173,9 @@ SERV_PORT=3000 SERV_WRITE=1 SERV_USERNAME=me SERV_PASSWORD=secret SERV_PATH=~/sh
 | Switch | A boolean. `true` turns it on, `false` is the same as unset | `SERV_WRITE=1` |
 | `-d` and `-i` | A boolean | `SERV_SHOW_DIR=false` |
 | Optional value | A boolean, or the value. `true` is the bare flag | `SERV_SPA=true`, `SERV_SPA=app.html`, `SERV_ALLOW_UPLOAD=inbox` |
-| `--auth` | One `USER:PASS` per line | `SERV_AUTH=$'alice:pw1\nbob:pw2'` |
+| `--auth` | One `USER:PASS`, or bare `USER`, per line | `SERV_AUTH=$'alice:pw1\nbob:pw2'` |
 | `--header` | One `Name: value` per line | `SERV_HEADER=$'X-Frame-Options: DENY\nReferrer-Policy: no-referrer'` |
-| `--address`, `--hide` | Comma-separated | `SERV_ADDRESS=127.0.0.1,::1`, `SERV_HIDE='*.log,node_modules'` |
+| `--address`, `--hide`, `--trusted-proxy` | Comma-separated | `SERV_ADDRESS=127.0.0.1,::1`, `SERV_HIDE='*.log,node_modules'` |
 
 - **Booleans.** `true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off`, `y`, `n`, `t` and `f`, in any case. Anything else stops serv with an error. For an `--allow-*` switch, a value like `yes` or `1` is the boolean, so a folder with such a name is written `./yes`; serv stops at startup if the folder exists and the plain word was used.
 - **Optional values and `=`.** The boolean rule holds on the command line too, so `--spa=true` is the same as a bare `--spa`.
@@ -210,7 +212,7 @@ The key is the flag's name without the dashes in front, so `--no-dotfiles` is `n
 | Optional value (`cors`, `open`, `spa`, `robots`, `allow-upload`, `allow-mkdir`, `allow-rename`, `allow-delete`, `allow-edit`, `anonymous`) | A boolean, or a string. `true` is the bare flag | `spa = "app.html"`, `allow-upload = "inbox"` |
 | `max-upload` | An integer (bytes), or a string | `max-upload = "500M"` |
 | Everything else | A string | `path-prefix = "/files"` |
-| `address`, `hide` | A string, or a list of strings | `address = ["127.0.0.1", "::1"]`, `hide = ["*.log", "node_modules"]` |
+| `address`, `hide`, `trusted-proxy` | A string, or a list of strings | `address = ["127.0.0.1", "::1"]`, `hide = ["*.log", "node_modules"]` |
 | `auth` | A list of strings | `auth = ["alice:pw1"]` |
 | `allowed-hosts` | A list of hostnames | `allowed-hosts = ["files.example", "*.files.example"]` |
 | `header` | A list of strings | `header = ["X-Frame-Options: DENY"]` |
@@ -221,9 +223,10 @@ The key is the flag's name without the dashes in front, so `--no-dotfiles` is `n
 - **`upload-mode` is a string.** Write `upload-mode = "644"`. A bare number is refused, because TOML reads it as decimal.
 - **`upload-expiry` is a string.** Write `upload-expiry = "12h"`. A bare number is refused.
 - **`trash-expiry` is a string.** Write `trash-expiry = "30d"`. A bare number is refused.
+- **Users without a password.** With `auth-header`, a `[[user]]` may leave `password` out. See [Sign in through a reverse proxy](auth.md#sign-in-through-a-reverse-proxy).
 - **Put top-level keys before the first `[[user]]` or `[[access]]`.** TOML reads a key after either header as part of that table, so serv refuses it.
 - **Passwords can be hashes.** A `password` or `auth` value can be an Argon2id, `sha256:` or `sha512:` [hash](auth.md#hashed-passwords), as `bob` is above.
-- **Keep passwords out of the served folder.** Hashed or not, treat a file with passwords as a secret: keep it out of version control and out of the served folder. serv refuses to start when a file with `[[user]]`, `auth` or `password` is inside the folder it serves, even if a flag overrides those keys. Move the file out, give the passwords with `SERV_AUTH`, or move them to an `auth-file` outside the folder. A file without passwords can sit in the folder, but it is served like any other file, so `/serv.toml` is downloadable.
+- **Keep passwords out of the served folder.** Hashed or not, treat a file with passwords as a secret: keep it out of version control and out of the served folder. serv refuses to start when a file with `[[user]]`, `auth` or `password` is inside the folder it serves, even if a flag overrides those keys, and even if no user in it has a password. Move the file out, give the passwords with `SERV_AUTH`, or move them to an `auth-file` outside the folder. A file with none of those can sit in the folder, but it is served like any other file, so `/serv.toml` is downloadable.
 - **Access rules** go in `[[access]]` tables: a `path` and an `allow` table of grants, such as `allow = { anyone = "read", alice = "all" }`. `path` is relative to the served folder, like the `DIR` in `--allow-upload=DIR`. They only work in a config file, and the flags `--allow-*=DIR` and `--anonymous=DIR` can't be combined with them. See [Rules in the config file](auth.md#rules-in-the-config-file).
 
 ## Precedence
@@ -327,7 +330,9 @@ works on the listed hostnames, because serv has already refused every other name
 serv -a 127.0.0.1 --allow-upload --allowed-hosts files.example.com
 ```
 
-Older releases refused these writes. If you already use the flag, see [Upgrading](auth.md#upgrading).
+**Names from a proxy.** A request signed in by [`--auth-header`](auth.md#sign-in-through-a-reverse-proxy) follows the same host rule, reads included, because a DNS-rebound page can send the header itself. Under any other hostname it is a 403 `host_not_allowed`, so list your public hostname with the flag ([why](auth.md#the-hostname)).
+
+Older releases refused writes that aren't signed in at listed hostnames. If you already use the flag, see [Upgrading](auth.md#upgrading).
 
 - **A wildcard trusts every subdomain.** `*.example.com` lets these writes through on any subdomain of
   `example.com`. List exact names unless you control every subdomain and its DNS.
@@ -349,7 +354,7 @@ serv --header 'X-Frame-Options: DENY' --header 'Referrer-Policy: no-referrer'
 
 The headers go on every response serv sends: files, the file browser and its assets, the JSON API, WebDAV, and also errors (401, 403, 404, 405), redirects, `304 Not Modified` and responses from a `-P` upstream.
 
-- **A custom header never replaces one the response already has.** The check is per response and per name: if the response already carries a header of that name (in any case), serv adds none of your values for that name. So serv's own security headers, its CORS headers and its `Cache-Control` can't be weakened by accident. Two cases come up often:
+- **A custom header never replaces one the response already has.** The check is per response and per name: if the response already carries a header of that name (in any case), serv adds none of your values for that name. So serv's own security headers, its CORS headers and its `Cache-Control` can't be weakened by accident. A response to a name from a proxy's header has [no CORS headers of serv's](auth.md#other-websites), so a custom one does land there. Two cases come up often:
   - A custom `Content-Security-Policy` covers your files, but the file browser's own pages keep serv's policy.
   - Set `Cache-Control` with `-c`. A custom one only lands on responses where serv sends none. The JSON API (and its errors) always sends `Cache-Control: no-store`, so a custom one never makes a folder listing stale.
 - **The same name twice sends both values**, as separate header lines in the order given, on every response where serv doesn't set that name. Use it for two `Content-Security-Policy` policies or two `Link` headers.

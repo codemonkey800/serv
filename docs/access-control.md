@@ -1,6 +1,6 @@
 # Design: access control
 
-Status: built, with a few parts still proposed. [#11](https://github.com/codemonkey800/serv/issues/11) and [#33](https://github.com/codemonkey800/serv/issues/33) are done: `--auth`, `Caller`, the all-users check, the name in the request log, and the config file with its `[[user]]` list. [#12](https://github.com/codemonkey800/serv/issues/12) is done: `sha256:` and `sha512:` hashed passwords, compared as fixed-length digests, and `--hash-password`. [#108](https://github.com/codemonkey800/serv/pull/108) added salted Argon2id hashes, now what `--hash-password` prints, and failed sign-in throttling. [#14](https://github.com/codemonkey800/serv/issues/14) is done: `Op`, the `--allow-*` switches (four then, five since #24), a check per operation on each write route, and `can` in the listing and `info`. [#15](https://github.com/codemonkey800/serv/issues/15) is done: the `=DIR` form of the four switches, rule lookup (the closest rule wins), both path checks for writes, and pinned folders. [#17](https://github.com/codemonkey800/serv/issues/17) is done: `fs/move`, with permissions based on whether the move crosses access rules. [#16](https://github.com/codemonkey800/serv/issues/16) is done: `--anonymous[=DIR]`, the `[[access]]` rules in the config file with their startup checks, the gate that lets anonymous requests through when a rule grants `anyone` something, one `read` check on every route (against the path as asked and the real location, answering 401 or 403), every read filter, the sign-in URL `/__serv?login` with its UI, and `Content-Security-Policy: sandbox` where a limited caller can upload. [#13](https://github.com/codemonkey800/serv/issues/13) is done: `--auth-file`, a file of `USER:PASS` lines (blank lines and `#` comments skipped, nothing trimmed) that adds to the other user sources, with startup checks for an unreadable file, a bad line, no users and a file inside the served folder, and a warning on Unix when group or others can access it. [#22](https://github.com/codemonkey800/serv/issues/22) is done: `curl -T`, a `PUT` on a file's own path that goes through the same upload code as `fs/upload`, for a signed-in caller only, with `If-Match`, `If-None-Match` and `If-Unmodified-Since` on both upload routes. [#24](https://github.com/codemonkey800/serv/issues/24) is done: `edit`, a sixth operation with `--allow-edit[=DIR]`, and `fs/edit`, which saves a text file of at most 1 MiB with that operation alone. [#23](https://github.com/codemonkey800/serv/issues/23) is done: resumable uploads with `PATCH`, on `fs/upload` and on a file's own path, under the same `upload` checks and with no new permission. [#103](https://github.com/codemonkey800/serv/issues/103) is done: read-write WebDAV under `/dav/` (`PUT`, `MKCOL`, `DELETE`, `MOVE`, `COPY`, `LOCK`, `UNLOCK`, `PROPPATCH`) for signed-in callers, through the same write code and checks, with no new permission. [#128](https://github.com/codemonkey800/serv/issues/128) is done: writes that aren't signed in also work on the hostnames listed in `--allowed-hosts`. [#131](https://github.com/codemonkey800/serv/issues/131) is done: `--trash` moves deleted entries to `.serv-trash`, under the same `delete` checks and with no new permission. Still proposed: a browser upload page for folders without `read` ([open question 11](#open-questions)). This is the design asked for in [#4](https://github.com/codemonkey800/serv/issues/4). The access-control issues ([#11](https://github.com/codemonkey800/serv/issues/11) to [#16](https://github.com/codemonkey800/serv/issues/16)) implement it.
+Status: built, with a few parts still proposed. [#11](https://github.com/codemonkey800/serv/issues/11) and [#33](https://github.com/codemonkey800/serv/issues/33) are done: `--auth`, `Caller`, the all-users check, the name in the request log, and the config file with its `[[user]]` list. [#12](https://github.com/codemonkey800/serv/issues/12) is done: `sha256:` and `sha512:` hashed passwords, compared as fixed-length digests, and `--hash-password`. [#108](https://github.com/codemonkey800/serv/pull/108) added salted Argon2id hashes, now what `--hash-password` prints, and failed sign-in throttling. [#14](https://github.com/codemonkey800/serv/issues/14) is done: `Op`, the `--allow-*` switches (four then, five since #24), a check per operation on each write route, and `can` in the listing and `info`. [#15](https://github.com/codemonkey800/serv/issues/15) is done: the `=DIR` form of the four switches, rule lookup (the closest rule wins), both path checks for writes, and pinned folders. [#17](https://github.com/codemonkey800/serv/issues/17) is done: `fs/move`, with permissions based on whether the move crosses access rules. [#16](https://github.com/codemonkey800/serv/issues/16) is done: `--anonymous[=DIR]`, the `[[access]]` rules in the config file with their startup checks, the gate that lets anonymous requests through when a rule grants `anyone` something, one `read` check on every route (against the path as asked and the real location, answering 401 or 403), every read filter, the sign-in URL `/__serv?login` with its UI, and `Content-Security-Policy: sandbox` where a limited caller can upload. [#13](https://github.com/codemonkey800/serv/issues/13) is done: `--auth-file`, a file of `USER:PASS` lines (blank lines and `#` comments skipped, nothing trimmed) that adds to the other user sources, with startup checks for an unreadable file, a bad line, no users and a file inside the served folder, and a warning on Unix when group or others can access it. [#22](https://github.com/codemonkey800/serv/issues/22) is done: `curl -T`, a `PUT` on a file's own path that goes through the same upload code as `fs/upload`, for a signed-in caller only, with `If-Match`, `If-None-Match` and `If-Unmodified-Since` on both upload routes. [#24](https://github.com/codemonkey800/serv/issues/24) is done: `edit`, a sixth operation with `--allow-edit[=DIR]`, and `fs/edit`, which saves a text file of at most 1 MiB with that operation alone. [#23](https://github.com/codemonkey800/serv/issues/23) is done: resumable uploads with `PATCH`, on `fs/upload` and on a file's own path, under the same `upload` checks and with no new permission. [#103](https://github.com/codemonkey800/serv/issues/103) is done: read-write WebDAV under `/dav/` (`PUT`, `MKCOL`, `DELETE`, `MOVE`, `COPY`, `LOCK`, `UNLOCK`, `PROPPATCH`) for signed-in callers, through the same write code and checks, with no new permission. [#128](https://github.com/codemonkey800/serv/issues/128) is done: writes that aren't signed in also work on the hostnames listed in `--allowed-hosts`. [#131](https://github.com/codemonkey800/serv/issues/131) is done: `--trash` moves deleted entries to `.serv-trash`, under the same `delete` checks and with no new permission. [#134](https://github.com/codemonkey800/serv/issues/134) is done: `--auth-header` and `--trusted-proxy`, so a reverse proxy that already signs people in can name the caller, and users without a password. Still proposed: a browser upload page for folders without `read` ([open question 11](#open-questions)). This is the design asked for in [#4](https://github.com/codemonkey800/serv/issues/4). The access-control issues ([#11](https://github.com/codemonkey800/serv/issues/11) to [#16](https://github.com/codemonkey800/serv/issues/16)) implement it.
 
 serv has several logins, all with the same rights, and one `--write` switch today. This design replaces both with a single model: **rules** that say **who** may do **which operations** under **which folder**. Existing commands keep their current behavior, with two small exceptions listed under [Existing commands](#existing-commands).
 
@@ -28,7 +28,7 @@ serv has several logins, all with the same rights, and one `--write` switch toda
 ## The model in brief
 
 - **Six operations:** `read`, `upload`, `mkdir`, `rename`, `delete`, `edit`. Every feature maps to one or more of them.
-- **Three kinds of "who":** `anyone` (signed in or not), `users` (anyone signed in), and a user's name.
+- **Three kinds of "who":** `anyone` (signed in or not), `users` (anyone signed in, by password or through a [trusted proxy](#a-name-from-a-trusted-proxy)), and a user's name.
 - **A rule belongs to a folder** and lists who may do what there. It covers the whole subtree.
 - **The closest rule wins, whole.** A rule on a deeper folder replaces the one above it. Nothing is inherited from the rule above.
 - **Allow only.** A rule grants. There are no deny entries. What a rule doesn't grant is refused.
@@ -56,7 +56,7 @@ serv has several logins, all with the same rights, and one `--write` switch toda
 | Name | Matches |
 | --- | --- |
 | `anyone` | Every request, with or without credentials. |
-| `users` | Every request with valid credentials. |
+| `users` | Every request that is signed in: with valid credentials, or named by a [trusted proxy](#a-name-from-a-trusted-proxy). |
 | `<name>` | That one user. |
 
 - **No groups.** `users` is the only group. See [open question 5](#open-questions).
@@ -106,31 +106,102 @@ A rule can't grant what a global flag turns off.
 
 ## Signing in
 
-serv keeps HTTP basic auth. curl, rclone and WebDAV clients all speak it, and it needs no server state.
+serv keeps HTTP basic auth. curl, rclone and WebDAV clients all speak it, and it needs no server state. The one other way to sign in is a [name from a trusted proxy](#a-name-from-a-trusted-proxy).
 
 ### Reading the credentials
 
 | Request has | Caller is |
 | --- | --- |
-| No `Authorization` header | Anonymous. |
+| No `Authorization` header | Anonymous, unless a trusted proxy names the user. |
 | Valid credentials | That user. |
 | Invalid credentials | Refused with 401, on every route except `/__serv/health`. A typo never falls back to anonymous access. |
 
-Every stored user is compared, in constant time, so timing doesn't reveal which names exist. `ct_eq` on slices of different lengths returns early, so a password is never compared as written. serv hashes every password with SHA-256 when it builds the user list (or keeps the hash it was given), hashes the presented password once per scheme, and compares digests of one fixed length. The timing doesn't show the length of a password. One leak remains: a name is compared as written, so the timing shows whether a guessed name has the length of a stored one.
+Every stored user is compared, in constant time, so timing doesn't reveal which names exist. `ct_eq` on slices of different lengths returns early, so a password is never compared as written. serv hashes every password with SHA-256 when it builds the user list (or keeps the hash it was given), hashes the presented password once per scheme, and compares digests of one fixed length. The timing doesn't show the length of a password. One leak remains: a name is compared as written, so the timing shows whether a guessed name has the length of a stored one. A user without a password never matches, and signing in as one takes the same path as a wrong password.
+
+### A name from a trusted proxy
+
+With `--auth-header NAME` and `--trusted-proxy`, a reverse proxy that already signs people in names the caller in the `NAME` header, so nobody needs a second serv password ([#134](https://github.com/codemonkey800/serv/issues/134)). It is off by default, and `NAME` has no default.
+
+- **Only a listed peer is believed.** The header is text that any client can send. `--trusted-proxy` takes IP addresses, CIDR ranges and `unix`, and they are compared with the other end of the connection (an IPv4-mapped address as its IPv4 form). serv never reads `X-Forwarded-For` or the PROXY protocol for this, both being things a sender writes. Hostnames aren't looked up, since a lookup at startup goes stale and one per request can be spoofed. A prefix of 0 would trust everyone and is refused.
+- **A Unix socket peer has no address**, so no address or range matches it. `unix` trusts every connection on every Unix socket serv listens on, which leaves the socket file's permissions (mode `0660`, owner and group) as the only protection. A request with no peer information at all is never trusted.
+- **From anyone else the header is refused, not ignored.** The request is a 403 `auth_header_refused` whatever else it carries, `Authorization` included, so a spoofed header gets nothing, not even the anonymous view. A wrong `--trusted-proxy` then shows on the first request, instead of users quietly becoming anonymous. serv logs one warning for the first such refusal, with the header and the peer. The response names neither.
+- **`Authorization` wins over the header.** It is checked as if there were no header: a valid one is that user, signed in by password, and an invalid one is a 401, never the header's name. A credential serv verified itself beats a claim passed along, and one that fails never falls back to anything. A proxy that does its own basic auth forwards the client's `Authorization` unless told not to, and serv checks it against its own users. Clear it at the proxy, or keep it on purpose where the serv password is the same and `curl -T` or WebDAV writes go through the proxy.
+- **Only declared users can be named**, with or without a password. serv never creates a user from the header, so a rule that names an unknown user still stops serv. The first name it doesn't know is logged, once. A user without a password is a `[[user]]` with no `password`, or a bare `USER` in `--auth`, `SERV_AUTH`, the `auth` key or an auth file line. All need `--auth-header`, so without it a missing `:` is still caught as a mistake. `USER:` is a user with an empty password, not a user without one.
+- **A header identity is ambient, like a cookie.** A browser sends the proxy's sign-in along with requests that other sites start. So the name reads, and writes through `/__serv/api/fs/*` with every [write guard](#write-guards), but never opens the raw `PUT` door or the WebDAV write verbs.
+- **The hostname has to be one DNS can't rebind.** A page that points its own name at serv is same-origin, so its script can set the header itself, from a browser on a trusted address. So without `--allowed-hosts`, a header with a value and no `Authorization` is taken only under an IP address, `localhost` or `*.localhost`, and anything else is a 403 `host_not_allowed`, for reads and writes alike. It is checked before the name, so such a page can't find out who is declared. A proxy that replaces `Host` with serv's address hides the visitor's hostname from this check, so it has to pass the original on.
+- **No CORS for a header identity.** A proxy that knows people by their connection, like Tailscale Serve, adds the header to any site's `fetch`, and `--cors` would let that site read the answer. So no response to a header identity carries an `Access-Control-*` header, preflights included. A `-P` upstream's are removed too, with or without `--cors`, because serv can't tell whether the upstream allowed for a sign-in that any site's request picks up. A header from `--header` is the admin's own and still sent.
+- **The throttle isn't involved.** There is no secret to guess, so a header sign-in isn't counted and doesn't clear the failure count, and it keeps working while the proxy's address is locked out. A refused header isn't counted either: one user the proxy knows and serv doesn't would lock out everyone behind that proxy.
+- **The header stays on the request**, so a `-P` upstream gets it as the trusted proxy sent it. Unlike `Authorization` it is no secret.
+
+The header's value, from a trusted proxy, with no `Authorization` and under a hostname the header is taken on:
+
+| Value | Result | Why |
+| --- | --- | --- |
+| Absent or empty | As without the header: anonymous at an open gate, else 401. | A proxy that fills the header from an empty variable names nobody. |
+| Sent more than once | 403 | A proxy that appends instead of replacing lets the client's own copy through. serv never picks one. |
+| Not valid UTF-8 | 403 | No name can match. |
+| One value | The whole value is the name: compared exactly and case-sensitively, never split on commas or decoded. | Usernames may hold spaces and commas. |
+| A name that isn't declared, `anyone` and `users` included | 403 | Never anonymous, never created. |
+
+The header name can't be one that HTTP, the browser, serv or `-P` forwarding already uses, such as `Authorization`, `Cookie`, `Host`, `X-Forwarded-For` or anything that starts with `Sec-`.
 
 ### The gate
 
-- **If no rule grants `anyone` anything**, every anonymous request gets 401, including `/__serv/` assets. The one exception is `/__serv/health`, which is answered even when the gate would send 401. This is exactly today's behavior with `--username`. A setup with no users and no `anyone` grant can't start, so this 401 always has a login behind it ([startup checks](#startup-checks)).
-- **WebDAV is the exception to the open gate.** With `--webdav` and at least one user, an anonymous request under `/dav` always gets 401 with the challenge, even when `anyone` can read. See [open question 14](#open-questions).
-- **Otherwise** anonymous requests go through and are checked per path. The UI's static assets, `/__serv/api/info`, `/__serv/health`, `/robots.txt` and the sign-in URL need no permission. The folder page itself is checked like any other path.
+The gate is checked from the top. "Header" is the `--auth-header` header, and "trusted" means the peer is in `--trusted-proxy`.
+
+| # | Request | Result |
+| --- | --- | --- |
+| 1 | `/__serv/health` | Anonymous, whatever it carries. |
+| 2 | No user defined | Anonymous. `Authorization` is ignored. (`--auth-header` can't be on: it needs a user.) |
+| 3 | Header present (any value), peer not trusted | 403 `auth_header_refused`, whatever `Authorization` says. Not counted by the throttle. |
+| 4 | `Authorization` present and client locked out | 429 with `Retry-After`. |
+| 5 | `Authorization` valid | That user, signed in by password. A header from a trusted peer is not read. |
+| 6 | `Authorization` present and not valid | 401. Never anonymous, never the header's name. Counted. |
+| 7 | No `Authorization`, trusted peer, header with any value, `--allowed-hosts` off and a host that is neither an IP address nor `localhost` | 403 `host_not_allowed`, whatever the value. |
+| 8 | No `Authorization`, trusted peer, header sent more than once or not UTF-8 | 403 `auth_header_refused`. |
+| 9 | No `Authorization`, trusted peer, header names a declared user | That user, signed in by header. The throttle is not touched. |
+| 10 | No `Authorization`, trusted peer, header names anyone else | 403 `auth_header_refused`. Never anonymous. |
+| 11 | No `Authorization`, no header (or an empty one from a trusted peer), no rule grants `anyone` anything | 401. |
+| 12 | No `Authorization`, no header (or an empty one from a trusted peer), some rule grants `anyone` something | Anonymous. Each route checks its own path. |
+
+Every combination of peer, header and `Authorization`, for requests that reach rows 3 to 12:
+
+| Peer | Header | `Authorization` | Outcome | Row |
+| --- | --- | --- | --- | --- |
+| any | off (`--auth-header` unset) | any | As if it weren't sent: the header is an ordinary header. | 4-6, 11, 12 |
+| untrusted | present, any value | absent, valid, invalid or locked out | 403 | 3 |
+| untrusted | absent | absent | anonymous or 401 | 11, 12 |
+| untrusted | absent | valid | password user | 5 |
+| untrusted | absent | invalid | 401, counted | 6 |
+| untrusted | absent | locked out | 429 | 4 |
+| trusted | absent or empty | absent | anonymous or 401 | 11, 12 |
+| trusted | absent or empty | valid | password user | 5 |
+| trusted | absent or empty | invalid | 401, counted | 6 |
+| trusted | absent or empty | locked out | 429 | 4 |
+| trusted | declared name | absent | header user | 9 |
+| trusted | declared name | valid (same or another name) | password user of the `Authorization` | 5 |
+| trusted | declared name | invalid | 401, counted | 6 |
+| trusted | declared name | locked out | 429 | 4 |
+| trusted | any value, host not taken | absent | 403 `host_not_allowed` | 7 |
+| trusted | undeclared, repeated or not UTF-8 | absent | 403 | 8, 10 |
+| trusted | undeclared, repeated or not UTF-8 | valid | password user | 5 |
+| trusted | undeclared, repeated or not UTF-8 | invalid | 401, counted | 6 |
+| trusted | undeclared, repeated or not UTF-8 | locked out | 429 | 4 |
+
+"Untrusted" includes a Unix socket peer without `--trusted-proxy unix`.
+
+- **A closed gate covers everything**, `/__serv/` assets included, apart from `/__serv/health`. A setup with no users and no `anyone` grant can't start, so there is always someone who can get past its 401 ([startup checks](#startup-checks)).
+- **The challenge.** A 401 carries `WWW-Authenticate` only when some user has a password, as a browser's login dialog could send nothing else that works. Which requests then get it is under [When a check fails](#when-a-check-fails).
+- **WebDAV is the exception to the open gate.** With `--webdav` and a user with a password, a request under `/dav` with no `Authorization` always gets 401 with the challenge, before the table above: even when `anyone` can read, and whether or not it carries the header. So WebDAV keeps using passwords wherever one exists, and a user without one can't mount that server, even to read. With only users without a password there is no challenge, and `/dav` is read-only for them. See [open question 14](#open-questions).
+- **Past an open gate** anonymous requests are checked per path. The UI's static assets, `/__serv/api/info`, `/__serv/health`, `/robots.txt` and the sign-in URL need no permission. The folder page itself is checked like any other path.
 
 ### When a check fails
 
 | Caller | Response |
 | --- | --- |
-| Anonymous, and at least one user is defined | 401 `unauthorized` with `WWW-Authenticate: Basic realm="serv"`, so browsers prompt and scripts know to send credentials. A request from the UI, or a sub-resource request such as an image or `EventSource`, gets the 401 without the challenge ([open question 13](#open-questions)). |
+| Anonymous, and at least one user is defined | 401 `unauthorized` with `WWW-Authenticate: Basic realm="serv"` when some user has a password, so browsers prompt and scripts know to send credentials. A request from the UI, or a sub-resource request such as an image or `EventSource`, gets the 401 without the challenge ([open question 13](#open-questions)). |
 | Anonymous, and no users are defined | 403 `forbidden`. |
-| Signed in | 403 `forbidden`, with a message naming the operation and folder. |
+| Signed in, by password or by the header | 403 `forbidden`, with a message naming the operation and folder. |
 
 The message for a refused read is `read is not allowed at <path as asked>`, for example `read is not allowed at /private/s.txt`. A refused write keeps `<operation> is not allowed in <folder>`. Neither names the real location, so a link into a private folder doesn't reveal where it points.
 
@@ -140,10 +211,10 @@ The check uses the path, not what is on disk, so a refusal doesn't reveal whethe
 
 Browsers only send basic credentials after a 401. With anonymous read, a visitor never gets one, so the UI needs a sign-in link.
 
-- **`GET /__serv?login&next=<path>`** returns 401 until the request carries valid credentials, then 303 to `next`. With no user defined there is nothing to sign in to, so it answers 404 `not_found` like any unknown route, and `info.signIn` is `null`.
+- **`GET /__serv?login&next=<path>`** returns 401 until the caller is signed in, by valid credentials or a trusted proxy's header, then 303 to `next`. With no user who has a password there is nothing a browser could sign in with, so it answers 404 `not_found` like any unknown route, and `info.signIn` is `null`. (At a closed gate an anonymous request gets the gate's 401 first.)
 - **`next`** is a root-relative path, without the `--path-prefix`: the server adds the prefix to `Location`, and `info.signIn` carries it. It is percent-decoded first, then must be a local path: one leading `/`, no `//`, no backslash, no control characters. Anything else redirects to `/`. Browsers drop tabs and newlines from URLs, so without this `/%09/evil.example` would become `//evil.example`.
 - **The URL sits at root depth on purpose.** Browsers reuse basic credentials without being asked only for paths at or below the folder of the URL that was challenged. A challenge at `/__serv/api/login` would cover `/__serv/api/` only, and file requests would stay anonymous. A challenge at `/__serv` covers the whole origin. This was confirmed in Chromium and Firefox. Safari itself was not tested ([open question 3](#open-questions)).
-- **No sign-out.** Basic auth has no reliable one. The UI shows who is signed in and nothing more.
+- **No sign-out.** Basic auth has no reliable one, and a proxy's sign-in is the proxy's to end. The UI shows who is signed in and nothing more.
 
 ## Request flow
 
@@ -151,13 +222,21 @@ Browsers only send basic credentials after a 401. With anonymous read, a visitor
 flowchart TD
   reqIn["Request"] --> healthCheck{"Exact path<br/>/__serv/health?"}
   healthCheck -->|"yes"| healthNode["200 ok, no credentials asked"]
-  healthCheck -->|"no"| credCheck{"Authorization header?"}
-  credCheck -->|"none"| anonNode["Caller is anonymous"]
-  credCheck -->|"valid"| userNode["Caller is that user"]
-  credCheck -->|"invalid"| deny401["401 with challenge"]
+  healthCheck -->|"no"| peerCheck{"Proxy header from an<br/>untrusted peer?"}
+  peerCheck -->|"yes"| deny403["403 auth_header_refused"]
+  peerCheck -->|"no"| credCheck{"Authorization header?"}
+  credCheck -->|"none"| namedCheck{"Proxy header<br/>with a value?"}
+  credCheck -->|"valid"| userNode["Caller is that user,<br/>by password"]
+  credCheck -->|"invalid"| deny401["401 unauthorized"]
+  namedCheck -->|"no"| anonNode["Caller is anonymous"]
+  namedCheck -->|"yes"| hostCheck{"IP address, localhost,<br/>or --allowed-hosts on?"}
+  hostCheck -->|"no"| denyHost["403 host_not_allowed"]
+  hostCheck -->|"one declared name"| proxiedNode["Caller is that user,<br/>by header"]
+  hostCheck -->|"anything else"| deny403
+  proxiedNode --> routeNode["Route works out<br/>the operation and path"]
   anonNode --> gateCheck{"Does any rule grant<br/>anyone anything?"}
   gateCheck -->|"no"| deny401
-  gateCheck -->|"yes"| routeNode["Route works out<br/>the operation and path"]
+  gateCheck -->|"yes"| routeNode
   userNode --> routeNode
   routeNode --> askedCheck{"Rule for the path<br/>as asked allows it?"}
   askedCheck -->|"no"| denyNode["401 if anonymous and users exist<br/>else 403"]
@@ -206,9 +285,9 @@ A request is checked twice: once against the path as asked, and once against whe
 | `meta`, `thumb`, `subtitles`, `vtt`, `zip/list`, `zip/entry` | `read` on the file. Sidecar subtitles also need `read` at their own real location. The thumbnail cache stays shared, since the check runs first. |
 | `livereload` events | Each subscriber only gets changes under folders it can read. The filter sees every path in a debounced batch, not just the last. |
 | `fs/upload` | `upload` on the target folder. `mkdir` on each folder it has to create. `onConflict=rename` needs nothing beyond `upload`: it never replaces or removes anything. `onConflict=overwrite` follows the `overwrite=1` rule: it is treated as off when the caller lacks `delete`, so an existing file gives 409 instead of being replaced. |
-| `PUT` on a file's own path (`curl -T`) | The same as `fs/upload` with `path=/` and `name=<the path>`: `upload` on the target folder, `mkdir` on each folder it has to create, and `delete` to replace a file (`onConflict` defaults to `overwrite`, which acts as `fail` without `delete`). It also needs a **signed-in** caller, even where a rule gives `anyone` `upload`. It exists only with a user, a rule that grants `upload`, no `-P` and a folder root. A path whose first decoded segment is `__serv` (or `dav` with `--webdav`) is refused with 403, for `fs/upload` too. See [write guards](#write-guards). |
-| Resumable uploads ([#23](https://github.com/codemonkey800/serv/issues/23)): `PATCH`, `HEAD` and `DELETE` on `fs/upload` | The same as `fs/upload`: `upload` on the target folder, `mkdir` on each folder a `PATCH` has to create, and `delete` to replace a file (`onConflict` acts as `fail` without it). `HEAD` and `DELETE` check `upload` and the folder rules but create nothing and run no conflict check. All of it is checked before the body is read, and again when the last byte arrives. There is no new permission. A partial belongs to the caller who started it: two users, or a user and an anonymous caller, never share one. |
-| Resumable uploads on a file's own path: `PATCH /<path>`, `HEAD /<path>?upload` | The same as a `PUT` on a file's own path, with `onConflict` defaulting to `overwrite`: a **signed-in** caller, even where a rule gives `anyone` `upload`, and the same door conditions. There is no `DELETE`: an unfinished upload expires after `--upload-expiry`. A first segment of `__serv` (or `dav` with `--webdav`) is refused as for `PUT`. |
+| `PUT` on a file's own path (`curl -T`) | The same as `fs/upload` with `path=/` and `name=<the path>`: `upload` on the target folder, `mkdir` on each folder it has to create, and `delete` to replace a file (`onConflict` defaults to `overwrite`, which acts as `fail` without `delete`). It also needs a caller **signed in by password**, even where a rule gives `anyone` `upload`. It exists only with a user who has a password, a rule that grants `upload`, no `-P` and a folder root. A path whose first decoded segment is `__serv` (or `dav` with `--webdav`) is refused with 403, for `fs/upload` too. See [write guards](#write-guards). |
+| Resumable uploads ([#23](https://github.com/codemonkey800/serv/issues/23)): `PATCH`, `HEAD` and `DELETE` on `fs/upload` | The same as `fs/upload`: `upload` on the target folder, `mkdir` on each folder a `PATCH` has to create, and `delete` to replace a file (`onConflict` acts as `fail` without it). `HEAD` and `DELETE` check `upload` and the folder rules but create nothing and run no conflict check. All of it is checked before the body is read, and again when the last byte arrives. There is no new permission. A partial belongs to the caller who started it: two users, or a user and an anonymous caller, never share one. One name has the same partials however it signed in. |
+| Resumable uploads on a file's own path: `PATCH /<path>`, `HEAD /<path>?upload` | The same as a `PUT` on a file's own path, with `onConflict` defaulting to `overwrite`: a caller **signed in by password**, even where a rule gives `anyone` `upload`, and the same door conditions. There is no `DELETE`: an unfinished upload expires after `--upload-expiry`. A first segment of `__serv` (or `dav` with `--webdav`) is refused as for `PUT`. |
 | `fs/edit` | `edit` on the target folder, and nothing else: no `upload`, `delete` or `mkdir`. `onConflict=overwrite` replaces with `edit` alone. The name is one segment, so no folder is ever created. The body is UTF-8 text of at most 1 MiB (or `--max-upload`), and an existing target must be a regular file that is UTF-8 text of at most 1 MiB, else 409. The server enforces that, so `edit` alone is not an upload door. A replaced file keeps its permission bits. It is not the raw `PUT` door: `curl -T` still needs `upload`. See [api.md](api.md#write-routes). |
 | `fs/mkdir` | `mkdir` on the parent folder. |
 | `fs/rename` | `rename` on the entry and on the folder holding it. For a symlink, the entry is the link. See [folders with rules](#operations-that-span-rules). |
@@ -224,11 +303,11 @@ A request is checked twice: once against the path as asked, and once against whe
 | `info`, `/__serv/assets/*`, `livereload.js`, `/__serv?login`, `/robots.txt` | Nothing beyond the gate. |
 | `health` | Nothing. Answered before the gate, for the exact path only. |
 
-- **WebDAV sign-in.** Most WebDAV clients send credentials only after a challenge. At a root anyone can read they would never get one, and the listing filter would hide private folders from them. So with `--webdav` and at least one user, an anonymous request under `/dav` always gets 401 with the challenge. See [open question 14](#open-questions).
-- **WebDAV writes need a signed-in caller.** The write verbs are open only to a caller who is signed in and holds a write operation in some rule, even where a rule gives `anyone` `upload`, and even with no user defined and `--write` on localhost: WebDAV clients can't send `X-Serv-Write`, so the door that needs no header holds the stricter rule, as for the raw `PUT` door. Anyone else gets the 405 of a read-only mount. The guards are those of the raw `PUT` door (see [write guards](#write-guards)). The 401 for anonymous callers under `/dav` once a user exists ([open question 14](#open-questions)) is unchanged.
+- **WebDAV sign-in.** Most WebDAV clients send credentials only after a challenge. At a root anyone can read they would never get one, and the listing filter would hide private folders from them. So with `--webdav` and a user with a password, a request under `/dav` with no `Authorization` always gets 401 with the challenge. See [open question 14](#open-questions).
+- **WebDAV writes need a password sign-in.** The write verbs are open only to a caller who is signed in by password and holds a write operation in some rule, even where a rule gives `anyone` `upload`, and even with no user defined and `--write` on localhost: WebDAV clients can't send `X-Serv-Write`, so the door that needs no header holds the stricter rule, as for the raw `PUT` door. Anyone else gets the 405 of a read-only mount. The guards are those of the raw `PUT` door (see [write guards](#write-guards)). The 401 under `/dav` once a user has a password ([open question 14](#open-questions)) is unchanged.
 - **WebDAV locks aren't permissions.** A lock is a promise between cooperating WebDAV clients. It stops another user's write over `/dav`, which is a 423, but the `fs/*` routes and the raw `PUT` door ignore it.
 - **A hidden folder can still hold a visible one.** If `/a` grants nothing and `/a/b` grants `read`, `/a` is left out of listings but `/a/b/` works by URL. The listing of `/a/b/` sends `parent: null`, so the UI shows no link up into `/a`.
-- **Caching.** With `-c`, responses to requests that carried credentials send `private` in `Cache-Control`. RFC 9111 section 3.5 already stops a shared cache from reusing them, because serv never sends `public` or `s-maxage`. `private` makes that explicit. Anonymous responses are unchanged, so shared caches can still keep public files.
+- **Caching.** With `-c`, responses to requests that carried credentials send `private` in `Cache-Control`. RFC 9111 section 3.5 already stops a shared cache from reusing them, because serv never sends `public` or `s-maxage`. `private` makes that explicit. A request the proxy's header signed in carries no credentials for a cache to go by, so `private` is what keeps its files out of a shared cache. Anonymous responses are unchanged, so shared caches can still keep public files. No response needs `Vary` on the header: what depends on the caller is `private`, `no-cache` or `no-store`.
 - **Background requests can prompt.** A same-origin `fetch` or image request that gets a 401 with a Basic challenge makes the browser show its login dialog. The listing and search filters above keep the UI from asking for what the caller can't read, and a 401 for a request that carries `X-Serv-UI: 1` or a `Sec-Fetch-Mode` other than `navigate` has no challenge, so only navigations prompt ([open question 13](#open-questions)).
 - **Overwrite is decided up front.** `delete` is checked before the body arrives, but the replace happens once the upload is written. Treating `onConflict=overwrite` (and the older `overwrite=1`) as off keeps the atomic no-replace path for callers without `delete`.
 
@@ -262,7 +341,12 @@ Rules decide who may do what through serv. They don't make a file safe to open.
 | --- | --- | --- |
 | A caller reads, lists or changes what no rule grants them | Yes | One check on every route, against the path as asked and the real location. |
 | A caller learns what exists in a folder they can't read | Mostly | Checks use the path, and a missing path is checked through its deepest ancestor. A refusal still shows that a rule covers the path, and a drop box answers 409 for a taken name, or a numbered name with `onConflict=rename`. |
-| Another site makes a visitor's browser write | Yes | Write guards 2 to 4, as today, for the API. A `PUT` on a file's own path has no header to check, so it needs a login, refuses a foreign `Origin` or a `Sec-Fetch-Site` that isn't `same-origin` or `none`, and never gets an approved CORS preflight. |
+| Another site makes a visitor's browser write | Yes | Write guards 2 to 4, as today, for the API. A `PUT` on a file's own path has no header to check, so it needs a password sign-in, refuses a foreign `Origin` or a `Sec-Fetch-Site` that isn't `same-origin` or `none`, and never gets an approved CORS preflight. |
+| A client sends the proxy's header itself | Yes | The header counts only from a peer in `--trusted-proxy`. From anyone else the request is a 403. |
+| Another site makes a browser write with a proxy's sign-in | Yes | The API keeps write guards 2 to 4, and the doors with no `X-Serv-Write` refuse a header identity. |
+| Anyone who can connect from a trusted address | No | To serv they are the proxy. `127.0.0.1` trusts every process on the machine, and `unix` every process that can open the socket. |
+| A DNS-rebound page sends the proxy's header itself | Yes | The header is taken only under an IP address, `localhost` or, with `--allowed-hosts`, a listed name. A proxy has to pass the original `Host` on. |
+| Another site reads with a proxy's sign-in | Yes | No response to a header identity carries an `Access-Control-*` header. |
 | Hard links | No | See [Paths and symlinks](#paths-and-symlinks). |
 | Files outside the root with `--follow-external-symlinks` | No | Only the link's path is checked. |
 | Uploaded active content | Yes, where a limited caller can upload | `Content-Security-Policy: sandbox` on raw files there. See below. |
@@ -271,7 +355,7 @@ Rules decide who may do what through serv. They don't make a file safe to open.
 
 ### Uploaded active content
 
-- **Raw files share the UI's origin.** A page uploaded by someone who only holds `upload`, such as a drop box visitor, or created with `edit` (a New file named `index.html`), could run with the basic credentials of whoever opens it. Its API calls are same-origin, so they pass write guards 2 and 3, and guard 4 doesn't apply to a signed-in request.
+- **Raw files share the UI's origin.** A page uploaded by someone who only holds `upload`, such as a drop box visitor, or created with `edit` (a New file named `index.html`), could run with the sign-in of whoever opens it, whether cached basic credentials or the proxy's. Its API calls are same-origin, so they pass write guards 2 and 3, and guard 4 doesn't stop them: a password sign-in skips it, and a header identity passes it on an IP address or a listed hostname.
 - **A folder page can serve a page on its own.** A full page load of `/dir/` serves an uploaded `index.html`.
 - **So raw file responses get `Content-Security-Policy: sandbox`** under a folder where some caller holds `upload` or `edit` and either holds fewer than all six operations there, or holds fewer, in some rule, than a caller who can read there and so could open the page. That puts the page on an opaque origin with no scripts, like the viewer's iframe ([open question 12](#open-questions)).
 - **Two limits keep this from breaking working setups:**
@@ -289,10 +373,12 @@ Flags cover one shape: every user has the same rights, visitors may get read acc
 
 | Flag | Meaning | Issue |
 | --- | --- | --- |
-| `--auth <USER:PASS>` | Adds a user. Repeatable. `SERV_AUTH` takes one per line. `PASS` may be an Argon2id PHC string, `sha256:<hex>` or `sha512:<hex>`. | [#11](https://github.com/codemonkey800/serv/issues/11), [#12](https://github.com/codemonkey800/serv/issues/12) |
+| `--auth <USER[:PASS]>` | Adds a user. Repeatable. `SERV_AUTH` takes one per line. `PASS` may be an Argon2id PHC string, `sha256:<hex>` or `sha512:<hex>`. A bare `USER` is a user without a password, with `--auth-header` only. | [#11](https://github.com/codemonkey800/serv/issues/11), [#12](https://github.com/codemonkey800/serv/issues/12), [#134](https://github.com/codemonkey800/serv/issues/134) |
 | `--username`, `--password` | Shorthand for one `--auth`. `--password` may be a hash too. | [#12](https://github.com/codemonkey800/serv/issues/12) |
 | `--hash-password[=SCHEME]` | Prints the hash of a password, `sha256` by default or `sha512`, and exits. Asks twice without echo on a terminal. When stdin is not a terminal it reads stdin to its end (not hidden), one line with one trailing newline allowed. Control characters are refused in both. The `SERV_*` variables are ignored. An action like `-v`: no variable, no config key. | [#12](https://github.com/codemonkey800/serv/issues/12) |
-| `--auth-file <FILE>` | Adds users from a file, one `USER:PASS` per line, as `--auth` takes it. Blank lines and lines that start with `#` are skipped. A later `#` or space is part of the password. `SERV_AUTH_FILE` and the `auth-file` config key work too, and the file is read once at startup. | [#13](https://github.com/codemonkey800/serv/issues/13) |
+| `--auth-file <FILE>` | Adds users from a file, one `USER:PASS` per line, as `--auth` takes it. Blank lines and lines that start with `#` are skipped. A later `#` or space is part of the password. With `--auth-header`, a line may be a bare `USER`. `SERV_AUTH_FILE` and the `auth-file` config key work too, and the file is read once at startup. | [#13](https://github.com/codemonkey800/serv/issues/13) |
+| `--auth-header <NAME>` | Takes the signed-in user's name from this request header, set by a reverse proxy. No default. Needs `--trusted-proxy`. `SERV_AUTH_HEADER` and the `auth-header` config key work too. See [a name from a trusted proxy](#a-name-from-a-trusted-proxy). | [#134](https://github.com/codemonkey800/serv/issues/134) |
+| `--trusted-proxy <ADDR>` | A peer the header is believed from: an IP address, a CIDR range or `unix`. Repeatable and comma-separated. `SERV_TRUSTED_PROXY` and the `trusted-proxy` config key (a string or a list) work too. | [#134](https://github.com/codemonkey800/serv/issues/134) |
 | `--allow-upload[=DIR]`, `--allow-mkdir[=DIR]`, `--allow-rename[=DIR]`, `--allow-delete[=DIR]` | Grants one write operation, everywhere or only under `DIR`. | [#14](https://github.com/codemonkey800/serv/issues/14), [#15](https://github.com/codemonkey800/serv/issues/15) |
 | `--allow-edit[=DIR]` | Grants `edit`, everywhere or only under `DIR`. `SERV_ALLOW_EDIT` and the `allow-edit` config key work too. | [#24](https://github.com/codemonkey800/serv/issues/24) |
 | `--write` | All five write operations everywhere, `edit` included since #24. | |
@@ -381,13 +467,14 @@ allow = { anyone = "upload", alice = "all" }
 - **A grant** is one operation, a list of them, or `write` or `all`.
 - **Upgrading from five operations:** `all` now includes `edit`, so a grant spelled out as exactly `read`, `upload`, `mkdir`, `rename`, `delete` is no longer `all`. Such a user can't edit, their uploaded pages get `Content-Security-Policy: sandbox` (see [uploaded active content](#uploaded-active-content)) and the startup banner stops showing `all`. Add `edit`, or write `write` or `all`, to keep full rights.
 - **Users** from `--auth`, `--auth-file` and the file are combined, in this order: the `--username` and `--password` pair, each `--auth` value, each auth file entry, each `[[user]]` entry. A name defined twice is an error.
+- **A `[[user]]` may leave `password` out** with `auth-header`, for a user that only the proxy signs in.
 - **Flags and rules on the same folder are an error.** If the file has a rule for `/`, then `--write`, `--allow-*` or `--anonymous` aimed at `/` stops serv with a message naming both. Silent precedence either way would hide a grant.
 - **A flag with a folder can't be used with config rules.** `--allow-*=DIR` or `--anonymous=DIR` stops serv when the file has any `access` rule. A flag folder starts as a copy of the rule above it, so it could replace a stricter config rule for its subtree. With `/vault` locked to Alice, `--allow-upload=vault/in` would open `/vault/in` to every signed-in user. Write the rule in the file instead.
 - **Flags without a folder and config rules combine.** When the file has no rule for `/`, the flags build it, and the file's rules sit below it, each complete on its own.
 
 ### The drop box
 
-- **It works through the API only, for now.** Uploads go through `fs/upload`. `curl -T` ([#22](https://github.com/codemonkey800/serv/issues/22)) is for signed-in callers only, so a visitor can't use it: a raw `PUT` that isn't signed in is a 401 even where a rule gives `anyone` `upload`. The browser UI can't use it: the folder page and `list` need `read`, so a visitor who opens `/drop/` gets a 401 and a login prompt. See [open question 11](#open-questions).
+- **It works through the API only, for now.** Uploads go through `fs/upload`. `curl -T` ([#22](https://github.com/codemonkey800/serv/issues/22)) is for callers signed in by password only, so a visitor can't use it: a raw `PUT` without a password sign-in is a 401 even where a rule gives `anyone` `upload`. The browser UI can't use it: the folder page and `list` need `read`, so a visitor who opens `/drop/` gets a 401 and a login prompt. See [open question 11](#open-questions).
 - **It needs `--unsafe-open-write` on the default addresses (`0.0.0.0` and `::`).** It grants `anyone` a write operation ([startup checks](#startup-checks)).
 - **It needs an IP address or `localhost` in the URL.** Write guard 4 applies to every anonymous write, so a drop box reached by hostname fails unless the hostname is listed in `--allowed-hosts`, which passes since [#128](https://github.com/codemonkey800/serv/issues/128) ([write guards](#write-guards)).
 - **It still answers 409** when a name is taken, so an uploader without `read` can learn that a name exists. With `onConflict=rename` the answer is a numbered name instead, which tells the uploader the same thing.
@@ -405,7 +492,7 @@ serv refuses to start when:
 | `--write`, `--allow-*` or `--anonymous` is aimed at `/` and the config file has a rule for `/` | Silent precedence would hide a grant. |
 | A flag is given with `=DIR` and the config file has any `access` rule | The flag's rule copies the one above it and could replace a stricter config rule. |
 | A username is empty, contains `:`, is reserved, or is defined twice | |
-| The auth file can't be read, or a line has no `:` between the name and the password | The message names the file and the line, never the password. |
+| The auth file can't be read, or, without `--auth-header`, a line has no `:` between the name and the password | The message names the file and the line, never the password. |
 | A line of the auth file holds a carriage return | A bare `\r` (a CR-only line ending, or a last line with no `\n`) would become part of the password. The error names the file and line, never the entry. |
 | The auth file defines no users | An emptied file would start serv without auth, the same accident as `SERV_AUTH=""`. |
 | The auth file is inside the served folder | `/users.txt` would hand every password to any client, hashed or not. |
@@ -415,6 +502,14 @@ serv refuses to start when:
 | PATH is a file and `--anonymous=DIR` is given | There is no folder to scope it to. The bare `--anonymous` is allowed. |
 | PATH is a file and an `[[access]]` rule names any folder but `/` | There is no folder for it to cover. |
 | PATH is a file and an `[[access]]` rule grants a write operation | Writes are already refused when PATH is a file. |
+| `--auth-header` without `--trusted-proxy` | Any client could send the header and pick a name. |
+| `--trusted-proxy` without `--auth-header` | It does nothing alone. |
+| `--auth-header` isn't a header name, or is one [already in use](#a-name-from-a-trusted-proxy) | A user name there would be a silent misconfiguration. |
+| A `--trusted-proxy` entry is a hostname or an IPv4-mapped address, has a prefix of 0 or one too wide, has host bits set, or is `unix` on a system without Unix sockets | It would trust more or less than what was meant, or nothing. For host bits the message gives the network. |
+| `--auth-header` with no user defined | An undeclared name is refused, so the header could sign nobody in. |
+| A user without a password, without `--auth-header` | That user could never sign in. |
+| `unix` in `--trusted-proxy` with no `unix:` address | There is nothing to trust. |
+| `--auth-header` with only `unix:` addresses, and no `unix` in `--trusted-proxy` | Nobody could ever be trusted. |
 
 On Unix, serv also warns, once on stderr and even with `--silent`, when group or others can access the auth file (`mode & 0o077`). The warning is printed directly, so `RUST_LOG` can't hide it. It names the file and its mode and suggests `chmod 600`. It does not stop serv.
 
@@ -429,8 +524,8 @@ On Unix, serv also warns, once on stderr and even with `--silent`, when group or
 | Field | Meaning |
 | --- | --- |
 | `auth` | Unchanged: at least one user is defined. |
-| `user` | New. The signed-in name, or `null`. |
-| `signIn` | New. The sign-in URL when the caller is anonymous and users are defined, else `null`. The UI shows a "Sign in" link when it is set. |
+| `user` | New. The signed-in name, from a password or the proxy's header, or `null`. |
+| `signIn` | New. The sign-in URL when the caller is anonymous and some user has a password, else `null`. The UI shows a "Sign in" link when it is set. |
 | `writable` | Now per caller: true when they hold any write operation in any rule. The UI uses it to decide whether to load the write code at all. |
 
 ### Listing
@@ -453,21 +548,23 @@ On Unix, serv also warns, once on stderr and even with `--silent`, when group or
 | `unauthorized` | 401 | Unchanged code. Now also sent when an anonymous caller lacks a permission and users are defined. |
 | `forbidden` | 403 | Unchanged code. Now also sent when a rule refuses a signed-in caller. |
 | `write_disabled` | 403 | Narrowed: no rule grants any write operation to anyone, or a write guard failed. |
+| `auth_header_refused` | 403 | New. The proxy's header came from an untrusted peer, was sent more than once, isn't UTF-8, or names no declared user. |
+| `host_not_allowed` | 403 | Unchanged code. Now also sent when the proxy's header comes under a hostname that DNS could rebind and `--allowed-hosts` doesn't list. |
 
 ### Write guards
 
 The four guards in [`api.md`](api.md) stay, in the same order, with two changes.
 
 - **Guard 1** was "`--write` is on". It becomes "some rule grants a write operation", followed by the permission check for this caller and path.
-- **Guard 4**, the DNS rebinding check, applied "without `--username`". It now applies to every anonymous request, so an anonymous write needs an IP address or `localhost` in the URL. A signed-in request is safe, because browsers bind basic credentials to the hostname. Since [#128](https://github.com/codemonkey800/serv/issues/128), a hostname listed in `--allowed-hosts` passes too.
+- **Guard 4**, the DNS rebinding check, applied "without `--username`". It now applies to every request that isn't signed in by password, so an anonymous write needs an IP address or `localhost` in the URL. A header identity is held to the same rule by [the gate](#the-gate), on reads too. A password sign-in is safe, because browsers bind basic credentials to the hostname. Since [#128](https://github.com/codemonkey800/serv/issues/128), a hostname listed in `--allowed-hosts` passes too.
 
 The raw `PUT` door ([#22](https://github.com/codemonkey800/serv/issues/22)) runs the same guards, with the header check swapped for two others:
 
 - **No `X-Serv-Write`.** The header exists so that a form can't write and a cross-origin script needs a preflight that serv never approves. A `PUT` can't come from a form and is always preflighted cross-origin, so the method does that job.
-- **A signed-in caller, always.** An anonymous `PUT` is 401, with `--anonymous` and with an `anyone` rule too. A caller is signed in only by a valid `Authorization: Basic`: there is no cookie or session, and if one is added it must not count here.
+- **A password sign-in, always.** An anonymous `PUT` is 401, with `--anonymous` and with an `anyone` rule too. Only a valid `Authorization: Basic` counts here. A name from the proxy's header doesn't ([#134](https://github.com/codemonkey800/serv/issues/134)): it is ambient, like a cookie, and gets the same 401. serv has no cookie or session of its own, and if one is added it must not count here either.
 - **`Sec-Fetch-Site`.** When sent, it must be `same-origin` or `none`. A browser holding a cached Basic login replays it for any site, as it would a cookie, so `Origin` and `Sec-Fetch-Site` are what tell a page on another site from curl, which sends neither.
-- **WebDAV's write verbs** run these guards too, with the same two swaps, and need a signed-in caller who holds a write operation somewhere. They are a 405 otherwise.
-- **Off** without a user, without a rule that grants `upload` (another write operation alone doesn't count, since every `PUT` would be a 403), with `-P` (a `PUT` on a missing path belongs to the proxy) and for a single-file root. Then the answer is the old 405.
+- **WebDAV's write verbs** run these guards too, with the same two swaps, and need a caller signed in by password who holds a write operation somewhere. They are a 405 otherwise.
+- **Off** without a user who has a password, without a rule that grants `upload` (another write operation alone doesn't count, since every `PUT` would be a 403), with `-P` (a `PUT` on a missing path belongs to the proxy) and for a single-file root. Then the answer is the old 405.
 
 ## Where the code goes
 
@@ -478,7 +575,7 @@ The raw `PUT` door ([#22](https://github.com/codemonkey800/serv/issues/22)) runs
 | `src/access/filter.rs` (new) | `ReadFilter`, built by `Access::read_filter(caller)`: which folders one caller can read, asked per entry without allocating. Search, size, downloads and live reload use it. |
 | `src/access/auth_file.rs` (new) | `AuthFile`: reads the entries of an auth file with their line numbers, drops a leading byte order mark and skips blank and `#` lines. `load` notes the mode when group or others can access the file. `Debug` never prints an entry. |
 | `src/config.rs`, `src/config_file.rs`, `src/cli.rs` | Users, the new flags (`--anonymous`, `--auth-file`), the `[[access]]` key, and the startup checks. `has_auth()` becomes "any user is defined". |
-| `src/layers/mod.rs`, `src/layers/log.rs` | The auth layer checks every user, applies the gate (and the `/dav` challenge), and puts the `Caller` in the request extensions. The log layer is outside the auth layer (only the `--header` layer is further out), so it puts a `CallerSlot` in the request extensions and the auth layer fills it with the signed-in user on a good login. The `default` format is written when serv answers; every other format is written when the response ends, and both read the slot then, so the line names the user. The log layer lives in `log.rs`; see [logging](logging.md). |
+| `src/layers/mod.rs`, `src/layers/log.rs` | The auth layer checks every user, applies the gate (and the `/dav` challenge), and puts the `Caller` in the request extensions. The log layer is outside the auth layer (only the `--header` layer is further out), so it puts a `CallerSlot` in the request extensions and the auth layer fills it when the caller is named. The `default` format is written when serv answers; every other format is written when the response ends, and both read the slot then, so the line names the user. The log layer lives in `log.rs`; see [logging](logging.md). |
 | `src/state.rs` | `AppState` holds `Arc<Access>`, built once the root is canonical. |
 | `src/safe_path.rs` | #15 added `rule_folder` (the startup check for a `DIR`), `Root::rel_of` (a canonical path made root-relative), `asked` (a request path as root-relative segments, with no disk access) and `real_of_new` (the real location of a path that may not exist yet, through its deepest existing ancestor). `Resolved` and the not-found error are unchanged: `PathError` is `Copy` and matched in dozens of places, so the real location is computed where it is needed, as `root.rel_of(&resolved.fs_path)` (`None` when the target is outside the root), and for a missing path through `real_of_new`. |
 | `src/api/authz.rs` (new) | The one read check and the 401/403 answer. `Asker` is who is asking and whether a 401 carries the challenge. `resolve_read` checks the path as asked, then resolves it and checks the real location, and a missing path through its deepest ancestor. `resolve_quiet` is the same check for a file opened in place of the one asked. `child_readable` is the listing filter. `sandbox_for` decides the sandbox header. `src/api/mod.rs` lost `denied`: a refused write now goes through `authz::refuse` too. |
@@ -494,6 +591,10 @@ The raw `PUT` door ([#22](https://github.com/codemonkey800/serv/issues/22)) runs
 | `web/src/api/types.ts` | `user` and `signIn` on `info`, `can` on the listing, and a `parent` that can be `null` below the root. |
 | `docs/api.md` | The new fields, the wider meaning of the error codes, guards 1 and 4, the listing and search filters, and `overwrite=1` without `delete`. |
 | `README.md` | The comparison table, the line sending per-user permissions to dufs, and "Auth is one shared login" under Security and limits. |
+| `src/trusted_proxy.rs` (new) | #134: `TrustedProxy` (a network or `unix`) with its parser, `Peer` (where a request came from), the `UnixPeer` marker and `trusts`. |
+| `src/layers/auth_header.rs` (new) | #134: `AuthHeader`, the header's name with the trusted list, the names it refuses, and `claim`, what one request says through the header. |
+| `src/layers/mod.rs`, `src/access/mod.rs`, `src/bind.rs` | #134: the gate is a `Gate` struct that follows [the table above](#the-gate). `Caller::Proxied` is a header identity, `Caller::by_password` is what the password-only doors ask, and a user may have no password. A Unix listener marks its requests with `UnixPeer`, so a socket peer and an unknown one differ. |
+| `tests/auth_header*.rs` (new) | #134: the gate on a real server, the startup checks, the places that need a password, sockets, and writes. |
 | `tests/access.rs`, `tests/security.rs`, `tests/rules/` (new) | `tests/rules/` is one test binary with a module per area (gate, login, info, files, fallback, list, search, media, download, dav, livereload, write, sandbox, security). One test per row of the route table, plus symlink, case and missing-path cases. The existing auth and write suites must pass unchanged, apart from the two [compatibility exceptions](#existing-commands). |
 
 Rule lookup is a scan over a handful of rules, longest first. No trie is needed.
@@ -509,6 +610,7 @@ Rule lookup is a scan over a handful of rules, longest first. No trie is needed.
 | [#15](https://github.com/codemonkey800/serv/issues/15) Subfolder limit | `=DIR`, rule lookup, both path checks for writes, and pinned folders. Done. | Read filters, which [#16](https://github.com/codemonkey800/serv/issues/16) built. |
 | [#16](https://github.com/codemonkey800/serv/issues/16) Per-folder rules | `--anonymous`, the gate, the sign-in URL and UI, every read filter, the config `access` key and its startup checks, the rule table in the banner, and the sandbox header ([open question 12](#open-questions)). Done. | |
 | [#33](https://github.com/codemonkey800/serv/issues/33) Config file | Loading the file, and the `user` key. Done. | |
+| [#134](https://github.com/codemonkey800/serv/issues/134) Proxy header | `--auth-header`, `--trusted-proxy`, users without a password, and the password-only doors. Done. | |
 
 ## Open questions
 
@@ -529,7 +631,12 @@ Each has a recommendation, and every one is now decided. The design above follow
 | 11 | Should folders without `read` get a browser upload page? | Yes, as its own later issue. | A drop box works only through the API today, because the folder page and `list` need `read`. A page that only uploads needs its own route and UI. |
 | 12 | How is an uploaded page kept from running as the person who opens it? | Decided, and built in #16. `Content-Security-Policy: sandbox` on raw file responses under any folder where `upload` is granted to someone who doesn't hold `all`, or who holds less in some rule than a caller who can read there, with two limits: none when every caller has the same rights in every rule, and none on `image/*` (except SVG), `audio/*`, `video/*`, `font/*` and `application/pdf`. | It puts the page on an opaque origin with no scripts, like the viewer's iframe, so it can't act with the viewer's credentials. Folders where only full-rights users upload still serve working sites, and `serv --allow-upload` keeps running scripts. Chrome won't show a PDF sent with `sandbox`. See [uploaded active content](#uploaded-active-content). |
 | 13 | Should background requests from the UI get a 401 without `WWW-Authenticate`? | Decided, and built in #16. A 401 has no challenge when the request carries `X-Serv-UI: 1` (every request the UI makes) or a `Sec-Fetch-Mode` other than `navigate` (images, video, `EventSource`, which can't carry a custom header). curl, rclone and WebDAV clients send neither, so they still get it. Tested with question 3: in Chromium and Firefox a `fetch` and an `<img>` that got a 401 without a challenge showed no login dialog, and a navigation still prompted. Not tested: `EventSource`, `<video>`, an iframe navigation, and Safari. | A challenge on any same-origin request makes the browser show its login dialog. The listing and search filters remove the known cases, but a stale tab or a changed rule can still hit one. Both browsers send `Sec-Fetch-Mode` on every request (`navigate`, `cors`, `no-cors`), so the second signal also covers a stale tab's images. |
-| 14 | How do WebDAV clients sign in when anyone may read? | Decided, and built in #16. With `--webdav` and at least one user, an anonymous request under `/dav` always gets 401 with the challenge, even when `anyone` can read. It is one condition in the gate. Read-write WebDAV ([#103](https://github.com/codemonkey800/serv/issues/103)) kept it: the write verbs need a signed-in caller anyway, so no write is anonymous. | Most clients send credentials only after a challenge, and the listing filter hides private folders from them. The cost is that anonymous WebDAV stops once a user exists. |
+| 14 | How do WebDAV clients sign in when anyone may read? | Decided, and built in #16. With `--webdav` and at least one user, an anonymous request under `/dav` always gets 401 with the challenge, even when `anyone` can read. It is one condition in the gate. Read-write WebDAV ([#103](https://github.com/codemonkey800/serv/issues/103)) kept it: the write verbs need a signed-in caller anyway, so no write is anonymous. #134 narrowed it to servers where some user has a password, and to requests with no `Authorization`, header or not. | Most clients send credentials only after a challenge, and the listing filter hides private folders from them. The cost is that anonymous WebDAV stops once a user exists. |
+| 15 | Can the proxy name someone serv doesn't know? | Decided, and built in #134. No. Every name is declared, with or without a password (a bare `USER` in `--auth`, or a `[[user]]` with no `password`). | A typo in a rule would no longer stop serv, and an identity provider's whole directory would become serv users. A bare `USER` was an error before, so giving it a meaning breaks nothing. |
+| 16 | Ignore or refuse the header from an untrusted peer? | Decided, and built in #134. Refuse, with a 403. | Ignoring fails quietly: a wrong `--trusted-proxy` would turn every user anonymous, and a spoofer would keep the anonymous view. Neither choice can grant an identity. |
+| 17 | Which wins, the header or `Authorization`? | Decided, and built in #134. `Authorization`. | A sent password would otherwise mean nothing, and it is the one way to use `curl -T` or WebDAV writes through a proxy that always sets the header. The cost is that a proxy with its own basic auth has to clear the header. |
+| 18 | What is a trusted proxy on a Unix socket? | Decided, and built in #134. The word `unix` in `--trusted-proxy`. | One rule covers every listener: the header needs a named, trusted peer. |
+| 19 | Should `--auth-header` require `--allowed-hosts`? | Decided, and built in #134. No, but without it the header is refused under any hostname that isn't an IP address or `localhost`, on reads too. | A server reached by address needs no list. A hostname that isn't listed could be an attacker's, rebound to serv, whose page sends the header itself. The usual proxy sign-ins (a cookie, basic auth, a client certificate) are tied to the hostname by the browser. A proxy that signs people in by network address isn't, so it has to pass the original `Host` on for the rule to judge. |
 
 ## Prior art
 

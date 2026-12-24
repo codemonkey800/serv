@@ -69,10 +69,11 @@ pub fn unauthorized(challenge: bool) -> Response {
 }
 
 /// The answer for a caller who may not do something: 401 for an anonymous caller when a user
-/// is defined (signing in could help), else 403 `forbidden` with `message`.
+/// is defined (signing in could help), else 403 `forbidden` with `message`. The 401 carries the
+/// challenge only when some user has a password to answer it with.
 pub fn refuse(s: &AppState, asker: &Asker, message: String) -> Response {
     if asker.caller == Caller::Anonymous && !s.users.is_empty() {
-        unauthorized(asker.challenge)
+        unauthorized(asker.challenge && s.users.has_passwords())
     } else {
         crate::api::error(StatusCode::FORBIDDEN, "forbidden", message)
     }

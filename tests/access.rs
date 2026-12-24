@@ -11,7 +11,7 @@ use serv::access::{
 fn user(name: &str, password: &str) -> User {
     User {
         name: name.into(),
-        password: password.into(),
+        password: Some(password.into()),
     }
 }
 

@@ -111,6 +111,7 @@ serv --write --auth you:pw ~/Pictures
 
 - Mount the folder over [WebDAV](docs/webdav.md) in Finder, Windows, rclone or davfs2, read-write with locks.
 - Give each person a folder, or let anyone look while only signed-in users change things, with [per-folder permissions](docs/auth.md#permissions).
+- Already sign people in at a reverse proxy? `--auth-header` [takes their name from it](docs/auth.md#sign-in-through-a-reverse-proxy), so the permissions need no second password.
 - Keep deleted files for a while with [`--trash`](docs/write-mode.md#trash), 30 days by default (not on Windows).
 - Share a link nobody can guess with a [random route](docs/configuration.md#random-route).
 - [Share one file](docs/configuration.md#serve-one-file) with `serv report.pdf`, and nothing else in its folder.
@@ -255,10 +256,10 @@ The [full comparison](docs/comparison.md) has 25 rows. Need only a quick listing
 | [File browser](docs/file-browser.md) | Views, sorting, the README panel, `--title`, plain listings, `--hide`, search |
 | [Viewers](docs/viewers.md) | Every supported format and browser codec limits |
 | [Write mode](docs/write-mode.md) | `--write`, the `--allow-*` switches, editing, uploads from scripts, resumable uploads, `--trash`, safety checks |
-| [Logins and permissions](docs/auth.md) | `--auth`, `--auth-file`, Argon2id password hashes, failed sign-in limits, `--anonymous`, `[[access]]` rules |
+| [Logins and permissions](docs/auth.md) | `--auth`, `--auth-file`, `--auth-header`, Argon2id password hashes, failed sign-in limits, `--anonymous`, `[[access]]` rules |
 | [WebDAV](docs/webdav.md) | Mounting the folder, who can write, locks, client notes |
 | [Configuration](docs/configuration.md) | Every flag, environment variables, the config file, URLs, single-file mode, random route, headers, health check |
-| [Behind a reverse proxy](docs/reverse-proxy.md) | `--path-prefix`, `--allowed-hosts`, nginx and Caddy, upload limits, writes without a serv login, Unix sockets |
+| [Behind a reverse proxy](docs/reverse-proxy.md) | `--path-prefix`, `--allowed-hosts`, nginx and Caddy, upload limits, sign-in at the proxy with `--auth-header`, writes without a serv login, Unix sockets |
 | [Keyboard shortcuts](docs/keyboard-shortcuts.md) | Browser, search, viewers and editor |
 | [Request log](docs/logging.md) | Formats, templates, JSON, log files |
 | [Docker](docs/docker.md) and [systemd](docs/systemd.md) | Running serv as a service |
@@ -270,8 +271,8 @@ The [full comparison](docs/comparison.md) has 25 rows. Need only a quick listing
 serv is built for your own machine and your local network. Keep these in mind before you share it more widely:
 
 - It listens on every interface by default, over IPv4 and IPv6, so anyone on your network can browse the folder. `-a 127.0.0.1` keeps it local. See [Ports and addresses](docs/configuration.md#ports-and-addresses).
-- It isn't hardened for the public internet. To expose it, put it [behind a reverse proxy](docs/reverse-proxy.md) with TLS, turn on logins and list its public hostname with [`--allowed-hosts`](docs/configuration.md#allowed-hosts).
-- Basic auth over plain HTTP sends the password in clear text, so serv warns at startup when logins are on and it listens beyond loopback without TLS. A password given as a flag shows up in `ps`. See [Keeping passwords safe](docs/auth.md#keeping-passwords-safe).
+- It isn't hardened for the public internet. To expose it, put it [behind a reverse proxy](docs/reverse-proxy.md) with TLS, turn on logins (serv's own, or [the proxy's](docs/reverse-proxy.md#let-the-proxy-sign-people-in)) and list its public hostname with [`--allowed-hosts`](docs/configuration.md#allowed-hosts).
+- Basic auth over plain HTTP sends the password in clear text, so serv warns at startup when a login has a password and it listens beyond loopback without TLS. A password given as a flag shows up in `ps`. See [Keeping passwords safe](docs/auth.md#keeping-passwords-safe).
 - Every login has the same rights until you write [per-folder rules](docs/auth.md#permissions), and rules cover what happens through serv, not hard links or the rest of the disk.
 - Delete is permanent, with no undo, unless [`--trash`](docs/write-mode.md#trash) is on. See the write-mode [safety checks](docs/write-mode.md#safety-checks).
 

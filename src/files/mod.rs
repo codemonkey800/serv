@@ -297,6 +297,10 @@ fn redirect_to_slash(prefix: &PathPrefix, rel: &str, query: Option<&str>) -> Res
     match HeaderValue::from_str(&loc) {
         Ok(v) => {
             res.headers_mut().insert(header::LOCATION, v);
+            // Only a caller who may read the folder gets here, and a shared cache may keep a
+            // 301 that says nothing, then tell anyone that the folder is there.
+            res.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
             res
         }
         Err(_) => crate::api::error(StatusCode::BAD_REQUEST, "bad_request", "invalid path"),
