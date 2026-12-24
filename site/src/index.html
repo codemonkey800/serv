@@ -19,10 +19,20 @@
   <meta name="twitter:description" content="A file server you can look at. One binary turns any folder into a web app you can browse, search and manage.">
   <meta name="twitter:image" content="https://codemonkey800.github.io/serv/media/social-preview.png">
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <script>
+    try {
+      const choice = localStorage.getItem('serv-site-theme');
+      if (choice === 'light' || choice === 'dark') document.documentElement.dataset.theme = choice;
+    } catch {
+      // The stylesheet follows the system when storage is unavailable.
+    }
+  </script>
   <link rel="stylesheet" href="styles.css">
+  <script src="main.js" defer></script>
 </head>
 <body>
   <a class="skip" href="#main">Skip to content</a>
+  <p class="vh" id="copy-status" role="status" aria-live="polite"></p>
   <svg width="0" height="0" class="symbols" aria-hidden="true">
     <symbol id="i-copy" viewBox="0 0 24 24">
     <g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2">
@@ -42,6 +52,15 @@
     <path d="M8 21h8m-4-4v4"/>
     </g>
   </symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24">
+      <g fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="2">
+        <circle cx="12" cy="12" r="4"/>
+        <path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/>
+      </g>
+    </symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24">
+      <path fill="none" stroke="currentColor" stroke-linejoin="round" stroke-width="2" d="M21 13a9 9 0 0 1-10-10A9 9 0 1 0 21 13Z"/>
+    </symbol>
     <symbol id="i-search" viewBox="0 0 24 24">
     <g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2">
     <path d="m21 21l-4.34-4.34"/>
@@ -95,7 +114,7 @@
         <a href="#docs">Docs</a>
       </nav>
       <a class="gh" href="https://github.com/codemonkey800/serv">GitHub</a>
-      <button type="button" class="icobtn" aria-label="Theme: system" hidden><svg class="ic" aria-hidden="true"><use href="#i-monitor"/></svg></button>
+      <button type="button" class="icobtn" id="theme-toggle" aria-label="Theme: system" hidden><svg class="ic" aria-hidden="true"><use href="#i-monitor"/></svg></button>
     </div>
   </header>
   <main id="main" tabindex="-1">
@@ -104,23 +123,26 @@
       <p class="sub">One binary turns any folder into a web app you can browse, search and manage. Nothing else to install.</p>
       <div class="hwrap">
         <nav class="htabs" aria-label="Install with">
-          <a class="tab on" href="#install-homebrew">Homebrew</a>
-          <a class="tab" href="#install-shell">Shell</a>
-          <a class="tab" href="#install-cargo">Cargo</a>
-          <a class="tab" href="#install-docker">Docker</a>
+          <div class="install-tabs">
+            <a class="tab on" href="#install-homebrew">Homebrew</a>
+            <a class="tab" href="#install-shell">Shell</a>
+            <a class="tab" href="#install-cargo">Cargo</a>
+            <a class="tab" href="#install-docker">Docker</a>
+          </div>
           <a class="more-link" href="#more-ways">More ways</a>
           <span class="plat">macOS, Linux and Windows on x86_64 and arm64</span>
         </nav>
-        <div class="hcmd">
+        <div class="hcmd" id="install-command">
           <span class="ps" aria-hidden="true">$</span>
           <code data-copy="brew install codemonkey800/tap/serv-cli">brew install codemonkey800/<wbr>tap/<wbr>serv-cli</code>
-          <span class="then">then <code data-copy="serv ~/Pictures">serv ~/Pictures</code></span>
+          <span class="then">then <code>serv ~/Pictures</code></span>
+          <span class="then docker-hint" hidden>serves the current folder on <code>http://localhost:8080</code></span>
           <button type="button" class="copy primary" hidden><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button>
         </div>
       </div>
       <div class="demo">
         <picture class="shot clip">
-          <source type="image/webp" media="(prefers-reduced-motion: no-preference)" srcset="media/demo.webp">
+          <source type="image/webp" media="not all" srcset="media/demo.webp">
           <img src="media/browser-grid-dark.jpg" alt="Demo: serv ~/Pictures prints a URL and QR code, then the browser shows a grid of thumbnails, fuzzy search opens spiral.jpg in the image viewer, and quick cuts show the Markdown, code and PDF viewers" width="2560" height="1520">
         </picture>
       </div>
@@ -141,7 +163,7 @@
       <h2>View</h2>
       <p class="lead">Click a file, or add <code>?view</code> to its URL, to open it in a viewer. The arrow keys step through the folder.</p>
       <div class="vgrid">
-        <div class="listing"><label class="filter" hidden><svg class="ic" aria-hidden="true"><use href="#i-search"/></svg><input type="search" aria-label="Filter by name or kind" placeholder="Filter by name or kind"><kbd aria-hidden="true">/</kbd></label>
+        <div class="listing"><label class="filter" hidden><svg class="ic" aria-hidden="true"><use href="#i-search"/></svg><input type="search" aria-label="Filter by name or kind" placeholder="Filter by name or kind" aria-keyshortcuts="/"><kbd aria-hidden="true">/</kbd></label>
           <div class="lh" aria-hidden="true"><span>Name</span><span>Size</span></div>
           <ul class="rows">
             <li><a class="row sel" href="#viewer-image"><svg class="fi" aria-hidden="true"><use href="#f-image"/></svg><span class="rn"><code>seahorse-valley.jpg</code><span class="rc"><b>Images.</b> Zoom, rotate, EXIF details and a slideshow.</span></span><span class="sz">1.5 MB</span></a></li>
@@ -153,6 +175,7 @@
             <li><a class="row" href="#viewer-json"><svg class="fi" aria-hidden="true"><use href="#f-json"/></svg><span class="rn"><code>config.json</code><span class="rc"><b>JSON.</b> A collapsible tree with a raw view.</span></span><span class="sz">479 B</span></a></li>
             <li><a class="row" href="#viewer-audio"><svg class="fi" aria-hidden="true"><use href="#f-audio"/></svg><span class="rn"><code>03 - Night Drive.mp3</code><span class="rc"><b>Audio.</b> Plays the whole folder as a playlist.</span></span><span class="sz">235 KB</span></a></li>
           </ul>
+          <p class="no-match" role="status" hidden></p>
         </div>
         <figure class="preview" id="viewer-image">
           <figcaption class="addr"><code>/photos/seahorse-valley.jpg?view</code></figcaption>
@@ -209,7 +232,7 @@
         </div>
         <p class="morelink"><a href="https://github.com/codemonkey800/serv/blob/main/docs/write-mode.md">More on write mode</a></p>
         <picture class="shot clip">
-          <source type="image/webp" media="(prefers-reduced-motion: no-preference)" srcset="media/edit.webp">
+          <source type="image/webp" media="not all" srcset="media/edit.webp">
           <img src="media/edit.png" alt="Edit in place: server.rs is open in the code viewer, and a click on Edit turns it into an editor that keeps the syntax highlighting and line numbers. The view zooms in on the /healthz route, where a double-click selects &quot;ok&quot;, &quot;healthy&quot; is typed over it and &quot;unsaved changes&quot; appears. ⌘S saves: the file size changes from 742 B to 747 B, the note clears and a Saved toast appears. The file then changes on disk, and the next edit and ⌘S show a red bar, &quot;This file changed elsewhere since you opened it&quot;, with Reload, Overwrite and Keep editing. A click on Overwrite saves anyway." width="1920" height="1080" loading="lazy">
         </picture>
       </div>
@@ -217,7 +240,7 @@
     <div class="band pair">
       <section>
         <picture class="shot clip">
-          <source type="image/webp" media="(prefers-reduced-motion: no-preference)" srcset="media/resume.webp">
+          <source type="image/webp" media="not all" srcset="media/resume.webp">
           <img src="media/resume.png" alt="Demo: Upload sends launch-video.mp4 into the docs folder. Partway through, the connection drops and the queue row shows 1.6 MB of 3.4 MB, Resuming… with a grey bar. The connection comes back, the bar turns blue and carries on from the same point, the row says Done and the file appears in the list" width="1280" height="720" loading="lazy">
         </picture>
         <h2>Resumable uploads</h2>
@@ -226,7 +249,7 @@
       </section>
       <section>
         <picture class="shot clip">
-          <source type="image/webp" media="(prefers-reduced-motion: no-preference)" srcset="media/phone.webp">
+          <source type="image/webp" media="not all" srcset="media/phone.webp">
           <img src="media/phone.jpg" alt="Demo: serv --write --auth you:pw ~/Pictures prints a URL and QR code, then a phone opens the folder as a grid, taps Upload and Take photo, the upload queue fills, and image.jpg appears first in the grid" width="1920" height="1080" loading="lazy">
         </picture>
         <h2>Upload from your phone</h2>

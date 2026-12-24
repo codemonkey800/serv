@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>404 · serv</title>
+  <script>
+    try {
+      const choice = localStorage.getItem('serv-site-theme');
+      if (choice === 'light' || choice === 'dark') document.documentElement.dataset.theme = choice;
+    } catch {
+      // The stylesheet follows the system when storage is unavailable.
+    }
+  </script>
+  <link rel="icon" href="/serv/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/serv/styles.css">
+</head>
+<body>
+  <header class="hh">
+    <div class="bar">
+      <a class="brand" href="/serv/"><img class="logo" src="/serv/favicon.svg" width="28" height="28" alt=""><b>serv</b></a>
+    </div>
+  </header>
+  <main class="hero">
+    <h1>Page not found.</h1>
+    <p class="sub"><a href="/serv/">Back to the serv homepage</a></p>
+  </main>
+</body>
+</html>
