@@ -5,19 +5,25 @@ import { zipEntryUrl, zipList } from '../api/client';
 import { isAbort } from '../api/error';
 import { currentInfo, info } from '../api/info';
 import type { Entry, Listing, Op, ZipEntry } from '../api/types';
+import { BrandMark } from '../app/chrome';
+import { Breadcrumbs, crumbs, type Crumb } from '../app/crumbs';
 import { browseUrl, dir, entry as zipEntryParam, navigate, path, rawUrl, setNavGuard, viewUrl } from '../app/router';
 import { single } from '../app/single';
 import { browserHandle } from '../browser/hooks';
 import { browserOrder, kindLabel, showHidden, sortEntries } from '../browser/order';
 import { formatRelativeTime, formatSize } from '../lib/format';
+import type { PopHandle } from '../lib/dismiss';
 import { Icon, KindIcon } from '../lib/icons';
 import { useShortcut } from '../lib/keys';
 import { toast } from '../lib/toast';
+import { openSearch } from '../search';
+import { ShareButton } from '../share';
 import { viewerFor } from '../viewers/registry';
 import type { EditProps, ViewerAction, ViewerProps } from '../viewers/types';
-import { Checksum } from './checksum';
-import { IconExt, IconSwipe } from './icons';
+import { IconSwipe } from './icons';
 import { synthEntry } from './kind';
+import { MoreMenu } from './more';
+import { PathButton } from './path';
 import { forgetPreloaded, preload } from './preload';
 import { folderSiblings, sameTypeFilter, stepIndex, zipPrefix, zipToEntry } from './siblings';
 import './viewer.css';
@@ -174,6 +180,20 @@ export function ViewerFrame() {
   const src = createMemo(() => srcFor(current()));
   const downloadHref = () => (archive() != null ? src() : src() + '?download');
 
+  // Where the file is, without its own name: the folders above it and, for an archive entry, the
+  // archive and the folders inside it.
+  const place = createMemo<Crumb[]>(() => {
+    const above = single() ? [] : crumbs(dir());
+    const a = archive();
+    if (a == null) return above;
+    const inside = zipPrefix(fileEntry() ?? '').split('/').filter(Boolean);
+    return [
+      ...above,
+      { name: a.slice(a.lastIndexOf('/') + 1), href: viewUrl(a) },
+      ...inside.map((name, i) => ({ name, href: viewUrl(a, inside.slice(0, i + 1).join('/') + '/') })),
+    ];
+  });
+
   // ---- editing ----
   // An editor with unsaved changes locks the frame: stepping, closing and in-app navigation say so
   // and do nothing. Browser Back and Forward are not intercepted.
@@ -323,6 +343,9 @@ export function ViewerFrame() {
     return () => offs?.forEach((off) => off());
   });
 
+  let share: PopHandle | undefined;
+
+  /** Under the name when there is no path to show there: a single shared file. */
   const metaLine = () => {
     const e = current();
     const parts: string[] = [];
@@ -339,16 +362,28 @@ export function ViewerFrame() {
   return (
     <div class="vframe vw" role="dialog" aria-label={`Viewer: ${current().name}`} data-viewer-frame>
       <div class="vtop">
-        <Show when={nav()}>
+        <Show
+          when={nav()}
+          fallback={
+            <span class="brand">
+              <BrandMark />
+            </span>
+          }
+        >
           <button class="ibtn" aria-label="Close viewer (Esc)" title="Close (Esc)" onClick={close}>
             <Icon name="close" />
           </button>
         </Show>
         <div class="vname">
           <KindIcon kind={current().kind} />
-          <div style={{ 'min-width': '0' }}>
-            <b data-name>{current().name}</b>
-            <small>{metaLine()}</small>
+          <div class="vname-t">
+            <b data-name title={current().name}>
+              {current().name}
+            </b>
+            <Show when={nav()} fallback={<small>{metaLine()}</small>}>
+              <Breadcrumbs class="vpath" items={place()} home={!single()} />
+              <PathButton items={place()} home={!single()} name={current().name} />
+            </Show>
           </div>
         </div>
         <Show when={nav()}>
@@ -364,19 +399,8 @@ export function ViewerFrame() {
             </button>
           </div>
         </Show>
+        {/* At phone width the bar keeps only `⋯`, whose menu then lists the rest. */}
         <div class="vacts">
-          <Show when={nav()}>
-            <button
-              class="sw"
-              role="switch"
-              aria-checked={sameType() ? 'true' : 'false'}
-              title="Only step through files of this type"
-              onClick={() => setSameType(!sameType())}
-            >
-              <i />
-              <span>Same type only</span>
-            </button>
-          </Show>
           <For each={actions()}>
             {(a) => (
               <button
@@ -391,15 +415,27 @@ export function ViewerFrame() {
               </button>
             )}
           </For>
-          <Show when={archive() == null && !current().isDir}>
-            <Checksum entry={current()} />
+          <Show when={!single()}>
+            <button class="ibtn" aria-label="Search this folder" title="Search this folder (/)" onClick={() => openSearch()}>
+              <Icon name="search" />
+            </button>
           </Show>
+          <ShareButton handle={(h) => (share = h)} />
           <a class="ibtn" href={downloadHref()} download={current().name} aria-label="Download" title="Download">
             <Icon name="download" />
           </a>
-          <a class="ibtn" href={src()} target="_blank" rel="noopener" aria-label="Open raw file" title="Open raw file">
-            <IconExt />
-          </a>
+          <MoreMenu
+            entry={current()}
+            src={src()}
+            download={downloadHref()}
+            actions={actions()}
+            search={!single()}
+            stepping={nav()}
+            sameType={sameType()}
+            setSameType={setSameType}
+            checksum={archive() == null && !current().isDir}
+            onShare={(from) => share?.toggle(from)}
+          />
         </div>
       </div>
       <div class="vstage" ref={(el) => (stage = el)}>

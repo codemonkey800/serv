@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@solidjs/testing-library';
+import { fireEvent, render, screen, within } from '@solidjs/testing-library';
 import { Show } from '@solidjs/web';
 import { flush } from 'solid-js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -92,6 +92,22 @@ async function open(url: string) {
   return { ...r, ...s };
 }
 
+/** Opens the header's `⋯` and returns its popover. */
+function openMore() {
+  fireEvent.click(screen.getByRole('button', { name: 'More' }));
+  flush();
+  return screen.getByRole('dialog', { name: 'More' });
+}
+const closeMore = () => {
+  fireEvent.keyDown(document.body, { key: 'Escape' });
+  flush();
+};
+const rawHref = () => {
+  const more = openMore();
+  const href = within(more).getByText('Open raw file').closest('a')?.getAttribute('href');
+  closeMore();
+  return href;
+};
 const pos = (c: HTMLElement) => c.querySelector('[data-pos]')?.textContent;
 const shownName = (c: HTMLElement) => c.querySelector('[data-name]')?.textContent;
 const where = () => decodeURIComponent(location.pathname) + location.search;
@@ -224,6 +240,7 @@ describe('viewer frame', () => {
 
   it('same type only filters siblings to the current kind and persists', async () => {
     const { container } = await open('/d/b.png?view');
+    openMore();
     const sw = screen.getByRole('switch');
     expect(sw).toHaveAttribute('aria-checked', 'false');
     sw.click();
@@ -232,6 +249,7 @@ describe('viewer frame', () => {
     expect(localStorage.getItem('serv:sameType')).toBe('1');
     expect(sameType()).toBe(true);
     expect(pos(container)).toBe('2 / 3');
+    closeMore();
     press('ArrowRight');
     await settle();
     expect(where()).toBe('/d/d.png?view'); // skips c.txt
@@ -292,8 +310,9 @@ describe('viewer frame', () => {
   it('Download and Open raw point at the file', async () => {
     await open('/d/a.png?view');
     expect(screen.getByLabelText('Download')).toHaveAttribute('href', '/d/a.png?download');
-    expect(screen.getByLabelText('Open raw file')).toHaveAttribute('href', '/d/a.png');
-    expect(screen.getByLabelText('Open raw file')).toHaveAttribute('target', '_blank');
+    const raw = within(openMore()).getByText('Open raw file').closest('a');
+    expect(raw).toHaveAttribute('href', '/d/a.png');
+    expect(raw).toHaveAttribute('target', '_blank');
   });
 
   it('shows actions a viewer sets', async () => {
@@ -305,10 +324,9 @@ describe('viewer frame', () => {
     );
   });
 
-  it('has a checksum button for a file; Esc closes its popover first, then the viewer', async () => {
+  it('opens the checksum from the menu; Esc closes its popover first, then the viewer', async () => {
     const { fetch } = await open('/d/a.png?view');
-    const btn = screen.getByLabelText('Checksum');
-    expect(btn).toHaveAttribute('data-action', 'checksum');
+    const btn = within(openMore()).getByText('Checksum');
     fetch.mockImplementation(async (input: RequestInfo | URL) =>
       String(input).endsWith('?hash') ? new Response('ab'.repeat(32)) : new Response('x'),
     );
@@ -318,6 +336,7 @@ describe('viewer frame', () => {
     fireEvent.keyDown(document.body, { key: 'Escape' });
     flush();
     expect(screen.queryByRole('dialog', { name: 'SHA-256 checksum' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'More' })).toHaveFocus();
     expect(mode()).toBe('view');
     fireEvent.keyDown(document.body, { key: 'Escape' });
     flush();
@@ -364,6 +383,101 @@ describe('viewer frame', () => {
   });
 });
 
+describe('the merged header', () => {
+  const trail = (c: HTMLElement) =>
+    [...c.querySelectorAll<HTMLAnchorElement>('.vpath > a')].map((a) => [a.textContent || 'home', a.getAttribute('href')]);
+
+  it('shows the folders above the file as links, without the file itself', async () => {
+    const { container } = await open('/d/a.png?view');
+    expect(trail(container)).toEqual([
+      ['home', '/'],
+      ['d', '/d/'],
+    ]);
+  });
+
+  it("shows an archive entry's place: the folders, the archive, then the folders inside it", async () => {
+    const { container } = await open(viewUrl('/arch/a.zip', 'pics/x.png'));
+    expect(trail(container)).toEqual([
+      ['home', '/'],
+      ['arch', '/arch/'],
+      ['a.zip', '/arch/a.zip?view'],
+      ['pics', '/arch/a.zip?view&entry=pics%2F'],
+    ]);
+  });
+
+  it('opens the whole path from the phone line; Escape closes it and not the viewer', async () => {
+    await open('/d/a.png?view');
+    const btn = screen.getByRole('button', { name: 'Path: /d' });
+    fireEvent.click(btn);
+    flush();
+    const full = screen.getByRole('dialog', { name: 'Full path' });
+    expect([...full.querySelectorAll('a')].map((a) => a.getAttribute('href'))).toEqual(['/', '/d/']);
+    expect(full).toHaveTextContent('a.png');
+    fireEvent.keyDown(document.body, { key: 'Escape' });
+    flush();
+    expect(screen.queryByRole('dialog', { name: 'Full path' })).toBeNull();
+    expect(btn).toHaveFocus();
+    expect(mode()).toBe('view');
+  });
+
+  it('holds everything the bar hides on a phone, and the file details', async () => {
+    await open('/d/a.png?view');
+    const more = openMore();
+    const narrow = more.querySelector('[data-narrow]') as HTMLElement;
+    expect([...narrow.querySelectorAll('.mi')].map((e) => e.textContent)).toEqual([
+      'Search this folder',
+      'Share',
+      'Download',
+    ]);
+    expect(within(narrow).getByText('Download').closest('a')).toHaveAttribute('href', '/d/a.png?download');
+    expect(within(more).getByLabelText(/^Theme:/)).toBeInTheDocument();
+    expect(more.querySelector('dl')).toHaveTextContent('Namea.pngSize30 BTypePNG image');
+  });
+
+  it("runs the viewer's own actions from the menu, and leaves the bar its icon", async () => {
+    const opened = vi.fn();
+    vi.stubGlobal('open', opened);
+    const { container } = await open('/d/page.html?view');
+    await vi.waitFor(() => expect(container.querySelector('[data-action=open-page]')).not.toBeNull());
+    const item = openMore().querySelector('[data-item=open-page]') as HTMLElement;
+    fireEvent.click(item);
+    flush();
+    expect(opened).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('dialog', { name: 'More' })).toBeNull();
+  });
+
+  it('opens Share from the menu; Escape returns focus to the menu button', async () => {
+    await open('/d/a.png?view');
+    fireEvent.click(within(openMore()).getByText('Share'));
+    flush();
+    expect(screen.queryByRole('dialog', { name: 'More' })).toBeNull();
+    expect(screen.getByRole('dialog', { name: 'Share link' })).toBeInTheDocument();
+    fireEvent.keyDown(document.body, { key: 'Escape' });
+    flush();
+    expect(screen.queryByRole('dialog', { name: 'Share link' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'More' })).toHaveFocus();
+    expect(mode()).toBe('view');
+  });
+
+  it.each([
+    ['an outside press', () => fireEvent.pointerDown(document.body)],
+    ['the window losing focus', () => fireEvent.blur(window)],
+    ['a step to another file', () => press('ArrowRight')],
+  ])('the menu closes on %s', async (_name, act) => {
+    await open('/d/a.png?view');
+    openMore();
+    act();
+    await settle();
+    expect(screen.queryByRole('dialog', { name: 'More' })).toBeNull();
+    expect(mode()).toBe('view');
+  });
+
+  it('has one download link in the bar', async () => {
+    const { container } = await open('/d/a.png?view');
+    expect(container.querySelectorAll('.vtop a[download]')).toHaveLength(1);
+  });
+});
+
 describe('zip entry mode', () => {
   it('shows the entry from the zip route, with the prefix files as siblings', async () => {
     const { container, zipCalls } = await open(viewUrl('/arch/a.zip', 'pics/x.png'));
@@ -381,7 +495,7 @@ describe('zip entry mode', () => {
 
   it('has no checksum button for a zip entry', async () => {
     await open(viewUrl('/arch/a.zip', 'pics/x.png'));
-    expect(screen.queryByLabelText('Checksum')).toBeNull();
+    expect(within(openMore()).queryByText('Checksum')).toBeNull();
   });
 
   it('shows the archive viewer, not a zip entry, for a folder inside the archive', async () => {
@@ -404,7 +518,7 @@ describe('zip entry mode', () => {
     await archiveViewer(container);
     expect(shownName(container)).toBe('a.zip');
     expect(pos(container)).toBe('1 / 3');
-    expect(screen.getByLabelText('Open raw file')).toHaveAttribute('href', '/arch/a.zip');
+    expect(rawHref()).toBe('/arch/a.zip');
     press('ArrowRight');
     await settle();
     expect(where()).toBe('/arch/b.zip?view');
@@ -417,7 +531,7 @@ describe('zip entry mode', () => {
     expect(shownName(container)).toBe('a.zip');
     expect(container.querySelector('[data-viewer-frame]')).toHaveAttribute('aria-label', 'Viewer: a.zip');
     expect(pos(container)).toBe('1 / 3');
-    expect(screen.getByLabelText('Open raw file')).toHaveAttribute('href', '/arch/a.zip');
+    expect(rawHref()).toBe('/arch/a.zip');
     expect(fetch.mock.calls.map((c) => String(c[0])).filter((u) => u.includes('/zip/entry'))).toEqual([]);
   });
 
@@ -541,11 +655,24 @@ describe('single-file mode', () => {
     expect(calls).toContain('/__serv/api/info');
   });
 
+  it('shows the logo where the close button goes, and no path or search', async () => {
+    const { container } = await openSingle(viewUrl(F));
+    expect(container.querySelector('.vtop .brand')).not.toBeNull();
+    expect(container.querySelector('.vtop a.brand')).toBeNull();
+    expect(screen.queryByRole('navigation', { name: 'Breadcrumb' })).toBeNull();
+    expect(screen.queryByLabelText('Search this folder')).toBeNull();
+    expect(screen.getByLabelText('Share')).toBeInTheDocument();
+    const more = openMore();
+    expect(within(more).queryByText('Search this folder')).toBeNull();
+    expect(within(more).getByLabelText(/^Theme:/)).toBeInTheDocument();
+  });
+
   it('has no close button, position group or same-type switch, and Escape does nothing', async () => {
     const { container } = await openSingle(viewUrl(F));
     expect(screen.queryByLabelText(/Close viewer/)).toBeNull();
     expect(container.querySelector('.vpos')).toBeNull();
-    expect(screen.queryByText('Same type only')).toBeNull();
+    expect(within(openMore()).queryByText('Same type only')).toBeNull();
+    closeMore();
     press('Escape');
     await settle();
     expect(location.pathname + location.search).toBe(viewUrl(F));
@@ -554,7 +681,7 @@ describe('single-file mode', () => {
   it('keeps download and open-raw', async () => {
     await openSingle(viewUrl(F));
     expect(screen.getByLabelText('Download')).toHaveAttribute('href', '/notes.txt?download');
-    expect(screen.getByLabelText('Open raw file')).toHaveAttribute('href', '/notes.txt');
+    expect(rawHref()).toBe('/notes.txt');
   });
 
   it('falls back to the name alone when info.file does not match the path', async () => {
@@ -568,7 +695,8 @@ describe('single-file mode', () => {
     expect(shownName(container)).toBe('x.png');
     expect(screen.getByLabelText(/Close viewer/)).toBeInTheDocument();
     expect(pos(container)).toBe('1 / 2');
-    expect(screen.getByText('Same type only')).toBeInTheDocument();
+    expect(within(openMore()).getByText('Same type only')).toBeInTheDocument();
+    closeMore();
     press('ArrowRight');
     await settle();
     expect(location.pathname + location.search).toBe(viewUrl('/pics.zip', 'pics/y.png'));
@@ -686,19 +814,20 @@ describe('edit mode in the frame', () => {
     expect(await lazyEdit(container)).toBeDisabled();
   });
 
-  it('shows the saved size in the header after a save', async () => {
+  it('shows the saved size in the file details after a save', async () => {
     const { puts } = editServer();
     const { container } = await show('/e/c.txt?view');
     fireEvent.click(await lazyEdit(container));
     const field = (await vi.waitFor(() => screen.getByLabelText('Edit c.txt'))) as HTMLTextAreaElement;
     await settle();
-    expect(container.querySelector('.vname small')?.textContent).toContain('5 B');
+    expect(openMore().querySelector('[data-size]')).toHaveTextContent('5 B');
+    closeMore();
     fireEvent.input(field, { target: { value: 'hello, world' } });
     await settle();
     fireEvent.click(container.querySelector('[data-action="save"]')!);
     await settle();
     expect(puts).toEqual([{ name: 'c.txt', body: 'hello, world' }]);
-    expect(container.querySelector('.vname small')?.textContent).toContain('12 B');
+    expect(openMore().querySelector('[data-size]')).toHaveTextContent('12 B');
   });
 
   describe('stepping while editing', () => {
@@ -773,6 +902,14 @@ describe('edit mode in the frame', () => {
       await settle();
       expect(where()).toBe('/e/c.txt?view');
       expect(shownName(container)).toBe('c.txt');
+    });
+
+    it('blocks the links in the path', async () => {
+      const { container } = await dirtyEditor();
+      fireEvent.click(container.querySelector('.vpath > a.last') as Element);
+      await settle();
+      expect(blocked()).toBe(true);
+      expect(where()).toBe('/e/c.txt?view');
     });
 
     it('unlocks once the editor is closed', async () => {
