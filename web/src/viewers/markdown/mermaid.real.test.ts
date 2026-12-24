@@ -1,0 +1,185 @@
+// The real Mermaid and plugins, loaded and configured by the app's own code. Nothing of
+// Mermaid's is mocked here and no plugin is registered here, so a lost registration fails.
+import { beforeAll, describe, expect, it, vi } from 'vitest';
+import pack from '@iconify-json/fa6-solid/icons.json';
+import { drawDiagrams } from './mermaid';
+
+/** The app's icon pack module, watched: whether it was imported, and a switch that breaks it. */
+const faPack = vi.hoisted(() => ({ imports: 0, broken: false }));
+vi.mock('./fa-pack', async (importOriginal) => {
+  faPack.imports++;
+  const real = await importOriginal<typeof import('./fa-pack')>();
+  return {
+    get default() {
+      if (faPack.broken) throw new Error('chunk failed');
+      return real.default;
+    },
+  };
+});
+
+beforeAll(() => {
+  // jsdom prints "Not implemented" on every call. Without a canvas Mermaid measures from its own tables.
+  HTMLCanvasElement.prototype.getContext = () => null;
+});
+
+/** The block the Markdown viewer builds for a ```mermaid fence. */
+function block(src: string): HTMLElement {
+  const b = document.createElement('div');
+  b.className = 'mmd';
+  b.setAttribute('data-mermaid', '');
+  b.innerHTML = '<span class="tag">mermaid</span><pre class="mmd-src"><code></code></pre>';
+  b.querySelector('code')!.textContent = src + '\n';
+  return b;
+}
+
+async function draw(src: string, theme: 'light' | 'dark' = 'light'): Promise<HTMLElement> {
+  const root = document.createElement('div');
+  const b = block(src);
+  root.append(b);
+  await drawDiagrams(root, theme, () => false);
+  return b;
+}
+
+/** Draws a diagram that must succeed, and returns its output element. */
+async function drawn(src: string, theme: 'light' | 'dark' = 'light'): Promise<HTMLElement> {
+  const b = await draw(src, theme);
+  expect(b.querySelector('.mmd-err')?.textContent ?? '').toBe('');
+  expect(b).toHaveClass('ok');
+  return b.querySelector<HTMLElement>('.mmd-out')!;
+}
+
+const paths = (out: Element) => [...out.querySelectorAll('path')].map((p) => p.getAttribute('d'));
+const iconPath = (name: keyof typeof pack.icons) => pack.icons[name].body.match(/ d="([^"]+)"/)![1];
+
+/** Everything in a drawn diagram that could run script or embed content. */
+function violations(root: Element): string[] {
+  const found: string[] = [];
+  for (const el of [root, ...root.querySelectorAll('*')]) {
+    const tag = el.localName.toLowerCase();
+    if (['script', 'foreignobject', 'iframe', 'object', 'embed', 'style'].includes(tag)) found.push(`<${tag}>`);
+    for (const { name, value } of el.attributes) {
+      const n = name.toLowerCase();
+      // Browsers ignore control characters and spaces in a scheme.
+      const v = value.replace(/[\u0000- ]/g, '').toLowerCase();
+      if (n.startsWith('on')) found.push(`<${tag} ${n}>`);
+      else if (['href', 'xlink:href', 'src'].includes(n)) {
+        if (/^(javascript|vbscript|data):/.test(v) && !/^data:image\/(png|jpeg|gif|webp)[;,]/.test(v))
+          found.push(`<${tag} ${n}="${value}">`);
+      } else if (/url\((?!#)|@import|javascript:/.test(v) && !n.startsWith('aria-') && !n.startsWith('data-'))
+        found.push(`<${tag} ${n}="${value}">`);
+    }
+  }
+  return found;
+}
+
+const FLOW = 'flowchart LR\n  A[Start] --> B[End]';
+
+describe('Mermaid with its plugins', { timeout: 30_000 }, () => {
+  // The icon tests depend on this order: the pack stays loaded once a diagram has used it.
+  it('does not load the icon pack for a diagram with no icon', async () => {
+    await drawn(FLOW);
+    expect(faPack.imports).toBe(0);
+  });
+
+  it('keeps the diagram when the icon pack fails to load, and draws the icon the next time', async () => {
+    const src = 'flowchart LR\n  A["fa:fa-user Me"]';
+    faPack.broken = true;
+    const failed = await drawn(src);
+    expect(failed.textContent).toContain('fa:fa-user');
+    expect(paths(failed)).not.toContain(iconPath('user'));
+
+    faPack.broken = false;
+    const retried = await drawn(src);
+    expect(retried.textContent).not.toContain('fa:fa-');
+    expect(paths(retried)).toContain(iconPath('user'));
+  });
+
+  it.each([
+    ['fa:fa-user', 'user'],
+    ['fas:fa-user', 'user'],
+    // A Font Awesome 5 name, which the pack has only through the alias map.
+    ['fa:fa-home', 'house'],
+  ] as const)('draws %s as an icon', async (label, name) => {
+    const out = await drawn(`flowchart LR\n  A["${label} Me"]`);
+    expect(out.textContent).not.toContain(':fa-');
+    expect(out.textContent).toContain('Me');
+    expect(paths(out)).toContain(iconPath(name));
+    expect(faPack.imports).toBe(1);
+  });
+
+  it.each(['fa:fa-nope-nope', 'fab:fa-github'])('draws %s blank rather than as text', async (label) => {
+    const out = await drawn(`flowchart LR\n  A["${label} Me"]`);
+    expect(out.textContent).not.toContain(':fa-');
+    expect(out.textContent).toContain('Me');
+  });
+
+  it('draws math', async () => {
+    const out = await drawn('flowchart LR\n  A["$$x^2$$"]');
+    expect(out.querySelector('[role="math"]')).not.toBeNull();
+    expect(out.textContent).not.toContain('$$');
+  });
+
+  it('draws the hand-drawn look', async () => {
+    const plain = paths(await drawn(FLOW)).length;
+    const sketched = paths(await drawn(`---\nconfig:\n  look: handDrawn\n---\n${FLOW}`)).length;
+    expect(sketched).toBeGreaterThan(plain);
+  });
+
+  it("draws with Mermaid 12's colours in both themes", async () => {
+    const light = (await drawn(FLOW)).innerHTML.toLowerCase();
+    expect(light).toContain('#ececff');
+    expect(light).not.toContain('#1f2020');
+    const dark = (await drawn(FLOW, 'dark')).innerHTML.toLowerCase();
+    expect(dark).toContain('#1f2020');
+    expect(dark).not.toContain('#ececff');
+  });
+
+  it('keeps the source and shows the error for an invalid diagram', async () => {
+    const b = await draw('flowchart LR\n  A[');
+    expect(b).not.toHaveClass('ok');
+    expect(b.querySelector('.mmd-src')!.textContent).toBe('flowchart LR\n  A[\n');
+    expect(b.querySelector('.mmd-src ~ .mmd-err')!.textContent).not.toBe('');
+    expect(b.querySelector('svg')).toBeNull();
+  });
+});
+
+describe('Mermaid at the strict security level', { timeout: 30_000 }, () => {
+  it('has a check that finds hostile markup', () => {
+    const div = document.createElement('div');
+    div.innerHTML =
+      '<svg><script></script><foreignObject></foreignObject><rect onclick="x()" style="fill:url(/a)"></rect>' +
+      '<a href=" Java\tScript:x()"></a><image href="data:image/svg+xml,x"></image></svg>';
+    expect(violations(div)).toHaveLength(6);
+  });
+
+  it.each([
+    ['a script and an error handler in labels', 'flowchart LR\n  A["<script>alert(1)</script>"] --> B["<img src=x onerror=alert(1)>"]'],
+    ['a click handler on a tag', 'flowchart LR\n  A["<b onclick=alert(1)>bold</b>"]'],
+    ['a javascript: anchor in a label', "flowchart LR\n  A[\"<a href='javascript:alert(1)'>go</a>\"]"],
+    ['click to javascript:', 'flowchart LR\n  A[Go]\n  click A "javascript:alert(1)"'],
+    ['click href in mixed case', 'flowchart LR\n  A[Go]\n  click A href "JaVaScRiPt:alert(1)"'],
+    ['click to a data: page', 'flowchart LR\n  A[Go]\n  click A "data:text/html,<script>alert(1)</script>"'],
+    ['click to a callback', 'flowchart LR\n  A --> B\n  click B call alert()'],
+    ['a Markdown link to javascript:', 'flowchart LR\n  A["`[go](javascript:alert(1))`"]'],
+    ['a sequence actor link', 'sequenceDiagram\n  participant A\n  link A: x @ javascript:alert(1)\n  A->>A: hi'],
+    ['class diagram click and link', 'classDiagram\n  class A\n  class B\n  click A href "javascript:alert(1)"\n  link B "javascript:alert(1)"'],
+    [
+      'an init directive that loosens security',
+      '%%{init: {"securityLevel":"loose","themeCSS":"rect { fill: url(javascript:alert(1)) }"}}%%\n' +
+        'flowchart LR\n  A["<script>alert(1)</script>"]\n  click A "javascript:alert(1)"',
+    ],
+    ['a javascript: image', "flowchart LR\n  A[\"<img src='javascript:alert(1)'>\"]"],
+    [
+      'an SVG data: image',
+      "flowchart LR\n  A[\"<img src='data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 onload=%22alert(1)%22/>'>\"]",
+    ],
+  ])('stays inert with %s', async (_, src) => {
+    expect(violations(await drawn(src))).toEqual([]);
+  });
+
+  it('keeps a safe link', async () => {
+    const out = await drawn('flowchart LR\n  A[Go]\n  click A "https://example.com/safe"');
+    expect(out.querySelector('a')?.getAttribute('href')).toBe('https://example.com/safe');
+    expect(violations(out)).toEqual([]);
+  });
+});
