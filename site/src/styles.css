@@ -950,12 +950,7 @@ footer nav {
   font-size: 14px;
 }
 
-.clip-control[aria-disabled="true"] {
-  color: var(--muted);
-  cursor: default;
-}
-
-.clip-control:not([aria-disabled="true"]):hover {
+.clip-control:hover {
   background: var(--surface);
 }
 
