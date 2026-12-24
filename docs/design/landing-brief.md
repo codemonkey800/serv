@@ -1,6 +1,6 @@
 # Landing page surface brief
 
-Target: `site/src/index.html`. Mockup: [mockups/landing-directions.html](mockups/landing-directions.html).
+Target: `site/src/index.html`. Mockups: [mockups/landing.html](mockups/landing.html) (the page: composition and final copy) and [mockups/landing-directions.html](mockups/landing-directions.html) (the round that picked `house`).
 
 ## Scope and mode
 
@@ -25,9 +25,25 @@ The static landing page for serv in `site/`. Visitor mode: Persuade.
 - No testimonials, counts, benchmarks or version numbers.
 - No image generation, so the build is code-led.
 
+## Direction contract
+
+**THESIS:** The page is a sheet of serv itself: a headline, one command, and the product at full width. It refuses the centred hero over a grid of feature cards.
+
+**OWN-WORLD:** White sheets, hairline rules, ink type, 4/6/8 px corners, no shadows. Biro blue `#1A4BE0` only on actions, links, focus and selection; night `#0A0D14` with sky blue `#5AB9FC` in dark. Geist, with Geist Mono for commands, file names and addresses.
+
+**STORY:** One command makes a folder a web app. Real captures prove it; the visitor copies an install command.
+
+**FIRST VIEWPORT:** Header, a one-line 96 px headline, one sentence, a full-width command field with install tabs and a blue Copy, then the demo at full width running past the fold.
+
+**FORM:** serv's own listing, inherited, outside the seven rolled forms; picked at H1. Signature: the viewers are a file list; a row opens its capture beside it with its `?view` address, and `/` filters the list. Motion: only what you act on moves, on `cubic-bezier(.22,1,.36,1)`: selection 150 ms, viewer wipe 320 ms, Copy swap 150 ms; the first viewer wipes open once on scroll into view. `seed:4b4c576f13c3601c`
+
+**FINISH:** unreviewed and undocumented is unfinished; this build ends with the finish review, the verdict, DESIGN.md, and every shipping raster carrying its provenance
+
 ## Candidate directions
 
-### `house`: Sheet and biro (recommended)
+The record of the round. H1 chose `house`.
+
+### `house`: Sheet and biro (chosen)
 
 - **Thesis:** the page is a sheet of the app itself: headline, one command, product at full width.
 - **Palette:** `#FFFFFF` sheet, `#111111` ink, `#E4E4E4` hairline, `#1A4BE0` biro blue; dark `#0A0D14` night, `#5AB9FC` sky blue.
@@ -85,7 +101,3 @@ Latin subsets, from the Fontsource package tarballs. All SIL OFL 1.1.
 | Character reference sheet | declined | the control lights the part of the capture it governs |
 | Bioluminescent night sea | declined | rest is one ink; only what you act on takes the second |
 | Gardens of Versailles | declined | one fold line down the page, every section opening off it |
-
-## Unresolved
-
-- The direction pick (H1). The mockup's decision `direction` recommends `house`.
