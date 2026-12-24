@@ -81,8 +81,9 @@
 .md .mmd-out foreignObject :is(p,ul,ol,dl,blockquote,table,pre,details,hr,li){margin:0}
 .md .mmd-out foreignObject :is(ul,ol){padding-left:40px}
 .md .mmd-out foreignObject code{font:revert;padding:0;background:none;border:0}
-/* base.css's `kbd`, which the label was measured with. */
-.md .mmd-out foreignObject kbd{display:inline;font:var(--fw-regular) 12px/1 var(--font-mono);padding:4px 6px;border:1px solid var(--c-border-strong)}
+/* base.css's `kbd`, which the label was measured with, less some top and bottom padding: on an inline
+   box it takes no room, so it would be clipped. */
+.md .mmd-out foreignObject kbd{display:inline;font:var(--fw-regular) 12px/1 var(--font-mono);padding:1px 6px;border:1px solid var(--c-border-strong)}
 .md .mmd-out foreignObject pre{padding:0;background:none;border:0;font:revert;overflow:visible}
 .md .mmd-out foreignObject blockquote{border:0;padding:0}
 .md .mmd-out foreignObject hr{height:revert;border:revert;background:none}

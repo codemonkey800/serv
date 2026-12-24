@@ -27,9 +27,11 @@ describe('a diagram label', () => {
     expect(document.getElementById('label')!.matches(selector)).toBe(false);
   });
 
-  it.each(['font', 'padding', 'border'])("draws a <kbd> with base.css's %s", (property) => {
-    const value = declared(base, 'kbd', property);
-    expect(value).toBeDefined();
-    expect(declared(css, '.md .mmd-out foreignObject kbd', property)).toBe(value);
+  // Each of these sets the width of the box, which the label was measured with.
+  it("draws a <kbd> as wide as base.css's", () => {
+    const rule = '.md .mmd-out foreignObject kbd';
+    const sides = (padding: string) => padding.split(' ')[1];
+    for (const property of ['font', 'border']) expect(declared(css, rule, property)).toBe(declared(base, 'kbd', property));
+    expect(sides(declared(css, rule, 'padding')!)).toBe(sides(declared(base, 'kbd', 'padding')!));
   });
 });
