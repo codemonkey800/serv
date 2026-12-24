@@ -92,13 +92,79 @@ function srcsetUrls(value) {
   return Array.from(value.matchAll(/[\s,]*(\S*[^\s,])(?:,|[^,]*)/g), (match) => match[1]);
 }
 
-/** The contents of every string literal in a script, skipping comments. */
+/** Scan string literals in the site's scripts, including inside template expressions. */
 export function jsStrings(code) {
   const tokens =
-    /\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|"((?:\\.|[^"\\\n])*)"|'((?:\\.|[^'\\\n])*)'|`((?:\\.|[^`\\])*)`/g;
-  return Array.from(code.matchAll(tokens), (match) => match[1] ?? match[2] ?? match[3]).filter(
-    (string) => string !== undefined,
-  );
+    /\s+|\/\/[^\r\n\u2028\u2029]*|\/\*[\s\S]*?(?:\*\/|$)|"((?:\\[\s\S]|[^"\\\r\n])*)"|'((?:\\[\s\S]|[^'\\\r\n])*)'|[$\w]+|\?\.|\+\+|--|[^\s]/y;
+  const templatePart = /((?:\\[\s\S]|[^`\\$]|\$(?!\{))*)(`|\$\{|$)/y;
+  const regexLiteral = /\/(?:\\[^\r\n]|\[(?:\\[^\r\n]|[^\]\\\r\n])*\]|[^/\\[\r\n])+\/[a-z]*/iy;
+  const controlHead = /^(if|while|for|with|switch|catch)$/;
+  const expressionPunctuation = /^[({\[;,=:+*/%!&|^~?<>-]$/;
+  const expressionKeyword = /^(await|case|delete|in|instanceof|new|return|throw|typeof|void|yield)$/;
+  const statementStart = /^(;|do|else|finally|try)$/;
+  const strings = [];
+  let cursor = 0;
+
+  function scanTemplate() {
+    let string = '';
+    while (cursor < code.length) {
+      templatePart.lastIndex = cursor;
+      const part = templatePart.exec(code);
+      if (!part) break;
+      cursor = templatePart.lastIndex;
+      string += part[1];
+      if (part[2] !== '${') break;
+      // Keep interpolation boundaries so the resulting path is still recognized as dynamic.
+      string += '${}';
+      scan(true);
+    }
+    strings.push(string);
+  }
+
+  function scan(inTemplate = false) {
+    const parens = [];
+    const braces = [];
+    let afterMemberAccess = false;
+    let openingControlHead = false;
+    let canStartRegex = true;
+    let statement = !inTemplate;
+    while (cursor < code.length) {
+      tokens.lastIndex = cursor;
+      const [token, doubleQuoted, singleQuoted] = tokens.exec(code);
+      cursor = tokens.lastIndex;
+      if (/^\s/.test(token) || token.startsWith('//') || token.startsWith('/*')) continue;
+      if (token === '}' && inTemplate && braces.length === 0) return;
+
+      // A slash after an expression is division. A control head starts a statement.
+      if (token === '(') parens.push(openingControlHead);
+      if (token === '{') braces.push(statement);
+      const afterControl = token === ')' && parens.pop();
+      const afterBlock = token === '}' && braces.pop();
+      let tokenType = token;
+      if (token === '/' && canStartRegex) {
+        regexLiteral.lastIndex = cursor - 1;
+        if (regexLiteral.test(code)) {
+          cursor = regexLiteral.lastIndex;
+          tokenType = 'regex';
+        }
+      }
+      if (tokenType === '`') scanTemplate();
+      else if (doubleQuoted !== undefined || singleQuoted !== undefined) {
+        strings.push(doubleQuoted ?? singleQuoted);
+      }
+      statement =
+        afterControl || afterBlock || (!afterMemberAccess && statementStart.test(tokenType)) ||
+        (tokenType === '{' && statement);
+      canStartRegex =
+        statement || expressionPunctuation.test(tokenType) ||
+        (!afterMemberAccess && expressionKeyword.test(tokenType));
+      openingControlHead = !afterMemberAccess && controlHead.test(tokenType);
+      afterMemberAccess = tokenType === '.' || tokenType === '?.';
+    }
+  }
+
+  scan();
+  return strings;
 }
 
 // Browsers drop tabs and newlines from URLs and read backslashes as slashes.
@@ -179,10 +245,11 @@ function mediaName(url) {
 function referencedMedia(sources) {
   const names = new Set();
   for (const { refs, scripts } of sources) {
-    const strings = scripts
+    const scriptUrls = scripts
       .flatMap(jsStrings)
-      .flatMap((string) => (/^\s*(\.\/)?media\//.test(string) ? srcsetUrls(string) : [string]));
-    for (const url of [...refs.map((ref) => ref.url), ...strings]) {
+      .flatMap((string) => string.replace(/\\(?=["'`])/g, '').match(/[^\s"'`<>(),]+/g) ?? [])
+      .map((word) => word.replace(/^[-:\w]+=/, '')); // Unquoted HTML attributes.
+    for (const url of [...refs.map((ref) => ref.url), ...scriptUrls]) {
       const name = mediaName(url);
       if (name) names.add(name);
     }

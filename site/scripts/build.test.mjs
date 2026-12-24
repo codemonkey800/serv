@@ -103,6 +103,49 @@ test('finds media in poster, href, content, CSS url() and scripts', async (t) =>
   assert.deepEqual(copied.sort(), names.sort());
 });
 
+const scriptMedia = [
+  `a.innerHTML = '<img src="media/markup.png?v=1#top">';`,
+  `b.style.backgroundImage = 'url(media/background.png)';`,
+  'a.innerHTML = `<div>${visible ? `<img src="media/nested.png">` : ""}<img src=media/outer.png></div>`;',
+  String.raw`const pattern = /\/*$/;`,
+  String.raw`if (visible) /[/*'\"]/.test(value);`,
+  `a.src = 'media/after-regex.png';`,
+  `const ratio = total / sizes['media/division.png'] / count;`,
+  `// a.src = 'media/line-comment.png';`,
+  `/* a.src = 'media/block-comment.png'; */`,
+  'a.innerHTML = `<img src="media/prefix-${sizes[0] ?? "small"}.png">`;',
+  `a.src = 'https://example.com/media/external.png';`,
+].join('\n');
+const scriptMediaNames = [
+  'after-regex.png',
+  'background.png',
+  'division.png',
+  'markup.png',
+  'nested.png',
+  'outer.png',
+];
+
+test('copies literal media from script markup, CSS and nested templates', async (t) => {
+  const dirs = await fixture(t, {
+    src: { 'main.js': scriptMedia },
+    images: Object.fromEntries(scriptMediaNames.map((name) => [name, name])),
+  });
+  await build(dirs);
+  assert.deepEqual((await fs.readdir(path.join(dirs.outDir, 'media'))).sort(), scriptMediaNames);
+});
+
+test('lists missing literal media in scripts without writing output', async (t) => {
+  const dirs = await fixture(t, { src: { 'main.js': scriptMedia } });
+  await assert.rejects(build(dirs), (error) => {
+    assert.equal(
+      error.message,
+      `referenced media missing from ${dirs.imagesDir}:\n${scriptMediaNames.map((name) => `  media/${name}`).join('\n')}`,
+    );
+    return true;
+  });
+  assert.equal(await exists(dirs.outDir), false);
+});
+
 test('lists every missing media file in one error and writes nothing', async (t) => {
   const dirs = await fixture(t, {
     src: { 'index.html': '<img src="media/one.png"><img src="media/two.png">' },
