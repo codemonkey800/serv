@@ -19,19 +19,18 @@
     let playing = false;
 
     function render(action) {
-      source.media = playing ? '(prefers-reduced-motion: no-preference)' : 'not all';
+      source.media = playing ? 'all' : 'not all';
       button.textContent = action;
       button.setAttribute('aria-label', action + ': ' + button.dataset.clipName);
     }
 
     function reset() {
       playing = !motion.matches;
-      button.setAttribute('aria-disabled', String(motion.matches));
-      render(playing ? 'Show still' : 'Motion off');
+      button.hidden = !motion.matches;
+      render('Play clip');
     }
 
     button.addEventListener('click', () => {
-      if (motion.matches) return;
       playing = !playing;
       render(playing ? 'Show still' : 'Play clip');
     });
@@ -42,7 +41,6 @@
     });
     motion.addEventListener('change', reset);
     reset();
-    button.hidden = false;
   }
 
   const easing = 'cubic-bezier(.22, 1, .36, 1)';
