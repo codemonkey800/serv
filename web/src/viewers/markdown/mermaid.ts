@@ -11,14 +11,17 @@ const SOLID = ['fa', 'fas'];
 const faPack = () => import('./fa-pack').then((f) => f.default);
 
 async function load(): Promise<Mermaid> {
-  const [{ default: mermaid }, { math }, { handDrawn }, { icons }, { htmlLabels }] = await Promise.all([
+  const [{ default: mermaid }, { math }, { handDrawn }, { icons }, { htmlLabels }, grid, elk] = await Promise.all([
     import('mermaid'),
     import('@mermaid-js/plugin-math'),
     import('@mermaid-js/plugin-hand-drawn'),
     import('@mermaid-js/plugin-icons'),
     import('@mermaid-js/plugin-html-labels'),
+    import('@mermaid-js/layout-grid'),
+    import('@mermaid-js/layout-elk'),
   ]);
-  await mermaid.registerPlugins([math, handDrawn, icons, guardServMedia(htmlLabels)]);
+  // The layouts load their engines only for a diagram that names one.
+  await mermaid.registerPlugins([math, handDrawn, icons, guardServMedia(htmlLabels), grid.default, elk.default]);
   // Mermaid runs a loader only for a diagram that names its pack, and again after one fails.
   mermaid.registerIconPacks(SOLID.map((name) => ({ name, loader: faPack })));
   return mermaid;

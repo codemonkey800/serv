@@ -30,6 +30,8 @@ vi.mock('@mermaid-js/plugin-math', () => ({ math: { id: 'math' } }));
 vi.mock('@mermaid-js/plugin-hand-drawn', () => ({ handDrawn: { id: 'hand-drawn' } }));
 vi.mock('@mermaid-js/plugin-icons', () => ({ icons: { id: 'icons' } }));
 vi.mock('@mermaid-js/plugin-html-labels', () => ({ htmlLabels: { id: 'html-labels' } }));
+vi.mock('@mermaid-js/layout-grid', () => ({ default: { id: 'grid' } }));
+vi.mock('@mermaid-js/layout-elk', () => ({ default: { id: 'elk' } }));
 
 function file(name: string, over: Partial<Entry> = {}, dir = '/docs/'): Entry {
   const markdown = /\.(md|markdown|mdx)$/i.test(name);

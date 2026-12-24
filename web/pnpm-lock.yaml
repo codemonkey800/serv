@@ -11,6 +11,12 @@ importers:
       '@iconify-json/fa6-solid':
         specifier: ^1.2.4
         version: 1.2.4
+      '@mermaid-js/layout-elk':
+        specifier: ^13.0.0
+        version: 13.0.0(@mermaid-js/core@13.0.0)
+      '@mermaid-js/layout-grid':
+        specifier: ^13.0.0
+        version: 13.0.0(@mermaid-js/core@13.0.0)
       '@mermaid-js/plugin-hand-drawn':
         specifier: ^13.0.0
         version: 13.0.0(@mermaid-js/core@13.0.0)
@@ -396,6 +402,18 @@ packages:
     peerDependencies:
       '@mermaid-js/core': 13.0.0
       '@mermaid-js/shared': 13.0.0
+
+  '@mermaid-js/layout-elk@13.0.0':
+    resolution: {integrity: sha512-Lf3/uJ6U989ygPYG4QA0kjald1vNONrsEXBCtdBU6sz8Nsek7t+oX3DnrnDOoJnSl2yj5w4dppDIDCmKL2sveQ==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@mermaid-js/core': 13.0.0
+
+  '@mermaid-js/layout-grid@13.0.0':
+    resolution: {integrity: sha512-YiqF3j8QviOUYBpdQBWwC2jKSQ9njuASegOxEB2OXGpNu0xDmY+bnuj+Zl0dEfKDcP8uM92AEPv2p8Kqpb/nHQ==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@mermaid-js/core': 13.0.0
 
   '@mermaid-js/mermaid-base@13.0.0':
     resolution: {integrity: sha512-PwJMOTxGztNyocJeGWtWVtny3xnPdWjFK74q+LKk8zOWjjD0n10R00TStRT2AM+Bb9bieRM6axzNrioW/1Yi8A==}
@@ -1032,6 +1050,9 @@ packages:
 
   dompurify@3.5.2:
     resolution: {integrity: sha512-RvrJuC66vrhoj+qX7KJCM8b4831WYkav0NakRZhnAT283CIBYTfl87wAkqO6r9OPKJDoaNcMexNQRIDW94azOg==}
+
+  elkjs@0.12.0:
+    resolution: {integrity: sha512-YZcKynxVxYoKIOEpywEPwCFdg+BTbxQRNf3pbwdDCvc8O3kQD8bmIwSxKU1eOTVc4Xo+VG9Te+575mlfvOrhEQ==}
 
   emoji-regex@8.0.0:
     resolution: {integrity: sha512-MSjYzcWNOA0ewAHpz0MxpYFvwg6yjy1NG3xteoqz644VCo/RPgnr1/GGt+ic3iJTzQ8Eu3TdM14SawnVUmGE6A==}
@@ -1890,6 +1911,15 @@ snapshots:
       '@mermaid-js/core': 13.0.0
       '@mermaid-js/shared': 13.0.0(@mermaid-js/core@13.0.0)
 
+  '@mermaid-js/layout-elk@13.0.0(@mermaid-js/core@13.0.0)':
+    dependencies:
+      '@mermaid-js/core': 13.0.0
+      elkjs: 0.12.0
+
+  '@mermaid-js/layout-grid@13.0.0(@mermaid-js/core@13.0.0)':
+    dependencies:
+      '@mermaid-js/core': 13.0.0
+
   '@mermaid-js/mermaid-base@13.0.0':
     dependencies:
       '@mermaid-js/core': 13.0.0
@@ -2367,6 +2397,8 @@ snapshots:
   dompurify@3.5.2:
     optionalDependencies:
       '@types/trusted-types': 2.0.7
+
+  elkjs@0.12.0: {}
 
   emoji-regex@8.0.0: {}
 

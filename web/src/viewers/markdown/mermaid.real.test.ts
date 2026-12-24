@@ -226,6 +226,21 @@ describe("Mermaid 12's look", { timeout: 30_000 }, () => {
   });
 });
 
+describe('diagram layouts', { timeout: 30_000 }, () => {
+  // A cycle over a diamond, which the three engines lay out differently.
+  const EDGES = '  A --> B\n  A --> C\n  B --> D\n  C --> D\n  D --> A';
+  const viewBox = async (src: string) => (await drawn(src)).querySelector('svg')!.getAttribute('viewBox');
+
+  // Without its plugin Mermaid draws a named layout with its own engine, with a warning only.
+  it.each([
+    ['layout: grid', `---\nconfig:\n  layout: grid\n---\nflowchart TD\n${EDGES}`],
+    ['layout: elk', `---\nconfig:\n  layout: elk\n---\nflowchart TD\n${EDGES}`],
+    ['flowchart-elk', `flowchart-elk TD\n${EDGES}`],
+  ])('draws %s with its own engine', async (_, src) => {
+    expect(await viewBox(src)).not.toBe(await viewBox(`flowchart TD\n${EDGES}`));
+  });
+});
+
 describe('Mermaid at the strict security level', { timeout: 30_000 }, () => {
   it('has a check that finds hostile markup', () => {
     const div = document.createElement('div');

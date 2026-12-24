@@ -51,6 +51,8 @@ vi.mock('@mermaid-js/plugin-math', () => ({ math: { id: 'math' } }));
 vi.mock('@mermaid-js/plugin-hand-drawn', () => ({ handDrawn: { id: 'hand-drawn' } }));
 vi.mock('@mermaid-js/plugin-icons', () => ({ icons: { id: 'icons' } }));
 vi.mock('@mermaid-js/plugin-html-labels', () => ({ htmlLabels: { id: 'html-labels' } }));
+vi.mock('@mermaid-js/layout-grid', () => ({ default: { id: 'grid' } }));
+vi.mock('@mermaid-js/layout-elk', () => ({ default: { id: 'elk' } }));
 
 function entry(name: string, size = 100, path = '/docs/' + name): Entry {
   return { name, path, kind: 'markdown', mime: 'text/markdown', size, mtime: 0, isDir: false, isSymlink: false, hidden: false };
@@ -865,7 +867,7 @@ describe('loading mermaid', () => {
     await drawDiagrams(doc('three'), 'light', live);
     await drawDiagrams(first, 'dark', live);
     expect(mm.renders).toHaveLength(5);
-    expect(mm.registered).toEqual([['math', 'hand-drawn', 'icons', 'html-labels']]);
+    expect(mm.registered).toEqual([['math', 'hand-drawn', 'icons', 'html-labels', 'grid', 'elk']]);
     expect(mm.packs).toHaveLength(1);
   });
 
