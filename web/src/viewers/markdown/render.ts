@@ -183,7 +183,8 @@ function isExternal(href: string): boolean {
   return /^https?:\/\//i.test(href) || href.startsWith('//');
 }
 
-function isServMediaUrl(ref: string): boolean {
+/** True when the browser would fetch `ref`, as written in the page, from a `/__serv/` route. */
+export function isServMediaUrl(ref: string): boolean {
   let url: URL;
   try {
     url = new URL(ref, document.baseURI);

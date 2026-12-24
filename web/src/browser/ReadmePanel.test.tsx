@@ -20,9 +20,18 @@ vi.mock('../viewers/markdown/article', async (orig) => {
 vi.mock('mermaid', () => ({
   default: {
     initialize: () => {},
-    render: async (id: string) => ({ svg: `<svg id="${id}"><g/></svg>` }),
+    render: async (id: string) => ({ svg: `<svg id="${id}"><g/></svg>`, warnings: [] }),
+    parse: async () => ({ diagramType: 'flowchart-v2', config: {}, warnings: [] }),
+    registerPlugins: async () => {},
+    registerIconPacks: () => {},
   },
 }));
+vi.mock('@mermaid-js/plugin-math', () => ({ math: { id: 'math' } }));
+vi.mock('@mermaid-js/plugin-hand-drawn', () => ({ handDrawn: { id: 'hand-drawn' } }));
+vi.mock('@mermaid-js/plugin-icons', () => ({ icons: { id: 'icons' } }));
+vi.mock('@mermaid-js/plugin-html-labels', () => ({ htmlLabels: { id: 'html-labels' } }));
+vi.mock('@mermaid-js/layout-grid', () => ({ default: { id: 'grid' } }));
+vi.mock('@mermaid-js/layout-elk', () => ({ default: { id: 'elk' } }));
 
 function file(name: string, over: Partial<Entry> = {}, dir = '/docs/'): Entry {
   const markdown = /\.(md|markdown|mdx)$/i.test(name);

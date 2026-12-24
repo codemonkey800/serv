@@ -10,6 +10,13 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@iconify-json/fa6-solid": "^1.2.4",
+    "@mermaid-js/layout-elk": "^13.0.0",
+    "@mermaid-js/layout-grid": "^13.0.0",
+    "@mermaid-js/plugin-hand-drawn": "^13.0.0",
+    "@mermaid-js/plugin-html-labels": "13.0.0",
+    "@mermaid-js/plugin-icons": "^13.0.0",
+    "@mermaid-js/plugin-math": "^13.0.0",
     "@solidjs/web": "^2",
     "@tanstack/virtual-core": "^3.22.2",
     "dompurify": "^3.5.2",
@@ -17,7 +24,7 @@
     "markdown-it-anchor": "^10.1.0",
     "markdown-it-footnote": "^4.1.0",
     "markdown-it-task-lists": "^2.1.1",
-    "mermaid": "^12.4.1",
+    "mermaid": "^13.0.0",
     "papaparse": "^5.7.2",
     "pdfjs-dist": "^6.5.438",
     "qrcode": "^1.5.4",

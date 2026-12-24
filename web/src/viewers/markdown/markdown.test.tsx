@@ -14,8 +14,16 @@ import { docBase, fenceLang, hasMermaid, linkRef, rawRef, renderMarkdown, slugif
 const mm = vi.hoisted(() => ({
   imported: 0,
   init: [] as { theme?: string; securityLevel?: string }[],
+  parses: 0,
   renders: [] as string[],
   fail: false,
+  /** The plugin ids of each registerPlugins call. */
+  registered: [] as string[][],
+  failRegister: false,
+  /** The packs of each registerIconPacks call. */
+  packs: [] as { name: string; loader?: () => unknown; icons?: { icons: Record<string, unknown> } }[][],
+  /** The source whose renders warn about an icon. */
+  iconWarning: '',
 }));
 vi.mock('mermaid', () => {
   mm.imported++;
@@ -25,11 +33,30 @@ vi.mock('mermaid', () => {
       render: async (id: string, src: string) => {
         mm.renders.push(src);
         if (mm.fail) throw new Error('Parse error on line 1');
-        return { svg: `<svg id="${id}" data-theme-drawn="${mm.init.at(-1)?.theme}"><g/></svg>` };
+        const warnings = src === mm.iconWarning ? [{ code: 'ICON_NOT_RENDERED' }] : [];
+        return { svg: `<svg id="${id}" data-theme-drawn="${mm.init.at(-1)?.theme}"><g/></svg>`, warnings };
       },
+      parse: async () => {
+        mm.parses++;
+        return { diagramType: 'flowchart-v2', config: {}, warnings: [] };
+      },
+      registerPlugins: async (plugins: { id: string }[]) => {
+        mm.registered.push(plugins.map((p) => p.id));
+        if (mm.failRegister) {
+          mm.failRegister = false;
+          throw new Error('registration failed');
+        }
+      },
+      registerIconPacks: (packs: (typeof mm.packs)[number]) => void mm.packs.push(packs),
     },
   };
 });
+vi.mock('@mermaid-js/plugin-math', () => ({ math: { id: 'math' } }));
+vi.mock('@mermaid-js/plugin-hand-drawn', () => ({ handDrawn: { id: 'hand-drawn' } }));
+vi.mock('@mermaid-js/plugin-icons', () => ({ icons: { id: 'icons' } }));
+vi.mock('@mermaid-js/plugin-html-labels', () => ({ htmlLabels: { id: 'html-labels' } }));
+vi.mock('@mermaid-js/layout-grid', () => ({ default: { id: 'grid' } }));
+vi.mock('@mermaid-js/layout-elk', () => ({ default: { id: 'elk' } }));
 
 function entry(name: string, size = 100, path = '/docs/' + name): Entry {
   return { name, path, kind: 'markdown', mime: 'text/markdown', size, mtime: 0, isDir: false, isSymlink: false, hidden: false };
@@ -61,8 +88,13 @@ const html = (md: string, b = base) => {
 
 beforeEach(() => {
   mm.init = [];
+  mm.parses = 0;
   mm.renders = [];
   mm.fail = false;
+  mm.registered = [];
+  mm.failRegister = false;
+  mm.packs = [];
+  mm.iconWarning = '';
   localStorage.clear();
   history.replaceState(null, '', '/docs/notes.md?view');
   theme().setMode('light');
@@ -447,15 +479,20 @@ describe('mermaid', () => {
     await vi.waitFor(() => expect(container.querySelector('.mmd-out svg')).not.toBeNull());
     expect(mm.imported).toBe(1);
     expect(mm.renders).toEqual(['graph TD; A-->B']);
-    expect(mm.init.at(-1)).toMatchObject({ securityLevel: 'strict', theme: 'default' });
+    expect(mm.init.at(-1)).toMatchObject({
+      securityLevel: 'strict',
+      theme: 'classic',
+      fontFamily: '"trebuchet ms", verdana, arial, sans-serif',
+      imageLabels: true,
+    });
     expect(container.querySelector('.mmd')?.classList.contains('ok')).toBe(true);
 
     theme().setMode('dark');
     flush();
     await vi.waitFor(() =>
-      expect(container.querySelector('.mmd-out svg')?.getAttribute('data-theme-drawn')).toBe('dark'),
+      expect(container.querySelector('.mmd-out svg')?.getAttribute('data-theme-drawn')).toBe('classic-dark'),
     );
-    expect(mm.init.at(-1)).toMatchObject({ securityLevel: 'strict', theme: 'dark' });
+    expect(mm.init.at(-1)).toMatchObject({ securityLevel: 'strict', theme: 'classic-dark' });
     expect(mm.renders).toHaveLength(2);
   });
 
@@ -810,5 +847,134 @@ describe('edit mode', () => {
         expect(field.selectionStart).toBe(0);
       });
     });
+  });
+});
+
+// Keep this last: resetModules also reloads what later tests would import, Solid included.
+describe('loading mermaid', () => {
+  // A fresh copy of the module has nothing loaded yet, whatever ran before.
+  const fresh = () => {
+    vi.resetModules();
+    return import('./mermaid');
+  };
+  const doc = (...sources: string[]) => {
+    const root = document.createElement('div');
+    root.innerHTML = sources.map((s) => `<div data-mermaid><pre class="mmd-src">${s}</pre></div>`).join('');
+    return root;
+  };
+  const live = () => false;
+
+  it('registers the plugins once', async () => {
+    const { drawDiagrams, loadMermaid } = await fresh();
+    await Promise.all([loadMermaid(), loadMermaid()]);
+    const first = doc('one', 'two');
+    await drawDiagrams(first, 'light', live);
+    await drawDiagrams(doc('three'), 'light', live);
+    await drawDiagrams(first, 'dark', live);
+    expect(mm.renders).toHaveLength(5);
+    expect(mm.registered).toEqual([['math', 'hand-drawn', 'icons', 'html-labels', 'grid', 'elk']]);
+    expect(mm.packs).toHaveLength(1);
+  });
+
+  it('registers the Font Awesome pack under fa and fas, behind a loader', async () => {
+    const { loadMermaid } = await fresh();
+    await loadMermaid();
+    expect(mm.packs.map((call) => call.map((p) => p.name))).toEqual([['fa', 'fas']]);
+    for (const p of mm.packs[0]) expect(p.loader).toBeTypeOf('function');
+  });
+
+  it('blanks icons no pack has and renders once more, without looping', async () => {
+    const { drawDiagrams } = await fresh();
+    const src = 'A[fa:fa-user fa:fa-home fa:fa-nope fab:fa-github]';
+    mm.iconWarning = src;
+    const root = doc(src);
+    await drawDiagrams(root, 'light', live);
+    // The mock still warns on the second render, which is not followed by a third.
+    expect(mm.renders).toEqual([src, src]);
+    expect(root.querySelector('.mmd-out svg')).not.toBeNull();
+    const [, blanked, restored] = mm.packs;
+    expect(blanked.map((p) => p.name)).toEqual(['fa', 'fab']);
+    const [fa, fab] = blanked.map((p) => p.icons!.icons);
+    expect(fa.nope).toEqual({ body: '' });
+    // Icons and FA5 aliases of the pack are left alone.
+    expect(fa.user).not.toEqual({ body: '' });
+    expect(fa).not.toHaveProperty('home');
+    expect(fab).toEqual({ github: { body: '' } });
+    // The blanks go once this diagram is drawn, so the next one gets none of them.
+    expect(restored.map((p) => p.name)).toEqual(['fa', 'fab']);
+    const [faAfter, fabAfter] = restored.map((p) => p.icons!.icons);
+    expect(faAfter).not.toHaveProperty('nope');
+    expect(faAfter.user).toBe(fa.user);
+    expect(fabAfter).toEqual({});
+  });
+
+  // A draw found stale after any await goes no further. `at` is the call that first says stale;
+  // the rest is how far the draw had got by then.
+  it.each([
+    ['loading Mermaid', 1, 0, 0, 1],
+    ['the block before', 2, 0, 0, 1],
+    ['parsing', 3, 1, 0, 1],
+    ['the first render', 4, 1, 1, 1],
+    ['blanking icons', 5, 1, 1, 3],
+    ['the second render', 6, 1, 2, 3],
+  ])('draws nothing when stale after %s', async (_, at, parses, renders, registrations) => {
+    const { drawDiagrams } = await fresh();
+    const src = 'A[fa:fa-nope]';
+    mm.iconWarning = src;
+    const root = doc(src);
+    let calls = 0;
+    await drawDiagrams(root, 'light', () => ++calls >= at);
+    expect([mm.parses, mm.renders.length, mm.packs.length]).toEqual([parses, renders, registrations]);
+    expect(root.querySelector('svg')).toBeNull();
+    expect(root.querySelector('.mmd-err')).toBeNull();
+  });
+
+  it('draws nothing when stale after loading icons that need no blank', async () => {
+    const { drawDiagrams } = await fresh();
+    const src = 'A[fa:fa-user]';
+    mm.iconWarning = src;
+    const root = doc(src);
+    let calls = 0;
+    await drawDiagrams(root, 'light', () => ++calls >= 5);
+    expect(mm.renders).toHaveLength(1);
+    expect(root.querySelector('svg')).toBeNull();
+  });
+
+  it('shows no error when a render fails once stale', async () => {
+    const { drawDiagrams } = await fresh();
+    mm.fail = true;
+    const root = doc('graph TD');
+    let calls = 0;
+    await drawDiagrams(root, 'light', () => ++calls >= 4);
+    expect(mm.renders).toHaveLength(1);
+    expect(root.querySelector('.mmd-err')).toBeNull();
+  });
+
+  const failImportOnce = () => {
+    let failed = false;
+    vi.doMock('@mermaid-js/plugin-math', () => {
+      if (!failed) {
+        failed = true;
+        throw new Error('chunk failed to load');
+      }
+      return { math: { id: 'math' } };
+    });
+  };
+
+  it.each([
+    ['registration', () => void (mm.failRegister = true), 2],
+    ['plugin import', failImportOnce, 1],
+  ])('retries after a failed %s', async (_, breakLoad, registrations) => {
+    breakLoad();
+    const { drawDiagrams } = await fresh();
+    const root = doc('graph TD');
+    await drawDiagrams(root, 'light', live);
+    expect(root.querySelector('.mmd-err')?.textContent).toBe("Couldn't load Mermaid.");
+    expect(mm.renders).toEqual([]);
+
+    await drawDiagrams(root, 'light', live);
+    expect(root.querySelector('.mmd-err')).toBeNull();
+    expect(root.querySelector('.mmd-out svg')).not.toBeNull();
+    expect(mm.registered).toHaveLength(registrations);
   });
 });

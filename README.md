@@ -284,4 +284,4 @@ Contributions are welcome, from bug reports to new viewers. [`CONTRIBUTING.md`](
 
 ## License
 
-serv is released under the [MIT License](LICENSE).
+serv is released under the [MIT License](LICENSE). The licences of the icons and some libraries in the web UI are in [third-party notices](web/public/third-party-notices.txt).

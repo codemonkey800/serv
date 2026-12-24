@@ -12,7 +12,7 @@ The code, text and Markdown viewers can also edit the file. See [Editing in the 
 | Video     | mp4, m4v, webm, mov, mkv, ogv, avi | Subtitles from same-folder `.vtt` and `.srt` files, playback speed, picture in picture, resume |
 | Audio     | mp3, m4a, aac, ogg, oga, opus, wav, flac, weba | Plays the folder as a playlist. Shows the folder's cover image (`cover`, `folder` or `front`), or else the track's [embedded cover art](#video-thumbnails-and-metadata) |
 | PDF       | pdf | pdf.js, with find, outline, zoom, passwords and a dark-mode invert |
-| Markdown  | md, markdown, mdx | Rendered and sanitized, with Mermaid diagrams, footnotes and task lists |
+| Markdown  | md, markdown, mdx | Rendered and sanitized, with footnotes, task lists and Mermaid diagrams, which can use `$$` math, `fa:` icons (Font Awesome solid), the hand-drawn look and the ELK and grid layouts |
 | Code      | rs, ts, js, py, go, c, sh, toml, yaml, css, sql and many more, plus Dockerfile and Makefile | Syntax highlighting for dozens of languages with Shiki, line wrap and copy |
 | Text      | txt, log, srt, vtt, plus README, LICENSE and CHANGELOG | The code viewer, without highlighting |
 | CSV       | csv, tsv | Virtualized table with a filter box |
