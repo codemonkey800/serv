@@ -200,6 +200,16 @@ describe("Mermaid 12's look", { timeout: 30_000 }, () => {
     const out = await drawn(GANTT, theme);
     expect(variable(out, 'taskBkgColor')).toBe(task);
     expect(variable(out, 'sectionBkgColor')).toBe(section);
+    // Mermaid 12's axis lines took the text colour.
+    expect(variable(out, 'gridColor')).toBe('currentColor');
+  });
+
+  it.each([
+    ['light', 'white'],
+    ['dark', 'hsl(28.5714285714, 17.3553719008%, 86.2745098039%)'],
+  ] as const)('keeps the text on a critical task as it was in the %s theme', async (theme, color) => {
+    const out = await drawn(GANTT.replace('T :a1,', 'T :crit, a1,'), theme);
+    expect(variable(out, 'critTextColor')).toBe(color);
   });
 
   it("leaves a diagram's own theme alone", async () => {

@@ -6,6 +6,7 @@ export type Parsed = Exclude<Awaited<ReturnType<Awaited<ReturnType<typeof loadMe
 
 const SHADOW = { dropShadow: 'drop-shadow(1px 2px 2px rgba(185, 185, 185, 1))' };
 const ARROWS = { arrowheadGap: 4, arrowheadLength: 10.5, arrowheadWidth: 12.8 };
+// `gridColor` is what Mermaid 12 showed, not what it set: its axis lines took the text colour.
 const GANTT = {
   light: {
     sectionBkgColor: 'rgba(102, 102, 255, 0.49)',
@@ -19,11 +20,12 @@ const GANTT = {
     taskTextDarkColor: 'black',
     activeTaskBorderColor: '#534fbc',
     activeTaskBkgColor: '#bfc7ff',
-    gridColor: 'lightgrey',
+    gridColor: 'currentColor',
     doneTaskBkgColor: 'lightgrey',
     doneTaskBorderColor: 'grey',
     critBorderColor: '#ff8888',
     critBkgColor: 'red',
+    critTextColor: 'white',
     todayLineColor: 'red',
     vertLineColor: 'navy',
   },
@@ -39,11 +41,12 @@ const GANTT = {
     taskTextDarkColor: '#2c2c2c',
     activeTaskBorderColor: '#ffffff',
     activeTaskBkgColor: '#81B1DB',
-    gridColor: 'lightgrey',
+    gridColor: 'currentColor',
     doneTaskBkgColor: 'lightgrey',
     doneTaskBorderColor: 'grey',
     critBorderColor: '#E83737',
     critBkgColor: '#E83737',
+    critTextColor: 'hsl(28.5714285714, 17.3553719008%, 86.2745098039%)',
     todayLineColor: '#DB5757',
     vertLineColor: '#00BFFF',
   },
