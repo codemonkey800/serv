@@ -2,10 +2,23 @@ type Mermaid = (typeof import('mermaid'))['default'];
 
 let mod: Promise<Mermaid> | undefined;
 
-/** Imports Mermaid on first use. A failed chunk load is retried next time. */
+async function load(): Promise<Mermaid> {
+  const [{ default: mermaid }, { math }, { handDrawn }] = await Promise.all([
+    import('mermaid'),
+    import('@mermaid-js/plugin-math'),
+    import('@mermaid-js/plugin-hand-drawn'),
+  ]);
+  await mermaid.registerPlugins([math, handDrawn]);
+  return mermaid;
+}
+
+/**
+ * Imports Mermaid and registers its plugins on first use. A failed chunk load or registration is
+ * retried next time.
+ */
 export function loadMermaid(): Promise<Mermaid> {
   if (!mod) {
-    const p = import('mermaid').then((m) => m.default);
+    const p = load();
     p.catch(() => {
       if (mod === p) mod = undefined;
     });
@@ -14,8 +27,8 @@ export function loadMermaid(): Promise<Mermaid> {
   return mod;
 }
 
-/** Mermaid's theme for the app's resolved theme. */
-export const mermaidTheme = (t: 'light' | 'dark') => (t === 'dark' ? 'dark' : 'default');
+/** Mermaid's theme for the app's resolved theme. Its `default` and `dark` are not the v12 colours. */
+export const mermaidTheme = (t: 'light' | 'dark') => (t === 'dark' ? 'classic-dark' : 'classic');
 
 let seq = 0;
 // Mermaid keeps global state while it renders, so draws run one after another.
@@ -36,7 +49,16 @@ async function draw(blocks: HTMLElement[], theme: 'light' | 'dark', stale: () =>
     return;
   }
   if (stale()) return;
-  m.initialize({ startOnLoad: false, securityLevel: 'strict', theme: mermaidTheme(theme), suppressErrorRendering: true });
+  m.initialize({
+    startOnLoad: false,
+    securityLevel: 'strict',
+    theme: mermaidTheme(theme),
+    suppressErrorRendering: true,
+    // Mermaid 12's font.
+    fontFamily: '"trebuchet ms", verdana, arial, sans-serif',
+    // Draws an <img> in a label. Without it the tag is printed as text.
+    imageLabels: true,
+  });
   for (const b of blocks) {
     if (stale()) return;
     const src = (b.querySelector('.mmd-src')?.textContent ?? '').replace(/\n$/, '');
@@ -50,7 +72,8 @@ async function draw(blocks: HTMLElement[], theme: 'light' | 'dark', stale: () =>
     try {
       const { svg } = await m.render(`serv-mmd-${++seq}`, src);
       if (stale()) return;
-      // Mermaid's strict security level sanitizes labels and drops scripts and click handlers.
+      // Mermaid has no sanitizer step: it writes the SVG from an allow-list, and the strict security
+      // level drops scripts, click callbacks and unsafe URLs.
       out.innerHTML = svg;
       b.classList.add('ok');
     } catch (e) {

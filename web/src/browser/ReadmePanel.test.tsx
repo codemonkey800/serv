@@ -21,8 +21,12 @@ vi.mock('mermaid', () => ({
   default: {
     initialize: () => {},
     render: async (id: string) => ({ svg: `<svg id="${id}"><g/></svg>` }),
+    registerPlugins: async () => {},
+    registerIconPacks: () => {},
   },
 }));
+vi.mock('@mermaid-js/plugin-math', () => ({ math: { id: 'math' } }));
+vi.mock('@mermaid-js/plugin-hand-drawn', () => ({ handDrawn: { id: 'hand-drawn' } }));
 
 function file(name: string, over: Partial<Entry> = {}, dir = '/docs/'): Entry {
   const markdown = /\.(md|markdown|mdx)$/i.test(name);

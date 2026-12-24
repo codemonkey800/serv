@@ -16,6 +16,9 @@ const mm = vi.hoisted(() => ({
   init: [] as { theme?: string; securityLevel?: string }[],
   renders: [] as string[],
   fail: false,
+  /** The plugin ids of each registerPlugins call. */
+  registered: [] as string[][],
+  failRegister: false,
 }));
 vi.mock('mermaid', () => {
   mm.imported++;
@@ -27,9 +30,19 @@ vi.mock('mermaid', () => {
         if (mm.fail) throw new Error('Parse error on line 1');
         return { svg: `<svg id="${id}" data-theme-drawn="${mm.init.at(-1)?.theme}"><g/></svg>` };
       },
+      registerPlugins: async (plugins: { id: string }[]) => {
+        mm.registered.push(plugins.map((p) => p.id));
+        if (mm.failRegister) {
+          mm.failRegister = false;
+          throw new Error('registration failed');
+        }
+      },
+      registerIconPacks: () => {},
     },
   };
 });
+vi.mock('@mermaid-js/plugin-math', () => ({ math: { id: 'math' } }));
+vi.mock('@mermaid-js/plugin-hand-drawn', () => ({ handDrawn: { id: 'hand-drawn' } }));
 
 function entry(name: string, size = 100, path = '/docs/' + name): Entry {
   return { name, path, kind: 'markdown', mime: 'text/markdown', size, mtime: 0, isDir: false, isSymlink: false, hidden: false };
@@ -63,6 +76,8 @@ beforeEach(() => {
   mm.init = [];
   mm.renders = [];
   mm.fail = false;
+  mm.registered = [];
+  mm.failRegister = false;
   localStorage.clear();
   history.replaceState(null, '', '/docs/notes.md?view');
   theme().setMode('light');
@@ -447,15 +462,20 @@ describe('mermaid', () => {
     await vi.waitFor(() => expect(container.querySelector('.mmd-out svg')).not.toBeNull());
     expect(mm.imported).toBe(1);
     expect(mm.renders).toEqual(['graph TD; A-->B']);
-    expect(mm.init.at(-1)).toMatchObject({ securityLevel: 'strict', theme: 'default' });
+    expect(mm.init.at(-1)).toMatchObject({
+      securityLevel: 'strict',
+      theme: 'classic',
+      fontFamily: '"trebuchet ms", verdana, arial, sans-serif',
+      imageLabels: true,
+    });
     expect(container.querySelector('.mmd')?.classList.contains('ok')).toBe(true);
 
     theme().setMode('dark');
     flush();
     await vi.waitFor(() =>
-      expect(container.querySelector('.mmd-out svg')?.getAttribute('data-theme-drawn')).toBe('dark'),
+      expect(container.querySelector('.mmd-out svg')?.getAttribute('data-theme-drawn')).toBe('classic-dark'),
     );
-    expect(mm.init.at(-1)).toMatchObject({ securityLevel: 'strict', theme: 'dark' });
+    expect(mm.init.at(-1)).toMatchObject({ securityLevel: 'strict', theme: 'classic-dark' });
     expect(mm.renders).toHaveLength(2);
   });
 
@@ -810,5 +830,59 @@ describe('edit mode', () => {
         expect(field.selectionStart).toBe(0);
       });
     });
+  });
+});
+
+// Keep this last: resetModules also reloads what later tests would import, Solid included.
+describe('loading mermaid', () => {
+  // A fresh copy of the module has nothing loaded yet, whatever ran before.
+  const fresh = () => {
+    vi.resetModules();
+    return import('./mermaid');
+  };
+  const doc = (...sources: string[]) => {
+    const root = document.createElement('div');
+    root.innerHTML = sources.map((s) => `<div data-mermaid><pre class="mmd-src">${s}</pre></div>`).join('');
+    return root;
+  };
+  const live = () => false;
+
+  it('registers the plugins once', async () => {
+    const { drawDiagrams, loadMermaid } = await fresh();
+    await Promise.all([loadMermaid(), loadMermaid()]);
+    const first = doc('one', 'two');
+    await drawDiagrams(first, 'light', live);
+    await drawDiagrams(doc('three'), 'light', live);
+    await drawDiagrams(first, 'dark', live);
+    expect(mm.renders).toHaveLength(5);
+    expect(mm.registered).toEqual([['math', 'hand-drawn']]);
+  });
+
+  const failImportOnce = () => {
+    let failed = false;
+    vi.doMock('@mermaid-js/plugin-math', () => {
+      if (!failed) {
+        failed = true;
+        throw new Error('chunk failed to load');
+      }
+      return { math: { id: 'math' } };
+    });
+  };
+
+  it.each([
+    ['registration', () => void (mm.failRegister = true), 2],
+    ['plugin import', failImportOnce, 1],
+  ])('retries after a failed %s', async (_, breakLoad, registrations) => {
+    breakLoad();
+    const { drawDiagrams } = await fresh();
+    const root = doc('graph TD');
+    await drawDiagrams(root, 'light', live);
+    expect(root.querySelector('.mmd-err')?.textContent).toBe("Couldn't load Mermaid.");
+    expect(mm.renders).toEqual([]);
+
+    await drawDiagrams(root, 'light', live);
+    expect(root.querySelector('.mmd-err')).toBeNull();
+    expect(root.querySelector('.mmd-out svg')).not.toBeNull();
+    expect(mm.registered).toHaveLength(registrations);
   });
 });
