@@ -41,7 +41,8 @@
 .md strong{font-weight:var(--fw-medium)}
 .md del,.md s{color:var(--c-text-2)}
 .md hr{height:1px;border:0;background:var(--c-border);margin:var(--s-5) 0}
-.md img{max-width:100%;height:auto;box-sizing:content-box;background:var(--c-bg)}
+/* A label's image is measured outside `.md`, where its `width` and `height` count. */
+.md img:not(foreignObject img){max-width:100%;height:auto;box-sizing:content-box;background:var(--c-bg)}
 .md code{font:var(--fw-regular) .88em var(--font-mono);background:var(--c-sunken);padding:1px 6px;border-radius:var(--r-xs);border:1px solid var(--c-border)}
 .md pre{background:var(--c-code-bg);border:1px solid var(--c-border);border-radius:var(--r-md);padding:var(--s-3) var(--s-4);overflow:auto;font:var(--fw-regular) var(--fs-sm)/1.6 var(--font-mono);tab-size:4}
 .md pre code{background:none;border:0;padding:0;font-size:inherit;white-space:pre}
@@ -79,10 +80,11 @@
 .md .mmd-out foreignObject :is(h1,h2,h3,h4,h5,h6){position:static;margin:0;padding:0;border:0;font-size:revert;font-weight:revert;line-height:inherit;letter-spacing:normal}
 .md .mmd-out foreignObject :is(p,ul,ol,dl,blockquote,table,pre,details,hr,li){margin:0}
 .md .mmd-out foreignObject :is(ul,ol){padding-left:40px}
-.md .mmd-out foreignObject :is(code,kbd){font:revert;padding:0;background:none;border:0}
+.md .mmd-out foreignObject code{font:revert;padding:0;background:none;border:0}
+/* base.css's `kbd`, which the label was measured with. */
+.md .mmd-out foreignObject kbd{display:inline;font:var(--fw-regular) 12px/1 var(--font-mono);padding:4px 6px;border:1px solid var(--c-border-strong)}
 .md .mmd-out foreignObject pre{padding:0;background:none;border:0;font:revert;overflow:visible}
 .md .mmd-out foreignObject blockquote{border:0;padding:0}
 .md .mmd-out foreignObject hr{height:revert;border:revert;background:none}
 .md .mmd-out foreignObject table{display:table;width:auto;font-size:inherit;border-collapse:separate;overflow:visible}
 .md .mmd-out foreignObject :is(th,td){border:0;padding:1px;background:none}
-.md .mmd-out foreignObject img{box-sizing:border-box;background:none}
