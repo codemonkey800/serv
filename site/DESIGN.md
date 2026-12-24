@@ -67,7 +67,7 @@ rounded:
   control: "6px"
   media: "8px"
 spacing:
-  gutter: "clamp(20px, 5vw, 64px)"
+  gutter: "max(clamp(20px, 5vw, 64px), calc((100% - 1312px) / 2))"
   gutter-narrow: "20px"
   band-space: "88px"
   band-space-narrow: "48px"
@@ -224,7 +224,7 @@ Geist is the self-hosted display and reading face, with system UI and sans-serif
 
 ## Layout
 
-A shared fluid gutter (20–64px) aligns a full-width sequence of bands. Fine rules mark the band boundaries, with 88px of vertical padding to give each band room. Supporting text and captures often share an asymmetric grid with a 400px text column and a 56px gap. The file list and preview use a wider listing column (41.16%) and a 40px gap. Paired proof sections use two equal columns.
+A shared fluid gutter (20–64px) aligns a full-width sequence of bands. Content stops growing at 1312px, its width in a 1440px window: past that the gutter takes the extra space, so content stays centered and captures stay near life size. Fine rules still span the window and mark the band boundaries, with 88px of vertical padding to give each band room. Supporting text and captures often share an asymmetric grid with a 400px text column and a 56px gap. The file list and preview use a wider listing column (41.16%) and a 40px gap. Paired proof sections use two equal columns.
 
 - **At 1080px and below**, split layouts shift to proportional 2:3 or 3:2 columns with a 32px gap. The install rail drops the platform note and install method rows tighten.
 - **At 760px and below**, the page uses 20px gutters and 48px bands. Split sections stack, the preview moves under the active file row, and the comparison reads as labeled entries for each feature. The main Copy control takes the full width of its command strip. The first demo capture reaches the screen edges.

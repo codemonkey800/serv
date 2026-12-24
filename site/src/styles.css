@@ -15,7 +15,7 @@
 :root {
   --font-sans: Geist, system-ui, sans-serif;
   --font-mono: "Geist Mono", ui-monospace, monospace;
-  --gutter: clamp(20px, 5vw, 64px);
+  --gutter: max(clamp(20px, 5vw, 64px), calc((100% - 1312px) / 2));
   --band-space: 88px;
   --small-radius: 4px;
   --control-radius: 6px;
