@@ -5,6 +5,7 @@ import type { Entry } from '../api/types';
 import { entry } from '../browser/testutil';
 import { dismissToast, toastItems } from '../lib/toast';
 import { Checksum } from './checksum';
+import type { PopHandle } from '../lib/dismiss';
 
 const DIGEST = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
 const OTHER = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
@@ -26,6 +27,17 @@ function stub(handler: (url: string, init?: RequestInit) => Response | Promise<R
 }
 const ok = (d = DIGEST) => new Response(d, { status: 200 });
 
+/** The popover with a button to open it, as the viewer's `⋯` menu does. */
+function Opened(props: { entry: Entry }) {
+  let pop: PopHandle | undefined;
+  return (
+    <>
+      <button aria-label="Checksum" onClick={(e) => pop?.toggle(e.currentTarget)} />
+      <Checksum entry={props.entry} handle={(h) => (pop = h)} />
+    </>
+  );
+}
+
 beforeEach(() => {
   for (const t of toastItems()) dismissToast(t.id);
 });
@@ -37,7 +49,7 @@ afterEach(() => {
 describe('Checksum', () => {
   it('fetches nothing until the button is clicked', async () => {
     const fn = stub(() => ok());
-    render(() => <Checksum entry={file()} />);
+    render(() => <Opened entry={file()} />);
     await settle();
     expect(fn).not.toHaveBeenCalled();
     expect(screen.queryByRole('dialog')).toBeNull();
@@ -46,7 +58,7 @@ describe('Checksum', () => {
   it('shows the loading text, then the digest, after one request', async () => {
     let release: (r: Response) => void = () => {};
     const fn = stub(() => new Promise<Response>((r) => (release = r)));
-    render(() => <Checksum entry={file()} />);
+    render(() => <Opened entry={file()} />);
     fireEvent.click(screen.getByLabelText('Checksum'));
     flush();
     expect(screen.getByRole('dialog', { name: 'SHA-256 checksum' })).toHaveTextContent('Computing…');
@@ -63,7 +75,7 @@ describe('Checksum', () => {
     stub(() => ok());
     vi.stubGlobal('isSecureContext', true);
     vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
-    render(() => <Checksum entry={file()} />);
+    render(() => <Opened entry={file()} />);
     fireEvent.click(screen.getByLabelText('Checksum'));
     await settle();
     fireEvent.click(screen.getByText('Copy'));
@@ -82,7 +94,7 @@ describe('Checksum', () => {
           })
         : ok(),
     );
-    render(() => <Checksum entry={file()} />);
+    render(() => <Opened entry={file()} />);
     fireEvent.click(screen.getByLabelText('Checksum'));
     await settle();
     expect(screen.getByRole('dialog')).toHaveTextContent("Couldn't compute the checksum.");
@@ -94,7 +106,7 @@ describe('Checksum', () => {
 
   it('does not fetch again when the popover is closed and reopened', async () => {
     const fn = stub(() => ok());
-    render(() => <Checksum entry={file()} />);
+    render(() => <Opened entry={file()} />);
     const btn = screen.getByLabelText('Checksum');
     fireEvent.click(btn);
     await settle();
@@ -114,7 +126,7 @@ describe('Checksum', () => {
       signal = init?.signal;
       return new Promise<Response>((r) => (release = r));
     });
-    render(() => <Checksum entry={file()} />);
+    render(() => <Opened entry={file()} />);
     const btn = screen.getByLabelText('Checksum');
     fireEvent.click(btn);
     flush();
@@ -136,7 +148,7 @@ describe('Checksum', () => {
       return new Promise<Response>(() => {});
     });
     const [e, setE] = createSignal(file('a.bin'));
-    render(() => <Checksum entry={e()} />);
+    render(() => <Opened entry={e()} />);
     fireEvent.click(screen.getByLabelText('Checksum'));
     flush();
     expect(signal?.aborted).toBe(false);
@@ -160,7 +172,7 @@ describe('Checksum', () => {
       return new Promise<Response>((r) => (release = r));
     });
     const [e, setE] = createSignal(file('a.bin', { size: 0, mtime: 0 }));
-    render(() => <Checksum entry={e()} />);
+    render(() => <Opened entry={e()} />);
     fireEvent.click(screen.getByLabelText('Checksum'));
     flush();
     // The folder listing lands: the same file, now with its real size and mtime.
@@ -177,13 +189,13 @@ describe('Checksum', () => {
   it('asks the server again after a remount instead of reusing an old digest', async () => {
     let answer = DIGEST;
     const fn = stub(() => ok(answer));
-    const first = render(() => <Checksum entry={file()} />);
+    const first = render(() => <Opened entry={file()} />);
     fireEvent.click(screen.getByLabelText('Checksum'));
     await settle();
     expect(screen.getByLabelText('SHA-256')).toHaveValue(DIGEST);
     first.unmount();
     answer = OTHER;
-    render(() => <Checksum entry={file()} />);
+    render(() => <Opened entry={file()} />);
     fireEvent.click(screen.getByLabelText('Checksum'));
     await settle();
     expect(screen.getByLabelText('SHA-256')).toHaveValue(OTHER);
@@ -192,7 +204,7 @@ describe('Checksum', () => {
 
   it('closes when the window loses focus, such as a press inside an iframe', async () => {
     stub(() => ok());
-    render(() => <Checksum entry={file()} />);
+    render(() => <Opened entry={file()} />);
     fireEvent.click(screen.getByLabelText('Checksum'));
     await settle();
     expect(screen.getByRole('dialog')).toBeInTheDocument();
@@ -205,7 +217,7 @@ describe('Checksum', () => {
     stub(() => ok());
     const seen = vi.fn();
     window.addEventListener('keydown', seen);
-    render(() => <Checksum entry={file()} />);
+    render(() => <Opened entry={file()} />);
     const btn = screen.getByLabelText('Checksum');
     fireEvent.click(btn);
     await settle();

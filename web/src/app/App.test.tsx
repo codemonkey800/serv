@@ -1,10 +1,11 @@
-import { render, screen } from '@solidjs/testing-library';
+import { fireEvent, render, screen } from '@solidjs/testing-library';
 import { flush } from 'solid-js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { listings } from '../api/cache';
 import { currentInfo, resetInfo } from '../api/info';
 import { resetSearch } from '../search';
-import { App, crumbs, stray } from './App';
+import { App, stray } from './App';
+import { crumbs } from './crumbs';
 import { syncRoute } from './router';
 import { setSingleForTest } from './single';
 
@@ -35,6 +36,7 @@ function stub(writable: boolean) {
 
 beforeEach(() => {
   resetInfo();
+  listings.clear(); // the stubs answer every request with `info`, which is no listing to reuse
   history.replaceState(null, '', '/');
   syncRoute();
 });
@@ -43,6 +45,11 @@ afterEach(() => {
   setSingleForTest(false);
   vi.unstubAllGlobals();
 });
+
+const openMore = () => {
+  fireEvent.click(screen.getByRole('button', { name: 'More' }));
+  flush();
+};
 
 describe('crumbs', () => {
   it('links folders, and the viewed file for the last crumb', () => {
@@ -80,6 +87,19 @@ describe('App shell', () => {
     const { container } = render(() => <App />);
     expect(container.querySelector('[data-browser]')).not.toBeNull();
     expect(container.querySelector('[data-viewer-frame]')).not.toBeNull();
+  });
+
+  it('hides its header while a file is viewed, and brings it back for the folder', () => {
+    stub(false);
+    history.replaceState(null, '', '/pics/a.png?view');
+    syncRoute();
+    flush();
+    const { container } = render(() => <App />);
+    expect(container.querySelector('.hdr')).toBeNull();
+    history.replaceState(null, '', '/pics/');
+    syncRoute();
+    flush();
+    expect(container.querySelector('.hdr')).not.toBeNull();
   });
 
   it('the theme toggle cycles the mode', () => {
@@ -216,6 +236,7 @@ describe('header account', () => {
 
   it('carries the viewed file in next', async () => {
     await renderAccount('/pics/a b.png?view', anon);
+    openMore();
     expect(screen.getByRole('link', { name: 'Sign in' })).toHaveAttribute(
       'href',
       '/__serv?login&next=%2Fpics%2Fa%2520b.png%3Fview',
@@ -284,6 +305,7 @@ describe('header account', () => {
     await vi.waitFor(() => expect(container.querySelector('[data-viewer-frame]')).not.toBeNull());
     await new Promise((res) => setTimeout(res, 0));
     flush();
+    openMore();
     expect(screen.getByRole('link', { name: 'Sign in' })).toHaveAttribute('href', '/__serv?login&next=%2Fr.txt%3Fview');
   });
 });
@@ -344,8 +366,9 @@ describe('single-file mode', () => {
     expect(screen.queryByLabelText('Root')).toBeNull();
     expect(container.querySelector('a.brand')).toBeNull();
     expect(container.querySelector('.brand')).not.toBeNull();
-    const nav = screen.getByRole('navigation', { name: 'Breadcrumb' });
-    expect(nav.textContent).toBe('r.txt');
+    expect(container.querySelector('.hdr')).toBeNull();
+    expect(screen.queryByRole('navigation', { name: 'Breadcrumb' })).toBeNull();
+    expect(container.querySelector('[data-name]')).toHaveTextContent('r.txt');
     expect(screen.getByLabelText('Share')).toBeInTheDocument();
     const urls = fn.mock.calls.map((c) => String((c as unknown[])[0]));
     expect(urls.some((u) => u.includes('/__serv/api/list'))).toBe(false);
@@ -369,6 +392,7 @@ describe('single-file mode', () => {
     async (url) => {
       const { container } = await renderAt(url);
       expect(container.querySelector('[data-stray]')).not.toBeNull();
+      expect(container.querySelector('.hdr .brand')).not.toBeNull();
       expect(screen.getByRole('heading', { name: 'serv is sharing only r.txt' })).toBeInTheDocument();
       expect(screen.getByRole('link', { name: 'Back to r.txt' })).toHaveAttribute('href', '/r.txt?view');
       expect(container.querySelector('[data-viewer-frame]')).toBeNull();
@@ -385,7 +409,7 @@ describe('single-file mode', () => {
     await vi.waitFor(() => expect(container.querySelector('[data-viewer-frame]')).not.toBeNull());
     expect(container.querySelector('[data-stray]')).toBeNull();
     expect(screen.getByLabelText('Share')).toBeInTheDocument();
-    expect(screen.getByRole('navigation', { name: 'Breadcrumb' }).textContent).toBe('r.txt');
+    expect(container.querySelector('[data-name]')).toHaveTextContent('r.txt');
   });
 
   it('the file itself is not a stray route', async () => {

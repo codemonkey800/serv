@@ -1,15 +1,18 @@
 import { Show } from '@solidjs/web';
-import { createEffect, createSignal, onCleanup } from 'solid-js';
+import { createEffect, createSignal, onCleanup, untrack } from 'solid-js';
 import { fileHash } from '../api/client';
 import { isAbort } from '../api/error';
 import type { Entry } from '../api/types';
+import { useDismiss, type PopHandle } from '../lib/dismiss';
 import { Icon } from '../lib/icons';
 import { toast } from '../lib/toast';
 import { copyText } from '../share';
-import { IconHash } from './icons';
 
-/** A top-bar button that opens a popover with the file's SHA-256 and a Copy button. */
-export function Checksum(props: { entry: Entry }) {
+/**
+ * A popover with the file's SHA-256 and a Copy button. It has no button of its own: the viewer's
+ * `⋯` menu opens it through `handle`.
+ */
+export function Checksum(props: { entry: Entry; handle: (h: PopHandle) => void }) {
   const [open, setOpen] = createSignal(false, { ownedWrite: true });
   const [busy, setBusy] = createSignal(false, { ownedWrite: true });
   const [failed, setFailed] = createSignal(false, { ownedWrite: true });
@@ -19,7 +22,7 @@ export function Checksum(props: { entry: Entry }) {
     ownedWrite: true,
   });
   let root: HTMLDivElement | undefined;
-  let trigger: HTMLButtonElement | undefined;
+  let opener: HTMLElement | undefined;
   let ctrl: AbortController | undefined;
 
   const digest = () => {
@@ -73,13 +76,15 @@ export function Checksum(props: { entry: Entry }) {
 
   const close = (refocus = false) => {
     setOpen(false);
-    if (refocus) trigger?.focus();
+    if (refocus) opener?.focus();
   };
-  const toggle = () => {
+  const toggle = (from?: HTMLElement) => {
+    opener = from;
     const next = !open();
     setOpen(next);
     if (next && !digest() && !busy()) start();
   };
+  untrack(() => props.handle)({ toggle });
 
   const copy = async () => {
     const d = digest();
@@ -88,43 +93,10 @@ export function Checksum(props: { entry: Entry }) {
     else toast('Could not copy the checksum', { kind: 'error' });
   };
 
-  const onDocPointer = (e: PointerEvent) => {
-    if (open() && root && !root.contains(e.target as Node)) close();
-  };
-  const onDocKey = (e: KeyboardEvent) => {
-    if (open() && e.key === 'Escape') {
-      e.preventDefault();
-      e.stopPropagation();
-      close(true);
-    }
-  };
-  // Presses inside an iframe (the HTML viewer) never reach this document, but they blur the window.
-  const onBlur = () => {
-    if (open()) close();
-  };
-  document.addEventListener('pointerdown', onDocPointer);
-  window.addEventListener('blur', onBlur);
-  document.addEventListener('keydown', onDocKey, true);
-  onCleanup(() => {
-    document.removeEventListener('pointerdown', onDocPointer);
-    window.removeEventListener('blur', onBlur);
-    document.removeEventListener('keydown', onDocKey, true);
-  });
+  useDismiss(open, () => root, close);
 
   return (
-    <div class="pop" ref={root}>
-      <button
-        ref={trigger}
-        class="ibtn"
-        aria-haspopup="dialog"
-        aria-expanded={open() ? 'true' : 'false'}
-        aria-label="Checksum"
-        title="SHA-256 checksum"
-        data-action="checksum"
-        onClick={toggle}
-      >
-        <IconHash />
-      </button>
+    <div class="cksum-w" ref={root}>
       <Show when={open()}>
         <div class="menu cksum" role="dialog" aria-label="SHA-256 checksum">
           <h3>SHA-256</h3>

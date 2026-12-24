@@ -1,11 +1,12 @@
 import { For, Show } from '@solidjs/web';
-import { createSignal, onCleanup } from 'solid-js';
+import { createSignal, untrack } from 'solid-js';
 import { create as createQr } from 'qrcode';
 import { downloadUrl } from '../api/client';
 import { currentInfo, info } from '../api/info';
 import type { ArchiveFormat, Info } from '../api/types';
 import { mode, path, rawUrl } from '../app/router';
 import { showHidden } from '../browser/order';
+import { useDismiss, type PopHandle } from '../lib/dismiss';
 import { Icon } from '../lib/icons';
 import { toast } from '../lib/toast';
 import { downloadCommand, type CommandKind } from './command';
@@ -123,16 +124,6 @@ function FolderDownload() {
     setOpen(false);
     if (refocus) trigger?.focus();
   };
-  const onDocPointer = (e: PointerEvent) => {
-    if (open() && root && !root.contains(e.target as Node)) close();
-  };
-  const onDocKey = (e: KeyboardEvent) => {
-    if (open() && e.key === 'Escape') {
-      e.preventDefault();
-      e.stopPropagation();
-      close(true);
-    }
-  };
   const copyCommand = async (kind: CommandKind) => {
     const build = (i: Info | undefined) =>
       downloadCommand(kind, {
@@ -160,12 +151,7 @@ function FolderDownload() {
     if (await copyText(cmd)) toast('Command copied');
     else toast('Could not copy the command', { kind: 'error' });
   };
-  document.addEventListener('pointerdown', onDocPointer);
-  document.addEventListener('keydown', onDocKey, true);
-  onCleanup(() => {
-    document.removeEventListener('pointerdown', onDocPointer);
-    document.removeEventListener('keydown', onDocKey, true);
-  });
+  useDismiss(open, () => root, close);
 
   return (
     <div class="pop" ref={root}>
@@ -240,23 +226,27 @@ function QrCode(props: { text: string }) {
   );
 }
 
-export function ShareMenu() {
+/** The Share button and its popover. `handle` lets a menu open the popover too. */
+export function ShareButton(props: { handle?: (h: PopHandle) => void }) {
   const [open, setOpen] = createSignal(false);
   const [href, setHref] = createSignal('');
   let root: HTMLDivElement | undefined;
   let trigger: HTMLButtonElement | undefined;
+  let opener: HTMLElement | undefined;
 
   const isFile = () => mode() === 'view';
   const qrText = () => shareableUrl(href(), currentInfo()?.lanUrls ?? []);
 
   const close = (refocus = false) => {
     setOpen(false);
-    if (refocus) trigger?.focus();
+    if (refocus) (opener ?? trigger)?.focus();
   };
-  const toggle = () => {
+  const toggle = (from?: HTMLElement) => {
+    opener = from;
     if (!open()) setHref(location.href);
     setOpen(!open());
   };
+  untrack(() => props.handle)?.({ toggle });
 
   const copy = async () => {
     const url = location.href;
@@ -264,70 +254,51 @@ export function ShareMenu() {
     else toast('Could not copy the link', { kind: 'error' });
   };
 
-  const onDocPointer = (e: PointerEvent) => {
-    if (open() && root && !root.contains(e.target as Node)) close();
-  };
-  const onDocKey = (e: KeyboardEvent) => {
-    if (open() && e.key === 'Escape') {
-      e.preventDefault();
-      e.stopPropagation();
-      close(true);
-    }
-  };
-  document.addEventListener('pointerdown', onDocPointer);
-  document.addEventListener('keydown', onDocKey, true);
-  onCleanup(() => {
-    document.removeEventListener('pointerdown', onDocPointer);
-    document.removeEventListener('keydown', onDocKey, true);
-  });
+  useDismiss(open, () => root, close);
 
   return (
-    <>
-      <div class="pop" ref={root}>
-        <button
-          ref={trigger}
-          class="ibtn"
-          aria-haspopup="dialog"
-          aria-expanded={open() ? 'true' : 'false'}
-          aria-label="Share"
-          title="Share link and QR code"
-          onClick={toggle}
-        >
-          <Icon name="share" />
-        </button>
-        <Show when={open()}>
-          <div class="menu share" role="dialog" aria-label="Share link">
-            <h3>{isFile() ? 'Share this file' : 'Share this folder'}</h3>
-            <div class="lnk">
-              <input
-                readonly
-                value={href()}
-                aria-label="Link"
-                onFocus={(e) => e.currentTarget.select()}
-              />
-              <button class="btn pri" onClick={copy}>
-                <Icon name="copy" />
-                Copy
-              </button>
-            </div>
-            <QrCode text={qrText()} />
-            <code class="qr-url">{qrText()}</code>
-            <small>Scan to open on a phone on the same network.</small>
+    <div class="pop" ref={root}>
+      <button
+        ref={trigger}
+        class="ibtn"
+        aria-haspopup="dialog"
+        aria-expanded={open() ? 'true' : 'false'}
+        aria-label="Share"
+        title="Share link and QR code"
+        onClick={() => toggle()}
+      >
+        <Icon name="share" />
+      </button>
+      <Show when={open()}>
+        <div class="menu share" role="dialog" aria-label="Share link">
+          <h3>{isFile() ? 'Share this file' : 'Share this folder'}</h3>
+          <div class="lnk">
+            <input
+              readonly
+              value={href()}
+              aria-label="Link"
+              onFocus={(e) => e.currentTarget.select()}
+            />
+            <button class="btn pri" onClick={copy}>
+              <Icon name="copy" />
+              Copy
+            </button>
           </div>
-        </Show>
-      </div>
-      <Show when={isFile()} fallback={<FolderDownload />}>
-        <a
-          class="ibtn lbl"
-          href={downloadHref(path(), true)}
-          download=""
-          aria-label="Download file"
-          title="Download this file"
-        >
-          <Icon name="download" />
-          <span class="hide-sm dl-lbl">Download</span>
-        </a>
+          <QrCode text={qrText()} />
+          <code class="qr-url">{qrText()}</code>
+          <small>Scan to open on a phone on the same network.</small>
+        </div>
       </Show>
+    </div>
+  );
+}
+
+/** The folder header's Share and Download buttons. */
+export function ShareMenu() {
+  return (
+    <>
+      <ShareButton />
+      <FolderDownload />
     </>
   );
 }

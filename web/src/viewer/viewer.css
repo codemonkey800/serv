@@ -1,11 +1,17 @@
 /* Viewer frame and the basic viewers, from docs/design/mockups/viewers.html. */
 .vw{container-type:inline-size;display:flex;flex-direction:column;background:var(--c-stage);overflow:hidden}
-.vtop{display:flex;align-items:center;gap:var(--s-3);padding:0 var(--s-4);min-height:60px;background:var(--c-bg);border-bottom:1px solid var(--c-border);flex-wrap:wrap;z-index:10;position:relative}
+.vtop{display:flex;align-items:center;gap:var(--s-3);padding:0 var(--s-4);height:60px;flex:none;background:var(--c-bg);border-bottom:1px solid var(--c-border);z-index:10;position:relative}
 .vname{flex:1;min-width:0;display:flex;align-items:center;gap:var(--s-3)}
+.vname-t{flex:1;min-width:0}
 .vname .glyph{width:28px;height:28px}
 .vname b{display:block;font-weight:var(--fw-medium);letter-spacing:var(--ls-tight);font-size:var(--fs-md);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;line-height:1.25}
 .vname small{display:block;font:var(--fw-regular) var(--fs-xs) var(--font-mono);color:var(--c-text-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.vpos{display:flex;align-items:center;gap:2px;border:1px solid var(--c-border-strong);border-radius:var(--r-md);padding:2px}
+/* the path, as links: the negative margin lines the home icon up with the name */
+.vpath{margin-left:-4px;min-width:0}
+.vpath .crumb{padding:1px 4px;font-size:var(--fs-xs);line-height:1.4;border-radius:var(--r-xs)}
+.vpath>.i,.vpath .ghost .i{width:12px;height:12px}
+.vpath-m{display:none}
+.vpos{flex:none;display:flex;align-items:center;gap:2px;border:1px solid var(--c-border-strong);border-radius:var(--r-md);padding:2px}
 .vpos span{min-width:84px;text-align:center;font:var(--fw-regular) var(--fs-xs) var(--font-mono);color:var(--c-text-2)}
 .vpos .ibtn{width:28px;height:28px}
 .sw{white-space:nowrap;display:inline-flex;align-items:center;gap:var(--s-2);font-size:var(--fs-sm);font-weight:var(--fw-medium);color:var(--c-text-2);height:var(--ctl-h);padding:0 6px;border-radius:var(--r-sm);transition:background var(--dur-fast)}
@@ -15,8 +21,16 @@
 .sw[aria-checked=true]{color:var(--c-text)}
 .sw[aria-checked=true] i{background:var(--c-accent)}
 .sw[aria-checked=true] i::after{transform:translateX(14px);background:var(--c-accent-ink)}
-.vacts{display:flex;align-items:center;gap:2px}
-.vacts a.ibtn{text-decoration:none}
+.vacts{flex:none;display:flex;align-items:center;gap:2px}
+.vtop a.ibtn,.vtop a.mi{text-decoration:none}
+.vtop .menu{max-height:calc(100dvh - 72px);overflow:auto}
+.vmenu{width:280px}
+.vmenu .narrow{display:none}
+.mi.sw{display:flex;gap:10px;padding:0 10px;font-weight:inherit;color:var(--c-text)}
+.mi.sw i{margin-left:auto}
+.who-i:hover{background:none}
+.vinfo{display:grid;grid-template-columns:auto 1fr;gap:4px var(--s-4);padding:6px 10px;font-size:var(--fs-xs);color:var(--c-text-3)}
+.vinfo dd{margin:0;color:var(--c-text-2);overflow-wrap:anywhere}
 .cksum{width:340px;padding:var(--s-4);display:flex;flex-direction:column;gap:var(--s-3)}
 .cksum h3{font-size:var(--fs-md);font-weight:var(--fw-medium);letter-spacing:var(--ls-tight)}
 .cksum p{color:var(--c-text-3);font-size:var(--fs-xs)}
@@ -48,15 +62,27 @@
 .ucard dl{display:grid;grid-template-columns:auto 1fr;gap:6px var(--s-5);font-size:var(--fs-sm);color:var(--c-text-3);margin-top:var(--s-4);padding-top:var(--s-4);border-top:1px solid var(--c-border);width:100%}
 .ucard dd{margin:0;color:var(--c-text-2);font-family:var(--font-mono);font-size:var(--fs-xs);align-self:center;word-break:break-all}
 @container (max-width:700px){
-  .vtop{padding:var(--s-2) var(--s-3);gap:var(--s-2)}
-  .vname{flex:1 1 calc(100% - 60px)}
-  .vacts,.vpos{order:5}
-  .vacts{flex:1;justify-content:space-between}
-  .vpos span{min-width:64px}
-  .vacts .pop{position:static}
-  .vtop .menu.cksum{left:12px;right:12px;top:100%;margin-top:4px;width:auto;min-width:0}
+  .vtop{height:52px;padding:0 var(--s-1);gap:0}
+  .vtop .brand{font-size:0;padding:0 0 0 var(--s-2);margin-right:var(--s-3);border-right:0}
+  .vname .glyph,.vpath{display:none}
+  .vname b{pointer-events:none}
+  .vpath-m{display:block;position:static}
+  /* the button reaches up over the name, so the whole block opens the path */
+  .vpath-b{display:block;width:100%;margin:-24px 0 -7px;padding:24px 0 7px}
+  .vpath-t{position:relative;display:block;direction:rtl;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--fs-xs);line-height:1.4;color:var(--c-text-3)}
+  .vpath-t .ghost{direction:ltr}
   .vtop .ibtn{width:var(--hit);height:var(--hit)}
-  .vpos .ibtn{width:var(--ctl-h);height:var(--ctl-h)}
+  /* the number sits over the inner edges of the step buttons, which keep their full width */
+  .vpos{border:0;padding:0;gap:0}
+  .vpos span{min-width:32px;margin:0 -10px;font-size:var(--fs-xs);word-spacing:-5px;pointer-events:none;white-space:nowrap}
+  .vacts>.ibtn,.vacts>.pop>.ibtn:not(.vmore){display:none}
+  .vacts .pop{position:static}
+  .vtop .menu{left:var(--s-2);right:var(--s-2);top:100%;margin-top:4px;width:auto;min-width:0;max-height:calc(100dvh - 64px)}
+  .vmenu .narrow{display:block}
+  .vmenu .mi{height:var(--hit)}
+  .vpath-full{display:flex;flex-wrap:wrap;align-items:center}
+  .vpath-full .crumb{display:inline-flex;align-items:center;min-width:36px;min-height:var(--hit);overflow-wrap:anywhere}
+  .vpath-full .i{color:var(--c-text-3);width:14px;height:14px}
   .edge{display:none}
   .swipe{display:inline-flex}
   .vimg{padding:var(--s-3)}

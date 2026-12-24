@@ -22,7 +22,7 @@ afterEach(() => {
   document.body.innerHTML = '';
 });
 
-// Same shape as App.tsx: the header and <main> are siblings, and the viewer frame lives in <main>.
+// Same shape as App.tsx: the header and <main> are siblings, and what covers a folder lives in <main>.
 const shell = (menu: boolean) => `
   <div class="app">
     <header class="hdr"><div class="hdr-top"><div class="actions"><div class="pop">
@@ -33,7 +33,7 @@ const shell = (menu: boolean) => `
   </div>`;
 
 describe('header stacking', () => {
-  it('puts an open Share popover above the file viewer', () => {
+  it('puts an open header popover above everything in <main>', () => {
     document.body.innerHTML = shell(true);
     // .main has no z-index, so .vframe competes with .hdr in the same stacking context.
     expect(getComputedStyle(document.querySelector('.main')!).zIndex).toMatch(/^(auto|)$/);

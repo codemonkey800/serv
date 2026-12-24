@@ -426,21 +426,6 @@ describe('ShareMenu', () => {
         flush();
         expect(toastItems().map((t) => t.message)).toContain('Could not copy the command');
       });
-
-      it('has no copy items in a file view', () => {
-        go('/pics/a.png?view');
-        render(() => <ShareMenu />);
-        expect(document.querySelector('[data-copy]')).toBeNull();
-      });
-    });
-
-    it('keeps a direct link in a file view', () => {
-      go('/pics/a b.png?view');
-      render(() => <ShareMenu />);
-      const link = screen.getByLabelText('Download file');
-      expect(link).toHaveAttribute('href', '/pics/a%20b.png?download');
-      expect(screen.queryByLabelText('Download folder')).toBeNull();
-      expect(screen.queryByRole('menu')).toBeNull();
     });
   });
 });
