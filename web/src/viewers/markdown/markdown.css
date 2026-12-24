@@ -73,3 +73,16 @@
   .mdraw{margin:0;border:0;border-radius:0}
   .md .anchor{display:none}
 }
+/* Mermaid measures an HTML label outside `.md`, so `.md`'s text styles must not reach one once it is
+   drawn, or the label is clipped. */
+.md .mmd-out foreignObject{line-height:var(--lh);overflow-wrap:normal}
+.md .mmd-out foreignObject :is(h1,h2,h3,h4,h5,h6){position:static;margin:0;padding:0;border:0;font-size:revert;font-weight:revert;line-height:inherit;letter-spacing:normal}
+.md .mmd-out foreignObject :is(p,ul,ol,dl,blockquote,table,pre,details,hr,li){margin:0}
+.md .mmd-out foreignObject :is(ul,ol){padding-left:40px}
+.md .mmd-out foreignObject :is(code,kbd){font:revert;padding:0;background:none;border:0}
+.md .mmd-out foreignObject pre{padding:0;background:none;border:0;font:revert;overflow:visible}
+.md .mmd-out foreignObject blockquote{border:0;padding:0}
+.md .mmd-out foreignObject hr{height:revert;border:revert;background:none}
+.md .mmd-out foreignObject table{display:table;width:auto;font-size:inherit;border-collapse:separate;overflow:visible}
+.md .mmd-out foreignObject :is(th,td){border:0;padding:1px;background:none}
+.md .mmd-out foreignObject img{box-sizing:border-box;background:none}

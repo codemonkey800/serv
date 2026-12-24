@@ -1,3 +1,4 @@
+import { guardServMedia } from './html-labels';
 import { isServMediaUrl } from './render';
 
 type Mermaid = (typeof import('mermaid'))['default'];
@@ -9,13 +10,14 @@ const SOLID = ['fa', 'fas'];
 const faPack = () => import('./fa-pack').then((f) => f.default);
 
 async function load(): Promise<Mermaid> {
-  const [{ default: mermaid }, { math }, { handDrawn }, { icons }] = await Promise.all([
+  const [{ default: mermaid }, { math }, { handDrawn }, { icons }, { htmlLabels }] = await Promise.all([
     import('mermaid'),
     import('@mermaid-js/plugin-math'),
     import('@mermaid-js/plugin-hand-drawn'),
     import('@mermaid-js/plugin-icons'),
+    import('@mermaid-js/plugin-html-labels'),
   ]);
-  await mermaid.registerPlugins([math, handDrawn, icons]);
+  await mermaid.registerPlugins([math, handDrawn, icons, guardServMedia(htmlLabels)]);
   // Mermaid runs a loader only for a diagram that names its pack, and again after one fails.
   mermaid.registerIconPacks(SOLID.map((name) => ({ name, loader: faPack })));
   return mermaid;
@@ -147,6 +149,9 @@ async function draw(blocks: HTMLElement[], theme: 'light' | 'dark', stale: () =>
       // Mermaid has no sanitizer step: it writes the SVG from an allow-list, and the strict security
       // level drops scripts, click callbacks and unsafe URLs.
       out.replaceChildren(toNodes(res.svg));
+      // Mermaid's SVG holds no HTML: this puts the labels of the HTML labels plugin in the page,
+      // through that plugin's sanitizer.
+      res.bindFunctions?.(out);
       b.classList.add('ok');
     } catch (e) {
       if (stale()) return;

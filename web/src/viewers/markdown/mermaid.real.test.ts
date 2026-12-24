@@ -1,9 +1,10 @@
 // The real Mermaid and plugins, loaded and configured by the app's own code. Nothing of
 // Mermaid's is mocked here and no plugin is registered here, so a lost registration fails.
-import { beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import pack from '@iconify-json/fa6-solid/icons.json';
 import { setPrefixForTest } from '../../app/prefix';
 import { drawDiagrams } from './mermaid';
+import { isServMediaUrl } from './render';
 
 /** The app's icon pack module, watched: whether it was imported, and a switch that breaks it. */
 const faPack = vi.hoisted(() => ({ imports: 0, broken: false }));
@@ -18,10 +19,47 @@ vi.mock('./fa-pack', async (importOriginal) => {
   };
 });
 
+/** Every image source a draw would have made a browser fetch. */
+const requested: string[] = [];
+const imageSrc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'src')!;
+/** Notes the images that are put in the page: a browser fetches them from then on. */
+const inPage = new MutationObserver((records) => note(records));
+function note(records: MutationRecord[]) {
+  for (const node of records.flatMap((r) => [...r.addedNodes])) {
+    if (!(node instanceof Element)) continue;
+    for (const el of [node, ...node.querySelectorAll('img, image')]) {
+      const src = el.localName === 'img' ? el.getAttribute('src') : el.localName === 'image' ? el.getAttribute('href') : null;
+      if (src != null) requested.push(src);
+    }
+  }
+}
+
 beforeAll(() => {
   // jsdom prints "Not implemented" on every call. Without a canvas Mermaid measures from its own tables.
   HTMLCanvasElement.prototype.getContext = () => null;
+  // jsdom loads no images, so it fires neither `load` nor `error`, and the HTML labels plugin waits
+  // for one of them before it draws. A source set by script is also a request.
+  Object.defineProperty(HTMLImageElement.prototype, 'src', {
+    ...imageSrc,
+    set(this: HTMLImageElement, v: string) {
+      imageSrc.set!.call(this, v);
+      requested.push(v);
+      queueMicrotask(() => this.dispatchEvent(new Event('error')));
+    },
+  });
+  inPage.observe(document.body, { subtree: true, childList: true });
 });
+
+afterAll(() => {
+  Object.defineProperty(HTMLImageElement.prototype, 'src', imageSrc);
+  inPage.disconnect();
+});
+
+/** The `/__serv/` sources fetched since the last call. */
+function servRequests(): string[] {
+  note(inPage.takeRecords());
+  return requested.splice(0).filter((src) => isServMediaUrl(src));
+}
 
 /** The block the Markdown viewer builds for a ```mermaid fence. */
 function block(src: string): HTMLElement {
@@ -57,7 +95,7 @@ function violations(root: Element): string[] {
   const found: string[] = [];
   for (const el of [root, ...root.querySelectorAll('*')]) {
     const tag = el.localName.toLowerCase();
-    if (['script', 'foreignobject', 'iframe', 'object', 'embed', 'style'].includes(tag)) found.push(`<${tag}>`);
+    if (['script', 'iframe', 'object', 'embed', 'style', 'form', 'input', 'video', 'audio', 'source', 'picture', 'link', 'base', 'meta'].includes(tag)) found.push(`<${tag}>`);
     for (const { name, value } of el.attributes) {
       const n = name.toLowerCase();
       // Browsers ignore control characters and spaces in a scheme.
@@ -148,7 +186,7 @@ describe('Mermaid at the strict security level', { timeout: 30_000 }, () => {
   it('has a check that finds hostile markup', () => {
     const div = document.createElement('div');
     div.innerHTML =
-      '<svg><script></script><foreignObject></foreignObject><rect onclick="x()" style="fill:url(/a)"></rect>' +
+      '<svg><script></script><style></style><rect onclick="x()" style="fill:url(/a)"></rect>' +
       '<a href=" Java\tScript:x()"></a><image href="data:image/svg+xml,x"></image></svg>';
     expect(violations(div)).toHaveLength(6);
   });
@@ -186,7 +224,8 @@ describe('Mermaid at the strict security level', { timeout: 30_000 }, () => {
 });
 
 describe('images in a diagram label', { timeout: 30_000 }, () => {
-  const sources = (out: Element) => [...out.querySelectorAll('image')].map((i) => i.getAttribute('href') ?? i.getAttribute('xlink:href'));
+  const sources = (out: Element) =>
+    [...out.querySelectorAll('image, img')].map((i) => i.getAttribute('href') ?? i.getAttribute('xlink:href') ?? i.getAttribute('src'));
   const label = (src: string) => `flowchart LR\n  A["<img src='${src}'>"]`;
 
   // The browser fetches a drawn <image> by itself, and Mermaid's SVG never meets the Markdown sanitizer.
@@ -196,13 +235,14 @@ describe('images in a diagram label', { timeout: 30_000 }, () => {
     ['an absolute URL', label(`${location.origin}/__serv/thumb`)],
     ['an encoded path', label('/%5f_serv/download')],
     ['a path with dot segments', label('/x/../__serv/download')],
-    ['a Markdown image', 'flowchart LR\n  A["`![a](/__serv/download)`"]'],
     ['an image shape', 'flowchart LR\n  A@{ img: "/__serv/download", label: "x", w: 60, h: 60 }'],
     ['a sequence actor', "sequenceDiagram\n  participant A as <img src='/__serv/download'>\n  A->>A: hi"],
   ])('has no /__serv/ source from %s', async (_, src) => {
+    servRequests();
     const found = sources(await drawn(src));
     expect(found.length).toBeGreaterThan(0);
     expect(found.filter((s) => s != null)).toEqual([]);
+    expect(servRequests()).toEqual([]);
   });
 
   it('has no /__serv/ source under a path prefix', async () => {
@@ -229,5 +269,59 @@ describe('images in a diagram label', { timeout: 30_000 }, () => {
     observer.disconnect();
     expect(root.querySelector('image')).not.toBeNull();
     expect(changed.filter((r) => r.type === 'attributes')).toEqual([]);
+  });
+});
+
+describe('HTML in a diagram label', { timeout: 30_000 }, () => {
+  const label = (html: string) => `flowchart LR\n  A["${html.replaceAll('"', "'")}"]`;
+  const htmlLabel = (out: Element) => out.querySelector('foreignObject .html-label');
+
+  it('draws the tags Mermaid alone would print', async () => {
+    const out = await drawn(label('<span style="color:red">red</span> <code>x()</code> <small>s</small><ul><li>one</li></ul>'));
+    const html = htmlLabel(out)!;
+    expect(html.querySelector('span')!.style.color).toBe('red');
+    expect(html.querySelector('code')!.textContent).toBe('x()');
+    expect(html.querySelector('small')).not.toBeNull();
+    expect(html.querySelector('li')!.textContent).toBe('one');
+    expect(out.textContent).not.toContain('<span');
+  });
+
+  it('fetches an image, so the request checks below are not vacuous', async () => {
+    servRequests();
+    await drawn(label('<img src="seen.png">'));
+    note(inPage.takeRecords());
+    expect(requested).toContain('seen.png');
+  });
+
+  it.each([
+    ['an image', '<img src="/__serv/a">'],
+    ['an image behind dot segments', '<img src="/docs/../__serv/b">'],
+    ['an image beside markup', '<b>x</b> <img src="/__serv/c" width=20>'],
+    ['a comment', '<!-- <img src="/__serv/d"> -->'],
+    ['a textarea', '<textarea><img src="/__serv/e"></textarea>'],
+    ['a quote left open', '<img src=\'/__serv/f>'],
+    ['a sequence of picture and source', '<picture><source srcset="/__serv/g"><img src="pic.png" srcset="/__serv/h 2x"></picture>'],
+    ['a video poster and an image input', '<video poster="/__serv/i"></video><input type="image" src="/__serv/j">'],
+    ['an SVG image', '<svg><image href="/__serv/k"/></svg>'],
+    ['a background attribute', '<table background="/__serv/l"><tr><td background="/__serv/m">x</td></tr></table>'],
+    ['a Markdown image', '`![a](/__serv/n)`'],
+  ])('fetches nothing from /__serv/ with %s', async (_, html) => {
+    servRequests();
+    const out = await drawn(label(html));
+    expect(servRequests()).toEqual([]);
+    for (const el of out.querySelectorAll('*'))
+      for (const { name, value } of el.attributes)
+        if (['src', 'srcset', 'poster', 'background', 'style'].includes(name) && value.includes('__serv')) expect.fail(`<${el.localName} ${name}="${value}">`);
+    expect(violations(out)).toEqual([]);
+  });
+
+  // jsdom's CSS parser isn't a browser's, so this only checks that the plugin never gets the label.
+  it.each([
+    'background: url(/__serv/o) var(--none,)',
+    '--a: u\\72l(/__serv/p); background: var(--a)',
+  ])('leaves a label with the style "%s" to Mermaid', async (style) => {
+    const out = await drawn(label(`<span style="${style}">x</span>`));
+    expect(htmlLabel(out)).toBeNull();
+    expect(out.querySelector('[style*="__serv"]')).toBeNull();
   });
 });

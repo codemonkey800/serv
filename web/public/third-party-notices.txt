@@ -16,6 +16,13 @@ MathJax 4.1.3 (TeX input, SVG output and the MathJax TeX font)
 Copyright (c) 2017-2026 The MathJax Consortium. https://github.com/mathjax/MathJax-src
 Bundled by @mermaid-js/plugin-math. Licensed under the Apache License, Version 2.0, below.
 
+DOMPurify 3.5.0
+---------------
+
+(c) Cure53 and other contributors. https://github.com/cure53/DOMPurify
+Used by @mermaid-js/plugin-html-labels. Dual licensed under the Mozilla Public License 2.0 and
+the Apache License 2.0; used here under the Apache License, Version 2.0, below.
+
 roughjs 4.6.6
 -------------
 
