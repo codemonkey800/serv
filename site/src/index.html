@@ -3,20 +3,608 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light dark">
+  <title>serv: a file server you can look at</title>
   <meta name="description" content="A file server you can look at. One binary turns any folder into a web app you can browse, search and manage.">
-  <title>serv</title>
-  <style>
-    body { max-width: 35rem; margin: 3rem auto; padding: 0 1.25rem; font: 1rem/1.5 system-ui, sans-serif; }
-    img { display: block; max-width: 100%; height: auto; }
-  </style>
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff">
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0a0d14">
+  <link rel="canonical" href="https://codemonkey800.github.io/serv/">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="serv: a file server you can look at">
+  <meta property="og:description" content="A file server you can look at. One binary turns any folder into a web app you can browse, search and manage.">
+  <meta property="og:url" content="https://codemonkey800.github.io/serv/">
+  <meta property="og:image" content="https://codemonkey800.github.io/serv/media/social-preview.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="serv: a file server you can look at">
+  <meta name="twitter:description" content="A file server you can look at. One binary turns any folder into a web app you can browse, search and manage.">
+  <meta name="twitter:image" content="https://codemonkey800.github.io/serv/media/social-preview.png">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-  <main>
-    <h1>serv</h1>
-    <p>A file server you can look at. One binary turns any folder into a web app you can browse, search and manage.</p>
-    <img src="media/terminal.png" alt="serv's startup banner with local and network URLs and a QR code" width="560" height="484">
-    <p><a href="https://github.com/codemonkey800/serv">serv on GitHub</a></p>
+  <a class="skip" href="#main">Skip to content</a>
+  <svg width="0" height="0" class="symbols" aria-hidden="true">
+    <symbol id="i-copy" viewBox="0 0 24 24">
+    <g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2">
+    <rect width="14" height="14" x="8" y="8" rx="2" ry="2"/>
+    <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>
+    </g>
+  </symbol>
+    <symbol id="i-check" viewBox="0 0 24 24">
+    <path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M20 6L9 17l-5-5"/>
+  </symbol>
+    <symbol id="i-chd" viewBox="0 0 24 24">
+    <path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="m6 9l6 6l6-6"/>
+  </symbol>
+    <symbol id="i-monitor" viewBox="0 0 24 24">
+    <g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2">
+    <rect width="20" height="14" x="2" y="3" rx="2"/>
+    <path d="M8 21h8m-4-4v4"/>
+    </g>
+  </symbol>
+    <symbol id="i-search" viewBox="0 0 24 24">
+    <g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2">
+    <path d="m21 21l-4.34-4.34"/>
+    <circle cx="11" cy="11" r="8"/>
+    </g>
+  </symbol>
+    <symbol id="f-image" viewBox="0 0 32 32">
+    <path fill="#2dcc9f" d="M30 5.851v20.298H2V5.851z"/>
+    <path fill="#fff" d="M24.232 8.541a2.2 2.2 0 1 0 1.127.623a2.2 2.2 0 0 0-1.127-.623M18.111 20.1q-2.724-3.788-5.45-7.575L4.579 23.766h10.9q1.316-1.832 2.634-3.663M22.057 16q-2.793 3.882-5.584 7.765h11.169Q24.851 19.882 22.057 16"/>
+  </symbol>
+    <symbol id="f-video" viewBox="0 0 32 32">
+    <path fill="#e75749" d="M4.5 2.375A2.56 2.56 0 0 1 5.861 2h20.366a2.545 2.545 0 0 1 2.423 1.951a3.4 3.4 0 0 1 .072.862v11.176h-1.573a2 2 0 0 0-.22.022a5 5 0 0 0-.581-.011c-.3.007-.61-.014-.914.014a2.3 2.3 0 0 0-.4-.02h-4.739c-.2 0-.392.008-.587-.01l.1-.065l-6.353-3.813v3.889c-2.213-.005-4.427 0-6.64 0a2 2 0 0 0-.251.021c-.212-.032-.427-.016-.642-.016c-.284.006-.57-.015-.853.015a2 2 0 0 0-.253-.022H3.275c.006-3.635 0-7.27 0-10.9a4.8 4.8 0 0 1 .071-1.131A2.54 2.54 0 0 1 4.5 2.375m.54 2.188a.64.64 0 0 0-.489.606v1.316a.64.64 0 0 0 .627.6h1.309a.64.64 0 0 0 .6-.608c.005-.426 0-.853 0-1.279a.64.64 0 0 0-.329-.575a.7.7 0 0 0-.358-.078H5.264a1 1 0 0 0-.224.018m20.341 0a.64.64 0 0 0-.474.607v1.306a.64.64 0 0 0 .6.608c.436.005.872 0 1.308 0a.64.64 0 0 0 .627-.606c.006-.438 0-.876 0-1.314a.64.64 0 0 0-.594-.621c-.348-.009-.7 0-1.045 0a2 2 0 0 0-.422.024ZM5.042 8.38a.64.64 0 0 0-.452.4a1.1 1.1 0 0 0-.041.386v1.135a.637.637 0 0 0 .6.6c.4.008.795 0 1.192 0a.8.8 0 0 0 .395-.065a.64.64 0 0 0 .36-.574V8.983a.64.64 0 0 0-.6-.624c-.338-.008-.677 0-1.016 0a2.4 2.4 0 0 0-.438.021m20.338 0a.64.64 0 0 0-.433.4a1.1 1.1 0 0 0-.041.387v1.131a.64.64 0 0 0 .608.607c.406.006.812 0 1.218 0a.74.74 0 0 0 .38-.078a.64.64 0 0 0 .335-.558V8.985a.637.637 0 0 0-.593-.622c-.349-.009-.7 0-1.047 0a2 2 0 0 0-.428.022ZM5.041 12.2a.64.64 0 0 0-.491.608c0 .438-.005.877 0 1.315a.64.64 0 0 0 .627.6h1.3a.64.64 0 0 0 .608-.607v-1.307a.64.64 0 0 0-.605-.626c-.348-.007-.7 0-1.045 0a2 2 0 0 0-.394.017m20.335.006a.64.64 0 0 0-.43.394a1.1 1.1 0 0 0-.041.386v1.131a.64.64 0 0 0 .607.608c.435.005.87 0 1.306 0a.64.64 0 0 0 .628-.605c.006-.438 0-.876 0-1.313a.637.637 0 0 0-.592-.622c-.349-.01-.7 0-1.046 0a2 2 0 0 0-.431.015Z"/>
+    <path fill="#fff" d="M13.458 12.1q3.176 1.908 6.353 3.813l-.1.065q-3.127 1.872-6.251 3.748V15.99q-.003-1.941-.002-3.89"/>
+    <path fill="#c0392b" d="M3.275 15.988h1.541a2 2 0 0 1 .253.022a.65.65 0 0 0-.409.273a.9.9 0 0 0-.111.518v1.045a.686.686 0 0 0 .685.689h1.192a.68.68 0 0 0 .657-.569c.008-.447 0-.9 0-1.343a.63.63 0 0 0-.521-.613a2 2 0 0 1 .251-.021h6.64v3.736q3.127-1.871 6.251-3.748c.2.018.391.007.587.01h4.741a2.3 2.3 0 0 1 .4.02a.64.64 0 0 0-.475.385a1 1 0 0 0-.045.407v1.014a.677.677 0 0 0 .691.719h1.16a.684.684 0 0 0 .686-.658v-.984a1.07 1.07 0 0 0-.1-.589a.64.64 0 0 0-.42-.292a2 2 0 0 1 .22-.022h1.573c.011 1.721 0 3.443 0 5.165v6.293a2.57 2.57 0 0 1-.612 1.651a2.54 2.54 0 0 1-1.563.868a8 8 0 0 1-.981.033H6.724a9 9 0 0 1-1.368-.048a2.56 2.56 0 0 1-2-1.846a2.8 2.8 0 0 1-.09-.746V16.891c.007-.3-.002-.602.009-.903m1.795 3.843a.6.6 0 0 0-.386.234a.76.76 0 0 0-.134.464v1.162a.685.685 0 0 0 .686.658h1.283a.687.687 0 0 0 .568-.716v-1.191a.62.62 0 0 0-.2-.458a.7.7 0 0 0-.487-.17H5.264a1 1 0 0 0-.194.017m20.366 0a.62.62 0 0 0-.522.58v1.222a.676.676 0 0 0 .69.718c.428 0 .857.005 1.285 0a.7.7 0 0 0 .562-.684v-1.013a.9.9 0 0 0-.123-.568a.66.66 0 0 0-.532-.267h-.954a2.3 2.3 0 0 0-.406.011ZM5.071 23.648a.6.6 0 0 0-.4.249a.77.77 0 0 0-.124.448v1.132a.7.7 0 0 0 .6.688h1.376a.687.687 0 0 0 .567-.717v-1.189a.62.62 0 0 0-.2-.459a.7.7 0 0 0-.484-.17H5.265a1 1 0 0 0-.194.018m20.362 0a.62.62 0 0 0-.492.427a1 1 0 0 0-.029.33V25.6a.68.68 0 0 0 .656.567h1.193a.69.69 0 0 0 .686-.719v-1.164a.66.66 0 0 0-.286-.545a1.46 1.46 0 0 0-.787-.11c-.312.01-.629-.02-.94.018Z"/>
+  </symbol>
+    <symbol id="f-md" viewBox="0 0 32 32">
+    <path fill="none" stroke="#755838" d="M2.5 7.955h27v16.091h-27z"/>
+    <path fill="#755838" d="M5.909 20.636v-9.272h2.727l2.728 3.409l2.727-3.409h2.727v9.272h-2.727v-5.318l-2.727 3.409l-2.728-3.409v5.318zm17.046 0l-4.091-4.5h2.727v-4.772h2.727v4.772h2.727z"/>
+  </symbol>
+    <symbol id="f-xml" viewBox="0 0 32 32">
+    <path fill="#f1662a" d="m20.42 21.157l2.211 2.211L30 16l-7.369-7.369l-2.211 2.212L25.58 16Zm-8.84-10.314L9.369 8.631L2 16l7.369 7.369l2.211-2.211L6.42 16Zm5.831-3.166l1.6.437l-4.42 16.209l-1.6-.437z"/>
+  </symbol>
+    <symbol id="f-csv" viewBox="0 0 32 32">
+    <path fill="#91d290" d="M22.038 2H6.375a1.755 1.755 0 0 0-1.75 1.75v24.5A1.755 1.755 0 0 0 6.375 30h19.25a1.755 1.755 0 0 0 1.75-1.75V6.856Zm.525 2.844l1.663 1.531h-1.663ZM6.375 28.25V3.75h14.438v4.375h4.813V28.25Z"/>
+    <path fill="#73b568" d="M8.125 15.097h13.076v1.75H8.125zm0 9.342h9.762v1.75H8.125zm0-4.676h15.75v1.75H8.125zm0-9.533h15.75v1.75H8.125z"/>
+  </symbol>
+    <symbol id="f-pdf" viewBox="0 0 32 32">
+    <path fill="#909090" d="m24.1 2.072l5.564 5.8v22.056H8.879V30h20.856V7.945z"/>
+    <path fill="#f4f4f4" d="M24.031 2H8.808v27.928h20.856V7.873z"/>
+    <path fill="#7a7b7c" d="M8.655 3.5h-6.39v6.827h20.1V3.5z"/>
+    <path fill="#dd2025" d="M22.472 10.211H2.395V3.379h20.077z"/>
+    <path fill="#464648" d="M9.052 4.534H7.745v4.8h1.028V7.715L9 7.728a2 2 0 0 0 .647-.117a1.4 1.4 0 0 0 .493-.291a1.2 1.2 0 0 0 .335-.454a2.1 2.1 0 0 0 .105-.908a2.2 2.2 0 0 0-.114-.644a1.17 1.17 0 0 0-.687-.65a2 2 0 0 0-.409-.104a2 2 0 0 0-.319-.026m-.189 2.294h-.089v-1.48h.193a.57.57 0 0 1 .459.181a.92.92 0 0 1 .183.558c0 .246 0 .469-.222.626a.94.94 0 0 1-.524.114m3.671-2.306c-.111 0-.219.008-.295.011L12 4.538h-.78v4.8h.918a2.7 2.7 0 0 0 1.028-.175a1.7 1.7 0 0 0 .68-.491a1.9 1.9 0 0 0 .373-.749a3.7 3.7 0 0 0 .114-.949a4.4 4.4 0 0 0-.087-1.127a1.8 1.8 0 0 0-.4-.733a1.6 1.6 0 0 0-.535-.4a2.4 2.4 0 0 0-.549-.178a1.3 1.3 0 0 0-.228-.017m-.182 3.937h-.1V5.392h.013a1.06 1.06 0 0 1 .6.107a1.2 1.2 0 0 1 .324.4a1.3 1.3 0 0 1 .142.526c.009.22 0 .4 0 .549a3 3 0 0 1-.033.513a1.8 1.8 0 0 1-.169.5a1.1 1.1 0 0 1-.363.36a.67.67 0 0 1-.416.106m5.08-3.915H15v4.8h1.028V7.434h1.3v-.892h-1.3V5.43h1.4v-.892"/>
+    <path fill="#dd2025" d="M21.781 20.255s3.188-.578 3.188.511s-1.975.646-3.188-.511m-2.357.083a7.5 7.5 0 0 0-1.473.489l.4-.9c.4-.9.815-2.127.815-2.127a14 14 0 0 0 1.658 2.252a13 13 0 0 0-1.4.288Zm-1.262-6.5c0-.949.307-1.208.546-1.208s.508.115.517.939a10.8 10.8 0 0 1-.517 2.434a4.4 4.4 0 0 1-.547-2.162Zm-4.649 10.516c-.978-.585 2.051-2.386 2.6-2.444c-.003.001-1.576 3.056-2.6 2.444M25.9 20.895c-.01-.1-.1-1.207-2.07-1.16a14 14 0 0 0-2.453.173a12.5 12.5 0 0 1-2.012-2.655a11.8 11.8 0 0 0 .623-3.1c-.029-1.2-.316-1.888-1.236-1.878s-1.054.815-.933 2.013a9.3 9.3 0 0 0 .665 2.338s-.425 1.323-.987 2.639s-.946 2.006-.946 2.006a9.6 9.6 0 0 0-2.725 1.4c-.824.767-1.159 1.356-.725 1.945c.374.508 1.683.623 2.853-.91a23 23 0 0 0 1.7-2.492s1.784-.489 2.339-.623s1.226-.24 1.226-.24s1.629 1.639 3.2 1.581s1.495-.939 1.485-1.035"/>
+    <path fill="#909090" d="M23.954 2.077V7.95h5.633z"/>
+    <path fill="#f4f4f4" d="M24.031 2v5.873h5.633z"/>
+    <path fill="#fff" d="M8.975 4.457H7.668v4.8H8.7V7.639l.228.013a2 2 0 0 0 .647-.117a1.4 1.4 0 0 0 .493-.291a1.2 1.2 0 0 0 .332-.454a2.1 2.1 0 0 0 .105-.908a2.2 2.2 0 0 0-.114-.644a1.17 1.17 0 0 0-.687-.65a2 2 0 0 0-.411-.105a2 2 0 0 0-.319-.026m-.189 2.294h-.089v-1.48h.194a.57.57 0 0 1 .459.181a.92.92 0 0 1 .183.558c0 .246 0 .469-.222.626a.94.94 0 0 1-.524.114m3.67-2.306c-.111 0-.219.008-.295.011l-.235.006h-.78v4.8h.918a2.7 2.7 0 0 0 1.028-.175a1.7 1.7 0 0 0 .68-.491a1.9 1.9 0 0 0 .373-.749a3.7 3.7 0 0 0 .114-.949a4.4 4.4 0 0 0-.087-1.127a1.8 1.8 0 0 0-.4-.733a1.6 1.6 0 0 0-.535-.4a2.4 2.4 0 0 0-.549-.178a1.3 1.3 0 0 0-.228-.017m-.182 3.937h-.1V5.315h.013a1.06 1.06 0 0 1 .6.107a1.2 1.2 0 0 1 .324.4a1.3 1.3 0 0 1 .142.526c.009.22 0 .4 0 .549a3 3 0 0 1-.033.513a1.8 1.8 0 0 1-.169.5a1.1 1.1 0 0 1-.363.36a.67.67 0 0 1-.416.106m5.077-3.915h-2.43v4.8h1.028V7.357h1.3v-.892h-1.3V5.353h1.4v-.892"/>
+  </symbol>
+    <symbol id="f-json" viewBox="0 0 32 32">
+    <path fill="#fbc02d" d="M4.014 14.976a2.5 2.5 0 0 0 1.567-.518a2.38 2.38 0 0 0 .805-1.358a15.3 15.3 0 0 0 .214-2.944q.012-2.085.075-2.747a5.2 5.2 0 0 1 .418-1.686a3 3 0 0 1 .755-1.018A3.05 3.05 0 0 1 9 4.125A6.8 6.8 0 0 1 10.544 4h.7v1.96h-.387a2.34 2.34 0 0 0-1.723.468a3.4 3.4 0 0 0-.425 2.092a36 36 0 0 1-.137 4.133a4.7 4.7 0 0 1-.768 2.06A4.6 4.6 0 0 1 6.1 16a3.8 3.8 0 0 1 1.992 1.754a8.9 8.9 0 0 1 .618 3.865q0 2.435.05 2.9a1.76 1.76 0 0 0 .504 1.181a2.64 2.64 0 0 0 1.592.337h.387V28h-.7a5.7 5.7 0 0 1-1.773-.2a2.97 2.97 0 0 1-1.324-.93a3.35 3.35 0 0 1-.681-1.63a24 24 0 0 1-.165-3.234a16.5 16.5 0 0 0-.214-3.106a2.4 2.4 0 0 0-.805-1.361a2.5 2.5 0 0 0-1.567-.524Zm23.972 2.035a2.5 2.5 0 0 0-1.567.524a2.4 2.4 0 0 0-.805 1.361a16.5 16.5 0 0 0-.212 3.109a24 24 0 0 1-.169 3.234a3.35 3.35 0 0 1-.681 1.63a2.97 2.97 0 0 1-1.324.93a5.7 5.7 0 0 1-1.773.2h-.7V26.04h.387a2.64 2.64 0 0 0 1.592-.337a1.76 1.76 0 0 0 .506-1.186q.05-.462.05-2.9a8.9 8.9 0 0 1 .618-3.865A3.8 3.8 0 0 1 25.9 16a4.6 4.6 0 0 1-1.7-1.286a4.7 4.7 0 0 1-.768-2.06a36 36 0 0 1-.137-4.133a3.4 3.4 0 0 0-.425-2.092a2.34 2.34 0 0 0-1.723-.468h-.387V4h.7a6.8 6.8 0 0 1 1.54.125a3.05 3.05 0 0 1 1.149.581a3 3 0 0 1 .755 1.018a5.2 5.2 0 0 1 .418 1.686q.062.662.075 2.747a15.3 15.3 0 0 0 .212 2.947a2.38 2.38 0 0 0 .805 1.355a2.5 2.5 0 0 0 1.567.518Z"/>
+  </symbol>
+    <symbol id="f-audio" viewBox="0 0 32 32">
+    <path fill="#00007f" d="M17.229 4a.9.9 0 0 0-.569.232l-7.6 6.32a1.16 1.16 0 0 1-.955.328H3.208A1.2 1.2 0 0 0 2 12.088v7.826a1.2 1.2 0 0 0 1.208 1.206H8.1a1.16 1.16 0 0 1 .955.328l7.6 6.32c.521.433 1.081.224 1.081-.289V4.522A.494.494 0 0 0 17.229 4M27 6.3l-1.791 1.793a14.71 14.71 0 0 1 0 15.844l1.785 1.776A17.19 17.19 0 0 0 27 6.3m-4.333 4.323L20.905 12.4a6.035 6.035 0 0 1 0 7.237l1.756 1.756a8.554 8.554 0 0 0 .01-10.769Z"/>
+  </symbol>
+  </svg>
+  <header class="hh">
+    <div class="bar"><span class="brand"><svg class="logo" viewBox="0 0 24 24" aria-hidden="true"><rect width="24" height="24" rx="6" fill="#7c3aed"/><path d="M5 16a7 7 0 0 1 14 0z" fill="#fff"/><rect x="4" y="16.5" width="16" height="2" rx="1" fill="#fff"/><circle cx="12" cy="7.6" r="1.3" fill="#fff"/></svg><b>serv</b></span>
+      <nav aria-label="Primary">
+        <a href="#features">Features</a>
+        <a href="#compare">Compare</a>
+        <a href="#install">Install</a>
+        <a href="#docs">Docs</a>
+      </nav>
+      <a class="gh" href="https://github.com/codemonkey800/serv">GitHub</a>
+      <button type="button" class="icobtn" aria-label="Theme: system" hidden><svg class="ic" aria-hidden="true"><use href="#i-monitor"/></svg></button>
+    </div>
+  </header>
+  <main id="main" tabindex="-1">
+    <section class="hero" aria-labelledby="title">
+      <h1 id="title">A file server you can look at.</h1>
+      <p class="sub">One binary turns any folder into a web app you can browse, search and manage. Nothing else to install.</p>
+      <div class="hwrap">
+        <nav class="htabs" aria-label="Install with">
+          <a class="tab on" href="#install-homebrew">Homebrew</a>
+          <a class="tab" href="#install-shell">Shell</a>
+          <a class="tab" href="#install-cargo">Cargo</a>
+          <a class="tab" href="#install-docker">Docker</a>
+          <a class="more-link" href="#more-ways">More ways</a>
+          <span class="plat">macOS, Linux and Windows on x86_64 and arm64</span>
+        </nav>
+        <div class="hcmd">
+          <span class="ps" aria-hidden="true">$</span>
+          <code data-copy="brew install codemonkey800/tap/serv-cli">brew install codemonkey800/<wbr>tap/<wbr>serv-cli</code>
+          <span class="then">then <code data-copy="serv ~/Pictures">serv ~/Pictures</code></span>
+          <button type="button" class="copy primary" hidden><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button>
+        </div>
+      </div>
+      <div class="demo">
+        <picture class="shot clip">
+          <source type="image/webp" media="(prefers-reduced-motion: no-preference)" srcset="media/demo.webp">
+          <img src="media/browser-grid-dark.jpg" alt="Demo: serv ~/Pictures prints a URL and QR code, then the browser shows a grid of thumbnails, fuzzy search opens spiral.jpg in the image viewer, and quick cuts show the Markdown, code and PDF viewers" width="2560" height="1520">
+        </picture>
+      </div>
+    </section>
+    <section class="band split" id="features">
+      <div class="txt">
+        <h2>Browse</h2>
+        <p>List and grid views with thumbnails, sorting, the folder’s README underneath, and folder downloads as zip, tar or tar.gz. curl, lynx and <code>wget -r</code> get plain listings.</p>
+        <div class="cmd">
+          <code data-copy="serv --title &#x27;Family photos&#x27; --sort date ~/Pictures">serv --title 'Family photos' --sort date ~/<wbr>Pictures</code>
+          <button type="button" class="copy ghost" hidden><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button>
+        </div>
+        <p class="morelink"><a href="https://github.com/codemonkey800/serv/blob/main/docs/file-browser.md">More on the file browser</a></p>
+      </div>
+      <img class="shot i-list" src="media/browser-list-dark.png" alt="serv&#x27;s file browser in list view with the dark theme, with the folder&#x27;s README below the listing" width="2560" height="1240" loading="lazy">
+    </section>
+    <section class="band view">
+      <h2>View</h2>
+      <p class="lead">Click a file, or add <code>?view</code> to its URL, to open it in a viewer. The arrow keys step through the folder.</p>
+      <div class="vgrid">
+        <div class="listing"><label class="filter" hidden><svg class="ic" aria-hidden="true"><use href="#i-search"/></svg><input type="search" aria-label="Filter by name or kind" placeholder="Filter by name or kind"><kbd aria-hidden="true">/</kbd></label>
+          <div class="lh" aria-hidden="true"><span>Name</span><span>Size</span></div>
+          <ul class="rows">
+            <li><a class="row sel" href="#viewer-image"><svg class="fi" aria-hidden="true"><use href="#f-image"/></svg><span class="rn"><code>seahorse-valley.jpg</code><span class="rc"><b>Images.</b> Zoom, rotate, EXIF details and a slideshow.</span></span><span class="sz">1.5 MB</span></a></li>
+            <li><a class="row" href="#viewer-video"><svg class="fi" aria-hidden="true"><use href="#f-video"/></svg><span class="rn"><code>mandelbrot-zoom.mp4</code><span class="rc"><b>Video.</b> Subtitles from nearby <code>.vtt</code> and <code>.srt</code> files, playback speed, picture in picture and resume.</span></span><span class="sz">19 MB</span></a></li>
+            <li><a class="row" href="#viewer-markdown"><svg class="fi" aria-hidden="true"><use href="#f-md"/></svg><span class="rn"><code>architecture.md</code><span class="rc"><b>Markdown.</b> Sanitized rendering with Mermaid diagrams, footnotes and task lists.</span></span><span class="sz">850 B</span></a></li>
+            <li><a class="row" href="#viewer-code"><svg class="fi" aria-hidden="true"><use href="#f-xml"/></svg><span class="rn"><code>safe_path.rs</code><span class="rc"><b>Code.</b> Syntax highlighting for dozens of languages, with line wrap and copy.</span></span><span class="sz">6.2 KB</span></a></li>
+            <li><a class="row" href="#viewer-csv"><svg class="fi" aria-hidden="true"><use href="#f-csv"/></svg><span class="rn"><code>sales-2026.csv</code><span class="rc"><b>CSV and TSV.</b> A virtualized table with a filter box.</span></span><span class="sz">119 KB</span></a></li>
+            <li><a class="row" href="#viewer-pdf"><svg class="fi" aria-hidden="true"><use href="#f-pdf"/></svg><span class="rn"><code>q3-report.pdf</code><span class="rc"><b>PDF.</b> Rendered with pdf.js, with find, outline, zoom and a dark-mode invert.</span></span><span class="sz">33 KB</span></a></li>
+            <li><a class="row" href="#viewer-json"><svg class="fi" aria-hidden="true"><use href="#f-json"/></svg><span class="rn"><code>config.json</code><span class="rc"><b>JSON.</b> A collapsible tree with a raw view.</span></span><span class="sz">479 B</span></a></li>
+            <li><a class="row" href="#viewer-audio"><svg class="fi" aria-hidden="true"><use href="#f-audio"/></svg><span class="rn"><code>03 - Night Drive.mp3</code><span class="rc"><b>Audio.</b> Plays the whole folder as a playlist.</span></span><span class="sz">235 KB</span></a></li>
+          </ul>
+        </div>
+        <figure class="preview" id="viewer-image">
+          <figcaption class="addr"><code>/photos/seahorse-valley.jpg?view</code></figcaption>
+          <img class="shot i-v-image" src="media/viewer-image.jpg" alt="Image viewer showing EXIF details" width="2560" height="1520" loading="lazy">
+        </figure>
+      </div>
+      <div class="viewer-captures">
+        <figure class="preview" id="viewer-video">
+          <figcaption class="addr"><code>/videos/mandelbrot-zoom.mp4?view</code></figcaption>
+          <img class="shot i-v-video" src="media/viewer-video.jpg" alt="Video player with subtitles" width="2560" height="1520" loading="lazy">
+        </figure>
+        <figure class="preview" id="viewer-markdown">
+          <figcaption class="addr"><code>/docs/architecture.md?view</code></figcaption>
+          <img class="shot i-v-markdown" src="media/viewer-markdown.png" alt="Markdown viewer rendering a Mermaid diagram" width="2560" height="1520" loading="lazy">
+        </figure>
+        <figure class="preview" id="viewer-code">
+          <figcaption class="addr"><code>/src/safe_path.rs?view</code></figcaption>
+          <img class="shot i-v-code" src="media/viewer-code.png" alt="Code viewer with Rust syntax highlighting" width="2560" height="1520" loading="lazy">
+        </figure>
+        <figure class="preview" id="viewer-csv">
+          <figcaption class="addr"><code>/data/sales-2026.csv?view</code></figcaption>
+          <img class="shot i-v-csv" src="media/viewer-csv.png" alt="CSV viewer filtering 2,500 rows" width="2560" height="1520" loading="lazy">
+        </figure>
+        <figure class="preview" id="viewer-pdf">
+          <figcaption class="addr"><code>/docs/q3-report.pdf?view</code></figcaption>
+          <img class="shot i-v-pdf" src="media/viewer-pdf.png" alt="PDF viewer showing a report" width="2560" height="1520" loading="lazy">
+        </figure>
+        <figure class="preview" id="viewer-json">
+          <figcaption class="addr"><code>/data/config.json?view</code></figcaption>
+          <img class="shot i-v-json" src="media/viewer-json.png" alt="JSON viewer showing a collapsible tree" width="2560" height="1520" loading="lazy">
+        </figure>
+        <figure class="preview" id="viewer-audio">
+          <figcaption class="addr"><code>/music/03%20-%20Night%20Drive.mp3?view</code></figcaption>
+          <img class="shot i-v-audio" src="media/viewer-audio.png" alt="Audio player with a playlist of the folder" width="2560" height="1520" loading="lazy">
+        </figure>
+      </div>
+      <p class="after">Fonts, zip archives and HTML have viewers too. <a href="https://github.com/codemonkey800/serv/blob/main/docs/viewers.md">All formats</a></p>
+    </section>
+    <section class="band split flip">
+      <img class="shot i-search" src="media/search.png" alt="Fuzzy search palette with matching files" width="2560" height="1200" loading="lazy">
+      <div class="txt">
+        <h2>Search</h2>
+        <p>Press <kbd>/</kbd> to fuzzy-search the folder you’re in, or everything under the root.</p>
+        <p class="morelink"><a href="https://github.com/codemonkey800/serv/blob/main/docs/keyboard-shortcuts.md#search">Search keys</a></p>
+      </div>
+    </section>
+    <section class="band side manage">
+      <h2>Manage and edit</h2>
+      <div>
+        <p><code>--write</code> turns the browser into a file manager: upload, make folders, rename, move, delete, and edit text files in place.</p>
+        <div class="cmd">
+          <code data-copy="serv --auth me:pw --write ~/notes">serv --auth me:pw --write ~/<wbr>notes</code>
+          <button type="button" class="copy ghost" hidden><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button>
+        </div>
+        <p class="morelink"><a href="https://github.com/codemonkey800/serv/blob/main/docs/write-mode.md">More on write mode</a></p>
+        <picture class="shot clip">
+          <source type="image/webp" media="(prefers-reduced-motion: no-preference)" srcset="media/edit.webp">
+          <img src="media/edit.png" alt="Edit in place: server.rs is open in the code viewer, and a click on Edit turns it into an editor that keeps the syntax highlighting and line numbers. The view zooms in on the /healthz route, where a double-click selects &quot;ok&quot;, &quot;healthy&quot; is typed over it and &quot;unsaved changes&quot; appears. ⌘S saves: the file size changes from 742 B to 747 B, the note clears and a Saved toast appears. The file then changes on disk, and the next edit and ⌘S show a red bar, &quot;This file changed elsewhere since you opened it&quot;, with Reload, Overwrite and Keep editing. A click on Overwrite saves anyway." width="1920" height="1080" loading="lazy">
+        </picture>
+      </div>
+    </section>
+    <div class="band pair">
+      <section>
+        <picture class="shot clip">
+          <source type="image/webp" media="(prefers-reduced-motion: no-preference)" srcset="media/resume.webp">
+          <img src="media/resume.png" alt="Demo: Upload sends launch-video.mp4 into the docs folder. Partway through, the connection drops and the queue row shows 1.6 MB of 3.4 MB, Resuming… with a grey bar. The connection comes back, the bar turns blue and carries on from the same point, the row says Done and the file appears in the list" width="1280" height="720" loading="lazy">
+        </picture>
+        <h2>Resumable uploads</h2>
+        <p>A big upload carries on from where it stopped after a dropped connection. Scripts can do the same with <code>PATCH</code>.</p>
+        <p class="morelink"><a href="https://github.com/codemonkey800/serv/blob/main/docs/write-mode.md#resumable-uploads">How it works</a></p>
+      </section>
+      <section>
+        <picture class="shot clip">
+          <source type="image/webp" media="(prefers-reduced-motion: no-preference)" srcset="media/phone.webp">
+          <img src="media/phone.jpg" alt="Demo: serv --write --auth you:pw ~/Pictures prints a URL and QR code, then a phone opens the folder as a grid, taps Upload and Take photo, the upload queue fills, and image.jpg appears first in the grid" width="1920" height="1080" loading="lazy">
+        </picture>
+        <h2>Upload from your phone</h2>
+        <p>Scan the QR code in the banner, then upload files or take a photo straight into the folder.</p>
+        <div class="cmd">
+          <code data-copy="serv --write --auth you:pw ~/Pictures">serv --write --auth you:pw ~/<wbr>Pictures</code>
+          <button type="button" class="copy ghost" hidden><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button>
+        </div>
+        <p class="morelink"><a href="https://github.com/codemonkey800/serv/blob/main/docs/write-mode.md#uploads-from-a-phone">Phone uploads</a></p>
+      </section>
+    </div>
+    <section class="band">
+      <h2>Also included</h2>
+      <ul class="also">
+        <li>Mount the folder over <a href="https://github.com/codemonkey800/serv/blob/main/docs/webdav.md">WebDAV</a> in Finder, Windows, rclone or davfs2, read-write with locks.</li>
+        <li>Give each person a folder, or let anyone look while only signed-in users change things, with <a href="https://github.com/codemonkey800/serv/blob/main/docs/auth.md#permissions">per-folder permissions</a>.</li>
+        <li>Share a link nobody can guess with a <a href="https://github.com/codemonkey800/serv/blob/main/docs/configuration.md#random-route">random route</a>.</li>
+        <li><a href="https://github.com/codemonkey800/serv/blob/main/docs/configuration.md#serve-one-file">Share one file</a> with <code>serv report.pdf</code>, and nothing else in its folder.</li>
+        <li>Reload open pages when files change with <a href="https://github.com/codemonkey800/serv/blob/main/docs/configuration.md#live-reload">live reload</a>.</li>
+        <li>Serve a single-page app with <code>--spa</code>, and send unknown paths to another server with <code>-P</code> (<a href="https://github.com/codemonkey800/serv/blob/main/docs/configuration.md#urls">fallback order</a>).</li>
+        <li>Keep names like <code>*.key</code> or <code>node_modules</code> out of sight with <a href="https://github.com/codemonkey800/serv/blob/main/docs/file-browser.md#hiding-names"><code>--hide</code></a>.</li>
+        <li>Serve HTTPS with <code>--tls</code>, or run under a subpath or on a Unix socket <a href="https://github.com/codemonkey800/serv/blob/main/docs/reverse-proxy.md">behind a reverse proxy</a>.</li>
+        <li>Add <a href="https://github.com/codemonkey800/serv/blob/main/docs/configuration.md#custom-headers">custom headers</a> to every response.</li>
+        <li>Range requests, ETags, gzip and brotli compression, CORS, and IPv4 and IPv6 out of the box.</li>
+        <li>Run the official <a href="https://github.com/codemonkey800/serv/blob/main/docs/docker.md">Docker image</a> or the hardened <a href="https://github.com/codemonkey800/serv/blob/main/docs/systemd.md">systemd unit</a> from the Linux packages, and probe the <a href="https://github.com/codemonkey800/serv/blob/main/docs/configuration.md#health-check">health check</a>.</li>
+        <li>Keep settings in a <a href="https://github.com/codemonkey800/serv/blob/main/docs/configuration.md#config-file">config file</a> or <code>SERV_*</code> environment variables.</li>
+        <li>Write <a href="https://github.com/codemonkey800/serv/blob/main/docs/logging.md">request logs</a> as JSON or your own format, to a file.</li>
+        <li>Script it with the <a href="https://github.com/codemonkey800/serv/blob/main/docs/api.md">JSON API</a>.</li>
+        <li>Install <a href="https://github.com/codemonkey800/serv/blob/main/docs/configuration.md#shell-completions-and-man-page">shell completions and a man page</a>.</li>
+      </ul>
+    </section>
+    <section class="band compare" id="compare">
+      <h2 id="comparison-title">Why serv</h2>
+      <p class="lead">There are plenty of good file servers. serv is for when you want to <em>look at</em> what you’re serving, and manage it, not just list it.</p>
+      <p class="others">Compared with <a href="https://github.com/svenstaro/miniserve">miniserve</a> and <a href="https://github.com/sigoden/dufs">dufs</a>.</p>
+      <table class="cmp" role="table" aria-labelledby="comparison-title">
+        <thead role="rowgroup">
+          <tr role="row">
+            <th scope="col" role="columnheader"><span class="vh">Feature</span></th>
+            <th class="us" scope="col" role="columnheader">serv</th>
+            <th scope="col" role="columnheader" aria-label="miniserve"><a href="https://github.com/svenstaro/miniserve">miniserve</a></th>
+            <th scope="col" role="columnheader" aria-label="dufs"><a href="https://github.com/sigoden/dufs">dufs</a></th>
+          </tr>
+        </thead>
+        <tbody role="rowgroup">
+          <tr role="row">
+            <th scope="row" role="rowheader">Grid view with thumbnails</th>
+            <td class="us" role="cell"><span class="cmp-label" aria-hidden="true">serv</span>
+              <div><span class="yes"><svg class="ic" aria-hidden="true"><use href="#i-check"/></svg><span class="vh">Yes. </span><span>Images and video</span></span></div>
+            </td>
+            <td role="cell"><span class="cmp-label" aria-hidden="true">miniserve</span>
+              <div><span class="no"><span aria-hidden="true">—</span><span class="vh">No</span></span></div>
+            </td>
+            <td role="cell"><span class="cmp-label" aria-hidden="true">dufs</span>
+              <div><span class="no"><span aria-hidden="true">—</span><span class="vh">No</span></span></div>
+            </td>
+          </tr>
+          <tr role="row">
+            <th scope="row" role="rowheader">In-browser viewers</th>
+            <td class="us" role="cell"><span class="cmp-label" aria-hidden="true">serv</span>
+              <div><span class="yes"><svg class="ic" aria-hidden="true"><use href="#i-check"/></svg><span class="vh">Yes. </span><span>12 kinds</span></span></div>
+            </td>
+            <td role="cell"><span class="cmp-label" aria-hidden="true">miniserve</span>
+              <div>README only</div>
+            </td>
+            <td role="cell"><span class="cmp-label" aria-hidden="true">dufs</span>
+              <div>Plain-text editor</div>
+            </td>
+          </tr>
+          <tr role="row">
+            <th scope="row" role="rowheader">Search</th>
+            <td class="us" role="cell"><span class="cmp-label" aria-hidden="true">serv</span>
+              <div>Fuzzy, recursive</div>
+            </td>
+            <td role="cell"><span class="cmp-label" aria-hidden="true">miniserve</span>
+              <div>Name filter, one folder</div>
+            </td>
+            <td role="cell"><span class="cmp-label" aria-hidden="true">dufs</span>
+              <div>Recursive name match</div>
+            </td>
+          </tr>
+          <tr role="row">
+            <th scope="row" role="rowheader">Upload, rename, move, delete</th>
+            <td class="us" role="cell"><span class="cmp-label" aria-hidden="true">serv</span>
+              <div><span class="yes"><svg class="ic" aria-hidden="true"><use href="#i-check"/></svg><span class="vh">Yes. </span></span></div>
+            </td>
+            <td role="cell"><span class="cmp-label" aria-hidden="true">miniserve</span>
+              <div>Upload, new folder, delete</div>
+            </td>
+            <td role="cell"><span class="cmp-label" aria-hidden="true">dufs</span>
+              <div><span class="yes"><svg class="ic" aria-hidden="true"><use href="#i-check"/></svg><span class="vh">Yes. </span></span></div>
+            </td>
+          </tr>
+          <tr role="row">
+            <th scope="row" role="rowheader">Edit text files in the browser</th>
+            <td class="us" role="cell"><span class="cmp-label" aria-hidden="true">serv</span>
+              <div><span class="yes"><svg class="ic" aria-hidden="true"><use href="#i-check"/></svg><span class="vh">Yes. </span><span>With a conflict check</span></span></div>
+            </td>
+            <td role="cell"><span class="cmp-label" aria-hidden="true">miniserve</span>
+              <div><span class="no"><span aria-hidden="true">—</span><span class="vh">No</span></span></div>
+            </td>
+            <td role="cell"><span class="cmp-label" aria-hidden="true">dufs</span>
+              <div><span class="yes"><svg class="ic" aria-hidden="true"><use href="#i-check"/></svg><span class="vh">Yes. </span></span></div>
+            </td>
+          </tr>
+          <tr role="row">
+            <th scope="row" role="rowheader">Resume an interrupted upload</th>
+            <td class="us" role="cell"><span class="cmp-label" aria-hidden="true">serv</span>
+              <div><span class="yes"><svg class="ic" aria-hidden="true"><use href="#i-check"/></svg><span class="vh">Yes. </span><span>Automatic in the browser, or <code>PATCH</code></span></span></div>
+            </td>
+            <td role="cell"><span class="cmp-label" aria-hidden="true">miniserve</span>
+              <div><span class="no"><span aria-hidden="true">—</span><span class="vh">No</span></span></div>
+            </td>
+            <td role="cell"><span class="cmp-label" aria-hidden="true">dufs</span>
+              <div><span class="yes"><svg class="ic" aria-hidden="true"><use href="#i-check"/></svg><span class="vh">Yes. </span><span><code>PATCH</code> append</span></span></div>
+            </td>
+          </tr>
+          <tr role="row">
+            <th scope="row" role="rowheader">WebDAV</th>
+            <td class="us" role="cell"><span class="cmp-label" aria-hidden="true">serv</span>
+              <div><span class="yes"><svg class="ic" aria-hidden="true"><use href="#i-check"/></svg><span class="vh">Yes. </span><span>Read-write, with locks</span></span></div>
+            </td>
+            <td role="cell"><span class="cmp-label" aria-hidden="true">miniserve</span>
+              <div>Read-only</div>
+            </td>
+            <td role="cell"><span class="cmp-label" aria-hidden="true">dufs</span>
+              <div><span class="yes"><svg class="ic" aria-hidden="true"><use href="#i-check"/></svg><span class="vh">Yes. </span></span></div>
+            </td>
+          </tr>
+          <tr role="row">
+            <th scope="row" role="rowheader">Live reload</th>
+            <td class="us" role="cell"><span class="cmp-label" aria-hidden="true">serv</span>
+              <div><span class="yes"><svg class="ic" aria-hidden="true"><use href="#i-check"/></svg><span class="vh">Yes. </span></span></div>
+            </td>
+            <td role="cell"><span class="cmp-label" aria-hidden="true">miniserve</span>
+              <div><span class="no"><span aria-hidden="true">—</span><span class="vh">No</span></span></div>
+            </td>
+            <td role="cell"><span class="cmp-label" aria-hidden="true">dufs</span>
+              <div><span class="no"><span aria-hidden="true">—</span><span class="vh">No</span></span></div>
+            </td>
+          </tr>
+          <tr role="row">
+            <th scope="row" role="rowheader">Hide names by pattern</th>
+            <td class="us" role="cell"><span class="cmp-label" aria-hidden="true">serv</span>
+              <div>Hidden and refused</div>
+            </td>
+            <td role="cell"><span class="cmp-label" aria-hidden="true">miniserve</span>
+              <div><span class="no"><span aria-hidden="true">—</span><span class="vh">No</span></span></div>
+            </td>
+            <td role="cell"><span class="cmp-label" aria-hidden="true">dufs</span>
+              <div>Hidden, still downloadable</div>
+            </td>
+          </tr>
+          <tr role="row">
+            <th scope="row" role="rowheader">QR code for your phone</th>
+            <td class="us" role="cell"><span class="cmp-label" aria-hidden="true">serv</span>
+              <div><span class="yes"><svg class="ic" aria-hidden="true"><use href="#i-check"/></svg><span class="vh">Yes. </span></span></div>
+            </td>
+            <td role="cell"><span class="cmp-label" aria-hidden="true">miniserve</span>
+              <div><span class="yes"><svg class="ic" aria-hidden="true"><use href="#i-check"/></svg><span class="vh">Yes. </span></span></div>
+            </td>
+            <td role="cell"><span class="cmp-label" aria-hidden="true">dufs</span>
+              <div><span class="no"><span aria-hidden="true">—</span><span class="vh">No</span></span></div>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+      <div class="cmpfoot">
+        <p>The <a href="https://github.com/codemonkey800/serv/blob/main/docs/comparison.md">full comparison</a> has 24 rows.</p>
+        <p>Need only a quick listing with nothing to install? <code>python -m http.server</code> is already on most machines.</p>
+        <p class="checked">Comparison checked against miniserve 0.35.0, dufs 0.47.0 and Python 3.15, in December 2026.</p>
+      </div>
+    </section>
+    <section class="band install" id="install">
+      <h2>Install</h2>
+      <p class="lead">The package is <code>serv-cli</code> and the command it installs is <code>serv</code>. Prebuilt binaries cover macOS, Linux and Windows on x86_64 and arm64.</p>
+      <div class="methods">
+        <div class="method" id="install-homebrew">
+          <div class="mn">
+            <h3>Homebrew</h3>
+            <span class="pl">macOS, Linux</span>
+          </div>
+          <div class="mb">
+            <div class="cmd">
+              <code data-copy="brew install codemonkey800/tap/serv-cli">brew install codemonkey800/<wbr>tap/<wbr>serv-cli</code>
+              <button type="button" class="copy ghost" hidden><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button>
+            </div>
+          </div>
+        </div>
+        <div class="method" id="install-shell">
+          <div class="mn">
+            <h3>Shell installer</h3>
+            <span class="pl">macOS, Linux</span>
+          </div>
+          <div class="mb">
+            <div class="cmd">
+              <code data-copy="curl --proto &#x27;=https&#x27; --tlsv1.2 -LsSf https://github.com/codemonkey800/serv/releases/latest/download/serv-cli-installer.sh | sh">curl --proto '=https' --tlsv1.2 -LsSf https://<wbr>github.com/<wbr>codemonkey800/<wbr>serv/<wbr>releases/<wbr>latest/<wbr>download/<wbr>serv-cli-installer.sh | sh</code>
+              <button type="button" class="copy ghost" hidden><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button>
+            </div>
+            <p>It puts <code>serv</code> in <code>~/.local/bin</code>, so make sure that folder is on your <code>PATH</code>.</p>
+          </div>
+        </div>
+        <div class="method" id="install-cargo">
+          <div class="mn">
+            <h3>Cargo</h3>
+          </div>
+          <div class="mb">
+            <div class="cmd">
+              <code data-copy="cargo binstall serv-cli">cargo binstall serv-cli</code>
+              <button type="button" class="copy ghost" hidden><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button>
+            </div>
+            <div class="cmd">
+              <code data-copy="cargo install serv-cli">cargo install serv-cli</code>
+              <button type="button" class="copy ghost" hidden><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button>
+            </div>
+            <p><code>cargo binstall</code> downloads the prebuilt binary. <code>cargo install</code> builds it, and needs only Rust, because the crate ships the compiled web UI.</p>
+          </div>
+        </div>
+        <div class="method" id="install-docker">
+          <div class="mn">
+            <h3>Docker</h3>
+            <span class="pl"><code>linux/amd64</code> and <code>linux/arm64</code></span>
+          </div>
+          <div class="mb">
+            <div class="cmd">
+              <code data-copy="docker run --rm -p 8080:8080 -v &quot;$PWD:/data:ro&quot; ghcr.io/codemonkey800/serv">docker run --rm -p 8080:8080 -v "$PWD:/<wbr>data:ro" ghcr.io/<wbr>codemonkey800/<wbr>serv</code>
+              <button type="button" class="copy ghost" hidden><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button>
+            </div>
+            <p>Serves the current folder, read-only, on <code>http://localhost:8080</code>. Tags, Compose, reverse proxy and Kubernetes setups are in <a href="https://github.com/codemonkey800/serv/blob/main/docs/docker.md"><code>docs/docker.md</code></a>.</p>
+          </div>
+        </div>
+      </div>
+      <details class="moreways" id="more-ways">
+        <summary><span class="st">More ways to install</span><span class="sd">Windows, Linux packages, AUR and building from source</span><svg class="ic chev" aria-hidden="true"><use href="#i-chd"/></svg></summary>
+        <div class="method">
+          <div class="mn">
+            <h3>PowerShell installer</h3>
+            <span class="pl">Windows</span>
+          </div>
+          <div class="mb">
+            <div class="cmd">
+              <code data-copy="powershell -ExecutionPolicy Bypass -c &quot;irm https://github.com/codemonkey800/serv/releases/latest/download/serv-cli-installer.ps1 | iex&quot;">powershell -ExecutionPolicy Bypass -c "irm https://<wbr>github.com/<wbr>codemonkey800/<wbr>serv/<wbr>releases/<wbr>latest/<wbr>download/<wbr>serv-cli-installer.ps1 | iex"</code>
+              <button type="button" class="copy ghost" hidden><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button>
+            </div>
+            <p>It puts <code>serv.exe</code> in <code>.local\bin</code> under your home folder.</p>
+          </div>
+        </div>
+        <div class="method">
+          <div class="mn">
+            <h3>Scoop</h3>
+            <span class="pl">Windows</span>
+          </div>
+          <div class="mb">
+            <div class="cmd">
+              <code data-copy="scoop bucket add codemonkey800 https://github.com/codemonkey800/scoop-bucket&#10;scoop install serv-cli">scoop bucket add codemonkey800 https://<wbr>github.com/<wbr>codemonkey800/<wbr>scoop-bucket
+scoop install serv-cli</code>
+              <button type="button" class="copy ghost" hidden><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button>
+            </div>
+          </div>
+        </div>
+        <div class="method">
+          <div class="mn">
+            <h3>Debian, Ubuntu</h3>
+          </div>
+          <div class="mb">
+            <div class="cmd nocopy">
+              <code data-copy="sudo apt install ./serv-cli_&lt;version&gt;-1_amd64.deb">sudo apt install ./<wbr>serv-cli_<var>&lt;version&gt;</var>-1_amd64.deb</code>
+            </div>
+            <p>Download the <code>.deb</code> for your CPU (<code>amd64</code> or <code>arm64</code>) from the <a href="https://github.com/codemonkey800/serv/releases/latest">latest release</a>, then install it.</p>
+          </div>
+        </div>
+        <div class="method">
+          <div class="mn">
+            <h3>Fedora, RHEL</h3>
+          </div>
+          <div class="mb">
+            <div class="cmd nocopy">
+              <code data-copy="sudo dnf install --nogpgcheck https://github.com/codemonkey800/serv/releases/download/v&lt;version&gt;/serv-cli-&lt;version&gt;-1.x86_64.rpm">sudo dnf install --nogpgcheck https://<wbr>github.com/<wbr>codemonkey800/<wbr>serv/<wbr>releases/<wbr>download/<wbr>v<var>&lt;version&gt;</var>/<wbr>serv-cli-<var>&lt;version&gt;</var>-1.x86_64.rpm</code>
+            </div>
+            <p>Install the <code>.rpm</code> (<code>x86_64</code> or <code>aarch64</code>) straight from the release. The packages aren’t signed, so dnf needs <code>--nogpgcheck</code>.</p>
+          </div>
+        </div>
+        <div class="method">
+          <div class="mn">
+            <h3>Arch Linux</h3>
+            <span class="pl">AUR</span>
+          </div>
+          <div class="mb">
+            <div class="cmd">
+              <code data-copy="yay -S serv-cli-bin">yay -S serv-cli-bin</code>
+              <button type="button" class="copy ghost" hidden><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button>
+            </div>
+            <p><code>serv-cli-bin</code> installs the prebuilt binary. <code>serv-cli</code> builds from source.</p>
+          </div>
+        </div>
+        <div class="method">
+          <div class="mn">
+            <h3>From source</h3>
+          </div>
+          <div class="mb">
+            <div class="cmd">
+              <code data-copy="git clone https://github.com/codemonkey800/serv&#10;cd serv&#10;cargo install --path .">git clone https://<wbr>github.com/<wbr>codemonkey800/<wbr>serv
+cd serv
+cargo install --path .</code>
+              <button type="button" class="copy ghost" hidden><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button>
+            </div>
+            <p class="or">Or install straight from GitHub:</p>
+            <div class="cmd">
+              <code data-copy="cargo install --git https://github.com/codemonkey800/serv">cargo install --git https://<wbr>github.com/<wbr>codemonkey800/<wbr>serv</code>
+              <button type="button" class="copy ghost" hidden><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button>
+            </div>
+            <p>The build also compiles the web UI, so you need Rust 1.85 or newer, Node 26 and pnpm.</p>
+          </div>
+        </div>
+        <div class="pkgnotes">
+          <p>The Linux packages and archives are static builds for x86_64 and aarch64.</p>
+          <p>The <code>.deb</code>, <code>.rpm</code> and AUR packages also install a <code>serv@.service</code> systemd unit. See <a href="https://github.com/codemonkey800/serv/blob/main/docs/systemd.md"><code>docs/systemd.md</code></a>.</p>
+          <p>Homebrew and the Linux packages (<code>.deb</code>, <code>.rpm</code> and AUR) also install shell completions and the man page. For other installs, see <a href="https://github.com/codemonkey800/serv/blob/main/docs/configuration.md#shell-completions-and-man-page">Shell completions and man page</a>.</p>
+        </div>
+      </details>
+      <p class="ff"><code>ffmpeg</code> is optional. When it’s on your <code>PATH</code>, serv adds video thumbnails and video metadata.</p>
+    </section>
+    <section class="band quick" id="quick-start">
+      <h2>Quick start</h2>
+      <div class="qgrid">
+        <ul class="qlist">
+          <li><span><code data-copy="serv">serv</code><span class="qn">serve ./public if it exists, else the current folder, on :8080</span></span><button type="button" class="copy ghost icononly" hidden><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button></li>
+          <li><span><code data-copy="serv ~/Pictures">serv ~/<wbr>Pictures</code><span class="qn">serve a folder</span></span><button type="button" class="copy ghost icononly" hidden><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button></li>
+          <li><span><code data-copy="serv report.pdf">serv report.pdf</code><span class="qn">share one file, and nothing else in its folder</span></span><button type="button" class="copy ghost icononly" hidden><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button></li>
+          <li><span><code data-copy="serv -a 127.0.0.1 --write ~/inbox">serv -a 127.0.0.1 --write ~/<wbr>inbox</code><span class="qn">accept uploads, loopback only</span></span><button type="button" class="copy ghost icononly" hidden><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button></li>
+          <li><span><code data-copy="serv --auth alice:pw1 --auth bob:pw2 ~/share">serv --auth alice:pw1 --auth bob:pw2 ~/<wbr>share</code><span class="qn">two logins</span></span><button type="button" class="copy ghost icononly" hidden><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button></li>
+        </ul>
+        <div>
+          <img class="shot i-terminal" src="media/terminal.png" alt="serv's startup banner with local and network URLs and a QR code" width="1360" height="1176" loading="lazy">
+          <p>The banner prints a URL for every address serv listens on, and a QR code for your phone. More examples, every flag, the environment variables and the config file are in <a href="https://github.com/codemonkey800/serv/blob/main/docs/configuration.md">Configuration</a>.</p>
+        </div>
+      </div>
+    </section>
+    <section class="band side security">
+      <div>
+        <h2>Security and limits</h2>
+        <p>serv is built for your own machine and your local network. Keep these in mind before you share it more widely.</p>
+      </div>
+      <ul class="hair">
+        <li>It listens on every interface by default, over IPv4 and IPv6, so anyone on your network can browse the folder. <code>-a 127.0.0.1</code> keeps it local. <a href="https://github.com/codemonkey800/serv/blob/main/docs/configuration.md#ports-and-addresses">Ports and addresses</a></li>
+        <li>It isn’t hardened for the public internet. To expose it, put it <a href="https://github.com/codemonkey800/serv/blob/main/docs/reverse-proxy.md">behind a reverse proxy</a> with TLS, turn on logins and list its public hostname with <a href="https://github.com/codemonkey800/serv/blob/main/docs/configuration.md#allowed-hosts"><code>--allowed-hosts</code></a>.</li>
+        <li>Basic auth over plain HTTP sends the password in clear text, so serv warns at startup when logins are on and it listens beyond loopback without TLS. A password given as a flag shows up in <code>ps</code>. <a href="https://github.com/codemonkey800/serv/blob/main/docs/auth.md#keeping-passwords-safe">Keeping passwords safe</a></li>
+        <li>Every login has the same rights until you write <a href="https://github.com/codemonkey800/serv/blob/main/docs/auth.md#permissions">per-folder rules</a>, and rules cover what happens through serv, not hard links or the rest of the disk.</li>
+        <li>Delete is permanent, with no trash or undo. <a href="https://github.com/codemonkey800/serv/blob/main/docs/write-mode.md#safety-checks">Safety checks</a></li>
+      </ul>
+    </section>
+    <section class="band side docs" id="docs">
+      <div>
+        <h2>Documentation</h2>
+      </div>
+      <ul class="hair dl">
+        <li><span class="topic"><a href="https://github.com/codemonkey800/serv/blob/main/docs/file-browser.md">File browser</a></span><span class="covers">Views, sorting, the README panel, <code>--title</code>, plain listings, <code>--hide</code>, search</span></li>
+        <li><span class="topic"><a href="https://github.com/codemonkey800/serv/blob/main/docs/viewers.md">Viewers</a></span><span class="covers">Every supported format and browser codec limits</span></li>
+        <li><span class="topic"><a href="https://github.com/codemonkey800/serv/blob/main/docs/write-mode.md">Write mode</a></span><span class="covers"><code>--write</code>, the <code>--allow-*</code> switches, editing, uploads from scripts, resumable uploads, safety checks</span></li>
+        <li><span class="topic"><a href="https://github.com/codemonkey800/serv/blob/main/docs/auth.md">Logins and permissions</a></span><span class="covers"><code>--auth</code>, <code>--auth-file</code>, Argon2id password hashes, failed sign-in limits, <code>--anonymous</code>, <code>[[access]]</code> rules</span></li>
+        <li><span class="topic"><a href="https://github.com/codemonkey800/serv/blob/main/docs/webdav.md">WebDAV</a></span><span class="covers">Mounting the folder, who can write, locks, client notes</span></li>
+        <li><span class="topic"><a href="https://github.com/codemonkey800/serv/blob/main/docs/configuration.md">Configuration</a></span><span class="covers">Every flag, environment variables, the config file, URLs, single-file mode, random route, headers, health check</span></li>
+        <li><span class="topic"><a href="https://github.com/codemonkey800/serv/blob/main/docs/reverse-proxy.md">Behind a reverse proxy</a></span><span class="covers"><code>--path-prefix</code>, <code>--allowed-hosts</code>, nginx and Caddy, Unix sockets</span></li>
+        <li><span class="topic"><a href="https://github.com/codemonkey800/serv/blob/main/docs/keyboard-shortcuts.md">Keyboard shortcuts</a></span><span class="covers">Browser, search, viewers and editor</span></li>
+        <li><span class="topic"><a href="https://github.com/codemonkey800/serv/blob/main/docs/logging.md">Request log</a></span><span class="covers">Formats, templates, JSON, log files</span></li>
+        <li><span class="topic"><a href="https://github.com/codemonkey800/serv/blob/main/docs/docker.md">Docker</a> and <a href="https://github.com/codemonkey800/serv/blob/main/docs/systemd.md">systemd</a></span><span class="covers">Running serv as a service</span></li>
+        <li><span class="topic"><a href="https://github.com/codemonkey800/serv/blob/main/docs/api.md">JSON API</a></span><span class="covers">Every route, field and error code</span></li>
+        <li><span class="topic"><a href="https://github.com/codemonkey800/serv/blob/main/docs/architecture.md">Architecture</a> and <a href="https://github.com/codemonkey800/serv/blob/main/docs/access-control.md">access control design</a></span><span class="covers">How serv works inside</span></li>
+      </ul>
+    </section>
   </main>
+  <footer><span class="brand"><svg class="logo" viewBox="0 0 24 24" aria-hidden="true"><rect width="24" height="24" rx="6" fill="#7c3aed"/><path d="M5 16a7 7 0 0 1 14 0z" fill="#fff"/><rect x="4" y="16.5" width="16" height="2" rx="1" fill="#fff"/><circle cx="12" cy="7.6" r="1.3" fill="#fff"/></svg><b>serv</b></span>
+    <p>Found a security problem? Please report it privately through <a href="https://github.com/codemonkey800/serv/security/advisories/new">GitHub’s security advisories</a> rather than in a public issue.</p>
+    <nav aria-label="Project">
+      <a href="https://github.com/codemonkey800/serv/blob/main/LICENSE">MIT License</a>
+      <a href="https://github.com/codemonkey800/serv">GitHub</a>
+      <a href="https://crates.io/crates/serv-cli">crates.io</a>
+    </nav>
+  </footer>
 </body>
 </html>
