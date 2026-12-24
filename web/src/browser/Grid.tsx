@@ -16,6 +16,9 @@ import { markThumbFailed, sizes, thumbFailed } from './sizes';
 /** Tile text block: padding, name and meta lines, and the border. */
 const TILE_CHROME = 8 + 8 + 42 + 12 + 2;
 
+/** Widest the tiles spread, matching `--content-max` in tokens.css. Past it the side gutters grow. */
+export const CONTENT_MAX = 1600;
+
 export interface GridMetrics {
   cols: number;
   gap: number;
@@ -30,7 +33,7 @@ export function gridMetrics(width: number): GridMetrics {
   const min = narrow ? 140 : 184;
   const gap = narrow ? 12 : 16;
   const pad = gap;
-  const inner = Math.max(0, width - 2 * pad);
+  const inner = Math.max(0, Math.min(width, CONTENT_MAX) - 2 * pad);
   const cols = Math.max(1, Math.floor((inner + gap) / (min + gap)));
   const tileW = (inner - (cols - 1) * gap) / cols;
   const thumbH = Math.round(Math.max(0, tileW - 16) * 0.75);
@@ -176,8 +179,8 @@ export function Grid(props: ViewProps) {
               style={{
                 transform: `translateY(${item().start}px)`,
                 height: `${m().rowH - m().gap}px`,
-                left: `${m().pad}px`,
-                right: `${m().pad}px`,
+                left: `calc(${m().pad}px + var(--gut-l))`,
+                right: `calc(${m().pad}px + var(--gut-r))`,
                 'grid-template-columns': `repeat(${m().cols}, minmax(0, 1fr))`,
                 gap: `${m().gap}px`,
               }}
