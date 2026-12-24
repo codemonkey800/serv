@@ -1,5 +1,6 @@
 import { guardServMedia } from './html-labels';
 import { isServMediaUrl } from './render';
+import { type Parsed, v12Look } from './v12-look';
 
 type Mermaid = (typeof import('mermaid'))['default'];
 
@@ -39,7 +40,22 @@ export function loadMermaid(): Promise<Mermaid> {
 }
 
 /** Mermaid's theme for the app's resolved theme. Its `default` and `dark` are not the v12 colours. */
-export const mermaidTheme = (t: 'light' | 'dark') => (t === 'dark' ? 'classic-dark' : 'classic');
+export const mermaidTheme = (t: 'light' | 'dark') => (t === 'dark' ? ('classic-dark' as const) : ('classic' as const));
+
+/** The config for one diagram: `parsed` is what Mermaid read in it, once it is known. */
+function config(theme: 'light' | 'dark', parsed?: Parsed) {
+  return {
+    startOnLoad: false,
+    securityLevel: 'strict' as const,
+    theme: mermaidTheme(theme),
+    themeVariables: v12Look(theme, parsed),
+    suppressErrorRendering: true,
+    // Mermaid 12's font.
+    fontFamily: '"trebuchet ms", verdana, arial, sans-serif',
+    // Draws an <img> in a label. Without it the tag is printed as text.
+    imageLabels: true,
+  };
+}
 
 let seq = 0;
 // Mermaid keeps global state while it renders, so draws run one after another.
@@ -117,16 +133,6 @@ async function draw(blocks: HTMLElement[], theme: 'light' | 'dark', stale: () =>
     return;
   }
   if (stale()) return;
-  m.initialize({
-    startOnLoad: false,
-    securityLevel: 'strict',
-    theme: mermaidTheme(theme),
-    suppressErrorRendering: true,
-    // Mermaid 12's font.
-    fontFamily: '"trebuchet ms", verdana, arial, sans-serif',
-    // Draws an <img> in a label. Without it the tag is printed as text.
-    imageLabels: true,
-  });
   for (const b of blocks) {
     if (stale()) return;
     const src = (b.querySelector('.mmd-src')?.textContent ?? '').replace(/\n$/, '');
@@ -138,6 +144,11 @@ async function draw(blocks: HTMLElement[], theme: 'light' | 'dark', stale: () =>
     }
     b.querySelector('.mmd-err')?.remove();
     try {
+      m.initialize(config(theme));
+      // A diagram that doesn't parse is left to `render` to report.
+      const parsed = await m.parse(src, { suppressErrors: true });
+      if (stale()) return;
+      if (parsed) m.initialize(config(theme, parsed));
       const render = () => m.render(`serv-mmd-${++seq}`, src);
       let res = await render();
       if (stale()) return;

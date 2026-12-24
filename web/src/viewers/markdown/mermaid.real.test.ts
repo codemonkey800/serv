@@ -182,6 +182,50 @@ describe('Mermaid with its plugins', { timeout: 30_000 }, () => {
   });
 });
 
+describe("Mermaid 12's look", { timeout: 30_000 }, () => {
+  const GANTT = 'gantt\n  dateFormat YYYY-MM-DD\n  section S\n  T :a1, 2026-01-01, 3d';
+  const withConfig = (config: string, src: string) => `---\nconfig:\n  ${config}\n---\n${src}`;
+  const style = (out: Element) => out.querySelector('svg')!.getAttribute('style')!;
+  const variable = (out: Element, name: string) => style(out).match(new RegExp(`var\\(--mermaid-${name},([^;]*)\\)(;|$)`))?.[1];
+  /** The arrowhead's length, from its tip to its back, on a left-to-right edge. */
+  const arrowLength = (out: Element) => {
+    const [tip, back] = [...out.querySelector('.edgePaths path.marker')!.getAttribute('d')!.matchAll(/(-?[\d.]+),/g)].map((m) => Number(m[1]));
+    return tip - back;
+  };
+
+  it.each([
+    ['light', '#8a90dd', 'rgba(102, 102, 255, 0.49)'],
+    ['dark', 'hsl(180, 1.5873015873%, 35.3529411765%)', 'hsl(52.9411764706, 28.813559322%, 58.431372549%)'],
+  ] as const)('gives a gantt chart its colours in the %s theme', async (theme, task, section) => {
+    const out = await drawn(GANTT, theme);
+    expect(variable(out, 'taskBkgColor')).toBe(task);
+    expect(variable(out, 'sectionBkgColor')).toBe(section);
+  });
+
+  it("leaves a diagram's own theme alone", async () => {
+    const out = await drawn(withConfig('theme: forest', GANTT));
+    expect(variable(out, 'taskBkgColor')).not.toBe('#8a90dd');
+  });
+
+  it("lets a diagram's own theme variable win", async () => {
+    const out = await drawn(withConfig('themeVariables:\n    taskBkgColor: "#abcdef"', GANTT));
+    expect(variable(out, 'taskBkgColor')).toBe('#abcdef');
+  });
+
+  it('shadows nodes and lengthens arrowheads, diagram by diagram', async () => {
+    const flow = await drawn(FLOW);
+    expect(style(flow)).toContain('drop-shadow(1px 2px 2px');
+    expect(arrowLength(flow)).toBeCloseTo(10.5);
+    // The config of the diagram before must not carry over.
+    const sketched = await drawn(withConfig('look: handDrawn', FLOW));
+    expect(style(sketched)).not.toContain('drop-shadow(');
+    // v13's own, shorter one.
+    expect(arrowLength(sketched)).toBeCloseTo(8);
+    const sequence = await drawn('sequenceDiagram\n  A->>B: hi');
+    expect(style(sequence)).not.toContain('drop-shadow(');
+  });
+});
+
 describe('Mermaid at the strict security level', { timeout: 30_000 }, () => {
   it('has a check that finds hostile markup', () => {
     const div = document.createElement('div');

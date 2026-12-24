@@ -35,6 +35,7 @@ vi.mock('mermaid', () => {
         const warnings = src === mm.iconWarning ? [{ code: 'ICON_NOT_RENDERED' }] : [];
         return { svg: `<svg id="${id}" data-theme-drawn="${mm.init.at(-1)?.theme}"><g/></svg>`, warnings };
       },
+      parse: async () => ({ diagramType: 'flowchart-v2', config: {}, warnings: [] }),
       registerPlugins: async (plugins: { id: string }[]) => {
         mm.registered.push(plugins.map((p) => p.id));
         if (mm.failRegister) {

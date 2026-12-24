@@ -21,6 +21,7 @@ vi.mock('mermaid', () => ({
   default: {
     initialize: () => {},
     render: async (id: string) => ({ svg: `<svg id="${id}"><g/></svg>`, warnings: [] }),
+    parse: async () => ({ diagramType: 'flowchart-v2', config: {}, warnings: [] }),
     registerPlugins: async () => {},
     registerIconPacks: () => {},
   },
