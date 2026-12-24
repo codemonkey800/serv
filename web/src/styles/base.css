@@ -57,7 +57,7 @@ a{color:inherit}
 .hdr{position:relative;background:var(--c-bg);z-index:20}
 /* An open header popover (Share, `…`) drops over <main>; lift the header above anything in there while it is open. */
 .hdr:has(.menu){z-index:41}
-.hdr-top{display:flex;align-items:center;gap:var(--s-3);flex-wrap:wrap;min-height:56px;padding:0 var(--s-4);border-bottom:1px solid var(--c-border)}
+.hdr-top{display:flex;align-items:center;gap:var(--s-3);flex-wrap:wrap;min-height:56px;padding:0 calc(var(--s-4) + var(--gut-r)) 0 calc(var(--s-4) + var(--gut-l));border-bottom:1px solid var(--c-border)}
 .brand{display:flex;align-items:center;gap:var(--s-2);font-weight:var(--fw-medium);letter-spacing:var(--ls-display);font-size:var(--fs-lg);color:var(--c-text);text-decoration:none;padding-right:var(--s-3);margin-right:var(--s-1);border-right:1px solid var(--c-border);height:28px}
 .brand svg{width:24px;height:24px}
 .brand span{max-width:28ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -110,7 +110,7 @@ a.crumb:hover,button.crumb:hover{background:var(--c-hover);color:var(--c-text)}
 .fb .row{display:flex;gap:var(--s-2);flex-wrap:wrap;justify-content:center}
 .fb a.btn{text-decoration:none}
 /* single-file mode, on a route outside the shared file */
-.stray{display:flex;flex-direction:column;align-items:flex-start;gap:var(--s-3);padding:var(--s-9) var(--s-8) var(--s-6);max-width:640px}
+.stray{display:flex;flex-direction:column;align-items:flex-start;gap:var(--s-3);margin-left:var(--gut-l);padding:var(--s-9) var(--s-8) var(--s-6);max-width:640px}
 .stray h2{font-size:var(--fs-xl);font-weight:var(--fw-medium);letter-spacing:var(--ls-display);line-height:var(--lh-tight)}
 .stray .stray-name{overflow-wrap:anywhere}
 .stray p{color:var(--c-text-2)}

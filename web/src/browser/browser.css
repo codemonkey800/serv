@@ -5,7 +5,7 @@
 /* header controls, portalled into the app header's action bar */
 .bctl{display:flex;align-items:center;gap:var(--s-1);order:-1}
 .actions>:has(>.bctl){display:contents}
-.hdr-sub{display:flex;align-items:stretch;gap:var(--s-4);padding:0 var(--s-4);border-bottom:1px solid var(--c-border);height:44px;background:var(--c-bg)}
+.hdr-sub{display:flex;align-items:stretch;gap:var(--s-4);padding:0 calc(var(--s-4) + var(--gut-r)) 0 calc(var(--s-4) + var(--gut-l));border-bottom:1px solid var(--c-border);height:44px;background:var(--c-bg)}
 .chips{display:flex;gap:0;flex:1;min-width:0;overflow-x:auto;scrollbar-width:none}
 .hdr-sub .chip{height:100%;min-width:var(--hit);justify-content:center;padding:0 var(--s-4);cursor:pointer;border:0;border-radius:0;background:none;font-size:var(--fs-sm);font-weight:var(--fw-medium);color:var(--c-text-2);gap:8px;position:relative;transition:color var(--dur-fast)}
 .hdr-sub .chip:hover{color:var(--c-text);background:var(--c-surface-2)}
@@ -15,13 +15,13 @@
 .summary{display:flex;align-items:center;font:var(--fw-regular) var(--fs-xs) var(--font-mono);color:var(--c-text-2);white-space:nowrap}
 .summary b{color:var(--c-text);font-weight:var(--fw-medium)}
 /* without an app header (tests, embeds) the controls sit in their own bar */
-.bbar{display:flex;align-items:center;gap:var(--s-2);border-bottom:1px solid var(--c-border)}
-.bbar .hdr-sub{flex:1;border-bottom:0}
+.bbar{display:flex;align-items:center;gap:var(--s-2);padding:0 var(--gut-r) 0 var(--gut-l);border-bottom:1px solid var(--c-border)}
+.bbar .hdr-sub{flex:1;padding:0 var(--s-4);border-bottom:0}
 .bbar .bctl{padding-right:var(--s-4)}
 
 /* list */
 .browser .lg,.browser .row{display:grid;grid-template-columns:56px minmax(0,1fr) 112px 148px 132px;align-items:center;padding-right:var(--s-4)}
-.browser .lg{position:sticky;top:0;z-index:5;height:36px;background:var(--c-bg);border-bottom:1px solid var(--c-border);font-size:var(--fs-xs);font-weight:var(--fw-medium);color:var(--c-text-3)}
+.browser .lg{position:sticky;top:0;margin:0 var(--gut-r) 0 var(--gut-l);z-index:5;height:36px;background:var(--c-bg);border-bottom:1px solid var(--c-border);font-size:var(--fs-xs);font-weight:var(--fw-medium);color:var(--c-text-3)}
 .browser .lg button{display:inline-flex;align-items:center;gap:4px;height:100%;color:inherit;font-weight:inherit}
 .browser .lg button:hover,.browser .lg .on{color:var(--c-text)}
 .browser .lg span.r{display:flex;justify-content:flex-end;padding-right:var(--s-4);height:100%}
@@ -32,7 +32,7 @@
 .browser .row:hover .c-acts,.browser .row.sel .c-acts,.c-acts:focus-within{visibility:visible}
 .c-acts .ibtn{width:30px;height:30px}
 .vlist,.vgrid{position:relative;width:100%}
-.browser .row{position:absolute;top:0;left:0;right:0;height:var(--row-h);border-bottom:1px solid var(--c-border);cursor:default;font-size:var(--fs-md);background:transparent;transition:background var(--dur-fast);user-select:none;-webkit-user-select:none}
+.browser .row{position:absolute;top:0;left:var(--gut-l);right:var(--gut-r);height:var(--row-h);border-bottom:1px solid var(--c-border);cursor:default;font-size:var(--fs-md);background:transparent;transition:background var(--dur-fast);user-select:none;-webkit-user-select:none}
 .browser .row:hover{background:var(--c-hover)}
 .browser .row.sel{background:var(--c-accent-soft);box-shadow:inset 2px 0 0 var(--c-accent)}
 .browser .row.dim .nm,.browser .row.dim .lt,.browser .row.dim .c-size,.browser .row.dim .c-mod,.browser .row.dim .c-kind,.browser .row.dim .glyph{opacity:.5}
@@ -55,7 +55,7 @@
 .spin{display:inline-block;width:12px;height:12px;border-radius:50%;border:2px solid var(--c-border-strong);border-top-color:var(--c-accent);flex:none;animation:serv-spin .8s linear infinite}
 @keyframes serv-spin{to{transform:rotate(360deg)}}
 @media (prefers-reduced-motion:reduce){.spin{animation-duration:2.4s}}
-.foot{height:36px;display:flex;align-items:center;gap:var(--s-4);padding:0 var(--s-4);border-top:1px solid var(--c-border);background:var(--c-bg);font-size:var(--fs-xs);color:var(--c-text-3);flex:none}
+.foot{height:36px;display:flex;align-items:center;gap:var(--s-4);padding:0 calc(var(--s-4) + var(--gut-r)) 0 calc(var(--s-4) + var(--gut-l));border-top:1px solid var(--c-border);background:var(--c-bg);font-size:var(--fs-xs);color:var(--c-text-3);flex:none}
 .foot span{display:inline-flex;align-items:center;gap:6px}
 .foot .sp{margin-left:auto;color:var(--c-text-2);font-family:var(--font-mono);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
@@ -76,7 +76,7 @@
 .tile .tn small{display:block;font:var(--fw-regular) var(--fs-xs) var(--font-mono);color:var(--c-text-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
 /* states: set on the left, never dead centre */
-.browser .state{flex:1;display:flex;flex-direction:column;align-items:flex-start;justify-content:flex-start;padding:var(--s-9) var(--s-8) var(--s-6);gap:var(--s-3);max-width:640px}
+.browser .state{flex:1;display:flex;flex-direction:column;align-items:flex-start;justify-content:flex-start;margin-left:var(--gut-l);padding:var(--s-9) var(--s-8) var(--s-6);gap:var(--s-3);max-width:640px}
 .browser .state .art{width:72px;height:72px;margin-bottom:var(--s-2)}
 .browser .state .artbox{width:56px;height:56px;border:1px solid var(--c-border-strong);border-radius:var(--r-lg);display:grid;place-items:center;color:var(--c-text-2);margin-bottom:var(--s-2)}
 .browser .state .artbox.bad{border-color:var(--c-danger);color:var(--c-danger);background:var(--c-danger-soft)}
@@ -94,7 +94,7 @@
 .path{font:var(--fw-regular) var(--fs-xs) var(--font-mono);background:var(--c-sunken);padding:2px 6px;border-radius:var(--r-xs);color:var(--c-text);border:1px solid var(--c-border);word-break:break-all}
 
 /* README panel: a sheet below the listing. Its body clips fixed and absolute descendants. */
-.readme{flex:none;margin:var(--s-5) var(--s-4);border:1px solid var(--c-border);border-radius:var(--r-lg);background:var(--c-bg)}
+.readme{flex:none;margin:var(--s-5) calc(var(--s-4) + var(--gut-r)) var(--s-5) calc(var(--s-4) + var(--gut-l));border:1px solid var(--c-border);border-radius:var(--r-lg);background:var(--c-bg)}
 .readme-hd{display:flex;align-items:center;gap:var(--s-2);height:44px;padding:0 var(--s-3) 0 var(--s-2)}
 .readme-hd .ibtn .i{transition:transform var(--dur) var(--ease)}
 .readme-hd .ibtn[aria-expanded=false] .i{transform:rotate(-90deg)}

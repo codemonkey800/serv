@@ -24,6 +24,12 @@
   --r-xs:3px; --r-sm:4px; --r-md:6px; --r-lg:8px; --r-pill:999px; --r-device:34px;
   /* spacing */
   --s-1:4px; --s-2:8px; --s-3:12px; --s-4:16px; --s-5:24px; --s-6:32px; --s-7:48px; --s-8:64px; --s-9:96px;
+  /* Content cap: past --content-max, folder pages widen their side gutters by these. Both are 0 up to that width.
+     The header's and footer's rules still reach the window edges; list rows, with their rules and highlights, stop
+     at the cap. --gut-l comes from the .app container, so a scrollbar can't shift it. --gut-r is a percentage of the
+     box using it, so a scrollbar eats into it, not the content. Grid.tsx's CONTENT_MAX repeats the width. */
+  --content-max:1600px;
+  --gut-l:max(0px,(100cqw - var(--content-max))/2); --gut-r:max(0px,100% - var(--content-max) - var(--gut-l));
   /* size */
   --ctl-h:36px; --ctl-h-sm:30px; --row-h:42px; --hit:44px; --icon-w:1.75;
   /* type: Geist and Geist Mono (OFL), bundled by the app; system faces cover the gap */
