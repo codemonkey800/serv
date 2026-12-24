@@ -23,6 +23,7 @@ use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 use percent_encoding::percent_decode_str;
+use rustls::crypto::aws_lc_rs;
 use tokio::time::timeout;
 
 use crate::access::{Caller, Op};
@@ -277,7 +278,9 @@ fn client() -> Option<&'static ProxyClient> {
             let mut http = HttpConnector::new();
             http.enforce_http(false);
             http.set_connect_timeout(Some(Duration::from_secs(10)));
-            let https = match hyper_rustls::HttpsConnectorBuilder::new().with_native_roots() {
+            let https = match hyper_rustls::HttpsConnectorBuilder::new()
+                .with_provider_and_native_roots(aws_lc_rs::default_provider())
+            {
                 Ok(b) => b.https_or_http().enable_http1().wrap_connector(http),
                 Err(e) => {
                     tracing::warn!("proxy: cannot load native TLS roots: {e}");
