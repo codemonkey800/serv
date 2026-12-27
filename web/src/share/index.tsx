@@ -1,5 +1,5 @@
 import { For, Show } from '@solidjs/web';
-import { createSignal, untrack } from 'solid-js';
+import { createMemo, createSignal, untrack } from 'solid-js';
 import { create as createQr } from 'qrcode';
 import { downloadUrl } from '../api/client';
 import { currentInfo, info } from '../api/info';
@@ -216,22 +216,38 @@ function FolderDownload() {
   );
 }
 
+/** The QR code of a link, with the link it holds, or a note when no code can hold it. */
 export function QrCode(props: { text: string }) {
-  const qr = () => qrPath(props.text);
-  const box = () => qr().size + 4;
+  // A link of over about 2,300 bytes fits no QR code at this error correction level, and the
+  // encoder throws.
+  const qr = createMemo(() => {
+    try {
+      return qrPath(props.text);
+    } catch {
+      return null;
+    }
+  });
   return (
-    <div class="qr">
-      <svg
-        viewBox={`-2 -2 ${box()} ${box()}`}
-        width="132"
-        height="132"
-        role="img"
-        aria-label="QR code for this link"
-        shape-rendering="crispEdges"
-      >
-        <path d={qr().d} fill="var(--c-qr-ink)" />
-      </svg>
-    </div>
+    <Show when={qr()} fallback={<small>This link is too long for a QR code.</small>}>
+      {(code) => (
+        <>
+          <div class="qr">
+            <svg
+              viewBox={`-2 -2 ${code().size + 4} ${code().size + 4}`}
+              width="132"
+              height="132"
+              role="img"
+              aria-label="QR code for this link"
+              shape-rendering="crispEdges"
+            >
+              <path d={code().d} fill="var(--c-qr-ink)" />
+            </svg>
+          </div>
+          <code class="qr-url">{props.text}</code>
+          <small>Scan to open on a phone on the same network.</small>
+        </>
+      )}
+    </Show>
   );
 }
 
@@ -253,8 +269,6 @@ export function ShareBody(props: { href: string; isFile: boolean }) {
         </button>
       </div>
       <QrCode text={qrText()} />
-      <code class="qr-url">{qrText()}</code>
-      <small>Scan to open on a phone on the same network.</small>
     </>
   );
 }

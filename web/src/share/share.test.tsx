@@ -6,7 +6,7 @@ import { syncRoute } from '../app/router';
 import { setShowHidden } from '../browser/order';
 import { toastItems } from '../lib/toast';
 import { downloadCommand } from './command';
-import { copyDownloadCommand, copyText, downloadHref, isLoopback, qrPath, shareableUrl, ShareMenu } from './index';
+import { copyDownloadCommand, copyText, downloadHref, isLoopback, qrPath, shareableUrl, ShareBody, ShareMenu } from './index';
 
 const baseInfo = {
   version: '1',
@@ -126,6 +126,24 @@ describe('qrPath', () => {
     expect((size - 17) % 4).toBe(0);
     // The top-left finder pattern starts with a dark module at 0,0.
     expect(d.startsWith('M0 0h1v1h-1z')).toBe(true);
+  });
+});
+
+describe('ShareBody', () => {
+  it('shows the code and the link it holds', () => {
+    const { container } = render(() => <ShareBody href="http://192.168.1.24:8080/a.txt?view" isFile />);
+    expect(screen.getByRole('img', { name: 'QR code for this link' })).toBeTruthy();
+    expect(container.querySelector('.qr-url')?.textContent).toBe('http://192.168.1.24:8080/a.txt?view');
+  });
+
+  it('keeps the link and Copy, with a note, when the link is too long for a QR code', () => {
+    const href = 'http://192.168.1.24:8080/' + 'folder-name/'.repeat(250);
+    const { container } = render(() => <ShareBody href={href} isFile={false} />);
+    expect(screen.queryByRole('img')).toBeNull();
+    expect(container.querySelector('.qr-url')).toBeNull();
+    expect(screen.getByText('This link is too long for a QR code.')).toBeTruthy();
+    expect((screen.getByLabelText('Link') as HTMLInputElement).value).toBe(href);
+    expect(screen.getByRole('button', { name: 'Copy' })).toBeTruthy();
   });
 });
 
