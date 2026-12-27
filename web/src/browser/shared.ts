@@ -83,7 +83,8 @@ type RowProps = Pick<
 /**
  * Pointer handling shared by rows and tiles. A click selects, `mod`+click toggles, `Shift`+click
  * selects a range and a double click opens. On touch a tap opens, or toggles while anything is
- * picked, and a long press picks. `Alt`+click and the middle button are left to the browser.
+ * picked, and a long press picks. A touch never starts a native drag, which would take the press
+ * over. `Alt`+click and the middle button are left to the browser.
  * Call it from the row's component body: a pending long press ends with the row.
  */
 export function pointerHandlers(i: () => number, props: RowProps) {
@@ -158,9 +159,13 @@ export function pointerHandlers(i: () => number, props: RowProps) {
     onPointerDown: (e: PointerEvent) => {
       cancel();
       pressed = false;
-      if (onCheckbox(e)) return;
       lastPointer = e.pointerType || 'mouse';
-      if (lastPointer === 'touch') wait(e);
+      if (lastPointer === 'touch' && !onCheckbox(e)) wait(e);
+    },
+    // A held finger starts a native drag of a draggable row, or of the name link in any row. It
+    // cancels the pointer, and with it the long press, and can drop the entry somewhere.
+    onDragStart: (e: DragEvent) => {
+      if (lastPointer === 'touch') e.preventDefault();
     },
     onClick: (e: MouseEvent) => {
       if (e.altKey) return;

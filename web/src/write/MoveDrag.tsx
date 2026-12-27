@@ -80,6 +80,8 @@ export function MoveDrag(props: {
 
     const start = (e: DragEvent) => {
       reset();
+      // The row has refused it: a held finger is a long press, not a drag.
+      if (e.defaultPrevented) return;
       // Only a row that is draggable right now starts a move, and not a drag that began in a
       // field inside it: selecting text in the inline rename input is not a move.
       const t = e.target as Node | null;

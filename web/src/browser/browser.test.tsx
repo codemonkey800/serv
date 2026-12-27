@@ -1130,6 +1130,26 @@ describe('touch selection', () => {
     uninstall();
   });
 
+  for (const v of ['list', 'grid'] as const) {
+    it(`refuses a native drag from a touch, which would end the press, in the ${v} view`, async () => {
+      const { el, uninstall } = await setup(vi.fn(), v);
+      const nativeDrag = () => {
+        const ev = new Event('dragstart', { bubbles: true, cancelable: true });
+        el(PIC).querySelector('a')!.dispatchEvent(ev);
+        return ev.defaultPrevented;
+      };
+      down(el(PIC));
+      expect(nativeDrag()).toBe(true);
+      up(el(PIC));
+      // The checkbox is no place for a press, nor for a drag.
+      down(el(PIC).querySelector('.chk')!);
+      expect(nativeDrag()).toBe(true);
+      fireEvent.pointerDown(el(PIC), { pointerType: 'mouse', pointerId: 1 });
+      expect(nativeDrag()).toBe(false);
+      uninstall();
+    });
+  }
+
   it('keeps a selection of several, and replaces one that the entry is not in', async () => {
     const { el, container, menu, uninstall } = await setup();
     click(el(F2));

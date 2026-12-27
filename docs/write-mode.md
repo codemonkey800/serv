@@ -81,7 +81,7 @@ The rules for empty values, boolean words and two flags on one folder are in [`a
 
 - **Delete** (`Delete` or `mod+Backspace`) asks once, naming the count and the items, with their total size. It says whether they go to the [trash](#trash) or are deleted for good.
 - **Move to…** (`Shift+M`) opens the same folder picker as for one entry. Selected folders can't be chosen as the destination, so nothing can be moved into itself. The picker says how many names are already taken there. Those entries aren't moved, and the report lists them.
-- **Drag** any selected entry onto a folder to move the whole selection. The drag image shows the count, and a selected folder won't take the drop. Dragging an entry that isn't selected moves only that one.
+- **Drag** any selected entry onto a folder to move the whole selection. The drag image shows the count, and a selected folder won't take the drop. Dragging an entry that isn't selected moves only that one. Dragging takes a mouse or a trackpad: on touch, holding an entry [selects it](file-browser.md#selecting), so use **Move to…**.
 - **Rename** is for one entry at a time.
 
 The buttons at the end of a list row act on that row alone.

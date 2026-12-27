@@ -120,6 +120,7 @@ function Tile(p: {
       onClick={h.onClick}
       onDblClick={h.onDblClick}
       onContextMenu={h.onContextMenu}
+      onDragStart={h.onDragStart}
     >
       <Thumb entry={p.entry} height={p.thumbH} />
       {/* after the thumbnail, so it paints over it */}

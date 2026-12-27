@@ -23,7 +23,7 @@ A click selects one entry. To act on several at once, select them in either view
 | `Shift`+click | Selects the range from the last clicked entry |
 | Checkbox on a row or tile | The same as `mod`+click. It shows on hover, and on every entry once you've picked one |
 | Checkbox in the list header | Selects every entry shown, or clears them when all are selected |
-| Long press, on touch | Picks the entry. From then on a tap adds or removes entries instead of opening them |
+| Long press, on touch | Picks the entry. From then on a tap adds or removes entries instead of opening them. A held finger never drags |
 | `Space`, `mod+A`, `Shift`+arrows, `Esc` | See [Keyboard shortcuts](keyboard-shortcuts.md#browser) |
 
 `mod` is Ctrl, or Cmd on a Mac. Because `mod`+click and `Shift`+click select, they don't open a name in a new tab or window. Middle-click does.

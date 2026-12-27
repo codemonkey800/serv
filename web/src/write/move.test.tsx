@@ -495,6 +495,20 @@ describe('drag a row or tile onto a folder', () => {
     return ev;
   };
 
+  it('starts no move from a touch, and still does from a mouse', async () => {
+    const { container, writes } = await mount();
+    fireEvent.pointerDown(at(container, '/d/a.txt'), { pointerType: 'touch', pointerId: 1 });
+    const ev = start(container, '/d/a.txt');
+    expect(ev.defaultPrevented).toBe(true);
+    expect(ev.dt.setData).not.toHaveBeenCalled();
+    expect(hover(container, '/d/sub/').defaultPrevented).toBe(false);
+    at(container, '/d/sub/').dispatchEvent(drag('drop'));
+    await settle();
+    expect(writes).toEqual([]);
+    fireEvent.pointerDown(at(container, '/d/a.txt'), { pointerType: 'mouse', pointerId: 2 });
+    expect(start(container, '/d/a.txt').dt.setData).toHaveBeenCalledWith(MOVE, '/d/a.txt');
+  });
+
   it('makes rows draggable with rename and not with delete alone', async () => {
     const a = await mount();
     expect(at(a.container, '/d/a.txt').getAttribute('draggable')).toBe('true');

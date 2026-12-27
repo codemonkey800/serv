@@ -188,6 +188,7 @@ function Row(p: { entry: Entry; index: number; top: number; selected: boolean; c
       onClick={h.onClick}
       onDblClick={h.onDblClick}
       onContextMenu={h.onContextMenu}
+      onDragStart={h.onDragStart}
     >
       <div class="c-ico">
         <KindIcon kind={p.entry.isDir ? 'directory' : p.entry.kind} />
