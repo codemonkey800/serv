@@ -38,6 +38,14 @@ build copies `docs/images/<name>` to `dist/media/<name>`. Don't add copies under
 missing file fails the build. The build can't follow a path that a script assembles at run time,
 so write each media path out in full.
 
+The heaviest screenshots also have a 1280px WebP, `<name>-1280.webp`, that `srcset` serves to small
+screens. Remake it whenever you retake the original:
+
+```sh
+ffmpeg -y -i docs/images/search.png -vf scale=1280:-2:flags=lanczos \
+  -c:v libwebp -quality 82 -compression_level 6 docs/images/search-1280.webp
+```
+
 ## URLs
 
 - Every local URL is relative (`media/demo.webp`, never `/media/demo.webp`), so the site works

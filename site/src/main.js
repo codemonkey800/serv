@@ -12,11 +12,13 @@
     return 'system';
   }
 
-  function setupClip(button, motion) {
+  // Clips are megabytes, so nothing loads until `whenVisible` says the still is on screen.
+  function setupClip(button, motion, whenVisible) {
     const picture = button.ownerDocument.getElementById(button.getAttribute('aria-controls'));
     const source = picture.querySelector('source');
     const image = picture.querySelector('img');
     let playing = false;
+    let seen = false;
 
     function render(action) {
       source.media = playing ? 'all' : 'not all';
@@ -25,7 +27,7 @@
     }
 
     function reset() {
-      playing = !motion.matches;
+      playing = seen && !motion.matches;
       button.hidden = !motion.matches;
       render('Play clip');
     }
@@ -41,6 +43,10 @@
     });
     motion.addEventListener('change', reset);
     reset();
+    whenVisible(picture, () => {
+      seen = true;
+      if (!motion.matches) reset();
+    });
   }
 
   const easing = 'cubic-bezier(.22, 1, .36, 1)';
@@ -52,6 +58,29 @@
   }
 
   const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+
+  // Waits for the visitor's first move, scroll, tap or key. Without that the hero clip becomes the
+  // page's largest paint, and someone who leaves at once has downloaded megabytes.
+  function whenVisible(element, callback) {
+    function watch() {
+      if (!('IntersectionObserver' in window)) {
+        callback();
+        return;
+      }
+      const observer = new IntersectionObserver((entries) => {
+        if (!entries.some((entry) => entry.isIntersecting)) return;
+        observer.disconnect();
+        callback();
+      });
+      observer.observe(element);
+    }
+    const events = ['pointermove', 'pointerdown', 'scroll', 'keydown'];
+    function start() {
+      events.forEach((event) => window.removeEventListener(event, start));
+      watch();
+    }
+    events.forEach((event) => window.addEventListener(event, start, { passive: true }));
+  }
 
   function setupTheme() {
     const key = 'serv-site-theme';
@@ -405,6 +434,6 @@
   const primaryCopy = document.querySelector('.hcmd .copy');
   setupInstallTabs(setupCopy(primaryCopy, reducedMotion));
   document.querySelectorAll('.copy.ghost').forEach((button) => setupCopy(button, reducedMotion));
-  document.querySelectorAll('.clip-control').forEach((button) => setupClip(button, reducedMotion));
+  document.querySelectorAll('.clip-control').forEach((button) => setupClip(button, reducedMotion, whenVisible));
   setupViewers();
 })();

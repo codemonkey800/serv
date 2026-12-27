@@ -3,20 +3,20 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>serv: a file server you can look at</title>
-  <meta name="description" content="A file server you can look at. One binary turns any folder into a web app you can browse, search and manage.">
+  <title>serv: self-hosted file server with a web file browser</title>
+  <meta name="description" content="Share any folder from one binary. Browse thumbnails, preview files, search, upload from your phone and mount over WebDAV. Free for macOS, Linux and Windows.">
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff">
   <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0a0d14">
   <link rel="canonical" href="https://codemonkey800.github.io/serv/">
   <meta property="og:type" content="website">
-  <meta property="og:title" content="serv: a file server you can look at">
-  <meta property="og:description" content="A file server you can look at. One binary turns any folder into a web app you can browse, search and manage.">
+  <meta property="og:title" content="serv: self-hosted file server with a web file browser">
+  <meta property="og:description" content="Share any folder from one binary. Browse thumbnails, preview files, search, upload from your phone and mount over WebDAV. Free for macOS, Linux and Windows.">
   <meta property="og:url" content="https://codemonkey800.github.io/serv/">
   <meta property="og:image" content="https://codemonkey800.github.io/serv/media/social-preview.png">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="serv: a file server you can look at">
-  <meta name="twitter:description" content="A file server you can look at. One binary turns any folder into a web app you can browse, search and manage.">
+  <meta name="twitter:title" content="serv: self-hosted file server with a web file browser">
+  <meta name="twitter:description" content="Share any folder from one binary. Browse thumbnails, preview files, search, upload from your phone and mount over WebDAV. Free for macOS, Linux and Windows.">
   <meta name="twitter:image" content="https://codemonkey800.github.io/serv/media/social-preview.png">
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <script>
@@ -149,7 +149,7 @@
       <div class="demo">
         <picture class="shot clip" id="demo-clip">
           <source type="image/webp" media="not all" srcset="media/demo.webp">
-          <img src="media/browser-grid-dark.jpg" alt="Demo: serv ~/Pictures prints a URL and QR code, then the browser shows a grid of thumbnails, fuzzy search opens spiral.jpg in the image viewer, and quick cuts show the Markdown, code and PDF viewers" width="2560" height="1520">
+          <img src="media/browser-grid-dark.jpg" srcset="media/browser-grid-dark-1280.webp 1280w, media/browser-grid-dark.jpg 2560w" sizes="(min-width: 1440px) 1312px, 100vw" fetchpriority="high" alt="Demo: serv ~/Pictures prints a URL and QR code, then the browser shows a grid of thumbnails, fuzzy search opens spiral.jpg in the image viewer, and quick cuts show the Markdown, code and PDF viewers" width="2560" height="1520">
         </picture>
         <button type="button" class="clip-control" aria-controls="demo-clip" data-clip-name="file browsing" hidden>Play clip</button>
       </div>
@@ -157,7 +157,7 @@
     <section class="band split" id="features">
       <div class="txt">
         <h2>Browse</h2>
-        <p>List and grid views with thumbnails, sorting, the folder’s README underneath, and folder downloads as zip, tar or tar.gz. curl, lynx and <code>wget -r</code> get plain listings.</p>
+        <p>List and grid views with thumbnails, sorting, the folder’s README underneath, and folder downloads as zip, tar or tar.gz. <a href="https://github.com/codemonkey800/serv/blob/main/docs/file-browser.md#selecting">Select several entries</a> to download them as one archive, or, in write mode, to move or delete them together. curl, lynx and <code>wget -r</code> get plain listings.</p>
         <div class="cmd">
           <code data-copy="serv --title &#x27;Family photos&#x27; --sort date ~/Pictures">serv --title 'Family photos' --sort date ~/<wbr>Pictures</code>
           <button type="button" class="copy ghost" hidden><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button>
@@ -186,13 +186,13 @@
         </div>
         <figure class="preview" id="viewer-image">
           <figcaption class="addr"><code>/photos/seahorse-valley.jpg?view</code></figcaption>
-          <img class="shot i-v-image" src="media/viewer-image.jpg" alt="Image viewer showing EXIF details" width="2560" height="1520" loading="lazy">
+          <img class="shot i-v-image" src="media/viewer-image.jpg" srcset="media/viewer-image-1280.webp 1280w, media/viewer-image.jpg 2560w" sizes="(min-width: 761px) 56vw, 100vw" alt="Image viewer showing EXIF details" width="2560" height="1520" loading="lazy">
         </figure>
       </div>
       <div class="viewer-captures">
         <figure class="preview" id="viewer-video">
           <figcaption class="addr"><code>/videos/mandelbrot-zoom.mp4?view</code></figcaption>
-          <img class="shot i-v-video" src="media/viewer-video.jpg" alt="Video player with subtitles" width="2560" height="1520" loading="lazy">
+          <img class="shot i-v-video" src="media/viewer-video.jpg" srcset="media/viewer-video-1280.webp 1280w, media/viewer-video.jpg 2560w" sizes="(min-width: 761px) 56vw, 100vw" alt="Video player with subtitles" width="2560" height="1520" loading="lazy">
         </figure>
         <figure class="preview" id="viewer-markdown">
           <figcaption class="addr"><code>/docs/architecture.md?view</code></figcaption>
@@ -222,10 +222,10 @@
       <p class="after">Fonts, zip archives and HTML have viewers too. <a href="https://github.com/codemonkey800/serv/blob/main/docs/viewers.md">All formats</a></p>
     </section>
     <section class="band split flip">
-      <img class="shot i-search" src="media/search.png" alt="Fuzzy search palette with matching files" width="2560" height="1200" loading="lazy">
+      <img class="shot i-search" src="media/search.png" srcset="media/search-1280.webp 1280w, media/search.png 2816w" sizes="(min-width: 761px) 56vw, 100vw" alt="Search palette filtering &quot;mand&quot; by size and date, with a chip for each filter and the size and age of each result" width="2816" height="1456" loading="lazy">
       <div class="txt">
         <h2>Search</h2>
-        <p>Press <kbd>/</kbd> to fuzzy-search the folder you’re in, or everything under the root.</p>
+        <p>Press <kbd>/</kbd> to fuzzy-search the folder you’re in, or everything under the root. Add filters such as <code>size:&gt;100mb</code> or <code>newer:7d</code> to <a href="https://github.com/codemonkey800/serv/blob/main/docs/file-browser.md#search">narrow by size and date</a>.</p>
         <p class="morelink"><a href="https://github.com/codemonkey800/serv/blob/main/docs/keyboard-shortcuts.md#search">Search keys</a></p>
       </div>
     </section>
@@ -253,7 +253,7 @@
         </picture>
         <button type="button" class="clip-control" aria-controls="resume-clip" data-clip-name="resumable uploads" hidden>Play clip</button>
         <h2>Resumable uploads</h2>
-        <p>A big upload carries on from where it stopped after a dropped connection. Scripts can do the same with <code>PATCH</code>.</p>
+        <p>A big upload carries on from where it stopped after a dropped connection, and after a page reload when you pick the same file again. Scripts can do the same with <code>PATCH</code>.</p>
         <p class="morelink"><a href="https://github.com/codemonkey800/serv/blob/main/docs/write-mode.md#resumable-uploads">How it works</a></p>
       </section>
       <section>
@@ -276,6 +276,8 @@
       <ul class="also">
         <li>Mount the folder over <a href="https://github.com/codemonkey800/serv/blob/main/docs/webdav.md">WebDAV</a> in Finder, Windows, rclone or davfs2, read-write with locks.</li>
         <li>Give each person a folder, or let anyone look while only signed-in users change things, with <a href="https://github.com/codemonkey800/serv/blob/main/docs/auth.md#permissions">per-folder permissions</a>.</li>
+        <li>Already sign people in at a reverse proxy? <code>--auth-header</code> <a href="https://github.com/codemonkey800/serv/blob/main/docs/auth.md#sign-in-through-a-reverse-proxy">takes their name from it</a>, so the permissions need no second password.</li>
+        <li>Keep deleted files for a while with <a href="https://github.com/codemonkey800/serv/blob/main/docs/write-mode.md#trash"><code>--trash</code></a>, 30 days by default (not on Windows).</li>
         <li>Share a link nobody can guess with a <a href="https://github.com/codemonkey800/serv/blob/main/docs/configuration.md#random-route">random route</a>.</li>
         <li><a href="https://github.com/codemonkey800/serv/blob/main/docs/configuration.md#serve-one-file">Share one file</a> with <code>serv report.pdf</code>, and nothing else in its folder.</li>
         <li>Reload open pages when files change with <a href="https://github.com/codemonkey800/serv/blob/main/docs/configuration.md#live-reload">live reload</a>.</li>
@@ -308,7 +310,7 @@
           <tr role="row">
             <th scope="row" role="rowheader">Grid view with thumbnails</th>
             <td class="us" role="cell"><span class="cmp-label" aria-hidden="true">serv</span>
-              <div><span class="yes"><svg class="ic" aria-hidden="true"><use href="#i-check"/></svg><span class="vh">Yes. </span><span>Images and video</span></span></div>
+              <div><span class="yes"><svg class="ic" aria-hidden="true"><use href="#i-check"/></svg><span class="vh">Yes. </span><span>Images, video and audio cover art</span></span></div>
             </td>
             <td role="cell"><span class="cmp-label" aria-hidden="true">miniserve</span>
               <div><span class="no"><span aria-hidden="true">—</span><span class="vh">No</span></span></div>
@@ -332,7 +334,7 @@
           <tr role="row">
             <th scope="row" role="rowheader">Search</th>
             <td class="us" role="cell"><span class="cmp-label" aria-hidden="true">serv</span>
-              <div>Fuzzy, recursive</div>
+              <div>Fuzzy, recursive, with size and date filters</div>
             </td>
             <td role="cell"><span class="cmp-label" aria-hidden="true">miniserve</span>
               <div>Name filter, one folder</div>
@@ -428,7 +430,7 @@
         </tbody>
       </table>
       <div class="cmpfoot">
-        <p>The <a href="https://github.com/codemonkey800/serv/blob/main/docs/comparison.md">full comparison</a> has 24 rows.</p>
+        <p>The <a href="https://github.com/codemonkey800/serv/blob/main/docs/comparison.md">full comparison</a> has 25 rows.</p>
         <p>Need only a quick listing with nothing to install? <code>python -m http.server</code> is already on most machines.</p>
         <p class="checked">Comparison checked against miniserve 0.35.0, dufs 0.47.0 and Python 3.15, in December 2026.</p>
       </div>
@@ -580,7 +582,7 @@ cargo install --path .</code>
           <p>Homebrew and the Linux packages (<code>.deb</code>, <code>.rpm</code> and AUR) also install shell completions and the man page. For other installs, see <a href="https://github.com/codemonkey800/serv/blob/main/docs/configuration.md#shell-completions-and-man-page">Shell completions and man page</a>.</p>
         </div>
       </details>
-      <p class="ff"><code>ffmpeg</code> is optional. When it’s on your <code>PATH</code>, serv adds video thumbnails and video metadata.</p>
+      <p class="ff"><code>ffmpeg</code> is optional. When it’s on your <code>PATH</code>, serv adds video thumbnails, audio cover art thumbnails and video metadata.</p>
     </section>
     <section class="band quick" id="quick-start">
       <h2>Quick start</h2>
@@ -593,7 +595,7 @@ cargo install --path .</code>
           <li><span><code data-copy="serv --auth alice:pw1 --auth bob:pw2 ~/share">serv --auth alice:pw1 --auth bob:pw2 ~/<wbr>share</code><span class="qn">two logins</span></span><button type="button" class="copy ghost icononly" hidden><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button></li>
         </ul>
         <div>
-          <img class="shot i-terminal" src="media/terminal.png" alt="serv's startup banner with local and network URLs and a QR code" width="1360" height="1176" loading="lazy">
+          <img class="shot i-terminal" src="media/terminal.png" alt="serv's startup banner with local and network URLs and a QR code" width="1456" height="1296" loading="lazy">
           <p>The banner prints a URL for every address serv listens on, and a QR code for your phone. More examples, every flag, the environment variables and the config file are in <a href="https://github.com/codemonkey800/serv/blob/main/docs/configuration.md">Configuration</a>.</p>
         </div>
       </div>
@@ -605,10 +607,10 @@ cargo install --path .</code>
       </div>
       <ul class="hair">
         <li>It listens on every interface by default, over IPv4 and IPv6, so anyone on your network can browse the folder. <code>-a 127.0.0.1</code> keeps it local. <a href="https://github.com/codemonkey800/serv/blob/main/docs/configuration.md#ports-and-addresses">Ports and addresses</a></li>
-        <li>It isn’t hardened for the public internet. To expose it, put it <a href="https://github.com/codemonkey800/serv/blob/main/docs/reverse-proxy.md">behind a reverse proxy</a> with TLS, turn on logins and list its public hostname with <a href="https://github.com/codemonkey800/serv/blob/main/docs/configuration.md#allowed-hosts"><code>--allowed-hosts</code></a>.</li>
-        <li>Basic auth over plain HTTP sends the password in clear text, so serv warns at startup when logins are on and it listens beyond loopback without TLS. A password given as a flag shows up in <code>ps</code>. <a href="https://github.com/codemonkey800/serv/blob/main/docs/auth.md#keeping-passwords-safe">Keeping passwords safe</a></li>
+        <li>It isn’t hardened for the public internet. To expose it, put it <a href="https://github.com/codemonkey800/serv/blob/main/docs/reverse-proxy.md">behind a reverse proxy</a> with TLS, turn on logins (serv’s own, or <a href="https://github.com/codemonkey800/serv/blob/main/docs/reverse-proxy.md#let-the-proxy-sign-people-in">the proxy’s</a>) and list its public hostname with <a href="https://github.com/codemonkey800/serv/blob/main/docs/configuration.md#allowed-hosts"><code>--allowed-hosts</code></a>.</li>
+        <li>Basic auth over plain HTTP sends the password in clear text, so serv warns at startup when a login has a password and it listens beyond loopback without TLS. A password given as a flag shows up in <code>ps</code>. <a href="https://github.com/codemonkey800/serv/blob/main/docs/auth.md#keeping-passwords-safe">Keeping passwords safe</a></li>
         <li>Every login has the same rights until you write <a href="https://github.com/codemonkey800/serv/blob/main/docs/auth.md#permissions">per-folder rules</a>, and rules cover what happens through serv, not hard links or the rest of the disk.</li>
-        <li>Delete is permanent, with no trash or undo. <a href="https://github.com/codemonkey800/serv/blob/main/docs/write-mode.md#safety-checks">Safety checks</a></li>
+        <li>Delete is permanent, with no undo, unless <a href="https://github.com/codemonkey800/serv/blob/main/docs/write-mode.md#trash"><code>--trash</code></a> is on. <a href="https://github.com/codemonkey800/serv/blob/main/docs/write-mode.md#safety-checks">Safety checks</a></li>
       </ul>
     </section>
     <section class="band side docs" id="docs">
@@ -618,11 +620,11 @@ cargo install --path .</code>
       <ul class="hair dl">
         <li><span class="topic"><a href="https://github.com/codemonkey800/serv/blob/main/docs/file-browser.md">File browser</a></span><span class="covers">Views, sorting, the README panel, <code>--title</code>, plain listings, <code>--hide</code>, search</span></li>
         <li><span class="topic"><a href="https://github.com/codemonkey800/serv/blob/main/docs/viewers.md">Viewers</a></span><span class="covers">Every supported format and browser codec limits</span></li>
-        <li><span class="topic"><a href="https://github.com/codemonkey800/serv/blob/main/docs/write-mode.md">Write mode</a></span><span class="covers"><code>--write</code>, the <code>--allow-*</code> switches, editing, uploads from scripts, resumable uploads, safety checks</span></li>
-        <li><span class="topic"><a href="https://github.com/codemonkey800/serv/blob/main/docs/auth.md">Logins and permissions</a></span><span class="covers"><code>--auth</code>, <code>--auth-file</code>, Argon2id password hashes, failed sign-in limits, <code>--anonymous</code>, <code>[[access]]</code> rules</span></li>
+        <li><span class="topic"><a href="https://github.com/codemonkey800/serv/blob/main/docs/write-mode.md">Write mode</a></span><span class="covers"><code>--write</code>, the <code>--allow-*</code> switches, editing, uploads from scripts, resumable uploads, <code>--trash</code>, safety checks</span></li>
+        <li><span class="topic"><a href="https://github.com/codemonkey800/serv/blob/main/docs/auth.md">Logins and permissions</a></span><span class="covers"><code>--auth</code>, <code>--auth-file</code>, <code>--auth-header</code>, Argon2id password hashes, failed sign-in limits, <code>--anonymous</code>, <code>[[access]]</code> rules</span></li>
         <li><span class="topic"><a href="https://github.com/codemonkey800/serv/blob/main/docs/webdav.md">WebDAV</a></span><span class="covers">Mounting the folder, who can write, locks, client notes</span></li>
         <li><span class="topic"><a href="https://github.com/codemonkey800/serv/blob/main/docs/configuration.md">Configuration</a></span><span class="covers">Every flag, environment variables, the config file, URLs, single-file mode, random route, headers, health check</span></li>
-        <li><span class="topic"><a href="https://github.com/codemonkey800/serv/blob/main/docs/reverse-proxy.md">Behind a reverse proxy</a></span><span class="covers"><code>--path-prefix</code>, <code>--allowed-hosts</code>, nginx and Caddy, Unix sockets</span></li>
+        <li><span class="topic"><a href="https://github.com/codemonkey800/serv/blob/main/docs/reverse-proxy.md">Behind a reverse proxy</a></span><span class="covers"><code>--path-prefix</code>, <code>--allowed-hosts</code>, nginx and Caddy, upload limits, sign-in at the proxy with <code>--auth-header</code>, writes without a serv login, Unix sockets</span></li>
         <li><span class="topic"><a href="https://github.com/codemonkey800/serv/blob/main/docs/keyboard-shortcuts.md">Keyboard shortcuts</a></span><span class="covers">Browser, search, viewers and editor</span></li>
         <li><span class="topic"><a href="https://github.com/codemonkey800/serv/blob/main/docs/logging.md">Request log</a></span><span class="covers">Formats, templates, JSON, log files</span></li>
         <li><span class="topic"><a href="https://github.com/codemonkey800/serv/blob/main/docs/docker.md">Docker</a> and <a href="https://github.com/codemonkey800/serv/blob/main/docs/systemd.md">systemd</a></span><span class="covers">Running serv as a service</span></li>

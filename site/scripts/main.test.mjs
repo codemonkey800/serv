@@ -44,7 +44,7 @@ test('nextTheme cycles from Dark to System', () => {
   assert.equal(nextTheme('dark'), 'system');
 });
 
-function clipFixture(reduce = false) {
+function clipFixture(reduce = false, visible = true) {
   const source = { media: 'not all' };
   const image = new EventTarget();
   const picture = { querySelector: (tag) => ({ source, img: image })[tag] };
@@ -62,14 +62,37 @@ function clipFixture(reduce = false) {
     setAttribute: (name, value) => attributes.set(name, value),
   });
   const motion = Object.assign(new EventTarget(), { matches: reduce });
-  setupClip(button, motion);
-  return { source, image, button, motion };
+  let show;
+  setupClip(button, motion, (element, callback) => {
+    assert.equal(element, picture);
+    show = callback;
+  });
+  if (visible) show();
+  return { source, image, button, motion, show };
 }
 
 test('proof clips autoplay with no control when motion is allowed', () => {
   const { source, button } = clipFixture();
   assert.equal(source.media, 'all');
   assert.equal(button.hidden, true);
+});
+
+test('a clip keeps its still until it is on screen', () => {
+  const { source, button, motion, show } = clipFixture(false, false);
+  assert.equal(source.media, 'not all');
+  assert.equal(button.hidden, true);
+  motion.dispatchEvent(new Event('change'));
+  assert.equal(source.media, 'not all');
+  show();
+  assert.equal(source.media, 'all');
+});
+
+test('coming on screen does not stop a clip started by hand', () => {
+  const { source, button, show } = clipFixture(true, false);
+  button.dispatchEvent(new Event('click'));
+  show();
+  assert.equal(source.media, 'all');
+  assert.equal(button.textContent, 'Show still');
 });
 
 test('reduced motion keeps the still and offers playback on activation', () => {

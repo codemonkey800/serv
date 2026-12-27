@@ -72,7 +72,7 @@ Rules:
 - **Don't duplicate.** A detail lives in one place: the README sells and orients, the guides in `docs/` hold usage detail, and the design docs and `docs/api.md` hold the internals. Link between them.
 - **Keep the README short.** About 250 lines. A new feature gets one line in Also included, or a Features block if it's a headline. Its details go in the matching guide.
 - **Keep the landing page in step.** When the README's pitch, feature copy or install commands change, update the matching copy in `site/src/index.html`. The site check fails if a `data-copy` command no longer appears in `README.md`.
-- **Check image dimensions on the landing page.** The build picks up retaken media from `docs/images/` with no extra step. If an image changes pixel size, update the `width` and `height` on its `<img>` in `site/src/index.html` too. See [`site/README.md`](../../../site/README.md).
+- **Check image dimensions on the landing page.** The build picks up retaken media from `docs/images/` with no extra step. If an image changes pixel size, update the `width` and `height` on its `<img>` in `site/src/index.html` too. If it has a `<name>-1280.webp` copy, remake that as well. See [`site/README.md`](../../../site/README.md).
 - **Alt text:** every image gets alt text that says what the picture shows, such as "Upload queue showing four files in progress". Update it when the picture changes.
 
 ## 3. Screenshots (stills)
