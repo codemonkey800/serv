@@ -1,0 +1,70 @@
+name: Retry CI
+
+# Reruns CI when GitHub had no runner for a job. GitHub gives up on such a job after 15 minutes,
+# mostly on macOS, and the run fails without having tested anything. A run in which any job
+# failed for another reason is left alone.
+#
+# This runs with write access after pull request runs too, so it must never check out or run
+# their code.
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  retry:
+    # Four attempts in total, each waiting up to 15 minutes for a runner.
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 4
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write # rerun the failed jobs
+      checks: read # the reason a job failed is an annotation on its check run
+    steps:
+      - name: Rerun the failed jobs if they never got a runner
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
+          EVENT: ${{ github.event.workflow_run.event }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_REPO_ID: ${{ github.event.workflow_run.head_repository.id }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY"
+
+          # ci-ok only repeats the result of the other jobs.
+          jobs="$(gh api "$api/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs?per_page=100" --jq '
+            .jobs[]
+            | select(.name != "ci-ok" and .conclusion != "success" and .conclusion != "skipped")
+            | "\(.id) \(.name)"')"
+          if [[ -z "$jobs" ]]; then
+            echo "No failed job besides ci-ok, not retrying."
+            exit 0
+          fi
+          while read -r id name; do
+            reasons="$(gh api "$api/check-runs/$id/annotations" --jq '.[].message')"
+            if [[ "$reasons" != *"was not acquired by Runner"* ]]; then
+              echo "$name failed for another reason, not retrying."
+              exit 0
+            fi
+            echo "$name never got a runner."
+          done <<< "$jobs"
+
+          # Rerunning an old run could cancel a newer one, as they share a concurrency group.
+          # Forks can use the same branch name, so compare the repository as well.
+          newest="$(gh api --method GET "$api/actions/workflows/$WORKFLOW_ID/runs" \
+            -f branch="$BRANCH" -f event="$EVENT" -F per_page=50 --jq "
+              [.workflow_runs[] | select(.head_repository.id == $HEAD_REPO_ID) | .id] | max")"
+          if [[ "$newest" != "$RUN_ID" ]]; then
+            echo "Run $newest is newer, not retrying."
+            exit 0
+          fi
+
+          gh api --method POST "$api/actions/runs/$RUN_ID/rerun-failed-jobs" > /dev/null
+          echo "::notice::Rerunning CI run $RUN_ID after attempt $ATTEMPT."
