@@ -20,7 +20,7 @@ npx hyperframes preview              # optional: scrub and edit in the browser
 
 ## Encoding
 
-Every clip made with `docs/demo/encode.sh` (the hero and the edit clip) is encoded the same way. The phone and resume clips still use ffmpeg, as described below, and were not re-encoded.
+Every clip made with `docs/demo/encode.sh` (the hero, the edit clip and the resume clip) is encoded the same way. The phone clip still uses ffmpeg, as described below.
 
 ```sh
 docs/demo/encode.sh PROJECT OUT.webp [QUALITY KMIN KMAX]   # defaults: 88 4 7
@@ -87,19 +87,16 @@ ffmpeg -i renders/phone.mp4 -vf "fps=24,scale=1280:-1:flags=lanczos" \
 
 ## Resumable upload clip
 
-`docs/images/resume.webp` (the README's "Resumable uploads") is made the same way from `resume/`.
+`docs/images/resume.webp` (the README's "Resumable uploads") is made from `resume/`. `docs/images/resume.png` is its still fallback.
 
 ```sh
 docs/demo/resume/capture.sh          # one real upload with a dropped connection -> resume/assets/capture/
-cd docs/demo/resume
-npx hyperframes render --quality delivery -o renders/resume.mp4
-ffmpeg -i renders/resume.mp4 -vf "fps=24,scale=1280:-1:flags=lanczos" \
-  -c:v libwebp_anim -lossless 0 -q:v 100 -compression_level 6 -loop 0 ../../images/resume.webp
+docs/demo/resume/encode.sh           # -> docs/images/resume.webp and resume.png, checked for ghosting
 ```
 
-- `capture.sh` serves a temp copy of `Documents/` with `--write`, clicks Upload and throttles the upload to 420 KB/s. Once serv holds about 45% of the file, it kills serv (the open request fails and the row shows **Resuming…**) and takes the page offline. Then it restarts serv on the same port and goes back online. The frames become `upload.mp4` (real time), `open.png` is the opening state, and `cues.json` records when each event happened and the `Upload-Offset` of every request.
+- `capture.sh` serves a temp copy of `Documents/` with `--write`, clicks Upload and throttles the upload to 420 KB/s. Once serv holds about 45% of the file, it kills serv (the open request fails and the row shows **Resuming…**) and takes the page offline. It uses `SIGKILL`, because serv lets open requests finish on `SIGTERM`. Then it restarts serv on the same port and goes back online. The frames become `upload.mp4` (real time), `open.png` is the opening state, and `cues.json` records when each event happened and the `Upload-Offset` of every request.
 - `compositions/upload.html` cuts the recording into five pieces, speeds the upload up 1.6x and shortens the offline wait. The cue times in its comments come from `cues.json`, so a new capture needs them checked.
-- Encode at `-q:v 100`. At 80 to 95 the WebP encoder treats near-black pixels as unchanged, and the queue panel leaves faint blocks on the background after the camera pulls back.
+- `encode.sh` uses the shared encoder (see [Encoding](#encoding)) at quality 92 with a keyframe every 4-7 frames, and writes about 1.6 MB. Quality 84 with 5-8 fails the check on the hold after the loop blend.
 
 ## Edit clip
 

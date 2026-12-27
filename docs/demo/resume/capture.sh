@@ -68,7 +68,8 @@ P mousemove 1118 628 >/dev/null
     [[ -n "$part" && "$part" -ge $((SIZE * 45 / 100)) ]] && break
     sleep 0.02
   done
-  kill "$serv_pid"; wait "$serv_pid" 2>/dev/null || true
+  kill -KILL "$serv_pid"   # SIGTERM would let the open PATCH finish (serv drains requests on shutdown)
+  while kill -0 "$serv_pid" 2>/dev/null; do sleep 0.02; done
   echo "dropped at $part bytes" >"$WORK/drop.txt"
   sleep 2
   start_serv "$port"
@@ -111,7 +112,7 @@ P run-code "async page => {
   await page.locator('input[data-upload-input]').setInputFiles('$STAGE/launch-video.mp4');
   await page.mouse.move(1118, 628);
   // Upload until serv is killed and the row says Resuming…
-  await shoot(60, resuming);
+  if (!await shoot(15, resuming)) throw new Error('the upload never dropped');
   cues.resuming = now();
   cues.resumingText = await rowText();
   await net(true);
@@ -121,12 +122,13 @@ P run-code "async page => {
   await net(false);   // the online event wakes the sender at once
   cues.online = now();
   const done = () => page.locator('.q-i[data-status=done]').count().then(c => c > 0);
-  await shoot(60, done);
+  if (!await shoot(15, done)) throw new Error('the upload never finished');
   cues.done = now();
   await shoot(2.5);
   cues.end = now();
   return JSON.stringify({ frames, cues, patches });
 }" >"$WORK/run.txt"
+if grep -q "### Error" "$WORK/run.txt"; then cat "$WORK/run.txt" >&2; kill $dropper 2>/dev/null || true; exit 1; fi
 wait $dropper || true
 serv_pid=$(cat "$WORK/serv2.pid" 2>/dev/null || echo "$serv_pid")
 
