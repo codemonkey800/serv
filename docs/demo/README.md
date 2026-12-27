@@ -50,7 +50,7 @@ docs/demo/check-webp.sh /tmp/frames /tmp/b.webp
 
 ## Stills
 
-The README screenshots are real captures. The browser and viewer ones are shown raw; the others are finished in HyperFrames so they share one look.
+The screenshots in the README and `docs/` are real captures. The browser, menu and viewer ones are shown raw; the others are finished in HyperFrames so they share one look.
 
 ```sh
 cargo build --release
@@ -61,12 +61,12 @@ docs/demo/stills/render.sh           # every framed still -> docs/images/<name>.
 ```
 
 - `launch-kit.sh` builds the folder behind the browser and viewer stills: a README, photos (one with EXIF data), videos with a subtitle file, music, sales data, source files, fonts and a PDF report. Its text files are committed in `launch-kit/`, and it needs a built serv and playwright-cli to print the PDF. Rerunning it gives the same folder, apart from the PDF's timestamps.
-- The browser and viewer shots are `browser-list-dark`, `browser-grid-dark` and `viewer-*`. `ONLY=kit` takes all of them. They have no composition: the script writes each capture straight to `docs/images/`, as JPEG for the three photographic ones. The two browser shots run serv with `--write`, so the header shows New folder, New file, New paste and Upload. At 1280 wide that header takes two rows.
-- **Fonts.** The UI's font stack ends in `system-ui`, which headless Chromium may take from a monospace fontconfig default. The list and viewer shots set `FONTCONFIG_FILE=fonts-sans.conf` to get a sans (Adwaita Sans), as a desktop browser shows it. The grid and the clips keep the browser's default.
+- The browser, menu and viewer shots are `browser-list-dark`, `browser-grid-dark`, `context-menu` (in `docs/file-browser.md`) and `viewer-*`. `ONLY=kit` takes all of them. They have no composition: the script writes each capture straight to `docs/images/`, as JPEG for the three photographic ones. The two browser shots run serv with `--write`, so the header shows New folder, New file, New paste and Upload. At 1280 wide that header takes two rows.
+- **Fonts.** The UI's font stack ends in `system-ui`, which headless Chromium may take from a monospace fontconfig default. The list, menu and viewer shots set `FONTCONFIG_FILE=fonts-sans.conf` to get a sans (Adwaita Sans), as a desktop browser shows it. The grid and the clips keep the browser's default.
 - `capture-stills.sh` takes each shot with playwright-cli. `write-upload` uses `playwright-light.json` (1440x810 at 2x, light theme) and throttles uploads to 64 KB/s, so the queue shows real progress. `search` uses the same light theme at 1280x600, on a copy of the fixture with set file dates. `ONLY=search` takes one shot.
 - `terminal` is the startup banner. `capture-stills.sh` runs serv in its own namespaces (it needs unshare, bwrap and the `veth` kernel module), so the output is real but shows no path or address of your machine. `render.sh` runs `fill-terminal.py`, which copies the captured text into the composition. The banner shows serv's version, so retake it after a release: `ONLY=terminal docs/demo/capture-stills.sh && docs/demo/stills/render.sh terminal`.
 - `stills/compositions/<name>.html` is one held frame (`data-no-timeline`) at the image's final size, with the capture placed 1:1. `render.sh` renders it as a one-frame PNG sequence, so the capture is never resampled.
-- **House look:** the demo's ground (`#0a0d14` with brand purple rising from the top left and a faint blue from the bottom right), 128 px of padding at 2x, and the capture in a card with 28 px corners, a soft drop shadow and a 2 px hairline. No window chrome, except the plain title bar on `terminal`, which matches the clips. Use it for every new still except the browser and viewer ones, which stay raw, and don't mix framed and raw shots in one README section.
+- **House look:** the demo's ground (`#0a0d14` with brand purple rising from the top left and a faint blue from the bottom right), 128 px of padding at 2x, and the capture in a card with 28 px corners, a soft drop shadow and a 2 px hairline. No window chrome, except the plain title bar on `terminal`, which matches the clips. Use it for every new still except the browser, menu and viewer ones, which stay raw, and don't mix framed and raw shots in one README section.
 - `check` warns that each composition is not mounted from `index.html`. That is expected: each still renders on its own with `render -c`.
 
 ## Phone clip

@@ -64,6 +64,8 @@ Right-clicking one of several selected entries opens a menu of the selection bar
 
 Every file and folder has one menu with what you can do with it, in read-only shares too.
 
+![A file's menu in list view with the dark theme, opened on main.rs in write mode: Open, Open in new tab, Open raw file and Edit; Download, Copy download command, Copy link, Copy path, Share…, Checksum and Details; Rename, Move to…, Copy to… and Duplicate; and Delete in red, with keyboard shortcuts beside the items that have one](images/context-menu.png)
+
 | Input | Opens |
 | --- | --- |
 | Right-click on a row or tile | The entry's menu |

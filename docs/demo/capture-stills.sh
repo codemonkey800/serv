@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 # Captures the real app for the README stills, at 2x. Most captures are finished in docs/demo/stills/; the
-# browser and viewer ones are shown raw, so they go straight to docs/images/ (IMAGES).
+# browser, menu and viewer ones are shown raw, so they go straight to docs/images/ (IMAGES).
 #
 #   docs/demo/capture-stills.sh [OUT]    (default OUT: docs/demo/stills/assets/capture)
 #   ONLY=search docs/demo/capture-stills.sh      (one shot; default: all of them)
-#   ONLY=kit docs/demo/capture-stills.sh         (every Launch kit shot: the browser and viewer ones)
+#   ONLY=kit docs/demo/capture-stills.sh         (every Launch kit shot: the browser, menu and viewer ones)
 #
 # Needs a built serv (SERV, default target/release/serv), the fixture (docs/demo/fixture.sh), the Launch kit
 # (docs/demo/launch-kit.sh, both built when missing) and playwright-cli.
 #
 #   browser-list-dark.png, browser-grid-dark.png   the Launch kit's root in list view and photos/ in grid view,
 #                      in write mode, so the header has its New folder, New file, New paste and Upload buttons.
+#   context-menu.png   a file's menu, opened with a right-click in src/ in list view, in write mode.
 #   viewer-*.png       one viewer each, on a Launch kit file. See the kit shots below for each one's state.
 #   write-upload.png   write mode in the light theme, with four uploads in the queue. Uploads are throttled
 #                      to 64 KB/s with the DevTools protocol, so the queue shows real progress mid-flight.
@@ -27,7 +28,7 @@ FIXTURE=${FIXTURE:-/tmp/serv-demo}
 SERV=${SERV:-$HERE/../../target/release/serv}
 KIT=${KIT:-/tmp/serv-launch-kit}
 ONLY=${ONLY:-}
-KIT_SHOTS="browser-list-dark browser-grid-dark viewer-image viewer-video viewer-markdown viewer-code viewer-csv viewer-pdf viewer-json viewer-audio"
+KIT_SHOTS="browser-list-dark browser-grid-dark context-menu viewer-image viewer-video viewer-markdown viewer-code viewer-csv viewer-pdf viewer-json viewer-audio"
 case " write-upload search terminal kit $KIT_SHOTS " in
   *" ${ONLY:-kit} "*) ;;
   *) echo "no such shot: $ONLY" >&2; exit 2 ;;
@@ -137,7 +138,7 @@ grep -q 'Network: .*192\.168\.1\.42' "$OUT/terminal.txt" || { echo "no banner:" 
 python3 "$HERE/qr-svg.py" "$OUT/terminal.txt" "$OUT/terminal-qr.svg" >/dev/null
 echo "  terminal.txt terminal-qr.svg"
 fi
-# --- the Launch kit: browser and viewer stills ----------------------------------
+# --- the Launch kit: browser, menu and viewer stills ----------------------------
 wanted_kit=
 for n in $KIT_SHOTS; do if want "$n"; then wanted_kit=1; fi; done
 if [[ -n "$wanted_kit" ]]; then
@@ -208,6 +209,15 @@ if want browser-list-dark; then
       (s ?? document.scrollingElement).scrollTop += 3 * 42;
     })"
   grab browser-list-dark
+fi
+
+if want context-menu; then   # smaller than the other shots, so the menu's text stays readable in the docs
+  B resize 1024 680
+  B goto "$URL/src/"
+  sleep 1.5
+  js "await page.locator('[role=option]', { hasText: 'main.rs' }).click({ button: 'right', position: { x: 240, y: 20 } });
+    await page.getByRole('menu').waitFor()"
+  grab context-menu
 fi
 
 B resize 1280 760
