@@ -42,7 +42,7 @@ The size adds up the files and asks serv for each folder's size. A `≥` in fron
 
 Download and Copy command need no write flag, only permission to read the folder.
 
-The copied `curl` command sends the names in a form, so any number of them fits:
+The copied `curl` command sends the names in a form, split over several `-d` options when there are many. The system still limits the length of a whole command (about 2 MiB on Linux and 1 MiB on macOS), so tens of thousands of names don't fit:
 
 ```sh
 curl -fL -o 'photos.zip' -d 'path=/photos/&name=a.jpg&name=2025' 'http://127.0.0.1:8080/__serv/download'

@@ -102,6 +102,20 @@ export function downloadCommand(kind: CommandKind, opts: CommandOptions): string
   return `curl -fL${curlUser(opts.auth)} -o ${shellQuote(name)} ${shellQuote(url)}`;
 }
 
+/** The longest `-d` argument to write. Linux refuses one of 128 KiB or more. */
+const MAX_DATA_ARG = 64 * 1024;
+
+/** `params` joined by `&` into strings of at most `max` characters, never splitting one. */
+function joinWithin(params: readonly string[], max: number): string[] {
+  const out: string[] = [];
+  for (const p of params) {
+    const last = out.length - 1;
+    if (last >= 0 && out[last].length + 1 + p.length <= max) out[last] += '&' + p;
+    else out.push(p);
+  }
+  return out;
+}
+
 export interface SelectionCommandOptions extends CommandOptions {
   /** Entries of the folder at `path`. */
   entries: { name: string; isDir: boolean }[];
@@ -109,8 +123,10 @@ export interface SelectionCommandOptions extends CommandOptions {
 
 /**
  * The command for `kind` that downloads `opts.entries` of the folder at `opts.path`. curl posts the
- * names, so any number of them fits. wget has no archive to ask for, so it fetches the files and
- * mirrors the folders, in two commands when there are both.
+ * names, over as many `-d` options as keep each argument small (curl joins them with `&`). wget has
+ * no archive to ask for, so it fetches the files and mirrors the folders, in two commands when there
+ * are both. The system still limits the length of a whole command (about 2 MiB on Linux, 1 MiB on
+ * macOS), so a very large selection doesn't run.
  */
 export function selectionCommand(kind: CommandKind, opts: SelectionCommandOptions): string {
   const path = slashed(opts.path);
@@ -124,14 +140,15 @@ export function selectionCommand(kind: CommandKind, opts: SelectionCommandOption
   }
   const { format, ext } = FORMAT[kind];
   // Encoded here, so the body holds no quote or backslash for a shell to read.
-  const body = commandUrl(
-    [
-      `path=${encodePath(path)}`,
-      ...(format === 'zip' ? [] : [`format=${format}`]),
-      ...opts.entries.map((e) => `name=${encodeURIComponent(e.name)}`),
-    ].join('&'),
-  );
+  const params = [
+    `path=${encodePath(path)}`,
+    ...(format === 'zip' ? [] : [`format=${format}`]),
+    ...opts.entries.map((e) => `name=${encodeURIComponent(e.name)}`),
+  ].map(commandUrl);
+  const data = joinWithin(params, MAX_DATA_ARG)
+    .map((body) => `-d ${shellQuote(body)}`)
+    .join(' ');
   const name = outputName(path, opts.rootName) + ext;
   const url = commandUrl(opts.origin + servUrl('/download'));
-  return `curl -fL${curlUser(opts.auth)} -o ${shellQuote(name)} -d ${shellQuote(body)} ${shellQuote(url)}`;
+  return `curl -fL${curlUser(opts.auth)} -o ${shellQuote(name)} ${data} ${shellQuote(url)}`;
 }

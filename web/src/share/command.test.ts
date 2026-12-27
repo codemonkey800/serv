@@ -285,6 +285,21 @@ describe('selectionCommand', () => {
     );
   });
 
+  // Linux refuses one argument of 128 KiB or more with "Argument list too long".
+  it('splits a long body over several -d options, each well under the argument cap', () => {
+    const names = Array.from({ length: 5000 }, (_, i) => `photo of the day ${String(i).padStart(4, '0')}'.jpg`);
+    const cmd = selectionCommand('curl-tar', { ...plain, entries: names.map(file) });
+    const bodies = [...cmd.matchAll(/ -d '([^']*)'/g)].map((m) => m[1]);
+    expect(bodies.length).toBeGreaterThan(1);
+    expect(Math.max(...bodies.map((b) => b.length))).toBeLessThanOrEqual(64 * 1024);
+    // curl joins them with `&`, so no parameter may be cut in two.
+    const params = bodies.join('&').split('&');
+    expect(params.slice(0, 2)).toEqual(['path=/photos/2024/', 'format=tar']);
+    expect(params.slice(2).map((p) => decodeURIComponent(p.replace('name=', '')))).toEqual(names);
+    expect(cmd.startsWith(`curl -fL -o '2024.tar' -d '`)).toBe(true);
+    expect(cmd.endsWith(`' '${URL}'`)).toBe(true);
+  });
+
   it('puts the prefix in the URL, not in the folder', () => {
     setPrefixForTest('/files');
     expect(selectionCommand('curl-zip', picked)).toBe(
