@@ -6,6 +6,7 @@ import { encodePath, mkdir, move, remove, rename } from '../api/client';
 import type { Entry } from '../api/types';
 import type { BrowserHandle } from '../browser/hooks';
 import { sizes } from '../browser/sizes';
+import { runBatch, type BatchOptions, type BatchResult } from './batch';
 import { parentDir } from './names';
 
 /** Drops the folder's cached listings. A changed folder also drops everything, since its subtree moved. */
@@ -46,6 +47,11 @@ async function refreshAfterRemoval(h: BrowserHandle, at: number): Promise<void> 
   await h.refresh();
   // Writes are batched; flush so the refreshed order is readable now.
   flush();
+  selectAt(h, at);
+}
+
+/** Selects the entry at `at` in the list, or the last one when the list is now shorter. */
+function selectAt(h: BrowserHandle, at: number): void {
   const after = h.shown();
   if (!after.length) {
     h.select(null);
@@ -100,4 +106,65 @@ export async function moveEntry(h: BrowserHandle, entry: Entry, destDir: string)
     h.select(e.path);
   }
   return e;
+}
+
+/**
+ * One refresh of `dir` after a batch on its entries. What failed or didn't run stays selected. After
+ * a full success the selection goes to the entry that took the first one's place, at `at`.
+ */
+async function refreshAfterBatch(h: BrowserHandle, dir: string, at: number, results: BatchResult<Entry>[]) {
+  if (h.dir() !== dir) return;
+  await h.refresh();
+  if (h.dir() !== dir) return;
+  flush();
+  const left = new Set(results.filter((r) => r.status !== 'ok').map((r) => r.item.path));
+  const stay = h.shown().flatMap((e) => (left.has(e.path) ? [e.path] : []));
+  if (!stay.length) {
+    selectAt(h, at);
+    return;
+  }
+  // The cursor's entry may be gone, so it goes to one that stayed.
+  h.select(stay[0]);
+  h.setSelection(stay);
+}
+
+const movedAFolder = (results: BatchResult<Entry>[]) => results.some((r) => r.status === 'ok' && r.item.isDir);
+
+/**
+ * Deletes several entries of one folder, each with its own request, so with `--trash` each is its
+ * own trash item. `entries` are in display order and not empty.
+ */
+export async function deleteEntries(
+  h: BrowserHandle,
+  entries: readonly Entry[],
+  trash = false,
+  opts?: BatchOptions,
+): Promise<BatchResult<Entry>[]> {
+  const dir = parentDir(entries[0].path);
+  const at = h.shown().findIndex((e) => e.path === entries[0].path);
+  const results = await runBatch(entries, (e) => remove(encodePath(e.path), e.isDir, trash), opts);
+  invalidateAfter(dir, movedAFolder(results));
+  await refreshAfterBatch(h, dir, at, results);
+  return results;
+}
+
+/** Moves several entries of one folder into `destDir`. `entries` are in display order and not empty. */
+export async function moveEntries(
+  h: BrowserHandle,
+  entries: readonly Entry[],
+  destDir: string,
+  opts?: BatchOptions,
+): Promise<BatchResult<Entry>[]> {
+  const dir = parentDir(entries[0].path);
+  const at = h.shown().findIndex((e) => e.path === entries[0].path);
+  const results = await runBatch(entries, (e) => move(encodePath(e.path), encodePath(destDir)), opts);
+  if (movedAFolder(results)) listings.clear();
+  else {
+    invalidate(dir);
+    invalidate(destDir);
+  }
+  sizes.forget(new Set([...withAncestors(dir), ...withAncestors(destDir)]));
+  if (h.dir() === destDir) await h.refresh();
+  else await refreshAfterBatch(h, dir, at, results);
+  return results;
 }

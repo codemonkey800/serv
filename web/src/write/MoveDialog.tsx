@@ -1,8 +1,8 @@
-// "Move to…": a folder picker. It starts in the entry's folder and lists that folder's subfolders;
+// "Move to…": a folder picker. It starts in the entries' folder and lists that folder's subfolders;
 // the folder open in the picker is the destination. Composed from the rename dialog's frame and
 // the delete dialog's item list (docs/design/README.md).
 import { For, Show } from '@solidjs/web';
-import { createEffect, createMemo, createSignal } from 'solid-js';
+import { createEffect, createMemo, createSignal, untrack } from 'solid-js';
 import { list, listings } from '../api/cache';
 import { isAbort } from '../api/error';
 import type { Entry, Listing } from '../api/types';
@@ -22,14 +22,32 @@ export function canMoveInto(entry: Entry, { can }: Listing): boolean {
   return can.includes('rename') || (can.includes('upload') && (!entry.isDir || can.includes('mkdir')));
 }
 
+const namesIn = (listing: Listing) => new Set(listing.entries.map((e) => e.name));
+
+/** The entries that could move into the folder of `listing`: the name is free and the grants allow it. */
+export function movableInto(entries: readonly Entry[], listing: Listing): Entry[] {
+  const taken = namesIn(listing);
+  return entries.filter((e) => !taken.has(e.name) && canMoveInto(e, listing));
+}
+
 export function MoveDialog(props: {
-  entry: Entry;
-  /** Moves the entry into the folder; a rejection keeps the dialog open with its message. */
+  /** One or more entries of one folder. */
+  entries: Entry[];
+  /**
+   * Moves them into the folder. For one entry a rejection keeps the dialog open with its message;
+   * several report their own outcome, so this resolves as soon as they have started.
+   */
   onMove: (dest: string) => Promise<unknown>;
   onClose: () => void;
 }) {
-  const name = props.entry.name;
-  const home = parentDir(props.entry.path);
+  // The entries are fixed for the life of the dialog.
+  const entries = untrack(() => props.entries);
+  const several = entries.length > 1;
+  const name = entries[0].name;
+  const home = parentDir(entries[0].path);
+  const label = several ? `Move ${entries.length.toLocaleString()} items` : `Move ${name}`;
+  // A selected folder is no destination, which keeps everything under it out of reach too.
+  const folderPaths = new Set(entries.filter((e) => e.isDir).map((e) => e.path));
   const [dir, setDir] = createSignal(home, { ownedWrite: true });
   const [load, setLoad] = createSignal<Load>({ status: 'loading' }, { ownedWrite: true });
   const [serverErr, setServerErr] = createSignal<string | null>(null, { ownedWrite: true });
@@ -76,18 +94,32 @@ export function MoveDialog(props: {
     return l.status === 'ok' ? l.listing.entries.filter((e) => e.isDir).sort(byName) : [];
   });
 
+  /** How many of several entries have their name taken in the open folder, as a sentence or ''. */
+  const takenText = (listing: Listing) => {
+    const taken = namesIn(listing);
+    const n = entries.filter((e) => taken.has(e.name)).length;
+    if (!n) return '';
+    const of = `${n.toLocaleString()} of ${entries.length.toLocaleString()}`;
+    return `${of} already ${n === 1 ? 'exists' : 'exist'} here and won't be moved.`;
+  };
   /** Why Move here is off, or null when it is on. Courtesy only: the server decides. */
   const blocked = (): { text: string; err?: boolean } | null => {
     const l = load();
     if (l.status === 'error') return { text: l.message, err: true };
     if (l.status === 'loading') return { text: '' };
-    if (dir() === home) return { text: "It's already in this folder." };
-    if (l.listing.entries.some((e) => e.name === name))
-      return { text: `An item named “${name}” already exists here.` };
-    if (!canMoveInto(props.entry, l.listing)) return { text: "Moving into this folder isn't allowed." };
-    return null;
+    if (dir() === home) return { text: several ? "They're already in this folder." : "It's already in this folder." };
+    if (movableInto(entries, l.listing).length) return null;
+    if (several) return { text: takenText(l.listing) || "Moving into this folder isn't allowed." };
+    if (namesIn(l.listing).has(name)) return { text: `An item named “${name}” already exists here.` };
+    return { text: "Moving into this folder isn't allowed." };
   };
-  const shown = () => (serverErr() ? { text: serverErr()!, err: true } : blocked());
+  const shown = (): { text: string; err?: boolean } | null => {
+    if (serverErr()) return { text: serverErr()!, err: true };
+    const why = blocked();
+    const l = load();
+    // With Move here on, the hint still says which entries will be left behind.
+    return why || l.status !== 'ok' ? why : { text: takenText(l.listing) };
+  };
 
   const open = (d: string) => {
     if (!busy()) setDir(d);
@@ -99,7 +131,7 @@ export function MoveDialog(props: {
     setServerErr(null);
     props.onMove(d).then(
       () => {
-        toast(`Moved “${name}” to ${d}`);
+        if (!several) toast(`Moved “${name}” to ${d}`);
         props.onClose();
       },
       (x) => {
@@ -124,10 +156,10 @@ export function MoveDialog(props: {
 
   return (
     <Scrim onClose={props.onClose}>
-      <div class="dlg" role="dialog" aria-modal="true" aria-label={`Move ${name}`} aria-describedby={id}>
-        <h2>Move “{name}”</h2>
+      <div class="dlg" role="dialog" aria-modal="true" aria-label={label} aria-describedby={id}>
+        <h2>{several ? label : `Move “${name}”`}</h2>
         <p>
-          Move it to <span class="path">{dir()}</span>
+          Move {several ? 'them' : 'it'} to <span class="path">{dir()}</span>
         </p>
         <div>
           <div class="dl-list mv-list" role="group" aria-label="Folders" aria-busy={ab(load().status === 'loading')} ref={(el: HTMLDivElement) => (box = el)} onKeyDown={onKey}>
@@ -150,7 +182,7 @@ export function MoveDialog(props: {
                 <button
                   type="button"
                   data-path={f.path}
-                  disabled={busy() || (props.entry.isDir && f.path === props.entry.path)}
+                  disabled={busy() || folderPaths.has(f.path)}
                   onClick={() => open(f.path)}
                 >
                   <KindIcon kind="directory" />

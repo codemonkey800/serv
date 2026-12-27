@@ -5,7 +5,7 @@ import { listings } from '../api/cache';
 import type { Entry, Op } from '../api/types';
 import { Browser } from '../browser';
 import { setView } from '../browser/order';
-import { select, selection } from '../browser/selection';
+import { select, selection, setPicked } from '../browser/selection';
 import { sizes } from '../browser/sizes';
 import { entry, fakeLayout, go, INFO, listing, press, resetAll, settle, stubServer } from '../browser/testutil';
 import { ToastHost } from '../lib/toast';
@@ -39,6 +39,8 @@ function world(
   const dirs: Record<string, Entry[]> = Object.fromEntries(Object.entries(init).map(([k, v]) => [k, [...v]]));
   const state = {
     fail: null as null | { status: number; error: string; message: string },
+    /** How many listing requests each folder has had. */
+    listed: {} as Record<string, number>,
     /** While set, a move waits for it before it answers. */
     gate: null as null | Promise<void>,
   };
@@ -55,6 +57,9 @@ function world(
     const url = String(input);
     if (!url.startsWith('/__serv/api/fs/')) {
       sync();
+      const u = new URL(url, 'http://x');
+      const at = decodeURIComponent(u.searchParams.get('path') ?? '');
+      if (u.pathname === '/__serv/api/list') state.listed[at] = (state.listed[at] ?? 0) + 1;
       return base(input, init);
     }
     const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
@@ -70,6 +75,8 @@ function world(
       const dest = decodeURIComponent(String(body.dest));
       const src = Object.keys(dirs).find((d) => dirs[d].some((e) => e.path === path))!;
       const old = dirs[src].find((e) => e.path === path)!;
+      if (dirs[dest]?.some((e) => e.name === old.name))
+        return json({ error: 'conflict', message: 'that name is already taken' }, 409);
       dirs[src] = dirs[src].filter((e) => e !== old);
       const moved = { ...old, path: dest + old.name + (old.isDir ? '/' : '') };
       dirs[dest] = [...(dirs[dest] ?? []), moved];
@@ -737,5 +744,114 @@ describe('drag a row or tile onto a folder', () => {
     await settle();
     expect(writes[0].body).toEqual({ path: '/d/a.txt', dest: '/d/sub/' });
     expect(container.querySelector('[data-path="/d/a.txt"]')).toBeNull();
+  });
+});
+
+describe('moving several', () => {
+  const selectedRows = (c: HTMLElement) =>
+    [...c.querySelectorAll('[role=option][aria-selected=true]')].map((r) => r.getAttribute('data-path'));
+  const openFor = async (...paths: string[]) => {
+    setPicked(paths);
+    flush();
+    press('M', { shiftKey: true });
+    await settle();
+  };
+  const spaced = () => {
+    const t = tree();
+    t['/d/'] = [...t['/d/'], entry(D, 'my file.txt')];
+    return t;
+  };
+  const go = async () => {
+    fireEvent.click(moveHere());
+    await settle();
+  };
+
+  it('opens with the count and disables a selected folder as a destination', async () => {
+    await mount();
+    await openFor('/d/a.txt', '/d/b.txt', '/d/sub/');
+    expect(screen.getByRole('dialog', { name: 'Move 3 items' })).toHaveTextContent('Move them to /d/');
+    expect(hint()).toHaveTextContent("They're already in this folder.");
+    fireEvent.click(screen.getByRole('button', { name: /^Up to/ }));
+    await settle();
+    await enter('d');
+    expect(folderRow('sub')).toBeDisabled();
+  });
+
+  it('sends one encoded request each, refreshes once and says how many went', async () => {
+    const { container, writes, state } = await mount({}, spaced());
+    await openFor('/d/a.txt', '/d/b.txt', '/d/my file.txt');
+    await enter('sub');
+    expect(hint()).toHaveTextContent('');
+    const before = state.listed['/d/'];
+    await go();
+    expect(writes.map((w) => w.body)).toEqual([
+      { path: '/d/a.txt', dest: '/d/sub/' },
+      { path: '/d/b.txt', dest: '/d/sub/' },
+      { path: '/d/my%20file.txt', dest: '/d/sub/' },
+    ]);
+    expect(state.listed['/d/'] - before).toBe(1);
+    expect(toasts()).toContain('Moved 3 items to /d/sub/');
+    expect(screen.queryByRole('dialog')).toBeNull();
+    // The entry that took the first one's place.
+    expect(selectedRows(container)).toEqual(['/d/c.txt']);
+  });
+
+  it('counts the names already taken, and reports them after moving the rest', async () => {
+    const t = tree();
+    t['/d/sub/'].push(entry('/d/sub/', 'b.txt'));
+    const { container, writes } = await mount({}, t);
+    await openFor('/d/a.txt', '/d/b.txt', '/d/c.txt');
+    await enter('sub');
+    expect(hint()).toHaveTextContent("1 of 3 already exists here and won't be moved.");
+    expect(moveHere()).not.toBeDisabled();
+    await go();
+    expect(writes).toHaveLength(3);
+    const report = screen.getByRole('alertdialog', { name: 'Moved 2 of 3' });
+    expect(report.querySelector('.dl-fails')).toHaveTextContent('b.txt' + 'that name is already taken');
+    expect(selectedRows(container)).toEqual(['/d/b.txt']);
+  });
+
+  it('turns Move here off when nothing can move', async () => {
+    const t = tree();
+    t['/d/sub/'].push(entry('/d/sub/', 'a.txt'), entry('/d/sub/', 'b.txt'));
+    await mount({}, t);
+    await openFor('/d/a.txt', '/d/b.txt');
+    await enter('sub');
+    expect(hint()).toHaveTextContent("2 of 2 already exist here and won't be moved.");
+    expect(moveHere()).toBeDisabled();
+  });
+
+  it('turns Move here off where the grants take none of them', async () => {
+    await mount({ can: { '/d/sub/': ['read'] } });
+    await openFor('/d/a.txt', '/d/b.txt');
+    await enter('sub');
+    expect(hint()).toHaveTextContent("Moving into this folder isn't allowed.");
+    expect(moveHere()).toBeDisabled();
+  });
+
+  it('drops the listings and sizes as a single move does', async () => {
+    await mount();
+    for (const d of ['/', '/d/sub/inner/']) listings.set(d, false, listing(d, []));
+    const forget = vi.spyOn(sizes, 'forget');
+    await openFor('/d/a.txt', '/d/b.txt');
+    await enter('sub');
+    await go();
+    expect(listings.get('/d/sub/', false)).toBeUndefined();
+    expect(listings.get('/', false)).toBeDefined();
+    expect(listings.get('/d/sub/inner/', false)).toBeDefined();
+    expect(forget).toHaveBeenCalledOnce();
+    expect([...forget.mock.calls[0][0]].sort()).toEqual(['/', '/d/', '/d/sub/']);
+  });
+
+  it('drops every listing when a folder is among them', async () => {
+    await mount();
+    listings.set('/d/sub/inner/', false, listing('/d/sub/inner/', []));
+    await openFor('/d/a.txt', '/d/sub/');
+    fireEvent.click(screen.getByRole('button', { name: /^Up to/ }));
+    await settle();
+    await enter('top');
+    await go();
+    expect(listings.get('/d/sub/inner/', false)).toBeUndefined();
+    expect(toasts()).toContain('Moved 2 items to /top/');
   });
 });

@@ -70,6 +70,15 @@
 .dl-list .glyph{width:22px;height:22px}
 .dl-list .dl-nm{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dl-list small{margin-left:auto;color:var(--c-text-3);font-family:var(--font-mono);white-space:nowrap;display:inline-flex;align-items:center}
+.dl-list .dl-more{color:var(--c-text-3)}
+.dl-total{display:flex;justify-content:space-between;align-items:center;gap:var(--s-3);padding:0 12px;font-size:var(--fs-sm);color:var(--c-text-2)}
+
+/* batch progress and report. Until a batch has run a while, the scrim only holds the page still. */
+.scrim:has([data-quiet]){background:transparent}
+.dl-list.dl-fails{max-height:240px}
+.dl-fails div{align-items:flex-start}
+.dl-fails div>span{display:flex;flex-direction:column;min-width:0}
+.dl-fails div>span>small{margin:0;font-family:inherit;white-space:normal;overflow-wrap:anywhere;color:var(--c-danger)}
 
 /* move dialog: the delete list's look, taller, with each row a button */
 .mv-list{max-height:240px;min-height:72px}
@@ -97,8 +106,10 @@
 .upmenu .i{width:16px;height:16px;color:var(--c-text-2)}
 
 /* row context menu */
-.wmenu{position:fixed;right:auto;z-index:45}
+.wmenu{position:fixed;right:auto;z-index:45;max-height:calc(100vh - 16px);overflow:auto}
 .wmenu .i{width:16px;height:16px;color:var(--c-text-2)}
+.wmenu .mhead{display:flex;align-items:center;gap:10px}
+.wmenu .mi.sub{padding-left:36px}
 
 @container (max-width:640px){
   .queue{left:var(--s-3);right:var(--s-3);bottom:var(--s-3);width:auto}
