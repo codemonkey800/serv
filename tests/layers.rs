@@ -445,6 +445,7 @@ async fn cors_never_on_fs_routes() {
         "/__serv/api/fs/mkdir",
         "/__serv/api/fs/rename",
         "/__serv/api/fs/move",
+        "/__serv/api/fs/copy",
         "/__serv/api/fs/delete",
     ] {
         let res = s

@@ -598,6 +598,13 @@ fn routes() -> Vec<Case> {
         },
         Case {
             method: "POST",
+            path: "/__serv/api/fs/copy",
+            headers: WRITE,
+            body: Some(r#"{"path":"/sub/renamed.txt","dest":"/made/"}"#),
+            status: 200,
+        },
+        Case {
+            method: "POST",
             path: "/__serv/api/fs/delete",
             headers: WRITE,
             body: Some(r#"{"path":"/sub/renamed.txt"}"#),
@@ -648,8 +655,22 @@ async fn every_route_family_answers_under_the_prefix_and_404s_without_it() {
         );
     }
     assert!(s.path("made").is_dir());
-    assert!(!s.path("made/renamed.txt").exists());
+    // The copy of the moved file, which the delete after it left alone.
+    assert!(s.path("made/renamed.txt").is_file());
     assert!(!s.path("sub/renamed.txt").exists());
+
+    // The entry a copy answers with has a root-relative path, as a listing does.
+    let res = s
+        .client
+        .post(s.at(&format!("{P}/__serv/api/fs/copy")))
+        .header("x-serv-write", "1")
+        .body(r#"{"path":"/a.txt","dest":"/made/"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let v: Value = res.json().await.unwrap();
+    assert_eq!(v["entry"]["path"], "/made/a.txt");
 }
 
 #[tokio::test]

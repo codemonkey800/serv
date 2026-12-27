@@ -1323,6 +1323,7 @@ async fn basic_auth_guards_every_route() {
         (Method::POST, "/__serv/api/fs/mkdir"),
         (Method::POST, "/__serv/api/fs/rename"),
         (Method::POST, "/__serv/api/fs/move"),
+        (Method::POST, "/__serv/api/fs/copy"),
         (Method::POST, "/__serv/api/fs/delete"),
         (Method::DELETE, "/ok.txt"),
         (Method::OPTIONS, "/dav/"),
@@ -1418,6 +1419,7 @@ async fn basic_auth_guards_every_route_with_several_users() {
         (Method::GET, "/__serv/api/info"),
         (Method::POST, "/__serv/api/fs/mkdir"),
         (Method::POST, "/__serv/api/fs/move"),
+        (Method::POST, "/__serv/api/fs/copy"),
         (Method::PUT, "/put-door.txt"),
     ];
     let bad_creds = [
@@ -4508,6 +4510,27 @@ async fn a_single_switch_keeps_every_write_guard() {
             );
         }
 
+        if matches!(op, "upload" | "mkdir") {
+            // Copy is opened by either switch and carries the same guards.
+            let body = br#"{"path":"/ok.txt","dest":"/sub/","onConflict":"rename"}"#;
+            let req = format!(
+                "POST /__serv/api/fs/copy HTTP/1.1\r\nHost: evil.example:{port}\r\n\
+                 Connection: close\r\nX-Serv-Write: 1\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\n\r\n",
+                body.len()
+            );
+            let mut bytes = req.into_bytes();
+            bytes.extend_from_slice(body);
+            let res = raw_bytes(&h, &bytes).await;
+            assert_eq!(res.status, 403, "{op} copy: {}", res.head);
+            assert!(contains(&res.body, b"write_disabled"), "{op} copy");
+            assert_eq!(
+                snapshot_outside(&fx.root),
+                tree_before,
+                "{op} copy: root changed"
+            );
+        }
+
         // Traversal payloads are refused on the allowed route.
         let mut failures = Vec::new();
         let mut paths = traversal_payloads(&fx.outer);
@@ -4534,6 +4557,15 @@ async fn a_single_switch_keeps_every_write_guard() {
             };
             if !(400..500).contains(&res.status) {
                 failures.push(format!("{op} path={p}: status {}", res.status));
+            }
+            if matches!(op, "upload" | "mkdir") {
+                for (path, dest) in [(p.as_str(), "/sub/"), ("/ok.txt", p.as_str())] {
+                    let body = json!({"path": path, "dest": dest, "onConflict": "rename"});
+                    let res = post_json(&fx, "copy", &body).await;
+                    if !(400..500).contains(&res.status) {
+                        failures.push(format!("copy {path} to {dest}: status {}", res.status));
+                    }
+                }
             }
             if op == "rename" {
                 // The same payloads as the source and as the destination of a move.

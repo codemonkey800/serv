@@ -973,6 +973,11 @@ async fn run_scene(scene: &Scene, follow: bool, prefix: &str) {
             .json(&serde_json::json!({ "path": format!("/{target}"), "dest": "/decoy-sub/" })),
         w(reqwest::Method::POST, "/__serv/api/fs/move")
             .json(&serde_json::json!({ "path": "/decoy-secret.txt", "dest": "/" })),
+        w(reqwest::Method::POST, "/__serv/api/fs/copy")
+            .json(&serde_json::json!({ "path": format!("/{target}"), "dest": "/decoy-sub/" })),
+        w(reqwest::Method::POST, "/__serv/api/fs/copy").json(&serde_json::json!({
+            "path": "/decoy-secret.txt", "dest": "/", "onConflict": "rename",
+        })),
     ];
     for (i, req) in attempts.into_iter().enumerate() {
         let res = req.send().await.unwrap();

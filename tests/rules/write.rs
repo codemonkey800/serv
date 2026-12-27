@@ -797,3 +797,253 @@ async fn upload_and_edit_conflict_details_require_read() {
         }
     }
 }
+
+// ---- `POST /__serv/api/fs/copy` ----
+
+/// Every path under the root and what is in it. A link is its target.
+fn contents(root: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut folders = vec![root.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for item in std::fs::read_dir(folder).expect("read folder") {
+            let path = item.expect("entry").path();
+            let meta = std::fs::symlink_metadata(&path).expect("stat");
+            let bytes = if meta.is_symlink() {
+                let target = std::fs::read_link(&path).expect("read link");
+                target.to_string_lossy().into_owned().into_bytes()
+            } else if meta.is_dir() {
+                folders.push(path.clone());
+                Vec::new()
+            } else {
+                std::fs::read(&path).expect("read file")
+            };
+            out.insert(path, bytes);
+        }
+    }
+    out
+}
+
+/// A copy that is refused with `status` and changes nothing. Returns the message.
+async fn copy_refused(srv: &TestServer, body: Value, who: Who, status: StatusCode) -> String {
+    let before = contents(srv.root_path());
+    let r = post(srv, "copy", body.clone(), who).await;
+    assert_eq!(r.status(), status, "{body} as {who:?}");
+    assert_eq!(contents(srv.root_path()), before, "{body} as {who:?}");
+    error_of(r).await.1
+}
+
+#[tokio::test]
+async fn copy_needs_read_on_the_source_as_asked() {
+    let srv = standard(|_| {}).await;
+    srv.write("private/deep/x.txt", b"x");
+    for path in [
+        "/private/s.txt",
+        "/private/deep",
+        "/private",
+        "/drop/d.txt",
+        // Missing names there are refused too, not reported missing.
+        "/private/nope",
+        "/private/nope/deeper",
+    ] {
+        let body = json!({"path": path, "dest": "/people/bob/"});
+        let message = copy_refused(&srv, body, Some(BOB), StatusCode::FORBIDDEN).await;
+        assert_eq!(message, format!("read is not allowed at {path}"));
+        // A caller who could sign in gets the 401.
+        let body = json!({"path": path, "dest": "/drop/"});
+        copy_refused(&srv, body, None, StatusCode::UNAUTHORIZED).await;
+    }
+    // Alice may, and so may bob where he can read.
+    let body = json!({"path": "/private/s.txt", "dest": "/pub/"});
+    let r = post(&srv, "copy", body, Some(ALICE)).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let body = json!({"path": "/pub/p.txt", "dest": "/people/bob/"});
+    let r = post(&srv, "copy", body, Some(BOB)).await;
+    assert_eq!(r.status(), StatusCode::OK);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn copy_checks_the_source_at_its_real_location() {
+    let srv = standard(|_| {}).await;
+    srv.write("private/deep/x.txt", b"x");
+    std::os::unix::fs::symlink(srv.path("private"), srv.path("people/bob/in")).unwrap();
+    for path in [
+        "/people/bob/in",
+        "/people/bob/in/s.txt",
+        "/people/bob/in/deep",
+        "/people/bob/in/deep/x.txt",
+        "/people/bob/in/nope",
+    ] {
+        let body = json!({"path": path, "dest": "/people/bob/", "newName": "got"});
+        let message = copy_refused(&srv, body, Some(BOB), StatusCode::FORBIDDEN).await;
+        assert_eq!(message, format!("read is not allowed at {path}"));
+    }
+}
+
+#[tokio::test]
+async fn copy_leaves_out_what_the_caller_cant_read_without_naming_it() {
+    let srv = spawn_with(
+        &["pub/open", "pub/vault", "closed", "mine"],
+        vec![
+            rule("/", &[("anyone", "read"), ("alice", "all")]),
+            rule("/pub/vault", &[("alice", "all")]),
+            rule("/closed", &[("alice", "all")]),
+            rule("/mine", &[("bob", "all")]),
+        ],
+        |_| {},
+    )
+    .await;
+    srv.write("pub/a.txt", b"a");
+    srv.write("pub/open/b.txt", b"b");
+    srv.write("pub/vault/v.txt", b"v");
+    srv.write("closed/c.txt", b"c");
+    // Links into a folder bob can't read are left out like the folder, not reported.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("../closed/c.txt", srv.path("pub/to_closed_file")).unwrap();
+        std::os::unix::fs::symlink("../closed", srv.path("pub/to_closed")).unwrap();
+    }
+    let body = json!({"path": "/pub", "dest": "/mine/"});
+    let r = post(&srv, "copy", body, Some(BOB)).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let text = r.text().await.unwrap();
+    assert!(!text.contains("vault"), "{text}");
+    assert!(!text.contains("closed"), "{text}");
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["copied"], json!({"files": 2, "folders": 2}));
+    assert_eq!(v["failed"], json!([]));
+    assert_eq!(v["stopped"], false);
+    let made: Vec<_> = contents(&srv.path("mine/pub"))
+        .into_keys()
+        .map(|p| p.strip_prefix(srv.path("mine/pub")).unwrap().to_owned())
+        .collect();
+    let want = ["a.txt", "open", "open/b.txt"].map(std::path::PathBuf::from);
+    assert_eq!(made, want);
+}
+
+#[tokio::test]
+async fn copy_needs_upload_or_mkdir_in_the_destination() {
+    let srv = standard(|_| {}).await;
+    srv.write("people/bob/dir/f.txt", b"f");
+    for dest in ["/pub/", "/pub", "/private/", "/"] {
+        let folder = match dest.trim_matches('/') {
+            "" => "/".to_owned(),
+            name => format!("/{name}/"),
+        };
+        for (path, op) in [
+            ("/people/bob/b.txt", "upload"),
+            ("/people/bob/dir", "mkdir"),
+        ] {
+            let body = json!({
+                "path": path, "dest": dest, "newName": "new", "onConflict": "rename",
+            });
+            let message = copy_refused(&srv, body, Some(BOB), StatusCode::FORBIDDEN).await;
+            assert_eq!(message, format!("{op} is not allowed in {folder}"));
+        }
+    }
+    // The drop box holds `upload` alone: a file goes in, a folder doesn't.
+    let body = json!({"path": "/pub", "dest": "/drop/"});
+    copy_refused(&srv, body, None, StatusCode::UNAUTHORIZED).await;
+    let body = json!({"path": "/a.txt", "dest": "/drop/"});
+    let r = post(&srv, "copy", body, None).await;
+    assert_eq!(r.status(), StatusCode::OK);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn copy_checks_the_destination_at_its_real_location() {
+    let srv = standard(|_| {}).await;
+    srv.write("people/bob/dir/f.txt", b"f");
+    std::os::unix::fs::symlink(srv.path("pub"), srv.path("people/bob/out")).unwrap();
+    for (path, op) in [
+        ("/people/bob/b.txt", "upload"),
+        ("/people/bob/dir", "mkdir"),
+    ] {
+        for dest in ["/people/bob/out", "/people/bob/out/"] {
+            let body = json!({"path": path, "dest": dest});
+            let message = copy_refused(&srv, body, Some(BOB), StatusCode::FORBIDDEN).await;
+            // The folder is named as asked, never where the link leads.
+            assert_eq!(message, format!("{op} is not allowed in /people/bob/out/"));
+        }
+    }
+}
+
+/// A link into a closed folder must not tell what is behind it: a file there, a folder and a
+/// missing name are all the same refusal.
+#[cfg(unix)]
+#[tokio::test]
+async fn copy_to_a_destination_behind_a_closed_link_doesnt_tell_what_is_there() {
+    let srv = standard(|_| {}).await;
+    srv.mkdir("private/folder");
+    srv.write("people/bob/dir/f.txt", b"f");
+    std::os::unix::fs::symlink(srv.path("private"), srv.path("people/bob/in")).unwrap();
+    for (path, op) in [
+        ("/people/bob/b.txt", "upload"),
+        ("/people/bob/dir", "mkdir"),
+    ] {
+        for name in ["s.txt", "folder", "nope"] {
+            let dest = format!("/people/bob/in/{name}");
+            let body = json!({"path": path, "dest": dest});
+            let message = copy_refused(&srv, body, Some(BOB), StatusCode::FORBIDDEN).await;
+            assert_eq!(message, format!("{op} is not allowed in {dest}/"), "{name}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn copy_with_mkdir_and_no_upload_makes_the_folders_and_fails_the_files() {
+    let srv = spawn_with(
+        &["from/sub", "box"],
+        vec![
+            rule("/", &[("anyone", "read")]),
+            rule("/box", &[("anyone", "read"), ("bob", "mkdir")]),
+        ],
+        |_| {},
+    )
+    .await;
+    srv.write("from/a.txt", b"a");
+    srv.write("from/sub/b.txt", b"b");
+    let body = json!({"path": "/from/a.txt", "dest": "/box/"});
+    let message = copy_refused(&srv, body, Some(BOB), StatusCode::FORBIDDEN).await;
+    assert_eq!(message, "upload is not allowed in /box/");
+
+    let body = json!({"path": "/from", "dest": "/box/"});
+    let r = post(&srv, "copy", body, Some(BOB)).await;
+    assert_eq!(r.status(), StatusCode::MULTI_STATUS);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["copied"], json!({"files": 0, "folders": 2}));
+    let mut failed: Vec<(&str, &str)> = v["failed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            assert_eq!(f["status"], 403, "{f}");
+            (f["path"].as_str().unwrap(), f["message"].as_str().unwrap())
+        })
+        .collect();
+    failed.sort_unstable();
+    assert_eq!(
+        failed,
+        [
+            ("/box/from/a.txt", "upload is not allowed in /box/from/"),
+            (
+                "/box/from/sub/b.txt",
+                "upload is not allowed in /box/from/sub/"
+            ),
+        ]
+    );
+    assert!(srv.path("box/from/sub").is_dir());
+    assert!(!srv.path("box/from/a.txt").exists());
+    assert!(!srv.path("box/from/sub/b.txt").exists());
+}
+
+#[tokio::test]
+async fn copy_says_a_name_is_taken_the_same_with_and_without_read() {
+    let srv = standard(|_| {}).await;
+    let body = json!({"path": "/a.txt", "dest": "/drop/", "newName": "d.txt"});
+    // Anonymous can't read the drop box, alice can.
+    let blind = copy_refused(&srv, body.clone(), None, StatusCode::CONFLICT).await;
+    let sighted = copy_refused(&srv, body, Some(ALICE), StatusCode::CONFLICT).await;
+    assert_eq!(blind, "the name is taken in the destination");
+    assert_eq!(sighted, blind);
+}
