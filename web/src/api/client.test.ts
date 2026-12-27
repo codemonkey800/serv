@@ -446,7 +446,7 @@ describe('selectionDownload', () => {
 
   it('switches to a form past 2,000 characters, with plain values', () => {
     const base = '/__serv/download?path=/d/&name='.length;
-    expect(selectionDownload('/d/', ['x'.repeat(2000 - base)]).method).toBe('GET');
+    expect(selectionDownload('/d/', ['x'.repeat(2000 - base)])?.method).toBe('GET');
     const long = 'x'.repeat(2001 - base);
     expect(selectionDownload('/d/', [long])).toEqual({
       method: 'POST',
