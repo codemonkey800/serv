@@ -27,6 +27,8 @@ export interface BrowserHandle {
   selection: Accessor<Entry[]>;
   /** Selects only `path` and moves the cursor there. */
   select: (path: string | null) => void;
+  /** Selects only `path` and scrolls its row into view. Does nothing when it isn't shown. */
+  reveal: (path: string) => void;
   /** Picks exactly `paths`, leaving the cursor. Used after a batch. */
   setSelection: (paths: string[]) => void;
   view: Accessor<View>;

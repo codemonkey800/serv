@@ -3,6 +3,7 @@ import { downloadUrl } from '../api/client';
 import { currentInfo } from '../api/info';
 import type { ArchiveFormat, Entry } from '../api/types';
 import { browseUrl, navigate, rawUrl, viewUrl } from '../app/router';
+import { isMac } from '../lib/keys';
 import { toast } from '../lib/toast';
 import { ARCHIVE_CHOICES, COMMAND_CHOICES, copyDownloadCommand, copyText, downloadHref } from '../share';
 import { downloadCommand, fileCommand, type CommandKind } from '../share/command';
@@ -20,8 +21,6 @@ import { openEntryDialog, type EntryDialogRequest } from './EntryDialogs';
 import { browserHandle } from './hooks';
 import { showHidden } from './order';
 import { selectAll } from './selection';
-
-const isMac = () => /Mac|iPhone|iPad/.test(navigator.platform);
 
 /** Where the app shows an entry: a folder's listing, or a file in the viewer. */
 const pageOf = (e: Entry) => (e.isDir ? browseUrl(e.path) : viewUrl(e.path));

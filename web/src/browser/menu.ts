@@ -1,13 +1,23 @@
 // Which menu is open. Rows, tiles, the folder and the keyboard ask for one here; `MenuHost` draws it.
 import { createSignal } from 'solid-js';
 import type { Entry } from '../api/types';
-import type { MenuAnchor } from '../lib/menu';
+import type { MenuAnchor, MenuItem } from '../lib/menu';
 
-export type MenuTarget = { kind: 'entry'; entry: Entry; where: 'browser' | 'search' } | { kind: 'folder' };
+export type MenuTarget =
+  | {
+      kind: 'entry';
+      entry: Entry;
+      where: 'browser' | 'search';
+      /** The entry is in the browsed folder but not in its listing, so only `read` is assumed. */
+      unlisted?: boolean;
+    }
+  | { kind: 'folder' };
 
 export interface MenuRequest {
   target: MenuTarget;
   anchor: MenuAnchor;
+  /** Runs when an item is picked, before its action. */
+  onPick?: (item: MenuItem) => void;
 }
 
 const [request, setRequest] = createSignal<MenuRequest | null>(null, { ownedWrite: true });

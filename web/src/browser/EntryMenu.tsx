@@ -36,7 +36,7 @@ function build(target: MenuTarget, h: BrowserHandle): Built {
     const actions = batchActions(ctx).map((a) => ({ ...a, group: a.danger ? 'delete' : 'batch' }));
     return bind(`Actions for ${selection.length.toLocaleString()} items`, ctx, actions);
   }
-  const ctx = entryContext(browsed, entry, where);
+  const ctx = entryContext(target.unlisted ? { ...browsed, can: ['read'] } : browsed, entry, where);
   return bind(`Actions for ${entry.name}`, ctx, entryActions(ctx));
 }
 
@@ -53,7 +53,10 @@ function RequestMenu(props: { request: MenuRequest; handle: BrowserHandle }) {
       title={built.label}
       items={built.items}
       anchor={request.anchor}
-      onPick={(item, choice) => built.run(item.id, choice)}
+      onPick={(item, choice) => {
+        request.onPick?.(item);
+        built.run(item.id, choice);
+      }}
       onClose={closeMenu}
     />
   );

@@ -56,6 +56,9 @@ export function isEditable(t: EventTarget | null): boolean {
   return t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement || t instanceof HTMLSelectElement || t.isContentEditable;
 }
 
+/** True where `mod` is `⌘`, which shortcut hints spell differently. */
+export const isMac = () => /Mac|iPhone|iPad/.test(navigator.platform);
+
 const ACTIVATABLE = 'a[href], button, [role=button], [role^=menuitem], summary, select';
 
 /**

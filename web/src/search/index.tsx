@@ -1,12 +1,17 @@
 import { For, Match, Show, Switch } from '@solidjs/web';
-import { createEffect, createSignal, onSettled } from 'solid-js';
+import { createEffect, createSignal, flush, onSettled } from 'solid-js';
 import { search } from '../api/client';
 import { isAbort } from '../api/error';
-import type { SearchResult } from '../api/types';
-import { browseUrl, dir, navigate, viewUrl } from '../app/router';
+import type { Entry, SearchResult } from '../api/types';
+import { browseUrl, dir, mode, navigate, viewUrl } from '../app/router';
+import { registerEntryActions, type EntryAction, type EntryContext } from '../browser/entry';
+import { browserHandle, type BrowserHandle } from '../browser/hooks';
+import { menuRequest, openMenu } from '../browser/menu';
+import { setFilter } from '../browser/order';
 import { formatRelativeTime, formatSize } from '../lib/format';
 import { Icon, KindIcon } from '../lib/icons';
-import { useShortcut } from '../lib/keys';
+import { isMac, useShortcut } from '../lib/keys';
+import type { MenuAnchor, MenuItem } from '../lib/menu';
 import './search.css';
 
 export const DEBOUNCE_MS = 80;
@@ -52,7 +57,7 @@ function displayFolder(path: string): string {
 }
 
 /** Browser URL for a result's folder, with the result selected through the hash. */
-export function revealUrl(r: SearchResult): string {
+export function revealUrl(r: Pick<SearchResult, 'path' | 'name'>): string {
   return browseUrl(parentOf(r.path)) + '#' + encodeURIComponent(r.name);
 }
 
@@ -217,9 +222,83 @@ function openResult(r: SearchResult | undefined, reveal: boolean) {
   else navigate(r.isDir ? browseUrl(r.path) : viewUrl(r.path));
 }
 
+// ---- the menu on a result ----
+
+/**
+ * The listing's own entry for a result in the browsed folder, which knows what a result doesn't
+ * (a symlink, say), else one built from the result.
+ */
+function menuTarget(r: SearchResult, h: BrowserHandle) {
+  const browsed = parentOf(r.path) === h.dir();
+  const listed = browsed ? h.entries().find((e) => e.path === r.path) : undefined;
+  const entry: Entry = listed ?? {
+    name: r.name,
+    path: r.path,
+    kind: r.kind,
+    isDir: r.isDir,
+    size: r.size,
+    mtime: r.mtime,
+    mime: '',
+    isSymlink: false,
+    hidden: r.name.startsWith('.'),
+  };
+  return { kind: 'entry' as const, entry, where: 'search' as const, unlisted: browsed && !listed };
+}
+
+/**
+ * Puts an entry of the browsed folder on screen for an action that changes it. The write layer acts
+ * only on the listing, so an open file is closed, and an inline rename needs the entry's row.
+ */
+function showInListing(h: BrowserHandle, path: string) {
+  if (mode() !== 'browse') {
+    navigate(browseUrl(h.dir()));
+    flush();
+    // Unsaved edits held the viewer open.
+    if (mode() !== 'browse') return;
+  }
+  const has = (list: Entry[]) => list.some((e) => e.path === path);
+  if (has(h.entries()) && !has(h.shown())) {
+    setFilter('all');
+    flush();
+  }
+  h.reveal(path);
+}
+
+/** A picked action leaves the palette first. */
+function leaveFor(item: MenuItem, h: BrowserHandle, path: string) {
+  closeSearch();
+  if (item.group === 'change' || item.group === 'delete') showInListing(h, path);
+  // The palette is gone before the action looks for what has focus.
+  flush();
+}
+
+/** True when there was a menu to open. */
+function openResultMenu(r: SearchResult | undefined, anchor: MenuAnchor): boolean {
+  const h = browserHandle();
+  if (!r || !h) return false;
+  const target = menuTarget(r, h);
+  openMenu({ target, anchor, onPick: (item) => leaveFor(item, h, target.entry.path) });
+  return true;
+}
+
+function searchActions(ctx: EntryContext): EntryAction[] {
+  if (ctx.where !== 'search') return [];
+  return [
+    {
+      id: 'reveal',
+      label: 'Show in folder',
+      icon: 'reveal',
+      group: 'open',
+      // The palette binds the key itself, on the active result.
+      kbd: isMac() ? '⌘↵' : 'Ctrl+↵',
+      run: (c) => navigate(revealUrl(c.entry)),
+    },
+  ];
+}
+
 // ---- view ----
 
-function ResultRow(props: { r: SearchResult; index: () => number }) {
+function ResultRow(props: { r: SearchResult; index: () => number; onMenu: (e: MouseEvent) => void }) {
   const on = () => active() === props.index();
   const filtered = () => filters().length > 0;
   return (
@@ -229,8 +308,10 @@ function ResultRow(props: { r: SearchResult; index: () => number }) {
       id={`pal-opt-${props.index()}`}
       aria-selected={on() ? 'true' : 'false'}
       onMouseMove={() => {
-        if (cur.active !== props.index()) setActiveIndex(props.index());
+        // The highlight stays on the result an open menu is for.
+        if (!menuRequest() && cur.active !== props.index()) setActiveIndex(props.index());
       }}
+      onContextMenu={(e: MouseEvent) => props.onMenu(e)}
       onClick={(e: MouseEvent) => openResult(props.r, e.metaKey || e.ctrlKey)}
     >
       <KindIcon kind={props.r.kind} />
@@ -262,10 +343,44 @@ function Palette() {
   useShortcut('ctrl+p', () => move(-1), opt);
   useShortcut('Enter', () => openResult(cur.results[cur.active], false), opt);
   useShortcut('mod+Enter', () => openResult(cur.results[cur.active], true), opt);
+  const menuFromKeys = () => {
+    const el = list?.querySelector<HTMLElement>(`#pal-opt-${cur.active}`);
+    if (!el) return;
+    el.scrollIntoView?.({ block: 'nearest' });
+    input?.focus();
+    openResultMenu(cur.results[cur.active], { el });
+  };
+  useShortcut('shift+F10', menuFromKeys, opt);
+  useShortcut('ContextMenu', menuFromKeys, opt);
+
+  const menuFromPointer = (e: MouseEvent, r: SearchResult, index: number) => {
+    // `Shift` asks for the browser's own menu.
+    if (e.shiftKey) return;
+    // The press moved focus off the field, which is where closing the menu has to return it.
+    input?.focus();
+    if (!openResultMenu(r, { x: e.clientX, y: e.clientY })) return;
+    e.preventDefault();
+    setActiveIndex(index);
+  };
+
+  // A press outside the menu closes it on the way down, so by the time the scrim hears of the press
+  // there is no telling there was one, unless it is noted first.
+  let pressedOverMenu = false;
+  const notePress = () => (pressedOverMenu = !!menuRequest());
+  // A menu closed without giving focus back (the window lost focus, say) leaves it on the body.
+  createEffect(
+    () => !!menuRequest(),
+    (open, was) => {
+      if (was && !open && document.activeElement === document.body) input?.focus();
+    },
+  );
 
   onSettled(() => {
     input?.focus();
     input?.select();
+    // On the window, so it runs before the menu's own listener on the document.
+    window.addEventListener('pointerdown', notePress, true);
+    return () => window.removeEventListener('pointerdown', notePress, true);
   });
 
   createEffect(
@@ -283,7 +398,10 @@ function Palette() {
       class="scrim pal-wrap"
       role="presentation"
       onMouseDown={(e: MouseEvent) => {
-        if (e.target === e.currentTarget) closeSearch();
+        if (e.target !== e.currentTarget) return;
+        // This press only closed the menu. Focus stays in the palette.
+        if (pressedOverMenu) e.preventDefault();
+        else closeSearch();
       }}
     >
       <div class="pal" role="dialog" aria-modal="true" aria-label="Search">
@@ -318,7 +436,9 @@ function Palette() {
           <kbd class="hide-sm">Esc</kbd>
         </div>
         <div class="pal-res" id="pal-res" role="listbox" aria-label="Results" ref={(el: HTMLDivElement) => (list = el)}>
-          <For each={results()}>{(r, i) => <ResultRow r={r} index={i} />}</For>
+          <For each={results()}>
+            {(r, i) => <ResultRow r={r} index={i} onMenu={(e) => menuFromPointer(e, r, i())} />}
+          </For>
           <Show when={error()}>
             <div class="pal-none" role="alert">
               <b>Search failed</b>
@@ -384,6 +504,8 @@ function Palette() {
 export function SearchPalette() {
   useShortcut('/', () => openSearch());
   useShortcut('mod+k', () => openSearch(), { inInput: true });
+  // After the browser's and the write layer's, so it closes the menu's first group.
+  onSettled(() => registerEntryActions(searchActions, 2));
   return (
     <Show when={isOpen()}>
       <Palette />

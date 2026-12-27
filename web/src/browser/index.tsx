@@ -409,6 +409,13 @@ export function Browser() {
       selected: only,
       selection,
       select: (p) => select(dir(), p),
+      reveal: (p) => {
+        const i = indexOf().get(p);
+        if (i === undefined) return;
+        select(dir(), p);
+        // The cursor may be on it already, scrolled away, which moves nothing by itself.
+        queueMicrotask(() => handle?.scrollTo(i));
+      },
       setSelection: setPicked,
       view,
       root,

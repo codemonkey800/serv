@@ -10,6 +10,8 @@
 .pal-res:empty{display:none}
 .pr{display:grid;grid-template-columns:28px minmax(0,1fr) auto;align-items:center;gap:var(--s-3);padding:8px 10px;border-radius:var(--r-sm);cursor:pointer}
 .pr.on{background:var(--c-accent-soft)}
+/* A long press opens the row's menu, not a text selection. */
+@media (pointer:coarse){.pr{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}}
 .pr .pn{min-width:0}
 .pr .pn b{display:block;font-weight:var(--fw-regular);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pr .pn small{display:block;color:var(--c-text-3);font:var(--fw-regular) var(--fs-xs) var(--font-mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
