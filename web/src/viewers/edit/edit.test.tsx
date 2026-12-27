@@ -1,9 +1,11 @@
 import { fireEvent, render, screen } from '@solidjs/testing-library';
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
-import type { Entry } from '../../api/types';
+import type { Entry, Op } from '../../api/types';
 import { setPrefixForTest } from '../../app/prefix';
 import { theme } from '../../app/theme';
-import { entry, settle } from '../../browser/testutil';
+import { entry, go, INFO, listing, resetAll, settle, stubServer as stubListing } from '../../browser/testutil';
+import { ViewerFrame } from '../../viewer';
+import { dropEditRequest, requestEdit } from './mode';
 import { dismissToast, ToastHost, toastItems } from '../../lib/toast';
 import Editor from './index';
 import { PLAIN_LINES } from '../code/lines';
@@ -745,5 +747,84 @@ describe('Editor: highlighted layer', () => {
       unmount();
       expect(made.every((m) => m.disconnected)).toBe(true);
     });
+  });
+});
+
+describe('an edit asked for before the viewer opens', () => {
+  const T = '/e/';
+  const entries = () => [
+    entry(T, 'c.txt', 'text', { size: 5 }),
+    entry(T, 'd.txt', 'text', { size: 5 }),
+    entry(T, 'z.txt', 'text', { size: 5, isSymlink: true }),
+  ];
+
+  function serve(can: Op[] = ['read', 'edit']) {
+    resetAll();
+    const base = stubListing({ info: INFO, lists: { [T]: listing(T, entries(), can) } });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const u = new URL(String(input), 'http://x');
+        if (!u.pathname.startsWith('/__serv/')) return new Response('hello', { headers: { ETag: '"v1"' } });
+        return base(input, init);
+      }),
+    );
+  }
+
+  async function show(name: string) {
+    go(`${T}${name}?view`);
+    const r = render(() => <ViewerFrame />);
+    await settle();
+    return r;
+  }
+  const editor = (name: string) => screen.queryByLabelText(`Edit ${name}`);
+  const opened = (name: string) => vi.waitFor(() => expect(editor(name)).not.toBeNull(), { timeout: 5000 });
+  const viewing = (c: HTMLElement) =>
+    vi.waitFor(() => expect(c.querySelector('[data-viewer="code"]')).not.toBeNull(), { timeout: 5000 });
+
+  afterEach(() => dropEditRequest());
+
+  it('opens the editor once edit is available, and only once', async () => {
+    serve();
+    requestEdit('/e/c.txt');
+    const first = await show('c.txt');
+    await opened('c.txt');
+    first.unmount();
+    const again = await show('c.txt');
+    await viewing(again.container);
+    await settle();
+    expect(editor('c.txt')).toBeNull();
+  });
+
+  it('is dropped by the viewer of another file', async () => {
+    serve();
+    requestEdit('/e/c.txt');
+    const other = await show('d.txt');
+    await viewing(other.container);
+    await settle();
+    expect(editor('d.txt')).toBeNull();
+    other.unmount();
+    const r = await show('c.txt');
+    await viewing(r.container);
+    await settle();
+    expect(editor('c.txt')).toBeNull();
+  });
+
+  it.each([
+    ['a symlink', 'z.txt', ['read', 'edit']],
+    ['a folder without edit', 'c.txt', ['read']],
+  ] as [string, string, Op[]][])('waits on %s, and closing forgets it', async (_name, name, can) => {
+    serve(can);
+    requestEdit(T + name);
+    const r = await show(name);
+    await viewing(r.container);
+    await settle();
+    expect(editor(name)).toBeNull();
+    r.unmount();
+    serve();
+    const later = await show(name === 'z.txt' ? 'c.txt' : name);
+    await viewing(later.container);
+    await settle();
+    expect(screen.queryByLabelText(/^Edit (c|z)\.txt$/, { selector: 'textarea' })).toBeNull();
   });
 });

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { setPrefixForTest } from '../app/prefix';
 import {
   downloadCommand,
+  fileCommand,
   outputName,
   selectionCommand,
   shellQuote,
@@ -353,5 +354,29 @@ describe('selectionCommand', () => {
       `wget -N -P 'bob'\\''s' 'http://192.168.1.24:8080/files/it%27s%20%24HOME.txt' ; ` +
         `${flags(1)} -P 'bob'\\''s' 'http://192.168.1.24:8080/files/a%5Cb/?raw'`,
     );
+  });
+});
+
+describe('fileCommand', () => {
+  const at = (path: string, auth = false) => fileCommand({ origin: 'http://h', path, auth });
+
+  it('saves the file under its own name, prompting for a password only with logins', () => {
+    expect(at('/photos/a.jpg')).toBe(`curl -fL -o 'a.jpg' 'http://h/photos/a.jpg'`);
+    expect(at('/photos/a.jpg', true)).toBe(`curl -fL -u USER -o 'a.jpg' 'http://h/photos/a.jpg'`);
+  });
+
+  it.each([
+    ['/d/a b.txt', `'a b.txt' 'http://h/d/a%20b.txt'`],
+    [`/d/it's.txt`, `'it'\\''s.txt' 'http://h/d/it%27s.txt'`],
+    ['/d/100%.txt', `'100%.txt' 'http://h/d/100%25.txt'`],
+    ['/d/café.txt', `'café.txt' 'http://h/d/caf%C3%A9.txt'`],
+    ['/d/a\\b', `'a_b' 'http://h/d/a%5Cb'`],
+  ])('quotes and encodes %j', (path, rest) => {
+    expect(at(path)).toBe(`curl -fL -o ${rest}`);
+  });
+
+  it('goes through the path prefix', () => {
+    setPrefixForTest('/files');
+    expect(at('/d/a.txt')).toBe(`curl -fL -o 'a.txt' 'http://h/files/d/a.txt'`);
   });
 });

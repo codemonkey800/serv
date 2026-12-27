@@ -128,11 +128,26 @@ const openFromRow = (c: HTMLElement, p: string) => {
   fireEvent.click(screen.getByRole('menuitem', { name: /Move to/ }));
   flush();
 };
-/** The labels in the menu a right-click on the entry opens. Leaves it closed. */
+/** The browser's own read actions, which entry-actions.test covers. */
+const READ_ITEMS = [
+  'Open in new tab',
+  'Open raw file',
+  'Download',
+  'Copy download command',
+  'Copy link',
+  'Copy path',
+  'Share…',
+  'Checksum',
+  'Details',
+];
+/** The other labels in the menu a right-click on the entry opens. Leaves it closed. */
 const menuOf = (c: HTMLElement, p: string) => {
   fireEvent.contextMenu(c.querySelector(`[data-path="${p}"]`)!, { clientX: 5, clientY: 5 });
   flush();
-  const items = screen.getAllByRole('menuitem').map((m) => m.querySelector('.mi-l')!.textContent);
+  const items = screen
+    .getAllByRole('menuitem')
+    .map((m) => m.querySelector('.mi-l')!.textContent!)
+    .filter((t) => !READ_ITEMS.includes(t));
   fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
   flush();
   return items;

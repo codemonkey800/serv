@@ -24,6 +24,14 @@
 .sel-acts{display:flex;align-items:center;gap:var(--s-1);min-width:0}
 .sel-clear{margin-left:auto}
 /* opens rightwards: the buttons sit at the bar's start. The phone layout spans the header instead. */
+/* details, checksum and share for one entry (EntryDialogs.tsx) */
+.edlg{max-height:calc(100% - 28px);overflow:auto}
+.edlg h3{font-size:var(--fs-md);font-weight:var(--fw-medium);letter-spacing:var(--ls-tight)}
+.edlg small{color:var(--c-text-3);font-size:var(--fs-xs)}
+.edlg-dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:var(--s-2) var(--s-4);font-size:var(--fs-sm)}
+.edlg-dl dt{color:var(--c-text-3)}
+.edlg-dl dd{min-width:0;overflow-wrap:anywhere;display:flex;align-items:center;gap:var(--s-2)}
+.edlg-dl .path{min-width:0}
 @container (min-width:641px){.selbar .menu{left:0;right:auto}}
 
 /* list */

@@ -1,5 +1,5 @@
-// Builds the ready-to-run `curl` and `wget` commands that the folder download menu and the
-// selection bar copy.
+// Builds the ready-to-run `curl` and `wget` commands that the folder download menu, the selection
+// bar and an entry's menu copy.
 // Pure: every input is an argument, except the path prefix, which comes from the page.
 
 import { downloadUrl, encodePath, servUrl } from '../api/client';
@@ -100,6 +100,12 @@ export function downloadCommand(kind: CommandKind, opts: CommandOptions): string
   const url = commandUrl(opts.origin + downloadUrl(path, format));
   const name = outputName(path, opts.rootName) + ext;
   return `curl -fL${curlUser(opts.auth)} -o ${shellQuote(name)} ${shellQuote(url)}`;
+}
+
+/** One `curl` line that saves the file at `path` under its own name. It never holds a password. */
+export function fileCommand(opts: { origin: string; path: string; auth: boolean }): string {
+  const url = commandUrl(opts.origin + rawUrl(opts.path));
+  return `curl -fL${curlUser(opts.auth)} -o ${shellQuote(outputName(opts.path, undefined))} ${shellQuote(url)}`;
 }
 
 /** The longest `-d` argument to write. Linux refuses one of 128 KiB or more. */

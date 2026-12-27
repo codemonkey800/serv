@@ -875,6 +875,19 @@ const rightClick = (el: Element) => {
 };
 const paths = () => browserHandle()!.selection().map((e) => e.path);
 const menuItems = () => screen.queryAllByRole('menuitem').map((m) => m.textContent);
+/** A text file's menu in a read-only share. */
+const FILE_ITEMS = [
+  'Open↵',
+  'Open in new tab',
+  'Open raw file',
+  'Download',
+  'Copy download command',
+  'Copy link',
+  'Copy path',
+  'Share…',
+  'Checksum',
+  'Details',
+];
 
 describe('multi-selection with a pointer', () => {
   it('mod+click adds and removes, starting from the entry clicked before', async () => {
@@ -1195,7 +1208,7 @@ describe('touch selection', () => {
     const { el, container } = await setup();
     hold(el(PIC));
     expect(allSelected(container)).toEqual([PIC]);
-    expect(menuItems()).toEqual(['Open↵']);
+    expect(menuItems()).toEqual(FILE_ITEMS);
     expect(rightClick(el(PIC)).defaultPrevented).toBe(true);
     up(el(PIC));
     expect(click(el(PIC)).defaultPrevented).toBe(true);
@@ -1227,8 +1240,8 @@ describe('right-click', () => {
     const { container } = await mount(D, { lists: { [D]: basic() } });
     expect(rightClick(row(container, PIC)).defaultPrevented).toBe(true);
     expect(allSelected(container)).toEqual([PIC]);
-    expect(menuItems()).toEqual(['Open↵']);
-    fireEvent.click(screen.getByRole('menuitem', { name: /Open/ }));
+    expect(menuItems()).toEqual(FILE_ITEMS);
+    fireEvent.click(screen.getByRole('menuitem', { name: /^Open↵/ }));
     flush();
     expect(screen.queryByRole('menu')).toBeNull();
     expect(location.pathname + location.search).toBe(`${PIC}?view`);
@@ -1340,6 +1353,7 @@ describe('the ⋯ button', () => {
 });
 
 describe('folder menu', () => {
+  const FOLDER_GET = ['Download as…', 'Copy download command', 'Copy link', 'Details'];
   const onEmptyPart = (c: HTMLElement) => rightClick(c.querySelector('.scroll, [data-state=empty]')!);
   const pick = (name: RegExp) => {
     fireEvent.click(screen.getByRole('menuitem', { name }));
@@ -1352,7 +1366,7 @@ describe('folder menu', () => {
       const { container, fn } = await mount(D, { lists: { [D]: basic() } });
       expect(onEmptyPart(container).defaultPrevented).toBe(true);
       expect(screen.getByRole('menu', { name: 'Actions for this folder' })).toBeInTheDocument();
-      expect(menuItems()).toEqual(['Refresh', 'Select allCtrl+A']);
+      expect(menuItems()).toEqual([...FOLDER_GET, 'Refresh', 'Select allCtrl+A']);
       pick(/Refresh/);
       await settle();
       expect(listCalls(fn)).toHaveLength(2);
@@ -1365,7 +1379,7 @@ describe('folder menu', () => {
   it('has no Select all in an empty folder', async () => {
     const { container } = await mount(D, { lists: { [D]: listing(D, []) } });
     onEmptyPart(container);
-    expect(menuItems()).toEqual(['Refresh']);
+    expect(menuItems()).toEqual([...FOLDER_GET, 'Refresh']);
   });
 
   it("opens nowhere in the README panel, which keeps the browser's own menu", async () => {

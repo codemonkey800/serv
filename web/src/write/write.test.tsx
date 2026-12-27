@@ -165,7 +165,23 @@ async function mount(entries: Entry[] = files(), opts: ServerOptions = {}, send:
 const names = (c: HTMLElement) => [...c.querySelectorAll('[role=option]')].map((r) => r.getAttribute('data-path'));
 /** The `⋯` button of an entry. */
 const more = (c: HTMLElement, p: string) => c.querySelector<HTMLButtonElement>(`[data-path="${p}"] .more`)!;
-const menuItems = () => screen.queryAllByRole('menuitem').map((b) => b.textContent);
+/** The browser's own read actions, which entry-actions.test covers. */
+const READ_ITEMS = [
+  'Open in new tab',
+  'Open raw file',
+  'Download',
+  'Copy download command',
+  'Copy link',
+  'Copy path',
+  'Share…',
+  'Checksum',
+  'Details',
+];
+const menuItems = () =>
+  screen
+    .queryAllByRole('menuitem')
+    .map((b) => b.textContent!)
+    .filter((t) => !READ_ITEMS.includes(t));
 const openMenu = (c: HTMLElement, p: string) => {
   fireEvent.click(more(c, p));
   flush();
@@ -1443,7 +1459,7 @@ describe('batch menu', () => {
     pick(...THREE);
     rightClick(container, '/d/c.txt');
     expect(screen.getByRole('menu', { name: 'Actions for c.txt' })).toBeInTheDocument();
-    expect(items()).toEqual(ALL_ITEMS);
+    expect(menuItems()).toEqual(ALL_ITEMS);
     expect(selectedRows(container)).toEqual(['/d/c.txt']);
   });
 

@@ -16,6 +16,20 @@ export function dirOf(path: string): string {
   return path.slice(0, path.lastIndexOf('/') + 1) || '/';
 }
 
+// An Edit asked for from outside the viewer, for the file it is about to open. Never in the URL, so a
+// shared link can't open an editor.
+const [pendingEdit, setPendingEdit] = createSignal<string | null>(null, { ownedWrite: true });
+
+/** Has the viewer of the file at `path` open in the editor, once, as soon as it may be edited. */
+export function requestEdit(path: string) {
+  setPendingEdit(path);
+}
+
+/** Forgets a pending request, unless it is for the file at `keep`. */
+export function dropEditRequest(keep?: string) {
+  if (untrack(pendingEdit) !== keep) setPendingEdit(null);
+}
+
 /** What a viewer tells the editor. All are read once, when Edit opens, while the viewer still has layout. */
 export interface EditModeOpts {
   /** The 1-based source line at the top of the viewer. Default 1. */
@@ -56,6 +70,16 @@ export function createEditMode(
     setEditing(true);
   };
   useShortcut('e', enter, { scope: 'viewer' });
+
+  // `edit` arrives after the folder's listing and the server's limits, so this waits for it.
+  createEffect(
+    () => (pendingEdit() === props.entry.path && !!props.edit ? props.entry.path : null),
+    (wanted) => {
+      if (wanted === null) return;
+      setPendingEdit(null);
+      untrack(enter);
+    },
+  );
 
   // The file may stop being editable under the editor, for example on a step to another file.
   createEffect(

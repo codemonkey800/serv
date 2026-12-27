@@ -216,7 +216,7 @@ function FolderDownload() {
   );
 }
 
-function QrCode(props: { text: string }) {
+export function QrCode(props: { text: string }) {
   const qr = () => qrPath(props.text);
   const box = () => qr().size + 4;
   return (
@@ -235,6 +235,30 @@ function QrCode(props: { text: string }) {
   );
 }
 
+/** The link to `href`, a Copy button and a QR code. The header's popover and an entry's dialog show it. */
+export function ShareBody(props: { href: string; isFile: boolean }) {
+  const qrText = () => shareableUrl(props.href, currentInfo()?.lanUrls ?? []);
+  const copy = async () => {
+    if (await copyText(props.href)) toast('Link copied');
+    else toast('Could not copy the link', { kind: 'error' });
+  };
+  return (
+    <>
+      <h3>{props.isFile ? 'Share this file' : 'Share this folder'}</h3>
+      <div class="lnk">
+        <input readonly value={props.href} aria-label="Link" onFocus={(e) => e.currentTarget.select()} />
+        <button type="button" class="btn pri" onClick={copy}>
+          <Icon name="copy" />
+          Copy
+        </button>
+      </div>
+      <QrCode text={qrText()} />
+      <code class="qr-url">{qrText()}</code>
+      <small>Scan to open on a phone on the same network.</small>
+    </>
+  );
+}
+
 /** The Share button and its popover. `handle` lets a menu open the popover too. */
 export function ShareButton(props: { handle?: (h: PopHandle) => void }) {
   const [open, setOpen] = createSignal(false);
@@ -242,9 +266,6 @@ export function ShareButton(props: { handle?: (h: PopHandle) => void }) {
   let root: HTMLDivElement | undefined;
   let trigger: HTMLButtonElement | undefined;
   let opener: HTMLElement | undefined;
-
-  const isFile = () => mode() === 'view';
-  const qrText = () => shareableUrl(href(), currentInfo()?.lanUrls ?? []);
 
   const close = (refocus = false) => {
     setOpen(false);
@@ -256,12 +277,6 @@ export function ShareButton(props: { handle?: (h: PopHandle) => void }) {
     setOpen(!open());
   };
   untrack(() => props.handle)?.({ toggle });
-
-  const copy = async () => {
-    const url = location.href;
-    if (await copyText(url)) toast('Link copied');
-    else toast('Could not copy the link', { kind: 'error' });
-  };
 
   useDismiss(open, () => root, close);
 
@@ -280,22 +295,7 @@ export function ShareButton(props: { handle?: (h: PopHandle) => void }) {
       </button>
       <Show when={open()}>
         <div class="menu share" role="dialog" aria-label="Share link">
-          <h3>{isFile() ? 'Share this file' : 'Share this folder'}</h3>
-          <div class="lnk">
-            <input
-              readonly
-              value={href()}
-              aria-label="Link"
-              onFocus={(e) => e.currentTarget.select()}
-            />
-            <button class="btn pri" onClick={copy}>
-              <Icon name="copy" />
-              Copy
-            </button>
-          </div>
-          <QrCode text={qrText()} />
-          <code class="qr-url">{qrText()}</code>
-          <small>Scan to open on a phone on the same network.</small>
+          <ShareBody href={href()} isFile={mode() === 'view'} />
         </div>
       </Show>
     </div>

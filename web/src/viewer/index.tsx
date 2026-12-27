@@ -18,6 +18,7 @@ import { useShortcut } from '../lib/keys';
 import { toast } from '../lib/toast';
 import { openSearch } from '../search';
 import { ShareButton } from '../share';
+import { dropEditRequest } from '../viewers/edit/mode';
 import { viewerFor } from '../viewers/registry';
 import type { EditProps, ViewerAction, ViewerProps } from '../viewers/types';
 import { IconSwipe } from './icons';
@@ -195,6 +196,10 @@ export function ViewerFrame() {
   });
 
   // ---- editing ----
+  // An Edit asked for one file must never open the editor on a later open of it.
+  createEffect(currentPath, (p) => dropEditRequest(p));
+  onCleanup(() => dropEditRequest());
+
   // An editor with unsaved changes locks the frame: stepping, closing and in-app navigation say so
   // and do nothing. Browser Back and Forward are not intercepted.
   const [dirty, setDirty] = createSignal(false, { ownedWrite: true });

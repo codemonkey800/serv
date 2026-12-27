@@ -13,6 +13,7 @@ import { batchActions, registerBatchActions } from './batch';
 import { Controls, SubBar } from './Controls';
 import { actionKeys, entryActions, entryContext, folderActions } from './entry';
 import { registerBrowserActions } from './entry-actions';
+import { EntryDialogs } from './EntryDialogs';
 import { MenuHost } from './EntryMenu';
 import { Grid } from './Grid';
 import { List } from './List';
@@ -539,6 +540,7 @@ export function Browser() {
         {announcement()}
       </div>
       <MenuHost />
+      <EntryDialogs />
     </section>
   );
 }
