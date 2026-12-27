@@ -811,4 +811,25 @@ describe('the menu on a result', () => {
     rightClick('note.txt');
     expect(item('Show in folder').querySelector('small')).toHaveTextContent(keys);
   });
+
+  it('leaves the list as it is under an open menu while indexing, and catches up after', async () => {
+    let indexing = true;
+    const answer = respond;
+    respond = (url) =>
+      url.pathname === '/__serv/api/search' ? { results, truncated: false, indexing, filters: [] } : answer(url);
+    await show();
+    rightClick('far.txt');
+    const target = row('far.txt');
+    results = [hit(note)];
+    indexing = false;
+    await vi.advanceTimersByTimeAsync(RETRY_MS);
+    await settle();
+    expect(menu()).toHaveAccessibleName('Actions for far.txt');
+    expect(row('far.txt')).toBe(target);
+    expect(target).toHaveAttribute('aria-selected', 'true');
+    press('Escape');
+    await vi.advanceTimersByTimeAsync(RETRY_MS);
+    await settle();
+    expect(within(screen.getByRole('listbox', { name: 'Results' })).getAllByRole('option')).toHaveLength(1);
+  });
 });

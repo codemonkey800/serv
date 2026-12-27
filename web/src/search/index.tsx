@@ -139,6 +139,12 @@ async function run() {
       ctl.signal,
     );
     if (controller !== ctl) return;
+    // A refresh would swap the rows under an open menu, move the highlight off its result and, by
+    // scrolling the list back up, close it. Leave the list be and ask again.
+    if (menuRequest()) {
+      retry = setTimeout(() => void run(), RETRY_MS);
+      return;
+    }
     setError(null);
     setIndexing(res.indexing);
     setFilters(res.filters);
