@@ -78,17 +78,19 @@ export function setNavGuard(fn: (() => boolean) | null) {
   navGuard = fn;
 }
 
-export function navigate(url: string, opts: { replace?: boolean } = {}) {
-  if (navGuard && !navGuard()) return;
+/** Goes to `url`. False when the nav guard refused the move. */
+export function navigate(url: string, opts: { replace?: boolean } = {}): boolean {
+  if (navGuard && !navGuard()) return false;
   const target = new URL(url, location.href);
   if (target.origin !== location.origin) {
     location.assign(target.href);
-    return;
+    return true;
   }
   const rel = target.pathname + target.search + target.hash;
   if (opts.replace) history.replaceState(null, '', rel);
   else history.pushState(null, '', rel);
   syncRoute();
+  return true;
 }
 
 // ---- URL helpers ----

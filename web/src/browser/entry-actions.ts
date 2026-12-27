@@ -7,7 +7,7 @@ import { isMac } from '../lib/keys';
 import { toast } from '../lib/toast';
 import { ARCHIVE_CHOICES, COMMAND_CHOICES, copyDownloadCommand, copyText, downloadHref } from '../share';
 import { downloadCommand, fileCommand, type CommandKind } from '../share/command';
-import { requestEdit } from '../viewers/edit/mode';
+import { dropEditRequest, requestEdit } from '../viewers/edit/mode';
 import { startDownload } from './download';
 import {
   registerEntryActions,
@@ -102,7 +102,8 @@ function entryActions(ctx: EntryContext): EntryAction[] {
       group: 'open',
       run: (c) => {
         requestEdit(c.entry.path);
-        navigate(viewUrl(c.entry.path));
+        // A move refused over unsaved changes must not open the editor on some later visit.
+        if (!navigate(viewUrl(c.entry.path))) dropEditRequest();
       },
     });
   out.push(

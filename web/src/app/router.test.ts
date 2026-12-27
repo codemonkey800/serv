@@ -270,12 +270,12 @@ describe('navigation guard', () => {
   it('blocks navigate while the guard says no, and lets it through once removed', () => {
     const guard = vi.fn(() => false);
     setNavGuard(guard);
-    navigate('/b/');
+    expect(navigate('/b/')).toBe(false);
     expect(guard).toHaveBeenCalledTimes(1);
     expect(path()).toBe('/a/');
     expect(location.pathname).toBe('/a/');
     setNavGuard(null);
-    navigate('/b/');
+    expect(navigate('/b/')).toBe(true);
     flush();
     expect(path()).toBe('/b/');
   });

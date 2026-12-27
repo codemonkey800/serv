@@ -1,8 +1,13 @@
 import { fireEvent, render, screen } from '@solidjs/testing-library';
+import { flush } from 'solid-js';
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
+import { info } from '../../api/info';
 import type { Entry, Op } from '../../api/types';
 import { setPrefixForTest } from '../../app/prefix';
+import { navigate, viewUrl } from '../../app/router';
 import { theme } from '../../app/theme';
+import { entryActions, entryContext } from '../../browser/entry';
+import { registerBrowserActions } from '../../browser/entry-actions';
 import { entry, go, INFO, listing, resetAll, settle, stubServer as stubListing } from '../../browser/testutil';
 import { ViewerFrame } from '../../viewer';
 import { dropEditRequest, requestEdit } from './mode';
@@ -756,6 +761,7 @@ describe('an edit asked for before the viewer opens', () => {
     entry(T, 'c.txt', 'text', { size: 5 }),
     entry(T, 'd.txt', 'text', { size: 5 }),
     entry(T, 'z.txt', 'text', { size: 5, isSymlink: true }),
+    entry(T, 'm.md', 'markdown', { size: 5 }),
   ];
 
   function serve(can: Op[] = ['read', 'edit']) {
@@ -794,6 +800,35 @@ describe('an edit asked for before the viewer opens', () => {
     await viewing(again.container);
     await settle();
     expect(editor('c.txt')).toBeNull();
+  });
+
+  it('is forgotten when unsaved changes refuse the step', async () => {
+    serve();
+    requestEdit('/e/c.txt');
+    const r = await show('c.txt');
+    await opened('c.txt');
+    fireEvent.input(editor('c.txt')!, { target: { value: 'changed' } });
+    await settle();
+    await info();
+    const off = registerBrowserActions();
+    flush();
+    const target = entries().find((e) => e.name === 'm.md')!;
+    const ctx = entryContext({ dir: T, can: ['read', 'edit'] }, target, 'search');
+    entryActions(ctx)
+      .find((a) => a.id === 'edit')!
+      .run(ctx);
+    off();
+    await settle();
+    expect(editor('c.txt')).not.toBeNull();
+    fireEvent.click(document.querySelector('[data-action="done"]')!);
+    await settle();
+    fireEvent.click(document.querySelector('[data-action="discard"]')!);
+    await settle();
+    // Opened later, only to be read.
+    navigate(viewUrl('/e/m.md'));
+    await vi.waitFor(() => expect(r.container.querySelector('[data-viewer="markdown"]')).not.toBeNull(), { timeout: 5000 });
+    await settle();
+    expect(editor('m.md')).toBeNull();
   });
 
   it('is dropped by the viewer of another file', async () => {
