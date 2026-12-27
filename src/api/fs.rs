@@ -2,8 +2,8 @@
 //!
 //! Each route checks its own operation ([`Op`]) for the caller before anything else, then the
 //! header, origin and host guards that every write route shares. See [`guard`]. The checks
-//! against the folder rules need the path, so they run in [`crate::write`]. Move lives in its
-//! own child module, [`mv`].
+//! against the folder rules need the path, so they run in [`crate::write`]. Move and copy live in
+//! their own child modules, [`mv`] and [`copy`].
 //!
 //! [`edit`] saves a text file (`PUT /__serv/api/fs/edit`): the upload code under the `edit`
 //! operation, for one UTF-8 body of at most [`write::EDIT_MAX_BYTES`].
@@ -14,6 +14,7 @@
 //! [`Door::RawPut`]: no `X-Serv-Write` header, a caller signed in by password always, and a
 //! `Sec-Fetch-Site` check. See [`guard`] and [`raw_put_on`].
 
+pub mod copy;
 pub mod mv;
 pub mod resume;
 
@@ -627,6 +628,19 @@ pub(crate) fn guard_move(
 ) -> Result<(), Response> {
     guard_with_ops(s, asker, Op::Rename, door, headers, uri, |ops| {
         ops.contains(Op::Rename) || (ops.contains(Op::Delete) && ops.contains(Op::Upload))
+    })
+}
+
+/// The copy guard accepts upload or mkdir anywhere. The copy checks each folder.
+pub(crate) fn guard_copy(
+    s: &AppState,
+    asker: &Asker,
+    door: Door,
+    headers: &HeaderMap,
+    uri: &Uri,
+) -> Result<(), Response> {
+    guard_with_ops(s, asker, Op::Upload, door, headers, uri, |ops| {
+        ops.contains(Op::Upload) || ops.contains(Op::Mkdir)
     })
 }
 

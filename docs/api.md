@@ -186,14 +186,14 @@ when `can` holds any write operation. A folder outside the served folder, reache
 | `host_not_allowed` | 403   | the request's host isn't allowed by `--allowed-hosts`, or the [proxy header](#proxy-header) came under a hostname that isn't listed there |
 | `forbidden`       | 403    | a cross-origin [download form](#download-form), the path is outside what serv may serve, the operation isn't allowed (`--allow-*`), the operation isn't allowed in that folder, the folder is pinned, or a rule refuses a caller who can't sign in or is signed in (`read is not allowed at <path>`) |
 | `not_found`       | 404    | nothing there after the applicable path permission checks |
-| `conflict`        | 409, 412 | the target exists, or a folder isn't empty (409); a folder swapped for a symlink or replaced by something that isn't a folder while a write was running on Unix (`the folder changed during the request`, 409); recursive folder deletion on Windows and other non-Unix platforms, including WebDAV `DELETE` on a folder and `COPY` over a folder (`recursive folder deletion is unavailable on this platform`, 409); an edit's target is a symlink, over 1 MiB, not UTF-8 or has a precompressed copy (409); a resumable upload's `Upload-Offset` isn't what the server holds (409, with the real offset in an `Upload-Offset` header); an upload's or an edit's `If-Match`, `If-None-Match` or `If-Unmodified-Since` doesn't hold (412 with `read` in the target folder, otherwise 409) |
+| `conflict`        | 409, 412 | the target exists, or a folder isn't empty (409); a folder swapped for a symlink or replaced by something that isn't a folder while a write was running on Unix (`the folder changed during the request`, 409); recursive folder deletion on Windows and other non-Unix platforms, including WebDAV `DELETE` on a folder and `COPY` over a folder (`recursive folder deletion is unavailable on this platform`, 409); an edit's target is a symlink, over 1 MiB, not UTF-8 or has a precompressed copy (409); a resumable upload's `Upload-Offset` isn't what the server holds (409, with the real offset in an `Upload-Offset` header); an upload's or an edit's `If-Match`, `If-None-Match` or `If-Unmodified-Since` doesn't hold (412 with `read` in the target folder, otherwise 409); the name a copy would take is taken, or every numbered name is (409) |
 | `timeout`         | 408    | a request body, of an upload or a [download form](#download-form), stalled longer than the body idle timeout |
-| `too_large`       | 413    | the upload exceeds `--max-upload`, an edit's text is over 1 MiB (or `--max-upload`), a [download form](#download-form) is over 4 MiB, or a subtitle file is over 32 MiB |
+| `too_large`       | 413    | the upload exceeds `--max-upload`, an edit's text is over 1 MiB (or `--max-upload`), a [download form](#download-form) is over 4 MiB, a subtitle file is over 32 MiB, or a [copy](#write-routes) is of a file over `--max-upload` or a folder with more than 64 GiB of files |
 | `unsupported`     | 415    | an archive that is unreadable, encrypted, uses an unsupported compression method, or exceeds the ZIP browsing limits; a [download form](#download-form) that isn't `application/x-www-form-urlencoded`; a WebDAV `MKCOL` with a body |
 | `write_disabled`  | 403    | a write route with no write operation on, or a failed write guard |
 | `locked`          | 423    | a WebDAV write meets a lock whose token the request doesn't carry, or another user holds it |
 | `too_many_locks`  | 507    | `LOCK` when 4096 locks are live |
-| `too_many_entries` | 507   | a listing, a Depth-1 `PROPFIND` or a folder download of a folder with more than 100,000 entries |
+| `too_many_entries` | 507   | a listing, a Depth-1 `PROPFIND` or a folder download of a folder with more than 100,000 entries; a copy of a folder with more than 1,000,000 entries |
 | `internal`        | 500    | unexpected server error                         |
 | `bad_gateway`     | 502    | proxy upstream unreachable                      |
 | `not_implemented` | 501    | the route isn't built yet; no v1 route returns it |
@@ -223,6 +223,7 @@ PUT  /__serv/api/fs/edit?path=<dir>&name=<name>&onConflict=fail|overwrite   UTF-
 POST /__serv/api/fs/mkdir   {path, name}         -> Entry
 POST /__serv/api/fs/rename  {path, newName}      -> Entry
 POST /__serv/api/fs/move    {path, dest}         -> Entry
+POST /__serv/api/fs/copy    {path, dest, newName?, onConflict?} -> {entry, copied, failed, stopped}
 POST /__serv/api/fs/delete  {path, recursive, trash} -> {ok: true}
 GET  /__serv/livereload      text/event-stream (event: reload | css, data: root-relative path, no leading /)
 GET  /__serv/livereload.js
@@ -476,7 +477,8 @@ The `/__serv/api/fs/*` routes check these guards in order. Each failure is 403
 1. A write operation must be on somewhere: `--write`, an `--allow-*` flag with or without a folder, or an `[[access]]` rule that grants a write operation.
 2. The caller must hold the route's operation (`upload`, `edit`, `mkdir`, `rename` or `delete`)
    in some folder. For `move`, the guard accepts `rename` in any rule, or both `delete` and
-   `upload`, which can come from different rules. A refusal is 403 `forbidden`, or 401
+   `upload`, which can come from different rules. For `copy`, it accepts `upload` or `mkdir` in
+   any rule. A refusal is 403 `forbidden`, or 401
    `unauthorized` for an anonymous caller when a user is defined. This check runs before the
    body is read. The checks on the actual paths are under [Folder limits](#folder-limits).
 3. The header `X-Serv-Write: 1` must be present.
@@ -637,6 +639,79 @@ At startup, `--write` or any `--allow-*` flag, with or without a folder, on a no
     under a hidden folder, gives 404, as for the other writes.
   - `move` checks [move permissions](#folder-limits) at the source and in `dest`, both as asked and
     at their real locations. `can` has no separate `move` field.
+- **copy**: `path`, a file or a folder, is copied into the folder `dest`. `path` and `dest` are
+  percent-encoded root-relative paths, as for `move`, and `dest` works with or without a trailing
+  `/`. `newName` is the copy's name, one plain name that isn't percent-encoded; without it the
+  copy keeps the source's name. `onConflict` is `fail` (the default) or `rename`, and anything
+  else, `overwrite` included, is 400. The copy runs the same code as WebDAV
+  [`COPY`](#move-and-copy), so every file is uploaded and every folder made as by `mkdir`.
+  - **Never replaces anything**, and never needs or uses `delete`. A name already taken in
+    `dest` (a file, folder, symlink or broken link), the source's own included, gives 409
+    `conflict` with `the name is taken in the destination`, with or without `read` in `dest`.
+  - **Numbering.** With `onConflict: "rename"` a taken name gets the first free number from 1 to
+    9999. A file is numbered as an upload is (`photo (1).jpg`, `a.tar (1).gz`, `.env (1)`), a
+    folder at the end (`photos (1)`, `v1.2 (1)`). So `dest` set to the source's own folder makes a
+    duplicate. When every number is taken it is 409 `conflict` (`too many copies of that name`,
+    or for a file without `read` in `dest`, `the target can't be written`). A numbered name over
+    255 bytes is 400.
+  - **What is copied.** The tree as a listing shows it to the caller, dotfiles included unless
+    `--no-dotfiles` is set. Unlike WebDAV, macOS probe names (`.DS_Store`, `._x`) are copied too.
+    Names that `--hide` or `--no-dotfiles` hide, unfinished uploads, the trash folder, folders the
+    caller can't read and links a listing leaves out (broken, or leading out of the root without
+    `--follow-external-symlinks`) are skipped silently, and are not in `failed`.
+  - **Symlinks** are never followed or made. A source that is a symlink is 403
+    (`symlinks can't be copied`), and a link inside the tree is a failed entry. A broken link is
+    404 as the source, as for a read. A source that
+    resolves outside the root, and a `dest` that leads out of it through a link, are 403, even
+    with `--follow-external-symlinks`.
+  - **Into itself.** A `dest` that is the source folder or inside it, by the names as asked or
+    after symlinks, is 400 `bad_request` (`can't copy a folder into itself`). The root as source
+    is 400 (`the root can't be copied`), and a `dest` that is a file is 400.
+  - **Limits.** A folder with more than 1,000,000 entries (files, folders and links) is 507
+    `too_many_entries`, and one with more than 64 GiB of files is 413 `too_large`, both with
+    nothing copied. `--max-upload` and `--upload-mode` apply to every copied file: a `path` that
+    is a file over `--max-upload` is 413, and such a file inside a folder is a failed entry.
+  - **Answer.** `200` when everything copied. `207` when the top entry was made but something
+    below it failed or the copy stopped early. Any error status means nothing was copied. Both
+    success statuses have the same body:
+
+    ```json
+    {
+      "entry": { "name": "photos (1)", "path": "/backup/photos (1)/", "isDir": true },
+      "copied": { "files": 2, "folders": 1 },
+      "failed": [
+        { "path": "/photos/latest", "isDir": false, "status": 403, "message": "symlinks are not copied" }
+      ],
+      "stopped": false
+    }
+    ```
+
+    `entry` is the new [`Entry`](#entry) in full (shortened here), under its final name and with
+    its path in `dest` as requested. A folder's `mtime` is the one it has once filled.
+    `copied` counts what was made, the top entry included. In `failed`, `path` is decoded and
+    root-relative with no trailing `/`. It is the source's path for a link, a folder that can't be
+    read, a change or the size limit, and otherwise the path the copy would have had (a file serv
+    can't open included). `status` and `message` say why:
+
+    | `message` | `status` |
+    | --------- | -------- |
+    | `symlinks are not copied` | 403 |
+    | `the folder can't be read`: the folder itself may have been made, empty | 403 |
+    | `<op> is not allowed in <folder>`: a [folder rule](#folder-limits) refused a folder or file | 403 |
+    | `not allowed`, for example a file serv can't open | 403 |
+    | `the source changed while it was being copied` | 403 or 409 |
+    | `the name already exists`: something appeared in the new folder during the copy | 409 |
+    | `the file is larger than --max-upload` | 413 |
+    | `the copy reached its size limit`: the tree grew after it was counted | 507 |
+    | `the copy failed` | the status of the error, such as 500 |
+
+    `stopped` is true when the copy ended early, at 1,000 failed entries or because the tree grew
+    past a limit, so there can be entries that are neither copied nor in `failed`.
+  - One request does one copy. A client that goes away stops it between entries, and what was
+    copied stays.
+  - Errors: 400, 401 or 403 (the guards, the [folder rules](#folder-limits), a reserved or
+    hidden `newName`), 404 (a `path` or `dest` that is missing or hidden), 409, 413, 507 and 500,
+    as above.
 - **delete**: permanent, unless `--trash` is on. `recursive` defaults to false. With `recursive: false`, an empty folder
   can be deleted and a non-empty folder gives 409 (`the folder isn't empty; pass recursive`).
   On Unix, a recursive delete refuses a folder that contains hidden names. It removes entries
@@ -931,6 +1006,7 @@ What each route needs:
 | `mkdir` | `mkdir` in the folder `path` | |
 | `rename` | `rename` in the folder that holds the entry | The pinned check below |
 | `move` | `rename` at both ends when they share a rule. Across rules, `read` and `delete` at the source and `upload` at `dest`, plus `mkdir` at `dest` for a folder | Both ends are checked as asked and at their real locations. Crossing a rule boundary in either case requires the cross-rule permissions at both locations. The pinned check below still applies |
+| `copy` | `read` at the source; `upload` in `dest` for a file, `mkdir` for a folder | The source is checked as asked and at its real location, and so is `dest`. Below a folder, each new folder needs `mkdir` in its parent and each file `upload` in its folder, else it is a failed entry. `delete` is never needed |
 | `delete` | `delete` in the folder that holds the entry | The pinned check below |
 
 A refusal is 403 `forbidden` with the message `{op} is not allowed in {folder}` (401 `unauthorized` instead, for an anonymous caller when a user is defined), for example

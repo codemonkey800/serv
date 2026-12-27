@@ -42,7 +42,7 @@ use crate::access::Op;
 use crate::api::authz::{self, Asker};
 use crate::api::error as json_error;
 use crate::api::fs as api_fs;
-use crate::api::list::Entry;
+use crate::api::list::{Entry, epoch_ms};
 use crate::names::Excluded;
 use crate::safe_path::{self, ResolveOpts};
 use crate::state::AppState;
@@ -158,7 +158,7 @@ fn forbidden(message: &str) -> Response {
 
 /// Tells the engine to stop between entries when the handler's future is dropped (the client
 /// went away) or has finished.
-struct StopOnDrop(Arc<AtomicBool>);
+pub(crate) struct StopOnDrop(pub(crate) Arc<AtomicBool>);
 
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
@@ -274,8 +274,8 @@ pub struct Outcome {
     /// The destination, root-relative.
     pub dest_rel: String,
     pub is_dir: bool,
-    /// The top entry as placed, under its final name. A folder's is as it was made, before it
-    /// was filled.
+    /// The top entry as placed, under its final name. A folder's `mtime` is read again once
+    /// it is filled.
     pub entry: Option<Entry>,
     /// The files and folders made, the top entry included.
     pub copied_files: u64,
@@ -431,7 +431,17 @@ fn copy_with(job: &Job, on_remove: impl FnOnce()) -> WriteResult<Outcome> {
     let ctx = &job.ctx;
     let src = &job.src;
     let create = if src.is_dir { Op::Mkdir } else { Op::Upload };
-    let parent = preflight(ctx, create, &job.dest_parent, &job.dest_name)?;
+    let parent = preflight(ctx, create, &job.dest_parent, &job.dest_name).or_else(|e| {
+        // As on the other `fs/*` routes, a destination that is missing under a link into a
+        // folder without the operation is a refusal, not a 404. WebDAV keeps its own answer.
+        if matches!(job.on_taken, OnTaken::Conflict | OnTaken::Number)
+            && matches!(e, WriteError::Path(safe_path::PathError::NotFound))
+        {
+            let asked = safe_path::asked(&job.dest_parent, &ctx.names)?;
+            ctx.folder(&job.dest_parent, create, &asked)?;
+        }
+        Err(e)
+    })?;
     let target = parent.fs.join(&job.dest_name);
     safe_path::check_cache_target(&ctx.root, &ctx.names, &target)?;
     // Whatever links the names went through, the destination may not sit inside the source. A
@@ -559,6 +569,14 @@ fn copy_with(job: &Job, on_remove: impl FnOnce()) -> WriteResult<Outcome> {
         out.failures = tally.failures;
         out.copied_files += tally.files;
         out.copied_dirs += tally.dirs;
+    }
+    // Filling the folder changed its time. One that is gone by now keeps the time it was made.
+    if let Some(entry) = out.entry.as_mut()
+        && let Ok(meta) = fs::symlink_metadata(parent.fs.join(&entry.name))
+        && meta.is_dir()
+        && let Ok(modified) = meta.modified()
+    {
+        entry.mtime = epoch_ms(modified);
     }
     Ok(out)
 }
@@ -1163,6 +1181,42 @@ mod tests {
 
     fn read(root: &Path, rel: &str) -> String {
         fs::read_to_string(root.join(rel)).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_destination_under_a_closed_link_is_a_refusal_unless_replacing() {
+        use crate::access::{Grants, Rule};
+
+        let tmp = tempfile::tempdir().unwrap();
+        put(tmp.path(), "src/a.txt", "a");
+        fs::create_dir(tmp.path().join("closed")).unwrap();
+        std::os::unix::fs::symlink("closed", tmp.path().join("link")).unwrap();
+        let mut ctx = ctx_for(tmp.path());
+        let rule = |folder: &str, ops| Rule {
+            folder: PathBuf::from(folder),
+            grants: Grants::anyone(ops),
+        };
+        ctx.access = Arc::new(Access::from_rules(vec![
+            rule("", Ops::ALL),
+            rule("closed", Ops::READ),
+        ]));
+        for (on_taken, refused) in [
+            (OnTaken::Conflict, true),
+            (OnTaken::Number, true),
+            (OnTaken::Refuse, false),
+        ] {
+            let mut job = job(ctx.clone(), Limits::default());
+            job.on_taken = on_taken;
+            job.dest_parent = "/link/missing".into();
+            let e = copy(&job).unwrap_err();
+            let as_expected = if refused {
+                matches!(&e, WriteError::Denied { op: Op::Mkdir, folder } if folder == "/link/missing/")
+            } else {
+                matches!(e, WriteError::Path(safe_path::PathError::NotFound))
+            };
+            assert!(as_expected, "{on_taken:?}: {e:?}");
+        }
     }
 
     #[test]

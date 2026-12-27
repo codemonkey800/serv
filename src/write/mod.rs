@@ -298,7 +298,7 @@ impl Ctx {
     }
 
     /// Resolves an existing folder that a new entry goes into.
-    fn folder(&self, path: &str, op: Op, asked: &Path) -> WriteResult<Resolved> {
+    pub(crate) fn folder(&self, path: &str, op: Op, asked: &Path) -> WriteResult<Resolved> {
         let dir = self.resolve(path, op, asked)?;
         if !dir.is_dir() {
             return Err(WriteError::BadRequest("path must be a folder"));
