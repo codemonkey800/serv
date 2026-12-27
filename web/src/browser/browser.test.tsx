@@ -1314,6 +1314,19 @@ describe('the ⋯ button', () => {
     });
   }
 
+  for (const v of ['list', 'grid'] as const) {
+    // A screen reader reads an option's content in order, so the button can't come before the name.
+    // jsdom leaves the button out of the name it computes, so the order is what is checked.
+    it(`comes after the name of an entry of the ${v} view`, async () => {
+      setView(v);
+      const { container } = await mount(D, { lists: { [D]: basic() } });
+      for (const p of EVERY) {
+        const order = link(container, p).compareDocumentPosition(more(container, p));
+        expect(order & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      }
+    });
+  }
+
   it('closes its own menu when pressed again, and keeps the focus', async () => {
     const { container } = await mount(D, { lists: { [D]: basic() } });
     tap(more(container, PIC));

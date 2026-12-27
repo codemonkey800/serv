@@ -124,7 +124,7 @@ function Tile(p: {
       onDragStart={h.onDragStart}
     >
       <Thumb entry={p.entry} height={p.thumbH} />
-      {/* these two after the thumbnail, so they paint over it */}
+      {/* after the thumbnail, so it paints over it */}
       <button
         type="button"
         class={p.selected ? 'chk on' : 'chk'}
@@ -136,13 +136,6 @@ function Tile(p: {
           <Icon name="check" />
         </Show>
       </button>
-      <MoreButton
-        entry={p.entry}
-        open={(anchor) => {
-          p.props.contextSelect(p.index);
-          p.props.menu(p.index, anchor);
-        }}
-      />
       <div class="tn">
         <a href={p.entry.isDir ? browseUrl(p.entry.path) : viewUrl(p.entry.path)} tabindex="-1">
           <b>{p.entry.name}</b>
@@ -159,6 +152,14 @@ function Tile(p: {
           </Show>
         </small>
       </div>
+      {/* last, so a screen reader reads the name first; it is placed over the thumbnail by CSS */}
+      <MoreButton
+        entry={p.entry}
+        open={(anchor) => {
+          p.props.contextSelect(p.index);
+          p.props.menu(p.index, anchor);
+        }}
+      />
     </div>
   );
 }
