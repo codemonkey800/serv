@@ -105,6 +105,9 @@ export function tooLargeMessage(max: number | null | undefined): string {
   return max != null ? `Too large. The upload limit is ${formatSize(max)}.` : 'Too large for this server.';
 }
 
+/** The server's message for a taken name. */
+const FILE_EXISTS = 'the file already exists';
+
 function serverMessage(body: string, status: number): string {
   try {
     const j = JSON.parse(body) as { message?: unknown };
@@ -438,6 +441,11 @@ export class UploadQueue {
       // asking again can't help.
       item.status = 'failed';
       item.error = serverMessage(body, 409);
+      // The server answers an Overwrite it won't allow as if none had been asked for. Say why.
+      if (item.onConflict === 'overwrite' && item.error === FILE_EXISTS) {
+        const folder = item.dir + item.name.slice(0, item.name.lastIndexOf('/') + 1);
+        item.error = `${FILE_EXISTS}, and replacing it isn't allowed in ${folder}`;
+      }
       this.opts.onError?.(item);
     } else if (this.policy) {
       this.apply(item, this.policy);

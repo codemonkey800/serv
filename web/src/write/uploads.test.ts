@@ -351,6 +351,19 @@ describe('UploadQueue conflicts', () => {
       expect(onError).toHaveBeenCalledWith(q.items[0]);
     });
   }
+
+  it('names the folder when the server refuses to replace the file', async () => {
+    const { send, calls } = manualSender();
+    const q = new UploadQueue({ send });
+    q.add(pick('trip/a.txt'), '/d/', true);
+    calls[0].reply(409, { error: 'conflict', message: 'the file already exists' });
+    await tick();
+    q.resolve(q.items[0].id, 'overwrite');
+    calls[1].reply(409, { error: 'conflict', message: 'the file already exists' });
+    await tick();
+    expect(q.items[0].status).toBe('failed');
+    expect(q.items[0].error).toBe("the file already exists, and replacing it isn't allowed in /d/trip/");
+  });
 });
 
 describe('UploadQueue with a chosen conflict policy', () => {
