@@ -1,7 +1,7 @@
 // What is selected in the browsed folder. Two ideas: the cursor is the one entry the keyboard is on,
 // and the picked set holds the entries chosen by a multi-select input. The selection is the picked
-// set when it isn't empty, else the cursor entry, unless a toggle took that entry out: then nothing
-// is selected and the cursor only marks the place.
+// set when it isn't empty, else the cursor entry, unless a toggle took that entry out or a
+// multi-selection was cleared: then nothing is selected and the cursor only marks the place.
 import { createSignal } from 'solid-js';
 
 const norm = (d: string) => (d.endsWith('/') ? d : d + '/');
@@ -34,7 +34,7 @@ export const cursor = () => state().cursor;
 export const picked = () => state().picked;
 /** Path a range starts from, or null. Reactive. */
 export const anchor = () => state().anchor;
-/** True when a toggle left nothing selected. Reactive. */
+/** True when a toggle or a clear left nothing selected. Reactive. */
 export const cursorOff = () => state().cursorOff;
 /** The cursor, under the name the write layer's tests read it by. */
 export const selection = cursor;
@@ -103,9 +103,12 @@ export function setPicked(paths: readonly string[]) {
   setState((s) => ({ ...s, picked: new Set(paths), cursorOff: false }));
 }
 
-/** Empties the picked set. The cursor stays. */
+/**
+ * Clears a multi-selection, leaving nothing selected. The cursor stays where it is. With nothing
+ * picked it does nothing, so a plain single selection stays.
+ */
 export function clearPicked() {
-  setState((s) => (s.picked.size ? { ...s, picked: NONE } : s));
+  setState((s) => (s.picked.size ? { ...s, picked: NONE, cursorOff: true } : s));
 }
 
 /** Drops picked paths that are not in `order`. */

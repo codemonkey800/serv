@@ -168,12 +168,23 @@ describe('the picked set', () => {
     expect(now()).toEqual({ cursor: B, anchor: B, picked: ORDER });
   });
 
-  it('setPicked replaces it, clearPicked empties it, and the cursor stays', () => {
+  it('setPicked replaces it, clearPicked leaves nothing selected, and the cursor stays', () => {
     select(D, B);
     setPicked([C, E]);
     expect(now()).toEqual({ cursor: B, anchor: B, picked: [C, E] });
     clearPicked();
     expect(now()).toEqual({ cursor: B, anchor: B, picked: [] });
+    expect(cursorOff()).toBe(true);
+    // Selecting again, the cursor entry too, starts from nothing.
+    toggle(C, B);
+    expect(now().picked).toEqual([C]);
+  });
+
+  it('clearPicked leaves a plain single selection alone', () => {
+    select(D, B);
+    clearPicked();
+    expect(now()).toEqual({ cursor: B, anchor: B, picked: [] });
+    expect(cursorOff()).toBe(false);
   });
 
   it('prune drops what is not in the order, and keeps the set when nothing is gone', () => {

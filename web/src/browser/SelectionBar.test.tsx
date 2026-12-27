@@ -139,8 +139,9 @@ describe('the selection bar', () => {
     expect(releases.get(c.path)).toHaveBeenCalledOnce();
   });
 
-  it('clears the selection and brings the filter row back', async () => {
+  it('clears the selection, cursor entry included, and brings the filter row back', async () => {
     const { container } = await mount();
+    press('j');
     selectAll();
     tap(inBar().getByRole('button', { name: 'Clear selection' }));
     expect(bar()).toBeNull();

@@ -617,16 +617,42 @@ describe('multi-selection from the keyboard', () => {
     expect(allSelected(container)).toEqual([F2, F10]);
   });
 
-  it('Esc clears the selection and keeps the cursor', async () => {
+  it('Esc clears the selection, leaving nothing selected and the cursor in place', async () => {
     const { container } = await mount(D, { lists: { [D]: basic() } });
     press('j');
     press('j');
     selectEverything();
     expect(allSelected(container)).toEqual(EVERY);
     press('Escape');
-    expect(allSelected(container)).toEqual([F2]);
+    expect(allSelected(container)).toEqual([]);
+    expect(browserHandle()!.selection()).toEqual([]);
     expect(cursorRow(container)).toBe(F2);
     press('Escape');
+    expect(allSelected(container)).toEqual([]);
+    // The keyboard carries on from where it was.
+    press('j');
+    expect(allSelected(container)).toEqual([F10]);
+  });
+
+  it('Esc leaves a single plain selection alone', async () => {
+    const { container } = await mount(D, { lists: { [D]: basic() } });
+    press('j');
+    press('j');
+    press('Escape');
+    expect(allSelected(container)).toEqual([F2]);
+  });
+
+  it('Enter, and coming back from the viewer, work after a clear', async () => {
+    const { container } = await mount(D, { lists: { [D]: basic() } });
+    press('j');
+    press('j');
+    selectEverything();
+    press('Escape');
+    press('Enter');
+    expect(location.pathname + location.search).toBe(`${F2}?view`);
+    flush();
+    go(D);
+    await settle();
     expect(allSelected(container)).toEqual([F2]);
   });
 
@@ -982,7 +1008,8 @@ describe('multi-selection with a pointer', () => {
     expect(allSelected(container)).toEqual(EVERY);
     click(all);
     expect(all).toHaveAttribute('aria-checked', 'false');
-    expect(allSelected(container)).toEqual([PIC]);
+    expect(allSelected(container)).toEqual([]);
+    expect(cursorRow(container)).toBe(PIC);
     chip(/^Documents/);
     click(all);
     expect(paths()).toEqual([F2, F10]);
