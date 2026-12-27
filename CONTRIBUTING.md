@@ -54,7 +54,7 @@ pnpm --dir web dev
 SERV_URL=http://127.0.0.1:9000 pnpm --dir web dev
 ```
 
-The proxy rewrites `Host` but keeps the browser's `Origin`, so write routes refuse requests from the dev server. Test write mode against serv's own port.
+The proxy rewrites `Host` but keeps the browser's `Origin`, so write routes refuse requests from the dev server, as does the `POST` that downloads a selection too long for a URL. Test write mode and long selections against serv's own port.
 
 ### Working on the landing page
 

@@ -1,6 +1,6 @@
 # Write mode
 
-`--write` turns the browser into a simple file manager. You can drag and drop files or pick them to upload, create folders, rename, move, and delete. To move something, drag a row onto a folder, or use "Move to…" in its menu (`Shift+M`). Uploads show live progress, speed and time left, and you can cancel them.
+`--write` turns the browser into a simple file manager. You can drag and drop files or pick them to upload, create folders, rename, move, and delete. To move something, drag a row onto a folder, or use "Move to…" in its menu (`Shift+M`). You can also delete or move [several at once](#several-at-once). Uploads show live progress, speed and time left, and you can cancel them.
 
 ```sh
 serv -a 127.0.0.1 --write ~/inbox
@@ -11,7 +11,7 @@ serv -a 127.0.0.1 --write ~/inbox
 On a network address, write mode needs a login. See [Safety checks](#safety-checks).
 
 > [!WARNING]
-> Delete is permanent, with no undo, unless [`--trash`](#trash) is on. The browser asks before every delete.
+> Delete is permanent, with no undo, unless [`--trash`](#trash) is on. The browser asks before every delete, once for [a whole selection](#several-at-once).
 
 On Unix, recursive delete, including WebDAV `DELETE` on a folder, refuses the whole folder with `409 Conflict` if it contains entries hidden by `--no-dotfiles` or `--hide`, upload temporary files, or names that cannot be addressed as UTF-8. It also refuses trees with more than 1,000,000 entries or entries more than 256 levels below the folder. The inspection leaves the tree intact on refusal and checks symlinks by their own names without following their targets. A concurrent change during removal can stop the delete partway with `409 Conflict`. Entries already removed stay deleted, and hidden entries and upload temporary files are never removed by recursive delete. The removal walk holds each folder open, so swapping a folder for a symlink mid-delete can’t redirect it. Before each folder is removed, serv checks that its name in the parent still holds the folder it just emptied. If another folder or a link was put there meanwhile, the delete stops with `409 Conflict` and leaves it alone. Unix can't remove a folder through a descriptor, so a gap of a few instructions is left between that check and the removal. In it, a local process could put a different, empty folder at the same name in the same parent, and that folder would be removed. A folder with entries or a link there is refused instead. Requests to serv can't do this to each other.
 
@@ -21,6 +21,7 @@ On Windows and other non-Unix platforms, serv can't hold the folders open for sa
 
 - [Choosing what's allowed](#choosing-whats-allowed)
 - [Limiting a switch to one folder](#limiting-a-switch-to-one-folder)
+- [Several at once](#several-at-once)
 - [Uploads from a phone](#uploads-from-a-phone)
 - [New paste](#new-paste)
 - [Editing in the browser](#editing-in-the-browser)
@@ -73,6 +74,21 @@ serv -a 127.0.0.1 --allow-upload --allow-delete=trash ~/share   # upload anywher
 - **`--write` has no folder form.**
 
 The rules for empty values, boolean words and two flags on one folder are in [`access-control.md`](access-control.md#new-and-changed-flags).
+
+## Several at once
+
+[Select two or more entries](file-browser.md#selecting), then use the selection bar, the right-click menu or the keys. Each action shows only where you're allowed to take it.
+
+- **Delete** (`Delete` or `mod+Backspace`) asks once, naming the count and the items, with their total size. It says whether they go to the [trash](#trash) or are deleted for good.
+- **Move to…** (`Shift+M`) opens the same folder picker as for one entry. Selected folders can't be chosen as the destination, so nothing can be moved into itself. The picker says how many names are already taken there. Those entries aren't moved, and the report lists them.
+- **Drag** any selected entry onto a folder to move the whole selection. The drag image shows the count, and a selected folder won't take the drop. Dragging an entry that isn't selected moves only that one.
+- **Rename** is for one entry at a time.
+
+The buttons at the end of a list row act on that row alone.
+
+The browser sends one request per entry, a few at a time, and refreshes the folder once at the end. With `--trash`, each deleted entry is its own item in the trash. A batch that takes more than a moment shows its progress, such as `Deleting 7 of 30…`, with a **Stop** button. Stop starts no more requests and lets the running ones finish.
+
+A failure doesn't stop the rest. A name taken in the destination or a [pinned folder](#limiting-a-switch-to-one-folder) fails on its own, and the browser then reports `Moved 10 of 12` or `Deleted 10 of 12`, with each failed entry and why, and how many were not run after a stop. Those entries stay selected, so you can try them again.
 
 ## Uploads from a phone
 

@@ -9,14 +9,23 @@
 | `j` / `↓`, `k` / `↑`   | Next or previous row; in grid view, next or previous grid row |
 | `←` / `→`              | Previous or next tile, in grid view |
 | `g`, `Shift+G`         | First or last entry |
-| `Enter`, `o`           | Open the selected entry |
+| `Shift+↑` / `Shift+↓`  | Extend the selection by a row; in grid view, by a grid row |
+| `Shift+←` / `Shift+→`  | Extend the selection by a tile, in grid view |
+| `mod`+click            | Add an entry to the selection, or remove it |
+| `Shift`+click          | Select the range from the last clicked entry |
+| `Space`                | Add the entry under the cursor to the selection, or remove it |
+| `mod+A`                | Select every entry shown, after the kind filter |
+| `Esc`                  | Clear the selection. An entry selected by a plain click or move stays |
+| `Enter`, `o`           | Open the entry under the cursor |
 | `Backspace`, `h`       | Go to the parent folder |
 | `Shift+N`              | New folder, in write mode |
 | `Shift+P`              | New paste, in write mode |
 | `Shift+F`              | New file, in write mode |
-| `F2`                   | Rename the selected entry, in write mode |
-| `Shift+M`              | Move the selected entry to another folder, in write mode |
-| `Delete`, `mod+Backspace` | Delete the selected entry, in write mode |
+| `F2`                   | Rename the selected entry, when only one is selected, in write mode |
+| `Shift+M`              | Move the selection to another folder, in write mode |
+| `Delete`, `mod+Backspace` | Delete the selection, in write mode |
+
+The cursor is the entry the keyboard is on. Moving it without `Shift` selects that entry alone. See [Selecting](file-browser.md#selecting) for checkboxes and touch.
 
 ## Search
 

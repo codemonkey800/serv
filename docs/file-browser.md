@@ -1,6 +1,6 @@
 # File browser
 
-Folders open in a browser with list and grid views. This page covers the listing, the README panel, the flags that shape the browser, plain listings for clients without JavaScript, `--hide`, and search.
+Folders open in a browser with list and grid views. This page covers the listing, selecting several entries, the README panel, the flags that shape the browser, plain listings for clients without JavaScript, `--hide`, and search.
 
 ![serv's file browser in list view with the dark theme, with the folder's README below the listing](images/browser-list-dark.png)
 
@@ -12,6 +12,47 @@ Folders open in a browser with list and grid views. This page covers the listing
 - **Folder downloads.** Download any folder as a zip, a tar or a gzipped tar. The same menu copies a ready-to-run `curl` or `wget` command for the folder, written for POSIX shells (sh, bash, zsh and fish), with a `USER` placeholder when logins are on, so the password is asked for and never lands in your shell history. See [The `wget` command](#the-wget-command).
 - **Big folders.** Rows are virtualized, so folders with tens of thousands of entries scroll smoothly. A folder with more than 100,000 entries isn't listed: the browser shows the server's error instead (`the folder has more than 100000 entries`). It can't be downloaded as a zip or tar either, and a folder download stops partway if a folder inside it is that big. Its files are still served by URL.
 - **Symlinks.** A symlink shows a link icon, and the list and grid also show where it points, as a path relative to the served folder. Paths outside the served folder are never shown.
+
+## Selecting
+
+A click selects one entry. To act on several at once, select them in either view:
+
+| Input | Does |
+| --- | --- |
+| `mod`+click | Adds an entry to the selection, or removes it |
+| `Shift`+click | Selects the range from the last clicked entry |
+| Checkbox on a row or tile | The same as `mod`+click. It shows on hover, and on every entry once you've picked one |
+| Checkbox in the list header | Selects every entry shown, or clears them when all are selected |
+| Long press, on touch | Picks the entry. From then on a tap adds or removes entries instead of opening them |
+| `Space`, `mod+A`, `Shift`+arrows, `Esc` | See [Keyboard shortcuts](keyboard-shortcuts.md#browser) |
+
+`mod` is Ctrl, or Cmd on a Mac. Because `mod`+click and `Shift`+click select, they don't open a name in a new tab or window. Middle-click does.
+
+The selection belongs to one folder and is cleared when you leave it. An entry that the kind filter or the hidden-files toggle hides, or that a refresh no longer lists, drops out of it. A plain click, or moving with the keyboard, goes back to one entry.
+
+### The selection bar
+
+With two or more entries selected, a bar takes the place of the kind filter. It shows the count and total size, such as `12 selected · 3.4 GB`, a button for each action you're allowed, and a button that clears the selection.
+
+The size adds up the files and asks serv for each folder's size. A `≥` in front means the total is at least that: a folder's size is still loading, couldn't be read or was cut short. With more than 50 folders selected, none is measured, and the `≥` total counts the files only.
+
+- **Download** gets the selection as one zip, tar or gzipped tar. The archive has the folder's name and layout, and holds the selected entries only. It leaves out what a [folder download](api.md#notes-per-route) would.
+- **Copy command** copies a `curl` or `wget` command for the selection.
+- **Move to…** and **Delete** are [write mode](write-mode.md#several-at-once)'s.
+
+Download and Copy command need no write flag, only permission to read the folder.
+
+The copied `curl` command sends the names in a form, so any number of them fits:
+
+```sh
+curl -fL -o 'photos.zip' -d 'path=/photos/&name=a.jpg&name=2025' 'http://127.0.0.1:8080/__serv/download'
+```
+
+The `wget` one is the folder's [`wget` command](#the-wget-command) with one URL for each selected entry, and it has the same limits. Behind a reverse proxy, pass the original `Host` header on: without it, serv refuses the **Download** of a selection too long for a URL, which the browser sends as a form.
+
+### Right-click
+
+In [write mode](write-mode.md), right-clicking one of several selected entries opens a menu of the same actions for all of them. Right-clicking any other entry selects it alone and opens its own menu. A long press does the same on touch. These menus appear only in folders where you can rename or delete. Elsewhere, right-click is the browser's own menu.
 
 ## README panel
 
