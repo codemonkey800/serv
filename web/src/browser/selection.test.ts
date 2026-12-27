@@ -180,6 +180,15 @@ describe('the picked set', () => {
     expect(now().picked).toEqual([C]);
   });
 
+  it('a range after clearPicked starts from the cursor, not the old anchor', () => {
+    select(D, A);
+    selectRange(ORDER, C);
+    clearPicked();
+    expect(now()).toEqual({ cursor: C, anchor: C, picked: [] });
+    selectRange(ORDER, E);
+    expect(now()).toEqual({ cursor: E, anchor: C, picked: ORDER.slice(ORDER.indexOf(C), ORDER.indexOf(E) + 1) });
+  });
+
   it('clearPicked leaves a plain single selection alone', () => {
     select(D, B);
     clearPicked();

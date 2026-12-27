@@ -538,6 +538,19 @@ describe('multi-selection from the keyboard', () => {
     expect(allSelected(container)).toEqual([SUB, F2]);
   });
 
+  it('Shift+arrows after Esc range from the cursor', async () => {
+    const { container } = await mount(D, { lists: { [D]: basic() } });
+    press('j');
+    press('j');
+    shift('ArrowDown');
+    shift('ArrowDown');
+    press('Escape');
+    expect(allSelected(container)).toEqual([]);
+    expect(cursorRow(container)).toBe(PIC);
+    shift('ArrowUp');
+    expect(allSelected(container)).toEqual([F10, PIC]);
+  });
+
   it('Shift+arrows with no cursor start at the first entry', async () => {
     const { container } = await mount(D, { lists: { [D]: basic() } });
     shift('ArrowDown');

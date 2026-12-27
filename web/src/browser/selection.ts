@@ -104,11 +104,11 @@ export function setPicked(paths: readonly string[]) {
 }
 
 /**
- * Clears a multi-selection, leaving nothing selected. The cursor stays where it is. With nothing
- * picked it does nothing, so a plain single selection stays.
+ * Clears a multi-selection, leaving nothing selected. The cursor stays where it is, and the next
+ * range starts from it. With nothing picked it does nothing, so a plain single selection stays.
  */
 export function clearPicked() {
-  setState((s) => (s.picked.size ? { ...s, picked: NONE, cursorOff: true } : s));
+  setState((s) => (s.picked.size ? { ...s, picked: NONE, anchor: s.cursor, cursorOff: true } : s));
 }
 
 /** Drops picked paths that are not in `order`. */
