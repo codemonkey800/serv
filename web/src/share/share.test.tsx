@@ -6,7 +6,7 @@ import { syncRoute } from '../app/router';
 import { setShowHidden } from '../browser/order';
 import { toastItems } from '../lib/toast';
 import { downloadCommand } from './command';
-import { copyText, downloadHref, isLoopback, qrPath, shareableUrl, ShareMenu } from './index';
+import { copyDownloadCommand, copyText, downloadHref, isLoopback, qrPath, shareableUrl, ShareMenu } from './index';
 
 const baseInfo = {
   version: '1',
@@ -126,6 +126,42 @@ describe('qrPath', () => {
     expect((size - 17) % 4).toBe(0);
     // The top-left finder pattern starts with a dark module at 0,0.
     expect(d.startsWith('M0 0h1v1h-1z')).toBe(true);
+  });
+});
+
+describe('copyDownloadCommand', () => {
+  const stubClipboard = () => {
+    const writeText = vi.fn(async (_t: string) => {});
+    vi.stubGlobal('isSecureContext', true);
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+    return writeText;
+  };
+  const messages = () => toastItems().map((t) => t.message);
+
+  it('writes before it returns when the info is loaded, keeping the user gesture', async () => {
+    await loadInfo([]);
+    const writeText = stubClipboard();
+    const done = copyDownloadCommand((i) => `get ${i?.rootName}`);
+    expect(writeText).toHaveBeenCalledWith('get r');
+    await done;
+    expect(messages()).toContain('Command copied');
+  });
+
+  it('loads the info first when it has none', async () => {
+    const writeText = stubClipboard();
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(baseInfo), { status: 200 })));
+    await copyDownloadCommand((i) => `get ${i?.rootName}`);
+    expect(writeText).toHaveBeenCalledWith('get r');
+  });
+
+  it('copies nothing and says so when the info cannot be loaded', async () => {
+    const writeText = stubClipboard();
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('', { status: 500 })));
+    const build = vi.fn(() => 'get');
+    await copyDownloadCommand(build);
+    expect(build).not.toHaveBeenCalled();
+    expect(writeText).not.toHaveBeenCalled();
+    expect(messages()).toContain('Could not copy the command');
   });
 });
 

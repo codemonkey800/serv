@@ -99,20 +99,44 @@ export function downloadHref(p: string, isFile: boolean, format?: ArchiveFormat)
   return isFile ? rawUrl(p) + '?download' : downloadUrl(p, format);
 }
 
+// ---- download choices, shared with the selection's actions ----
+
+/** The archive formats a download menu offers. */
+export const ARCHIVE_CHOICES: { id: ArchiveFormat; label: string; hint: string }[] = [
+  { id: 'zip', label: 'Zip', hint: '.zip' },
+  { id: 'tar', label: 'Tar', hint: '.tar' },
+  { id: 'tar.gz', label: 'Gzipped tar', hint: '.tar.gz' },
+];
+
+/** The download commands a menu offers to copy. */
+export const COMMAND_CHOICES: { id: CommandKind; label: string; hint: string }[] = [
+  { id: 'curl-zip', label: 'curl', hint: '.zip' },
+  { id: 'curl-tar', label: 'curl', hint: '.tar' },
+  { id: 'curl-tar.gz', label: 'curl', hint: '.tar.gz' },
+  { id: 'wget', label: 'wget', hint: 'recursive' },
+];
+
+/** Copies the command `build` makes from the server's info, and says whether it worked. */
+export async function copyDownloadCommand(build: (info: Info | undefined) => string): Promise<void> {
+  const loaded = currentInfo();
+  let cmd: string;
+  if (loaded) {
+    // No await before the clipboard write, so it keeps the user gesture (Safari).
+    cmd = build(loaded);
+  } else {
+    // Without info the command would miss the login prompt and the root's name.
+    try {
+      cmd = build(await info());
+    } catch {
+      toast('Could not copy the command', { kind: 'error' });
+      return;
+    }
+  }
+  if (await copyText(cmd)) toast('Command copied');
+  else toast('Could not copy the command', { kind: 'error' });
+}
+
 // ---- component ----
-
-const FORMATS: { label: string; ext: string; format?: ArchiveFormat }[] = [
-  { label: 'Zip', ext: '.zip' },
-  { label: 'Tar', ext: '.tar', format: 'tar' },
-  { label: 'Gzipped tar', ext: '.tar.gz', format: 'tar.gz' },
-];
-
-const COMMANDS: { kind: CommandKind; label: string; hint: string }[] = [
-  { kind: 'curl-zip', label: 'curl', hint: '.zip' },
-  { kind: 'curl-tar', label: 'curl', hint: '.tar' },
-  { kind: 'curl-tar.gz', label: 'curl', hint: '.tar.gz' },
-  { kind: 'wget', label: 'wget', hint: 'recursive' },
-];
 
 /** The header's folder download: a button opening a menu of archive formats. */
 function FolderDownload() {
@@ -124,32 +148,17 @@ function FolderDownload() {
     setOpen(false);
     if (refocus) trigger?.focus();
   };
-  const copyCommand = async (kind: CommandKind) => {
-    const build = (i: Info | undefined) =>
+  const copyCommand = (kind: CommandKind) => {
+    close(true);
+    return copyDownloadCommand((i) =>
       downloadCommand(kind, {
         origin: location.origin,
         path: path(),
         rootName: i?.rootName,
         auth: i?.auth ?? false,
         hidden: showHidden(),
-      });
-    const loaded = currentInfo();
-    close(true);
-    let cmd: string;
-    if (loaded) {
-      // No await before the clipboard write, so it keeps the user gesture (Safari).
-      cmd = build(loaded);
-    } else {
-      // Without info the command would miss the login prompt and the root's name.
-      try {
-        cmd = build(await info());
-      } catch {
-        toast('Could not copy the command', { kind: 'error' });
-        return;
-      }
-    }
-    if (await copyText(cmd)) toast('Command copied');
-    else toast('Could not copy the command', { kind: 'error' });
+      }),
+    );
   };
   useDismiss(open, () => root, close);
 
@@ -170,30 +179,30 @@ function FolderDownload() {
       <Show when={open()}>
         <div class="menu" role="menu" aria-label="Download folder">
           <div class="mhead">Download as</div>
-          <For each={FORMATS}>
+          <For each={ARCHIVE_CHOICES}>
             {(f) => (
               <a
                 class="mi"
                 role="menuitem"
-                href={downloadHref(path(), false, f.format)}
+                href={downloadHref(path(), false, f.id)}
                 download=""
                 onClick={() => close(true)}
               >
                 {f.label}
-                <small>{f.ext}</small>
+                <small>{f.hint}</small>
               </a>
             )}
           </For>
           <div class="msep" />
           <div role="group" aria-label="Copy command">
             <div class="mhead">Copy command</div>
-            <For each={COMMANDS}>
+            <For each={COMMAND_CHOICES}>
               {(c) => (
                 <button
                   class="mi"
                   role="menuitem"
-                  data-copy={c.kind}
-                  onClick={() => copyCommand(c.kind)}
+                  data-copy={c.id}
+                  onClick={() => copyCommand(c.id)}
                 >
                   {c.label}
                   <small>{c.hint}</small>
