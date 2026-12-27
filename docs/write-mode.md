@@ -1,6 +1,6 @@
 # Write mode
 
-`--write` turns the browser into a simple file manager. You can drag and drop files or pick them to upload, create folders, rename, move, and delete. To move something, drag a row onto a folder, or use "Move to…" in its menu (`Shift+M`). You can also delete or move [several at once](#several-at-once). Uploads show live progress, speed and time left, and you can cancel them.
+`--write` turns the browser into a simple file manager. You can drag and drop files or pick them to upload, create folders, rename, move, copy, and delete. **Rename**, **Move to…**, **Copy to…**, **Duplicate** and **Delete** are in each entry's [menu](file-browser.md#the-menu), on right-click and on its `⋯` button. To move something, you can also drag a row onto a folder. **Upload here…** in a folder's menu picks files and uploads them into that folder without opening it. You can also delete or move [several at once](#several-at-once). Uploads show live progress, speed and time left, and you can cancel them.
 
 ```sh
 serv -a 127.0.0.1 --write ~/inbox
@@ -22,6 +22,7 @@ On Windows and other non-Unix platforms, serv can't hold the folders open for sa
 - [Choosing what's allowed](#choosing-whats-allowed)
 - [Limiting a switch to one folder](#limiting-a-switch-to-one-folder)
 - [Several at once](#several-at-once)
+- [Copy and duplicate](#copy-and-duplicate)
 - [Uploads from a phone](#uploads-from-a-phone)
 - [New paste](#new-paste)
 - [Editing in the browser](#editing-in-the-browser)
@@ -53,6 +54,9 @@ The browser hides the actions that aren't allowed, and the server refuses them w
 | Rename or move within one rule | `--allow-rename` at both ends |
 | Move across rules | `read` and `delete` at the source, `upload` at the destination, and `mkdir` there for a folder. |
 | Edit a text file, or make a new one | `--allow-edit` |
+| Copy a file to another folder | `read` at the source, `--allow-upload` at the destination |
+| Copy a folder to another folder | `read` at the source, `--allow-mkdir` at the destination, and `--allow-upload` for the files in it |
+| Duplicate | The same as a copy, with the entry's own folder as the destination |
 
 The move request guard accepts `rename` in any rule, or both `delete` and `upload`, which can come from different rules.
 
@@ -73,6 +77,8 @@ serv -a 127.0.0.1 --allow-upload --allow-delete=trash ~/share   # upload anywher
 - **Symlinks.** A switch with a folder never lets a write through a symlink that leads out of the folder. Rename and delete of a symlink itself are judged by the folder that holds it.
 - **`--write` has no folder form.**
 
+The browser's menus go by the folder you're in. So **Upload here…** can be offered on a subfolder with its own [rule](auth.md#permissions), and then refused with 403: the upload's row shows the message, such as `upload is not allowed in /reports/`, and a notice names the file. It also works the other way: under `--allow-upload=inbox`, the menu of `inbox` in `/` has no **Upload here…**, so open the folder to upload there. **Copy to…** is offered in any folder you can read. Its picker turns **Copy here** off in a folder that doesn't allow the copy, and if serv refuses a copy anyway, the picker stays open with the message.
+
 The rules for empty values, boolean words and two flags on one folder are in [`access-control.md`](access-control.md#new-and-changed-flags).
 
 ## Several at once
@@ -82,13 +88,27 @@ The rules for empty values, boolean words and two flags on one folder are in [`a
 - **Delete** (`Delete` or `mod+Backspace`) asks once, naming the count and the items, with their total size. It says whether they go to the [trash](#trash) or are deleted for good.
 - **Move to…** (`Shift+M`) opens the same folder picker as for one entry. Selected folders can't be chosen as the destination, so nothing can be moved into itself. The picker says how many names are already taken there. Those entries aren't moved, and the report lists them.
 - **Drag** any selected entry onto a folder to move the whole selection. The drag image shows the count, and a selected folder won't take the drop. Dragging an entry that isn't selected moves only that one. Dragging takes a mouse or a trackpad: on touch, holding an entry [selects it](file-browser.md#selecting), so use **Move to…**.
-- **Rename** is for one entry at a time.
+- **Rename**, **Copy to…** and **Duplicate** are for one entry at a time.
 
-The buttons at the end of a list row act on that row alone.
+The `⋯` button and right-click on one of several selected entries show the actions for all of them. On any other entry, they select it alone and show its own menu.
 
 The browser sends one request per entry, a few at a time, and refreshes the folder once at the end. With `--trash`, each deleted entry is its own item in the trash. A batch that takes more than a moment shows its progress, such as `Deleting 7 of 30…`, with a **Stop** button. Stop starts no more requests and lets the running ones finish.
 
 A failure doesn't stop the rest. A name taken in the destination or a [pinned folder](#limiting-a-switch-to-one-folder) fails on its own, and the browser then reports `Moved 10 of 12` or `Deleted 10 of 12`, with each failed entry and why, and how many were not run after a stop. Those entries stay selected, so you can try them again.
+
+## Copy and duplicate
+
+**Copy to…** opens the folder picker of **Move to…**, with **Copy here** at the end. **Duplicate** makes a copy next to the original under a numbered name. Both are in the menu of a file or folder, not of a symlink or of several selected entries.
+
+- **Nothing is replaced.** **Copy here** is off when the name is taken in the destination, and in the entry's own folder, where **Duplicate** is the way. A folder can't be copied into itself.
+- **Numbered names.** A duplicated file is numbered as an upload is, such as `photo (1).jpg`. A folder gets the number at the end, such as `photos (1)`.
+- **What is skipped.** Names hidden by `--hide` or `--no-dotfiles`, unfinished uploads, the trash, folders you can't read, broken links and links out of the served folder are left out without a word. Other dotfiles are copied, whether or not the browser shows them.
+- **What fails.** Symlinks are never copied, so any other link inside a folder is reported as failed. A failure doesn't stop the rest: the browser then lists each entry that wasn't copied and why, and says when the copy stopped early.
+- **Limits.** A folder can hold at most 1,000,000 entries and 64 GiB of files, or nothing is copied. `--max-upload` applies to each file, and `--upload-mode` sets its mode. A copy stops after 1,000 failures.
+- **One request.** serv does the whole copy in one request. While **Copy to…** runs, only **Stop** ends its dialog. A **Duplicate** that takes more than a moment shows its progress, with a **Stop** button too. What was copied before a stop stays.
+- **Behind a reverse proxy.** The proxy's read timeout can cut a long copy short and leave part of it, so raise it if you copy large folders.
+
+Scripts can copy with `POST /__serv/api/fs/copy` ([`api.md`](api.md#write-routes)).
 
 ## Uploads from a phone
 
@@ -240,6 +260,7 @@ Check that nothing is at the old path first, because `mv` puts a folder inside a
 ## Safety checks
 
 - **Root only.** Every write path is checked, so nothing lands outside the served folder. Writes never follow symlinks. On Unix, serv then opens the checked folder from the root without following a link and changes entries only through that open folder. If the folder is swapped for a symlink, or replaced by something that isn't a folder, between the check and the write, the request gets `409 Conflict` (`the folder changed during the request`) and nothing lands anywhere else. A folder that was moved away before the write reached it gives `404`. On Unix targets with neither `O_PATH` nor `O_SEARCH` (OpenBSD, DragonFly), the folders are opened for reading, so a write also needs read permission on every folder above the served root; serv has no path-based fallback for them. On Windows and other non-Unix platforms the checks are by name.
+- **Copies.** A copy through the API goes through the same header, `Origin`, host and sign-in checks as other API writes, and never follows a symlink in the folder it copies.
 - **Atomic uploads.** Uploads stream to a temp file and move into place only when complete. A resumable upload's temp file is hidden and kept until it is finished or expires.
 - **Cross-site protection.** Write requests to the API need an `X-Serv-Write: 1` header, which a form or link on another site can't send. A `PUT` on a file's own path needs a password instead, never serves a visitor who isn't signed in (even with `--anonymous`) or a name from a [proxy's header](auth.md#sign-in-through-a-reverse-proxy), which the proxy adds unasked as a browser does a cookie, and is refused with 403 when the browser's `Origin` or `Sec-Fetch-Site` says it came from another site. serv never approves a CORS preflight for it, even with `--cors`. When the browser sends `Origin`, it must match the host, on both. The `PUT` is off without a login that has a password, and with `-P`.
 - **DNS rebinding protection.** For a request that isn't signed in with a password, which includes one named by `--auth-header`, writes only work through an IP address, `localhost` or `*.localhost`. With [`--allowed-hosts`](configuration.md#allowed-hosts), the listed hostnames work too, because serv then refuses every other host name first. A wildcard entry such as `*.example.com` trusts every subdomain of `example.com` for these writes, so list exact names unless you control every subdomain and its DNS. A name from a proxy's header is held to this on [every request](auth.md#the-hostname), reads included.

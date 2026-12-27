@@ -1,6 +1,6 @@
 # File browser
 
-Folders open in a browser with list and grid views. This page covers the listing, selecting several entries, the README panel, the flags that shape the browser, plain listings for clients without JavaScript, `--hide`, and search.
+Folders open in a browser with list and grid views. This page covers the listing, selecting several entries, the menu on files and folders, the README panel, the flags that shape the browser, plain listings for clients without JavaScript, `--hide`, and search.
 
 ![serv's file browser in list view with the dark theme, with the folder's README below the listing](images/browser-list-dark.png)
 
@@ -23,10 +23,10 @@ A click selects one entry. To act on several at once, select them in either view
 | `Shift`+click | Selects the range from the last clicked entry |
 | Checkbox on a row or tile | The same as `mod`+click. It shows on hover, and on every entry once you've picked one |
 | Checkbox in the list header | Selects every entry shown, or clears them when all are selected |
-| Long press, on touch | Picks the entry. From then on a tap adds or removes entries instead of opening them. A held finger never drags |
+| Long press, on touch | Picks the entry and opens its [menu](#the-menu). From then on a tap adds or removes entries instead of opening them. A held finger never drags |
 | `Space`, `mod+A`, `Shift`+arrows, `Esc` | See [Keyboard shortcuts](keyboard-shortcuts.md#browser) |
 
-`mod` is Ctrl, or Cmd on a Mac. Because `mod`+click and `Shift`+click select, they don't open a name in a new tab or window. Middle-click does.
+`mod` is Ctrl, or Cmd on a Mac. Because `mod`+click and `Shift`+click select, they don't open a name in a new tab or window. Middle-click does, and so does **Open in new tab** in the [menu](#the-menu).
 
 The selection belongs to one folder and is cleared when you leave it. An entry that the kind filter or the hidden-files toggle hides, or that a refresh no longer lists, drops out of it. A plain click, or moving with the keyboard, goes back to one entry.
 
@@ -58,7 +58,51 @@ Behind a reverse proxy, pass the original `Host` header on: without it, serv ref
 
 ### Right-click
 
-In [write mode](write-mode.md), right-clicking one of several selected entries opens a menu of the same actions for all of them. Right-clicking any other entry selects it alone and opens its own menu. A long press does the same on touch. These menus appear only in folders where you can rename or delete. Elsewhere, right-click is the browser's own menu.
+Right-clicking one of several selected entries opens a menu of the selection bar's actions for all of them. Right-clicking any other entry selects it alone and opens [its own menu](#the-menu). The `⋯` button, `Shift+F10`, the Menu key and a long press on touch follow the same rule.
+
+## The menu
+
+Every file and folder has one menu with what you can do with it, in read-only shares too.
+
+| Input | Opens |
+| --- | --- |
+| Right-click on a row or tile | The entry's menu |
+| `⋯` button on a row or tile | The same menu. It shows on hover, on focus and on a selected entry, and always on a touch screen |
+| `Shift+F10`, or the Menu key | The menu of the selected entry, next to its row or tile |
+| Long press, on touch | The entry's menu |
+| Right-click or long press on a [search](#search) result | The result's menu |
+| Right-click on the empty part of the listing | The [folder menu](#the-folder-menu) |
+
+These actions need only permission to read:
+
+| Action | On | Does |
+| --- | --- | --- |
+| **Open** | Files and folders | Opens the file in its viewer, or the folder |
+| **Open in new tab** | Files and folders | The same, in a new tab |
+| **Open raw file** | Files | Opens the file's own URL in a new tab |
+| **Download** | Files | Saves the file |
+| **Download as…** | Folders | Downloads the folder as a zip, a tar or a gzipped tar |
+| **Copy download command** | Files and folders | Copies a command. For a file it is one `curl` line that saves the file under its name. For a folder you pick a [`curl` or `wget` command](#the-wget-command). With logins on, it has a `USER` placeholder |
+| **Copy link** | Files and folders | Copies the full URL: the viewer's page for a file, the listing for a folder |
+| **Copy path** | Files and folders | Copies the path below the served folder, such as `/photos/a b.jpg`, not URL-encoded. A folder's path ends in `/` |
+| **Share…** | Files and folders | Shows the link and its QR code |
+| **Checksum** | Files | Shows the file's SHA-256, to copy |
+| **Details** | Files and folders | Shows the name, path, type, size and time of the last change. Adds a folder's total size and file count, a symlink's target, and the dimensions of an image or video and a video's duration (videos need `ffmpeg`) |
+
+[Write mode](write-mode.md) adds **Edit**, **Upload here…**, **Rename**, **Move to…**, **Copy to…**, **Duplicate** and **Delete**.
+
+A menu lists only what applies to the entry and what you're allowed to do. On a touch screen, or in a window 640 px wide or less, it is a sheet from the bottom edge. To move around it with the keyboard, see [Menus](keyboard-shortcuts.md#menus).
+
+`Shift`+right-click opens the browser's own menu instead, with items such as "Save link as". A rename field and the README panel always have the browser's menu.
+
+### The folder menu
+
+A right-click on the empty part of the listing, or `Shift+F10` with nothing selected, acts on the folder you're in:
+
+- **New folder**, **New file**, **New paste** and **Upload**, in [write mode](write-mode.md), where you're allowed.
+- **Download as…**, **Copy download command**, **Copy link** and **Details** for the folder.
+- **Refresh** reads the folder again.
+- **Select all** picks every entry shown.
 
 ## README panel
 
@@ -128,6 +172,10 @@ serv --hide '*.key,node_modules' ~/project
 ## Search
 
 Press `/` or `Cmd+K` anywhere to open fuzzy search. Search the current folder or everything under the root. `Enter` opens the result, and `Cmd+Enter` shows it in its folder. The index is built on the server the first time you search, and it rebuilds in the background once it goes stale. The other keys are in [Keyboard shortcuts](keyboard-shortcuts.md#search).
+
+A result has the same [menu](#the-menu): right-click it, long press it on touch, or press `Shift+F10` or the Menu key for the highlighted one. It adds **Show in folder**, the same as `mod+Enter`. Picking an action closes search.
+
+The actions that change things appear only for a result in the folder you're browsing, and **Upload here…** is not offered on a result. With a file open in the viewer, **Rename**, **Move to…**, **Copy to…**, **Duplicate** and **Delete** close it and go to the folder first. For a result anywhere else, use **Show in folder**.
 
 ![Search palette filtering "mand" by size and date, with a chip for each filter and the size and age of each result](images/search.png)
 

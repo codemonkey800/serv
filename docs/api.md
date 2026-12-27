@@ -644,7 +644,8 @@ At startup, `--write` or any `--allow-*` flag, with or without a folder, on a no
   `/`. `newName` is the copy's name, one plain name that isn't percent-encoded; without it the
   copy keeps the source's name. `onConflict` is `fail` (the default) or `rename`, and anything
   else, `overwrite` included, is 400. The copy runs the same code as WebDAV
-  [`COPY`](#move-and-copy), so every file is uploaded and every folder made as by `mkdir`.
+  [`COPY`](#move-and-copy), so every file is uploaded and every folder made as by `mkdir`. For
+  what this looks like in the browser, see [Copy and duplicate](write-mode.md#copy-and-duplicate).
   - **Never replaces anything**, and never needs or uses `delete`. A name already taken in
     `dest` (a file, folder, symlink or broken link), the source's own included, gives 409
     `conflict` with `the name is taken in the destination`, with or without `read` in `dest`.

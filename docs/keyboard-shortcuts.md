@@ -18,6 +18,7 @@
 | `Esc`                  | Clear the selection. An entry selected by a plain click or move stays |
 | `Enter`, `o`           | Open the entry under the cursor |
 | `Backspace`, `h`       | Go to the parent folder |
+| `Shift+F10`, Menu key  | Open the [menu](file-browser.md#the-menu) of the selected entry or entries, or of the folder when nothing is selected |
 | `Shift+N`              | New folder, in write mode |
 | `Shift+P`              | New paste, in write mode |
 | `Shift+F`              | New file, in write mode |
@@ -27,6 +28,20 @@
 
 The cursor is the entry the keyboard is on. Moving it without `Shift` selects that entry alone. See [Selecting](file-browser.md#selecting) for checkboxes and touch.
 
+## Menus
+
+While a menu is open, it takes every key.
+
+| Key                    | Action |
+| ---------------------- | ------ |
+| `↑` / `↓`              | Previous or next item, wrapping at the ends |
+| `Home` / `End`         | First or last item |
+| A letter               | The next item that starts with it |
+| `→` / `←`              | Open or close a submenu |
+| `Enter`, `Space`       | Pick the item |
+| `Esc`                  | Close the submenu, then the menu |
+| `Tab`                  | Close the menu |
+
 ## Search
 
 | Key                    | Action |
@@ -35,6 +50,7 @@ The cursor is the entry the keyboard is on. Moving it without `Shift` selects th
 | `↓` / `Ctrl+N`, `↑` / `Ctrl+P` | Next or previous result |
 | `Enter`                | Open the result |
 | `mod+Enter`            | Show the result in its folder |
+| `Shift+F10`, Menu key  | Open the menu of the highlighted result |
 | `Esc`                  | Close search |
 
 The search box also takes size and date filters, such as `size:>100mb` and `newer:7d`: see [Search](file-browser.md#search).

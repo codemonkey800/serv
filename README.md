@@ -42,7 +42,7 @@ Point serv at a folder, or a single file, and you get a file browser, viewers fo
 
 ### Browse
 
-List and grid views with thumbnails, sorting, the folder's README underneath, and folder downloads as zip, tar or tar.gz. [Select several entries](docs/file-browser.md#selecting) to download them as one archive, or, in write mode, to move or delete them together. curl, lynx and `wget -r` get plain listings. [More on the file browser](docs/file-browser.md).
+List and grid views with thumbnails, sorting, the folder's README underneath, and folder downloads as zip, tar or tar.gz. [Select several entries](docs/file-browser.md#selecting) to download them as one archive, or, in write mode, to move or delete them together. Every file and folder has a [menu](docs/file-browser.md#the-menu), on right-click and on its `⋯` button. curl, lynx and `wget -r` get plain listings. [More on the file browser](docs/file-browser.md).
 
 ```sh
 serv --title 'Family photos' --sort date ~/Pictures
@@ -75,7 +75,7 @@ Press `/` to fuzzy-search the folder you're in, or everything under the root. Ad
 
 ### Manage and edit
 
-`--write` turns the browser into a file manager: upload, make folders, rename, move, delete, and edit text files in place. [More on write mode](docs/write-mode.md).
+`--write` turns the browser into a file manager: upload, make folders, rename, move, copy, duplicate, delete, and edit text files in place. [More on write mode](docs/write-mode.md).
 
 ```sh
 serv --auth me:pw --write ~/notes
