@@ -106,12 +106,6 @@
 .upmenu .mi{height:var(--hit)}
 .upmenu .i{width:16px;height:16px;color:var(--c-text-2)}
 
-/* row context menu */
-.wmenu{position:fixed;right:auto;z-index:45;max-height:calc(100vh - 16px);overflow:auto}
-.wmenu .i{width:16px;height:16px;color:var(--c-text-2)}
-.wmenu .mhead{display:flex;align-items:center;gap:10px}
-.wmenu .mi.sub{padding-left:36px}
-
 @container (max-width:640px){
   .queue{left:var(--s-3);right:var(--s-3);bottom:var(--s-3);width:auto}
   .drop{inset:var(--s-2)}

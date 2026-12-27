@@ -8,6 +8,7 @@ import { browseUrl, viewUrl } from '../app/router';
 import { formatRelativeTime, formatSize } from '../lib/format';
 import { Icon, KindIcon } from '../lib/icons';
 import { createVirtualizer } from '../lib/virtual';
+import { MoreButton } from './EntryMenu';
 import { rowSlot } from './hooks';
 import { LinkTarget } from './LinkTarget';
 import {
@@ -123,7 +124,7 @@ function Tile(p: {
       onDragStart={h.onDragStart}
     >
       <Thumb entry={p.entry} height={p.thumbH} />
-      {/* after the thumbnail, so it paints over it */}
+      {/* these two after the thumbnail, so they paint over it */}
       <button
         type="button"
         class={p.selected ? 'chk on' : 'chk'}
@@ -135,6 +136,13 @@ function Tile(p: {
           <Icon name="check" />
         </Show>
       </button>
+      <MoreButton
+        entry={p.entry}
+        open={(anchor) => {
+          p.props.contextSelect(p.index);
+          p.props.menu(p.index, anchor);
+        }}
+      />
       <div class="tn">
         <a href={p.entry.isDir ? browseUrl(p.entry.path) : viewUrl(p.entry.path)} tabindex="-1">
           <b>{p.entry.name}</b>

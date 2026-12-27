@@ -6,7 +6,7 @@ import type { Entry, Listing, Op } from '../api/types';
 import { Browser } from '../browser';
 import { setView } from '../browser/order';
 import { browserHandle } from '../browser/hooks';
-import { selection, setPicked } from '../browser/selection';
+import { select, selection, setPicked } from '../browser/selection';
 import { sizes } from '../browser/sizes';
 import { entry, fakeLayout, go, INFO, listing, press, resetAll, settle, stubServer } from '../browser/testutil';
 import { ToastHost } from '../lib/toast';
@@ -163,24 +163,47 @@ async function mount(entries: Entry[] = files(), opts: ServerOptions = {}, send:
 }
 
 const names = (c: HTMLElement) => [...c.querySelectorAll('[role=option]')].map((r) => r.getAttribute('data-path'));
+/** The `⋯` button of an entry. */
+const more = (c: HTMLElement, p: string) => c.querySelector<HTMLButtonElement>(`[data-path="${p}"] .more`)!;
+const menuItems = () => screen.queryAllByRole('menuitem').map((b) => b.textContent);
+const openMenu = (c: HTMLElement, p: string) => {
+  fireEvent.click(more(c, p));
+  flush();
+};
+/** Picks an item of an entry's menu, opened from its `⋯`. */
+const choose = (c: HTMLElement, p: string, item: RegExp) => {
+  openMenu(c, p);
+  fireEvent.click(screen.getByRole('menuitem', { name: item }));
+  flush();
+};
+const closeMenu = () => {
+  fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+  flush();
+};
+const ALL_ITEMS = ['Open↵', 'RenameF2', 'Move to…Shift+M', 'DeleteDel'];
 const toasts = () => [...document.querySelectorAll('.toast')].map((t) => t.textContent);
 
 describe('write layer gating', () => {
   it('renders nothing when the server is not writable', async () => {
     const { container } = await mount(files(), { writable: false });
     expect(container.querySelector('[data-write]')).toBeNull();
-    expect(container.querySelector('.c-acts')).toBeNull();
-    expect(container.querySelector('.scroll.w')).toBeNull();
+    openMenu(container, '/d/b.txt');
+    expect(menuItems()).toEqual(['Open↵']);
+    closeMenu();
+    press('F2');
+    press('Delete');
+    expect(screen.queryByRole('alertdialog')).toBeNull();
     press('N', { shiftKey: true });
     expect(screen.queryByRole('dialog')).toBeNull();
   });
 
-  it('adds buttons and row actions when writable', async () => {
+  it('adds buttons and menu actions when writable', async () => {
     const { container } = await mount();
     expect(container.querySelector('[data-write]')).not.toBeNull();
     expect(screen.getByRole('button', { name: /New folder/ })).toBeInTheDocument();
-    expect(container.querySelectorAll('.c-acts')).toHaveLength(4);
-    expect(container.querySelector('.scroll.w')).not.toBeNull();
+    expect(container.querySelectorAll('.more')).toHaveLength(4);
+    openMenu(container, '/d/b.txt');
+    expect(menuItems()).toEqual(ALL_ITEMS);
   });
 });
 
@@ -312,12 +335,11 @@ describe('rename', () => {
     expect(toasts().some((t) => t?.includes('already exists'))).toBe(true);
   });
 
-  it('the row button starts the inline edit', async () => {
+  it("Rename in the ⋯ menu starts the inline edit", async () => {
     const { container } = await mount();
-    const row = container.querySelector('[data-path="/d/b.txt"]')!;
-    fireEvent.click(row.querySelector('[aria-label=Rename]')!);
-    flush();
-    expect(screen.getByLabelText('Rename b.txt')).toBeInTheDocument();
+    choose(container, '/d/b.txt', /Rename/);
+    await settle();
+    expect(document.activeElement).toBe(screen.getByLabelText('Rename b.txt'));
   });
 
   it('uses a dialog in the grid view', async () => {
@@ -414,9 +436,7 @@ describe('delete', () => {
     const { container } = await mount();
     press('G', { shiftKey: true });
     expect(selection()).toBe('/d/c.txt');
-    const row = container.querySelector('[data-path="/d/c.txt"]')!;
-    fireEvent.click(row.querySelector('[aria-label=Delete]')!);
-    flush();
+    choose(container, '/d/c.txt', /^Delete/);
     fireEvent.click(screen.getByRole('button', { name: /Delete permanently/ }));
     await settle();
     expect(selection()).toBe('/d/b.txt');
@@ -801,8 +821,6 @@ describe('per-operation gating', () => {
     const { container } = await mount(files(), { can: ['read', 'upload'] }, send);
     expect(button('Upload')).not.toBeNull();
     expect(button(/New folder/)).toBeNull();
-    expect(container.querySelector('.c-acts')).toBeNull();
-    expect(container.querySelector('.scroll.w')).toBeNull();
     expect(container.querySelector('[data-upload-input]')).not.toBeNull();
 
     press('N', { shiftKey: true });
@@ -817,7 +835,8 @@ describe('per-operation gating', () => {
     expect(screen.queryByRole('alertdialog')).toBeNull();
     fireEvent.contextMenu(row, { clientX: 5, clientY: 5 });
     flush();
-    expect(screen.queryByRole('menu')).toBeNull();
+    expect(menuItems()).toEqual(['Open↵']);
+    closeMenu();
 
     const root = container.querySelector('[data-browser]')!;
     dragOver(root);
@@ -854,15 +873,13 @@ describe('per-operation gating', () => {
     expect(button('Upload')).toBeNull();
     expect(button(/New folder/)).toBeNull();
     const row = container.querySelector('[data-path="/d/b.txt"]')!;
-    expect(row.querySelector('[aria-label=Rename]')).not.toBeNull();
-    expect(row.querySelector('[aria-label=Delete]')).toBeNull();
 
     fireEvent.contextMenu(row, { clientX: 5, clientY: 5 });
     flush();
-    expect(screen.getByRole('menuitem', { name: /Rename/ })).toBeInTheDocument();
-    expect(screen.queryByRole('menuitem', { name: /Delete/ })).toBeNull();
-    press('Escape');
+    expect(menuItems()).toEqual(['Open↵', 'RenameF2', 'Move to…Shift+M']);
+    closeMenu();
     press('Delete');
+    press('Backspace', { metaKey: true });
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(screen.queryByRole('alertdialog')).toBeNull();
     press('F2');
@@ -874,14 +891,12 @@ describe('per-operation gating', () => {
     expect(button('Upload')).toBeNull();
     expect(button(/New folder/)).toBeNull();
     const row = container.querySelector('[data-path="/d/b.txt"]')!;
-    expect(row.querySelector('[aria-label=Delete]')).not.toBeNull();
-    expect(row.querySelector('[aria-label=Rename]')).toBeNull();
 
     fireEvent.contextMenu(row, { clientX: 5, clientY: 5 });
     flush();
-    expect(screen.getByRole('menuitem', { name: /Delete/ })).toBeInTheDocument();
-    expect(screen.queryByRole('menuitem', { name: /Rename/ })).toBeNull();
-    press('Escape');
+    // Moving takes `read` and `delete` too.
+    expect(menuItems()).toEqual(['Open↵', 'Move to…Shift+M', 'DeleteDel']);
+    closeMenu();
     press('F2');
     expect(screen.queryByLabelText(/^Rename /)).toBeNull();
     press('Delete');
@@ -890,8 +905,8 @@ describe('per-operation gating', () => {
 
   it('read only inside a writable server shows no write controls', async () => {
     const { container } = await mount(files(), { can: ['read'] });
-    expect(container.querySelector('.c-acts')).toBeNull();
-    expect(container.querySelector('.scroll.w')).toBeNull();
+    openMenu(container, '/d/b.txt');
+    expect(menuItems()).toEqual(['Open↵']);
     expect(button('Upload')).toBeNull();
     expect(button(/New folder/)).toBeNull();
   });
@@ -1248,10 +1263,8 @@ describe('batch delete', () => {
   });
 });
 
-describe("a row's own buttons", () => {
+describe("a row's ⋯ menu", () => {
   const ALL = ['/d/a.txt', '/d/b.txt', '/d/c.txt'];
-  const button = (c: HTMLElement, p: string, label: string) =>
-    c.querySelector(`[data-path="${p}"] [aria-label=${label}]`)!;
   /** A whole press, as a pointer of this type sends it. */
   const tap = (el: Element, pointerType: 'mouse' | 'touch') => {
     fireEvent.pointerDown(el, { pointerType, pointerId: 1 });
@@ -1259,47 +1272,35 @@ describe("a row's own buttons", () => {
     click(el);
   };
 
-  it.each(['mouse', 'touch'] as const)('leave the selection alone when pressed with a %s', async (pointer) => {
+  it.each(['mouse', 'touch'] as const)('keeps a selection it is inside when pressed with a %s', async (pointer) => {
     const { container } = await mount();
     pick(...ALL);
-    for (const label of ['Delete', 'Move']) {
-      tap(button(container, '/d/c.txt', label), pointer);
-      await settle();
-      expect(selectedRows(container)).toEqual(ALL);
-      press('Escape');
-    }
-    tap(button(container, '/d/c.txt', 'Rename'), pointer);
+    tap(more(container, '/d/c.txt'), pointer);
+    expect(screen.getByRole('menu', { name: 'Actions for 3 items' })).toBeInTheDocument();
     expect(selectedRows(container)).toEqual(ALL);
   });
 
-  it('take no long press', async () => {
+  it('takes no long press', async () => {
     const { container } = await mount();
     pick('/d/a.txt', '/d/b.txt');
-    const del = button(container, '/d/c.txt', 'Delete');
+    const button = more(container, '/d/c.txt');
     vi.useFakeTimers();
-    fireEvent.pointerDown(del, { pointerType: 'touch', pointerId: 1, clientX: 5, clientY: 5 });
+    fireEvent.pointerDown(button, { pointerType: 'touch', pointerId: 1, clientX: 5, clientY: 5 });
     vi.advanceTimersByTime(600);
     flush();
     // Android's own event for a held finger.
-    fireEvent.contextMenu(del, { clientX: 5, clientY: 5 });
+    fireEvent.contextMenu(button, { clientX: 5, clientY: 5 });
     flush();
     vi.useRealTimers();
     expect(selectedRows(container)).toEqual(['/d/a.txt', '/d/b.txt']);
     expect(screen.queryByRole('menu')).toBeNull();
   });
 
-  it('still close an open menu', async () => {
-    const { container } = await mount();
-    rightClick(container, '/d/a.txt');
-    expect(screen.getByRole('menu')).toBeInTheDocument();
-    tap(button(container, '/d/c.txt', 'Rename'), 'mouse');
-    expect(screen.queryByRole('menu')).toBeNull();
-  });
-
+  // The entry can stop being the only one selected while its dialog or its name field is open.
   it('deleting one keeps the other picked entries selected', async () => {
     const { container, writes } = await mount();
+    choose(container, '/d/c.txt', /^Delete/);
     pick(...ALL);
-    click(button(container, '/d/c.txt', 'Delete'));
     click(screen.getByRole('button', { name: 'Delete permanently' }));
     await settle();
     expect(writes.map((w) => w.body.path)).toEqual(['/d/c.txt']);
@@ -1308,9 +1309,9 @@ describe("a row's own buttons", () => {
 
   it('deleting an unselected entry keeps the one selected', async () => {
     const { container } = await mount();
-    press('j');
-    press('j');
-    click(button(container, '/d/c.txt', 'Delete'));
+    choose(container, '/d/c.txt', /^Delete/);
+    select(D, '/d/a.txt');
+    flush();
     click(screen.getByRole('button', { name: 'Delete permanently' }));
     await settle();
     expect(selectedRows(container)).toEqual(['/d/a.txt']);
@@ -1321,8 +1322,8 @@ describe("a row's own buttons", () => {
     ['another entry keeps the picked ones', '/d/sub/', ALL],
   ])('renaming %s', async (_, path, left) => {
     const { container } = await mount();
+    choose(container, path, /Rename/);
     pick(...ALL);
-    click(button(container, path, 'Rename'));
     const input = container.querySelector('.ren input') as HTMLInputElement;
     input.value = path.endsWith('/') ? 'other' : 'z.txt';
     fireEvent.keyDown(input, { key: 'Enter' });
@@ -1386,30 +1387,42 @@ describe('what a delete makes stale', () => {
 
 describe('batch menu', () => {
   const items = () => screen.getAllByRole('menuitem').map((b) => b.textContent);
+  /** The items of the submenu that opens from this one. */
+  const submenu = (name: string) => {
+    click(screen.getByRole('menuitem', { name }));
+    return within(screen.getByRole('menu', { name }))
+      .getAllByRole('menuitem')
+      .map((b) => b.textContent);
+  };
 
   it('lists the batch actions on one of several selected entries', async () => {
     const { container } = await mount();
     pick(...THREE);
     rightClick(container, '/d/a.txt');
     const menu = screen.getByRole('menu', { name: 'Actions for 3 items' });
-    expect(items()).toEqual([
-      'Zip.zip',
-      'Tar.tar',
-      'Gzipped tar.tar.gz',
-      'curl.zip',
-      'curl.tar',
-      'curl.tar.gz',
-      'wgetrecursive',
-      'Move to…Shift+M',
-      'DeleteDel',
-    ]);
-    expect([...menu.querySelectorAll('.mhead')].map((h) => h.textContent)).toEqual(['Download', 'Copy command']);
+    expect(items()).toEqual(['Download', 'Copy command', 'Move to…Shift+M', 'DeleteDel']);
     expect(menu.querySelector('.msep')!.nextElementSibling).toHaveTextContent('Delete');
     expect(selectedRows(container)).toEqual(['/d/sub/', '/d/a.txt', '/d/b.txt']);
+    expect(submenu('Copy command')).toEqual(['curl.zip', 'curl.tar', 'curl.tar.gz', 'wgetrecursive']);
+    expect(submenu('Download')).toEqual(['Zip.zip', 'Tar.tar', 'Gzipped tar.tar.gz']);
     click(screen.getByRole('menuitem', { name: /^Delete/ }));
     await settle();
     expect(screen.queryByRole('menu')).toBeNull();
     expect(screen.getByRole('alertdialog', { name: 'Delete 3 items' })).toBeInTheDocument();
+  });
+
+  it('downloads the selection in the format picked from the submenu', async () => {
+    const { container } = await mount();
+    const clicked: string[] = [];
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      clicked.push(this.getAttribute('href')!);
+    });
+    pick(...THREE);
+    rightClick(container, '/d/a.txt');
+    submenu('Download');
+    click(screen.getByRole('menuitem', { name: /^Tar/ }));
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(clicked).toEqual([expect.stringContaining('format=tar&')]);
   });
 
   it('opens the move dialog from the menu and from the bar', async () => {
@@ -1430,11 +1443,26 @@ describe('batch menu', () => {
     pick(...THREE);
     rightClick(container, '/d/c.txt');
     expect(screen.getByRole('menu', { name: 'Actions for c.txt' })).toBeInTheDocument();
-    expect(items()).toEqual(['Open↵', 'RenameF2', 'Move to…Shift+M', 'DeleteDel']);
+    expect(items()).toEqual(ALL_ITEMS);
     expect(selectedRows(container)).toEqual(['/d/c.txt']);
   });
 
   const READ_ONLY = ['Download', 'Copy command'];
+
+  it('runs the same from the keys, with one and with several selected', async () => {
+    await mount();
+    pick('/d/a.txt', '/d/b.txt');
+    press('F2');
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.queryByLabelText(/^Rename /)).toBeNull();
+    press('M', { shiftKey: true });
+    await settle();
+    expect(screen.getByRole('dialog', { name: 'Move 2 items' })).toBeInTheDocument();
+    press('Escape');
+    press('Backspace', { metaKey: true });
+    await settle();
+    expect(screen.getByRole('alertdialog', { name: 'Delete 2 items' })).toBeInTheDocument();
+  });
   it.each<[Op[], string[]]>([
     [['read', 'upload'], READ_ONLY],
     [['read', 'delete'], [...READ_ONLY, 'Move to…', 'Delete']],

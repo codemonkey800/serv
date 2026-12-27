@@ -1,9 +1,10 @@
 import { fireEvent, render, screen } from '@solidjs/testing-library';
 import { flush } from 'solid-js';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { Browser, browserHandle, setRowSlot } from '.';
+import { Browser, browserHandle } from '.';
 import { Grid } from './Grid';
 import { List } from './List';
+import { menuRequest } from './menu';
 import { listings } from '../api/cache';
 import type { Entry, SizeResponse } from '../api/types';
 import { mode, path } from '../app/router';
@@ -606,16 +607,14 @@ describe('multi-selection from the keyboard', () => {
   });
 
   it('leaves Space to a button in a row', async () => {
-    const uninstall = setRowSlot({ actions: () => <button type="button">act</button> });
     const { container } = await mount(D, { lists: { [D]: basic() } });
     press('j');
     selectEverything();
     const ev = new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true });
-    container.querySelector('.c-acts button')!.dispatchEvent(ev);
+    container.querySelector('.row .more')!.dispatchEvent(ev);
     flush();
     expect(ev.defaultPrevented).toBe(false);
     expect(allSelected(container)).toEqual(EVERY);
-    uninstall();
   });
 
   it('mod+A selects exactly what a kind filter shows, and leaves the cursor', async () => {
@@ -875,6 +874,7 @@ const rightClick = (el: Element) => {
   return ev;
 };
 const paths = () => browserHandle()!.selection().map((e) => e.path);
+const menuItems = () => screen.queryAllByRole('menuitem').map((m) => m.textContent);
 
 describe('multi-selection with a pointer', () => {
   it('mod+click adds and removes, starting from the entry clicked before', async () => {
@@ -1032,6 +1032,8 @@ describe('multi-selection with a pointer', () => {
 
 describe('touch selection', () => {
   afterEach(() => {
+    // A menu left an animation frame behind, which would stall the frames of later tests.
+    if (vi.isFakeTimers()) vi.runOnlyPendingTimers();
     vi.useRealTimers();
   });
 
@@ -1051,16 +1053,15 @@ describe('touch selection', () => {
     down(el);
     wait(500);
   };
-  async function setup(menu = vi.fn(), v: 'list' | 'grid' = 'list') {
+  async function setup(v: 'list' | 'grid' = 'list') {
     setView(v);
-    const uninstall = setRowSlot({ contextMenu: menu });
     const r = await mount(D, { lists: { [D]: basic() } });
     vi.useFakeTimers();
-    return { ...r, menu, uninstall, el: (p: string) => row(r.container, p) };
+    return { ...r, el: (p: string) => row(r.container, p) };
   }
 
   it('toggles on a tap while anything is picked', async () => {
-    const { el, container, uninstall } = await setup();
+    const { el, container } = await setup();
     hold(el(F2));
     up(el(F2));
     click(el(F2));
@@ -1075,47 +1076,48 @@ describe('touch selection', () => {
     // Nothing is picked any more, so a tap opens again.
     tap(el(PIC));
     expect(location.pathname + location.search).toBe(`${PIC}?view`);
-    uninstall();
   });
 
   for (const v of ['list', 'grid'] as const) {
     it(`picks the entry and opens its menu once on a long press in the ${v} view`, async () => {
-      const { el, container, menu, uninstall } = await setup(vi.fn(), v);
+      const { el, container } = await setup(v);
       down(el(PIC));
       wait(499);
-      expect(menu).not.toHaveBeenCalled();
+      expect(menuRequest()).toBeNull();
       wait(1);
-      expect(menu).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ path: PIC }), 20, 20);
+      const opened = menuRequest();
+      expect(opened).toMatchObject({ target: { kind: 'entry', entry: { path: PIC } }, anchor: { x: 20, y: 20 } });
+      expect(screen.getByRole('menu', { name: 'Actions for pic.png' })).toBeInTheDocument();
       expect(allSelected(container)).toEqual([PIC]);
       expect(container.querySelector('.scroll')).toHaveAttribute('data-selecting');
       // Android's own menu event for the same touch is dropped.
       expect(rightClick(el(PIC)).defaultPrevented).toBe(true);
       up(el(PIC));
       expect(click(el(PIC)).defaultPrevented).toBe(true);
-      expect(menu).toHaveBeenCalledTimes(1);
+      expect(menuRequest()).toBe(opened);
       expect(allSelected(container)).toEqual([PIC]);
       expect(location.pathname + location.search).toBe(D);
       // Only that one click is dropped.
       click(el(F2), { ctrlKey: true });
       expect(allSelected(container)).toEqual([F2, PIC]);
-      uninstall();
     });
   }
 
   it('takes a native menu event that comes before the timer as the long press', async () => {
-    const { el, container, menu, uninstall } = await setup();
+    const { el, container } = await setup();
     down(el(PIC));
     wait(400);
     fireEvent.pointerCancel(el(PIC), { pointerType: 'touch', pointerId: 1 });
     expect(rightClick(el(PIC)).defaultPrevented).toBe(true);
+    const opened = menuRequest();
+    expect(opened).toMatchObject({ target: { entry: { path: PIC } }, anchor: { x: 7, y: 9 } });
     wait(500);
-    expect(menu).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ path: PIC }), 7, 9);
+    expect(menuRequest()).toBe(opened);
     expect(allSelected(container)).toEqual([PIC]);
-    uninstall();
   });
 
   it('drops the click even when it lands somewhere else, and not a later one', async () => {
-    const { el, uninstall } = await setup();
+    const { el } = await setup();
     const onClick = vi.fn();
     const under = document.body.appendChild(document.createElement('button'));
     under.addEventListener('click', onClick);
@@ -1127,12 +1129,11 @@ describe('touch selection', () => {
     click(under);
     expect(onClick).toHaveBeenCalledOnce();
     under.remove();
-    uninstall();
   });
 
   for (const v of ['list', 'grid'] as const) {
     it(`refuses a native drag from a touch, which would end the press, in the ${v} view`, async () => {
-      const { el, uninstall } = await setup(vi.fn(), v);
+      const { el } = await setup(v);
       const nativeDrag = () => {
         const ev = new Event('dragstart', { bubbles: true, cancelable: true });
         el(PIC).querySelector('a')!.dispatchEvent(ev);
@@ -1146,29 +1147,27 @@ describe('touch selection', () => {
       expect(nativeDrag()).toBe(true);
       fireEvent.pointerDown(el(PIC), { pointerType: 'mouse', pointerId: 1 });
       expect(nativeDrag()).toBe(false);
-      uninstall();
     });
   }
 
   it('keeps a selection of several, and replaces one that the entry is not in', async () => {
-    const { el, container, menu, uninstall } = await setup();
+    const { el, container } = await setup();
     click(el(F2));
     click(el(F10), { ctrlKey: true });
     hold(el(F10));
     expect(allSelected(container)).toEqual([F2, F10]);
-    expect(menu).toHaveBeenCalledOnce();
+    expect(screen.getByRole('menu', { name: 'Actions for 2 items' })).toBeInTheDocument();
     up(el(F10));
     click(el(F10));
     hold(el(PIC));
     expect(allSelected(container)).toEqual([PIC]);
-    expect(menu).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole('menu', { name: 'Actions for pic.png' })).toBeInTheDocument();
     up(el(PIC));
     click(el(PIC));
-    uninstall();
   });
 
   it('is not a long press when the touch is short, moves or scrolls', async () => {
-    const { el, container, menu, uninstall } = await setup();
+    const { el, container } = await setup();
     down(el(PIC));
     wait(300);
     up(el(PIC));
@@ -1182,25 +1181,24 @@ describe('touch selection', () => {
     down(el(PIC));
     fireEvent.scroll(container.querySelector('.scroll')!);
     wait(500);
-    expect(menu).not.toHaveBeenCalled();
+    expect(menuRequest()).toBeNull();
     expect(allSelected(container)).toEqual([]);
     // A small drift is still a press.
     down(el(PIC));
     fireEvent.pointerMove(el(PIC), { pointerType: 'touch', pointerId: 1, clientX: 26, clientY: 26 });
     wait(500);
-    expect(menu).toHaveBeenCalledOnce();
+    expect(screen.getByRole('menu')).toBeInTheDocument();
     click(el(PIC));
-    uninstall();
   });
 
-  it('starts a selection without a menu too, and keeps the native one away', async () => {
-    const { container } = await mount(D, { lists: { [D]: basic() } });
-    vi.useFakeTimers();
-    hold(row(container, PIC));
+  it('opens the menu in a read-only listing, and swallows the click that follows', async () => {
+    const { el, container } = await setup();
+    hold(el(PIC));
     expect(allSelected(container)).toEqual([PIC]);
-    expect(rightClick(row(container, PIC)).defaultPrevented).toBe(true);
-    up(row(container, PIC));
-    click(row(container, PIC));
+    expect(menuItems()).toEqual(['Open↵']);
+    expect(rightClick(el(PIC)).defaultPrevented).toBe(true);
+    up(el(PIC));
+    expect(click(el(PIC)).defaultPrevented).toBe(true);
     expect(location.pathname + location.search).toBe(D);
     expect(container.querySelector('.scroll')).toHaveAttribute('data-selecting');
   });
@@ -1210,28 +1208,217 @@ describe('right-click', () => {
   for (const v of ['list', 'grid'] as const) {
     it(`keeps a selection it is inside, and selects alone outside it, in the ${v} view`, async () => {
       setView(v);
-      const menu = vi.fn();
-      const uninstall = setRowSlot({ contextMenu: menu });
       const { container } = await mount(D, { lists: { [D]: basic() } });
       click(row(container, SUB));
       click(row(container, F10), { shiftKey: true });
       expect(rightClick(row(container, F2)).defaultPrevented).toBe(true);
       expect(allSelected(container)).toEqual([SUB, F2, F10]);
-      expect(menu).toHaveBeenLastCalledWith(expect.objectContaining({ path: F2 }), 7, 9);
+      expect(screen.getByRole('menu', { name: 'Actions for 3 items' })).toBeInTheDocument();
+      expect(menuItems()).toEqual(['Download', 'Copy command']);
       rightClick(row(container, PIC));
       expect(allSelected(container)).toEqual([PIC]);
       expect(container.querySelector('.scroll')).not.toHaveAttribute('data-selecting');
-      expect(menu).toHaveBeenLastCalledWith(expect.objectContaining({ path: PIC }), 7, 9);
-      uninstall();
+      expect(screen.getByRole('menu', { name: 'Actions for pic.png' })).toBeInTheDocument();
+      expect(menuRequest()).toMatchObject({ anchor: { x: 7, y: 9 } });
     });
   }
 
-  it('leaves the selection and the native menu alone without an installed menu', async () => {
+  it('opens the menu without write mode, selecting the row', async () => {
+    const { container } = await mount(D, { lists: { [D]: basic() } });
+    expect(rightClick(row(container, PIC)).defaultPrevented).toBe(true);
+    expect(allSelected(container)).toEqual([PIC]);
+    expect(menuItems()).toEqual(['Open↵']);
+    fireEvent.click(screen.getByRole('menuitem', { name: /Open/ }));
+    flush();
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(location.pathname + location.search).toBe(`${PIC}?view`);
+  });
+
+  it("leaves Shift+right-click to the browser's own menu", async () => {
+    const { container } = await mount(D, { lists: { [D]: basic() } });
+    click(row(container, F2));
+    for (const el of [row(container, PIC), container.querySelector('.scroll')!]) {
+      const ev = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, shiftKey: true });
+      el.dispatchEvent(ev);
+      flush();
+      expect(ev.defaultPrevented).toBe(false);
+    }
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(allSelected(container)).toEqual([F2]);
+  });
+
+  it('closes the menu when the folder changes', async () => {
+    const { container } = await mount(D, { lists: { [D]: basic(), '/d/sub/': listing('/d/sub/', []) } });
+    rightClick(row(container, PIC));
+    expect(screen.getByRole('menu')).toBeInTheDocument();
+    go('/d/sub/');
+    await settle();
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(menuRequest()).toBeNull();
+  });
+
+  it('keeps a multi-selection through Esc, and the cursor still while open', async () => {
     const { container } = await mount(D, { lists: { [D]: basic() } });
     click(row(container, F2));
     click(row(container, F10), { ctrlKey: true });
-    expect(rightClick(row(container, PIC)).defaultPrevented).toBe(false);
+    rightClick(row(container, F2));
+    for (const key of ['j', 'Escape']) {
+      fireEvent.keyDown(document.activeElement!, { key });
+      flush();
+    }
+    expect(screen.queryByRole('menu')).toBeNull();
     expect(allSelected(container)).toEqual([F2, F10]);
+    expect(cursorRow(container)).toBe(F10);
+  });
+});
+
+describe('the ⋯ button', () => {
+  const more = (c: HTMLElement, p: string) => row(c, p).querySelector<HTMLButtonElement>('.more')!;
+  /** A whole press, as a mouse sends it. */
+  const tap = (el: Element) => {
+    fireEvent.pointerDown(el, { pointerType: 'mouse', pointerId: 1 });
+    fireEvent.pointerUp(el, { pointerType: 'mouse', pointerId: 1 });
+    click(el);
+  };
+
+  for (const v of ['list', 'grid'] as const) {
+    it(`is on every entry of the ${v} view, and opens its menu after selecting it`, async () => {
+      setView(v);
+      const { container } = await mount(D, { lists: { [D]: basic() } });
+      for (const p of EVERY) {
+        const name = p.replace(/\/$/, '').split('/').pop();
+        expect(more(container, p)).toHaveAccessibleName(`Actions for ${name}`);
+        expect(more(container, p)).toHaveAttribute('aria-haspopup', 'menu');
+        expect(more(container, p)).toHaveAttribute('aria-expanded', 'false');
+      }
+      tap(more(container, PIC));
+      expect(screen.getByRole('menu', { name: 'Actions for pic.png' })).toBeInTheDocument();
+      expect(more(container, PIC)).toHaveAttribute('aria-expanded', 'true');
+      expect(allSelected(container)).toEqual([PIC]);
+      expect(location.pathname + location.search).toBe(D);
+      fireEvent.dblClick(more(container, PIC));
+      expect(location.pathname + location.search).toBe(D);
+    });
+  }
+
+  it('closes its own menu when pressed again, and keeps the focus', async () => {
+    const { container } = await mount(D, { lists: { [D]: basic() } });
+    tap(more(container, PIC));
+    tap(more(container, PIC));
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(more(container, PIC)).toHaveAttribute('aria-expanded', 'false');
+    expect(document.activeElement).toBe(more(container, PIC));
+    // Another entry's button moves the menu there.
+    tap(more(container, PIC));
+    tap(more(container, F2));
+    expect(screen.getByRole('menu', { name: 'Actions for file2.txt' })).toBeInTheDocument();
+    expect(more(container, PIC)).toHaveAttribute('aria-expanded', 'false');
+    // Esc puts focus back on the button that opened it.
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+    flush();
+    expect(document.activeElement).toBe(more(container, F2));
+  });
+
+  it('keeps Enter from opening the selected entry', async () => {
+    const { container } = await mount(D, { lists: { [D]: basic() } });
+    press('j');
+    const ev = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+    more(container, PIC).dispatchEvent(ev);
+    flush();
+    expect(ev.defaultPrevented).toBe(false);
+    expect(location.pathname + location.search).toBe(D);
+  });
+
+  it('on one of several selected, opens the batch menu and keeps them', async () => {
+    const { container } = await mount(D, { lists: { [D]: basic() } });
+    click(row(container, F2));
+    click(row(container, F10), { ctrlKey: true });
+    tap(more(container, F10));
+    expect(screen.getByRole('menu', { name: 'Actions for 2 items' })).toBeInTheDocument();
+    expect(allSelected(container)).toEqual([F2, F10]);
+  });
+});
+
+describe('folder menu', () => {
+  const onEmptyPart = (c: HTMLElement) => rightClick(c.querySelector('.scroll, [data-state=empty]')!);
+  const pick = (name: RegExp) => {
+    fireEvent.click(screen.getByRole('menuitem', { name }));
+    flush();
+  };
+
+  for (const v of ['list', 'grid'] as const) {
+    it(`opens on the empty part of the ${v} view, with Refresh and Select all`, async () => {
+      setView(v);
+      const { container, fn } = await mount(D, { lists: { [D]: basic() } });
+      expect(onEmptyPart(container).defaultPrevented).toBe(true);
+      expect(screen.getByRole('menu', { name: 'Actions for this folder' })).toBeInTheDocument();
+      expect(menuItems()).toEqual(['Refresh', 'Select allCtrl+A']);
+      pick(/Refresh/);
+      await settle();
+      expect(listCalls(fn)).toHaveLength(2);
+      onEmptyPart(container);
+      pick(/Select all/);
+      expect(allSelected(container)).toEqual(EVERY);
+    });
+  }
+
+  it('has no Select all in an empty folder', async () => {
+    const { container } = await mount(D, { lists: { [D]: listing(D, []) } });
+    onEmptyPart(container);
+    expect(menuItems()).toEqual(['Refresh']);
+  });
+
+  it("opens nowhere in the README panel, which keeps the browser's own menu", async () => {
+    const l = listing(D, [...basic().entries, entry(D, 'README.md', 'markdown', { size: 5 })]);
+    const { container } = await mount(D, { lists: { [D]: l }, files: { '/d/README.md': '# Hi' } });
+    const panel = container.querySelector('[data-readme]')!;
+    expect(rightClick(panel).defaultPrevented).toBe(false);
+    expect(screen.queryByRole('menu')).toBeNull();
+  });
+});
+
+describe('opening the menu from the keyboard', () => {
+  const nextFrame = async () => {
+    await new Promise((r) => requestAnimationFrame(r));
+    flush();
+  };
+  const keys = [
+    ['Shift+F10', () => press('F10', { shiftKey: true })],
+    ['the Menu key', () => press('ContextMenu')],
+  ] as const;
+
+  for (const [name, open] of keys) {
+    it(`${name} opens the entry's menu, the batch menu or the folder's`, async () => {
+      const { container } = await mount(D, { lists: { [D]: basic() } });
+      const close = () => {
+        fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+        flush();
+      };
+      open();
+      expect(screen.getByRole('menu', { name: 'Actions for this folder' })).toBeInTheDocument();
+      close();
+      press('j');
+      open();
+      await nextFrame();
+      expect(screen.getByRole('menu', { name: 'Actions for sub' })).toBeInTheDocument();
+      expect(menuRequest()!.anchor).toEqual({ el: row(container, SUB) });
+      close();
+      shift('ArrowDown');
+      open();
+      await nextFrame();
+      expect(screen.getByRole('menu', { name: 'Actions for 2 items' })).toBeInTheDocument();
+      expect(allSelected(container)).toEqual([SUB, F2]);
+    });
+  }
+
+  it('closes on a press on the row it is beside', async () => {
+    const { container } = await mount(D, { lists: { [D]: basic() } });
+    press('j');
+    press('ContextMenu');
+    await nextFrame();
+    fireEvent.pointerDown(row(container, SUB), { pointerType: 'mouse', pointerId: 1 });
+    flush();
+    expect(screen.queryByRole('menu')).toBeNull();
   });
 });
 
@@ -1405,6 +1592,7 @@ describe('after slot', () => {
         selectTo={() => {}}
         contextSelect={() => {}}
         pressSelect={() => {}}
+        menu={() => {}}
         open={() => {}}
         bind={() => {}}
         after={() => <p data-testid="after">marker</p>}

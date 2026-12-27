@@ -25,6 +25,8 @@ export interface BatchAction {
   label: string;
   icon: IconName;
   kbd?: string;
+  /** `useShortcut` specs that run it on a selection of several. */
+  keys?: string[];
   danger?: boolean;
   /** When set, the UI asks which one: a popover in the bar, a group in a menu. */
   choices?: BatchChoice[];
@@ -37,13 +39,17 @@ export type BatchProvider = (ctx: BatchContext) => BatchAction[];
 interface Registration {
   provider: BatchProvider;
   order: number;
+  keys: readonly string[];
 }
 
 const [registry, setRegistry] = createSignal<readonly Registration[]>([], { ownedWrite: true });
 
-/** Adds a provider, listed by `order`. Returns the unregister function. */
-export function registerBatchActions(provider: BatchProvider, order: number): () => void {
-  const reg = { provider, order };
+/**
+ * Adds a provider, listed by `order`. `keys` lists the specs its actions may use, so they can be
+ * bound before there is a context. Returns the unregister function.
+ */
+export function registerBatchActions(provider: BatchProvider, order: number, keys: readonly string[] = []): () => void {
+  const reg = { provider, order, keys };
   setRegistry((all) => [...all, reg].sort((a, b) => a.order - b.order));
   return () => setRegistry((all) => all.filter((r) => r !== reg));
 }
@@ -51,6 +57,11 @@ export function registerBatchActions(provider: BatchProvider, order: number): ()
 /** Every provider's actions for this selection. Reactive. */
 export function batchActions(ctx: BatchContext): BatchAction[] {
   return registry().flatMap((r) => r.provider(ctx));
+}
+
+/** Every key a registration declared. Reactive. */
+export function batchKeys(): string[] {
+  return registry().flatMap((r) => r.keys);
 }
 
 /** Test hook. */

@@ -5,8 +5,8 @@ import { thumbUrl } from '../api/client';
 import { rawUrl } from '../app/router';
 import { formatSize } from '../lib/format';
 import { isEditable } from '../lib/keys';
+import type { MenuAnchor } from '../lib/menu';
 import type { SizeResponse } from '../api/types';
-import { rowSlot } from './hooks';
 
 /** What the browser hands to the list and grid views. */
 export interface ViewProps {
@@ -31,6 +31,8 @@ export interface ViewProps {
   contextSelect: (i: number) => void;
   /** The same for a long press, which also starts a multi-selection. */
   pressSelect: (i: number) => void;
+  /** Opens the entry's menu, or the batch menu when it is one of several selected. */
+  menu: (i: number, anchor: MenuAnchor) => void;
   open: (i: number) => void;
   /** Called once with the view's handle, so keyboard moves can scroll and know the columns. */
   bind: (h: ViewHandle) => void;
@@ -73,15 +75,15 @@ const LONG_PRESS_MS = 500;
 const LONG_PRESS_SLOP = 10;
 
 /**
- * True when an event started on a row's or tile's checkbox, or on a list row's own action buttons,
- * which the row leaves alone. Ignored here rather than stopped there, so that a press on them still
- * closes an open popover.
+ * True when an event started on a row's or tile's checkbox or `⋯` button, which the row leaves
+ * alone. Ignored here rather than stopped there, so that a press on them still closes an open
+ * popover.
  */
-const onControl = (e: Event) => !!(e.target as Element | null)?.closest?.('.chk, .c-acts');
+const onControl = (e: Event) => !!(e.target as Element | null)?.closest?.('.chk, .more');
 
 type RowProps = Pick<
   ViewProps,
-  'entries' | 'selecting' | 'select' | 'toggle' | 'selectTo' | 'contextSelect' | 'pressSelect' | 'open'
+  'entries' | 'selecting' | 'select' | 'toggle' | 'selectTo' | 'contextSelect' | 'pressSelect' | 'menu' | 'open'
 >;
 
 /**
@@ -125,12 +127,11 @@ export function pointerHandlers(i: () => number, props: RowProps) {
 
   const longPress = (x: number, y: number) => {
     cancel();
-    const entry = props.entries()[i()];
-    if (pressed || !entry) return;
+    if (pressed || !props.entries()[i()]) return;
     pressed = true;
     swallowClick();
     props.pressSelect(i());
-    rowSlot()?.contextMenu?.(entry, x, y);
+    props.menu(i(), { x, y });
   };
 
   const wait = ({ pointerId, clientX: x, clientY: y }: PointerEvent) => {
@@ -195,13 +196,11 @@ export function pointerHandlers(i: () => number, props: RowProps) {
         if (!onControl(e)) longPress(e.clientX, e.clientY);
         return;
       }
-      // Without an installed menu this stays the browser's own, and nothing is selected.
-      const menu = rowSlot()?.contextMenu;
-      const entry = props.entries()[i()];
-      if (!menu || !entry) return;
+      // `Shift` asks for the browser's own menu, and a text field keeps its own.
+      if (e.shiftKey || isEditable(e.target) || !props.entries()[i()]) return;
       e.preventDefault();
       props.contextSelect(i());
-      menu(entry, e.clientX, e.clientY);
+      props.menu(i(), { x: e.clientX, y: e.clientY });
     },
   };
 }

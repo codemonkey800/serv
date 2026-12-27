@@ -1,17 +1,22 @@
 import { Match, Portal, Show, Switch } from '@solidjs/web';
-import { createEffect, createMemo, createSignal, onSettled } from 'solid-js';
+import { createEffect, createMemo, createSignal, onCleanup, onSettled, runWithOwner } from 'solid-js';
 import { list, listings } from '../api/cache';
 import { ApiError, isAbort, isApiError } from '../api/error';
 import { currentInfo, info } from '../api/info';
 import type { Entry, Listing, Op } from '../api/types';
 import { browseUrl, dir, hash, mode, navigate, path, viewUrl } from '../app/router';
 import { formatSize } from '../lib/format';
-import { useShortcut } from '../lib/keys';
+import { isEditable, useShortcut } from '../lib/keys';
+import type { MenuAnchor } from '../lib/menu';
 import { browserActions } from './actions';
-import { registerBatchActions } from './batch';
+import { batchActions, registerBatchActions } from './batch';
 import { Controls, SubBar } from './Controls';
+import { actionKeys, entryActions, entryContext, folderActions } from './entry';
+import { registerBrowserActions } from './entry-actions';
+import { MenuHost } from './EntryMenu';
 import { Grid } from './Grid';
 import { List } from './List';
+import { openMenu } from './menu';
 import { browserOrder, filterEntries, groupOf, setFilter, setShowHidden, showHidden, sortEntries, view } from './order';
 import { registerBrowser } from './hooks';
 import { findReadme } from './readme';
@@ -301,12 +306,79 @@ export function Browser() {
   useShortcut('g', () => shown().length && selectAt(0), opts);
   useShortcut('shift+g', () => shown().length && selectAt(shown().length - 1), opts);
 
+  // ---- menus ----
+  const menuAt = (i: number, anchor: MenuAnchor) => {
+    const e = shown()[i];
+    if (e) openMenu({ target: { kind: 'entry', entry: e, where: 'browser' }, anchor });
+  };
+  /** True when the folder shown is the router's and has loaded. */
+  const listed = () => mode() === 'browse' && load().status === 'ok' && load().dir === dir();
+  const onContextMenu = (e: MouseEvent) => {
+    const t = e.target as Element;
+    // A row or tile took it, or `Shift` asks for the browser's own menu.
+    if (e.defaultPrevented || e.shiftKey || !listed()) return;
+    // What is portalled into the header bubbles here too, but isn't part of the listing.
+    if (!root?.contains(t) || isEditable(t) || t.closest('[data-readme], a, button, [role=menu]')) return;
+    e.preventDefault();
+    openMenu({ target: { kind: 'folder' }, anchor: { x: e.clientX, y: e.clientY } });
+  };
+  /** Where a menu opened from the keyboard goes when there is no row to put it by. */
+  const corner = (): MenuAnchor => {
+    const r = (root?.querySelector('.scroll, .state') ?? root)!.getBoundingClientRect();
+    return { x: r.left + 8, y: r.top + 8 };
+  };
+  let frame = 0;
+  onCleanup(() => cancelAnimationFrame(frame));
+  const openFromKeys = () => {
+    if (!listed()) return;
+    const first = selection()[0];
+    if (!first) return openMenu({ target: { kind: 'folder' }, anchor: corner() });
+    handle?.scrollTo(indexOf().get(first.path)!);
+    cancelAnimationFrame(frame);
+    // The row may not be rendered until the scroll has been taken in.
+    frame = requestAnimationFrame(() => {
+      if (!listed() || !indexOf().has(first.path)) return;
+      const el = [...root!.querySelectorAll<HTMLElement>('[data-path]')].find((x) => x.dataset.path === first.path);
+      openMenu({ target: { kind: 'entry', entry: first, where: 'browser' }, anchor: el ? { el } : corner() });
+    });
+  };
+  useShortcut('shift+F10', openFromKeys, opts);
+  useShortcut('ContextMenu', openFromKeys, opts);
+
+  // ---- action keys ----
+  // A folder action runs whatever is selected; else the key goes to the selection's own action.
+  const runKey = (spec: string) => {
+    const has = (a: { keys?: string[] }) => !!a.keys?.includes(spec);
+    const folder = { dir: dir(), can: can(), shown: shown() };
+    const onFolder = folderActions(folder).find(has);
+    if (onFolder) return onFolder.run(folder);
+    const sel = selection();
+    if (sel.length > 1) {
+      const ctx = { dir: dir(), entries: sel, can: can() };
+      batchActions(ctx).find(has)?.run(ctx);
+    } else if (sel.length === 1) {
+      const ctx = entryContext({ dir: dir(), can: can() }, sel[0], 'browser');
+      entryActions(ctx).find(has)?.run(ctx);
+    }
+  };
+  createEffect(
+    () => actionKeys().join('\n'),
+    (keys) => {
+      // Without an owner: the effect's own cleanup unbinds them.
+      const offs = runWithOwner(null, () =>
+        (keys ? keys.split('\n') : []).map((spec) => useShortcut(spec, () => runKey(spec), opts)),
+      );
+      return () => offs.forEach((off) => off());
+    },
+  );
+
   // ---- header slots ----
   onSettled(() => {
     setHdr((root?.closest('.app')?.querySelector('.hdr') as HTMLElement | null) ?? null);
   });
 
   onSettled(() => registerBatchActions(browserActions, 0));
+  onSettled(registerBrowserActions);
 
   // ---- write hooks: refresh in place, and the handle the write layer reads ----
   let refreshCtrl: AbortController | undefined;
@@ -356,6 +428,7 @@ export function Browser() {
     selectTo,
     contextSelect,
     pressSelect,
+    menu: menuAt,
     open,
     bind: (h: ViewHandle) => (handle = h),
     after: () => (
@@ -387,7 +460,7 @@ export function Browser() {
   );
 
   return (
-    <section class="browser" ref={(el) => (root = el)} aria-label="Folder" data-browser>
+    <section class="browser" ref={(el) => (root = el)} aria-label="Folder" data-browser onContextMenu={onContextMenu}>
       <Show when={mode() === 'browse'}>
         <Show
           when={hdr()}
@@ -465,6 +538,7 @@ export function Browser() {
       <div class="sr" role="status">
         {announcement()}
       </div>
+      <MenuHost />
     </section>
   );
 }

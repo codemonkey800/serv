@@ -123,8 +123,19 @@ const folderRow = (name: string) =>
   [...dlg().querySelectorAll<HTMLButtonElement>('.mv-list button:not(.mv-up)')].find((b) => b.textContent === name)!;
 const rowNames = () => [...dlg().querySelectorAll('.mv-list button:not(.mv-up)')].map((b) => b.textContent);
 const openFromRow = (c: HTMLElement, p: string) => {
-  fireEvent.click(c.querySelector(`[data-path="${p}"] [aria-label=Move]`)!);
+  fireEvent.click(c.querySelector(`[data-path="${p}"] .more`)!);
   flush();
+  fireEvent.click(screen.getByRole('menuitem', { name: /Move to/ }));
+  flush();
+};
+/** The labels in the menu a right-click on the entry opens. Leaves it closed. */
+const menuOf = (c: HTMLElement, p: string) => {
+  fireEvent.contextMenu(c.querySelector(`[data-path="${p}"]`)!, { clientX: 5, clientY: 5 });
+  flush();
+  const items = screen.getAllByRole('menuitem').map((m) => m.querySelector('.mi-l')!.textContent);
+  fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+  flush();
+  return items;
 };
 async function enter(name: string) {
   fireEvent.click(folderRow(name)!);
@@ -132,7 +143,7 @@ async function enter(name: string) {
 }
 
 describe('move dialog', () => {
-  it('opens from the row button and starts in the current folder', async () => {
+  it('opens from the ⋯ menu and starts in the current folder', async () => {
     const { container } = await mount();
     openFromRow(container, '/d/a.txt');
     expect(dlg().getAttribute('aria-modal')).toBe('true');
@@ -163,9 +174,6 @@ describe('move dialog', () => {
 
   it('moves a file into a subfolder: request, listing, selection and toast', async () => {
     const { container, writes } = await mount();
-    // The row's button leaves the selection alone, so select the entry that is to move.
-    select(D, '/d/a.txt');
-    flush();
     openFromRow(container, '/d/a.txt');
     await enter('sub');
     expect(dlg().querySelector('.path')!.textContent).toBe('/d/sub/');
@@ -376,13 +384,8 @@ describe('move dialog', () => {
 describe('move gating', () => {
   it('offers Move with read and delete and no rename', async () => {
     const { container } = await mount({ defaultCan: ['read', 'delete'] });
-    const row = container.querySelector('[data-path="/d/b.txt"]')!;
-    expect(row.querySelector('[aria-label=Move]')).toBeInTheDocument();
-    expect(row.querySelector('[aria-label=Rename]')).toBeNull();
-    fireEvent.contextMenu(row, { clientX: 5, clientY: 5 });
-    flush();
-    fireEvent.click(screen.getByRole('menuitem', { name: /Move to/ }));
-    flush();
+    expect(menuOf(container, '/d/b.txt')).toEqual(['Open', 'Move to…', 'Delete']);
+    openFromRow(container, '/d/b.txt');
     expect(dlg()).toBeInTheDocument();
   });
 
@@ -397,10 +400,7 @@ describe('move gating', () => {
 
   it('does not offer Move with delete alone', async () => {
     const a = await mount({ defaultCan: ['delete'] });
-    expect(a.container.querySelector('[data-path="/d/b.txt"] [aria-label=Move]')).toBeNull();
-    fireEvent.contextMenu(a.container.querySelector('[data-path="/d/b.txt"]')!, { clientX: 5, clientY: 5 });
-    flush();
-    expect(screen.queryByRole('menuitem', { name: /Move to/ })).toBeNull();
+    expect(menuOf(a.container, '/d/b.txt')).toEqual(['Delete']);
     select(D, '/d/b.txt');
     flush();
     fireEvent.keyDown(document.body, { key: 'M', shiftKey: true });
@@ -410,10 +410,7 @@ describe('move gating', () => {
 
   it('offers Move with rename', async () => {
     const b = await mount({ defaultCan: ['read', 'rename'] });
-    expect(b.container.querySelector('[data-path="/d/b.txt"] [aria-label=Move]')).not.toBeNull();
-    fireEvent.contextMenu(b.container.querySelector('[data-path="/d/b.txt"]')!, { clientX: 5, clientY: 5 });
-    flush();
-    expect(screen.getByRole('menuitem', { name: /Move to/ })).toBeInTheDocument();
+    expect(menuOf(b.container, '/d/b.txt')).toEqual(['Open', 'Rename', 'Move to…']);
   });
 });
 
@@ -555,8 +552,9 @@ describe('drag a row or tile onto a folder', () => {
 
   it('is not draggable while its name is edited inline', async () => {
     const { container } = await mount();
-    fireEvent.click(at(container, '/d/a.txt').querySelector('[aria-label=Rename]')!);
+    select(D, '/d/a.txt');
     flush();
+    press('F2');
     expect(container.querySelector('[aria-label="Rename a.txt"]')).not.toBeNull();
     expect(at(container, '/d/a.txt').getAttribute('draggable')).toBeNull();
     expect(at(container, '/d/b.txt').getAttribute('draggable')).toBe('true');
@@ -564,8 +562,9 @@ describe('drag a row or tile onto a folder', () => {
 
   it('does not start a move from a drag inside the inline rename input', async () => {
     const { container } = await mount();
-    fireEvent.click(at(container, '/d/a.txt').querySelector('[aria-label=Rename]')!);
+    select(D, '/d/a.txt');
     flush();
+    press('F2');
     const input = container.querySelector<HTMLInputElement>('[aria-label="Rename a.txt"]')!;
     const ev = drag('dragstart', []);
     input.dispatchEvent(ev);

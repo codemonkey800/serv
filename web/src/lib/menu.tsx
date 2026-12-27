@@ -157,8 +157,12 @@ export function Menu(props: {
 
   const within = (t: EventTarget | null) =>
     t instanceof Node && !!(scrim?.contains(t) || root?.contains(t) || sub?.contains(t));
+  // A press on the menu button this hangs from is left to the button, whose click closes the menu:
+  // closing on the way down would have the click open it again.
+  const onOwnButton = (t: EventTarget | null) =>
+    'el' in anchor && anchor.el.hasAttribute('aria-haspopup') && t instanceof Node && anchor.el.contains(t);
   const onPointer = (e: Event) => {
-    if (!within(e.target)) props.onClose();
+    if (!within(e.target) && !onOwnButton(e.target)) props.onClose();
   };
   const onScroll = (e: Event) => {
     if (!within(e.target)) dismiss(true);

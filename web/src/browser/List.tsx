@@ -6,6 +6,7 @@ import { browseUrl, viewUrl } from '../app/router';
 import { formatRelativeTime, formatSize } from '../lib/format';
 import { Icon, KindIcon } from '../lib/icons';
 import { createVirtualizer } from '../lib/virtual';
+import { MoreButton } from './EntryMenu';
 import { rowSlot } from './hooks';
 import { LinkTarget } from './LinkTarget';
 import { browserOrder, kindLabel, sortBy, type SortKey } from './order';
@@ -34,7 +35,7 @@ function FolderSize(props: { path: string }) {
   );
 }
 
-function Head(props: { acts: boolean; view: ViewProps }) {
+function Head(props: { view: ViewProps }) {
   const col = (key: SortKey, label: string, cls?: string) => {
     const on = () => browserOrder().sort.key === key;
     const desc = () => browserOrder().sort.dir === 'desc';
@@ -72,9 +73,8 @@ function Head(props: { acts: boolean; view: ViewProps }) {
       <span class="r hide-sm">{col('size', 'Size', 'r')}</span>
       {col('mtime', 'Modified', 'hide-sm')}
       {col('kind', 'Kind', 'hide-sm')}
-      <Show when={props.acts}>
-        <span class="hide-sm" />
-      </Show>
+      {/* over the `⋯` column */}
+      <span />
     </div>
   );
 }
@@ -112,13 +112,13 @@ export function List(props: ViewProps) {
 
   return (
     <div
-      class={rowSlot()?.actions ? 'scroll w' : 'scroll'}
+      class="scroll"
       ref={(el) => (scrollEl = el)}
       data-view="list"
       data-selecting={props.selecting() ? '' : undefined}
     >
       <div>
-        <Head acts={!!rowSlot()?.actions} view={props} />
+        <Head view={props} />
         <div
           class="vlist"
           role="listbox"
@@ -227,18 +227,15 @@ function Row(p: { entry: Entry; index: number; top: number; selected: boolean; c
       </div>
       <div class="c-mod hide-sm">{formatRelativeTime(p.entry.mtime)}</div>
       <div class="c-kind hide-sm">{kindLabel(p.entry)}</div>
-      <Show when={slot()?.actions}>
-        {(acts) => (
-          <div
-            class="c-acts hide-sm"
-            onDblClick={(e: MouseEvent) => e.stopPropagation()}
-            // Space presses the focused button; it must not reach the browser's toggle shortcut.
-            onKeyDown={(e: KeyboardEvent) => e.key === ' ' && e.stopPropagation()}
-          >
-            {acts()(p.entry)}
-          </div>
-        )}
-      </Show>
+      <div class="c-more">
+        <MoreButton
+          entry={p.entry}
+          open={(anchor) => {
+            p.props.contextSelect(p.index);
+            p.props.menu(p.index, anchor);
+          }}
+        />
+      </div>
     </div>
   );
 }

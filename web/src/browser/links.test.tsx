@@ -33,6 +33,7 @@ function props(entries: Entry[]): ViewProps {
     selectTo: () => {},
     contextSelect: () => {},
     pressSelect: () => {},
+    menu: () => {},
     open: () => {},
     bind: () => {},
   };

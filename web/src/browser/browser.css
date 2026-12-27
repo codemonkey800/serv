@@ -27,17 +27,14 @@
 @container (min-width:641px){.selbar .menu{left:0;right:auto}}
 
 /* list */
-.browser .lg,.browser .row{display:grid;grid-template-columns:56px minmax(0,1fr) 112px 148px 132px;align-items:center;padding-right:var(--s-4)}
+.browser .lg,.browser .row{display:grid;grid-template-columns:56px minmax(0,1fr) 112px 148px 132px 44px;align-items:center;padding-right:var(--s-4)}
 .browser .lg{position:sticky;top:0;margin:0 var(--gut-r) 0 var(--gut-l);z-index:5;height:36px;background:var(--c-bg);border-bottom:1px solid var(--c-border);font-size:var(--fs-xs);font-weight:var(--fw-medium);color:var(--c-text-3)}
 .browser .lg button{display:inline-flex;align-items:center;gap:4px;height:100%;color:inherit;font-weight:inherit}
 .browser .lg button:hover,.browser .lg .on{color:var(--c-text)}
 .browser .lg span.r{display:flex;justify-content:flex-end;padding-right:var(--s-4);height:100%}
 .browser .lg .i{width:13px;height:13px}
 .browser .lg .i.up{transform:rotate(180deg)}
-.browser .scroll.w .lg,.browser .scroll.w .row{grid-template-columns:56px minmax(0,1fr) 112px 148px 132px 116px}
-.c-acts{display:flex;justify-content:flex-end;gap:2px;visibility:hidden}
-.browser .row:hover .c-acts,.browser .row.sel .c-acts,.c-acts:focus-within{visibility:visible}
-.c-acts .ibtn{width:30px;height:30px}
+.c-more{display:flex;justify-content:flex-end}
 .vlist,.vgrid{position:relative;width:100%}
 .browser .row{position:absolute;top:0;left:var(--gut-l);right:var(--gut-r);height:var(--row-h);border-bottom:1px solid var(--c-border);cursor:default;font-size:var(--fs-md);background:transparent;transition:background var(--dur-fast);user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
 .browser .row:hover{background:var(--c-hover)}
@@ -95,6 +92,17 @@
   .browser .row:hover .chk,.browser .tile:hover .chk{visibility:visible}
   .browser .row:hover .c-ico .glyph{visibility:hidden}
 }
+
+/* The `⋯` button: a row's last cell, a tile's top right corner. Faded out rather than hidden, so
+   Tab still reaches it. */
+.browser .row .more{width:30px;height:30px}
+.browser .tile>.more{position:absolute;top:10px;right:10px;width:28px;height:28px;background:var(--c-surface)}
+.browser .tile>.more::after{content:"";position:absolute;inset:-8px}
+.browser .tile>.more:hover{background:var(--c-surface-2);color:var(--c-text)}
+.browser .more{opacity:0}
+.browser .row:hover .more,.browser .row.sel .more,.browser .row:focus-within .more,.browser .tile:hover .more,.browser .tile.sel .more,.browser .tile:focus-within .more,.browser .more[aria-expanded=true]{opacity:1}
+/* always there where nothing can hover */
+@media (hover:none){.browser .more{opacity:1}}
 
 .thumb{position:relative;border-radius:var(--r-sm);overflow:hidden;background:var(--c-sunken);display:grid;place-items:center}
 .thumb img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transition:transform 600ms var(--ease)}
@@ -154,8 +162,9 @@
   .bctl .ibtn{width:var(--hit);height:var(--hit)}
   .bctl .pop{position:static}
   .bctl .menu{position:absolute;left:12px;right:12px;top:100%;margin-top:4px;min-width:0}
-  .browser .lg,.browser .row,.browser .scroll.w .lg,.browser .scroll.w .row{grid-template-columns:48px minmax(0,1fr) auto;padding-right:var(--s-3)}
+  .browser .lg,.browser .row{grid-template-columns:48px minmax(0,1fr) auto;padding-right:var(--s-3)}
   .browser .row{height:56px}
+  .browser .row .more{width:var(--hit);height:var(--hit)}
   .meta-sm{display:block}
   .c-size{padding-right:0}
   .foot{display:none}
