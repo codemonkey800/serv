@@ -1,9 +1,9 @@
-// mkdir, rename, move and delete against the browser: call the route, drop stale listings, refresh,
+// mkdir, rename, move, copy and delete against the browser: call the route, drop stale listings, refresh,
 // and leave a sensible selection.
 import { flush } from 'solid-js';
 import { invalidate, listings } from '../api/cache';
-import { encodePath, mkdir, move, remove, rename } from '../api/client';
-import type { Entry } from '../api/types';
+import { copy, encodePath, mkdir, move, remove, rename } from '../api/client';
+import type { CopyResult, Entry } from '../api/types';
 import type { BrowserHandle } from '../browser/hooks';
 import { sizes } from '../browser/sizes';
 import { runBatch, type BatchOptions, type BatchResult } from './batch';
@@ -109,7 +109,7 @@ export async function deleteEntry(h: BrowserHandle, entry: Entry, trash = false)
 }
 
 /** `dir` and every folder above it, as the folder paths the size cache is keyed by. */
-function withAncestors(dir: string): string[] {
+export function withAncestors(dir: string): string[] {
   const parts = dir.split('/').filter(Boolean);
   return ['/', ...parts.map((_, i) => '/' + parts.slice(0, i + 1).join('/') + '/')];
 }
@@ -139,6 +139,36 @@ export async function moveEntry(h: BrowserHandle, entry: Entry, destDir: string)
     h.select(e.path);
   }
   return e;
+}
+
+/**
+ * Copies `entry` into the folder `destDir`, under a numbered name when `numbered` and its own is
+ * taken. When `destDir` is the browsed folder the copy is selected there. A copy that failed or was
+ * stopped may have made part of it, so the folder is refreshed either way.
+ */
+export async function copyEntry(
+  h: BrowserHandle,
+  entry: Entry,
+  destDir: string,
+  opts: { numbered?: boolean; signal?: AbortSignal } = {},
+): Promise<CopyResult> {
+  let made: CopyResult | undefined;
+  try {
+    made = await copy(
+      encodePath(entry.path),
+      encodePath(destDir),
+      { onConflict: opts.numbered ? 'rename' : 'fail' },
+      opts.signal,
+    );
+    return made;
+  } finally {
+    invalidateAfter(destDir, entry.isDir);
+    sizes.forget(withAncestors(destDir));
+    if (h.dir() === destDir) {
+      await h.refresh();
+      if (made && h.dir() === destDir) h.select(made.entry.path);
+    }
+  }
 }
 
 /**

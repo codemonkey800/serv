@@ -2,6 +2,7 @@ import { withPrefix } from '../app/prefix';
 import { ApiError, errorFromResponse, isAbort } from './error';
 import type {
   ArchiveFormat,
+  CopyResult,
   Entry,
   Info,
   Listing,
@@ -194,6 +195,22 @@ export const rename = (path: string, newName: string, signal?: AbortSignal) =>
 /** Moves `path` into the folder `dest`, keeping its name. */
 export const move = (path: string, dest: string, signal?: AbortSignal) =>
   writeJson<Entry>(servUrl('/api/fs/move'), { path, dest }, signal);
+
+/**
+ * Copies `path` into the folder `dest`, never replacing anything. `onConflict: 'rename'` numbers a
+ * taken name. A partial copy (207) resolves too: check `failed` and `stopped`.
+ */
+export const copy = (
+  path: string,
+  dest: string,
+  opts: { newName?: string; onConflict?: 'fail' | 'rename' } = {},
+  signal?: AbortSignal,
+) =>
+  writeJson<CopyResult>(
+    servUrl('/api/fs/copy'),
+    { path, dest, newName: opts.newName, onConflict: opts.onConflict === 'rename' ? 'rename' : undefined },
+    signal,
+  );
 
 /**
  * Deletes `path`. With `trash`, the caller was told it goes to the trash: a server that no longer

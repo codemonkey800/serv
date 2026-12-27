@@ -32,6 +32,24 @@ export interface Entry {
   hidden: boolean;
 }
 
+/** One entry a copy didn't make. `path` is root-relative with no trailing `/`, even for a folder. */
+export interface CopyFailure {
+  path: string;
+  isDir: boolean;
+  status: number;
+  message: string;
+}
+
+/** What `fs/copy` answers, with 200 or, when `failed` or `stopped`, 207. */
+export interface CopyResult {
+  /** The new entry, under its final name. */
+  entry: Entry;
+  copied: { files: number; folders: number };
+  failed: CopyFailure[];
+  /** The copy ended early, so entries can be neither copied nor in `failed`. */
+  stopped: boolean;
+}
+
 /** What the upload route does when the name is taken. */
 export type OnConflict = 'fail' | 'overwrite' | 'rename';
 

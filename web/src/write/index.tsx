@@ -1,4 +1,4 @@
-// Write mode: drag-and-drop, picker and camera uploads, pastes, new folder, rename, move and delete. Mounted only when
+// Write mode: drag-and-drop, picker and camera uploads, pastes, new folder, rename, move, copy and delete. Mounted only when
 // the server has a write operation on; each action also needs its operation in the folder's `can`. It plugs into the browser through its hooks.
 import { Portal, Show } from '@solidjs/web';
 import { createEffect, createMemo, createSignal, flush, onCleanup, onSettled, untrack } from 'solid-js';
@@ -8,22 +8,39 @@ import { currentInfo, refreshInfo } from '../api/info';
 import type { Entry, Op, OnConflict } from '../api/types';
 import { browseUrl, mode, navigate, viewUrl } from '../app/router';
 import { registerBatchActions, type BatchAction, type BatchContext } from '../browser/batch';
-import { registerEntryActions, type EntryAction, type EntryContext } from '../browser/entry';
+import {
+  registerEntryActions,
+  registerFolderActions,
+  type EntryAction,
+  type EntryContext,
+  type FolderAction,
+  type FolderContext,
+} from '../browser/entry';
 import { browserHandle, setRowSlot, type BrowserHandle } from '../browser/hooks';
 import { Icon } from '../lib/icons';
-import { useShortcut } from '../lib/keys';
+import { sizes } from '../browser/sizes';
 import { toast } from '../lib/toast';
 import { BatchProgress, type Batch } from './BatchProgress';
+import { CopyProgress, type CopyJob } from './CopyProgress';
 import { ConflictDialog, DeleteDialog, errorText, NewFolderDialog, RenameDialog } from './Dialogs';
 import { MoveDialog } from './MoveDialog';
 import { dragTarget, MoveDrag } from './MoveDrag';
 import { filesFromDrop, filesFromInput, type PickedFile } from './drop';
-import { nameError, stemLength, touchedDirs } from './names';
+import { nameError, parentDir, stemLength, touchedDirs } from './names';
 import { NewFileDialog } from './NewFileDialog';
 import { createFile } from './newfile';
 import { NewPasteDialog } from './PasteDialog';
 import { savePaste } from './paste';
-import { createFolder, deleteEntries, deleteEntry, moveEntries, moveEntry, renameEntry } from './ops';
+import {
+  copyEntry,
+  createFolder,
+  deleteEntries,
+  deleteEntry,
+  moveEntries,
+  moveEntry,
+  renameEntry,
+  withAncestors,
+} from './ops';
 import { QueuePanel } from './Queue';
 import { UploadButton } from './UploadButton';
 import { UploadQueue, type Sender, type UploadItem } from './uploads';
@@ -39,6 +56,7 @@ type Dialog =
   | { type: 'paste'; dir: string }
   | { type: 'rename'; entry: Entry }
   | { type: 'move'; entries: Entry[] }
+  | { type: 'copy'; entry: Entry }
   | { type: 'delete'; entries: Entry[] };
 
 /** Moving takes `rename`, or `read` and `delete` to take the entry out. The server decides. */
@@ -65,6 +83,10 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
   const [showQueue, setShowQueue] = createSignal(false, { ownedWrite: true });
   // The batch delete or move that is running or being reported, one at a time.
   const [batch, setBatch] = createSignal<Batch | null>(null, { ownedWrite: true });
+  // The Duplicate that is running, or the copy being reported.
+  const [copying, setCopying] = createSignal<CopyJob | null>(null, { ownedWrite: true });
+  // The folder "Upload here…" picks for. Null sends the picked files to the browsed folder.
+  let pickTarget: string | null = null;
   let picker: HTMLInputElement | undefined;
   let camera: HTMLInputElement | undefined;
   const browsing = () => mode() === 'browse';
@@ -102,6 +124,8 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
     onDone: (item: UploadItem) => {
       const dirs = touchedDirs(item.dir, item.name);
       dirs.forEach(invalidate);
+      // "Upload here…" fills a folder that isn't the browsed one: its row asks for its size again.
+      if (item.dir !== h.dir()) sizes.forget(withAncestors(item.dir));
       if (dirs.includes(h.dir())) refreshSoon();
     },
     onError: (item: UploadItem) => {
@@ -134,23 +158,41 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
     camera.accept = accept;
     camera.click();
   };
-  const openMkdir = () => browsing() && canMkdir() && setDialog({ type: 'mkdir' });
+  // Nothing new starts over a running batch, copy or dialog: the scrim stops the pointer, not Tab and Enter.
+  const idle = () => browsing() && !batch() && !copying() && !dialog();
+  const openMkdir = () => idle() && canMkdir() && setDialog({ type: 'mkdir' });
   // The folder is fixed when a dialog opens: the user may navigate while typing.
-  const openNewFile = () => browsing() && canEdit() && !dialog() && setDialog({ type: 'newfile', dir: h.dir() });
-  const openPaste = () => browsing() && canUpload() && !dialog() && setDialog({ type: 'paste', dir: h.dir() });
+  const openNewFile = () => idle() && canEdit() && setDialog({ type: 'newfile', dir: h.dir() });
+  const openPaste = () => idle() && canUpload() && setDialog({ type: 'paste', dir: h.dir() });
+  // Every way to the file picker comes through here, so a target left over from a cancelled
+  // "Upload here…" can't catch a later upload. The click must stay in the user's gesture.
+  const openPicker = (target: string | null = null) => {
+    pickTarget = target;
+    picker?.click();
+  };
   const startRename = (e: Entry | undefined) => {
-    if (!e || !browsing() || !canRename()) return;
+    if (!e || !idle() || !canRename()) return;
     if (h.view() === 'list') setRenaming(e.path);
     else setDialog({ type: 'rename', entry: e });
   };
-  // Nothing new starts over a running batch: the scrim stops the pointer, not Tab and Enter.
   const askMove = (entries: Entry[]) => {
-    if (!entries.length || !browsing() || !canMove() || batch()) return;
+    if (!entries.length || !idle() || !canMove()) return;
     setDialog({ type: 'move', entries });
   };
   const askDelete = (entries: Entry[]) => {
-    if (!entries.length || !browsing() || !canDelete() || batch()) return;
+    if (!entries.length || !idle() || !canDelete()) return;
     setDialog({ type: 'delete', entries });
+  };
+  const askCopy = (entry: Entry) => idle() && setDialog({ type: 'copy', entry });
+  const duplicate = (entry: Entry) => {
+    if (!idle()) return;
+    const dest = parentDir(entry.path);
+    setCopying({
+      verb: 'duplicate',
+      name: entry.name,
+      dest,
+      run: (signal) => copyEntry(h, entry, dest, { numbered: true, signal }),
+    });
   };
   // A refused trash delete may mean serv was restarted without --trash since the page loaded.
   // The dialog then closes, so deleting for good takes a new one that says so.
@@ -203,6 +245,16 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
   };
   const writeEntryActions = (ctx: EntryContext): EntryAction[] => {
     const out: EntryAction[] = [];
+    const { entry, can } = ctx;
+    // A search result's menu has no row to upload from.
+    if (entry.isDir && can.includes('upload') && ctx.where === 'browser')
+      out.push({
+        id: 'upload-here',
+        label: 'Upload here…',
+        icon: 'upload',
+        group: 'change',
+        run: (c) => idle() && openPicker(c.entry.path),
+      });
     if (ctx.can.includes('rename'))
       out.push({
         id: 'rename',
@@ -214,17 +266,31 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
         run: (c) => startRename(c.entry),
       });
     if (movable(ctx.can)) out.push({ ...MOVE, group: 'change', run: (c) => askMove([c.entry]) });
+    // The server never copies a link. Past the browsed folder nothing is known to offer a copy by.
+    if (!entry.isSymlink && can.includes('read') && ctx.dir === h.dir()) {
+      if (currentInfo()?.writable)
+        out.push({ id: 'copy-to', label: 'Copy to…', icon: 'copyto', group: 'change', run: (c) => askCopy(c.entry) });
+      if (can.includes(entry.isDir ? 'mkdir' : 'upload'))
+        out.push({ id: 'duplicate', label: 'Duplicate', icon: 'files', group: 'change', run: (c) => duplicate(c.entry) });
+    }
     if (ctx.can.includes('delete')) out.push({ ...DELETE, group: 'delete', run: (c) => askDelete([c.entry]) });
+    return out;
+  };
+  const writeFolderActions = (ctx: FolderContext): FolderAction[] => {
+    const out: FolderAction[] = [];
+    const add = (op: Op, action: Omit<FolderAction, 'group'>) => {
+      if (ctx.can.includes(op)) out.push({ ...action, group: 'new' });
+    };
+    add('mkdir', { id: 'new-folder', label: 'New folder', icon: 'folderplus', kbd: 'Shift+N', keys: ['shift+n'], run: openMkdir });
+    add('edit', { id: 'new-file', label: 'New file', icon: 'fileplus', kbd: 'Shift+F', keys: ['shift+f'], run: openNewFile });
+    add('upload', { id: 'new-paste', label: 'New paste', icon: 'paste', kbd: 'Shift+P', keys: ['shift+p'], run: openPaste });
+    add('upload', { id: 'upload', label: 'Upload', icon: 'upload', run: () => idle() && openPicker() });
     return out;
   };
   // After the browser's own actions, which register at 0.
   onSettled(() => registerBatchActions(writeActions, 1, [...MOVE_KEYS, ...DELETE_KEYS]));
   onSettled(() => registerEntryActions(writeEntryActions, 1, ['F2', ...MOVE_KEYS, ...DELETE_KEYS]));
-
-  const opts = { scope: 'browser' as const };
-  useShortcut('shift+n', openMkdir, opts);
-  useShortcut('shift+f', openNewFile, opts);
-  useShortcut('shift+p', openPaste, opts);
+  onSettled(() => registerFolderActions(writeFolderActions, 1, ['shift+n', 'shift+f', 'shift+p']));
 
   // ---- browser row additions ----
   // Dragging and the inline rename field. With neither rename nor move there is nothing to add, so no
@@ -249,9 +315,11 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
       });
     },
   );
-  // Leaving the folder ends an inline rename.
+  // Leaving the folder ends an inline rename and forgets where "Upload here…" was picking for.
   createEffect(h.dir, (d, prev) => {
-    if (prev !== undefined && d !== prev) setRenaming(null);
+    if (prev === undefined || d === prev) return;
+    setRenaming(null);
+    pickTarget = null;
   });
 
   // ---- drop target ----
@@ -330,7 +398,7 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
           <Icon name="paste" />
           New paste
         </button>
-        <UploadButton variant="bar" dir={h.dir()} onFiles={() => picker?.click()} onCamera={takeCapture} onPaste={openPaste} onNewFile={canEdit() ? openNewFile : undefined} />
+        <UploadButton variant="bar" dir={h.dir()} onFiles={() => openPicker()} onCamera={takeCapture} onPaste={openPaste} onNewFile={canEdit() ? openNewFile : undefined} />
       </Show>
     </span>
   );
@@ -346,9 +414,12 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
           ref={(el: HTMLInputElement) => (picker = el)}
           onChange={(e: Event) => {
             const el = e.currentTarget as HTMLInputElement;
-            enqueue(filesFromInput(el.files));
+            const target = pickTarget ?? h.dir();
+            pickTarget = null;
+            enqueue(filesFromInput(el.files), target);
             el.value = '';
           }}
+          onCancel={() => (pickTarget = null)}
         />
         <input
           type="file"
@@ -375,7 +446,7 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
           <UploadButton
             variant="fab"
             dir={h.dir()}
-            onFiles={() => picker?.click()}
+            onFiles={() => openPicker()}
             onCamera={takeCapture}
             onPaste={openPaste}
             onNewFile={canEdit() ? openNewFile : undefined}
@@ -409,7 +480,7 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
           handle={h}
           enabled={() => browsing() && canMove()}
           onMove={(e, d) => moveEntry(h, e, d)}
-          onMoveMany={(entries, d) => !batch() && moveMany(entries, d)}
+          onMoveMany={(entries, d) => !batch() && !copying() && moveMany(entries, d)}
         />
       </Show>
       <Show when={showQueue() && queue.items.length > 0 && (queue.version(), true)}>
@@ -464,6 +535,19 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
                 onClose={close}
               />
             );
+          if (v.type === 'copy')
+            return (
+              <MoveDialog
+                verb="copy"
+                entries={[v.entry]}
+                onMove={async (dest, signal) => {
+                  const result = await copyEntry(h, v.entry, dest, { signal });
+                  // The toast, or the report of what wasn't copied, once this dialog has closed.
+                  setCopying({ verb: 'copy', name: v.entry.name, dest, run: () => Promise.resolve(result) });
+                }}
+                onClose={close}
+              />
+            );
           return (
             <DeleteDialog
               entries={v.entries}
@@ -479,7 +563,8 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
         }}
       </Show>
       <Show when={batch()}>{(b) => <BatchProgress batch={b()} onClose={() => setBatch(null)} />}</Show>
-      <Show when={!dialog() && !batch() && conflict()}>
+      <Show when={copying()}>{(j) => <CopyProgress job={j()} onClose={() => setCopying(null)} />}</Show>
+      <Show when={!dialog() && !batch() && !copying() && conflict()}>
         {(c) => (
           <ConflictDialog
             item={c()}

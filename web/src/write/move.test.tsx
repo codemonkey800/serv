@@ -399,7 +399,7 @@ describe('move dialog', () => {
 describe('move gating', () => {
   it('offers Move with read and delete and no rename', async () => {
     const { container } = await mount({ defaultCan: ['read', 'delete'] });
-    expect(menuOf(container, '/d/b.txt')).toEqual(['Open', 'Move to…', 'Delete']);
+    expect(menuOf(container, '/d/b.txt')).toEqual(['Open', 'Move to…', 'Copy to…', 'Delete']);
     openFromRow(container, '/d/b.txt');
     expect(dlg()).toBeInTheDocument();
   });
@@ -425,7 +425,7 @@ describe('move gating', () => {
 
   it('offers Move with rename', async () => {
     const b = await mount({ defaultCan: ['read', 'rename'] });
-    expect(menuOf(b.container, '/d/b.txt')).toEqual(['Open', 'Rename', 'Move to…']);
+    expect(menuOf(b.container, '/d/b.txt')).toEqual(['Open', 'Rename', 'Move to…', 'Copy to…']);
   });
 });
 

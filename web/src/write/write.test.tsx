@@ -196,7 +196,7 @@ const closeMenu = () => {
   fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
   flush();
 };
-const ALL_ITEMS = ['Open↵', 'RenameF2', 'Move to…Shift+M', 'DeleteDel'];
+const ALL_ITEMS = ['Open↵', 'RenameF2', 'Move to…Shift+M', 'Copy to…', 'Duplicate', 'DeleteDel'];
 const toasts = () => [...document.querySelectorAll('.toast')].map((t) => t.textContent);
 
 describe('write layer gating', () => {
@@ -851,7 +851,7 @@ describe('per-operation gating', () => {
     expect(screen.queryByRole('alertdialog')).toBeNull();
     fireEvent.contextMenu(row, { clientX: 5, clientY: 5 });
     flush();
-    expect(menuItems()).toEqual(['Open↵']);
+    expect(menuItems()).toEqual(['Open↵', 'Copy to…', 'Duplicate']);
     closeMenu();
 
     const root = container.querySelector('[data-browser]')!;
@@ -892,7 +892,7 @@ describe('per-operation gating', () => {
 
     fireEvent.contextMenu(row, { clientX: 5, clientY: 5 });
     flush();
-    expect(menuItems()).toEqual(['Open↵', 'RenameF2', 'Move to…Shift+M']);
+    expect(menuItems()).toEqual(['Open↵', 'RenameF2', 'Move to…Shift+M', 'Copy to…']);
     closeMenu();
     press('Delete');
     press('Backspace', { metaKey: true });
@@ -911,7 +911,7 @@ describe('per-operation gating', () => {
     fireEvent.contextMenu(row, { clientX: 5, clientY: 5 });
     flush();
     // Moving takes `read` and `delete` too.
-    expect(menuItems()).toEqual(['Open↵', 'Move to…Shift+M', 'DeleteDel']);
+    expect(menuItems()).toEqual(['Open↵', 'Move to…Shift+M', 'Copy to…', 'DeleteDel']);
     closeMenu();
     press('F2');
     expect(screen.queryByLabelText(/^Rename /)).toBeNull();
@@ -922,7 +922,8 @@ describe('per-operation gating', () => {
   it('read only inside a writable server shows no write controls', async () => {
     const { container } = await mount(files(), { can: ['read'] });
     openMenu(container, '/d/b.txt');
-    expect(menuItems()).toEqual(['Open↵']);
+    // Copy to… only reads here: the destination may allow it.
+    expect(menuItems()).toEqual(['Open↵', 'Copy to…']);
     expect(button('Upload')).toBeNull();
     expect(button(/New folder/)).toBeNull();
   });

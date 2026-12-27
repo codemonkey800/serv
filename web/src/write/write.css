@@ -75,6 +75,8 @@
 .dl-fails div{align-items:flex-start}
 .dl-fails div>span{display:flex;flex-direction:column;min-width:0}
 .dl-fails div>span>small{margin:0;font-family:inherit;white-space:normal;overflow-wrap:anywhere;color:var(--c-danger)}
+/* A copy's failures are paths, which wrap so the name at the end stays readable. */
+.dl-fails .dl-path{overflow-wrap:anywhere}
 
 /* move dialog: the delete list's look, taller, with each row a button */
 .mv-list{max-height:240px;min-height:72px}

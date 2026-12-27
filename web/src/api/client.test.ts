@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  copy,
   downloadUrl,
   editFile,
   fetchList,
@@ -275,6 +276,44 @@ describe('requests', () => {
     expect(lastUrl(f)).toBe('/__serv/api/fs/upload?path=/d/&name=a.txt&onConflict=rename');
     await upload('/d/', 'a.txt', new Blob(['hi']), { onConflict: 'fail' });
     expect(lastUrl(f)).toBe('/__serv/api/fs/upload?path=/d/&name=a.txt');
+  });
+});
+
+describe('copy', () => {
+  const answer = { entry: { name: 'a.txt' }, copied: { files: 1, folders: 0 }, failed: [], stopped: false };
+  const body = (f: ReturnType<typeof stubFetch>) => JSON.parse(lastInit(f).body as string);
+
+  it('posts both paths as given with the write header, and leaves the defaults out', async () => {
+    const f = stubFetch(json(answer));
+    const ac = new AbortController();
+    expect(await copy('/d/a%20b.txt', '/e%23/', {}, ac.signal)).toEqual(answer);
+    expect(lastUrl(f)).toBe('/__serv/api/fs/copy');
+    expect(lastInit(f).method).toBe('POST');
+    expect(lastInit(f).signal).toBe(ac.signal);
+    expect((lastInit(f).headers as Record<string, string>)['X-Serv-Write']).toBe('1');
+    expect((lastInit(f).headers as Record<string, string>)['X-Serv-UI']).toBe('1');
+    expect(body(f)).toStrictEqual({ path: '/d/a%20b.txt', dest: '/e%23/' });
+  });
+
+  it('sends newName and onConflict=rename, and never onConflict=fail', async () => {
+    const f = stubFetch(json(answer));
+    await copy('/a', '/e/', { newName: 'b c', onConflict: 'fail' });
+    expect(body(f)).toStrictEqual({ path: '/a', dest: '/e/', newName: 'b c' });
+    await copy('/a', '/e/', { onConflict: 'rename' });
+    expect(body(f)).toStrictEqual({ path: '/a', dest: '/e/', onConflict: 'rename' });
+  });
+
+  it('resolves a partial copy (207)', async () => {
+    const partial = { ...answer, failed: [{ path: '/d/l', isDir: false, status: 403, message: 'symlinks are not copied' }] };
+    stubFetch(json(partial, 207));
+    expect(await copy('/d/', '/e/')).toEqual(partial);
+  });
+
+  it("rejects a taken name with the server's message", async () => {
+    stubFetch(json({ error: 'conflict', message: 'the name is taken in the destination' }, 409));
+    const e = await copy('/a', '/e/').catch((x) => x);
+    expect(e).toBeInstanceOf(ApiError);
+    expect(e).toMatchObject({ code: 'conflict', status: 409, message: 'the name is taken in the destination' });
   });
 });
 
