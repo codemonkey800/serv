@@ -408,7 +408,12 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
         )}
       </Show>
       <Show when={browsing()}>
-        <MoveDrag handle={h} enabled={() => browsing() && canMove()} onMove={(e, d) => moveEntry(h, e, d)} />
+        <MoveDrag
+          handle={h}
+          enabled={() => browsing() && canMove()}
+          onMove={(e, d) => moveEntry(h, e, d)}
+          onMoveMany={(entries, d) => !batch() && moveMany(entries, d)}
+        />
       </Show>
       <Show when={showQueue() && queue.items.length > 0 && (queue.version(), true)}>
         <QueuePanel

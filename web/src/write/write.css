@@ -95,6 +95,11 @@
 /* drop target while an entry is dragged: the upload overlay's look at row size */
 .browser .row.drop-to,.browser .tile.drop-to{outline:2px dashed var(--c-accent);outline-offset:-2px;background:var(--c-accent-soft)}
 
+/* follows the pointer while several entries are dragged; kept off screen while the browser pictures it */
+.drag-img{position:fixed;top:-1000px;left:0;display:flex;align-items:center;gap:var(--s-2);max-width:260px;padding:6px 8px 6px 12px;background:var(--c-surface);border:1px solid var(--c-border-strong);border-radius:var(--r-sm);font-size:var(--fs-sm);color:var(--c-text)}
+.drag-img span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.drag-img b{flex:none;min-width:22px;padding:0 6px;border-radius:var(--r-lg);background:var(--c-accent);color:var(--c-accent-ink);font:var(--fw-medium) var(--fs-xs)/20px var(--font-mono);text-align:center}
+
 /* inline rename in the list view */
 .browser .ren{display:flex;min-width:0}
 .browser .ren .inp{height:30px;padding:0 8px;font-size:var(--fs-md)}

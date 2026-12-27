@@ -745,6 +745,140 @@ describe('drag a row or tile onto a folder', () => {
     expect(writes[0].body).toEqual({ path: '/d/a.txt', dest: '/d/sub/' });
     expect(container.querySelector('[data-path="/d/a.txt"]')).toBeNull();
   });
+
+  describe('a selection', () => {
+    const [A, B, C] = ['/d/a.txt', '/d/b.txt', '/d/c.txt'];
+    const selectedRows = (c: HTMLElement) =>
+      [...c.querySelectorAll('[role=option][aria-selected=true]')].map((r) => r.getAttribute('data-path'));
+    const pick = (...paths: string[]) => {
+      setPicked(paths);
+      flush();
+    };
+    /** Starts a drag whose `dataTransfer` takes a drag image, as a browser's does. */
+    const grab = (c: HTMLElement, p: string) => {
+      const setDragImage = vi.fn((image: Element) => expect(image.isConnected).toBe(true));
+      const ev = drag('dragstart', []);
+      Object.assign(ev.dt, { setDragImage });
+      at(c, p).dispatchEvent(ev);
+      flush();
+      return { ev, setDragImage };
+    };
+    const dropOn = async (c: HTMLElement, p: string) => {
+      hover(c, p);
+      at(c, p).dispatchEvent(drag('drop'));
+      await settle();
+    };
+    const folders = () => ({
+      ...tree(),
+      '/d/': [entry(D, 'one', 'directory'), entry(D, 'two', 'directory'), entry(D, 'a.txt', 'text')],
+      '/d/one/': [],
+      '/d/two/': [],
+    });
+
+    it('moves every selected entry when one of them is dragged', async () => {
+      const { container, writes, state } = await mount();
+      pick(A, B, C);
+      grab(container, B);
+      const before = state.listed[D];
+      await dropOn(container, '/d/sub/');
+      expect(writes.map((w) => w.body)).toEqual([A, B, C].map((path) => ({ path, dest: '/d/sub/' })));
+      expect(state.listed[D] - before).toBe(1);
+      expect(toasts()).toContain('Moved 3 items to /d/sub/');
+      expect(container.querySelectorAll('[role=option]')).toHaveLength(1);
+      expect(container.querySelector('.drop-to')).toBeNull();
+    });
+
+    it('moves only an entry from outside it, and keeps the selection', async () => {
+      const { container, writes } = await mount();
+      pick(B, C);
+      const { setDragImage } = grab(container, A);
+      await dropOn(container, '/d/sub/');
+      expect(writes.map((w) => w.body)).toEqual([{ path: A, dest: '/d/sub/' }]);
+      expect(selectedRows(container)).toEqual([B, C]);
+      expect(setDragImage).not.toHaveBeenCalled();
+    });
+
+    it('shows the name and the count on the drag image until the drag ends', async () => {
+      const { container } = await mount();
+      pick(A, B, C);
+      const { setDragImage } = grab(container, B);
+      expect(setDragImage).toHaveBeenCalledOnce();
+      const image = setDragImage.mock.calls[0][0];
+      expect(image.querySelector('span')!.textContent).toBe('b.txt');
+      expect(image.querySelector('b')!.textContent).toBe('3');
+      at(container, B).dispatchEvent(drag('dragend'));
+      expect(image.isConnected).toBe(false);
+      expect(document.querySelector('.drag-img')).toBeNull();
+    });
+
+    it("keeps the browser's drag image for one selected entry", async () => {
+      const { container } = await mount();
+      pick(A);
+      const { setDragImage } = grab(container, A);
+      expect(setDragImage).not.toHaveBeenCalled();
+      expect(document.querySelector('.drag-img')).toBeNull();
+    });
+
+    it('never drops onto a folder that is being dragged', async () => {
+      const { container, writes } = await mount({}, folders());
+      pick('/d/one/', A);
+      start(container, A);
+      hover(container, '/d/two/');
+      expect(hover(container, '/d/one/').defaultPrevented).toBe(false);
+      expect(container.querySelector('.drop-to')).toBeNull();
+      at(container, '/d/one/').dispatchEvent(drag('drop'));
+      await settle();
+      expect(writes).toHaveLength(0);
+      // That drop ended the drag, so grab again.
+      start(container, A);
+      await dropOn(container, '/d/two/');
+      expect(writes.map((w) => w.body)).toEqual([
+        { path: '/d/one/', dest: '/d/two/' },
+        { path: A, dest: '/d/two/' },
+      ]);
+    });
+
+    it('reports what failed on the drop and keeps it selected', async () => {
+      const t = tree();
+      t['/d/sub/'].push(entry('/d/sub/', 'b.txt'));
+      const { container, writes } = await mount({}, t);
+      pick(A, B, C);
+      start(container, A);
+      await dropOn(container, '/d/sub/');
+      expect(writes).toHaveLength(3);
+      const report = screen.getByRole('alertdialog', { name: 'Moved 2 of 3' });
+      expect(report.querySelector('.dl-fails')).toHaveTextContent('b.txt' + 'that name is already taken');
+      expect(selectedRows(container)).toEqual([B]);
+    });
+
+    it.each(['pending', 'loaded'])('refuses a folder that can take none of them (%s listing)', async (listing) => {
+      const t = tree();
+      t['/d/sub/'].push(entry('/d/sub/', 'a.txt'), entry('/d/sub/', 'b.txt'));
+      const { container, writes } = await mount({}, t);
+      pick(A, B);
+      start(container, A);
+      hover(container, '/d/sub/');
+      if (listing === 'loaded') {
+        await settle();
+        expect(hover(container, '/d/sub/').defaultPrevented).toBe(false);
+        expect(container.querySelector('.drop-to')).toBeNull();
+      }
+      at(container, '/d/sub/').dispatchEvent(drag('drop'));
+      await settle();
+      expect(writes).toHaveLength(0);
+    });
+
+    it('works on tiles in the grid view', async () => {
+      setView('grid');
+      const { container, writes } = await mount();
+      pick(A, C);
+      const { setDragImage } = grab(container, C);
+      expect(setDragImage).toHaveBeenCalledOnce();
+      await dropOn(container, '/d/sub/');
+      expect(writes.map((w) => w.body)).toEqual([A, C].map((path) => ({ path, dest: '/d/sub/' })));
+      expect(toasts()).toContain('Moved 2 items to /d/sub/');
+    });
+  });
 });
 
 describe('moving several', () => {
