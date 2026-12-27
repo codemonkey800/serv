@@ -15,6 +15,10 @@
 //! something), counts the tree against [`MAX_ENTRIES`] and [`MAX_COPY_BYTES`] (over either limit is
 //! a 403 or 507 respectively), and only then removes what is replaced and copies.
 //!
+//! A cancel never leaves a destination removed with nothing in its place. A file that replaces a
+//! folder is written in full to its part file before the folder is removed, and one that replaces
+//! a link is copied without looking for a cancel once the link is gone.
+//!
 //! The tree is walked like a listing: names the share hides, macOS probe names and folders the
 //! caller can't read are skipped silently (reporting them would leak their names). A symlink is
 //! never followed: one inside the tree is a failed entry (403), one named as the source is a 403.
@@ -514,12 +518,21 @@ fn copy_with(job: &Job, on_remove: impl FnOnce()) -> WriteResult<Outcome> {
 
     let replaced = existing.is_some();
     let file_over_file = !src.is_dir && existing.as_ref().is_some_and(|m| m.is_file());
+    // A file that takes a folder's place is written in full before the folder goes, so a
+    // cancel, or a copy that fails partway, leaves the folder there.
+    let staged = if !src.is_dir && existing.as_ref().is_some_and(|m| m.is_dir()) {
+        let up = write::prepare_over_folder(ctx, &job.dest_parent, &job.dest_name)?;
+        let open = || open_source(ctx, src);
+        Some(stage_file(job, up, open, &job.cancel, None)?)
+    } else {
+        None
+    };
     if replaced && !file_over_file {
         // Nothing is removed for a copy that can't happen, or that nobody is waiting for.
         if job.cancel.load(Ordering::Relaxed) {
             return Err(WriteError::Conflict(CANCELLED));
         }
-        if !src.is_dir {
+        if !src.is_dir && staged.is_none() {
             check_source_file(ctx, src, job.max_upload)?;
         }
         write::delete_replaced(ctx, &job.dest_rest)?;
@@ -542,14 +555,27 @@ fn copy_with(job: &Job, on_remove: impl FnOnce()) -> WriteResult<Outcome> {
             _ if file_over_file => OnConflict::Overwrite,
             _ => OnConflict::Fail,
         };
-        let placed = copy_file(
-            job,
-            || open_source(ctx, src),
-            &job.dest_parent,
-            &job.dest_name,
-            on_conflict,
-            None,
-        )
+        let placed = if let Some(staged) = staged {
+            staged.place(ctx)
+        } else {
+            // Something was removed for this file (a link), so it is placed even if the request
+            // is cancelled from here on.
+            let unstoppable = AtomicBool::new(false);
+            let cancel = if replaced && !file_over_file {
+                &unstoppable
+            } else {
+                &job.cancel
+            };
+            copy_file(
+                job,
+                || open_source(ctx, src),
+                &job.dest_parent,
+                &job.dest_name,
+                on_conflict,
+                cancel,
+                None,
+            )
+        }
         .map_err(|e| taken_since(job.on_taken, e))?;
         out.dest_rel = rel_string(&parent.asked.join(&placed.entry.name));
         out.entry = Some(placed.entry);
@@ -900,6 +926,7 @@ fn walk(job: &Job, top: Dir, tally: &mut Tally) -> bool {
                             &dir.dest_raw,
                             &kid.name,
                             OnConflict::Fail,
+                            &job.cancel,
                             Some(&mut remaining),
                         );
                         // Count the listed size even if the destination refused the file.
@@ -933,6 +960,23 @@ fn walk(job: &Job, top: Dir, tally: &mut Tally) -> bool {
     false
 }
 
+/// A file copied into its part file and not yet placed. The part is removed when this is
+/// dropped.
+struct Staged {
+    up: write::UploadTarget,
+    out: fs::File,
+    guard: PartGuard,
+}
+
+impl Staged {
+    fn place(self, ctx: &Ctx) -> WriteResult<write::Placed> {
+        let Staged { up, out, guard } = self;
+        let placed = write::finish_upload(ctx, &up, out);
+        drop(guard);
+        placed
+    }
+}
+
 /// Opens the source as checked by the caller and copies it through the upload code. A cancel
 /// stops it partway, and then nothing is placed and no part file is left.
 fn copy_file(
@@ -941,16 +985,28 @@ fn copy_file(
     dest_dir_raw: &str,
     name: &str,
     on_conflict: OnConflict,
-    mut remaining: Option<&mut u64>,
+    cancel: &AtomicBool,
+    remaining: Option<&mut u64>,
 ) -> WriteResult<write::Placed> {
-    let (ctx, max) = (&job.ctx, job.max_upload);
     let up = write::prepare_upload(
-        ctx,
+        &job.ctx,
         dest_dir_raw,
         name,
         on_conflict,
         Preconditions::default(),
     )?;
+    stage_file(job, up, open, cancel, remaining)?.place(&job.ctx)
+}
+
+/// Writes the source into the part file of `up`.
+fn stage_file(
+    job: &Job,
+    up: write::UploadTarget,
+    open: impl FnOnce() -> WriteResult<fs::File>,
+    cancel: &AtomicBool,
+    mut remaining: Option<&mut u64>,
+) -> WriteResult<Staged> {
+    let (ctx, max) = (&job.ctx, job.max_upload);
     let mut input = open()?;
     let len = input.metadata()?.len();
     let budget = remaining.as_deref().copied().unwrap_or(u64::MAX);
@@ -964,10 +1020,10 @@ fn copy_file(
     // The part file starts private when a mode will be set on it, as an upload's does.
     let private = ctx.upload_mode.is_some();
     let mut out = write::open_part(ctx, &up, private)?;
-    let _guard = PartGuard::new(ctx, &up);
+    let guard = PartGuard::new(ctx, &up);
     // One byte past the limit tells a file that grew while it was copied.
     let limit = budget.min(max.unwrap_or(u64::MAX)).saturating_add(1);
-    let written = copy_bytes(&mut input, &mut out, limit, &job.cancel)?;
+    let written = copy_bytes(&mut input, &mut out, limit, cancel)?;
     if written > budget {
         return Err(WriteError::Conflict(COPY_BYTES_EXCEEDED));
     }
@@ -981,8 +1037,8 @@ fn copy_file(
         out.sync_all()?;
     }
     // Flushing a large file takes a while, so look once more before it is placed.
-    stop_if(&job.cancel)?;
-    write::finish_upload(ctx, &up, out)
+    stop_if(cancel)?;
+    Ok(Staged { up, out, guard })
 }
 
 /// Copies at most `limit` bytes of `input` into `out`, looking for a cancel between chunks. Each
@@ -1601,6 +1657,65 @@ mod tests {
         fs::remove_file(tmp.path().join("dst")).unwrap();
         copy(&j).unwrap_err();
         assert_eq!(names(), ["src"]);
+    }
+
+    /// The names at the root: a part file left behind would be among them.
+    fn root_names(root: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cancel_after_a_folder_is_removed_still_leaves_the_file_there() {
+        let tmp = tempfile::tempdir().unwrap();
+        put(tmp.path(), "src", "new");
+        put(tmp.path(), "dst/keep.txt", "keep");
+        let mut j = job(ctx_for(tmp.path()), Limits::default());
+        j.src.is_dir = false;
+        // The client goes away just as the folder has been removed.
+        let out = copy_with(&j, || j.cancel.store(true, Ordering::Relaxed)).unwrap();
+        assert!(out.replaced);
+        assert_eq!(read(tmp.path(), "dst"), "new");
+        assert_eq!(root_names(tmp.path()), ["dst", "src"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cancel_after_a_link_is_removed_still_leaves_the_file_there() {
+        let tmp = tempfile::tempdir().unwrap();
+        put(tmp.path(), "src", "new");
+        put(tmp.path(), "linked", "old");
+        std::os::unix::fs::symlink("linked", tmp.path().join("dst")).unwrap();
+        let mut j = job(ctx_for(tmp.path()), Limits::default());
+        j.src.is_dir = false;
+        copy_with(&j, || j.cancel.store(true, Ordering::Relaxed)).unwrap();
+        assert!(
+            fs::symlink_metadata(tmp.path().join("dst"))
+                .unwrap()
+                .is_file()
+        );
+        assert_eq!(read(tmp.path(), "dst"), "new");
+        assert_eq!(read(tmp.path(), "linked"), "old");
+        assert_eq!(root_names(tmp.path()), ["dst", "linked", "src"]);
+    }
+
+    #[test]
+    fn a_cancelled_file_copy_keeps_the_folder_it_would_replace() {
+        let tmp = tempfile::tempdir().unwrap();
+        put(tmp.path(), "src", "new");
+        put(tmp.path(), "dst/keep.txt", "keep");
+        let mut j = job(ctx_for(tmp.path()), Limits::default());
+        j.src.is_dir = false;
+        j.cancel.store(true, Ordering::Relaxed);
+        let err = copy(&j).unwrap_err();
+        assert!(matches!(err, WriteError::Conflict(CANCELLED)), "{err:?}");
+        assert_eq!(read(tmp.path(), "dst/keep.txt"), "keep");
+        assert_eq!(root_names(tmp.path()), ["dst", "src"]);
     }
 
     #[test]
