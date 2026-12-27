@@ -1120,6 +1120,29 @@ describe('batch delete', () => {
     expect(selectedRows(container)).toEqual(['/d/b.txt']);
   });
 
+  it.each([
+    { gone: ['/d/b.txt'], says: false, left: ['/d/c.txt'] },
+    { gone: ['/d/a.txt'], says: true, left: ['/d/b.txt'] },
+  ])('says they are still selected only when some are ($gone left the folder)', async ({ gone, says, left }) => {
+    const { container, state } = await mount();
+    const release = hold(state);
+    state.refuse['/d/b.txt'] = 'no such file';
+    if (says) state.refuse['/d/a.txt'] = 'no such file';
+    pick('/d/a.txt', '/d/b.txt');
+    press('Delete');
+    await settle();
+    click(screen.getByRole('button', { name: 'Delete permanently' }));
+    await settle();
+    // Removed by someone else while the batch ran.
+    state.entries = state.entries.filter((e) => !gone.includes(e.path));
+    release();
+    await settle();
+    const report = screen.getByRole('alertdialog', { name: /^Deleted / });
+    if (says) expect(report).toHaveTextContent('still selected');
+    else expect(report).not.toHaveTextContent('still selected');
+    expect(selectedRows(container)).toEqual(left);
+  });
+
   it('a trash refusal rechecks the server, so the next dialog says it is permanent', async () => {
     const { state } = await mount(files(), { trashExpiry: 86400 });
     state.refuse['/d/a.txt'] = 'the trash is off';

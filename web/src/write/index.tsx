@@ -2,7 +2,7 @@
 // the server has a write operation on; each action also needs its operation in the folder's `can`. It plugs into the browser through its hooks.
 import { For, Portal, Show } from '@solidjs/web';
 import type { JSX } from '@solidjs/web';
-import { createEffect, createMemo, createSignal, onCleanup, onSettled, untrack } from 'solid-js';
+import { createEffect, createMemo, createSignal, flush, onCleanup, onSettled, untrack } from 'solid-js';
 import { invalidate } from '../api/cache';
 import { isApiError } from '../api/error';
 import { currentInfo, refreshInfo } from '../api/info';
@@ -175,7 +175,12 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
   // ---- batches ----
   const startBatch = (verb: Batch['verb'], entries: Entry[], success: string, run: Batch['run']) => {
     const dir = h.dir();
-    setBatch({ verb, total: entries.length, success, run, kept: () => h.dir() === dir });
+    const kept = (paths: ReadonlySet<string>) => {
+      // Writes are batched; flush so the selection the batch left is readable.
+      flush();
+      return h.dir() === dir && h.selection().some((e) => paths.has(e.path));
+    };
+    setBatch({ verb, total: entries.length, success, run, kept });
   };
   const deleteMany = (entries: Entry[], trash: boolean) =>
     startBatch('delete', entries, `Deleted ${entries.length.toLocaleString()} items`, async (opts) => {

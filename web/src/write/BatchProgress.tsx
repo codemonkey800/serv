@@ -19,8 +19,11 @@ export interface Batch {
   run: (opts: BatchOptions) => Promise<BatchResult<Entry>[]>;
   /** The toast after a full success. */
   success: string;
-  /** Whether what didn't go is still selected: not when the folder has changed since. */
-  kept: () => boolean;
+  /**
+   * Whether any of these entries, which didn't go, is still selected. None is when the folder has
+   * changed since, or when they have all left it.
+   */
+  kept: (paths: ReadonlySet<string>) => boolean;
 }
 
 const WORDS = {
@@ -56,7 +59,8 @@ export function BatchProgress(props: { batch: Batch; onClose: () => void }) {
           props.onClose();
           return;
         }
-        setReport({ failed, skipped, moved: batch.total - failed.length - skipped, kept: batch.kept() });
+        const left = new Set(results.filter((r) => r.status !== 'ok').map((r) => r.item.path));
+        setReport({ failed, skipped, moved: batch.total - failed.length - skipped, kept: batch.kept(left) });
       },
       (x) => {
         clearTimeout(timer);
