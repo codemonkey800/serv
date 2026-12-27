@@ -105,7 +105,7 @@ at 15 upload-1
 at 65 upload-2
 R "async page => {
   await page.waitForFunction(() => document.querySelector('.q-i')?.dataset.status === 'done');
-  await page.getByRole('option', { name: /^image\\.jpg/ }).waitFor();
+  await page.locator('[role=option][data-path=\"/image.jpg\"]').waitFor();
   await page.waitForTimeout(1500);
   await page.screenshot({ path: '$OUT/done.png' });
   const b = await page.locator('[role=option]').first().boundingBox();
