@@ -190,6 +190,7 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
     setCopying({
       verb: 'duplicate',
       name: entry.name,
+      isDir: entry.isDir,
       dest,
       run: (signal) => copyEntry(h, entry, dest, { numbered: true, signal }),
     });
@@ -543,7 +544,7 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
                 onMove={async (dest, signal) => {
                   const result = await copyEntry(h, v.entry, dest, { signal });
                   // The toast, or the report of what wasn't copied, once this dialog has closed.
-                  setCopying({ verb: 'copy', name: v.entry.name, dest, run: () => Promise.resolve(result) });
+                  setCopying({ verb: 'copy', name: v.entry.name, isDir: v.entry.isDir, dest, run: () => Promise.resolve(result) });
                 }}
                 onClose={close}
               />

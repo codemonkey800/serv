@@ -56,6 +56,8 @@ pub const MAX_ENTRIES: u64 = 1_000_000;
 pub const MAX_COPY_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 /// The most failed entries one `COPY` collects before it stops.
 pub const MAX_FAILURES: usize = 1_000;
+/// How much of a file is copied between two looks for a cancel.
+const COPY_CHUNK: u64 = 8 * 1024 * 1024;
 
 /// Answers `COPY` for a caller the write door is open to (see [`super::door::is_open`]).
 pub async fn handle(s: &AppState, req: Request) -> Response {
@@ -156,8 +158,8 @@ fn forbidden(message: &str) -> Response {
     json_error(StatusCode::FORBIDDEN, "forbidden", message)
 }
 
-/// Tells the engine to stop between entries when the handler's future is dropped (the client
-/// went away) or has finished.
+/// Tells the engine to stop, even partway through a file, when the handler's future is dropped
+/// (the client went away) or has finished.
 pub(crate) struct StopOnDrop(pub(crate) Arc<AtomicBool>);
 
 impl Drop for StopOnDrop {
@@ -541,12 +543,11 @@ fn copy_with(job: &Job, on_remove: impl FnOnce()) -> WriteResult<Outcome> {
             _ => OnConflict::Fail,
         };
         let placed = copy_file(
-            ctx,
+            job,
             || open_source(ctx, src),
             &job.dest_parent,
             &job.dest_name,
             on_conflict,
-            job.max_upload,
             None,
         )
         .map_err(|e| taken_since(job.on_taken, e))?;
@@ -894,12 +895,11 @@ fn walk(job: &Job, top: Dir, tally: &mut Tally) -> bool {
                     let result = if let Some(after_listing) = remaining.checked_sub(kid.file_bytes)
                     {
                         let result = copy_file(
-                            ctx,
+                            job,
                             || open_walked_source(&held, &dir, &kid.name),
                             &dir.dest_raw,
                             &kid.name,
                             OnConflict::Fail,
-                            job.max_upload,
                             Some(&mut remaining),
                         );
                         // Count the listed size even if the destination refused the file.
@@ -917,6 +917,7 @@ fn walk(job: &Job, top: Dir, tally: &mut Tally) -> bool {
                             fails.add_error(rel_string(&child.asked), false, &e);
                             return true;
                         }
+                        Err(WriteError::Conflict(CANCELLED)) => return false,
                         Err(e @ WriteError::Conflict(CHANGED)) => {
                             fails.add_error(rel_string(&child.asked), false, &e)
                         }
@@ -932,16 +933,17 @@ fn walk(job: &Job, top: Dir, tally: &mut Tally) -> bool {
     false
 }
 
-/// Opens the source as checked by the caller and copies it through the upload code.
+/// Opens the source as checked by the caller and copies it through the upload code. A cancel
+/// stops it partway, and then nothing is placed and no part file is left.
 fn copy_file(
-    ctx: &Ctx,
+    job: &Job,
     open: impl FnOnce() -> WriteResult<fs::File>,
     dest_dir_raw: &str,
     name: &str,
     on_conflict: OnConflict,
-    max: Option<u64>,
     mut remaining: Option<&mut u64>,
 ) -> WriteResult<write::Placed> {
+    let (ctx, max) = (&job.ctx, job.max_upload);
     let up = write::prepare_upload(
         ctx,
         dest_dir_raw,
@@ -965,7 +967,7 @@ fn copy_file(
     let _guard = PartGuard::new(ctx, &up);
     // One byte past the limit tells a file that grew while it was copied.
     let limit = budget.min(max.unwrap_or(u64::MAX)).saturating_add(1);
-    let written = io::copy(&mut (&mut input).take(limit), &mut out)?;
+    let written = copy_bytes(&mut input, &mut out, limit, &job.cancel)?;
     if written > budget {
         return Err(WriteError::Conflict(COPY_BYTES_EXCEEDED));
     }
@@ -978,7 +980,37 @@ fn copy_file(
     if !private {
         out.sync_all()?;
     }
+    // Flushing a large file takes a while, so look once more before it is placed.
+    stop_if(&job.cancel)?;
     write::finish_upload(ctx, &up, out)
+}
+
+/// Copies at most `limit` bytes of `input` into `out`, looking for a cancel between chunks. Each
+/// chunk is an `io::copy` from one file to the other, so the kernel still does the copying
+/// (`copy_file_range` on Linux, which shares the blocks where the filesystem can).
+fn copy_bytes(
+    input: &mut fs::File,
+    out: &mut fs::File,
+    limit: u64,
+    cancel: &AtomicBool,
+) -> WriteResult<u64> {
+    let mut written = 0;
+    loop {
+        stop_if(cancel)?;
+        let chunk = COPY_CHUNK.min(limit - written);
+        let copied = io::copy(&mut (&mut *input).take(chunk), out)?;
+        written += copied;
+        if copied < chunk || written == limit {
+            return Ok(written);
+        }
+    }
+}
+
+fn stop_if(cancel: &AtomicBool) -> WriteResult<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(WriteError::Conflict(CANCELLED));
+    }
+    Ok(())
 }
 
 /// The file is no larger than `max`.
@@ -1543,6 +1575,32 @@ mod tests {
         copy(&j).unwrap_err();
         assert_eq!(read(tmp.path(), "dst/old.txt"), "old");
         assert!(!tmp.path().join("dst/a.txt").exists());
+    }
+
+    #[test]
+    fn a_cancelled_file_copy_places_nothing_and_leaves_no_part() {
+        let tmp = tempfile::tempdir().unwrap();
+        put(tmp.path(), "src", "new");
+        put(tmp.path(), "dst", "old");
+        let mut j = job(ctx_for(tmp.path()), Limits::default());
+        j.src.is_dir = false;
+        j.cancel.store(true, Ordering::Relaxed);
+        let names = || {
+            let mut names: Vec<_> = fs::read_dir(tmp.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        // Over an existing file, then to a free name.
+        let err = copy(&j).unwrap_err();
+        assert!(matches!(err, WriteError::Conflict(CANCELLED)), "{err:?}");
+        assert_eq!(read(tmp.path(), "dst"), "old");
+        assert_eq!(names(), ["dst", "src"]);
+        fs::remove_file(tmp.path().join("dst")).unwrap();
+        copy(&j).unwrap_err();
+        assert_eq!(names(), ["src"]);
     }
 
     #[test]

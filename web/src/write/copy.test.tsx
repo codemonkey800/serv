@@ -367,7 +367,7 @@ describe('Copy to…', () => {
     await click('Stop');
     expect(writes[0].signal.aborted).toBe(true);
     expect(screen.queryByRole('dialog')).toBeNull();
-    expect(toasts()).toEqual(['Stopped. Part of “a.txt” may have been copied to /top/.']);
+    expect(toasts()).toEqual(['Stopped copying “a.txt” to /top/.']);
   });
 
   it.each([

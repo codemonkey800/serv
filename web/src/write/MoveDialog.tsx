@@ -161,7 +161,7 @@ export function MoveDialog(props: {
       },
       (x) => {
         if (isAbort(x)) {
-          toast(stoppedText(name, d));
+          toast(stoppedText(name, d, entries[0].isDir));
           props.onClose();
           return;
         }

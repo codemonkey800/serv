@@ -708,8 +708,8 @@ At startup, `--write` or any `--allow-*` flag, with or without a folder, on a no
 
     `stopped` is true when the copy ended early, at 1,000 failed entries or because the tree grew
     past a limit, so there can be entries that are neither copied nor in `failed`.
-  - One request does one copy. A client that goes away stops it between entries, and what was
-    copied stays.
+  - One request does one copy. A client that goes away stops it, even partway through a file:
+    what was copied stays, and nothing is left of the unfinished file.
   - Errors: 400, 401 or 403 (the guards, the [folder rules](#folder-limits), a reserved or
     hidden `newName`), 404 (a `path` or `dest` that is missing or hidden), 409, 413, 507 and 500,
     as above.
@@ -1110,7 +1110,7 @@ Both take a `Destination` header with an absolute URI or an absolute path under 
 
 - **Walked like a listing.** Names that `--hide` or `--no-dotfiles` hide, macOS probe names, and folders the caller can't read are skipped silently, since reporting them would leak their names.
 - **Never follows symlinks.** A source that is a symlink is 403. A symlink inside the tree is a failed entry (403), and so is a folder swapped for a link while the copy runs. On Unix each source folder is opened without following a link and its files are opened in it, so a file that was swapped for a link, turned into a folder or removed after it was listed is a failed entry (409, `the source changed while it was being copied`) and its target is never read. A source outside the shared root is 403, and so is a destination that holds the source or lies inside it. A pinned destination folder can't be replaced (403).
-- **Caps.** A tree over 1,000,000 entries (files, folders and links) is refused up front with 403, and nothing is copied. A tree that grows past it while copying stops with a 507 entry. A file over `--max-upload` is a 413 entry. At most 1,000 failed entries are collected, then the copy stops. A client that disconnects stops it between entries.
+- **Caps.** A tree over 1,000,000 entries (files, folders and links) is refused up front with 403, and nothing is copied. A tree that grows past it while copying stops with a 507 entry. A file over `--max-upload` is a 413 entry. At most 1,000 failed entries are collected, then the copy stops. A client that disconnects stops it, even partway through a file: what was copied stays, and nothing is left of the unfinished file.
 - **Answer.** 201 with `Location` when the destination is new, 204 when it replaced one, and when every entry copied. When some entries under the top one failed it is a `207` with one `<D:response>` per failure (an `href` and a status), the rest having been copied. The failure is reported at the source URL when the source failed (a symlink, the entry cap) and at the destination URL otherwise. A failure of the top entry itself is a plain error status.
 - **Locks** on a destination that is replaced stay on the path, since it keeps its name.
 

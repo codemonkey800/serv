@@ -14,14 +14,19 @@ export interface CopyJob {
   verb: 'duplicate' | 'copy';
   /** The name of what is copied. */
   name: string;
+  isDir: boolean;
   /** The folder the copy goes into. */
   dest: string;
   /** Does the work, the refresh and the selection included. Resolved already for a finished Copy to…. */
   run: (signal: AbortSignal) => Promise<CopyResult>;
 }
 
-/** What a stopped copy says: the request was cut, so nothing tells how far it got. */
-export const stoppedText = (name: string, dest: string) => `Stopped. Part of “${name}” may have been copied to ${dest}.`;
+/**
+ * What a stopped copy says: the request was cut, so nothing tells how far it got. The server never
+ * leaves part of a file, so only a folder can be there in part.
+ */
+export const stoppedText = (name: string, dest: string, isDir: boolean) =>
+  isDir ? `Stopped. Part of “${name}” may have been copied to ${dest}.` : `Stopped copying “${name}” to ${dest}.`;
 
 function reportTitle(name: string, failed: number): string {
   if (!failed) return `Copied “${name}” only in part`;
@@ -50,7 +55,7 @@ export function CopyProgress(props: { job: CopyJob; onClose: () => void }) {
       (x) => {
         clearTimeout(timer);
         if (!isAbort(x)) return void setFailure(errorText(x));
-        toast(stoppedText(job.name, job.dest));
+        toast(stoppedText(job.name, job.dest, job.isDir));
         props.onClose();
       },
     );
