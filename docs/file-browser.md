@@ -54,7 +54,7 @@ The `wget` one fetches the selected files by their URLs, without recursion, so t
 wget -N -P 'photos' 'http://127.0.0.1:8080/photos/a.jpg' ; wget -r -l inf -np -nH --cut-dirs=1 -e robots=off -R 'index.html?raw*' --accept-regex '^[^?]*[^/?]$|/[?]raw(&hidden=1)?$' -P 'photos' 'http://127.0.0.1:8080/photos/2025/?raw'
 ```
 
-Behind a reverse proxy, pass the original `Host` header on: without it, serv refuses the **Download** of a selection too long for a URL, which the browser sends as a form.
+Behind a reverse proxy, pass the original `Host` header on: without it, serv refuses the **Download** of a selection too long for a URL, which the browser sends as a form. A form can't carry a name with a line break, so for such a name in a long selection the browser shows an error instead: select fewer entries, or use **Copy command**.
 
 ### Right-click
 

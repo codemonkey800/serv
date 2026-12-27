@@ -468,8 +468,12 @@ describe('selectionDownload', () => {
     expect(selectionDownload('/d/', ['x'.repeat(2000)])).toMatchObject({ action: '/files/__serv/download' });
   });
 
-  it('stays a GET for a name with a line break, which a form would rewrite', () => {
-    const req = selectionDownload('/d/', ['a\nb', 'x'.repeat(2000)]);
-    expect(req.method).toBe('GET');
+  it('stays a GET for a short selection with a line break in a name', () => {
+    expect(selectionDownload('/d/', ['a\nb'])).toEqual({ method: 'GET', url: '/__serv/download?path=/d/&name=a%0Ab' });
+  });
+
+  it.each(['a\nb', 'a\rb'])('refuses a long selection with %j, which a form would rewrite', (name) => {
+    expect(selectionDownload('/d/', [name, 'x'.repeat(2000)])).toBeNull();
+    expect(selectionDownload(`/${name}/`, ['x'.repeat(2000)])).toBeNull();
   });
 });

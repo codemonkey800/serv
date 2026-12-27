@@ -269,6 +269,17 @@ describe('downloading the selection', () => {
     expect(toastItems()).toEqual([]);
   });
 
+  it('says why instead of asking, for a long selection with a line break in a name', async () => {
+    const links = clicks();
+    const forms = submits();
+    await mount({ entries: [...long(), entry(D, 'two\nlines.txt')] });
+    selectAll();
+    choose('Download', 'zip');
+    expect(links).toEqual([]);
+    expect(forms).toEqual([]);
+    expect(toastItems().map((t) => [t.kind, t.message])).toEqual([['error', expect.stringContaining('line break')]]);
+  });
+
   it.each([
     ['{"error":"busy","message":"too many downloads"}', 'too many downloads'],
     ['<h1>Bad gateway</h1>', "Couldn't start the download"],

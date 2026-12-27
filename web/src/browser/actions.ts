@@ -2,6 +2,7 @@
 // does. Both only read, so they work without write mode.
 import { selectionDownload } from '../api/client';
 import type { ArchiveFormat } from '../api/types';
+import { toast } from '../lib/toast';
 import { ARCHIVE_CHOICES, COMMAND_CHOICES, copyDownloadCommand } from '../share';
 import { selectionCommand, type CommandKind } from '../share/command';
 import type { BatchAction, BatchContext } from './batch';
@@ -30,7 +31,14 @@ export function browserActions(ctx: BatchContext): BatchAction[] {
       choices: ARCHIVE_CHOICES,
       run: (c, format) => {
         const names = c.entries.map((e) => e.name);
-        startDownload(selectionDownload(c.dir, names, format as ArchiveFormat | undefined));
+        const req = selectionDownload(c.dir, names, format as ArchiveFormat | undefined);
+        if (req) startDownload(req);
+        else
+          toast(
+            "Can't download this selection: a name in it has a line break, and it is too long for a URL. " +
+              'Select fewer entries, or use Copy command.',
+            { kind: 'error' },
+          );
       },
     },
     {

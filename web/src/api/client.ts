@@ -125,17 +125,19 @@ export type DownloadRequest =
 /** The longest download URL to use. Past it the parameters go in a form body. */
 const MAX_DOWNLOAD_URL = 2000;
 
-/** `names` are entries of the folder `dir`, as listed. A form's `fields` hold plain values. */
+/**
+ * `names` are entries of the folder `dir`, as listed. A form's `fields` hold plain values. Null when
+ * there is no way to ask: too long for a URL, with a line break that a form would not keep.
+ */
 export function selectionDownload(
   dir: string,
   names: readonly string[],
   format: ArchiveFormat = 'zip',
-): DownloadRequest {
+): DownloadRequest | null {
   const url = downloadUrl(dir, format) + names.map((n) => `&name=${encodeURIComponent(n)}`).join('');
+  if (url.length <= MAX_DOWNLOAD_URL) return { method: 'GET', url };
   // A form turns a line break in a value into CRLF, which would name another entry.
-  if (url.length <= MAX_DOWNLOAD_URL || [dir, ...names].some((s) => /[\r\n]/.test(s))) {
-    return { method: 'GET', url };
-  }
+  if ([dir, ...names].some((s) => /[\r\n]/.test(s))) return null;
   const fields: [string, string][] = [['path', dir]];
   if (format !== 'zip') fields.push(['format', format]);
   for (const n of names) fields.push(['name', n]);
