@@ -46,7 +46,9 @@
 //!
 //! CORS steps aside for the write routes under `/__serv/api/fs/`, for `/dav` under `--webdav`,
 //! and for a raw `PUT` on a file's own path and its preflight while that door is on
-//! (see [`crate::api::fs::raw_put_on`]): a write never gets CORS headers.
+//! (see [`crate::api::fs::raw_put_on`]): a write never gets CORS headers. Neither does the form
+//! `POST` of `/__serv/download` or its preflight: it only reads, but `--cors` promises `GET`,
+//! `HEAD` and `OPTIONS`, so another origin never reads the answer to a `POST`.
 //!
 //! With `--header`, one more layer, [`headers`], sits outside all of the above, so the 401 and
 //! the host layer's 403 and the prefix layer's 404 and 301 carry the custom headers too.
@@ -153,6 +155,7 @@ pub fn apply(router: Router, s: &AppState) -> Router {
                 let path = req.uri().path();
                 if path.starts_with(FS_PREFIX)
                     || (webdav && crate::dav::is_dav_path(path))
+                    || cors_skips_form_download(req.method(), req.headers(), path)
                     || cors_skips_raw_put(
                         raw_put,
                         req.method(),
@@ -320,6 +323,19 @@ fn listed_host(host: &str, entries: &[String]) -> bool {
             Some(suffix) => host.len() > suffix.len() && host.ends_with(suffix),
             None => host == *entry,
         })
+}
+
+/// Whether the CORS layer steps aside for the form `POST` of a download, or for a preflight that
+/// asks about it. The `GET` keeps its CORS headers.
+fn cors_skips_form_download(method: &Method, headers: &HeaderMap, path: &str) -> bool {
+    path == "/__serv/download"
+        && match *method {
+            Method::POST => true,
+            Method::OPTIONS => headers
+                .get(header::ACCESS_CONTROL_REQUEST_METHOD)
+                .is_some_and(|m| m.as_bytes() == b"POST"),
+            _ => false,
+        }
 }
 
 /// Whether the CORS layer steps aside for a raw `PUT` or `PATCH` (a write on a file's own path),

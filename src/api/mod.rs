@@ -43,7 +43,10 @@ pub fn routes(config: &Config) -> Router<AppState> {
         .route("/__serv/zip/entry", get(zip::entry))
         .route("/__serv/thumb", get(thumb::handler))
         .route("/__serv/vtt", get(subtitles::vtt))
-        .route("/__serv/download", get(download::handler))
+        .route(
+            "/__serv/download",
+            get(download::handler).post(download::post),
+        )
         .route(
             "/__serv/api/fs/upload",
             put(fs::upload)

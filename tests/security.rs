@@ -350,6 +350,7 @@ const READ_ROUTES: &[&str] = &[
     "/__serv/vtt?path=P",
     "/__serv/download?path=P",
     "/__serv/download?path=P&format=tar",
+    "/__serv/download?path=P&name=secret.txt",
 ];
 
 /// Runs `payloads` against the raw URL forms and every read route, returning failures.
@@ -1308,6 +1309,8 @@ async fn basic_auth_guards_every_route() {
         (Method::GET, "/__serv/vtt?path=/c.srt"),
         (Method::GET, "/__serv/download?path=/"),
         (Method::GET, "/__serv/download?path=/&format=tar.gz"),
+        (Method::GET, "/__serv/download?path=/&name=ok.txt"),
+        (Method::POST, "/__serv/download"),
         (Method::GET, "/__serv/livereload"),
         (Method::GET, "/__serv/livereload.js"),
         (Method::GET, "/__serv/assets/index.html"),
@@ -3339,6 +3342,12 @@ async fn partials_are_unreadable_on_every_route() {
         folder_targets.push((format!("/__serv/download?path={dir}"), "GET", ""));
         folder_targets.push((format!("/__serv/download?path={dir}&format=tar"), "GET", ""));
         folder_targets.push((format!("/__serv/download?path={dir}&format=zip"), "GET", ""));
+        for (_, _, part, _) in &parts {
+            for format in ["zip", "tar"] {
+                let target = format!("/__serv/download?path={dir}&format={format}&name={part}");
+                folder_targets.push((target, "GET", ""));
+            }
+        }
         folder_targets.push((format!("/dav{dir}"), "PROPFIND", "Depth: 1\r\n"));
         folder_targets.push((dir.to_string(), "GET", "Accept: application/json\r\n"));
         folder_targets.push((
@@ -3355,6 +3364,24 @@ async fn partials_are_unreadable_on_every_route() {
             !contains(&res.body, b".serv-upload-"),
             "{method} {target}: names a partial"
         );
+    }
+    // Nor does the form `POST` of a download, asked for the folder or for the partial.
+    let form = format!("{auth}Content-Type: application/x-www-form-urlencoded\r\n");
+    for (folder, _, part, _) in &parts {
+        for body in [
+            format!("path={folder}"),
+            format!("path={folder}&format=tar"),
+            format!("path={folder}&name={part}"),
+            format!("path={folder}&format=tar&name={part}"),
+        ] {
+            let res = raw(&fx, "POST", "/__serv/download", &form, body.as_bytes()).await;
+            assert_eq!(res.status, 200, "POST {body}: {}", res.head);
+            assert!(!contains(&res.body, MARKER), "POST {body}: marker");
+            assert!(
+                !contains(&res.body, b".serv-upload-"),
+                "POST {body}: names a partial"
+            );
+        }
     }
     let listing = get_auth("/__serv/api/list?path=/&hidden=1".into(), "GET", "").await;
     assert_eq!(listing.status, 200, "{}", listing.head);

@@ -58,6 +58,10 @@ pub struct WalkOpts {
     pub real_base: Option<PathBuf>,
     /// Most children read from any one folder; a folder over it fails the download.
     pub max_dir_children: usize,
+    /// When set, the only children of the folder being archived that are included. Names are
+    /// compared with the names the folder holds and are never joined to a path. It says nothing
+    /// about deeper levels, and a name the other options leave out stays out.
+    pub only: Option<Arc<HashSet<OsString>>>,
 }
 
 impl WalkOpts {
@@ -74,6 +78,7 @@ impl WalkOpts {
             filter: ReadFilter::all(),
             real_base: None,
             max_dir_children: crate::dir_limit::MAX_DIR_CHILDREN,
+            only: None,
         }
     }
 }
@@ -430,6 +435,10 @@ fn walk_with_limits(
             stack.pop();
             continue;
         };
+        // First of all: an entry that wasn't asked for is never looked at.
+        if depth == 1 && opts.only.as_ref().is_some_and(|only| !only.contains(&name)) {
+            continue;
+        }
         let path = frame.path.join(&name);
         if opts.names.excludes(&name.to_string_lossy()) {
             continue;
@@ -676,6 +685,61 @@ mod tests {
         let (sent, error) = walked(&dir, &opts_in(&dir, 100), 1_000);
         assert_eq!(error, None);
         assert_eq!(sent, ["a", "a/x", "a/y", "a.txt", "b", "c", "c/m"]);
+    }
+
+    fn only(names: &[&str]) -> Option<Arc<HashSet<OsString>>> {
+        Some(Arc::new(names.iter().map(OsString::from).collect()))
+    }
+
+    #[test]
+    fn a_set_of_names_filters_the_top_folder_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        touch(&dir, &["b", "c"]);
+        touch(&dir.join("a"), &["b", "z"]);
+        touch(&dir.join("x/a"), &["y"]);
+        let mut opts = opts_in(&dir, 100);
+
+        opts.only = only(&["a", "c", "missing"]);
+        let (sent, error) = walked(&dir, &opts, 1_000);
+        assert_eq!(error, None);
+        assert_eq!(sent, ["a", "a/b", "a/z", "c"]);
+
+        // A deeper entry is not reached by its own name, or by a path.
+        for names in [&["y"][..], &["x/a"], &["a/z"], &[]] {
+            opts.only = only(names);
+            let (sent, error) = walked(&dir, &opts, 1_000);
+            assert_eq!(error, None);
+            assert!(sent.is_empty(), "{names:?}: {sent:?}");
+        }
+    }
+
+    #[test]
+    fn a_name_in_the_set_is_still_left_out_by_the_other_options() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        touch(&dir, &[".env", "a.key", "keep"]);
+        let mut opts = WalkOpts::unfiltered(
+            dir.clone(),
+            Arc::new(NameFilter::new(false, &["*.key".parse().unwrap()]).unwrap()),
+            false,
+        );
+        opts.only = only(&[".env", "a.key", "keep"]);
+        let (sent, error) = walked(&dir, &opts, 1_000);
+        assert_eq!(error, None);
+        assert_eq!(sent, ["keep"]);
+    }
+
+    #[test]
+    fn every_name_is_charged_whether_it_is_in_the_set_or_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        touch(&dir, &["a", "b", "c"]);
+        let mut opts = opts_in(&dir, 100);
+        opts.only = only(&["a"]);
+        let (sent, error) = walked(&dir, &opts, 2);
+        assert!(sent.is_empty());
+        assert_eq!(error.as_deref(), Some("folder download exceeds 2 entries"));
     }
 
     #[cfg(unix)]

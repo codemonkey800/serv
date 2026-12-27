@@ -6,7 +6,7 @@ field is listed here. All internal routes live under `/__serv/`; every other pat
 ## Conventions
 
 - **Paths** are root-relative and start with `/`. Folders end with `/`. The root is `/`.
-  Paths sent to serv, in query strings and JSON bodies, are URL-encoded. Paths in JSON
+  Paths sent to serv, in query strings, JSON bodies and form bodies, are URL-encoded. Paths in JSON
   responses (Entry, Listing, search results) are plain, not encoded; encode them before
   putting them in a URL. The exception is `subtitles`, whose `path` and `src` are already
   URL-encoded so `src` can be used as is.
@@ -77,11 +77,12 @@ field is listed here. All internal routes live under `/__serv/`; every other pat
     [`/__serv?login`](#notes-per-route), and `info.signIn` says where. With no user who has a
     password there is nothing to link to.
 - **Custom headers**: with `--header`, every response on this page also carries those headers,
-  unless it already has a header of that name. That includes the write routes and `/dav`,
-  where serv itself sends no CORS headers, so a CORS header given with `--header` reaches
-  them. It doesn't open them: the write checks (`X-Serv-Write`, `Origin`, `Sec-Fetch-Site`, `Host`
-  and auth, for the API routes and for a [`PUT` on a file's own path](#put-on-a-files-own-path))
-  apply whatever headers are added.
+  unless it already has a header of that name. That includes the write routes, `/dav` and
+  `POST /__serv/download`, where serv itself sends no CORS headers, so a CORS header given with
+  `--header` reaches them. It doesn't open them: the write checks (`X-Serv-Write`, `Origin`,
+  `Sec-Fetch-Site`, `Host` and auth, for the API routes and for a
+  [`PUT` on a file's own path](#put-on-a-files-own-path)) and the `Origin` and `Sec-Fetch-Site`
+  checks of the [download form](#download-form) apply whatever headers are added.
 - **`-d false`** turns off listings. Then `list`, `search`, `size` and `download` return 404
   `not_found` before looking at their parameters. `--webdav` refuses to start with it.
 - **Single file**: when `PATH` is a file, the root is that one file. It answers at `/` and at
@@ -183,11 +184,12 @@ when `can` holds any write operation. A folder outside the served folder, reache
 | `unauthorized`    | 401    | basic auth missing or wrong, an anonymous caller lacks a permission and a user is defined, or a caller named only by the proxy header is at a door that needs a password |
 | `auth_header_refused` | 403 | the [proxy header](#proxy-header) came from a peer that isn't a trusted proxy, was sent more than once, isn't UTF-8, or names no declared user |
 | `host_not_allowed` | 403   | the request's host isn't allowed by `--allowed-hosts`, or the [proxy header](#proxy-header) came under a hostname that isn't listed there |
-| `forbidden`       | 403    | the path is outside what serv may serve, the operation isn't allowed (`--allow-*`), the operation isn't allowed in that folder, the folder is pinned, or a rule refuses a caller who can't sign in or is signed in (`read is not allowed at <path>`) |
+| `forbidden`       | 403    | a cross-origin [download form](#download-form), the path is outside what serv may serve, the operation isn't allowed (`--allow-*`), the operation isn't allowed in that folder, the folder is pinned, or a rule refuses a caller who can't sign in or is signed in (`read is not allowed at <path>`) |
 | `not_found`       | 404    | nothing there after the applicable path permission checks |
 | `conflict`        | 409, 412 | the target exists, or a folder isn't empty (409); a folder swapped for a symlink or replaced by something that isn't a folder while a write was running on Unix (`the folder changed during the request`, 409); recursive folder deletion on Windows and other non-Unix platforms, including WebDAV `DELETE` on a folder and `COPY` over a folder (`recursive folder deletion is unavailable on this platform`, 409); an edit's target is a symlink, over 1 MiB, not UTF-8 or has a precompressed copy (409); a resumable upload's `Upload-Offset` isn't what the server holds (409, with the real offset in an `Upload-Offset` header); an upload's or an edit's `If-Match`, `If-None-Match` or `If-Unmodified-Since` doesn't hold (412 with `read` in the target folder, otherwise 409) |
-| `too_large`       | 413    | the upload exceeds `--max-upload`, an edit's text is over 1 MiB (or `--max-upload`), or a subtitle file is over 32 MiB |
-| `unsupported`     | 415    | an archive that is unreadable, encrypted, uses an unsupported compression method, or exceeds the ZIP browsing limits; a WebDAV `MKCOL` with a body |
+| `timeout`         | 408    | a request body, of an upload or a [download form](#download-form), stalled longer than the body idle timeout |
+| `too_large`       | 413    | the upload exceeds `--max-upload`, an edit's text is over 1 MiB (or `--max-upload`), a [download form](#download-form) is over 4 MiB, or a subtitle file is over 32 MiB |
+| `unsupported`     | 415    | an archive that is unreadable, encrypted, uses an unsupported compression method, or exceeds the ZIP browsing limits; a [download form](#download-form) that isn't `application/x-www-form-urlencoded`; a WebDAV `MKCOL` with a body |
 | `write_disabled`  | 403    | a write route with no write operation on, or a failed write guard |
 | `locked`          | 423    | a WebDAV write meets a lock whose token the request doesn't carry, or another user holds it |
 | `too_many_locks`  | 507    | `LOCK` when 4096 locks are live |
@@ -211,7 +213,8 @@ GET  /__serv/api/zip/list?path=&prefix=   {prefix, entries:[{name, entry, isDir,
 GET  /__serv/zip/entry?path=&entry=  raw decompressed entry bytes
 GET  /__serv/thumb?path=&size=128|256|512   image/jpeg or image/png; images, plus videos and audio cover art with ffmpeg; 404 = no thumbnail
 GET  /__serv/vtt?path=               text/vtt (converts .srt)
-GET  /__serv/download?path=&format=zip|tar|tar.gz   a folder as a streamed zip, tar or tar.gz
+GET  /__serv/download?path=&format=zip|tar|tar.gz&name=…   a folder, or the named entries in it, as a streamed zip, tar or tar.gz
+POST /__serv/download        the same parameters as a urlencoded form -> the same stream
 PUT  /__serv/api/fs/upload?path=<dir>&name=<rel name>&onConflict=fail|overwrite|rename   raw body -> Entry
 PATCH  /__serv/api/fs/upload?path=<dir>&name=<rel name>&onConflict=...   resumable upload: Upload-Offset + Upload-Length -> 204 + Upload-Offset, or the Entry when complete
 HEAD   /__serv/api/fs/upload?path=<dir>&name=<rel name>   204 + Upload-Offset: the bytes held for this upload
@@ -368,6 +371,47 @@ method returns 405 with code `bad_request`.
     too. An archive is never silently short.
   - A file that changes size while it is read is cut, or padded with zeros, to the size in its
     header. A read error mid-file ends the stream early, so the client sees a failed download.
+  - **A set of entries.** Repeat `name` to take only some of the folder's own entries. Without
+    `name` the archive is the whole folder.
+
+    ```sh
+    curl -fOJ 'http://127.0.0.1:8080/__serv/download?path=/photos/&name=a.jpg&name=2025'
+    ```
+
+    - A name is one entry's name, not a path, encoded once like any form value (`+` is a space,
+      `%2B` a plus). An empty name, `.`, `..`, a name holding `/` or NUL, and a value that isn't
+      valid percent-encoded UTF-8 give 400 `bad_request`. A backslash is an ordinary character.
+    - The archive has the folder's file name and layout, and holds the named entries only. A
+      named folder is included with everything a folder download would take from it. A name sent
+      twice counts once.
+    - A name that matches nothing in the download is skipped without a trace: a missing entry,
+      one hidden by `--no-dotfiles` or `--hide`, a reserved name, a file that can't be opened, a
+      link leaving the root (without `--follow-external-symlinks`) or an entry the caller can't
+      read. The answer is the same whichever it is, so it never says whether a name exists. When
+      nothing matches, the status is still 200 and the archive is empty (a tar holds only the
+      `<dir>/` folder). A named folder that can't be opened is included empty, as in a folder
+      download.
+    - More different names than a folder may hold (100,000) give 400 `bad_request`. The folder's
+      limits above count all of its entries, named or not.
+  - <a id="download-form"></a>**Download form.** `POST /__serv/download` takes the same
+    parameters (`path`, `format`, `name`) as an `application/x-www-form-urlencoded` body, for a
+    selection too long for a URL. The query string of a `POST` is ignored. The answer is the
+    same as the `GET`'s.
+
+    ```sh
+    curl -fOJ -d 'path=/photos/&format=tar.gz&name=a.jpg&name=b%20c.jpg' \
+      http://127.0.0.1:8080/__serv/download
+    ```
+
+    - It only reads: it needs what the `GET` needs, with no write flag and no `X-Serv-Write`.
+    - An `Origin`, when sent, must match the request's host, and a `Sec-Fetch-Site`, when sent,
+      must be `same-origin` or `none`. Anything else is 403 `forbidden`. It gets no CORS
+      headers, even with `--cors`, and neither does a preflight that asks about `POST`.
+    - Another `Content-Type` is 415 `unsupported`. Parameters such as `charset` are allowed.
+    - A body over 4 MiB is 413 `too_large`, one that isn't UTF-8 is 400 `bad_request`, and one
+      that stalls longer than the body idle timeout is 408 `timeout`.
+    - These checks come in that order, after `-d false` and single-file mode (404) and before
+      the parameters are read.
 - **livereload**: both routes return 404 `not_found` without `--live-reload`. Changes are
   debounced for 100 ms into one event. The event is `css` when every changed file is a
   `.css`, else `reload`. Upload temp files and `.serv-trash` are ignored, and so is a path with a name that `--hide` matches or that `--no-dotfiles` excludes, so its name is never sent. With `--live-reload`, served HTML

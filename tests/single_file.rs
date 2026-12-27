@@ -298,6 +298,30 @@ async fn head_range_and_conditional_requests_work() {
 }
 
 #[tokio::test]
+async fn the_download_form_is_not_found() {
+    let s = single("report.pdf", |_| {}).await;
+    for body in [
+        "path=/",
+        "path=/&name=report.pdf",
+        "path=/decoy-sub/&format=tar",
+        "path=/&name=..",
+    ] {
+        for kind in ["application/x-www-form-urlencoded", "text/plain"] {
+            let res = s
+                .client
+                .post(s.at("/__serv/download"))
+                .header("content-type", kind)
+                .body(body)
+                .send()
+                .await
+                .expect("POST");
+            assert_eq!(res.status(), StatusCode::NOT_FOUND, "{kind} {body}");
+            no_decoy(&body_of(res).await);
+        }
+    }
+}
+
+#[tokio::test]
 async fn download_and_hash_work_on_both_urls() {
     let s = single("report.pdf", |_| {}).await;
     let sha = Sha256::digest(BODY)

@@ -262,6 +262,31 @@ async fn hash_and_tar_downloads_work_under_the_prefix() {
 }
 
 #[tokio::test]
+async fn a_download_form_posts_under_the_prefix() {
+    let s = spawn_with("/files", |c| c.cors = Some(Vec::new())).await;
+    s.write("sub/a.txt", b"hello");
+    s.write("sub/b.txt", b"other");
+    let post = |path: &str| {
+        s.client
+            .post(s.at(path))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("origin", &s.url)
+            .body("path=/sub/&format=tar&name=a.txt")
+    };
+
+    let res = post("/files/__serv/download").send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    // The CORS layer steps aside here too: it sees the path without the prefix.
+    assert!(!res.headers().contains_key("access-control-allow-origin"));
+    let body = res.bytes().await.unwrap();
+    assert!(body.windows(5).any(|w| w == b"hello"), "tar holds the file");
+    assert!(!body.windows(5).any(|w| w == b"other"), "only that file");
+
+    let res = post("/__serv/download").send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn write_routes_work_under_the_prefix() {
     let s = spawn_with("/files", |c| c.write = true).await;
     let res = s

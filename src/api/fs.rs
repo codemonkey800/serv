@@ -457,7 +457,7 @@ pub(crate) async fn stream_into_place(
     blocking(move || write::finish_upload(&ctx, &up, file)).await
 }
 
-async fn next_upload_chunk(
+pub(super) async fn next_upload_chunk(
     stream: &mut axum::body::BodyDataStream,
     idle: std::time::Duration,
 ) -> WriteResult<Option<Result<bytes::Bytes, axum::Error>>> {
@@ -691,7 +691,7 @@ fn guard_with_ops(
 
 /// True when no `Sec-Fetch-Site` is sent (not a browser), or it is `same-origin` or `none`
 /// (typed in the address bar). `same-site` and `cross-site` fail, and so does anything else.
-fn fetch_site_allowed(headers: &HeaderMap) -> bool {
+pub(crate) fn fetch_site_allowed(headers: &HeaderMap) -> bool {
     match headers.get("sec-fetch-site") {
         None => true,
         Some(v) => {
@@ -703,7 +703,7 @@ fn fetch_site_allowed(headers: &HeaderMap) -> bool {
 
 /// True when no `Origin` is sent, or it matches the request's host: the `Host` header, else
 /// the URI authority (HTTP/2 sends `:authority` and no `Host`).
-fn origin_allowed(headers: &HeaderMap, uri: &Uri) -> bool {
+pub(crate) fn origin_allowed(headers: &HeaderMap, uri: &Uri) -> bool {
     let Some(origin) = headers.get(header::ORIGIN) else {
         return true;
     };
