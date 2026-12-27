@@ -9,7 +9,13 @@ import type { SizeResponse } from '../api/types';
 /** What the browser hands to the list and grid views. */
 export interface ViewProps {
   entries: Accessor<Entry[]>;
-  selectedIndex: Accessor<number>;
+  /** Index of the entry the keyboard is on, or -1. */
+  cursorIndex: Accessor<number>;
+  isSelected: (path: string) => boolean;
+  /** True while anything is picked by a multi-select input. */
+  selecting: Accessor<boolean>;
+  /** True while two or more entries are selected. */
+  multiple: Accessor<boolean>;
   select: (i: number) => void;
   open: (i: number) => void;
   /** Called once with the view's handle, so keyboard moves can scroll and know the columns. */

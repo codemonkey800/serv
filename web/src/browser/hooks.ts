@@ -18,9 +18,14 @@ export interface BrowserHandle {
   can: Accessor<readonly Op[]>;
   /** Entries in display order, after the type filter. */
   shown: Accessor<Entry[]>;
-  /** The selected entry, when it is in `shown`. */
+  /** The one selected entry when exactly one is selected, else undefined. */
   selected: Accessor<Entry | undefined>;
+  /** The picked entries in display order, else the cursor entry when it is shown, else none. */
+  selection: Accessor<Entry[]>;
+  /** Selects only `path` and moves the cursor there. */
   select: (path: string | null) => void;
+  /** Picks exactly `paths`, leaving the cursor. Used after a batch. */
+  setSelection: (paths: string[]) => void;
   view: Accessor<View>;
   /** The `.browser` section: the drop target. */
   root: HTMLElement;

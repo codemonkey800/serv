@@ -97,6 +97,8 @@ export function List(props: ViewProps) {
           class="vlist"
           role="listbox"
           aria-label="Files"
+          aria-multiselectable="true"
+          data-multi={props.multiple() ? '' : undefined}
           style={{ height: `${v.totalSize()}px` }}
         >
           <For each={v.items()} keyed={(it) => it.key}>
@@ -110,7 +112,8 @@ export function List(props: ViewProps) {
                       entry={entry()}
                       index={i()}
                       top={item().start - HEAD}
-                      selected={props.selectedIndex() === i()}
+                      selected={props.isSelected(entry().path)}
+                      cursor={props.cursorIndex() === i()}
                       props={props}
                     />
                   )}
@@ -134,7 +137,7 @@ function NameLink(p: { entry: Entry }) {
   );
 }
 
-function Row(p: { entry: Entry; index: number; top: number; selected: boolean; props: ViewProps }) {
+function Row(p: { entry: Entry; index: number; top: number; selected: boolean; cursor: boolean; props: ViewProps }) {
   const h = pointerHandlers(() => p.index, p.props);
   const slot = rowSlot;
   const meta = () =>
@@ -144,6 +147,7 @@ function Row(p: { entry: Entry; index: number; top: number; selected: boolean; p
       class={
         'row' +
         (p.selected ? ' sel' : '') +
+        (p.cursor ? ' cur' : '') +
         (p.entry.isDir ? ' fold' : '') +
         (p.entry.hidden ? ' dim' : '') +
         (slot()?.dropTarget?.(p.entry.path) ? ' drop-to' : '')
@@ -193,7 +197,12 @@ function Row(p: { entry: Entry; index: number; top: number; selected: boolean; p
       <div class="c-kind hide-sm">{kindLabel(p.entry)}</div>
       <Show when={slot()?.actions}>
         {(acts) => (
-          <div class="c-acts hide-sm" onDblClick={(e: MouseEvent) => e.stopPropagation()}>
+          <div
+            class="c-acts hide-sm"
+            onDblClick={(e: MouseEvent) => e.stopPropagation()}
+            // Space presses the focused button; it must not reach the browser's toggle shortcut.
+            onKeyDown={(e: KeyboardEvent) => e.key === ' ' && e.stopPropagation()}
+          >
             {acts()(p.entry)}
           </div>
         )}

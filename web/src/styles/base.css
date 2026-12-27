@@ -6,6 +6,8 @@ button,input{font:inherit;color:inherit}
 button{background:none;border:0;cursor:pointer;padding:0}
 svg.i{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:var(--icon-w);stroke-linecap:round;stroke-linejoin:round;flex:none}
 :focus-visible{outline:2px solid var(--c-focus);outline-offset:2px;border-radius:var(--r-xs)}
+/* for screen readers only */
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 kbd{font:var(--fw-regular) 12px/1 var(--font-mono);min-width:22px;text-align:center;padding:4px 6px;border:1px solid var(--c-border-strong);border-radius:var(--r-xs);background:var(--c-surface-2);color:var(--c-text-2)}
 mark{background:none;color:var(--c-accent);font-weight:var(--fw-medium);text-decoration:underline;text-decoration-thickness:2px;text-underline-offset:3px}
 .num{font-family:var(--font-mono);font-variant-numeric:tabular-nums}

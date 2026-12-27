@@ -1,9 +1,10 @@
 import { fireEvent, render, screen } from '@solidjs/testing-library';
 import { flush } from 'solid-js';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { Browser, browserHandle } from '.';
+import { Browser, browserHandle, setRowSlot } from '.';
 import { Grid } from './Grid';
 import { List } from './List';
+import { listings } from '../api/cache';
 import type { Entry, SizeResponse } from '../api/types';
 import { mode, path } from '../app/router';
 import { browserOrder, resetOrder, setDefaultSortForTest, setView } from './order';
@@ -496,6 +497,282 @@ describe('keyboard', () => {
   });
 });
 
+const allSelected = (c: HTMLElement) =>
+  [...c.querySelectorAll('[aria-selected=true]')].map((r) => r.getAttribute('data-path'));
+const cursorRow = (c: HTMLElement) => c.querySelector('[role=option].cur')?.getAttribute('data-path') ?? null;
+const said = (c: HTMLElement) => c.querySelector('.browser > [role=status]')!.textContent;
+const [SUB, F2, F10, PIC] = ['/d/sub/', '/d/file2.txt', '/d/file10.txt', '/d/pic.png'];
+const EVERY = [SUB, F2, F10, PIC];
+const shift = (key: string) => press(key, { shiftKey: true });
+const selectEverything = () => press('a', { ctrlKey: true });
+const chip = (name: RegExp) => {
+  fireEvent.click(screen.getByRole('button', { name }));
+  flush();
+};
+
+describe('multi-selection from the keyboard', () => {
+  it('Shift+arrows extend and shrink from the anchor in the list', async () => {
+    const { container } = await mount(D, { lists: { [D]: basic() } });
+    press('j');
+    press('j');
+    expect(allSelected(container)).toEqual([F2]);
+    shift('ArrowDown');
+    expect(allSelected(container)).toEqual([F2, F10]);
+    shift('ArrowDown');
+    shift('ArrowDown');
+    expect(allSelected(container)).toEqual([F2, F10, PIC]);
+    expect(cursorRow(container)).toBe(PIC);
+    shift('ArrowUp');
+    expect(allSelected(container)).toEqual([F2, F10]);
+    shift('ArrowUp');
+    shift('ArrowUp');
+    expect(allSelected(container)).toEqual([SUB, F2]);
+    expect(cursorRow(container)).toBe(SUB);
+    // Left and right mean nothing in the list.
+    shift('ArrowRight');
+    shift('ArrowLeft');
+    expect(allSelected(container)).toEqual([SUB, F2]);
+  });
+
+  it('Shift+arrows with no cursor start at the first entry', async () => {
+    const { container } = await mount(D, { lists: { [D]: basic() } });
+    shift('ArrowDown');
+    expect(allSelected(container)).toEqual([SUB]);
+    shift('ArrowDown');
+    expect(allSelected(container)).toEqual([SUB, F2]);
+  });
+
+  it('Shift+left and right move one tile, and Shift+down a whole row, in the grid', async () => {
+    setView('grid');
+    const { container } = await mount(D, { lists: { [D]: listing(D, many(30)) } });
+    const cols = container.querySelector('.grow')!.querySelectorAll('[role=option]').length;
+    const order = rowPaths(container);
+    press('j');
+    shift('ArrowRight');
+    shift('ArrowRight');
+    expect(allSelected(container)).toEqual(order.slice(0, 3));
+    shift('ArrowLeft');
+    expect(allSelected(container)).toEqual(order.slice(0, 2));
+    shift('ArrowDown');
+    expect(allSelected(container)).toEqual(order.slice(0, cols + 2));
+    shift('ArrowUp');
+    expect(allSelected(container)).toEqual(order.slice(0, 2));
+  });
+
+  it('Space removes and adds the cursor entry, leaving the cursor in place', async () => {
+    const { container } = await mount(D, { lists: { [D]: basic() } });
+    press(' ');
+    expect(allSelected(container)).toEqual([]);
+    press('j');
+    press('j');
+    shift('ArrowDown');
+    expect(allSelected(container)).toEqual([F2, F10]);
+    press(' ');
+    expect(allSelected(container)).toEqual([F2]);
+    expect(cursorRow(container)).toBe(F10);
+    press(' ');
+    expect(allSelected(container)).toEqual([F2, F10]);
+    expect(cursorRow(container)).toBe(F10);
+  });
+
+  it('Space on a single entry picks it, and pressed again falls back to the cursor', async () => {
+    const { container } = await mount(D, { lists: { [D]: basic() } });
+    press('j');
+    press(' ');
+    expect(allSelected(container)).toEqual([SUB]);
+    press(' ');
+    expect(allSelected(container)).toEqual([SUB]);
+  });
+
+  it('leaves Space to a button in a row', async () => {
+    const uninstall = setRowSlot({ actions: () => <button type="button">act</button> });
+    const { container } = await mount(D, { lists: { [D]: basic() } });
+    press('j');
+    selectEverything();
+    const ev = new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true });
+    container.querySelector('.c-acts button')!.dispatchEvent(ev);
+    flush();
+    expect(ev.defaultPrevented).toBe(false);
+    expect(allSelected(container)).toEqual(EVERY);
+    uninstall();
+  });
+
+  it('mod+A selects exactly what a kind filter shows, and leaves the cursor', async () => {
+    const { container } = await mount(D, { lists: { [D]: basic() } });
+    chip(/^Documents/);
+    press('j');
+    press('a', { metaKey: true });
+    expect(allSelected(container)).toEqual([F2, F10]);
+    expect(cursorRow(container)).toBe(F2);
+    chip(/^All/);
+    expect(allSelected(container)).toEqual([F2, F10]);
+  });
+
+  it('Esc clears the selection and keeps the cursor', async () => {
+    const { container } = await mount(D, { lists: { [D]: basic() } });
+    press('j');
+    press('j');
+    selectEverything();
+    expect(allSelected(container)).toEqual(EVERY);
+    press('Escape');
+    expect(allSelected(container)).toEqual([F2]);
+    expect(cursorRow(container)).toBe(F2);
+    press('Escape');
+    expect(allSelected(container)).toEqual([F2]);
+  });
+
+  it('a plain j collapses the selection to one entry', async () => {
+    const { container } = await mount(D, { lists: { [D]: basic() } });
+    press('j');
+    selectEverything();
+    press('j');
+    expect(allSelected(container)).toEqual([F2]);
+  });
+
+  it('Enter and o open the cursor entry while several are selected', async () => {
+    await mount(D, { lists: { [D]: basic() } });
+    press('j');
+    press('j');
+    shift('ArrowDown');
+    press('Enter');
+    expect(location.pathname + location.search).toBe(`${F10}?view`);
+    go(D);
+    await settle();
+    press('a', { ctrlKey: true });
+    press('o');
+    expect(location.pathname + location.search).toBe(`${F10}?view`);
+  });
+});
+
+describe('multi-selection lifetime', () => {
+  it('clears when the folder changes', async () => {
+    const { container } = await mount(D, {
+      lists: { [D]: basic(), '/d/sub/': listing('/d/sub/', [entry('/d/sub/', 'x'), entry('/d/sub/', 'y')]) },
+    });
+    press('j');
+    selectEverything();
+    go('/d/sub/');
+    await settle();
+    expect(allSelected(container)).toEqual([]);
+    go(D);
+    await settle();
+    expect(allSelected(container)).toEqual([SUB]);
+    expect(browserHandle()!.selection().map((e) => e.path)).toEqual([SUB]);
+  });
+
+  it('is pruned by a filter change', async () => {
+    const { container } = await mount(D, { lists: { [D]: basic() } });
+    selectEverything();
+    chip(/^Documents/);
+    expect(allSelected(container)).toEqual([F2, F10]);
+    chip(/^All/);
+    expect(allSelected(container)).toEqual([F2, F10]);
+  });
+
+  it('is pruned by a refresh that drops an entry', async () => {
+    const lists = { [D]: basic() };
+    const { container } = await mount(D, { lists });
+    selectEverything();
+    lists[D] = listing(D, basic().entries.filter((e) => e.path !== F2));
+    await browserHandle()!.refresh();
+    await settle();
+    expect(allSelected(container)).toEqual([SUB, F10, PIC]);
+    lists[D] = basic();
+    await browserHandle()!.refresh();
+    await settle();
+    expect(allSelected(container)).toEqual([SUB, F10, PIC]);
+  });
+
+  it('is pruned, not cleared, by the hidden toggle, even with a #name in the URL', async () => {
+    const withHidden = listing(D, [...basic().entries, entry(D, '.env', 'text')]);
+    const { container } = await mount(`${D}#pic.png`, {
+      lists: { [D]: basic() },
+      hiddenLists: { [D]: withHidden },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Show hidden files' }));
+    await settle();
+    selectEverything();
+    expect(allSelected(container)).toHaveLength(5);
+    fireEvent.click(screen.getByRole('button', { name: 'Hide hidden files' }));
+    await settle();
+    expect(allSelected(container)).toEqual(EVERY);
+    listings.clear();
+    fireEvent.click(screen.getByRole('button', { name: 'Show hidden files' }));
+    await settle();
+    expect(allSelected(container)).toEqual(EVERY);
+  });
+
+  it('returning from a viewer restores one selection', async () => {
+    const { container } = await mount(D, { lists: { [D]: basic() } });
+    selectEverything();
+    go(`${PIC}?view`);
+    go(D);
+    await settle();
+    expect(allSelected(container)).toEqual([PIC]);
+    expect(said(container)).toBe('Selection cleared');
+  });
+});
+
+describe('multi-selection for views and assistive technology', () => {
+  for (const v of ['list', 'grid'] as const) {
+    it(`marks every selected entry in the ${v} view, and the cursor among them`, async () => {
+      setView(v);
+      const { container } = await mount(D, { lists: { [D]: basic() } });
+      const box = container.querySelector('[role=listbox]')!;
+      expect(box).toHaveAttribute('aria-multiselectable', 'true');
+      press('j');
+      expect(box).not.toHaveAttribute('data-multi');
+      selectEverything();
+      expect(box).toHaveAttribute('data-multi');
+      expect(allSelected(container)).toEqual(EVERY);
+      expect(container.querySelectorAll('[role=option].sel')).toHaveLength(4);
+      expect(container.querySelectorAll('[role=option].cur')).toHaveLength(1);
+      expect(cursorRow(container)).toBe(SUB);
+    });
+  }
+
+  it('announces the count, then that the selection is cleared', async () => {
+    const { container } = await mount(D, { lists: { [D]: basic() } });
+    expect(said(container)).toBe('');
+    press('j');
+    expect(said(container)).toBe('');
+    shift('ArrowDown');
+    shift('ArrowDown');
+    expect(said(container)).toBe('3 selected');
+    press('Escape');
+    expect(said(container)).toBe('Selection cleared');
+  });
+
+  it('shows the name in the footer for one entry and the count for more', async () => {
+    const { container } = await mount(D, { lists: { [D]: basic() } });
+    const foot = () => container.querySelector('.foot .sp')!;
+    press('j');
+    press('j');
+    expect(foot()).toHaveTextContent('file2.txt · 30 B');
+    shift('ArrowDown');
+    expect(foot()).toHaveTextContent('2 selected');
+  });
+
+  it('gives the handle the selection, and one selected entry only when exactly one is', async () => {
+    const { container } = await mount(D, { lists: { [D]: basic() } });
+    const h = browserHandle()!;
+    const paths = () => h.selection().map((e) => e.path);
+    expect(paths()).toEqual([]);
+    h.setSelection([PIC, F2]);
+    flush();
+    expect(paths()).toEqual([F2, PIC]);
+    expect(h.selected()).toBeUndefined();
+    expect(allSelected(container)).toEqual([F2, PIC]);
+    h.setSelection([PIC]);
+    flush();
+    expect(h.selected()?.path).toBe(PIC);
+    h.select(F10);
+    flush();
+    expect(paths()).toEqual([F10]);
+    expect(h.selected()?.path).toBe(F10);
+  });
+});
+
 describe('pointer', () => {
   it('click selects and double click opens', async () => {
     const { container } = await mount(D, { lists: { [D]: basic() } });
@@ -677,7 +954,10 @@ describe('after slot', () => {
     render(() => (
       <C
         entries={() => basic().entries}
-        selectedIndex={() => 0}
+        cursorIndex={() => 0}
+        isSelected={() => false}
+        selecting={() => false}
+        multiple={() => false}
         select={() => {}}
         open={() => {}}
         bind={() => {}}

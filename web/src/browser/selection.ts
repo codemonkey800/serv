@@ -1,18 +1,110 @@
+// What is selected in the browsed folder. Two ideas: the cursor is the one entry the keyboard is on,
+// and the picked set holds the entries chosen by a multi-select input. The selection is the picked
+// set when it isn't empty, else the cursor entry.
 import { createSignal } from 'solid-js';
 
 const norm = (d: string) => (d.endsWith('/') ? d : d + '/');
 
-// The last selected entry per folder, so coming back from a viewer or a subfolder restores it.
+/** The folder holding `path`, ending in `/`. A folder's own path ends in `/` too. */
+const parentOf = (path: string) => path.slice(0, path.lastIndexOf('/', path.length - 2) + 1);
+
+// The last cursor per folder, so coming back from a viewer or a subfolder restores it.
 const remembered = new Map<string, string>();
-const [selected, setSelectedSignal] = createSignal<string | null>(null, { ownedWrite: true });
 
-/** Path of the selected entry in the browsed folder, or null. Reactive. */
-export const selection = selected;
+interface State {
+  cursor: string | null;
+  picked: ReadonlySet<string>;
+  /** Where a range starts: the last entry selected or toggled. */
+  anchor: string | null;
+}
 
+const NONE: ReadonlySet<string> = new Set();
+const EMPTY: State = { cursor: null, picked: NONE, anchor: null };
+
+// One signal, written only through updaters: a write is not readable until the batch flushes, but
+// an updater sees it, so operations compose.
+const [state, setState] = createSignal<State>(EMPTY, { ownedWrite: true });
+
+/** Path the keyboard is on in the browsed folder, or null. Reactive. */
+export const cursor = () => state().cursor;
+/** Paths chosen by a multi-select input. Reactive. */
+export const picked = () => state().picked;
+/** Path a range starts from, or null. Reactive. */
+export const anchor = () => state().anchor;
+/** The cursor, under the name the write layer's tests read it by. */
+export const selection = cursor;
+
+/** Moves the cursor to `path` and selects only it. */
 export function select(dir: string, path: string | null) {
   if (path == null) remembered.delete(norm(dir));
   else remembered.set(norm(dir), path);
-  setSelectedSignal(path);
+  setState((s) =>
+    s.cursor === path && s.anchor === path && !s.picked.size ? s : { cursor: path, picked: NONE, anchor: path },
+  );
+}
+
+/**
+ * Adds `path` to the picked set, or removes it. With nothing picked yet, `seed` (the entry already
+ * selected, when it is on screen) is picked first.
+ */
+export function toggle(path: string, seed?: string | null) {
+  remember(parentOf(path), path);
+  setState((s) => {
+    const next = new Set(!s.picked.size && seed && seed !== path ? [seed] : s.picked);
+    if (!next.delete(path)) next.add(path);
+    return { cursor: path, picked: next, anchor: path };
+  });
+}
+
+/** Picks `path` alone, which starts a multi-selection. */
+export function pickOnly(path: string) {
+  remember(parentOf(path), path);
+  setState({ cursor: path, picked: new Set([path]), anchor: path });
+}
+
+/**
+ * Picks every path in `order` from the anchor (else the cursor, else the first) to `to`, and moves
+ * the cursor to `to`. The anchor stays.
+ */
+export function selectRange(order: readonly string[], to: string) {
+  const end = order.indexOf(to);
+  if (end < 0) return;
+  remember(parentOf(to), to);
+  setState((s) => {
+    let start = s.anchor == null ? -1 : order.indexOf(s.anchor);
+    if (start < 0 && s.cursor != null) start = order.indexOf(s.cursor);
+    if (start < 0) start = 0;
+    return {
+      cursor: to,
+      picked: new Set(order.slice(Math.min(start, end), Math.max(start, end) + 1)),
+      anchor: order[start],
+    };
+  });
+}
+
+/** Picks all of `order`. The cursor and the anchor stay. */
+export function selectAll(order: readonly string[]) {
+  setState((s) => ({ ...s, picked: new Set(order) }));
+}
+
+/** Picks exactly `paths`. */
+export function setPicked(paths: readonly string[]) {
+  setState((s) => ({ ...s, picked: new Set(paths) }));
+}
+
+/** Empties the picked set. The cursor stays. */
+export function clearPicked() {
+  setState((s) => (s.picked.size ? { ...s, picked: NONE } : s));
+}
+
+/** Drops picked paths that are not in `order`. */
+export function prune(order: readonly string[]) {
+  setState((s) => {
+    if (!s.picked.size) return s;
+    const there = new Set(order);
+    const kept = [...s.picked].filter((p) => there.has(p));
+    return kept.length === s.picked.size ? s : { ...s, picked: new Set(kept) };
+  });
 }
 
 export function remember(dir: string, path: string) {
@@ -38,5 +130,5 @@ export function childToward(from: string, to: string): string | null {
 /** Test hook. */
 export function resetSelection() {
   remembered.clear();
-  setSelectedSignal(null);
+  setState(EMPTY);
 }

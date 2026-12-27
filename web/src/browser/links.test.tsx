@@ -22,7 +22,10 @@ const D = '/d/';
 function props(entries: Entry[]): ViewProps {
   return {
     entries: () => entries,
-    selectedIndex: () => -1,
+    cursorIndex: () => -1,
+    isSelected: () => false,
+    selecting: () => false,
+    multiple: () => false,
     select: () => {},
     open: () => {},
     bind: () => {},

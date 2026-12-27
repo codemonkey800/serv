@@ -35,6 +35,8 @@
 .browser .row{position:absolute;top:0;left:var(--gut-l);right:var(--gut-r);height:var(--row-h);border-bottom:1px solid var(--c-border);cursor:default;font-size:var(--fs-md);background:transparent;transition:background var(--dur-fast);user-select:none;-webkit-user-select:none}
 .browser .row:hover{background:var(--c-hover)}
 .browser .row.sel{background:var(--c-accent-soft);box-shadow:inset 2px 0 0 var(--c-accent)}
+/* the cursor, shown only when it isn't the one selected entry; a drop target keeps its own outline */
+.browser .row.cur:not(.sel,.drop-to),.browser [data-multi] .row.cur:not(.drop-to){outline:1px solid var(--c-accent);outline-offset:-1px}
 .browser .row.dim .nm,.browser .row.dim .lt,.browser .row.dim .c-size,.browser .row.dim .c-mod,.browser .row.dim .c-kind,.browser .row.dim .glyph{opacity:.5}
 .c-ico{display:grid;place-items:center}
 .c-name{min-width:0;display:flex;flex-direction:column;padding-right:var(--s-3)}
@@ -64,6 +66,8 @@
 .tile{display:flex;flex-direction:column;gap:var(--s-2);padding:var(--s-2) var(--s-2) var(--s-3);border-radius:var(--r-lg);cursor:default;background:var(--c-surface);border:1px solid var(--c-border);transition:transform var(--dur) var(--ease),border-color var(--dur),box-shadow var(--dur);min-width:0;user-select:none;-webkit-user-select:none}
 .tile:hover{transform:translateY(calc(var(--lift) * -1));border-color:var(--c-border-strong);box-shadow:var(--sh-hover)}
 .tile.sel{background:var(--c-accent-soft);border-color:var(--c-accent);box-shadow:0 0 0 1px var(--c-accent)}
+/* inside the tile's border, which is already blue when the tile is selected */
+.tile.cur:not(.sel,.drop-to),[data-multi] .tile.cur:not(.drop-to){outline:1px solid var(--c-accent);outline-offset:-4px}
 .tile.dim .thumb,.tile.dim .tn{opacity:.5}
 .thumb{position:relative;border-radius:var(--r-sm);overflow:hidden;background:var(--c-sunken);display:grid;place-items:center}
 .thumb img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transition:transform 600ms var(--ease)}

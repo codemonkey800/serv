@@ -84,13 +84,21 @@ function Thumb(props: { entry: Entry; height: number }) {
   );
 }
 
-function Tile(p: { entry: Entry; index: number; selected: boolean; thumbH: number; props: ViewProps }) {
+function Tile(p: {
+  entry: Entry;
+  index: number;
+  selected: boolean;
+  cursor: boolean;
+  thumbH: number;
+  props: ViewProps;
+}) {
   const h = pointerHandlers(() => p.index, p.props);
   return (
     <div
       class={
         'tile' +
         (p.selected ? ' sel' : '') +
+        (p.cursor ? ' cur' : '') +
         (p.entry.hidden ? ' dim' : '') +
         (rowSlot()?.dropTarget?.(p.entry.path) ? ' drop-to' : '')
       }
@@ -171,7 +179,14 @@ export function Grid(props: ViewProps) {
 
   return (
     <div class="scroll" ref={(el) => (scrollEl = el)} data-view="grid">
-      <div class="vgrid" role="listbox" aria-label="Files" style={{ height: `${v.totalSize()}px` }}>
+      <div
+        class="vgrid"
+        role="listbox"
+        aria-label="Files"
+        aria-multiselectable="true"
+        data-multi={props.multiple() ? '' : undefined}
+        style={{ height: `${v.totalSize()}px` }}
+      >
         <For each={v.items()} keyed={(it) => it.index}>
           {(item) => (
             <div
@@ -192,7 +207,8 @@ export function Grid(props: ViewProps) {
                       <Tile
                         entry={entry()}
                         index={i()}
-                        selected={props.selectedIndex() === i()}
+                        selected={props.isSelected(entry().path)}
+                        cursor={props.cursorIndex() === i()}
                         thumbH={m().thumbH}
                         props={props}
                       />
