@@ -52,53 +52,56 @@ export function createEditMode(
   onText: (text: string, saved: Entry) => void,
   opts: EditModeOpts = {},
 ) {
-  const [editing, setEditing] = createSignal(false, { ownedWrite: true });
-  // The line the editor opens at. The hidden viewer has no layout, so it is read before `setEditing`.
+  // The file the editor is open on. Files of one kind share this component, so a step to the next
+  // file (or a browser Back) keeps it mounted. The editor holds the old file's text and ETag, so it
+  // is tied to its path and can never save that text over another file.
+  const [editingPath, setEditingPath] = createSignal<string | null>(null, { ownedWrite: true });
+  const editing = () => editingPath() === props.entry.path;
+  // The line the editor opens at. The hidden viewer has no layout, so it is read before the editor opens.
   let openLine = 1;
   let openLang: string | null = null;
   let openWrap = props.entry.kind !== 'code';
   let openSeed: { text: string; lines: string[] } | null = null;
 
   const tooBig = () => !!props.edit && props.entry.size > props.edit.maxBytes;
-  const enter = () => {
+  // `atTop` is for a viewer that may still show the file it was on before: nothing is read from it.
+  const enter = (atTop = false) => {
     // Already editing: a second E must not re-read the (now hidden) viewer or move the caret.
     if (!props.edit || tooBig() || untrack(editing)) return;
-    openLine = opts.topLine?.() ?? 1;
+    openLine = (atTop ? null : opts.topLine?.()) ?? 1;
     openLang = opts.lang?.() ?? null;
     openWrap = opts.wrap?.() ?? props.entry.kind !== 'code';
-    openSeed = opts.seed?.() ?? null;
-    setEditing(true);
+    openSeed = (atTop ? null : opts.seed?.()) ?? null;
+    setEditingPath(props.entry.path);
   };
-  useShortcut('e', enter, { scope: 'viewer' });
+  useShortcut('e', () => enter(), { scope: 'viewer' });
 
-  // `edit` arrives after the folder's listing and the server's limits, so this waits for it.
-  createEffect(
-    () => (pendingEdit() === props.entry.path && !!props.edit ? props.entry.path : null),
-    (wanted) => {
-      if (wanted === null) return;
-      setPendingEdit(null);
-      untrack(enter);
-    },
-  );
-
-  // The file may stop being editable under the editor, for example on a step to another file.
+  // The file may stop being editable under the editor.
   createEffect(
     () => editing() && !props.edit,
     (gone) => {
-      if (gone) setEditing(false);
+      if (gone) setEditingPath(null);
     },
   );
 
-  // Files of one kind share this component, so a step to the next file (or a browser Back) keeps it
-  // mounted. The editor holds the old file's text and ETag, so any change of path closes it: the
-  // text it holds can then never be saved over another file.
-  let editedPath = untrack(() => props.entry.path);
+  // One effect for a step and a request: an Edit asked for on another file of this kind changes the
+  // path and the request together, and the step has to be handled first.
+  let shownPath = untrack(() => props.entry.path);
+  let askedWithStep = false;
   createEffect(
-    () => props.entry.path,
-    (p) => {
-      if (p === editedPath) return;
-      editedPath = p;
-      setEditing(false);
+    // `edit` arrives after the folder's listing and the server's limits, so this waits for it.
+    () => ({ path: props.entry.path, wanted: pendingEdit() === props.entry.path && !!props.edit }),
+    ({ path, wanted }) => {
+      if (path !== shownPath) {
+        shownPath = path;
+        // Closed for good, so a step back doesn't reopen it.
+        setEditingPath(null);
+        askedWithStep = untrack(pendingEdit) === path;
+      }
+      if (!wanted) return;
+      setPendingEdit(null);
+      untrack(() => enter(askedWithStep));
+      askedWithStep = false;
     },
   );
 
@@ -110,7 +113,7 @@ export function createEditMode(
         aria-label="Edit file"
         title={tooBig() ? `Files over ${formatSize(props.edit?.maxBytes ?? 0)} are read-only here.` : 'Edit (E)'}
         disabled={tooBig()}
-        onClick={enter}
+        onClick={() => enter()}
       >
         <Icon name="pencil" />
         <span class="hide-sm">Edit</span>
@@ -119,10 +122,10 @@ export function createEditMode(
   );
 
   const body = () => (
-    <Show when={editing() && props.edit}>
-      {(now) => {
+    <Show when={editing() && props.edit && props.entry.path} keyed>
+      {(_path) => {
         // Taken once: the editor's cleanup reports "clean" after the Show has let go of its value.
-        const edit = untrack(now);
+        const edit = untrack(() => props.edit)!;
         const line = openLine;
         const lang = openLang;
         const wrap = openWrap;
@@ -141,7 +144,7 @@ export function createEditMode(
                 onText(text, saved);
                 edit.onSaved(saved);
               }}
-              onExit={() => setEditing(false)}
+              onExit={() => setEditingPath(null)}
               onDirty={(d) => edit.setDirty(d)}
             />
           </Loading>

@@ -802,6 +802,32 @@ describe('an edit asked for before the viewer opens', () => {
     expect(editor('c.txt')).toBeNull();
   });
 
+  it.each([
+    ['open', false],
+    ['being edited', true],
+  ])('opens the editor on a step from a file of the same kind that is %s', async (_name, editing) => {
+    serve();
+    const r = await show('c.txt');
+    await viewing(r.container);
+    await settle();
+    if (editing) {
+      requestEdit('/e/c.txt');
+      await opened('c.txt');
+    }
+    requestEdit('/e/d.txt');
+    navigate(viewUrl('/e/d.txt'));
+    await opened('d.txt');
+    await settle();
+    expect(editor('d.txt')).not.toBeNull();
+    expect(editor('c.txt')).toBeNull();
+    // Stepping back doesn't bring the old editor with it.
+    navigate(viewUrl('/e/c.txt'));
+    await viewing(r.container);
+    await settle();
+    expect(editor('c.txt')).toBeNull();
+    expect(editor('d.txt')).toBeNull();
+  });
+
   it('is forgotten when unsaved changes refuse the step', async () => {
     serve();
     requestEdit('/e/c.txt');
