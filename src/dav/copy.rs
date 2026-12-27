@@ -403,16 +403,18 @@ fn preflight(ctx: &Ctx, op: Op, parent_raw: &str, name: &str) -> WriteResult<Par
         follow_external_symlinks: false,
     };
     let dir = safe_path::resolve(&ctx.root, parent_raw, &opts)?;
-    if !dir.is_dir() {
-        return Err(WriteError::BadRequest("path must be a folder"));
-    }
     let real = ctx
         .root
         .rel_of(&dir.fs_path)
         .ok_or(WriteError::Path(safe_path::PathError::Forbidden))?
         .to_path_buf();
+    // Before the kind is looked at: through a link into a folder without the operation, a file,
+    // a folder and a missing name must read the same.
     if !ctx.access.can(&ctx.caller, &real, op) {
         return Err(denied(op, &asked));
+    }
+    if !dir.is_dir() {
+        return Err(WriteError::BadRequest("path must be a folder"));
     }
     Ok(Parent {
         asked,
