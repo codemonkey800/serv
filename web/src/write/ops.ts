@@ -27,14 +27,24 @@ export async function createFolder(h: BrowserHandle, name: string): Promise<Entr
   return e;
 }
 
-/** Renames an entry of the browsed folder and keeps it selected under its new name. */
+/**
+ * Renames an entry of the browsed folder and keeps it selected under its new name. When other
+ * entries are selected (a row's own button leaves them be) they stay so.
+ */
 export async function renameEntry(h: BrowserHandle, entry: Entry, newName: string): Promise<Entry> {
   const dir = parentDir(entry.path);
+  // Read before the refresh, which drops the old path from the selection.
+  const selected = h.selection().map((s) => s.path);
   const e = await rename(encodePath(entry.path), newName);
   invalidateAfter(dir, entry.isDir);
-  if (h.dir() === dir) {
-    await h.refresh();
+  if (h.dir() !== dir) return e;
+  await h.refresh();
+  if (h.dir() !== dir) return e;
+  flush();
+  if (selected.every((p) => p === entry.path)) h.select(e.path);
+  else if (selected.includes(entry.path)) {
     h.select(e.path);
+    h.setSelection(selected.map((p) => (p === entry.path ? e.path : p)));
   }
   return e;
 }
@@ -62,17 +72,40 @@ function selectAt(h: BrowserHandle, at: number): void {
 }
 
 /**
- * Deletes an entry; folders go with `recursive: true`. The selection moves to the entry that
- * took its place in the list, or the one before it at the end. `trash` says the user was told
- * the entry goes to the trash.
+ * Forgets the folder sizes a delete in `dir` made stale. `tried` are the entries a request was sent
+ * for: a recursive delete that failed may still have removed part of its folder. Call it after the
+ * refresh, so a deleted folder's row is gone and its size isn't asked for again.
+ */
+function forgetDeletedSizes(dir: string, tried: readonly Entry[]): void {
+  const folders = tried.filter((e) => e.isDir);
+  sizes.forget(new Set([...withAncestors(dir), ...folders.map((e) => e.path)]));
+}
+
+/**
+ * Deletes an entry; folders go with `recursive: true`. When it was the selected one, the selection
+ * moves to the entry that took its place in the list, or the one before it at the end, and otherwise
+ * stays where it is. `trash` says the user was told the entry goes to the trash.
  */
 export async function deleteEntry(h: BrowserHandle, entry: Entry, trash = false): Promise<void> {
   const dir = parentDir(entry.path);
   const at = h.shown().findIndex((e) => e.path === entry.path);
-  await remove(encodePath(entry.path), entry.isDir, trash);
+  const wasSelected = h.selected()?.path === entry.path;
+  try {
+    await remove(encodePath(entry.path), entry.isDir, trash);
+  } catch (e) {
+    invalidateAfter(dir, entry.isDir);
+    forgetDeletedSizes(dir, [entry]);
+    throw e;
+  }
   invalidateAfter(dir, entry.isDir);
-  if (h.dir() !== dir) return;
-  await refreshAfterRemoval(h, at);
+  if (h.dir() === dir) {
+    if (wasSelected) await refreshAfterRemoval(h, at);
+    else {
+      await h.refresh();
+      flush();
+    }
+  }
+  forgetDeletedSizes(dir, [entry]);
 }
 
 /** `dir` and every folder above it, as the folder paths the size cache is keyed by. */
@@ -143,8 +176,11 @@ export async function deleteEntries(
   const dir = parentDir(entries[0].path);
   const at = h.shown().findIndex((e) => e.path === entries[0].path);
   const results = await runBatch(entries, (e) => remove(encodePath(e.path), e.isDir, trash), opts);
-  invalidateAfter(dir, movedAFolder(results));
+  const tried = results.filter((r) => r.status !== 'skipped').map((r) => r.item);
+  // A folder that failed counts too: its delete may have got part of the way.
+  invalidateAfter(dir, tried.some((e) => e.isDir));
   await refreshAfterBatch(h, dir, at, results);
+  forgetDeletedSizes(dir, tried);
   return results;
 }
 

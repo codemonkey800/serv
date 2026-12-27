@@ -72,8 +72,12 @@ export function sizeText(r: SizeResponse | null): string {
 const LONG_PRESS_MS = 500;
 const LONG_PRESS_SLOP = 10;
 
-/** True when an event started on a row's or tile's checkbox, which the row leaves alone. */
-const onCheckbox = (e: Event) => !!(e.target as Element | null)?.closest?.('.chk');
+/**
+ * True when an event started on a row's or tile's checkbox, or on a list row's own action buttons,
+ * which the row leaves alone. Ignored here rather than stopped there, so that a press on them still
+ * closes an open popover.
+ */
+const onControl = (e: Event) => !!(e.target as Element | null)?.closest?.('.chk, .c-acts');
 
 type RowProps = Pick<
   ViewProps,
@@ -160,7 +164,7 @@ export function pointerHandlers(i: () => number, props: RowProps) {
       cancel();
       pressed = false;
       lastPointer = e.pointerType || 'mouse';
-      if (lastPointer === 'touch' && !onCheckbox(e)) wait(e);
+      if (lastPointer === 'touch' && !onControl(e)) wait(e);
     },
     // A held finger starts a native drag of a draggable row, or of the name link in any row. It
     // cancels the pointer, and with it the long press, and can drop the entry somewhere.
@@ -168,7 +172,7 @@ export function pointerHandlers(i: () => number, props: RowProps) {
       if (lastPointer === 'touch') e.preventDefault();
     },
     onClick: (e: MouseEvent) => {
-      if (e.altKey) return;
+      if (e.altKey || onControl(e)) return;
       // Also keeps a modified click on the name link from opening a tab or a window.
       e.preventDefault();
       if (e.shiftKey) props.selectTo(i());
@@ -188,7 +192,7 @@ export function pointerHandlers(i: () => number, props: RowProps) {
       if (((e as Partial<PointerEvent>).pointerType || lastPointer) === 'touch') {
         if (isEditable(e.target)) return;
         e.preventDefault();
-        if (!onCheckbox(e)) longPress(e.clientX, e.clientY);
+        if (!onControl(e)) longPress(e.clientX, e.clientY);
         return;
       }
       // Without an installed menu this stays the browser's own, and nothing is selected.

@@ -163,6 +163,9 @@ describe('move dialog', () => {
 
   it('moves a file into a subfolder: request, listing, selection and toast', async () => {
     const { container, writes } = await mount();
+    // The row's button leaves the selection alone, so select the entry that is to move.
+    select(D, '/d/a.txt');
+    flush();
     openFromRow(container, '/d/a.txt');
     await enter('sub');
     expect(dlg().querySelector('.path')!.textContent).toBe('/d/sub/');

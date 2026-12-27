@@ -7,6 +7,7 @@ import { Browser } from '../browser';
 import { setView } from '../browser/order';
 import { browserHandle } from '../browser/hooks';
 import { selection, setPicked } from '../browser/selection';
+import { sizes } from '../browser/sizes';
 import { entry, fakeLayout, go, INFO, listing, press, resetAll, settle, stubServer } from '../browser/testutil';
 import { ToastHost } from '../lib/toast';
 import { browseUrl, navigate } from '../app/router';
@@ -1244,6 +1245,142 @@ describe('batch delete', () => {
     press('F2');
     expect(container.querySelector('.ren')).toBeNull();
     expect(screen.queryByRole('dialog')).toBeNull();
+  });
+});
+
+describe("a row's own buttons", () => {
+  const ALL = ['/d/a.txt', '/d/b.txt', '/d/c.txt'];
+  const button = (c: HTMLElement, p: string, label: string) =>
+    c.querySelector(`[data-path="${p}"] [aria-label=${label}]`)!;
+  /** A whole press, as a pointer of this type sends it. */
+  const tap = (el: Element, pointerType: 'mouse' | 'touch') => {
+    fireEvent.pointerDown(el, { pointerType, pointerId: 1 });
+    fireEvent.pointerUp(el, { pointerType, pointerId: 1 });
+    click(el);
+  };
+
+  it.each(['mouse', 'touch'] as const)('leave the selection alone when pressed with a %s', async (pointer) => {
+    const { container } = await mount();
+    pick(...ALL);
+    for (const label of ['Delete', 'Move']) {
+      tap(button(container, '/d/c.txt', label), pointer);
+      await settle();
+      expect(selectedRows(container)).toEqual(ALL);
+      press('Escape');
+    }
+    tap(button(container, '/d/c.txt', 'Rename'), pointer);
+    expect(selectedRows(container)).toEqual(ALL);
+  });
+
+  it('take no long press', async () => {
+    const { container } = await mount();
+    pick('/d/a.txt', '/d/b.txt');
+    const del = button(container, '/d/c.txt', 'Delete');
+    vi.useFakeTimers();
+    fireEvent.pointerDown(del, { pointerType: 'touch', pointerId: 1, clientX: 5, clientY: 5 });
+    vi.advanceTimersByTime(600);
+    flush();
+    // Android's own event for a held finger.
+    fireEvent.contextMenu(del, { clientX: 5, clientY: 5 });
+    flush();
+    vi.useRealTimers();
+    expect(selectedRows(container)).toEqual(['/d/a.txt', '/d/b.txt']);
+    expect(screen.queryByRole('menu')).toBeNull();
+  });
+
+  it('still close an open menu', async () => {
+    const { container } = await mount();
+    rightClick(container, '/d/a.txt');
+    expect(screen.getByRole('menu')).toBeInTheDocument();
+    tap(button(container, '/d/c.txt', 'Rename'), 'mouse');
+    expect(screen.queryByRole('menu')).toBeNull();
+  });
+
+  it('deleting one keeps the other picked entries selected', async () => {
+    const { container, writes } = await mount();
+    pick(...ALL);
+    click(button(container, '/d/c.txt', 'Delete'));
+    click(screen.getByRole('button', { name: 'Delete permanently' }));
+    await settle();
+    expect(writes.map((w) => w.body.path)).toEqual(['/d/c.txt']);
+    expect(selectedRows(container)).toEqual(['/d/a.txt', '/d/b.txt']);
+  });
+
+  it('deleting an unselected entry keeps the one selected', async () => {
+    const { container } = await mount();
+    press('j');
+    press('j');
+    click(button(container, '/d/c.txt', 'Delete'));
+    click(screen.getByRole('button', { name: 'Delete permanently' }));
+    await settle();
+    expect(selectedRows(container)).toEqual(['/d/a.txt']);
+  });
+
+  it.each([
+    ['a picked entry keeps the rest, and the new name', '/d/c.txt', ['/d/a.txt', '/d/b.txt', '/d/z.txt']],
+    ['another entry keeps the picked ones', '/d/sub/', ALL],
+  ])('renaming %s', async (_, path, left) => {
+    const { container } = await mount();
+    pick(...ALL);
+    click(button(container, path, 'Rename'));
+    const input = container.querySelector('.ren input') as HTMLInputElement;
+    input.value = path.endsWith('/') ? 'other' : 'z.txt';
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await settle();
+    expect(selectedRows(container)).toEqual(left);
+  });
+});
+
+describe('what a delete makes stale', () => {
+  const sizeCalls = (fn: { mock: { calls: unknown[][] } }, p: string) =>
+    fn.mock.calls.filter((c) => String(c[0]) === `/__serv/api/size?path=${p}`).length;
+  const confirm = async () => {
+    await settle();
+    click(screen.getByRole('button', { name: 'Delete permanently' }));
+    await settle();
+  };
+
+  it.each([
+    ['one entry', ['/d/sub/']],
+    ['several entries', ['/d/sub/', '/d/a.txt']],
+  ])("forgets the sizes of the folder, the ones above it and the deleted ones, for %s", async (_, paths) => {
+    const forget = vi.spyOn(sizes, 'forget');
+    const { fn } = await mount();
+    pick(...paths);
+    press('Delete');
+    await settle();
+    // The dialog asks for the folder's size itself.
+    const asked = sizeCalls(fn, '/d/sub/');
+    await confirm();
+    expect(forget).toHaveBeenCalledOnce();
+    expect([...forget.mock.calls[0][0]].sort()).toEqual(['/', '/d/', '/d/sub/']);
+    // Its row was gone by then, so the folder that no longer exists isn't measured again.
+    expect(sizeCalls(fn, '/d/sub/')).toBe(asked);
+  });
+
+  it.each([
+    ['one folder', ['/d/sub/']],
+    ['a folder among several', ['/d/sub/', '/d/a.txt']],
+  ])('drops the listings and measures again when %s fails partway', async (_, paths) => {
+    const { state, fn } = await mount();
+    state.refuse['/d/sub/'] = 'a file is busy';
+    listings.set('/d/sub/', false, listing('/d/sub/', []));
+    pick(...paths);
+    press('Delete');
+    await settle();
+    const asked = sizeCalls(fn, '/d/sub/');
+    await confirm();
+    expect(listings.get('/d/sub/')).toBeUndefined();
+    expect(sizeCalls(fn, '/d/sub/')).toBe(asked + 1);
+  });
+
+  it('keeps the other listings when only files were tried', async () => {
+    await mount();
+    listings.set('/d/sub/', false, listing('/d/sub/', []));
+    pick('/d/a.txt', '/d/b.txt');
+    press('Delete');
+    await confirm();
+    expect(listings.get('/d/sub/')).toBeDefined();
   });
 });
 
