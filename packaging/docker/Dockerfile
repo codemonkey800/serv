@@ -9,7 +9,7 @@ FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c60
 ARG TARGETARCH
 
 LABEL org.opencontainers.image.title="serv" \
-      org.opencontainers.image.description="A fast, single-binary static file server with a built-in file browser and viewers" \
+      org.opencontainers.image.description="Self-hosted file server with a web file browser, uploads and WebDAV" \
       org.opencontainers.image.source="https://github.com/codemonkey800/serv" \
       org.opencontainers.image.url="https://github.com/codemonkey800/serv" \
       org.opencontainers.image.documentation="https://github.com/codemonkey800/serv/blob/main/docs/docker.md" \

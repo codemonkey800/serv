@@ -77,8 +77,8 @@ rustPlatform.buildRustPackage (finalAttrs: {
   passthru.updateScript = nix-update-script { };
 
   meta = {
-    description = "Fast, single-binary static file server with a built-in file browser and viewers";
-    homepage = "https://github.com/codemonkey800/serv";
+    description = "Self-hosted file server with a web file browser, uploads and WebDAV";
+    homepage = "https://codemonkey800.github.io/serv/";
     changelog = "https://github.com/codemonkey800/serv/releases/tag/v${finalAttrs.version}";
     license = lib.licenses.mit;
     mainProgram = "serv";

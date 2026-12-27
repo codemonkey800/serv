@@ -158,7 +158,7 @@ jobs:
             org.opencontainers.image.revision=${{ steps.meta.outputs.revision }}
             org.opencontainers.image.created=${{ steps.meta.outputs.created }}
           annotations: |
-            index:org.opencontainers.image.description=A fast, single-binary static file server with a built-in file browser and viewers
+            index:org.opencontainers.image.description=Self-hosted file server with a web file browser, uploads and WebDAV
             index:org.opencontainers.image.source=https://github.com/codemonkey800/serv
             index:org.opencontainers.image.licenses=MIT
             index:org.opencontainers.image.version=${{ steps.meta.outputs.version }}
