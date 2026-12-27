@@ -295,6 +295,102 @@ export function IconUser(props: IconProps) {
   );
 }
 
+export function IconMore(props: IconProps) {
+  return (
+    <svg class={'i' + (props.class ? ' ' + props.class : '')} viewBox="0 0 24 24" aria-hidden="true">
+      <g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></g>
+    </svg>
+  );
+}
+
+export function IconExt(props: IconProps) {
+  return (
+    <svg class={'i' + (props.class ? ' ' + props.class : '')} viewBox="0 0 24 24" aria-hidden="true">
+      <g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></g>
+    </svg>
+  );
+}
+
+export function IconFile(props: IconProps) {
+  return (
+    <svg class={'i' + (props.class ? ' ' + props.class : '')} viewBox="0 0 24 24" aria-hidden="true">
+      <g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"><path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"/><path d="M14 2v5a1 1 0 0 0 1 1h5"/></g>
+    </svg>
+  );
+}
+
+export function IconHash(props: IconProps) {
+  return (
+    <svg class={'i' + (props.class ? ' ' + props.class : '')} viewBox="0 0 24 24" aria-hidden="true">
+      <path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 9h16M4 15h16M10 3L8 21m8-18l-2 18"/>
+    </svg>
+  );
+}
+
+export function IconInfo(props: IconProps) {
+  return (
+    <svg class={'i' + (props.class ? ' ' + props.class : '')} viewBox="0 0 24 24" aria-hidden="true">
+      <g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></g>
+    </svg>
+  );
+}
+
+export function IconTerminal(props: IconProps) {
+  return (
+    <svg class={'i' + (props.class ? ' ' + props.class : '')} viewBox="0 0 24 24" aria-hidden="true">
+      <path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19h8M4 17l6-6l-6-6"/>
+    </svg>
+  );
+}
+
+export function IconClipboard(props: IconProps) {
+  return (
+    <svg class={'i' + (props.class ? ' ' + props.class : '')} viewBox="0 0 24 24" aria-hidden="true">
+      <g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"><rect width="8" height="4" x="8" y="2" rx="1" ry="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/></g>
+    </svg>
+  );
+}
+
+export function IconFiles(props: IconProps) {
+  return (
+    <svg class={'i' + (props.class ? ' ' + props.class : '')} viewBox="0 0 24 24" aria-hidden="true">
+      <g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"><path d="M15 2h-4a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V8"/><path d="M16.706 2.706A2.4 2.4 0 0 0 15 2v5a1 1 0 0 0 1 1h5a2.4 2.4 0 0 0-.706-1.706z"/><path d="M5 7a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h8a2 2 0 0 0 1.732-1"/></g>
+    </svg>
+  );
+}
+
+export function IconCopyto(props: IconProps) {
+  return (
+    <svg class={'i' + (props.class ? ' ' + props.class : '')} viewBox="0 0 24 24" aria-hidden="true">
+      <g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"><path d="M2 13h8"/><path d="M2 7.37V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H20a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-1.796-1"/><path d="m5 10-3 3 3 3"/></g>
+    </svg>
+  );
+}
+
+export function IconRefresh(props: IconProps) {
+  return (
+    <svg class={'i' + (props.class ? ' ' + props.class : '')} viewBox="0 0 24 24" aria-hidden="true">
+      <g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></g>
+    </svg>
+  );
+}
+
+export function IconSelectall(props: IconProps) {
+  return (
+    <svg class={'i' + (props.class ? ' ' + props.class : '')} viewBox="0 0 24 24" aria-hidden="true">
+      <path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 5h8m-8 7h8m-8 7h8M3 17l2 2l4-4M3 7l2 2l4-4"/>
+    </svg>
+  );
+}
+
+export function IconReveal(props: IconProps) {
+  return (
+    <svg class={'i' + (props.class ? ' ' + props.class : '')} viewBox="0 0 24 24" aria-hidden="true">
+      <g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"><path d="M10.7 20H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H20a2 2 0 0 1 2 2v4.1"/><path d="m21 21-1.9-1.9"/><circle cx="17" cy="17" r="3"/></g>
+    </svg>
+  );
+}
+
 export function GlyphAudio(props: IconProps) {
   return (
     <svg class={'glyph' + (props.class ? ' ' + props.class : '')} viewBox="0 0 32 32" aria-hidden="true">
@@ -436,6 +532,18 @@ export const icons = {
   alert: IconAlert,
   'log-in': IconLogin,
   user: IconUser,
+  more: IconMore,
+  ext: IconExt,
+  file: IconFile,
+  hash: IconHash,
+  info: IconInfo,
+  terminal: IconTerminal,
+  clipboard: IconClipboard,
+  files: IconFiles,
+  copyto: IconCopyto,
+  refresh: IconRefresh,
+  selectall: IconSelectall,
+  reveal: IconReveal,
 };
 export type IconName = keyof typeof icons;
 

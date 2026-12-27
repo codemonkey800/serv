@@ -50,6 +50,25 @@ mark{background:none;color:var(--c-accent);font-weight:var(--fw-medium);text-dec
 .glyph.big{width:56px;height:56px}
 .glyph.xl{width:88px;height:88px}
 .scrim{position:absolute;inset:0;z-index:40;background:var(--c-scrim);display:grid;place-items:center}
+/* the dialog frame on a scrim */
+.dlg{width:min(460px,calc(100% - 28px));background:var(--c-surface);border:1px solid var(--c-border-strong);border-radius:var(--r-lg);box-shadow:var(--sh-pop);padding:var(--s-5);display:flex;flex-direction:column;gap:var(--s-3)}
+.dlg h2{font-size:var(--fs-xl);font-weight:var(--fw-medium);letter-spacing:var(--ls-display);line-height:var(--lh-tight);overflow-wrap:anywhere}
+.dlg p{color:var(--c-text-2)}
+.dlg .acts{display:flex;justify-content:flex-end;gap:var(--s-2);margin-top:var(--s-2);flex-wrap:wrap}
+/* the context menu (lib/menu.tsx): fixed where it was measured to fit, above the search palette and under toasts */
+.cmenu{position:fixed;right:auto;z-index:70;max-width:calc(100vw - 16px);max-height:calc(100vh - 16px);overflow:auto;white-space:nowrap;-webkit-user-select:none;user-select:none}
+.cmenu.sub{min-width:180px}
+.cmenu .i{width:16px;height:16px;color:var(--c-text-2)}
+.cmenu .mi .mi-l+.i{margin-left:auto}
+.mi.dng,.cmenu .mi.dng .i{color:var(--c-danger)}
+/* the same menu on a phone: a sheet from the bottom edge */
+.sheet-scrim{position:fixed;inset:0;z-index:70;background:var(--c-scrim)}
+.cmenu.sheet{position:absolute;left:0;right:0;top:auto;bottom:0;width:100%;max-width:none;max-height:80vh;padding-bottom:calc(6px + env(safe-area-inset-bottom));border-width:1px 0 0;border-radius:var(--r-lg) var(--r-lg) 0 0;overscroll-behavior:contain;transition:transform var(--dur-slow) var(--ease)}
+@starting-style{.cmenu.sheet{transform:translateY(100%)}}
+.cmenu.sheet .mi{height:var(--hit)}
+.cmenu.sheet .mi-l{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.cmenu.sheet .mi.sub{padding-left:36px}
+.sheet-h{padding:8px 10px 10px;font-size:var(--fs-sm);font-weight:var(--fw-medium);white-space:normal;overflow-wrap:anywhere;border-bottom:1px solid var(--c-border);margin-bottom:6px}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important}}
 /* app shell */
 html,body,#root{height:100%}

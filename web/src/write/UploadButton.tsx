@@ -3,9 +3,9 @@
 import { Show } from '@solidjs/web';
 import { createEffect, createSignal, onCleanup, onSettled } from 'solid-js';
 import { Icon, type IconName } from '../lib/icons';
+import { isTouch } from '../lib/touch';
 
-/** True when the primary pointer is a finger: phones and tablets, not a laptop with a touch screen. */
-export const isTouch = () => typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
+export { isTouch };
 
 type Choice = 'files' | 'photo' | 'video' | 'paste' | 'newfile';
 

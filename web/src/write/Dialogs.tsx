@@ -6,34 +6,20 @@ import { folderSize } from '../api/client';
 import { isApiError } from '../api/error';
 import type { Entry, SizeResponse } from '../api/types';
 import { sizeText } from '../browser/shared';
+import { Scrim } from '../lib/dialog';
 import { formatRetention, formatSize } from '../lib/format';
 import { Icon, KindIcon } from '../lib/icons';
-import { useShortcut } from '../lib/keys';
 import { toast } from '../lib/toast';
 import { runBatch } from './batch';
 import { nameError, stemLength } from './names';
 import type { UploadItem, Resolution } from './uploads';
 
+export { Scrim };
+
 /** The server's message for a failed write. */
 export function errorText(e: unknown): string {
   if (isApiError(e)) return e.message;
   return e instanceof Error ? e.message : String(e);
-}
-
-/** `onClose` runs on Escape; a press outside the dialog runs `onOutside` when given, else `onClose`. */
-export function Scrim(props: { onClose: () => void; onOutside?: () => void; children: JSX.Element }) {
-  useShortcut('Escape', () => props.onClose(), { scope: 'dialog', inInput: true });
-  return (
-    <div
-      class="scrim"
-      role="presentation"
-      onMouseDown={(e: MouseEvent) => {
-        if (e.target === e.currentTarget) (props.onOutside ?? props.onClose)();
-      }}
-    >
-      {props.children}
-    </div>
-  );
 }
 
 /** Shared by new folder and rename: one name field with live validation and a server error. */
