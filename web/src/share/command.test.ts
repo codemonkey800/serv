@@ -1,6 +1,13 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { setPrefixForTest } from '../app/prefix';
-import { downloadCommand, outputName, shellQuote, type CommandOptions } from './command';
+import {
+  downloadCommand,
+  outputName,
+  selectionCommand,
+  shellQuote,
+  type CommandOptions,
+  type SelectionCommandOptions,
+} from './command';
 
 afterEach(() => setPrefixForTest(null));
 
@@ -255,5 +262,67 @@ describe('downloadCommand: backslashes', () => {
       }
     }
     expect(downloadCommand('wget', { ...plain, path: '/', rootName: 'a\\b' })).toContain(`-P 'a_b'`);
+  });
+});
+
+describe('selectionCommand', () => {
+  const URL = 'http://192.168.1.24:8080/__serv/download';
+  const file = (name: string) => ({ name, isDir: false });
+  const picked: SelectionCommandOptions = {
+    ...plain,
+    entries: [file('a.jpg'), { name: '2025', isDir: true }],
+  };
+
+  it.each([
+    ['curl-zip', '2024.zip', ''],
+    ['curl-tar', '2024.tar', '&format=tar'],
+    ['curl-tar.gz', '2024.tar.gz', '&format=tar.gz'],
+  ] as const)('posts the names with %s', (kind, out, format) => {
+    const body = `path=/photos/2024/${format}&name=a.jpg&name=2025`;
+    expect(selectionCommand(kind, picked)).toBe(`curl -fL -o '${out}' -d '${body}' '${URL}'`);
+    expect(selectionCommand(kind, { ...picked, auth: true })).toBe(
+      `curl -fL -u USER -o '${out}' -d '${body}' '${URL}'`,
+    );
+  });
+
+  it('puts the prefix in the URL, not in the folder', () => {
+    setPrefixForTest('/files');
+    expect(selectionCommand('curl-zip', picked)).toBe(
+      `curl -fL -o '2024.zip' -d 'path=/photos/2024/&name=a.jpg&name=2025' 'http://192.168.1.24:8080/files/__serv/download'`,
+    );
+  });
+
+  it('encodes names so the body holds no quote or backslash', () => {
+    const names = ['a b', `it's`, 'say "hi"', 'a\\b', '100%', 'a&b', 'a+b', 'caf\u00e9'];
+    const cmd = selectionCommand('curl-zip', { ...plain, path: `/it's/`, entries: names.map(file) });
+    expect(cmd).toBe(
+      `curl -fL -o 'it'\\''s.zip' -d 'path=/it%27s/&name=a%20b&name=it%27s&name=say%20%22hi%22&name=a%5Cb&name=100%25&name=a%26b&name=a%2Bb&name=caf%C3%A9' '${URL}'`,
+    );
+  });
+
+  const flags = (cutDirs: number) =>
+    `wget -r -l inf -np -nH --cut-dirs=${cutDirs} -e robots=off -R 'index.html?raw*' --accept-regex '^[^?]*[^/?]$|/[?]raw(&hidden=1)?$'`;
+  const base = 'http://192.168.1.24:8080/photos/2024';
+
+  it('mirrors each entry with wget: a file by its URL, a folder by its listing', () => {
+    expect(selectionCommand('wget', picked)).toBe(
+      `${flags(2)} -P '2024' '${base}/a.jpg' '${base}/2025/?raw'`,
+    );
+    expect(selectionCommand('wget', { ...picked, hidden: true, auth: true })).toBe(
+      `${flags(2)} --user=USER --ask-password -P '2024' '${base}/a.jpg' '${base}/2025/?raw&hidden=1'`,
+    );
+  });
+
+  it('counts the prefix in --cut-dirs, and quotes what wget gets', () => {
+    setPrefixForTest('/files');
+    const cmd = selectionCommand('wget', {
+      ...plain,
+      path: '/',
+      rootName: `bob's`,
+      entries: [file(`it's $HOME.txt`), { name: 'a\\b', isDir: true }],
+    });
+    expect(cmd).toBe(
+      `${flags(1)} -P 'bob'\\''s' 'http://192.168.1.24:8080/files/it%27s%20%24HOME.txt' 'http://192.168.1.24:8080/files/a%5Cb/?raw'`,
+    );
   });
 });

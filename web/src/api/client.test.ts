@@ -19,6 +19,7 @@ import {
   livereloadUrl,
   folderSize,
   meta,
+  selectionDownload,
 } from './client';
 import { setPrefixForTest } from '../app/prefix';
 import { ApiError } from './error';
@@ -423,5 +424,52 @@ describe('editFile', () => {
     const err = await editFile('/', 'a.txt', 'x').catch((e) => e);
     expect(err.status).toBe(409);
     expect(err.code).toBe('conflict');
+  });
+});
+
+describe('selectionDownload', () => {
+  afterEach(() => setPrefixForTest(null));
+
+  const names = ['a b', 'a&b', 'a#b', '100%', 'caf\u00e9'];
+  const encoded = '&name=a%20b&name=a%26b&name=a%23b&name=100%25&name=caf%C3%A9';
+
+  it('is a GET with encoded names for a short selection', () => {
+    expect(selectionDownload('/my dir/', names)).toEqual({
+      method: 'GET',
+      url: `/__serv/download?path=/my%20dir/${encoded}`,
+    });
+    expect(selectionDownload('/d/', ['a'], 'tar.gz')).toEqual({
+      method: 'GET',
+      url: '/__serv/download?path=/d/&format=tar.gz&name=a',
+    });
+  });
+
+  it('switches to a form past 2,000 characters, with plain values', () => {
+    const base = '/__serv/download?path=/d/&name='.length;
+    expect(selectionDownload('/d/', ['x'.repeat(2000 - base)]).method).toBe('GET');
+    const long = 'x'.repeat(2001 - base);
+    expect(selectionDownload('/d/', [long])).toEqual({
+      method: 'POST',
+      action: '/__serv/download',
+      fields: [
+        ['path', '/d/'],
+        ['name', long],
+      ],
+    });
+    expect(selectionDownload('/my dir/', [...names, long], 'tar')).toMatchObject({
+      method: 'POST',
+      fields: [['path', '/my dir/'], ['format', 'tar'], ...[...names, long].map((n) => ['name', n])],
+    });
+  });
+
+  it('keeps the path prefix either way', () => {
+    setPrefixForTest('/files');
+    expect(selectionDownload('/d/', ['a'])).toEqual({ method: 'GET', url: '/files/__serv/download?path=/d/&name=a' });
+    expect(selectionDownload('/d/', ['x'.repeat(2000)])).toMatchObject({ action: '/files/__serv/download' });
+  });
+
+  it('stays a GET for a name with a line break, which a form would rewrite', () => {
+    const req = selectionDownload('/d/', ['a\nb', 'x'.repeat(2000)]);
+    expect(req.method).toBe('GET');
   });
 });

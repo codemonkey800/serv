@@ -7,6 +7,8 @@ import type { Entry, Listing, Op } from '../api/types';
 import { browseUrl, dir, hash, mode, navigate, path, viewUrl } from '../app/router';
 import { formatSize } from '../lib/format';
 import { useShortcut } from '../lib/keys';
+import { browserActions } from './actions';
+import { registerBatchActions } from './batch';
 import { Controls, SubBar } from './Controls';
 import { Grid } from './Grid';
 import { List } from './List';
@@ -30,6 +32,7 @@ import {
   setPicked,
   toggle,
 } from './selection';
+import { SelectionBar } from './SelectionBar';
 import type { ViewHandle } from './shared';
 import { Empty, Failed, Forbidden, Loading, NotFound, Unauthorized } from './States';
 import './browser.css';
@@ -303,6 +306,8 @@ export function Browser() {
     setHdr((root?.closest('.app')?.querySelector('.hdr') as HTMLElement | null) ?? null);
   });
 
+  onSettled(() => registerBatchActions(browserActions, 0));
+
   // ---- write hooks: refresh in place, and the handle the write layer reads ----
   let refreshCtrl: AbortController | undefined;
   const refresh = (): Promise<void> => {
@@ -371,7 +376,15 @@ export function Browser() {
     const l = load();
     return l.status === 'error' ? l.error : null;
   };
-  const sub = () => <SubBar entries={entries()} shown={shown()} filter={browserOrder().filter} />;
+  // The selection bar takes the filter row's place, so nothing moves when it shows.
+  const sub = () => (
+    <Show
+      when={selection().length >= 2}
+      fallback={<SubBar entries={entries()} shown={shown()} filter={browserOrder().filter} />}
+    >
+      <SelectionBar dir={load().dir} entries={selection()} can={can()} />
+    </Show>
+  );
 
   return (
     <section class="browser" ref={(el) => (root = el)} aria-label="Folder" data-browser>

@@ -7,7 +7,7 @@ import { List } from './List';
 import { listings } from '../api/cache';
 import type { Entry, SizeResponse } from '../api/types';
 import { mode, path } from '../app/router';
-import { browserOrder, resetOrder, setDefaultSortForTest, setView } from './order';
+import { browserOrder, resetOrder, setDefaultSortForTest, setFilter, setView, type FilterId } from './order';
 import { selection } from './selection';
 import { entry, fakeLayout, go, INFO, listing, press, resetAll, settle, stubServer } from './testutil';
 
@@ -505,6 +505,10 @@ const [SUB, F2, F10, PIC] = ['/d/sub/', '/d/file2.txt', '/d/file10.txt', '/d/pic
 const EVERY = [SUB, F2, F10, PIC];
 const shift = (key: string) => press(key, { shiftKey: true });
 const selectEverything = () => press('a', { ctrlKey: true });
+const refilter = (id: FilterId) => {
+  setFilter(id);
+  flush();
+};
 const chip = (name: RegExp) => {
   fireEvent.click(screen.getByRole('button', { name }));
   flush();
@@ -608,7 +612,8 @@ describe('multi-selection from the keyboard', () => {
     press('a', { metaKey: true });
     expect(allSelected(container)).toEqual([F2, F10]);
     expect(cursorRow(container)).toBe(F2);
-    chip(/^All/);
+    // The selection bar has the chips' place, so the filter changes from elsewhere.
+    refilter('all');
     expect(allSelected(container)).toEqual([F2, F10]);
   });
 
@@ -684,9 +689,9 @@ describe('multi-selection lifetime', () => {
   it('is pruned by a filter change', async () => {
     const { container } = await mount(D, { lists: { [D]: basic() } });
     selectEverything();
-    chip(/^Documents/);
+    refilter('documents');
     expect(allSelected(container)).toEqual([F2, F10]);
-    chip(/^All/);
+    refilter('all');
     expect(allSelected(container)).toEqual([F2, F10]);
   });
 

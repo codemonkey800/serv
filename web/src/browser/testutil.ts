@@ -5,6 +5,7 @@ import { listings } from '../api/cache';
 import { resetInfo } from '../api/info';
 import type { Entry, EntryKind, Info, Listing, Op, SizeResponse } from '../api/types';
 import { syncRoute } from '../app/router';
+import { resetBatchActions } from './batch';
 import { resetOrder, setDefaultSortForTest } from './order';
 import { resetReadme } from './readme';
 import { resetSelection } from './selection';
@@ -126,6 +127,7 @@ export function resetAll() {
   resetOrder();
   resetReadme();
   resetSelection();
+  resetBatchActions();
   resetThumbFailures();
   sizes.clear();
 }

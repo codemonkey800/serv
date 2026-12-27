@@ -117,6 +117,31 @@ export const downloadUrl = (path: string, format: ArchiveFormat = 'zip') =>
   servUrl('/download') + query({ path, format: format === 'zip' ? undefined : format });
 export const livereloadUrl = () => servUrl('/livereload');
 
+/** How to ask for the named entries of a folder as one archive: a URL, or a form to post. */
+export type DownloadRequest =
+  | { method: 'GET'; url: string }
+  | { method: 'POST'; action: string; fields: [string, string][] };
+
+/** The longest download URL to use. Past it the parameters go in a form body. */
+const MAX_DOWNLOAD_URL = 2000;
+
+/** `names` are entries of the folder `dir`, as listed. A form's `fields` hold plain values. */
+export function selectionDownload(
+  dir: string,
+  names: readonly string[],
+  format: ArchiveFormat = 'zip',
+): DownloadRequest {
+  const url = downloadUrl(dir, format) + names.map((n) => `&name=${encodeURIComponent(n)}`).join('');
+  // A form turns a line break in a value into CRLF, which would name another entry.
+  if (url.length <= MAX_DOWNLOAD_URL || [dir, ...names].some((s) => /[\r\n]/.test(s))) {
+    return { method: 'GET', url };
+  }
+  const fields: [string, string][] = [['path', dir]];
+  if (format !== 'zip') fields.push(['format', format]);
+  for (const n of names) fields.push(['name', n]);
+  return { method: 'POST', action: servUrl('/download'), fields };
+}
+
 /** Fetches a text body such as a zip entry or raw file. */
 export async function fetchText(url: string, signal?: AbortSignal): Promise<string> {
   return (await send(url, { signal })).text();

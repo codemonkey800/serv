@@ -1,10 +1,11 @@
-// Builds the ready-to-run `curl` and `wget` commands the folder download menu copies.
+// Builds the ready-to-run `curl` and `wget` commands that the folder download menu and the
+// selection bar copy.
 // Pure: every input is an argument, except the path prefix, which comes from the page.
 
-import { downloadUrl } from '../api/client';
+import { downloadUrl, encodePath, servUrl } from '../api/client';
 import type { ArchiveFormat } from '../api/types';
 import { prefix } from '../app/prefix';
-import { browseUrl } from '../app/router';
+import { browseUrl, rawUrl } from '../app/router';
 
 export type CommandKind = 'curl-zip' | 'curl-tar' | 'curl-tar.gz' | 'wget';
 
@@ -61,24 +62,62 @@ const FORMAT: Record<Exclude<CommandKind, 'wget'>, { format: ArchiveFormat; ext:
  */
 const ACCEPT_REGEX = '^[^?]*[^/?]$|/[?]raw(&hidden=1)?$';
 
-/** The command for `kind` that downloads the folder at `opts.path`. It never holds a password. */
-export function downloadCommand(kind: CommandKind, opts: CommandOptions): string {
-  const path = opts.path.endsWith('/') ? opts.path : opts.path + '/';
-  const name = outputName(path, opts.rootName);
+const slashed = (p: string) => (p.endsWith('/') ? p : p + '/');
 
-  if (kind !== 'wget') {
-    const { format, ext } = FORMAT[kind];
-    const url = commandUrl(opts.origin + downloadUrl(path, format));
-    const user = opts.auth ? ' -u USER' : '';
-    return `curl -fL${user} -o ${shellQuote(name + ext)} ${shellQuote(url)}`;
-  }
+const curlUser = (auth: boolean) => (auth ? ' -u USER' : '');
 
-  const url = commandUrl(opts.origin + browseUrl(path) + '?raw' + (opts.hidden ? '&hidden=1' : ''));
+/** A folder's `?raw` listing, which is what wget walks. */
+const rawListingUrl = (path: string, opts: CommandOptions) =>
+  commandUrl(opts.origin + browseUrl(path) + '?raw' + (opts.hidden ? '&hidden=1' : ''));
+
+/** wget mirroring `urls`, all of them inside the folder `path`, into a folder named after it. */
+function wgetCommand(path: string, urls: string[], opts: CommandOptions): string {
   const cutDirs = segmentCount(prefix()) + segmentCount(path);
   const user = opts.auth ? ' --user=USER --ask-password' : '';
   return (
     `wget -r -l inf -np -nH --cut-dirs=${cutDirs} -e robots=off` +
     ` -R 'index.html?raw*' --accept-regex ${shellQuote(ACCEPT_REGEX)}${user}` +
-    ` -P ${shellQuote(name)} ${shellQuote(url)}`
+    ` -P ${shellQuote(outputName(path, opts.rootName))} ${urls.map(shellQuote).join(' ')}`
   );
+}
+
+/** The command for `kind` that downloads the folder at `opts.path`. It never holds a password. */
+export function downloadCommand(kind: CommandKind, opts: CommandOptions): string {
+  const path = slashed(opts.path);
+  if (kind === 'wget') return wgetCommand(path, [rawListingUrl(path, opts)], opts);
+  const { format, ext } = FORMAT[kind];
+  const url = commandUrl(opts.origin + downloadUrl(path, format));
+  const name = outputName(path, opts.rootName) + ext;
+  return `curl -fL${curlUser(opts.auth)} -o ${shellQuote(name)} ${shellQuote(url)}`;
+}
+
+export interface SelectionCommandOptions extends CommandOptions {
+  /** Entries of the folder at `path`. */
+  entries: { name: string; isDir: boolean }[];
+}
+
+/**
+ * The command for `kind` that downloads `opts.entries` of the folder at `opts.path`. curl posts the
+ * names, so any number of them fits. wget has no archive to ask for, so it mirrors each entry.
+ */
+export function selectionCommand(kind: CommandKind, opts: SelectionCommandOptions): string {
+  const path = slashed(opts.path);
+  if (kind === 'wget') {
+    const urls = opts.entries.map((e) =>
+      e.isDir ? rawListingUrl(path + e.name + '/', opts) : commandUrl(opts.origin + rawUrl(path + e.name)),
+    );
+    return wgetCommand(path, urls, opts);
+  }
+  const { format, ext } = FORMAT[kind];
+  // Encoded here, so the body holds no quote or backslash for a shell to read.
+  const body = commandUrl(
+    [
+      `path=${encodePath(path)}`,
+      ...(format === 'zip' ? [] : [`format=${format}`]),
+      ...opts.entries.map((e) => `name=${encodeURIComponent(e.name)}`),
+    ].join('&'),
+  );
+  const name = outputName(path, opts.rootName) + ext;
+  const url = commandUrl(opts.origin + servUrl('/download'));
+  return `curl -fL${curlUser(opts.auth)} -o ${shellQuote(name)} -d ${shellQuote(body)} ${shellQuote(url)}`;
 }

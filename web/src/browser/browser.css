@@ -19,6 +19,13 @@
 .bbar .hdr-sub{flex:1;padding:0 var(--s-4);border-bottom:0}
 .bbar .bctl{padding-right:var(--s-4)}
 
+/* the selection bar, in the filter row's place while two or more entries are selected */
+.hdr-sub.selbar{align-items:center;gap:var(--s-3)}
+.sel-acts{display:flex;align-items:center;gap:var(--s-1);min-width:0}
+.sel-clear{margin-left:auto}
+/* opens rightwards: the buttons sit at the bar's start. The phone layout spans the header instead. */
+@container (min-width:641px){.selbar .menu{left:0;right:auto}}
+
 /* list */
 .browser .lg,.browser .row{display:grid;grid-template-columns:56px minmax(0,1fr) 112px 148px 132px;align-items:center;padding-right:var(--s-4)}
 .browser .lg{position:sticky;top:0;margin:0 var(--gut-r) 0 var(--gut-l);z-index:5;height:36px;background:var(--c-bg);border-bottom:1px solid var(--c-border);font-size:var(--fs-xs);font-weight:var(--fw-medium);color:var(--c-text-3)}
@@ -138,6 +145,12 @@
   .hdr-sub{flex-direction:column;align-items:stretch;gap:0;height:auto;padding:0 var(--s-3)}
   .chips{flex:none;height:44px}
   .summary{height:32px;border-top:1px solid var(--c-border)}
+  /* two rows, as tall as the chips and the summary: the buttons, then the count */
+  .hdr-sub.selbar{flex-direction:row;flex-wrap:wrap;gap:0}
+  .sel-acts{height:44px}
+  .sel-clear{align-self:flex-start}
+  .selbar .summary{order:1;flex-basis:100%}
+  .selbar .ibtn,.selbar .btn{min-width:var(--hit);height:var(--hit)}
   .bctl .ibtn{width:var(--hit);height:var(--hit)}
   .bctl .pop{position:static}
   .bctl .menu{position:absolute;left:12px;right:12px;top:100%;margin-top:4px;min-width:0}
