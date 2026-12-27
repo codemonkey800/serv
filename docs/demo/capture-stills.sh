@@ -12,6 +12,7 @@
 #   browser-list-dark.png, browser-grid-dark.png   the Launch kit's root in list view and photos/ in grid view,
 #                      in write mode, so the header has its New folder, New file, New paste and Upload buttons.
 #   context-menu.png   a file's menu, opened with a right-click in src/ in list view, in write mode.
+#   selection-bar.jpg  four photos selected in photos/ in grid view, in write mode, so the bar has every action.
 #   viewer-*.png       one viewer each, on a Launch kit file. See the kit shots below for each one's state.
 #   write-upload.png   write mode in the light theme, with four uploads in the queue. Uploads are throttled
 #                      to 64 KB/s with the DevTools protocol, so the queue shows real progress mid-flight.
@@ -28,7 +29,7 @@ FIXTURE=${FIXTURE:-/tmp/serv-demo}
 SERV=${SERV:-$HERE/../../target/release/serv}
 KIT=${KIT:-/tmp/serv-launch-kit}
 ONLY=${ONLY:-}
-KIT_SHOTS="browser-list-dark browser-grid-dark context-menu viewer-image viewer-video viewer-markdown viewer-code viewer-csv viewer-pdf viewer-json viewer-audio"
+KIT_SHOTS="browser-list-dark browser-grid-dark context-menu selection-bar viewer-image viewer-video viewer-markdown viewer-code viewer-csv viewer-pdf viewer-json viewer-audio"
 case " write-upload search terminal kit $KIT_SHOTS " in
   *" ${ONLY:-kit} "*) ;;
   *) echo "no such shot: $ONLY" >&2; exit 2 ;;
@@ -68,7 +69,7 @@ touch -d '-3 hours' "$FIND/Documents/mandelbrot-zoom.mp4"
 touch -d '-2 days' "$FIND/Pictures/mandelbrot.jpg"
 
 log=$(mktemp)
-S=serv-demo-stills
+S=${S:-serv-demo-stills}   # playwright-cli session name; set it to run several shots at once
 serv_pid=
 trap 'cd /; [[ -n "$serv_pid" ]] && kill "$serv_pid" 2>/dev/null; for s in $S $S-sans $S-light; do playwright-cli -s=$s close >/dev/null 2>&1 || true; done; rm -rf "$WORK"; rm -f "$log"' EXIT
 serve() { # serve DIR [FLAG...]: (re)starts serv on DIR and sets URL
@@ -168,7 +169,7 @@ grab() { # grab NAME [SETTLE_SECONDS]: the raw capture is the finished still
   B mousemove 700 4   # a bare spot in the header
   B screenshot --hires --filename="$WORK/$1.png"
   case $1 in
-    browser-grid-dark | viewer-image | viewer-video)   # photographic, so JPEG
+    browser-grid-dark | selection-bar | viewer-image | viewer-video)   # photographic, so JPEG
       ffmpeg -loglevel error -y -i "$WORK/$1.png" -q:v 3 "$IMAGES/$1.jpg"
       echo "  $IMAGES/$1.jpg" ;;
     *)
@@ -218,6 +219,18 @@ if want context-menu; then   # smaller than the other shots, so the menu's text 
   js "await page.locator('[role=option]', { hasText: 'main.rs' }).click({ button: 'right', position: { x: 240, y: 20 } });
     await page.getByRole('menu').waitFor()"
   grab context-menu
+fi
+
+if want selection-bar; then
+  B resize 1024 560
+  B goto "$URL/photos/"
+  sleep 1
+  js "await page.click('[aria-label=\"Grid view\"]');
+    for (const name of ['aurora.jpg', 'dendrite.jpg', 'dusk.jpg', 'fern.jpg'])
+      await page.locator('[role=option]', { hasText: name }).click({ modifiers: ['ControlOrMeta'] });
+    await page.getByRole('toolbar', { name: 'Selection' }).getByText('4 selected').waitFor()"
+  grab selection-bar 2.5
+  js "await page.keyboard.press('Escape'); await page.click('[aria-label=\"List view\"]')"
 fi
 
 B resize 1280 760

@@ -34,6 +34,8 @@ The selection belongs to one folder and is cleared when you leave it. An entry t
 
 With two or more entries selected, a bar takes the place of the kind filter. It shows the count and total size, such as `12 selected · 3.4 GB`, a button for each action you're allowed, and a button that clears the selection.
 
+![Four photos selected in grid view with the dark theme, in write mode: each has a blue outline and a ticked checkbox, and the bar above them reads 4 selected, 1.2 MB, with Download, Copy command, Move to…, Delete and a clear button](images/selection-bar.jpg)
+
 The size adds up the files and asks serv for each folder's size. A `≥` in front means the total is at least that: a folder's size is still loading, couldn't be read or was cut short. With more than 50 folders selected, none is measured, and the `≥` total counts the files only.
 
 - **Download** gets the selection as one zip, tar or gzipped tar. The archive has the folder's name and layout, and holds the selected entries only. It leaves out what a [folder download](api.md#notes-per-route) would.
