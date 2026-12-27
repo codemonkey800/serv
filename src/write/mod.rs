@@ -387,6 +387,9 @@ impl Ctx {
     }
 }
 
+/// A `mkdir` whose name is taken.
+pub(crate) const NAME_EXISTS: &str = "the name already exists";
+
 /// Why a folder with its own access rule, or one holding such a folder, is kept.
 const PINNED: &str =
     "this folder has its own access rule, or holds one, so it can't be renamed or deleted";
@@ -482,7 +485,7 @@ pub fn mkdir(ctx: &Ctx, path: &str, name: &str) -> WriteResult<Entry> {
     }
     safe_path::check_cache_target(&ctx.root, &ctx.names, &target)?;
     holder.mkdir(name_os).map_err(|e| match e.kind() {
-        io::ErrorKind::AlreadyExists => WriteError::Conflict("the name already exists"),
+        io::ErrorKind::AlreadyExists => WriteError::Conflict(NAME_EXISTS),
         _ => e.into(),
     })?;
     ctx.entry(&dir.rel, name, &target)
@@ -749,8 +752,11 @@ pub enum OnConflict {
     Rename,
 }
 
-/// The most numbered copies of one name an upload will look through.
-const MAX_COPIES: u32 = 9999;
+/// The most numbered copies of one name an upload or a copy will look through.
+pub(crate) const MAX_COPIES: u32 = 9999;
+
+/// Every numbered name up to [`MAX_COPIES`] is taken.
+pub(crate) const TOO_MANY_COPIES: &str = "too many copies of that name";
 
 /// The largest text file `edit` writes or replaces: the size of the code viewer's highlighting
 /// limit, so "small enough to highlight" and "small enough to edit" are one rule.
@@ -947,7 +953,10 @@ pub fn prepare_edit(
 }
 
 /// The error for an upload onto a name that is taken and may not be replaced.
-const FILE_EXISTS: &str = "the file already exists";
+pub(crate) const FILE_EXISTS: &str = "the file already exists";
+
+/// An upload whose name is a folder's.
+pub(crate) const FOLDER_HAS_NAME: &str = "a folder has that name";
 
 /// The upload or edit refusal when the caller can't read the destination folder.
 const TARGET_CONFLICT: &str = "the target can't be written";
@@ -1063,7 +1072,7 @@ fn prepare(
             check_numbered_name(&file_name, 1)?;
         }
         Ok((_, stat)) if stat.is_dir() => {
-            return Err(public_error(WriteError::Conflict("a folder has that name")));
+            return Err(public_error(WriteError::Conflict(FOLDER_HAS_NAME)));
         }
         Ok(_) if on_conflict != OnConflict::Overwrite => {
             return Err(public_error(WriteError::Conflict(FILE_EXISTS)));
@@ -1243,6 +1252,14 @@ fn check_numbered_name(name: &str, n: u32) -> WriteResult<String> {
     Ok(numbered)
 }
 
+/// A folder's numbered name: ` (n)` at the end, as a folder has no extension.
+pub(crate) fn numbered_folder_name(name: &str, n: u32) -> WriteResult<String> {
+    let numbered = format!("{name} ({n})");
+    safe_path::validate_name(&numbered)
+        .map_err(|_| WriteError::BadRequest("the numbered name is too long"))?;
+    Ok(numbered)
+}
+
 /// Places the file `part` as `name` in `dir`, or as the first free `name (n)` up to `max`.
 /// Returns the name that was used. `TargetLocks` and `reserved` are keyed by path, so they
 /// get the folder's canonical path joined with the name.
@@ -1271,7 +1288,7 @@ fn place_numbered(
             return Ok(candidate);
         }
     }
-    Err(WriteError::Conflict("too many copies of that name"))
+    Err(WriteError::Conflict(TOO_MANY_COPIES))
 }
 
 /// What [`finish_upload`] placed.
@@ -1377,7 +1394,7 @@ fn place_upload(ctx: &Ctx, up: &UploadTarget) -> WriteResult<Placed> {
                 // The folder check already looked at the target, so this is the same stat.
                 match dir.lstat(file_name) {
                     Ok(m) if m.is_dir() => {
-                        return Err(WriteError::Conflict("a folder has that name"));
+                        return Err(WriteError::Conflict(FOLDER_HAS_NAME));
                     }
                     // Without `delete`, only the empty file that was seen may go: the `fs/*`
                     // and raw `PUT`/`PATCH` calls ignore DAV locks and may have filled it.

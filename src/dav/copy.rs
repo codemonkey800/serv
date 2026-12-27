@@ -1,4 +1,6 @@
 //! `COPY` under `/dav/`: copies a file, or a folder tree, through the upload code (D14, D15).
+//! The engine below the handler also serves callers that never replace anything: see
+//! [`OnTaken`].
 //!
 //! Nothing here places a byte itself. A folder is [`write::mkdir`]; a file is
 //! [`write::prepare_upload`], a part file the content is copied into (under a [`PartGuard`], so
@@ -23,6 +25,7 @@
 //! failure of the top entry itself is a plain error status. 201 when the destination is new, 204
 //! when it was replaced.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -39,6 +42,7 @@ use crate::access::Op;
 use crate::api::authz::{self, Asker};
 use crate::api::error as json_error;
 use crate::api::fs as api_fs;
+use crate::api::list::Entry;
 use crate::names::Excluded;
 use crate::safe_path::{self, ResolveOpts};
 use crate::state::AppState;
@@ -126,9 +130,14 @@ async fn run(s: &AppState, req: Request) -> Result<Response, Response> {
         dest_name,
         dest_rest: dest,
         deep,
-        overwrite,
+        on_taken: if overwrite {
+            OnTaken::Replace
+        } else {
+            OnTaken::Refuse
+        },
         max_upload: s.config.max_upload_bytes(),
         limits: Limits::default(),
+        skip_probes: true,
         cancel,
     };
     let locks = s.locks.clone();
@@ -210,6 +219,20 @@ pub struct Source {
     pub is_dir: bool,
 }
 
+/// What a copy does when the destination's name is taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnTaken {
+    /// WebDAV `Overwrite: T`: replace what is there (needs `delete`).
+    Replace,
+    /// WebDAV `Overwrite: F`: [`WriteError::Precondition`] (412).
+    Refuse,
+    /// [`WriteError::Conflict`] with [`NAME_TAKEN`] (409), and nothing is touched.
+    Conflict,
+    /// Copy under the first free numbered name: `a (1).txt` for a file, as an upload numbers
+    /// it, and `photos (1)` for a folder.
+    Number,
+}
+
 /// What [`copy`] needs, owned so it can move to a blocking thread.
 #[derive(Debug)]
 pub struct Job {
@@ -223,10 +246,11 @@ pub struct Job {
     pub dest_rest: String,
     /// Copy the children too (`Depth: infinity`) rather than the folder alone.
     pub deep: bool,
-    /// Replace what is at the destination.
-    pub overwrite: bool,
+    pub on_taken: OnTaken,
     pub max_upload: Option<u64>,
     pub limits: Limits,
+    /// Leave macOS probe names (`.DS_Store`, `._x`) out, as WebDAV does.
+    pub skip_probes: bool,
     /// Set when nobody is waiting for the answer any more.
     pub cancel: Arc<AtomicBool>,
 }
@@ -238,6 +262,8 @@ pub struct Failure {
     pub rel: String,
     pub is_dir: bool,
     pub status: StatusCode,
+    /// Why, in words that name no path the caller didn't ask for.
+    pub message: String,
 }
 
 #[derive(Debug)]
@@ -248,6 +274,15 @@ pub struct Outcome {
     /// The destination, root-relative.
     pub dest_rel: String,
     pub is_dir: bool,
+    /// The top entry as placed, under its final name. A folder's is as it was made, before it
+    /// was filled.
+    pub entry: Option<Entry>,
+    /// The files and folders made, the top entry included.
+    pub copied_files: u64,
+    pub copied_dirs: u64,
+    /// The walk ended early, at the failure limit or because the tree grew past the entry or
+    /// byte limit: there may be entries that are neither copied nor in `failures`.
+    pub stopped: bool,
 }
 
 /// A folder being walked: where it is on the source side, and the matching folder at the
@@ -399,50 +434,65 @@ fn copy_with(job: &Job, on_remove: impl FnOnce()) -> WriteResult<Outcome> {
     let parent = preflight(ctx, create, &job.dest_parent, &job.dest_name)?;
     let target = parent.fs.join(&job.dest_name);
     safe_path::check_cache_target(&ctx.root, &ctx.names, &target)?;
-    // Whatever links the names went through, the destination may not sit inside the source or
-    // hold it.
-    if target.starts_with(&src.fs) || src.fs.starts_with(&target) {
-        return Err(WriteError::Forbidden(
-            "the destination and the source contain one another",
-        ));
+    // Whatever links the names went through, the destination may not sit inside the source. A
+    // copy that replaces may not hold it either; the other modes remove nothing, so there a
+    // target that is the source, or holds it, is only a taken name.
+    let contains = match job.on_taken {
+        OnTaken::Replace | OnTaken::Refuse => {
+            target.starts_with(&src.fs) || src.fs.starts_with(&target)
+        }
+        OnTaken::Conflict | OnTaken::Number => parent.fs.starts_with(&src.fs),
+    };
+    if contains {
+        return Err(WriteError::Forbidden(CONTAINS));
     }
-    // Looked at through the destination's folder, as the writes below are.
-    let existing = match Folder::open(&ctx.root.canon, &ctx.root.canon.join(&parent.real))?
-        .lstat(std::ffi::OsStr::new(&job.dest_name))
-    {
-        Ok(m) => Some(m),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e.into()),
+    // Looked at through the destination's folder, as the writes below are. `Number` steps
+    // around whatever is there, so it doesn't look.
+    let existing = if job.on_taken == OnTaken::Number {
+        None
+    } else {
+        match Folder::open(&ctx.root.canon, &ctx.root.canon.join(&parent.real))?
+            .lstat(OsStr::new(&job.dest_name))
+        {
+            Ok(m) => Some(m),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        }
     };
     if existing.is_some() {
-        if !job.overwrite {
-            return Err(WriteError::Precondition);
+        match job.on_taken {
+            OnTaken::Refuse => return Err(WriteError::Precondition),
+            OnTaken::Conflict => return Err(WriteError::Conflict(NAME_TAKEN)),
+            OnTaken::Replace | OnTaken::Number => {}
         }
         let can = |at: &Path| ctx.access.can(&ctx.caller, at, Op::Delete);
         if !(can(&parent.asked) && can(&parent.real)) {
             return Err(denied(Op::Delete, &parent.asked));
         }
     }
-    let dest_rel = rel_string(&parent.asked.join(&job.dest_name));
-    let top = Dir {
+    // The walk's view of the source, and of the destination under `name`.
+    let top = |name: &str| Dir {
         fs: src.fs.clone(),
         real: src.real.clone(),
         asked: src.asked.clone(),
         dest_raw: format!(
             "{}/{}",
             job.dest_parent.trim_end_matches('/'),
-            xml::encode_segment(&job.dest_name)
+            xml::encode_segment(name)
         ),
-        dest_rel: dest_rel.clone(),
+        dest_rel: rel_string(&parent.asked.join(name)),
     };
     if src.is_dir && job.deep {
-        match count_tree(ctx, &top, job.limits, &job.cancel) {
+        let counted = count_tree(
+            ctx,
+            &top(&job.dest_name),
+            job.limits,
+            job.skip_probes,
+            &job.cancel,
+        );
+        match counted {
             Counted::Within => {}
-            Counted::TooMany => {
-                return Err(WriteError::Forbidden(
-                    "the folder holds too many entries to copy",
-                ));
-            }
+            Counted::TooMany => return Err(WriteError::Forbidden(TOO_MANY_ENTRIES)),
             Counted::TooBig => return Err(WriteError::Conflict(COPY_BYTES_EXCEEDED)),
             Counted::Cancelled => return Err(WriteError::Conflict(CANCELLED)),
         }
@@ -465,16 +515,20 @@ fn copy_with(job: &Job, on_remove: impl FnOnce()) -> WriteResult<Outcome> {
     let mut out = Outcome {
         replaced,
         failures: Vec::new(),
-        dest_rel,
+        dest_rel: rel_string(&parent.asked.join(&job.dest_name)),
         is_dir: src.is_dir,
+        entry: None,
+        copied_files: 0,
+        copied_dirs: 0,
+        stopped: false,
     };
     if !src.is_dir {
-        let on_conflict = if file_over_file {
-            OnConflict::Overwrite
-        } else {
-            OnConflict::Fail
+        let on_conflict = match job.on_taken {
+            OnTaken::Number => OnConflict::Rename,
+            _ if file_over_file => OnConflict::Overwrite,
+            _ => OnConflict::Fail,
         };
-        copy_file(
+        let placed = copy_file(
             ctx,
             || open_source(ctx, src),
             &job.dest_parent,
@@ -482,26 +536,81 @@ fn copy_with(job: &Job, on_remove: impl FnOnce()) -> WriteResult<Outcome> {
             on_conflict,
             job.max_upload,
             None,
-        )?;
+        )
+        .map_err(|e| taken_since(job.on_taken, e))?;
+        out.dest_rel = rel_string(&parent.asked.join(&placed.entry.name));
+        out.entry = Some(placed.entry);
+        out.copied_files = 1;
         return Ok(out);
     }
-    write::mkdir(ctx, &job.dest_parent, &job.dest_name)?;
+    let entry = if job.on_taken == OnTaken::Number {
+        mkdir_numbered(ctx, &parent, &job.dest_parent, &job.dest_name)?
+    } else {
+        write::mkdir(ctx, &job.dest_parent, &job.dest_name)
+            .map_err(|e| taken_since(job.on_taken, e))?
+    };
+    let top = top(&entry.name);
+    out.dest_rel = top.dest_rel.clone();
+    out.entry = Some(entry);
+    out.copied_dirs = 1;
     if job.deep {
-        walk(job, top, &mut out.failures);
+        let mut tally = Tally::default();
+        out.stopped = walk(job, top, &mut tally);
+        out.failures = tally.failures;
+        out.copied_files += tally.files;
+        out.copied_dirs += tally.dirs;
     }
     Ok(out)
 }
 
-/// The entries of `dir` a listing would show the caller: hidden names, probe names, links that
-/// are broken or leave the root and folders the caller can't read are left out.
-fn children(ctx: &Ctx, dir: &Dir) -> io::Result<Vec<Child>> {
+/// With [`OnTaken::Conflict`], a name taken between the look and the write is the same
+/// refusal as one that was taken all along.
+fn taken_since(on_taken: OnTaken, e: WriteError) -> WriteError {
+    match e {
+        WriteError::Conflict(write::NAME_EXISTS | write::FILE_EXISTS | write::FOLDER_HAS_NAME)
+            if on_taken == OnTaken::Conflict =>
+        {
+            WriteError::Conflict(NAME_TAKEN)
+        }
+        e => e,
+    }
+}
+
+/// Makes the folder `name` in `parent`, or the first free `name (n)`, and returns its entry.
+fn mkdir_numbered(ctx: &Ctx, parent: &Parent, parent_raw: &str, name: &str) -> WriteResult<Entry> {
+    let holder = Folder::open(&ctx.root.canon, &ctx.root.canon.join(&parent.real))?;
+    for n in 0..=write::MAX_COPIES {
+        let candidate = if n == 0 {
+            name.to_owned()
+        } else {
+            write::numbered_folder_name(name, n)?
+        };
+        // Anything there, a dangling link included, takes the name.
+        match holder.lstat(OsStr::new(&candidate)) {
+            Ok(_) => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        match write::mkdir(ctx, parent_raw, &candidate) {
+            // Made by someone else since the look.
+            Err(WriteError::Conflict(write::NAME_EXISTS)) => {}
+            made => return made,
+        }
+    }
+    Err(WriteError::Conflict(write::TOO_MANY_COPIES))
+}
+
+/// The entries of `dir` a listing would show the caller: hidden names, links that are broken or
+/// leave the root and folders the caller can't read are left out, and with `skip_probes` the
+/// macOS probe names too.
+fn children(ctx: &Ctx, dir: &Dir, skip_probes: bool) -> io::Result<Vec<Child>> {
     let mut out = Vec::new();
     for item in fs::read_dir(&dir.fs)? {
         let item = item?;
         let Some(name) = crate::api::list::visible_name(item.file_name(), &ctx.names, true) else {
             continue;
         };
-        if is_probe_name(&name) {
+        if skip_probes && is_probe_name(&name) {
             continue;
         }
         let Ok(ftype) = item.file_type() else {
@@ -571,7 +680,13 @@ enum Counted {
 
 /// Counts the entries (including `top`) and regular file bytes against the limits. A folder
 /// that can't be read counts as empty here: the copy reports it.
-fn count_tree(ctx: &Ctx, top: &Dir, limits: Limits, cancel: &AtomicBool) -> Counted {
+fn count_tree(
+    ctx: &Ctx,
+    top: &Dir,
+    limits: Limits,
+    skip_probes: bool,
+    cancel: &AtomicBool,
+) -> Counted {
     let mut n: u64 = 1;
     let mut remaining = limits.max_bytes;
     let mut stack = vec![top.clone()];
@@ -579,7 +694,7 @@ fn count_tree(ctx: &Ctx, top: &Dir, limits: Limits, cancel: &AtomicBool) -> Coun
         if cancel.load(Ordering::Relaxed) {
             return Counted::Cancelled;
         }
-        let Ok(kids) = children(ctx, &dir) else {
+        let Ok(kids) = children(ctx, &dir, skip_probes) else {
             continue;
         };
         for kid in kids {
@@ -605,6 +720,34 @@ fn is_at_real(ctx: &Ctx, dir: &Dir) -> bool {
     fs::canonicalize(&dir.fs).is_ok_and(|c| c == ctx.root.canon.join(&dir.real))
 }
 
+/// Why an entry below the top didn't copy, for [`Failure::message`].
+fn message_of(e: &WriteError) -> String {
+    let text = match e {
+        WriteError::Denied { op, folder } => return format!("{op} is not allowed in {folder}"),
+        WriteError::Path(safe_path::PathError::Forbidden) | WriteError::Forbidden(_) => {
+            "not allowed"
+        }
+        WriteError::TooLarge => "the file is larger than --max-upload",
+        WriteError::Conflict(CHANGED) => CHANGED,
+        WriteError::Conflict(COPY_BYTES_EXCEEDED) => SIZE_LIMIT,
+        // Not the message of a caller who can't read the folder: that one says nothing about
+        // what is there.
+        WriteError::Conflict(write::NAME_EXISTS | write::FILE_EXISTS | write::FOLDER_HAS_NAME) => {
+            write::NAME_EXISTS
+        }
+        _ => "the copy failed",
+    };
+    text.to_owned()
+}
+
+/// What [`walk`] did: the files and folders it made, and the entries that failed.
+#[derive(Debug, Default)]
+struct Tally {
+    failures: Vec<Failure>,
+    files: u64,
+    dirs: u64,
+}
+
 /// Collects failures up to a limit.
 struct Failures<'a> {
     list: &'a mut Vec<Failure>,
@@ -613,21 +756,35 @@ struct Failures<'a> {
 
 impl Failures<'_> {
     /// Records a failure. False once the limit is reached: the copy stops.
-    fn add(&mut self, rel: String, is_dir: bool, status: StatusCode) -> bool {
+    fn add(
+        &mut self,
+        rel: String,
+        is_dir: bool,
+        status: StatusCode,
+        message: impl Into<String>,
+    ) -> bool {
         self.list.push(Failure {
             rel,
             is_dir,
             status,
+            message: message.into(),
         });
         self.list.len() < self.max
     }
+
+    /// Records the failure of a write.
+    fn add_error(&mut self, rel: String, is_dir: bool, e: &WriteError) -> bool {
+        self.add(rel, is_dir, status_of(e), message_of(e))
+    }
 }
 
-/// Copies the children of `top` (whose folder already exists at the destination).
-fn walk(job: &Job, top: Dir, failures: &mut Vec<Failure>) {
+/// Copies the children of `top` (whose folder already exists at the destination). True when it
+/// ended early, at the failure limit or past the entry or byte limit. A cancel is not that:
+/// nobody reads the answer.
+fn walk(job: &Job, top: Dir, tally: &mut Tally) -> bool {
     let ctx = &job.ctx;
     let mut fails = Failures {
-        list: failures,
+        list: &mut tally.failures,
         max: job.limits.max_failures,
     };
     let mut seen: u64 = 1;
@@ -635,42 +792,56 @@ fn walk(job: &Job, top: Dir, failures: &mut Vec<Failure>) {
     let mut stack = vec![top];
     while let Some(dir) = stack.pop() {
         if job.cancel.load(Ordering::Relaxed) {
-            return;
+            return false;
         }
         let src_rel = rel_string(&dir.asked);
         // A folder swapped for a link since it was listed isn't followed: it is where its real
         // location says before its names are read, and again after, before any is used.
         if !is_at_real(ctx, &dir) {
-            if !fails.add(src_rel, true, StatusCode::FORBIDDEN) {
-                return;
+            if !fails.add(src_rel, true, StatusCode::FORBIDDEN, CHANGED) {
+                return true;
             }
             continue;
         }
         // On Unix its files are opened through this handle, which no link was followed to reach.
-        let Ok(held) = hold(ctx, &dir) else {
-            if !fails.add(src_rel, true, StatusCode::FORBIDDEN) {
-                return;
+        let held = match hold(ctx, &dir) {
+            Ok(held) => held,
+            Err(e) => {
+                // macOS needs search permission to open a folder, where Linux needs none.
+                let why = if matches!(e, WriteError::Path(safe_path::PathError::Forbidden)) {
+                    UNREADABLE
+                } else {
+                    CHANGED
+                };
+                if !fails.add(src_rel, true, StatusCode::FORBIDDEN, why) {
+                    return true;
+                }
+                continue;
             }
-            continue;
         };
-        let kids = match children(ctx, &dir) {
+        let kids = match children(ctx, &dir, job.skip_probes) {
             Ok(k) if is_at_real(ctx, &dir) => k,
             Ok(_) => {
-                if !fails.add(src_rel, true, StatusCode::FORBIDDEN) {
-                    return;
+                if !fails.add(src_rel, true, StatusCode::FORBIDDEN, CHANGED) {
+                    return true;
                 }
                 continue;
             }
             Err(e) => {
-                if !fails.add(src_rel, true, status_of(&e.into())) {
-                    return;
+                let why = if e.kind() == io::ErrorKind::NotFound {
+                    CHANGED
+                } else {
+                    UNREADABLE
+                };
+                if !fails.add(src_rel, true, status_of(&e.into()), why) {
+                    return true;
                 }
                 continue;
             }
         };
         for kid in kids {
             if job.cancel.load(Ordering::Relaxed) {
-                return;
+                return false;
             }
             seen += 1;
             let child = dir.child(&kid.name);
@@ -680,17 +851,24 @@ fn walk(job: &Job, top: Dir, failures: &mut Vec<Failure>) {
                     rel_string(&child.asked),
                     kid.kind == Kind::Dir,
                     StatusCode::INSUFFICIENT_STORAGE,
+                    SIZE_LIMIT,
                 );
-                return;
+                return true;
             }
             let ok = match kid.kind {
-                Kind::Link => fails.add(rel_string(&child.asked), false, StatusCode::FORBIDDEN),
+                Kind::Link => fails.add(
+                    rel_string(&child.asked),
+                    false,
+                    StatusCode::FORBIDDEN,
+                    LINK_SKIPPED,
+                ),
                 Kind::Dir => match write::mkdir(ctx, &dir.dest_raw, &kid.name) {
                     Ok(_) => {
+                        tally.dirs += 1;
                         stack.push(child);
                         true
                     }
-                    Err(e) => fails.add(child.dest_rel, true, status_of(&e)),
+                    Err(e) => fails.add_error(child.dest_rel, true, &e),
                 },
                 Kind::File => {
                     let result = if let Some(after_listing) = remaining.checked_sub(kid.file_bytes)
@@ -711,27 +889,27 @@ fn walk(job: &Job, top: Dir, failures: &mut Vec<Failure>) {
                         Err(WriteError::Conflict(COPY_BYTES_EXCEEDED))
                     };
                     match result {
-                        Ok(()) => true,
-                        Err(WriteError::Conflict(COPY_BYTES_EXCEEDED)) => {
-                            fails.add(
-                                rel_string(&child.asked),
-                                false,
-                                StatusCode::INSUFFICIENT_STORAGE,
-                            );
-                            return;
+                        Ok(_) => {
+                            tally.files += 1;
+                            true
+                        }
+                        Err(e @ WriteError::Conflict(COPY_BYTES_EXCEEDED)) => {
+                            fails.add_error(rel_string(&child.asked), false, &e);
+                            return true;
                         }
                         Err(e @ WriteError::Conflict(CHANGED)) => {
-                            fails.add(rel_string(&child.asked), false, status_of(&e))
+                            fails.add_error(rel_string(&child.asked), false, &e)
                         }
-                        Err(e) => fails.add(child.dest_rel, false, status_of(&e)),
+                        Err(e) => fails.add_error(child.dest_rel, false, &e),
                     }
                 }
             };
             if !ok {
-                return;
+                return true;
             }
         }
     }
+    false
 }
 
 /// Opens the source as checked by the caller and copies it through the upload code.
@@ -743,7 +921,7 @@ fn copy_file(
     on_conflict: OnConflict,
     max: Option<u64>,
     mut remaining: Option<&mut u64>,
-) -> WriteResult<()> {
+) -> WriteResult<write::Placed> {
     let up = write::prepare_upload(
         ctx,
         dest_dir_raw,
@@ -780,8 +958,7 @@ fn copy_file(
     if !private {
         out.sync_all()?;
     }
-    write::finish_upload(ctx, &up, out)?;
-    Ok(())
+    write::finish_upload(ctx, &up, out)
 }
 
 /// The file is no larger than `max`.
@@ -830,7 +1007,7 @@ fn open_source(ctx: &Ctx, src: &Source) -> WriteResult<fs::File> {
 /// missing entry means it changed.
 #[cfg(unix)]
 fn open_walked_source(held: &Held, _: &Dir, name: &str) -> WriteResult<fs::File> {
-    open_in(held, std::ffi::OsStr::new(name), true)
+    open_in(held, OsStr::new(name), true)
 }
 
 /// Opens `name` in `folder` as a regular file that is not a link, and is still the entry that
@@ -915,8 +1092,18 @@ fn recheck_source(file: &fs::File, path: &Path, folder: &Path) -> WriteResult<()
     Ok(())
 }
 
-const COPY_BYTES_EXCEEDED: &str = "the folder holds too many bytes to copy";
+/// [`OnTaken::Conflict`]'s refusal.
+pub(crate) const NAME_TAKEN: &str = "the name is taken in the destination";
+/// The destination is the source or inside it, or (when replacing) holds it.
+pub(crate) const CONTAINS: &str = "the destination and the source contain one another";
+/// The tree is over [`Limits::max_entries`].
+pub(crate) const TOO_MANY_ENTRIES: &str = "the folder holds too many entries to copy";
+/// The tree is over [`Limits::max_bytes`].
+pub(crate) const COPY_BYTES_EXCEEDED: &str = "the folder holds too many bytes to copy";
 const CHANGED: &str = "the source changed while it was being copied";
+const UNREADABLE: &str = "the folder can't be read";
+const LINK_SKIPPED: &str = "symlinks are not copied";
+const SIZE_LIMIT: &str = "the copy reached its size limit";
 const CANCELLED: &str = "the request was cancelled";
 
 #[cfg(test)]
@@ -966,9 +1153,10 @@ mod tests {
             dest_name: "dst".into(),
             dest_rest: "/dst".into(),
             deep: true,
-            overwrite: true,
+            on_taken: OnTaken::Replace,
             max_upload: None,
             limits,
+            skip_probes: true,
             cancel: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -1119,10 +1307,12 @@ mod tests {
             dest_raw: "/dst".into(),
             dest_rel: "/dst".into(),
         };
-        let mut failures = Vec::new();
-        walk(&j, top, &mut failures);
+        let mut tally = Tally::default();
+        assert!(walk(&j, top, &mut tally), "a tree past a limit stops");
+        let failures = tally.failures;
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].status, StatusCode::INSUFFICIENT_STORAGE);
+        assert_eq!(failures[0].message, SIZE_LIMIT);
         assert!(failures[0].rel.starts_with("/src/"));
         assert_eq!(fs::read_dir(tmp.path().join("dst")).unwrap().count(), 1);
     }
@@ -1167,7 +1357,7 @@ mod tests {
         put(tmp.path(), "outside/secret", "secret");
         let ctx = ctx_for(tmp.path());
         let (held, dir) = held_dir(&ctx, "src");
-        let kids = children(&ctx, &dir).unwrap();
+        let kids = children(&ctx, &dir, true).unwrap();
         assert_eq!((kids.len(), kids[0].kind), (1, Kind::File));
         let path = dir.fs.join("a");
         fs::remove_file(&path).unwrap();
@@ -1209,11 +1399,13 @@ mod tests {
                 symlink("../outside/secret", root.join("src/a.txt")).unwrap();
             })));
         })));
-        let mut failures = Vec::new();
-        walk(&j, top, &mut failures);
+        let mut tally = Tally::default();
+        walk(&j, top, &mut tally);
+        let failures = tally.failures;
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].rel, "/src/a.txt");
         assert_eq!(failures[0].status, StatusCode::CONFLICT);
+        assert_eq!(failures[0].message, CHANGED);
         assert!(!tmp.path().join("dst/a.txt").exists());
         assert_eq!(read(tmp.path(), "outside/secret"), "secret");
     }
@@ -1240,10 +1432,12 @@ mod tests {
             fs::rename(root.join("src/d"), root.join("src/gone")).unwrap();
             symlink("../outside", root.join("src/d")).unwrap();
         })));
-        let mut failures = Vec::new();
-        walk(&j, top, &mut failures);
+        let mut tally = Tally::default();
+        walk(&j, top, &mut tally);
+        let failures = tally.failures;
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].status, StatusCode::FORBIDDEN);
+        assert_eq!(failures[0].message, CHANGED);
         assert!(failures[0].is_dir);
         assert!(!tmp.path().join("dst/a.txt").exists());
         assert_eq!(read(tmp.path(), "outside/a.txt"), "outside");
@@ -1271,6 +1465,7 @@ mod tests {
                     max_entries,
                     ..Limits::default()
                 },
+                true,
                 cancel,
             )
         };
@@ -1335,10 +1530,12 @@ mod tests {
             dest_raw: "/dst".into(),
             dest_rel: "/dst".into(),
         };
-        let mut failures = Vec::new();
-        walk(&j, top, &mut failures);
+        let mut tally = Tally::default();
+        assert!(walk(&j, top, &mut tally), "a tree past a limit stops");
+        let failures = tally.failures;
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].status, StatusCode::INSUFFICIENT_STORAGE);
+        assert_eq!(failures[0].message, SIZE_LIMIT);
         assert!(failures[0].rel.starts_with("/src/"), "{failures:?}");
     }
 
@@ -1357,6 +1554,9 @@ mod tests {
         rels.sort();
         // The broken link isn't listed anywhere, so it isn't an entry either.
         assert_eq!(rels, ["/src/dirlink", "/src/filelink"]);
+        assert!(out.failures.iter().all(|f| f.message == LINK_SKIPPED));
+        assert!(!out.stopped);
+        assert_eq!((out.copied_files, out.copied_dirs), (1, 1));
         assert!(
             out.failures
                 .iter()
@@ -1389,10 +1589,12 @@ mod tests {
         fs::remove_dir_all(tmp.path().join("src/d")).unwrap();
         symlink("../outside", tmp.path().join("src/d")).unwrap();
         assert!(!is_at_real(&j.ctx, &swapped));
-        let mut failures = Vec::new();
-        walk(&j, swapped, &mut failures);
+        let mut tally = Tally::default();
+        walk(&j, swapped, &mut tally);
+        let failures = tally.failures;
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].status, StatusCode::FORBIDDEN);
+        assert_eq!(failures[0].message, CHANGED);
         assert!(!tmp.path().join("dst/secret.txt").exists());
     }
 
@@ -1411,6 +1613,7 @@ mod tests {
         };
         let out = copy(&job(ctx_for(tmp.path()), limits)).unwrap();
         assert_eq!(out.failures.len(), 3);
+        assert!(out.stopped);
     }
 
     #[test]
@@ -1424,6 +1627,12 @@ mod tests {
         assert_eq!(out.failures.len(), 1);
         assert_eq!(out.failures[0].rel, "/dst/big.txt");
         assert_eq!(out.failures[0].status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            out.failures[0].message,
+            "the file is larger than --max-upload"
+        );
+        assert!(!out.stopped);
+        assert_eq!((out.copied_files, out.copied_dirs), (1, 1));
         assert_eq!(read(tmp.path(), "dst/small.txt"), "ok");
         assert!(!tmp.path().join("dst/big.txt").exists());
         // No part file is left behind.
@@ -1441,11 +1650,11 @@ mod tests {
         put(tmp.path(), "src/a.txt", "new");
         put(tmp.path(), "dst/old.txt", "old");
         let mut j = job(ctx_for(tmp.path()), Limits::default());
-        j.overwrite = false;
+        j.on_taken = OnTaken::Refuse;
         let err = copy(&j).unwrap_err();
         assert!(matches!(err, WriteError::Precondition), "{err:?}");
         assert_eq!(read(tmp.path(), "dst/old.txt"), "old");
-        j.overwrite = true;
+        j.on_taken = OnTaken::Replace;
         #[cfg(unix)]
         {
             let out = copy(&j).unwrap();
@@ -1535,5 +1744,439 @@ mod tests {
         assert!(out.replaced && !out.is_dir);
         assert_eq!(read(tmp.path(), "dst"), "content");
         assert_eq!(read(tmp.path(), "src"), "content");
+    }
+
+    /// Every entry below `root`, with a file's bytes or a link's target: what a copy that
+    /// touched nothing leaves as it was.
+    fn tree(root: &Path) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for item in fs::read_dir(dir).unwrap() {
+                let path = item.unwrap().path();
+                let kind = fs::symlink_metadata(&path).unwrap().file_type();
+                let what = if kind.is_symlink() {
+                    format!("link to {}", fs::read_link(&path).unwrap().display())
+                } else if kind.is_dir() {
+                    stack.push(path.clone());
+                    "folder".into()
+                } else {
+                    format!("file {}", fs::read_to_string(&path).unwrap())
+                };
+                out.push((rel_string(path.strip_prefix(root).unwrap()), what));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// A copy of `/{src}` into `/{dest_parent}` as `name`.
+    fn job_of(ctx: Ctx, src: &str, dest_parent: &str, name: &str, on_taken: OnTaken) -> Job {
+        let mut j = job(ctx, Limits::default());
+        // By components: a `/` doesn't separate in the verbatim paths of Windows.
+        let rel: PathBuf = Path::new(src).components().collect();
+        let fs = j.ctx.root.canon.join(&rel);
+        j.src = Source {
+            is_dir: fs.is_dir(),
+            fs,
+            real: rel.clone(),
+            asked: rel,
+        };
+        j.dest_parent = format!("/{dest_parent}");
+        j.dest_name = name.into();
+        j.dest_rest = format!("/{dest_parent}/{name}");
+        j.on_taken = on_taken;
+        j.skip_probes = false;
+        j
+    }
+
+    /// The name and path of the top entry, and the files and folders made.
+    fn placed(out: &Outcome) -> (&str, &str, u64, u64) {
+        let entry = out.entry.as_ref().unwrap();
+        (&entry.name, &entry.path, out.copied_files, out.copied_dirs)
+    }
+
+    #[test]
+    fn conflict_leaves_a_taken_name_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        put(tmp.path(), "file", "new");
+        put(tmp.path(), "folder/a.txt", "new");
+        put(tmp.path(), "dst/a-file", "old");
+        put(tmp.path(), "dst/a-folder/keep.txt", "old");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("a-file", tmp.path().join("dst/a-link")).unwrap();
+        #[cfg(unix)]
+        let taken = ["a-file", "a-folder", "a-link"];
+        #[cfg(not(unix))]
+        let taken = ["a-file", "a-folder"];
+        let before = tree(tmp.path());
+        for src in ["file", "folder"] {
+            for name in taken {
+                let j = job_of(ctx_for(tmp.path()), src, "dst", name, OnTaken::Conflict);
+                let err = copy(&j).unwrap_err();
+                assert!(
+                    matches!(err, WriteError::Conflict(NAME_TAKEN)),
+                    "{src} over {name}: {err:?}"
+                );
+            }
+        }
+        // The source itself is a taken name too, not a destination that holds it.
+        for src in ["file", "folder"] {
+            let j = job_of(ctx_for(tmp.path()), src, "", src, OnTaken::Conflict);
+            let err = copy(&j).unwrap_err();
+            assert!(matches!(err, WriteError::Conflict(NAME_TAKEN)), "{err:?}");
+        }
+        assert_eq!(tree(tmp.path()), before);
+        let j = job_of(
+            ctx_for(tmp.path()),
+            "file",
+            "dst",
+            "free",
+            OnTaken::Conflict,
+        );
+        assert_eq!(placed(&copy(&j).unwrap()), ("free", "/dst/free", 1, 0));
+        assert_eq!(read(tmp.path(), "dst/free"), "new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_name_taken_during_a_conflict_copy_is_the_same_refusal() {
+        for src in ["file", "folder"] {
+            let tmp = tempfile::tempdir().unwrap();
+            put(tmp.path(), "file", "new");
+            put(tmp.path(), "folder/a.txt", "new");
+            fs::create_dir(tmp.path().join("dst")).unwrap();
+            let j = job_of(ctx_for(tmp.path()), src, "dst", "late", OnTaken::Conflict);
+            // The name is looked at (the first open), then taken as the write opens its folder.
+            let late = tmp.path().join("dst/late");
+            write::BEFORE_OPEN.set(Some(Box::new(move |_| {
+                write::BEFORE_OPEN.set(Some(Box::new(move |_| {
+                    fs::write(late, "theirs").unwrap();
+                })));
+            })));
+            let err = copy(&j).unwrap_err();
+            assert!(matches!(err, WriteError::Conflict(NAME_TAKEN)), "{err:?}");
+            assert_eq!(read(tmp.path(), "dst/late"), "theirs");
+        }
+    }
+
+    #[test]
+    fn number_names_a_file_as_an_upload_does() {
+        let tmp = tempfile::tempdir().unwrap();
+        put(tmp.path(), "d/a.txt", "a");
+        let beside = || {
+            let j = job_of(
+                ctx_for(tmp.path()),
+                "d/a.txt",
+                "d",
+                "a.txt",
+                OnTaken::Number,
+            );
+            copy(&j).unwrap()
+        };
+        let out = beside();
+        assert_eq!(placed(&out), ("a (1).txt", "/d/a (1).txt", 1, 0));
+        assert_eq!(out.dest_rel, "/d/a (1).txt");
+        assert!(!out.replaced && !out.is_dir && !out.stopped && out.failures.is_empty());
+        assert_eq!(placed(&beside()).0, "a (2).txt");
+        // A gap is filled.
+        fs::remove_file(tmp.path().join("d/a (1).txt")).unwrap();
+        assert_eq!(placed(&beside()).0, "a (1).txt");
+        for name in ["a.txt", "a (1).txt", "a (2).txt"] {
+            assert_eq!(read(tmp.path(), &format!("d/{name}")), "a");
+        }
+        // A free name needs no number.
+        fs::create_dir(tmp.path().join("e")).unwrap();
+        let j = job_of(
+            ctx_for(tmp.path()),
+            "d/a.txt",
+            "e",
+            "a.txt",
+            OnTaken::Number,
+        );
+        assert_eq!(placed(&copy(&j).unwrap()).0, "a.txt");
+    }
+
+    #[test]
+    fn number_names_a_folder_at_the_end_and_copies_it_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        put(tmp.path(), "p/photos/a.txt", "a");
+        put(tmp.path(), "p/photos/d/b.txt", "b");
+        put(tmp.path(), "p/v1.2/c.txt", "c");
+        let beside = |name: &str| {
+            let src = format!("p/{name}");
+            let j = job_of(ctx_for(tmp.path()), &src, "p", name, OnTaken::Number);
+            copy(&j).unwrap()
+        };
+        let out = beside("photos");
+        assert_eq!(placed(&out), ("photos (1)", "/p/photos (1)/", 2, 2));
+        assert_eq!(out.dest_rel, "/p/photos (1)");
+        assert!(out.is_dir && !out.stopped && out.failures.is_empty());
+        // The whole tree, and no copy of the copy inside it.
+        assert_eq!(
+            tree(&tmp.path().join("p/photos (1)")),
+            tree(&tmp.path().join("p/photos"))
+        );
+        assert_eq!(placed(&beside("photos")).0, "photos (2)");
+        fs::remove_dir_all(tmp.path().join("p/photos (1)")).unwrap();
+        assert_eq!(placed(&beside("photos")).0, "photos (1)");
+        assert_eq!(placed(&beside("v1.2")).0, "v1.2 (1)");
+        assert_eq!(read(tmp.path(), "p/v1.2 (1)/c.txt"), "c");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn number_steps_around_whatever_holds_a_name() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        put(tmp.path(), "a.txt", "a");
+        put(tmp.path(), "photos/b.txt", "b");
+        put(tmp.path(), "dst/photos", "a file");
+        symlink("missing", tmp.path().join("dst/photos (1)")).unwrap();
+        put(tmp.path(), "dst/a.txt", "old");
+        put(tmp.path(), "dst/a (1).txt/keep", "a folder");
+        symlink("missing", tmp.path().join("dst/a (2).txt")).unwrap();
+        let before = tree(&tmp.path().join("dst"));
+
+        let j = job_of(
+            ctx_for(tmp.path()),
+            "photos",
+            "dst",
+            "photos",
+            OnTaken::Number,
+        );
+        assert_eq!(placed(&copy(&j).unwrap()).0, "photos (2)");
+        let j = job_of(
+            ctx_for(tmp.path()),
+            "a.txt",
+            "dst",
+            "a.txt",
+            OnTaken::Number,
+        );
+        assert_eq!(placed(&copy(&j).unwrap()).0, "a (3).txt");
+
+        assert_eq!(read(tmp.path(), "dst/photos (2)/b.txt"), "b");
+        assert_eq!(read(tmp.path(), "dst/a (3).txt"), "a");
+        let after = tree(&tmp.path().join("dst"));
+        assert!(before.iter().all(|e| after.contains(e)), "{after:?}");
+        assert!(!tmp.path().join("dst/missing").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_name_taken_while_numbering_takes_the_next() {
+        let tmp = tempfile::tempdir().unwrap();
+        put(tmp.path(), "photos/a.txt", "a");
+        fs::create_dir(tmp.path().join("dst")).unwrap();
+        let j = job_of(
+            ctx_for(tmp.path()),
+            "photos",
+            "dst",
+            "photos",
+            OnTaken::Number,
+        );
+        // `photos` is free when it is looked at (the first open) and taken as `mkdir` runs.
+        let late = tmp.path().join("dst/photos");
+        write::BEFORE_OPEN.set(Some(Box::new(move |_| {
+            write::BEFORE_OPEN.set(Some(Box::new(move |_| {
+                fs::create_dir(late).unwrap();
+            })));
+        })));
+        assert_eq!(placed(&copy(&j).unwrap()).0, "photos (1)");
+        assert_eq!(
+            fs::read_dir(tmp.path().join("dst/photos")).unwrap().count(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_numbered_name_that_is_too_long_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = "f".repeat(254);
+        let file = "g".repeat(254);
+        put(tmp.path(), &format!("{folder}/a"), "a");
+        put(tmp.path(), &file, "a");
+        let before = tree(tmp.path());
+        for name in [&folder, &file] {
+            let j = job_of(ctx_for(tmp.path()), name, "", name, OnTaken::Number);
+            let err = copy(&j).unwrap_err();
+            assert!(
+                matches!(err, WriteError::BadRequest("the numbered name is too long")),
+                "{err:?}"
+            );
+        }
+        assert_eq!(tree(tmp.path()), before);
+    }
+
+    #[test]
+    fn the_modes_that_replace_nothing_keep_the_destination_out_of_the_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        put(tmp.path(), "src/d/a.txt", "a");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("src/d", tmp.path().join("into")).unwrap();
+        #[cfg(unix)]
+        let inside = ["src", "src/d", "into"];
+        #[cfg(not(unix))]
+        let inside = ["src", "src/d"];
+        let before = tree(tmp.path());
+        for on_taken in [OnTaken::Conflict, OnTaken::Number] {
+            for dest in inside {
+                // A free name and a taken one.
+                for name in ["new", "d"] {
+                    let j = job_of(ctx_for(tmp.path()), "src", dest, name, on_taken);
+                    let err = copy(&j).unwrap_err();
+                    assert!(
+                        matches!(err, WriteError::Forbidden(CONTAINS)),
+                        "{on_taken:?} into {dest}: {err:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(tree(tmp.path()), before);
+    }
+
+    #[test]
+    fn probe_names_are_copied_unless_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        put(tmp.path(), "src/.DS_Store", "x");
+        put(tmp.path(), "src/d/._a.txt", "y");
+        let mut j = job_of(ctx_for(tmp.path()), "src", "", "kept", OnTaken::Conflict);
+        // They count against the limits when they are copied: src, .DS_Store, d and ._a.txt.
+        j.limits.max_entries = 3;
+        let err = copy(&j).unwrap_err();
+        assert!(
+            matches!(err, WriteError::Forbidden(TOO_MANY_ENTRIES)),
+            "{err:?}"
+        );
+        j.limits.max_entries = 4;
+        assert_eq!(placed(&copy(&j).unwrap()), ("kept", "/kept/", 2, 2));
+        assert_eq!(read(tmp.path(), "kept/.DS_Store"), "x");
+        assert_eq!(read(tmp.path(), "kept/d/._a.txt"), "y");
+
+        j.dest_name = "skipped".into();
+        j.skip_probes = true;
+        j.limits.max_entries = 2;
+        assert_eq!(placed(&copy(&j).unwrap()), ("skipped", "/skipped/", 0, 2));
+        assert!(!tmp.path().join("skipped/.DS_Store").exists());
+        assert!(!tmp.path().join("skipped/d/._a.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tree_that_grows_past_a_limit_is_reported_as_stopped() {
+        let tmp = tempfile::tempdir().unwrap();
+        put(tmp.path(), "src/a.txt", "a");
+        let mut j = job(ctx_for(tmp.path()), Limits::default());
+        j.limits.max_entries = 2;
+        // Added once the tree is counted, as the folder is made (the second open).
+        let grown = tmp.path().join("src/b.txt");
+        write::BEFORE_OPEN.set(Some(Box::new(move |_| {
+            write::BEFORE_OPEN.set(Some(Box::new(move |_| {
+                fs::write(grown, "b").unwrap();
+            })));
+        })));
+        let out = copy(&j).unwrap();
+        assert!(out.stopped);
+        assert_eq!(out.failures.len(), 1);
+        assert_eq!(out.failures[0].message, SIZE_LIMIT);
+        assert_eq!((out.copied_files, out.copied_dirs), (1, 1));
+    }
+
+    #[test]
+    fn a_cancelled_walk_is_not_reported_as_stopped() {
+        let tmp = tempfile::tempdir().unwrap();
+        put(tmp.path(), "src/a.txt", "a");
+        let j = job(ctx_for(tmp.path()), Limits::default());
+        j.cancel.store(true, Ordering::Relaxed);
+        let top = Dir {
+            fs: j.src.fs.clone(),
+            real: "src".into(),
+            asked: "src".into(),
+            dest_raw: "/dst".into(),
+            dest_rel: "/dst".into(),
+        };
+        assert!(!walk(&j, top, &mut Tally::default()));
+    }
+
+    #[test]
+    fn a_folder_without_upload_fails_each_file_by_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        put(tmp.path(), "src/d/a.txt", "a");
+        let mut ctx = ctx_for(tmp.path());
+        ctx.access = Arc::new(Access::from_flags(Ops::READ.with(Op::Mkdir), &[], false));
+        let out = copy(&job(ctx, Limits::default())).unwrap();
+        assert_eq!(out.failures.len(), 1);
+        assert_eq!(out.failures[0].message, "upload is not allowed in /dst/d/");
+        assert_eq!((out.copied_files, out.copied_dirs), (0, 2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_the_disk_refuses_is_said_without_the_disks_words() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        put(tmp.path(), "src/d/a.txt", "a");
+        put(tmp.path(), "src/b.txt", "b");
+        let lock = |rel: &str, mode: u32| {
+            fs::set_permissions(tmp.path().join(rel), fs::Permissions::from_mode(mode)).unwrap();
+        };
+        lock("src/d", 0o000);
+        lock("src/b.txt", 0o000);
+        // Root reads anything, so there is nothing to refuse.
+        if fs::read_dir(tmp.path().join("src/d")).is_err() {
+            let out = copy(&job(ctx_for(tmp.path()), Limits::default())).unwrap();
+            let mut failed: Vec<_> = out
+                .failures
+                .iter()
+                .map(|f| (f.rel.as_str(), f.message.as_str()))
+                .collect();
+            failed.sort();
+            assert_eq!(
+                failed,
+                [("/dst/b.txt", "not allowed"), ("/src/d", UNREADABLE)]
+            );
+        }
+        lock("src/d", 0o755);
+        lock("src/b.txt", 0o644);
+    }
+
+    #[test]
+    fn a_name_taken_below_the_top_is_said_unless_the_folder_cant_be_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        put(tmp.path(), "src/a.txt", "new");
+        put(tmp.path(), "src/d/b.txt", "new");
+        put(tmp.path(), "src/f", "new");
+        put(tmp.path(), "dst/a.txt", "old");
+        put(tmp.path(), "dst/d", "old");
+        fs::create_dir(tmp.path().join("dst/f")).unwrap();
+        let j = job(ctx_for(tmp.path()), Limits::default());
+        let messages = |j: &Job| {
+            let top = Dir {
+                fs: j.src.fs.clone(),
+                real: "src".into(),
+                asked: "src".into(),
+                dest_raw: "/dst".into(),
+                dest_rel: "/dst".into(),
+            };
+            let mut tally = Tally::default();
+            assert!(!walk(j, top, &mut tally));
+            assert_eq!((tally.files, tally.dirs), (0, 0));
+            let mut out: Vec<_> = tally
+                .failures
+                .into_iter()
+                .map(|f| (f.rel, f.message))
+                .collect();
+            out.sort();
+            out
+        };
+        let taken = |rel: &str| (rel.to_owned(), write::NAME_EXISTS.to_owned());
+        assert_eq!(
+            messages(&j),
+            [taken("/dst/a.txt"), taken("/dst/d"), taken("/dst/f")]
+        );
+        // What an upload answers a caller who can't read the folder says nothing about what
+        // is in the way, and neither does the copy.
+        let hidden = WriteError::Conflict("the target can't be written");
+        assert_eq!(message_of(&hidden), "the copy failed");
     }
 }
