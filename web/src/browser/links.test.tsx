@@ -26,7 +26,13 @@ function props(entries: Entry[]): ViewProps {
     isSelected: () => false,
     selecting: () => false,
     multiple: () => false,
+    allChecked: () => 'false',
+    toggleAll: () => {},
     select: () => {},
+    toggle: () => {},
+    selectTo: () => {},
+    contextSelect: () => {},
+    pressSelect: () => {},
     open: () => {},
     bind: () => {},
   };

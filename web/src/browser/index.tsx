@@ -19,6 +19,7 @@ import {
   clearPicked,
   cursor,
   picked,
+  pickOnly,
   prune,
   recall,
   remember,
@@ -123,6 +124,14 @@ export function Browser() {
     return e ? [e] : [];
   });
   const selectedPaths = createMemo(() => new Set(selection().map((e) => e.path)));
+  // The header checkbox reports the picked set, so a plain single selection leaves it unchecked.
+  const allChecked = createMemo((): 'true' | 'false' | 'mixed' => {
+    const set = pickedPaths();
+    if (!set.size) return 'false';
+    const list = shown();
+    if (list.every((e) => set.has(e.path))) return 'true';
+    return list.some((e) => set.has(e.path)) ? 'mixed' : 'false';
+  });
   /** The selected entry, when exactly one is. */
   const only = () => (selection().length === 1 ? selection()[0] : undefined);
   // What a screen reader is told. A loading listing shows nothing, which is not a change to report.
@@ -234,6 +243,27 @@ export function Browser() {
     const e = shown()[step(delta)];
     if (e) selectRange(shownPaths(), e.path);
   };
+  const toggleAt = (i: number) => {
+    const e = shown()[i];
+    if (e) toggle(e.path, shown()[cursorIndex()]?.path);
+  };
+  const selectTo = (i: number) => {
+    const e = shown()[i];
+    if (e) selectRange(shownPaths(), e.path);
+  };
+  const toggleAll = () => (allChecked() === 'true' ? clearPicked() : selectAll(shownPaths()));
+  /** True when the entry is one of two or more selected, which a menu acts on together. */
+  const inSeveral = (i: number) => {
+    const e = shown()[i];
+    return !!e && selection().length > 1 && selectedPaths().has(e.path);
+  };
+  const contextSelect = (i: number) => {
+    if (!inSeveral(i)) selectAt(i);
+  };
+  const pressSelect = (i: number) => {
+    const e = shown()[i];
+    if (e && !inSeveral(i)) pickOnly(e.path);
+  };
   const toggleCursor = () => {
     const e = shown()[cursorIndex()];
     if (e) toggle(e.path);
@@ -313,7 +343,13 @@ export function Browser() {
     isSelected: (p: string) => selectedPaths().has(p),
     selecting: () => pickedPaths().size > 0,
     multiple: () => selection().length > 1,
+    allChecked,
+    toggleAll,
     select: selectAt,
+    toggle: toggleAt,
+    selectTo,
+    contextSelect,
+    pressSelect,
     open,
     bind: (h: ViewHandle) => (handle = h),
     after: () => (

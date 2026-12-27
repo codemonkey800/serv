@@ -9,7 +9,15 @@ import { createVirtualizer } from '../lib/virtual';
 import { rowSlot } from './hooks';
 import { LinkTarget } from './LinkTarget';
 import { browserOrder, kindLabel, sortBy, type SortKey } from './order';
-import { ab, INITIAL_RECT, NARROW, pointerHandlers, sizeText, type ViewProps } from './shared';
+import {
+  ab,
+  checkboxHandlers,
+  INITIAL_RECT,
+  NARROW,
+  pointerHandlers,
+  sizeText,
+  type ViewProps,
+} from './shared';
 import { sizes } from './sizes';
 
 /** Height of the sticky column header. */
@@ -26,7 +34,7 @@ function FolderSize(props: { path: string }) {
   );
 }
 
-function Head(props: { acts: boolean }) {
+function Head(props: { acts: boolean; view: ViewProps }) {
   const col = (key: SortKey, label: string, cls?: string) => {
     const on = () => browserOrder().sort.key === key;
     const desc = () => browserOrder().sort.dir === 'desc';
@@ -46,7 +54,20 @@ function Head(props: { acts: boolean }) {
   };
   return (
     <div class="lg" role="row">
-      <span />
+      <span class="c-ico">
+        <button
+          type="button"
+          class={props.view.allChecked() === 'false' ? 'chk' : 'chk on'}
+          role="checkbox"
+          aria-label="Select all"
+          aria-checked={props.view.allChecked()}
+          onClick={() => props.view.toggleAll()}
+        >
+          <Show when={props.view.allChecked() === 'true'}>
+            <Icon name="check" />
+          </Show>
+        </button>
+      </span>
       {col('name', 'Name')}
       <span class="r hide-sm">{col('size', 'Size', 'r')}</span>
       {col('mtime', 'Modified', 'hide-sm')}
@@ -90,9 +111,14 @@ export function List(props: ViewProps) {
   });
 
   return (
-    <div class={rowSlot()?.actions ? 'scroll w' : 'scroll'} ref={(el) => (scrollEl = el)} data-view="list">
+    <div
+      class={rowSlot()?.actions ? 'scroll w' : 'scroll'}
+      ref={(el) => (scrollEl = el)}
+      data-view="list"
+      data-selecting={props.selecting() ? '' : undefined}
+    >
       <div>
-        <Head acts={!!rowSlot()?.actions} />
+        <Head acts={!!rowSlot()?.actions} view={props} />
         <div
           class="vlist"
           role="listbox"
@@ -161,16 +187,21 @@ function Row(p: { entry: Entry; index: number; top: number; selected: boolean; c
       onPointerDown={h.onPointerDown}
       onClick={h.onClick}
       onDblClick={h.onDblClick}
-      onContextMenu={(e: MouseEvent) => {
-        const menu = slot()?.contextMenu;
-        if (!menu) return;
-        e.preventDefault();
-        p.props.select(p.index);
-        menu(p.entry, e.clientX, e.clientY);
-      }}
+      onContextMenu={h.onContextMenu}
     >
       <div class="c-ico">
         <KindIcon kind={p.entry.isDir ? 'directory' : p.entry.kind} />
+        <button
+          type="button"
+          class={p.selected ? 'chk on' : 'chk'}
+          tabindex="-1"
+          aria-hidden="true"
+          {...checkboxHandlers(() => p.index, p.props)}
+        >
+          <Show when={p.selected}>
+            <Icon name="check" />
+          </Show>
+        </button>
       </div>
       <div class="c-name">
         <Show

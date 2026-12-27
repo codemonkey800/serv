@@ -37,7 +37,7 @@ export interface BrowserHandle {
 export interface RowSlot {
   /** Buttons for the list view's trailing actions column. */
   actions?: (entry: Entry) => JSX.Element;
-  /** A right-click (or long press) on a row or tile. The row is selected first. */
+  /** A right-click or long press on a row or tile, selected first, alone unless it is one of several selected. */
   contextMenu?: (entry: Entry, x: number, y: number) => void;
   /** True while this entry's name is being edited inline in the list view. */
   editing?: (path: string) => boolean;

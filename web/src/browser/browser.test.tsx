@@ -812,6 +812,300 @@ describe('pointer', () => {
   });
 });
 
+const row = (c: HTMLElement, p: string) => c.querySelector<HTMLElement>(`[role=option][data-path="${p}"]`)!;
+const link = (c: HTMLElement, p: string) => row(c, p).querySelector('a')!;
+const click = (el: Element, init: MouseEventInit = {}) => {
+  const ev = new MouseEvent('click', { bubbles: true, cancelable: true, ...init });
+  el.dispatchEvent(ev);
+  flush();
+  return ev;
+};
+const rightClick = (el: Element) => {
+  const ev = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 7, clientY: 9 });
+  el.dispatchEvent(ev);
+  flush();
+  return ev;
+};
+const paths = () => browserHandle()!.selection().map((e) => e.path);
+
+describe('multi-selection with a pointer', () => {
+  it('mod+click adds and removes, starting from the entry clicked before', async () => {
+    const { container } = await mount(D, { lists: { [D]: basic() } });
+    click(row(container, F2));
+    click(row(container, PIC), { ctrlKey: true });
+    expect(allSelected(container)).toEqual([F2, PIC]);
+    click(row(container, SUB), { metaKey: true });
+    expect(allSelected(container)).toEqual([SUB, F2, PIC]);
+    click(row(container, F2), { ctrlKey: true });
+    expect(allSelected(container)).toEqual([SUB, PIC]);
+    expect(cursorRow(container)).toBe(F2);
+    click(row(container, F10));
+    expect(allSelected(container)).toEqual([F10]);
+  });
+
+  for (const v of ['list', 'grid'] as const) {
+    it(`Shift+click selects the range from the last clicked entry in the ${v} view`, async () => {
+      setView(v);
+      const { container } = await mount(D, { lists: { [D]: basic() } });
+      click(row(container, F2));
+      click(row(container, PIC), { shiftKey: true });
+      expect(allSelected(container)).toEqual([F2, F10, PIC]);
+      click(row(container, SUB), { shiftKey: true });
+      expect(allSelected(container)).toEqual([SUB, F2]);
+      click(row(container, F10), { ctrlKey: true });
+      click(row(container, PIC), { shiftKey: true });
+      expect(allSelected(container)).toEqual([F10, PIC]);
+    });
+
+    it(`keeps a modified click on a name link from navigating in the ${v} view`, async () => {
+      setView(v);
+      const { container } = await mount(D, { lists: { [D]: basic() } });
+      for (const init of [{ ctrlKey: true }, { metaKey: true }, { shiftKey: true }]) {
+        expect(click(link(container, PIC), init).defaultPrevented).toBe(true);
+        fireEvent.dblClick(link(container, PIC), init);
+        expect(location.pathname + location.search).toBe(D);
+      }
+      // Alt+click stays the browser's: nothing here selects or cancels it.
+      click(row(container, F2));
+      expect(click(row(container, PIC), { altKey: true }).defaultPrevented).toBe(false);
+      expect(allSelected(container)).toEqual([F2]);
+    });
+
+    it(`toggles from a checkbox without opening in the ${v} view`, async () => {
+      setView(v);
+      const { container } = await mount(D, { lists: { [D]: basic() } });
+      const scroll = () => container.querySelector('.scroll')!;
+      const box = (p: string) => row(container, p).querySelector<HTMLElement>('.chk')!;
+      expect(box(PIC)).toHaveAttribute('aria-hidden', 'true');
+      expect(box(PIC)).toHaveAttribute('tabindex', '-1');
+      click(row(container, F2));
+      expect(scroll()).not.toHaveAttribute('data-selecting');
+      expect(box(F2)).toHaveClass('on');
+      expect(box(PIC)).not.toHaveClass('on');
+      click(box(PIC));
+      expect(scroll()).toHaveAttribute('data-selecting');
+      expect(allSelected(container)).toEqual([F2, PIC]);
+      expect(box(PIC)).toHaveClass('on');
+      click(box(SUB));
+      expect(allSelected(container)).toEqual([SUB, F2, PIC]);
+      click(box(SUB));
+      expect(allSelected(container)).toEqual([F2, PIC]);
+      fireEvent.dblClick(box(PIC));
+      expect(location.pathname + location.search).toBe(D);
+      const down = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+      box(PIC).dispatchEvent(down);
+      expect(down.defaultPrevented).toBe(true);
+    });
+  }
+
+  it('selects all from the header checkbox, shows mixed for some, and clears', async () => {
+    const { container } = await mount(D, { lists: { [D]: basic() } });
+    const all = screen.getByRole('checkbox', { name: 'Select all' });
+    expect(all).toHaveAttribute('aria-checked', 'false');
+    click(row(container, F2));
+    expect(all).toHaveAttribute('aria-checked', 'false');
+    click(all);
+    expect(all).toHaveAttribute('aria-checked', 'true');
+    expect(allSelected(container)).toEqual(EVERY);
+    click(row(container, PIC), { ctrlKey: true });
+    expect(all).toHaveAttribute('aria-checked', 'mixed');
+    click(all);
+    expect(allSelected(container)).toEqual(EVERY);
+    click(all);
+    expect(all).toHaveAttribute('aria-checked', 'false');
+    expect(allSelected(container)).toEqual([PIC]);
+    chip(/^Documents/);
+    click(all);
+    expect(paths()).toEqual([F2, F10]);
+    expect(all).toHaveAttribute('aria-checked', 'true');
+  });
+});
+
+describe('touch selection', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const down = (el: Element, at = { clientX: 20, clientY: 20 }) =>
+    fireEvent.pointerDown(el, { pointerType: 'touch', pointerId: 1, ...at });
+  const up = (el: Element) => fireEvent.pointerUp(el, { pointerType: 'touch', pointerId: 1 });
+  const tap = (el: Element) => {
+    down(el);
+    up(el);
+    click(el);
+  };
+  const wait = (ms: number) => {
+    vi.advanceTimersByTime(ms);
+    flush();
+  };
+  const hold = (el: Element) => {
+    down(el);
+    wait(500);
+  };
+  async function setup(menu = vi.fn(), v: 'list' | 'grid' = 'list') {
+    setView(v);
+    const uninstall = setRowSlot({ contextMenu: menu });
+    const r = await mount(D, { lists: { [D]: basic() } });
+    vi.useFakeTimers();
+    return { ...r, menu, uninstall, el: (p: string) => row(r.container, p) };
+  }
+
+  it('toggles on a tap while anything is picked', async () => {
+    const { el, container, uninstall } = await setup();
+    hold(el(F2));
+    up(el(F2));
+    click(el(F2));
+    tap(el(PIC));
+    expect(allSelected(container)).toEqual([F2, PIC]);
+    // A double tap is two toggles, not an open.
+    fireEvent.dblClick(el(PIC));
+    expect(location.pathname + location.search).toBe(D);
+    tap(el(PIC));
+    tap(el(F2));
+    expect(browserHandle()!.selection().map((e) => e.path)).toEqual([F2]);
+    // Nothing is picked any more, so a tap opens again.
+    tap(el(PIC));
+    expect(location.pathname + location.search).toBe(`${PIC}?view`);
+    uninstall();
+  });
+
+  for (const v of ['list', 'grid'] as const) {
+    it(`picks the entry and opens its menu once on a long press in the ${v} view`, async () => {
+      const { el, container, menu, uninstall } = await setup(vi.fn(), v);
+      down(el(PIC));
+      wait(499);
+      expect(menu).not.toHaveBeenCalled();
+      wait(1);
+      expect(menu).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ path: PIC }), 20, 20);
+      expect(allSelected(container)).toEqual([PIC]);
+      expect(container.querySelector('.scroll')).toHaveAttribute('data-selecting');
+      // Android's own menu event for the same touch is dropped.
+      expect(rightClick(el(PIC)).defaultPrevented).toBe(true);
+      up(el(PIC));
+      expect(click(el(PIC)).defaultPrevented).toBe(true);
+      expect(menu).toHaveBeenCalledTimes(1);
+      expect(allSelected(container)).toEqual([PIC]);
+      expect(location.pathname + location.search).toBe(D);
+      // Only that one click is dropped.
+      click(el(F2), { ctrlKey: true });
+      expect(allSelected(container)).toEqual([F2, PIC]);
+      uninstall();
+    });
+  }
+
+  it('takes a native menu event that comes before the timer as the long press', async () => {
+    const { el, container, menu, uninstall } = await setup();
+    down(el(PIC));
+    wait(400);
+    fireEvent.pointerCancel(el(PIC), { pointerType: 'touch', pointerId: 1 });
+    expect(rightClick(el(PIC)).defaultPrevented).toBe(true);
+    wait(500);
+    expect(menu).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ path: PIC }), 7, 9);
+    expect(allSelected(container)).toEqual([PIC]);
+    uninstall();
+  });
+
+  it('drops the click even when it lands somewhere else, and not a later one', async () => {
+    const { el, uninstall } = await setup();
+    const onClick = vi.fn();
+    const under = document.body.appendChild(document.createElement('button'));
+    under.addEventListener('click', onClick);
+    hold(el(PIC));
+    click(under);
+    expect(onClick).not.toHaveBeenCalled();
+    hold(el(PIC));
+    down(under);
+    click(under);
+    expect(onClick).toHaveBeenCalledOnce();
+    under.remove();
+    uninstall();
+  });
+
+  it('keeps a selection of several, and replaces one that the entry is not in', async () => {
+    const { el, container, menu, uninstall } = await setup();
+    click(el(F2));
+    click(el(F10), { ctrlKey: true });
+    hold(el(F10));
+    expect(allSelected(container)).toEqual([F2, F10]);
+    expect(menu).toHaveBeenCalledOnce();
+    up(el(F10));
+    click(el(F10));
+    hold(el(PIC));
+    expect(allSelected(container)).toEqual([PIC]);
+    expect(menu).toHaveBeenCalledTimes(2);
+    up(el(PIC));
+    click(el(PIC));
+    uninstall();
+  });
+
+  it('is not a long press when the touch is short, moves or scrolls', async () => {
+    const { el, container, menu, uninstall } = await setup();
+    down(el(PIC));
+    wait(300);
+    up(el(PIC));
+    wait(500);
+    down(el(PIC));
+    fireEvent.pointerMove(el(PIC), { pointerType: 'touch', pointerId: 1, clientX: 20, clientY: 31 });
+    wait(500);
+    down(el(PIC));
+    fireEvent.pointerCancel(el(PIC), { pointerType: 'touch', pointerId: 1 });
+    wait(500);
+    down(el(PIC));
+    fireEvent.scroll(container.querySelector('.scroll')!);
+    wait(500);
+    expect(menu).not.toHaveBeenCalled();
+    expect(allSelected(container)).toEqual([]);
+    // A small drift is still a press.
+    down(el(PIC));
+    fireEvent.pointerMove(el(PIC), { pointerType: 'touch', pointerId: 1, clientX: 26, clientY: 26 });
+    wait(500);
+    expect(menu).toHaveBeenCalledOnce();
+    click(el(PIC));
+    uninstall();
+  });
+
+  it('starts a selection without a menu too, and keeps the native one away', async () => {
+    const { container } = await mount(D, { lists: { [D]: basic() } });
+    vi.useFakeTimers();
+    hold(row(container, PIC));
+    expect(allSelected(container)).toEqual([PIC]);
+    expect(rightClick(row(container, PIC)).defaultPrevented).toBe(true);
+    up(row(container, PIC));
+    click(row(container, PIC));
+    expect(location.pathname + location.search).toBe(D);
+    expect(container.querySelector('.scroll')).toHaveAttribute('data-selecting');
+  });
+});
+
+describe('right-click', () => {
+  for (const v of ['list', 'grid'] as const) {
+    it(`keeps a selection it is inside, and selects alone outside it, in the ${v} view`, async () => {
+      setView(v);
+      const menu = vi.fn();
+      const uninstall = setRowSlot({ contextMenu: menu });
+      const { container } = await mount(D, { lists: { [D]: basic() } });
+      click(row(container, SUB));
+      click(row(container, F10), { shiftKey: true });
+      expect(rightClick(row(container, F2)).defaultPrevented).toBe(true);
+      expect(allSelected(container)).toEqual([SUB, F2, F10]);
+      expect(menu).toHaveBeenLastCalledWith(expect.objectContaining({ path: F2 }), 7, 9);
+      rightClick(row(container, PIC));
+      expect(allSelected(container)).toEqual([PIC]);
+      expect(container.querySelector('.scroll')).not.toHaveAttribute('data-selecting');
+      expect(menu).toHaveBeenLastCalledWith(expect.objectContaining({ path: PIC }), 7, 9);
+      uninstall();
+    });
+  }
+
+  it('leaves the selection and the native menu alone without an installed menu', async () => {
+    const { container } = await mount(D, { lists: { [D]: basic() } });
+    click(row(container, F2));
+    click(row(container, F10), { ctrlKey: true });
+    expect(rightClick(row(container, PIC)).defaultPrevented).toBe(false);
+    expect(allSelected(container)).toEqual([F2, F10]);
+  });
+});
+
 describe('folder sizes', () => {
   it('fetches sizes only for rendered folder rows, at most 4 at a time', async () => {
     let active = 0;
@@ -975,7 +1269,13 @@ describe('after slot', () => {
         isSelected={() => false}
         selecting={() => false}
         multiple={() => false}
+        allChecked={() => 'false'}
+        toggleAll={() => {}}
         select={() => {}}
+        toggle={() => {}}
+        selectTo={() => {}}
+        contextSelect={() => {}}
+        pressSelect={() => {}}
         open={() => {}}
         bind={() => {}}
         after={() => <p data-testid="after">marker</p>}

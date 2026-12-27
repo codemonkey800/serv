@@ -6,11 +6,20 @@ import type { Entry } from '../api/types';
 import { isServUrl } from '../app/prefix';
 import { browseUrl, viewUrl } from '../app/router';
 import { formatRelativeTime, formatSize } from '../lib/format';
-import { KindIcon } from '../lib/icons';
+import { Icon, KindIcon } from '../lib/icons';
 import { createVirtualizer } from '../lib/virtual';
 import { rowSlot } from './hooks';
 import { LinkTarget } from './LinkTarget';
-import { ab, INITIAL_RECT, NARROW, pointerHandlers, sizeText, thumbSrc, type ViewProps } from './shared';
+import {
+  ab,
+  checkboxHandlers,
+  INITIAL_RECT,
+  NARROW,
+  pointerHandlers,
+  sizeText,
+  thumbSrc,
+  type ViewProps,
+} from './shared';
 import { markThumbFailed, sizes, thumbFailed } from './sizes';
 
 /** Tile text block: padding, name and meta lines, and the border. */
@@ -110,15 +119,21 @@ function Tile(p: {
       onPointerDown={h.onPointerDown}
       onClick={h.onClick}
       onDblClick={h.onDblClick}
-      onContextMenu={(e: MouseEvent) => {
-        const menu = rowSlot()?.contextMenu;
-        if (!menu) return;
-        e.preventDefault();
-        p.props.select(p.index);
-        menu(p.entry, e.clientX, e.clientY);
-      }}
+      onContextMenu={h.onContextMenu}
     >
       <Thumb entry={p.entry} height={p.thumbH} />
+      {/* after the thumbnail, so it paints over it */}
+      <button
+        type="button"
+        class={p.selected ? 'chk on' : 'chk'}
+        tabindex="-1"
+        aria-hidden="true"
+        {...checkboxHandlers(() => p.index, p.props)}
+      >
+        <Show when={p.selected}>
+          <Icon name="check" />
+        </Show>
+      </button>
       <div class="tn">
         <a href={p.entry.isDir ? browseUrl(p.entry.path) : viewUrl(p.entry.path)} tabindex="-1">
           <b>{p.entry.name}</b>
@@ -178,7 +193,12 @@ export function Grid(props: ViewProps) {
   };
 
   return (
-    <div class="scroll" ref={(el) => (scrollEl = el)} data-view="grid">
+    <div
+      class="scroll"
+      ref={(el) => (scrollEl = el)}
+      data-view="grid"
+      data-selecting={props.selecting() ? '' : undefined}
+    >
       <div
         class="vgrid"
         role="listbox"
