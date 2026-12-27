@@ -575,13 +575,17 @@ describe('multi-selection from the keyboard', () => {
     expect(cursorRow(container)).toBe(F10);
   });
 
-  it('Space on a single entry picks it, and pressed again falls back to the cursor', async () => {
+  it('Space removes a single selected entry, and pressed again picks it', async () => {
     const { container } = await mount(D, { lists: { [D]: basic() } });
     press('j');
     press(' ');
-    expect(allSelected(container)).toEqual([SUB]);
+    expect(allSelected(container)).toEqual([]);
+    expect(cursorRow(container)).toBe(SUB);
     press(' ');
     expect(allSelected(container)).toEqual([SUB]);
+    expect(container.querySelector('.scroll')).toHaveAttribute('data-selecting');
+    press(' ');
+    expect(allSelected(container)).toEqual([]);
   });
 
   it('leaves Space to a button in a row', async () => {
@@ -898,6 +902,66 @@ describe('multi-selection with a pointer', () => {
     });
   }
 
+  for (const v of ['list', 'grid'] as const) {
+    it(`deselects the one selected entry from its checkbox, mod+click or Space in the ${v} view`, async () => {
+      setView(v);
+      const { container } = await mount(D, { lists: { [D]: basic() } });
+      const box = () => row(container, F10).querySelector<HTMLElement>('.chk')!;
+      const nothing = () => {
+        expect(allSelected(container)).toEqual([]);
+        expect(container.querySelectorAll('[role=option].sel, .chk.on')).toHaveLength(0);
+        expect(container.querySelector('.scroll')).not.toHaveAttribute('data-selecting');
+        expect(container.querySelector('.foot .sp')).toBeNull();
+        expect(paths()).toEqual([]);
+        expect(browserHandle()!.selected()).toBeUndefined();
+        expect(cursorRow(container)).toBe(F10);
+      };
+      for (const off of [() => click(box()), () => click(row(container, F10), { ctrlKey: true }), () => press(' ')]) {
+        click(row(container, F10));
+        expect(allSelected(container)).toEqual([F10]);
+        off();
+        nothing();
+      }
+    });
+  }
+
+  it('leaves nothing selected after the last picked entry is removed', async () => {
+    const { container } = await mount(D, { lists: { [D]: basic() } });
+    click(row(container, F2));
+    click(row(container, F10), { ctrlKey: true });
+    click(row(container, F2), { ctrlKey: true });
+    click(row(container, F10), { ctrlKey: true });
+    expect(allSelected(container)).toEqual([]);
+    expect(said(container)).toBe('Selection cleared');
+    // The next pick starts alone.
+    click(row(container, PIC), { ctrlKey: true });
+    expect(allSelected(container)).toEqual([PIC]);
+  });
+
+  it('moves and opens from the cursor after a deselect, as with a selection', async () => {
+    const { container } = await mount(D, { lists: { [D]: basic() } });
+    click(row(container, F2));
+    press(' ');
+    press('j');
+    expect(allSelected(container)).toEqual([F10]);
+    press(' ');
+    press('Enter');
+    expect(location.pathname + location.search).toBe(`${F10}?view`);
+    go(D);
+    await settle();
+    expect(allSelected(container)).toEqual([F10]);
+  });
+
+  it('keeps a deselect through the hidden toggle with a #name in the URL', async () => {
+    const lists = { [D]: basic() };
+    const { container } = await mount(`${D}#pic.png`, { lists, hiddenLists: lists });
+    expect(allSelected(container)).toEqual([PIC]);
+    press(' ');
+    fireEvent.click(screen.getByRole('button', { name: 'Show hidden files' }));
+    await settle();
+    expect(allSelected(container)).toEqual([]);
+  });
+
   it('selects all from the header checkbox, shows mixed for some, and clears', async () => {
     const { container } = await mount(D, { lists: { [D]: basic() } });
     const all = screen.getByRole('checkbox', { name: 'Select all' });
@@ -962,7 +1026,7 @@ describe('touch selection', () => {
     expect(location.pathname + location.search).toBe(D);
     tap(el(PIC));
     tap(el(F2));
-    expect(browserHandle()!.selection().map((e) => e.path)).toEqual([F2]);
+    expect(allSelected(container)).toEqual([]);
     // Nothing is picked any more, so a tap opens again.
     tap(el(PIC));
     expect(location.pathname + location.search).toBe(`${PIC}?view`);

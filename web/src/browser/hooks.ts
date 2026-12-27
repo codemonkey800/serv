@@ -20,7 +20,10 @@ export interface BrowserHandle {
   shown: Accessor<Entry[]>;
   /** The one selected entry when exactly one is selected, else undefined. */
   selected: Accessor<Entry | undefined>;
-  /** The picked entries in display order, else the cursor entry when it is shown, else none. */
+  /**
+   * The picked entries in display order, else the cursor entry when it is shown and wasn't toggled
+   * off, else none.
+   */
   selection: Accessor<Entry[]>;
   /** Selects only `path` and moves the cursor there. */
   select: (path: string | null) => void;

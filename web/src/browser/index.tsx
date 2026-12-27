@@ -18,6 +18,7 @@ import {
   childToward,
   clearPicked,
   cursor,
+  cursorOff,
   picked,
   pickOnly,
   prune,
@@ -116,11 +117,11 @@ export function Browser() {
     return c == null ? -1 : (indexOf().get(c) ?? -1);
   });
   const pickedPaths = createMemo(picked);
-  /** The picked entries in display order, else the cursor entry. */
+  /** The picked entries in display order, else the cursor entry unless it was toggled off. */
   const selection = createMemo((): Entry[] => {
     const set = pickedPaths();
     if (set.size) return shown().filter((e) => set.has(e.path));
-    const e = shown()[cursorIndex()];
+    const e = cursorOff() ? undefined : shown()[cursorIndex()];
     return e ? [e] : [];
   });
   const selectedPaths = createMemo(() => new Set(selection().map((e) => e.path)));
@@ -173,7 +174,7 @@ export function Browser() {
   );
   // `#name` selects that entry when the listing loads or the hash changes, over any remembered
   // selection. Entries the hidden toggle or the type filter leave out are not selected. The same
-  // listing loading again (the hidden toggle) keeps a multi-selection.
+  // listing loading again (the hidden toggle) keeps what was picked or toggled off.
   let lastHash: string | undefined;
   createEffect(
     () => {
@@ -184,7 +185,7 @@ export function Browser() {
       if (k == null) return;
       const again = k === lastHash;
       lastHash = k;
-      if (again && picked().size) return;
+      if (again && (picked().size || cursorOff())) return;
       const name = hashName(hash());
       if (name == null) return;
       const i = shown().findIndex((e) => e.name === name);

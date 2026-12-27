@@ -5,6 +5,7 @@ import {
   childToward,
   clearPicked,
   cursor,
+  cursorOff,
   pickOnly,
   picked,
   prune,
@@ -73,6 +74,33 @@ describe('toggle', () => {
     resetSelection();
     toggle(A, A);
     expect(now().picked).toEqual([A]);
+  });
+
+  it('takes the one selected entry out, and puts it back picked', () => {
+    select(D, B);
+    toggle(B, B);
+    expect(now()).toEqual({ cursor: B, anchor: B, picked: [] });
+    expect(cursorOff()).toBe(true);
+    toggle(B);
+    expect(now().picked).toEqual([B]);
+    expect(cursorOff()).toBe(false);
+  });
+
+  it('leaves nothing selected after the last picked entry, until something selects again', () => {
+    toggle(B);
+    toggle(C);
+    toggle(B);
+    toggle(C);
+    expect(now()).toEqual({ cursor: C, anchor: C, picked: [] });
+    expect(cursorOff()).toBe(true);
+    // The deselected cursor entry doesn't seed the next pick.
+    toggle(E, C);
+    expect(now().picked).toEqual([E]);
+    toggle(E);
+    // Selecting the same entry again selects it.
+    select(D, E);
+    flush();
+    expect(cursorOff()).toBe(false);
   });
 
   it('remembers the folder of a toggled folder', () => {
@@ -159,6 +187,21 @@ describe('the picked set', () => {
     expect(now().picked).toEqual([C]);
     prune([]);
     expect(now().picked).toEqual([]);
+  });
+
+  it('prune keeps a toggled-off cursor entry out when the rest goes', () => {
+    select(D, A);
+    selectAll([A, B]);
+    toggle(A);
+    prune([A]);
+    expect(now().picked).toEqual([]);
+    expect(cursorOff()).toBe(true);
+    // A cursor entry that was picked stays the selection.
+    resetSelection();
+    selectRange(ORDER, B);
+    prune([]);
+    flush();
+    expect(cursorOff()).toBe(false);
   });
 
   it('composes operations made in one batch', () => {
