@@ -742,4 +742,15 @@ describe('the menu on a result', () => {
     expect(menu()).toBeNull();
     expect(palette()).toBeInTheDocument();
   });
+
+  it.each([
+    ['MacIntel', '⌘↵'],
+    ['Linux x86_64', 'Ctrl+↵'],
+  ])('spells the show in folder key the same in the footer and the menu on %s', async (platform, keys) => {
+    vi.stubGlobal('navigator', { ...navigator, platform });
+    await show();
+    expect(document.querySelector('.pal-foot .keys')).toHaveTextContent(`${keys} show in folder`);
+    rightClick('note.txt');
+    expect(item('Show in folder').querySelector('small')).toHaveTextContent(keys);
+  });
 });

@@ -281,6 +281,9 @@ function openResultMenu(r: SearchResult | undefined, anchor: MenuAnchor): boolea
   return true;
 }
 
+/** The key that shows the active result in its folder, as this platform spells it. */
+const revealKeys = () => (isMac() ? '⌘↵' : 'Ctrl+↵');
+
 function searchActions(ctx: EntryContext): EntryAction[] {
   if (ctx.where !== 'search') return [];
   return [
@@ -290,7 +293,7 @@ function searchActions(ctx: EntryContext): EntryAction[] {
       icon: 'reveal',
       group: 'open',
       // The palette binds the key itself, on the active result.
-      kbd: isMac() ? '⌘↵' : 'Ctrl+↵',
+      kbd: revealKeys(),
       run: (c) => navigate(revealUrl(c.entry)),
     },
   ];
@@ -492,7 +495,7 @@ function Palette() {
               <kbd>↵</kbd> open
             </span>
             <span>
-              <kbd>⌘↵</kbd> show in folder
+              <kbd>{revealKeys()}</kbd> show in folder
             </span>
           </div>
         </div>
