@@ -1,6 +1,7 @@
 import { For, Show } from '@solidjs/web';
-import { createSignal, onCleanup } from 'solid-js';
+import { createSignal } from 'solid-js';
 import type { Entry } from '../api/types';
+import { useDismiss } from '../lib/dismiss';
 import { formatSize } from '../lib/format';
 import { Icon } from '../lib/icons';
 import { ab } from './shared';
@@ -30,23 +31,18 @@ const DIR_LABEL: Record<SortKey, Record<SortDir, string>> = {
 function SortMenu() {
   const [open, setOpen] = createSignal(false);
   let root: HTMLDivElement | undefined;
-  const onDoc = (e: Event) => {
-    if (root && !root.contains(e.target as Node)) setOpen(false);
-  };
-  const onKey = (e: KeyboardEvent) => {
-    if (e.key === 'Escape') setOpen(false);
-  };
-  document.addEventListener('pointerdown', onDoc);
-  document.addEventListener('keydown', onKey, true);
-  onCleanup(() => {
-    document.removeEventListener('pointerdown', onDoc);
-    document.removeEventListener('keydown', onKey, true);
+  let button: HTMLButtonElement | undefined;
+  // Esc stops here, so closing the menu doesn't also clear the selection.
+  useDismiss(open, () => root, (refocus) => {
+    setOpen(false);
+    if (refocus) button?.focus();
   });
   const s = () => browserOrder().sort;
   const pick = (key: SortKey) => setSort({ ...s(), key, dir: s().key === key ? s().dir : DEFAULT_DIR[key] });
   return (
     <div class="pop" ref={(el) => (root = el)}>
       <button
+        ref={(el) => (button = el)}
         class="ibtn lbl"
         aria-haspopup="menu"
         aria-expanded={ab(open())}

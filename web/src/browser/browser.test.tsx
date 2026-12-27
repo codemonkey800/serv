@@ -621,6 +621,23 @@ describe('multi-selection from the keyboard', () => {
     expect(allSelected(container)).toEqual([F2]);
   });
 
+  it('Esc closes the sort menu and keeps the selection', async () => {
+    const { container } = await mount(D, { lists: { [D]: basic() } });
+    selectEverything();
+    const sort = screen.getByRole('button', { name: /^Sort:/ });
+    fireEvent.click(sort);
+    flush();
+    fireEvent.keyDown(screen.getByRole('menuitemcheckbox', { name: /Folders first/ }), { key: 'Escape' });
+    flush();
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(document.activeElement).toBe(sort);
+    expect(allSelected(container)).toEqual(EVERY);
+    // With the menu closed, Esc is the browser's again.
+    fireEvent.keyDown(sort, { key: 'Escape' });
+    flush();
+    expect(allSelected(container)).toEqual([]);
+  });
+
   it('a plain j collapses the selection to one entry', async () => {
     const { container } = await mount(D, { lists: { [D]: basic() } });
     press('j');
