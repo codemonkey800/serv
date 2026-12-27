@@ -66,6 +66,8 @@ const slashed = (p: string) => (p.endsWith('/') ? p : p + '/');
 
 const curlUser = (auth: boolean) => (auth ? ' -u USER' : '');
 
+const wgetUser = (auth: boolean) => (auth ? ' --user=USER --ask-password' : '');
+
 /** A folder's `?raw` listing, which is what wget walks. */
 const rawListingUrl = (path: string, opts: CommandOptions) =>
   commandUrl(opts.origin + browseUrl(path) + '?raw' + (opts.hidden ? '&hidden=1' : ''));
@@ -73,12 +75,21 @@ const rawListingUrl = (path: string, opts: CommandOptions) =>
 /** wget mirroring `urls`, all of them inside the folder `path`, into a folder named after it. */
 function wgetCommand(path: string, urls: string[], opts: CommandOptions): string {
   const cutDirs = segmentCount(prefix()) + segmentCount(path);
-  const user = opts.auth ? ' --user=USER --ask-password' : '';
   return (
     `wget -r -l inf -np -nH --cut-dirs=${cutDirs} -e robots=off` +
-    ` -R 'index.html?raw*' --accept-regex ${shellQuote(ACCEPT_REGEX)}${user}` +
+    ` -R 'index.html?raw*' --accept-regex ${shellQuote(ACCEPT_REGEX)}${wgetUser(opts.auth)}` +
     ` -P ${shellQuote(outputName(path, opts.rootName))} ${urls.map(shellQuote).join(' ')}`
   );
+}
+
+/**
+ * wget fetching `urls`, files of the folder `path`, into a folder named after it. Not recursive,
+ * so the links in an HTML or CSS file among them aren't followed. `-N` makes a second run replace
+ * a file rather than save it beside the first, as the mirror does.
+ */
+function wgetFilesCommand(path: string, urls: string[], opts: CommandOptions): string {
+  const dir = shellQuote(outputName(path, opts.rootName));
+  return `wget -N${wgetUser(opts.auth)} -P ${dir} ${urls.map(shellQuote).join(' ')}`;
 }
 
 /** The command for `kind` that downloads the folder at `opts.path`. It never holds a password. */
@@ -98,15 +109,18 @@ export interface SelectionCommandOptions extends CommandOptions {
 
 /**
  * The command for `kind` that downloads `opts.entries` of the folder at `opts.path`. curl posts the
- * names, so any number of them fits. wget has no archive to ask for, so it mirrors each entry.
+ * names, so any number of them fits. wget has no archive to ask for, so it fetches the files and
+ * mirrors the folders, in two commands when there are both.
  */
 export function selectionCommand(kind: CommandKind, opts: SelectionCommandOptions): string {
   const path = slashed(opts.path);
   if (kind === 'wget') {
-    const urls = opts.entries.map((e) =>
-      e.isDir ? rawListingUrl(path + e.name + '/', opts) : commandUrl(opts.origin + rawUrl(path + e.name)),
-    );
-    return wgetCommand(path, urls, opts);
+    const files = opts.entries.filter((e) => !e.isDir).map((e) => commandUrl(opts.origin + rawUrl(path + e.name)));
+    const folders = opts.entries.filter((e) => e.isDir).map((e) => rawListingUrl(path + e.name + '/', opts));
+    return [
+      ...(files.length ? [wgetFilesCommand(path, files, opts)] : []),
+      ...(folders.length ? [wgetCommand(path, folders, opts)] : []),
+    ].join(' ; ');
   }
   const { format, ext } = FORMAT[kind];
   // Encoded here, so the body holds no quote or backslash for a shell to read.

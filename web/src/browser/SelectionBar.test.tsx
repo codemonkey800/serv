@@ -321,11 +321,11 @@ describe('copying the download command', () => {
     await mount();
     selectAll();
     choose('Copy command', 'wget');
+    const at = location.origin;
     expect(writeText.mock.calls[0]).toEqual([
-      expect.stringContaining(
-        `-P 'd' '${location.origin}/d/sub/?raw&hidden=1' '${location.origin}/d/a.txt' '${location.origin}/d/b%20c.txt'`,
-      ),
+      expect.stringContaining(`wget -N -P 'd' '${at}/d/a.txt' '${at}/d/b%20c.txt' ; wget -r `),
     ]);
+    expect(writeText.mock.calls[0]).toEqual([expect.stringContaining(`-P 'd' '${at}/d/sub/?raw&hidden=1'`)]);
   });
 
   it('says when the command could not be copied', async () => {

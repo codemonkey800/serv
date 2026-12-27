@@ -48,7 +48,13 @@ The copied `curl` command sends the names in a form, so any number of them fits:
 curl -fL -o 'photos.zip' -d 'path=/photos/&name=a.jpg&name=2025' 'http://127.0.0.1:8080/__serv/download'
 ```
 
-The `wget` one is the folder's [`wget` command](#the-wget-command) with one URL for each selected entry, and it has the same limits. Behind a reverse proxy, pass the original `Host` header on: without it, serv refuses the **Download** of a selection too long for a URL, which the browser sends as a form.
+The `wget` one fetches the selected files by their URLs, without recursion, so the links in an HTML or CSS file aren't followed. Selected folders are mirrored with the folder's [`wget` command](#the-wget-command), one URL each, with the same limits. With both selected, the line holds the two commands, and with logins on each asks for the password:
+
+```sh
+wget -N -P 'photos' 'http://127.0.0.1:8080/photos/a.jpg' ; wget -r -l inf -np -nH --cut-dirs=1 -e robots=off -R 'index.html?raw*' --accept-regex '^[^?]*[^/?]$|/[?]raw(&hidden=1)?$' -P 'photos' 'http://127.0.0.1:8080/photos/2025/?raw'
+```
+
+Behind a reverse proxy, pass the original `Host` header on: without it, serv refuses the **Download** of a selection too long for a URL, which the browser sends as a form.
 
 ### Right-click
 

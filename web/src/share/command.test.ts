@@ -304,12 +304,25 @@ describe('selectionCommand', () => {
     `wget -r -l inf -np -nH --cut-dirs=${cutDirs} -e robots=off -R 'index.html?raw*' --accept-regex '^[^?]*[^/?]$|/[?]raw(&hidden=1)?$'`;
   const base = 'http://192.168.1.24:8080/photos/2024';
 
-  it('mirrors each entry with wget: a file by its URL, a folder by its listing', () => {
+  it('fetches files without recursion, so links in an HTML file are not followed', () => {
+    const entries = [file('page.html'), file('a.jpg')];
+    expect(selectionCommand('wget', { ...picked, entries })).toBe(
+      `wget -N -P '2024' '${base}/page.html' '${base}/a.jpg'`,
+    );
+  });
+
+  it('mirrors folders with wget, by their listings', () => {
+    const entries = [{ name: '2025', isDir: true }];
+    expect(selectionCommand('wget', { ...picked, entries })).toBe(`${flags(2)} -P '2024' '${base}/2025/?raw'`);
+  });
+
+  it('runs both for files and folders together', () => {
     expect(selectionCommand('wget', picked)).toBe(
-      `${flags(2)} -P '2024' '${base}/a.jpg' '${base}/2025/?raw'`,
+      `wget -N -P '2024' '${base}/a.jpg' ; ${flags(2)} -P '2024' '${base}/2025/?raw'`,
     );
     expect(selectionCommand('wget', { ...picked, hidden: true, auth: true })).toBe(
-      `${flags(2)} --user=USER --ask-password -P '2024' '${base}/a.jpg' '${base}/2025/?raw&hidden=1'`,
+      `wget -N --user=USER --ask-password -P '2024' '${base}/a.jpg' ; ` +
+        `${flags(2)} --user=USER --ask-password -P '2024' '${base}/2025/?raw&hidden=1'`,
     );
   });
 
@@ -322,7 +335,8 @@ describe('selectionCommand', () => {
       entries: [file(`it's $HOME.txt`), { name: 'a\\b', isDir: true }],
     });
     expect(cmd).toBe(
-      `${flags(1)} -P 'bob'\\''s' 'http://192.168.1.24:8080/files/it%27s%20%24HOME.txt' 'http://192.168.1.24:8080/files/a%5Cb/?raw'`,
+      `wget -N -P 'bob'\\''s' 'http://192.168.1.24:8080/files/it%27s%20%24HOME.txt' ; ` +
+        `${flags(1)} -P 'bob'\\''s' 'http://192.168.1.24:8080/files/a%5Cb/?raw'`,
     );
   });
 });
