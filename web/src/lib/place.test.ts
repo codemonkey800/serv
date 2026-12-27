@@ -41,8 +41,17 @@ describe('placeBy', () => {
     expect(placeBy(rect(0, 570), size, view)).toEqual({ left: 8, top: 270 });
     expect(placeBy(rect(0, 0), size, view)).toEqual({ left: 8, top: 30 });
   });
-  it('starts a menu taller than the viewport at the margin', () => {
-    expect(placeBy(rect(500, 300), { w: 200, h: 900 }, view)).toEqual({ left: 340, top: 8 });
+  it('starts a menu taller than the viewport at the margin, beside the anchor', () => {
+    expect(placeBy(rect(500, 300), { w: 200, h: 900 }, view)).toEqual({ left: 300, top: 8 });
+  });
+  it('goes left of an anchor with no room below or above, so the anchor stays uncovered', () => {
+    expect(placeBy(rect(750, 300), { w: 200, h: 400 }, view)).toEqual({ left: 550, top: 192 });
+  });
+  it('goes right of it when only that side has room', () => {
+    expect(placeBy(rect(20, 300), { w: 200, h: 400 }, view)).toEqual({ left: 60, top: 192 });
+  });
+  it('covers an anchor that leaves no side, such as a whole row', () => {
+    expect(placeBy(rect(0, 300, 800), { w: 200, h: 400 }, view)).toEqual({ left: 592, top: 192 });
   });
 });
 

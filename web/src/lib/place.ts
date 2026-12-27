@@ -30,13 +30,21 @@ export function placeAt(point: Point, size: Size, view: Size, margin = 8): Place
   return { left: clamp(left, size.w, view.w, margin), top: clamp(top, size.h, view.h, margin) };
 }
 
-/** A menu on a button: below it with right edges aligned, above it when there is no room below. */
+/**
+ * A menu on a button: below it with right edges aligned, above it when there is no room below. With
+ * room for neither, beside it, so the button stays in reach to close the menu again. An anchor as
+ * wide as the view (a row) has no side, and is covered.
+ */
 export function placeBy(anchor: Rect, size: Size, view: Size, margin = 8): Placed {
-  const top = anchor.bottom + size.h > view.h - margin ? anchor.top - size.h : anchor.bottom;
-  return {
-    left: clamp(anchor.right - size.w, size.w, view.w, margin),
-    top: clamp(top, size.h, view.h, margin),
-  };
+  const below = anchor.bottom + size.h <= view.h - margin;
+  const above = anchor.top - size.h >= margin;
+  let left = anchor.right - size.w;
+  if (!below && !above) {
+    if (anchor.left - size.w >= margin) left = anchor.left - size.w;
+    else if (anchor.right + size.w <= view.w - margin) left = anchor.right;
+  }
+  const top = below ? anchor.bottom : above ? anchor.top - size.h : anchor.top;
+  return { left: clamp(left, size.w, view.w, margin), top: clamp(top, size.h, view.h, margin) };
 }
 
 /** A submenu beside its parent item, on the side with room, its top at the item's top. */
