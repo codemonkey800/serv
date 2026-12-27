@@ -1,11 +1,12 @@
 // Stacking order between the header, its popovers, the viewer frame and modal scrims.
-// jsdom does no layout, so this checks the cascaded z-index values from base.css and search.css.
+// jsdom does no layout, so this checks cascaded values from base.css and what the bundle puts after
+// it: share.css, which states `.menu` again, and search.css.
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 const read = (file: string) => readFileSync(join(import.meta.dirname, file), 'utf8');
-const css = read('base.css') + read('../search/search.css');
+const css = read('base.css') + read('../share/share.css') + read('../search/search.css');
 let style: HTMLStyleElement;
 
 function z(sel: string): number {
@@ -63,5 +64,15 @@ describe('context menu stacking', () => {
       expect(z(menu)).toBeGreaterThan(z('.scrim'));
       expect(z(menu)).toBeLessThan(z('.toasts'));
     }
+  });
+});
+
+describe('context menu placement', () => {
+  it('stays a fixed popover that only its inline left and top place', () => {
+    document.body.innerHTML = '<div class="app"><div class="menu cmenu" role="menu"></div></div>';
+    const style = getComputedStyle(document.querySelector('.cmenu')!);
+    expect(style.position).toBe('fixed');
+    // A `right` of 0 beside an inline `left` stretches the menu across the screen.
+    expect(style.right).toBe('auto');
   });
 });
