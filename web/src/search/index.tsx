@@ -98,12 +98,15 @@ let debounce: ReturnType<typeof setTimeout> | undefined;
 let retry: ReturnType<typeof setTimeout> | undefined;
 let controller: AbortController | undefined;
 let returnFocus: HTMLElement | null = null;
+/** True while a finger is down on a result. */
+let touching = false;
 
 function cancel() {
   clearTimeout(debounce);
   clearTimeout(retry);
   controller?.abort();
   controller = undefined;
+  touching = false;
 }
 
 function setActiveIndex(i: number) {
@@ -139,9 +142,10 @@ async function run() {
       ctl.signal,
     );
     if (controller !== ctl) return;
-    // A refresh would swap the rows under an open menu, move the highlight off its result and, by
-    // scrolling the list back up, close it. Leave the list be and ask again.
-    if (menuRequest()) {
+    // A refresh swaps the rows: under a finger that ends its long press, and under an open menu it
+    // moves the highlight off the menu's result and, by scrolling the list back up, closes it.
+    // Leave the list be and ask again.
+    if (touching || menuRequest()) {
       retry = setTimeout(() => void run(), RETRY_MS);
       return;
     }
@@ -326,7 +330,9 @@ function ResultRow(props: { r: SearchResult; index: () => number; onMenu: (x: nu
       onPointerDown={(e: PointerEvent) => {
         press.reset();
         lastPointer = e.pointerType || 'mouse';
-        if (lastPointer === 'touch') press.wait(e);
+        if (lastPointer !== 'touch') return;
+        touching = true;
+        press.wait(e);
       }}
       onContextMenu={(e: MouseEvent) => {
         // Android sends this for a long press, before or after the timer. iOS doesn't.
@@ -399,12 +405,21 @@ function Palette() {
     },
   );
 
+  // A scroll takes the finger over with a cancel.
+  const lift = () => (touching = false);
+
   onSettled(() => {
     input?.focus();
     input?.select();
     // On the window, so it runs before the menu's own listener on the document.
     window.addEventListener('pointerdown', notePress, true);
-    return () => window.removeEventListener('pointerdown', notePress, true);
+    window.addEventListener('pointerup', lift, true);
+    window.addEventListener('pointercancel', lift, true);
+    return () => {
+      window.removeEventListener('pointerdown', notePress, true);
+      window.removeEventListener('pointerup', lift, true);
+      window.removeEventListener('pointercancel', lift, true);
+    };
   });
 
   createEffect(

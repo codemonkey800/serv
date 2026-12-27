@@ -832,4 +832,35 @@ describe('the menu on a result', () => {
     await settle();
     expect(within(screen.getByRole('listbox', { name: 'Results' })).getAllByRole('option')).toHaveLength(1);
   });
+
+  it('holds an indexing refresh while a finger is down, so the long press lasts', async () => {
+    const answer = respond;
+    respond = (url) =>
+      url.pathname === '/__serv/api/search' ? { results, truncated: false, indexing: true, filters: [] } : answer(url);
+    await show();
+    const target = row('far.txt');
+    // The retry falls due in the middle of the press.
+    await hold(RETRY_MS - 100);
+    down('far.txt');
+    results = [hit(note)];
+    await hold(100);
+    await settle();
+    expect(row('far.txt')).toBe(target);
+    await hold(400);
+    expect(menu()).toHaveAccessibleName('Actions for far.txt');
+  });
+
+  it.each(['pointerUp', 'pointerCancel'] as const)('refreshes again after a %s', async (end) => {
+    const answer = respond;
+    respond = (url) =>
+      url.pathname === '/__serv/api/search' ? { results, truncated: false, indexing: true, filters: [] } : answer(url);
+    await show();
+    down('far.txt');
+    results = [hit(note)];
+    await hold(100);
+    fireEvent[end](row('far.txt'), { pointerType: 'touch', pointerId: 1 });
+    await hold(RETRY_MS);
+    await settle();
+    expect(within(screen.getByRole('listbox', { name: 'Results' })).getAllByRole('option')).toHaveLength(1);
+  });
 });
