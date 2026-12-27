@@ -743,6 +743,64 @@ describe('the menu on a result', () => {
     expect(palette()).toBeInTheDocument();
   });
 
+  const down = (name: string, pointerType = 'touch') =>
+    fireEvent.pointerDown(row(name), { pointerType, pointerId: 1, clientX: 20, clientY: 20 });
+  const up = (name: string) => fireEvent.pointerUp(row(name), { pointerType: 'touch', pointerId: 1 });
+  const hold = async (ms: number) => {
+    await vi.advanceTimersByTimeAsync(ms);
+    flush();
+  };
+
+  it('a long press opens the menu of the result, and lifting the finger does not open it', async () => {
+    await show();
+    down('far.txt');
+    await hold(499);
+    expect(menu()).toBeNull();
+    await hold(1);
+    expect(menu()).toHaveAccessibleName('Actions for far.txt');
+    expect(row('far.txt')).toHaveAttribute('aria-selected', 'true');
+    up('far.txt');
+    fireEvent.click(row('far.txt'));
+    flush();
+    expect(palette()).toBeInTheDocument();
+    expect(menu()).toBeInTheDocument();
+    expect(mode()).toBe('browse');
+  });
+
+  it("takes Android's menu event for a touch as the long press, once", async () => {
+    await show();
+    down('far.txt');
+    const ev = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 20, clientY: 20 });
+    row('far.txt').dispatchEvent(ev);
+    flush();
+    expect(ev.defaultPrevented).toBe(true);
+    const first = menu();
+    expect(first).toHaveAccessibleName('Actions for far.txt');
+    await hold(500);
+    expect(menu()).toBe(first);
+  });
+
+  it.each([
+    ['a tap', () => up('far.txt')],
+    ['a drift', () => fireEvent.pointerMove(row('far.txt'), { pointerType: 'touch', pointerId: 1, clientX: 20, clientY: 40 })],
+    ['a scroll', () => fireEvent.scroll(screen.getByRole('listbox', { name: 'Results' }))],
+    ['a cancelled touch', () => fireEvent.pointerCancel(row('far.txt'), { pointerType: 'touch', pointerId: 1 })],
+  ])('%s is not a long press', async (_, end) => {
+    await show();
+    down('far.txt');
+    await hold(200);
+    end();
+    await hold(1000);
+    expect(menu()).toBeNull();
+  });
+
+  it('holding the mouse button down on a result is not a long press', async () => {
+    await show();
+    down('far.txt', 'mouse');
+    await hold(1000);
+    expect(menu()).toBeNull();
+  });
+
   it.each([
     ['MacIntel', '⌘↵'],
     ['Linux x86_64', 'Ctrl+↵'],

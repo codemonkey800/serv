@@ -87,14 +87,12 @@ type RowProps = Pick<
 >;
 
 /**
- * Pointer handling shared by rows and tiles. A click selects, `mod`+click toggles, `Shift`+click
- * selects a range and a double click opens. On touch a tap opens, or toggles while anything is
- * picked, and a long press picks. A touch never starts a native drag, which would take the press
- * over. `Alt`+click and the middle button are left to the browser.
- * Call it from the row's component body: a pending long press ends with the row.
+ * The long press of a touch, timed here because iOS Safari sends no `contextmenu` for one.
+ * `fire` runs once per touch, and the click its release sends is dropped. A drift, a scroll, a
+ * second finger or an early release means it was no press. Call it from a component body: a pending
+ * press ends with the component.
  */
-export function pointerHandlers(i: () => number, props: RowProps) {
-  let lastPointer = 'mouse';
+export function createLongPress(fire: (x: number, y: number) => void, available: () => boolean = () => true) {
   /** True once the current touch has been taken as a long press. */
   let pressed = false;
   let stopWaiting: (() => void) | undefined;
@@ -125,17 +123,18 @@ export function pointerHandlers(i: () => number, props: RowProps) {
     stopSwallowing = off;
   };
 
-  const longPress = (x: number, y: number) => {
+  /** Takes the current touch as a long press now: the timer's end, or Android's `contextmenu`. */
+  const take = (x: number, y: number) => {
     cancel();
-    if (pressed || !props.entries()[i()]) return;
+    if (pressed || !available()) return;
     pressed = true;
     swallowClick();
-    props.pressSelect(i());
-    props.menu(i(), { x, y });
+    fire(x, y);
   };
 
+  /** Starts the wait for a touch that went down. */
   const wait = ({ pointerId, clientX: x, clientY: y }: PointerEvent) => {
-    const timer = setTimeout(() => longPress(x, y), LONG_PRESS_MS);
+    const timer = setTimeout(() => take(x, y), LONG_PRESS_MS);
     const move = (e: PointerEvent) => {
       if (e.pointerId === pointerId && Math.hypot(e.clientX - x, e.clientY - y) > LONG_PRESS_SLOP) cancel();
     };
@@ -155,17 +154,42 @@ export function pointerHandlers(i: () => number, props: RowProps) {
     };
   };
 
+  /** Forgets the last touch: call on every pointer down. */
+  const reset = () => {
+    cancel();
+    pressed = false;
+  };
+
   onCleanup(() => {
     cancel();
     stopSwallowing?.();
   });
 
+  return { reset, wait, take };
+}
+
+/**
+ * Pointer handling shared by rows and tiles. A click selects, `mod`+click toggles, `Shift`+click
+ * selects a range and a double click opens. On touch a tap opens, or toggles while anything is
+ * picked, and a long press picks. A touch never starts a native drag, which would take the press
+ * over. `Alt`+click and the middle button are left to the browser.
+ * Call it from the row's component body: a pending long press ends with the row.
+ */
+export function pointerHandlers(i: () => number, props: RowProps) {
+  let lastPointer = 'mouse';
+  const press = createLongPress(
+    (x, y) => {
+      props.pressSelect(i());
+      props.menu(i(), { x, y });
+    },
+    () => !!props.entries()[i()],
+  );
+
   return {
     onPointerDown: (e: PointerEvent) => {
-      cancel();
-      pressed = false;
+      press.reset();
       lastPointer = e.pointerType || 'mouse';
-      if (lastPointer === 'touch' && !onControl(e)) wait(e);
+      if (lastPointer === 'touch' && !onControl(e)) press.wait(e);
     },
     // A held finger starts a native drag of a draggable row, or of the name link in any row. It
     // cancels the pointer, and with it the long press, and can drop the entry somewhere.
@@ -193,7 +217,7 @@ export function pointerHandlers(i: () => number, props: RowProps) {
       if (((e as Partial<PointerEvent>).pointerType || lastPointer) === 'touch') {
         if (isEditable(e.target)) return;
         e.preventDefault();
-        if (!onControl(e)) longPress(e.clientX, e.clientY);
+        if (!onControl(e)) press.take(e.clientX, e.clientY);
         return;
       }
       // `Shift` asks for the browser's own menu, and a text field keeps its own.

@@ -8,6 +8,7 @@ import { registerEntryActions, type EntryAction, type EntryContext } from '../br
 import { browserHandle, type BrowserHandle } from '../browser/hooks';
 import { menuRequest, openMenu } from '../browser/menu';
 import { setFilter } from '../browser/order';
+import { createLongPress } from '../browser/shared';
 import { formatRelativeTime, formatSize } from '../lib/format';
 import { Icon, KindIcon } from '../lib/icons';
 import { isMac, useShortcut } from '../lib/keys';
@@ -301,9 +302,11 @@ function searchActions(ctx: EntryContext): EntryAction[] {
 
 // ---- view ----
 
-function ResultRow(props: { r: SearchResult; index: () => number; onMenu: (e: MouseEvent) => void }) {
+function ResultRow(props: { r: SearchResult; index: () => number; onMenu: (x: number, y: number) => void }) {
   const on = () => active() === props.index();
   const filtered = () => filters().length > 0;
+  let lastPointer = 'mouse';
+  const press = createLongPress((x, y) => props.onMenu(x, y));
   return (
     <div
       class={'pr' + (on() ? ' on' : '') + (filtered() ? ' meta' : '')}
@@ -314,7 +317,23 @@ function ResultRow(props: { r: SearchResult; index: () => number; onMenu: (e: Mo
         // The highlight stays on the result an open menu is for.
         if (!menuRequest() && cur.active !== props.index()) setActiveIndex(props.index());
       }}
-      onContextMenu={(e: MouseEvent) => props.onMenu(e)}
+      onPointerDown={(e: PointerEvent) => {
+        press.reset();
+        lastPointer = e.pointerType || 'mouse';
+        if (lastPointer === 'touch') press.wait(e);
+      }}
+      onContextMenu={(e: MouseEvent) => {
+        // Android sends this for a long press, before or after the timer. iOS doesn't.
+        if (((e as Partial<PointerEvent>).pointerType || lastPointer) === 'touch') {
+          e.preventDefault();
+          press.take(e.clientX, e.clientY);
+          return;
+        }
+        // `Shift` asks for the browser's own menu.
+        if (e.shiftKey) return;
+        e.preventDefault();
+        props.onMenu(e.clientX, e.clientY);
+      }}
       onClick={(e: MouseEvent) => openResult(props.r, e.metaKey || e.ctrlKey)}
     >
       <KindIcon kind={props.r.kind} />
@@ -356,14 +375,10 @@ function Palette() {
   useShortcut('shift+F10', menuFromKeys, opt);
   useShortcut('ContextMenu', menuFromKeys, opt);
 
-  const menuFromPointer = (e: MouseEvent, r: SearchResult, index: number) => {
-    // `Shift` asks for the browser's own menu.
-    if (e.shiftKey) return;
-    // The press moved focus off the field, which is where closing the menu has to return it.
+  const menuFromPointer = (x: number, y: number, r: SearchResult, index: number) => {
+    // A press may have moved focus off the field, which is where closing the menu has to return it.
     input?.focus();
-    if (!openResultMenu(r, { x: e.clientX, y: e.clientY })) return;
-    e.preventDefault();
-    setActiveIndex(index);
+    if (openResultMenu(r, { x, y })) setActiveIndex(index);
   };
 
   // A press outside the menu closes it on the way down, so by the time the scrim hears of the press
@@ -440,7 +455,7 @@ function Palette() {
         </div>
         <div class="pal-res" id="pal-res" role="listbox" aria-label="Results" ref={(el: HTMLDivElement) => (list = el)}>
           <For each={results()}>
-            {(r, i) => <ResultRow r={r} index={i} onMenu={(e) => menuFromPointer(e, r, i())} />}
+            {(r, i) => <ResultRow r={r} index={i} onMenu={(x, y) => menuFromPointer(x, y, r, i())} />}
           </For>
           <Show when={error()}>
             <div class="pal-none" role="alert">
