@@ -169,11 +169,12 @@ function readImage(url, { imagesDir, media }) {
   }
   media.add(file);
 
-  // A lighter copy, `<stem>-1280.webp`, goes in the srcset when it exists.
+  // A lighter copy, `<stem>-1280.webp`, goes in the srcset when it exists. A clip has none: a
+  // file of that name is the copy of a still with the same stem, and would be shown instead.
+  const animated = isAnimatedWebp(buffer);
   const stem = file.slice(0, file.length - path.posix.extname(file).length);
   const lighter = `${stem}-1280.webp`;
-  const small = existsSync(path.join(imagesDir, lighter)) ? lighter : null;
-  const animated = isAnimatedWebp(buffer);
+  const small = !animated && existsSync(path.join(imagesDir, lighter)) ? lighter : null;
   if (!small && !animated && buffer.length > HEAVY_BYTES) {
     throw new Error(
       `image "${url}" is over 250 kB and has no lighter copy. Make one: ` +

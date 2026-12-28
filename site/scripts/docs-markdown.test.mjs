@@ -365,6 +365,26 @@ test('offers an animated clip only when motion is allowed', async (t) => {
   assert.deepEqual(media, ['clip.jpg', 'clip.webp', 'still.webp']);
 });
 
+test("gives a clip no still's 1280px copy when the two share a stem", async (t) => {
+  const images = await imagesDir(t, {
+    'edit.webp': webp('VP8X', 1280, 720, { animated: true, bytes: 300_000 }),
+    'edit.png': png(3000, 1500, 300_000),
+    'edit-1280.webp': webp('VP8 ', 1280, 640),
+  });
+  const { html } = await render(
+    '<picture>\n  <source srcset="images/edit.webp">\n' +
+      '  <img src="images/edit.png" alt="Demo">\n</picture>',
+    { imagesDir: images },
+  );
+  assert.ok(
+    html.includes(
+      '<source srcset="../../media/edit.webp" media="(prefers-reduced-motion: no-preference)">',
+    ),
+    html,
+  );
+  assert.match(html, /<img [^>]*srcset="\.\.\/\.\.\/media\/edit-1280\.webp 1280w, /);
+});
+
 test('refuses any image that is not a file in docs/images', async (t) => {
   const images = await imagesDir(t, { 'a.txt': 'text' });
   const cases = [
