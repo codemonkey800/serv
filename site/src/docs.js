@@ -207,6 +207,8 @@
       current = next;
       for (const list of lists) {
         list.querySelector('[aria-current]')?.removeAttribute('aria-current');
+        // Above the first section nothing is marked, and the list starts over.
+        if (!next) list.closest('.rail, .menu').scrollTop = 0;
         const link = next && list.querySelector('a[href="#' + CSS.escape(next.id) + '"]');
         if (!link) continue;
         link.setAttribute('aria-current', 'true');

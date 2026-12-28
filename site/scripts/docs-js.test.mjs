@@ -63,6 +63,11 @@ function load({ toggles = [], headings = [], lists = [], stored = {} } = {}) {
   });
   bar.ownerDocument = document;
   const window = listening();
+  const frames = [];
+  window.scroll = () => {
+    window.fire('scroll');
+    for (const frame of frames.splice(0)) frame();
+  };
   vm.runInNewContext(source('docs.js'), {
     document,
     matchMedia: () => listening({ matches: false }),
@@ -73,7 +78,7 @@ function load({ toggles = [], headings = [], lists = [], stored = {} } = {}) {
       },
     },
     addEventListener: window.addEventListener,
-    requestAnimationFrame: (callback) => callback(),
+    requestAnimationFrame: (callback) => frames.push(callback),
     getComputedStyle: () => ({ scrollMarginTop: '24px' }),
     CSS: { escape: (text) => text },
     scrollY: 0,
@@ -147,9 +152,10 @@ test('loading on a page with no contents list does not throw', () => {
 });
 
 test('the section being read is marked in both contents lists', () => {
+  let first = 10;
   let top = 500;
   const headings = [
-    { id: 'first', getBoundingClientRect: () => ({ top: 10 }) },
+    { id: 'first', getBoundingClientRect: () => ({ top: first }) },
     { id: 'second', getBoundingClientRect: () => ({ top }) },
   ];
   const list = () => {
@@ -163,7 +169,10 @@ test('the section being read is marked in both contents lists', () => {
         closest: () => ({ clientHeight: 0 }),
       };
     });
+    const box = { scrollTop: 0 };
     return {
+      box,
+      closest: () => box,
       marked: () => links.filter(({ attributes }) => attributes.size).map(({ id }) => id),
       querySelector: (selector) =>
         selector === '[aria-current]'
@@ -176,8 +185,18 @@ test('the section being read is marked in both contents lists', () => {
   for (const each of lists) assert.deepEqual(each.marked(), ['first']);
 
   top = 30;
-  window.fire('scroll');
+  window.scroll();
   for (const each of lists) assert.deepEqual(each.marked(), ['second']);
+
+  // One step back to the top, past every heading: nothing is read, and each list starts over.
+  for (const each of lists) each.box.scrollTop = 200;
+  first = 100;
+  top = 500;
+  window.scroll();
+  for (const each of lists) {
+    assert.deepEqual(each.marked(), []);
+    assert.equal(each.box.scrollTop, 0);
+  }
 });
 
 test('the section being read is the last one to reach the line', () => {
