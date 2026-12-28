@@ -1,0 +1,4 @@
+/* The shared playlist buttons. They take `.ibtn` from base.css, pressed state included. */
+/* The video bar is dark in both themes, so a pressed button is inverted against it. The `:hover`
+   selector keeps the bar's hover ground from undoing that, whichever file loads first. */
+.vbar .ibtn[aria-pressed=true],.vbar .ibtn[aria-pressed=true]:hover{background:var(--c-on-overlay);color:var(--c-video-bg)}
