@@ -466,6 +466,21 @@ describe('files that cannot play', () => {
     expect(t.pl.canSkip()).toBe(true);
   });
 
+  it('can be drawn again under shuffle once another file has played', () => {
+    setShuffle(true);
+    setRepeat('all');
+    let draw = 0;
+    const t = mount([a, b, c], { rng: () => draw });
+    t.end();
+    t.act(t.pl.skip);
+    expect(here()).toBe(url(c));
+    t.act(() => t.el.dispatchEvent(new Event('playing')));
+    // The new pass draws from `a` and `b`, the one passed over included.
+    draw = 0.999;
+    t.end();
+    expect(here()).toBe(url(b));
+  });
+
   it('are kept out of the shuffle history', () => {
     setShuffle(true);
     const t = mount([a, b, c, d], { rng: () => 0.999 });

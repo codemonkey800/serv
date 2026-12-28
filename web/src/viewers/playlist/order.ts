@@ -39,6 +39,8 @@ export interface Shuffle {
   cursor: number;
   /** Played or passed over in the current pass, the current file included. */
   played: string[];
+  /** Passed over since something last played. A new pass doesn't try them again until then. */
+  skipped?: string[];
 }
 
 export const HISTORY_MAX = 200;
@@ -48,31 +50,38 @@ const mark = (played: string[], path: string) => (played.includes(path) ? played
 /** `s` with `path` as the new current file: the redo tail is dropped and `path` appended. */
 function append(s: Shuffle, path: string, played: string[]): Shuffle {
   const history = [...s.history.slice(0, s.cursor + 1), path].slice(-HISTORY_MAX);
-  return { history, cursor: history.length - 1, played: mark(played, path) };
+  return { ...s, history, cursor: history.length - 1, played: mark(played, path) };
 }
 
 export function startShuffle(current: string): Shuffle {
   return { history: [current], cursor: 0, played: [current] };
 }
 
+/** Something played, so the files passed over may be drawn again. */
+export function heard(s: Shuffle): Shuffle {
+  return s.skipped ? { ...s, skipped: undefined } : s;
+}
+
 /** A file the user went to themselves: drops the redo tail, appends, marks played. */
 export function visit(s: Shuffle, path: string): Shuffle {
-  if (s.history[s.cursor] === path) return { ...s, played: mark(s.played, path) };
-  return append(s, path, s.played);
+  const from = heard(s);
+  if (from.history[from.cursor] === path) return { ...from, played: mark(from.played, path) };
+  return append(from, path, from.played);
 }
 
 /** A file passed over because it can't play: marked played, kept out of `history`. */
 export function passOver(s: Shuffle, path: string): Shuffle {
   const played = mark(s.played, path);
+  const skipped = mark(s.skipped ?? [], path);
   // Drawing the file put it in the history; take it out again.
-  if (s.history[s.cursor] !== path) return { ...s, played };
-  return { history: s.history.filter((_, i) => i !== s.cursor), cursor: s.cursor - 1, played };
+  if (s.history[s.cursor] !== path) return { ...s, played, skipped };
+  return { history: s.history.filter((_, i) => i !== s.cursor), cursor: s.cursor - 1, played, skipped };
 }
 
 /**
  * The next file under shuffle. Walks the redo tail first; otherwise draws from the tracks not in
  * `played`. With none left: null unless `wrap`, which starts a new pass that doesn't begin with
- * `current` (when there is more than one track).
+ * `current` or with the file that played last (when there is another track).
  */
 export function shuffleNext(
   s: Shuffle,
@@ -93,11 +102,24 @@ export function shuffleNext(
     return { to, state: append(s, to.path, played) };
   };
   const others = tracks.filter((e) => e.path !== current);
+  /** `from` without the files `drop` names, unless that leaves nothing. */
+  const without = (from: Entry[], drop: (path: string) => boolean) => {
+    const rest = from.filter((e) => !drop(e.path));
+    return rest.length ? rest : from;
+  };
+  // A new pass has nothing in `played` to hold back the files just passed over, or the file that
+  // played last, which isn't `current` once `current` has been passed over. The first go before
+  // the second: the last file is the one to repeat when nothing else can play.
+  const choose = (from: Entry[]) =>
+    without(
+      without(from, (path) => !!s.skipped?.includes(path)),
+      (path) => path === s.history[s.cursor],
+    );
   const done = new Set(s.played);
   const unplayed = others.filter((e) => !done.has(e.path));
-  if (unplayed.length) return draw(unplayed, s.played);
+  if (unplayed.length) return draw(choose(unplayed), s.played);
   if (!wrap) return { to: null, state: s };
-  if (others.length) return draw(others, []);
+  if (others.length) return draw(choose(others), []);
   return { to: tracks[0] ?? null, state: s };
 }
 

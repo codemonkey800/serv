@@ -4,6 +4,7 @@ import type { Entry } from '../../api/types';
 import { synthEntry } from '../../viewer/kind';
 import {
   afterEnd,
+  heard,
   HISTORY_MAX,
   mediaTracks,
   nextTrack,
@@ -295,14 +296,72 @@ describe('shuffle', () => {
     expect(drawn.to?.name).toBe('b.mp3');
 
     let s = passOver(drawn.state, p('b.mp3'));
-    expect(s).toEqual({ history: [a], cursor: 0, played: [a, p('b.mp3')] });
+    expect(s).toEqual({ history: [a], cursor: 0, played: [a, p('b.mp3')], skipped: [p('b.mp3')] });
     const next = shuffleNext(s, tracks, p('b.mp3'), false, () => 0);
     expect(next.to?.name).toBe('c.mp3');
     s = next.state;
     expect(shufflePrev(s, tracks).to?.name).toBe('a.mp3');
 
     // A file that isn't in the history is only marked.
-    expect(passOver(startShuffle(a), p('b.mp3'))).toEqual({ history: [a], cursor: 0, played: [a, p('b.mp3')] });
+    const marked = passOver(startShuffle(a), p('b.mp3'));
+    expect(marked).toEqual({ history: [a], cursor: 0, played: [a, p('b.mp3')], skipped: [p('b.mp3')] });
+  });
+
+  it('does not play a file twice in a row when a new pass draws a file that is passed over', () => {
+    const tracks = list(3);
+    const broken = tracks[1].path;
+    for (let seed = 0; seed < 200; seed++) {
+      const rng = seeded(seed);
+      let current = tracks[0].path;
+      let s = startShuffle(current);
+      const heard = [current];
+      while (heard.length < 12) {
+        const o = afterEnd({ tracks, current, repeat: 'all', advance: true, shuffle: s, rng });
+        if (o.do !== 'go') throw new Error(`seed ${seed}: ${o.do}`);
+        s = o.shuffle!;
+        current = o.to.path;
+        if (current === broken) s = passOver(s, current);
+        else heard.push(current);
+      }
+      expect(heard.filter((path, i) => path === heard[i - 1]), `seed ${seed}`).toEqual([]);
+    }
+  });
+
+  it('plays the last file again when every other file of the new pass is passed over', () => {
+    const tracks = list(2);
+    const [good, broken] = tracks.map((t) => t.path);
+    // A new pass that has passed over the broken file: only the file that just played is left.
+    const s = passOver({ history: [good], cursor: 0, played: [] }, broken);
+    expect(shuffleNext(s, tracks, broken, true, seeded(1)).to?.path).toBe(good);
+  });
+
+  it('tries each unplayable file once before coming back to the only one that plays', () => {
+    const tracks = list(5);
+    const good = tracks[0].path;
+    for (let seed = 0; seed < 200; seed++) {
+      const rng = seeded(seed);
+      let current = good;
+      let s = startShuffle(good);
+      const passed: string[] = [];
+      do {
+        const o = afterEnd({ tracks, current, repeat: 'all', advance: true, shuffle: s, rng });
+        if (o.do !== 'go') throw new Error(`seed ${seed}: ${o.do}`);
+        s = o.shuffle!;
+        current = o.to.path;
+        if (current !== good) {
+          passed.push(current);
+          s = passOver(s, current);
+        }
+      } while (current !== good && passed.length < 20);
+      expect([...passed].sort(), `seed ${seed}`).toEqual(tracks.slice(1).map((t) => t.path));
+    }
+  });
+
+  it('draws passed-over files again once something has played or the user has moved', () => {
+    const [a, b] = list(2).map((t) => t.path);
+    const s = passOver(startShuffle(a), b);
+    expect(heard(s).skipped).toBeUndefined();
+    expect(visit(s, b).skipped).toBeUndefined();
   });
 
   it('never returns a removed file, from the candidates or the history', () => {

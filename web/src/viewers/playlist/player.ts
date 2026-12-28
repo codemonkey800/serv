@@ -11,6 +11,7 @@ import type { ViewerProps } from '../types';
 import { REPEAT_LABEL } from './controls';
 import {
   afterEnd,
+  heard,
   mediaTracks,
   nextTrack,
   passOver,
@@ -263,6 +264,7 @@ export function createPlaylist(o: PlaylistOptions): Playlist {
     const s = ensure();
     s.skips = 0;
     s.auto = null;
+    if (s.shuffle) s.shuffle = heard(s.shuffle);
   };
 
   /** Where passing over `file` leads. Repeat one counts as off: it can't be reached by itself. */
