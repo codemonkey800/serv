@@ -9,11 +9,11 @@ importers:
   .:
     devDependencies:
       markdown-it:
-        specifier: 15.1.1
-        version: 15.1.1
+        specifier: 15.2.1
+        version: 15.2.1
       markdown-it-anchor:
         specifier: 10.1.0
-        version: 10.1.0(markdown-it@15.1.1)
+        version: 10.1.0(markdown-it@15.2.1)
       mermaid:
         specifier: 13.0.0
         version: 13.0.0
@@ -291,8 +291,8 @@ packages:
       '@types/markdown-it':
         optional: true
 
-  markdown-it@15.1.1:
-    resolution: {integrity: sha512-WFl3qzM6UE+l16RsKrMG36JkOZKNiKWqnhDvw5ImDyMyqsxYET5IZa8sl1q2I3kal99j+9MKi8xmvIaQ4DG2xg==}
+  markdown-it@15.2.1:
+    resolution: {integrity: sha512-PCYTS+RkUhupN3irJZ6xM2abuE0cBdG+Ppyxf+UTOd6t5m4zCS+iBcy2tkOSPmSxcpYRR7VvdIKP1HIf23GbrQ==}
     hasBin: true
 
   mdurl@2.1.0:
@@ -500,11 +500,11 @@ snapshots:
     dependencies:
       uc.micro: 3.0.0
 
-  markdown-it-anchor@10.1.0(markdown-it@15.1.1):
+  markdown-it-anchor@10.1.0(markdown-it@15.2.1):
     dependencies:
-      markdown-it: 15.1.1
+      markdown-it: 15.2.1
 
-  markdown-it@15.1.1:
+  markdown-it@15.2.1:
     dependencies:
       argparse: 3.0.5
       entities: 8.1.0
