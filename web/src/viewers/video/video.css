@@ -17,7 +17,6 @@
 @container (max-width:700px){
   /* Eight buttons have to fit a 320px screen in one row. */
   .vbar{gap:0;padding-inline:4px}
-  .vpl{gap:0}
   .vbar .ibtn{width:32px}
   .vbar .lblbtn{width:auto}
   .vtoast{top:8px;bottom:auto;left:8px;right:8px}
