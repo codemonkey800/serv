@@ -86,6 +86,19 @@ test('builds the docs home and a page for each guide, in manifest order', async 
   assert.deepEqual(media, ['social-preview.png']);
 });
 
+test('preloads the fonts, so that the text does not move when they arrive', async (t) => {
+  const { home, one } = await pages(t);
+  const styles = await fs.readFile(path.join(import.meta.dirname, '../src/styles.css'), 'utf8');
+  const fonts = [...styles.matchAll(/url\("(fonts\/[^"]+)"\)/g)].map(([, font]) => font);
+  assert.equal(fonts.length, 2);
+  for (const font of fonts) {
+    const link = (root) =>
+      `<link rel="preload" href="${root}${font}" as="font" type="font/woff2" crossorigin>`;
+    assert.ok(home.includes(link('../')), font);
+    assert.ok(one.includes(link('../../')), font);
+  }
+});
+
 test('keeps every URL relative to the depth of its page', async (t) => {
   const { home, one } = await pages(t);
   for (const asset of ['styles.css', 'docs.css', 'favicon.svg']) {

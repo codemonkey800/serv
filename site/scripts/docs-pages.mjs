@@ -159,6 +159,13 @@ function shell({ parts, root, path: file, type, title, description, header, body
   const image = `${SITE_URL}media/${SOCIAL_IMAGE}`;
   const heading = escape(title);
   const summary = escape(description);
+  // A guide is mostly text, so a font that arrives after the first paint moves all of it.
+  const fonts = ['geist', 'geist-mono']
+    .map(
+      (font) =>
+        `<link rel="preload" href="${root}fonts/${font}-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>`,
+    )
+    .join('\n  ');
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -181,6 +188,7 @@ function shell({ parts, root, path: file, type, title, description, header, body
   <meta name="twitter:image" content="${image}">
   <link rel="icon" href="${root}favicon.svg" type="image/svg+xml">
   ${parts.themeScript}
+  ${fonts}
   <link rel="stylesheet" href="${root}styles.css">
   <link rel="stylesheet" href="${root}docs.css">
   <script src="${root}docs.js" defer></script>
