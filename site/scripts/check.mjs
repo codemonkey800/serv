@@ -1,7 +1,9 @@
 // Validates a built site and prints one line per problem. Each rule is one function.
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import siteManifest from '../docs-manifest.mjs';
 import { SITE_PATH, SITE_URL, jsStrings, readSite, safeDecode } from './build.mjs';
+import { manifestProblems } from './docs-pages.mjs';
 
 const CLIPS = ['media/demo.webp', 'media/edit.webp', 'media/resume.webp', 'media/phone.webp'];
 const LOADING_RELS = new Set([
@@ -434,6 +436,17 @@ async function sitemap(site) {
   return problems;
 }
 
+// Rule 15: every docs/*.md in the repository is a guide in the manifest or left out of it, never
+// both, every file the manifest names exists, and every guide has its page.
+async function guidesManifest({ files, repoRoot, manifest }) {
+  const problems = await manifestProblems({ docsDir: path.join(repoRoot, 'docs'), manifest });
+  for (const { file } of manifest.groups.flatMap((group) => group.guides)) {
+    const page = `docs/${file.replace(/\.md$/, '')}/index.html`;
+    if (!files.has(page)) problems.push(`docs/${file}: the build has no ${page}`);
+  }
+  return problems;
+}
+
 const RULES = [
   documentBasics,
   localReferences,
@@ -449,14 +462,15 @@ const RULES = [
   pageAnchors,
   pageMetadata,
   sitemap,
+  guidesManifest,
 ];
 
-export async function check({ distDir, repoRoot }) {
+export async function check({ distDir, repoRoot, manifest = siteManifest }) {
   const { files, sources } = await readSite(distDir).catch((error) => {
     if (error.code !== 'ENOENT') throw error;
     return { files: [], sources: [] };
   });
-  const site = { files: new Set(files), sources, distDir, repoRoot };
+  const site = { files: new Set(files), sources, distDir, repoRoot, manifest };
   const problems = [];
   for (const rule of RULES) problems.push(...(await rule(site)));
   return [...new Set(problems)];

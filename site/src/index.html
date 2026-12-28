@@ -158,12 +158,12 @@
     <section class="band split" id="features">
       <div class="txt">
         <h2>Browse</h2>
-        <p>List and grid views with thumbnails, sorting, the folder’s README underneath, and folder downloads as zip, tar or tar.gz. <a href="https://github.com/codemonkey800/serv/blob/main/docs/file-browser.md#selecting">Select several entries</a> to download them as one archive, or, in write mode, to move or delete them together. curl, lynx and <code>wget -r</code> get plain listings.</p>
+        <p>List and grid views with thumbnails, sorting, the folder’s README underneath, and folder downloads as zip, tar or tar.gz. <a href="docs/file-browser/#selecting">Select several entries</a> to download them as one archive, or, in write mode, to move or delete them together. curl, lynx and <code>wget -r</code> get plain listings.</p>
         <div class="cmd">
           <code data-copy="serv --title &#x27;Family photos&#x27; --sort date ~/Pictures">serv --title 'Family photos' --sort date ~/<wbr>Pictures</code>
           <button type="button" class="copy ghost" hidden><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button>
         </div>
-        <p class="morelink"><a href="https://github.com/codemonkey800/serv/blob/main/docs/file-browser.md">More on the file browser</a></p>
+        <p class="morelink"><a href="docs/file-browser/">More on the file browser</a></p>
       </div>
       <img class="shot i-list" src="media/browser-list-dark.png" alt="serv&#x27;s file browser in list view with the dark theme, with the folder&#x27;s README below the listing" width="2560" height="1240" loading="lazy">
     </section>
@@ -220,14 +220,14 @@
           <img class="shot i-v-audio" src="media/viewer-audio.png" alt="Audio player with a playlist of the folder" width="2560" height="1520" loading="lazy">
         </figure>
       </div>
-      <p class="after">Fonts, zip archives and HTML have viewers too. <a href="https://github.com/codemonkey800/serv/blob/main/docs/viewers.md">All formats</a></p>
+      <p class="after">Fonts, zip archives and HTML have viewers too. <a href="docs/viewers/">All formats</a></p>
     </section>
     <section class="band split flip">
       <img class="shot i-search" src="media/search.png" srcset="media/search-1280.webp 1280w, media/search.png 2816w" sizes="(min-width: 761px) 56vw, 100vw" alt="Search palette filtering &quot;mand&quot; by size and date, with a chip for each filter and the size and age of each result" width="2816" height="1456" loading="lazy">
       <div class="txt">
         <h2>Search</h2>
-        <p>Press <kbd>/</kbd> to fuzzy-search the folder you’re in, or everything under the root. Add filters such as <code>size:&gt;100mb</code> or <code>newer:7d</code> to <a href="https://github.com/codemonkey800/serv/blob/main/docs/file-browser.md#search">narrow by size and date</a>.</p>
-        <p class="morelink"><a href="https://github.com/codemonkey800/serv/blob/main/docs/keyboard-shortcuts.md#search">Search keys</a></p>
+        <p>Press <kbd>/</kbd> to fuzzy-search the folder you’re in, or everything under the root. Add filters such as <code>size:&gt;100mb</code> or <code>newer:7d</code> to <a href="docs/file-browser/#search">narrow by size and date</a>.</p>
+        <p class="morelink"><a href="docs/keyboard-shortcuts/#search">Search keys</a></p>
       </div>
     </section>
     <section class="band side manage">
@@ -238,7 +238,7 @@
           <code data-copy="serv --auth me:pw --write ~/notes">serv --auth me:pw --write ~/<wbr>notes</code>
           <button type="button" class="copy ghost" hidden><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button>
         </div>
-        <p class="morelink"><a href="https://github.com/codemonkey800/serv/blob/main/docs/write-mode.md">More on write mode</a></p>
+        <p class="morelink"><a href="docs/write-mode/">More on write mode</a></p>
         <picture class="shot clip" id="edit-clip">
           <source type="image/webp" media="not all" srcset="media/edit.webp">
           <img src="media/edit.png" alt="Edit in place: server.rs is open in the code viewer, and a click on Edit turns it into an editor that keeps the syntax highlighting and line numbers. The view zooms in on the /healthz route, where a double-click selects &quot;ok&quot;, &quot;healthy&quot; is typed over it and &quot;unsaved changes&quot; appears. ⌘S saves: the note clears, Save greys out and a Saved toast appears. The file then changes on disk, and the next edit and ⌘S show a red bar, &quot;This file changed elsewhere since you opened it&quot;, with Reload, Overwrite and Keep editing. A click on Overwrite saves anyway." width="1920" height="1080" loading="lazy">
@@ -255,7 +255,7 @@
         <button type="button" class="clip-control" aria-controls="resume-clip" data-clip-name="resumable uploads" hidden>Play clip</button>
         <h2>Resumable uploads</h2>
         <p>A big upload carries on from where it stopped after a dropped connection, and after a page reload when you pick the same file again. Scripts can do the same with <code>PATCH</code>.</p>
-        <p class="morelink"><a href="https://github.com/codemonkey800/serv/blob/main/docs/write-mode.md#resumable-uploads">How it works</a></p>
+        <p class="morelink"><a href="docs/write-mode/#resumable-uploads">How it works</a></p>
       </section>
       <section>
         <picture class="shot clip" id="phone-clip">
@@ -269,29 +269,29 @@
           <code data-copy="serv --write --auth you:pw ~/Pictures">serv --write --auth you:pw ~/<wbr>Pictures</code>
           <button type="button" class="copy ghost" hidden><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button>
         </div>
-        <p class="morelink"><a href="https://github.com/codemonkey800/serv/blob/main/docs/write-mode.md#uploads-from-a-phone">Phone uploads</a></p>
+        <p class="morelink"><a href="docs/phone-uploads/">Phone uploads</a></p>
       </section>
     </div>
     <section class="band">
       <h2>Also included</h2>
       <ul class="also">
-        <li>Mount the folder over <a href="https://github.com/codemonkey800/serv/blob/main/docs/webdav.md">WebDAV</a> in Finder, Windows, rclone or davfs2, read-write with locks.</li>
-        <li>Give each person a folder, or let anyone look while only signed-in users change things, with <a href="https://github.com/codemonkey800/serv/blob/main/docs/auth.md#permissions">per-folder permissions</a>.</li>
-        <li>Already sign people in at a reverse proxy? <code>--auth-header</code> <a href="https://github.com/codemonkey800/serv/blob/main/docs/auth.md#sign-in-through-a-reverse-proxy">takes their name from it</a>, so the permissions need no second password.</li>
-        <li>Keep deleted files for a while with <a href="https://github.com/codemonkey800/serv/blob/main/docs/write-mode.md#trash"><code>--trash</code></a>, 30 days by default (not on Windows).</li>
-        <li>Share a link nobody can guess with a <a href="https://github.com/codemonkey800/serv/blob/main/docs/configuration.md#random-route">random route</a>.</li>
-        <li><a href="https://github.com/codemonkey800/serv/blob/main/docs/configuration.md#serve-one-file">Share one file</a> with <code>serv report.pdf</code>, and nothing else in its folder.</li>
-        <li>Reload open pages when files change with <a href="https://github.com/codemonkey800/serv/blob/main/docs/configuration.md#live-reload">live reload</a>.</li>
-        <li>Serve a single-page app with <code>--spa</code>, and send unknown paths to another server with <code>-P</code> (<a href="https://github.com/codemonkey800/serv/blob/main/docs/configuration.md#urls">fallback order</a>).</li>
-        <li>Keep names like <code>*.key</code> or <code>node_modules</code> out of sight with <a href="https://github.com/codemonkey800/serv/blob/main/docs/file-browser.md#hiding-names"><code>--hide</code></a>.</li>
-        <li>Serve HTTPS with <code>--tls</code>, or run under a subpath or on a Unix socket <a href="https://github.com/codemonkey800/serv/blob/main/docs/reverse-proxy.md">behind a reverse proxy</a>.</li>
-        <li>Add <a href="https://github.com/codemonkey800/serv/blob/main/docs/configuration.md#custom-headers">custom headers</a> to every response.</li>
+        <li>Mount the folder over <a href="docs/webdav/">WebDAV</a> in Finder, Windows, rclone or davfs2, read-write with locks.</li>
+        <li>Give each person a folder, or let anyone look while only signed-in users change things, with <a href="docs/auth/#permissions">per-folder permissions</a>.</li>
+        <li>Already sign people in at a reverse proxy? <code>--auth-header</code> <a href="docs/auth/#sign-in-through-a-reverse-proxy">takes their name from it</a>, so the permissions need no second password.</li>
+        <li>Keep deleted files for a while with <a href="docs/write-mode/#trash"><code>--trash</code></a>, 30 days by default (not on Windows).</li>
+        <li>Share a link nobody can guess with a <a href="docs/configuration/#random-route">random route</a>.</li>
+        <li><a href="docs/configuration/#serve-one-file">Share one file</a> with <code>serv report.pdf</code>, and nothing else in its folder.</li>
+        <li>Reload open pages when files change with <a href="docs/configuration/#live-reload">live reload</a>.</li>
+        <li>Serve a single-page app with <code>--spa</code>, and send unknown paths to another server with <code>-P</code> (<a href="docs/configuration/#urls">fallback order</a>).</li>
+        <li>Keep names like <code>*.key</code> or <code>node_modules</code> out of sight with <a href="docs/file-browser/#hiding-names"><code>--hide</code></a>.</li>
+        <li>Serve HTTPS with <code>--tls</code>, or run under a subpath or on a Unix socket <a href="docs/reverse-proxy/">behind a reverse proxy</a>.</li>
+        <li>Add <a href="docs/configuration/#custom-headers">custom headers</a> to every response.</li>
         <li>Range requests, ETags, gzip and brotli compression, CORS, and IPv4 and IPv6 out of the box.</li>
-        <li>Run the official <a href="https://github.com/codemonkey800/serv/blob/main/docs/docker.md">Docker image</a> or the hardened <a href="https://github.com/codemonkey800/serv/blob/main/docs/systemd.md">systemd unit</a> from the Linux packages, and probe the <a href="https://github.com/codemonkey800/serv/blob/main/docs/configuration.md#health-check">health check</a>.</li>
-        <li>Keep settings in a <a href="https://github.com/codemonkey800/serv/blob/main/docs/configuration.md#config-file">config file</a> or <code>SERV_*</code> environment variables.</li>
-        <li>Write <a href="https://github.com/codemonkey800/serv/blob/main/docs/logging.md">request logs</a> as JSON or your own format, to a file.</li>
-        <li>Script it with the <a href="https://github.com/codemonkey800/serv/blob/main/docs/api.md">JSON API</a>.</li>
-        <li>Install <a href="https://github.com/codemonkey800/serv/blob/main/docs/configuration.md#shell-completions-and-man-page">shell completions and a man page</a>.</li>
+        <li>Run the official <a href="docs/docker/">Docker image</a> or the hardened <a href="docs/systemd/">systemd unit</a> from the Linux packages, and probe the <a href="docs/configuration/#health-check">health check</a>.</li>
+        <li>Keep settings in a <a href="docs/configuration/#config-file">config file</a> or <code>SERV_*</code> environment variables.</li>
+        <li>Write <a href="docs/logging/">request logs</a> as JSON or your own format, to a file.</li>
+        <li>Script it with the <a href="docs/api/">JSON API</a>.</li>
+        <li>Install <a href="docs/configuration/#shell-completions-and-man-page">shell completions and a man page</a>.</li>
       </ul>
     </section>
     <section class="band compare" id="compare">
@@ -431,7 +431,7 @@
         </tbody>
       </table>
       <div class="cmpfoot">
-        <p>The <a href="https://github.com/codemonkey800/serv/blob/main/docs/comparison.md">full comparison</a> has 25 rows.</p>
+        <p>The <a href="docs/comparison/">full comparison</a> has 25 rows.</p>
         <p>Need only a quick listing with nothing to install? <code>python -m http.server</code> is already on most machines.</p>
         <p class="checked">Comparison checked against miniserve 0.35.0, dufs 0.47.0 and Python 3.15, in December 2026.</p>
       </div>
@@ -491,7 +491,7 @@
               <code data-copy="docker run --rm -p 8080:8080 -v &quot;$PWD:/data:ro&quot; ghcr.io/codemonkey800/serv">docker run --rm -p 8080:8080 -v "$PWD:/<wbr>data:ro" ghcr.io/<wbr>codemonkey800/<wbr>serv</code>
               <button type="button" class="copy ghost" hidden><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button>
             </div>
-            <p>Serves the current folder, read-only, on <code>http://localhost:8080</code>. Tags, Compose, reverse proxy and Kubernetes setups are in <a href="https://github.com/codemonkey800/serv/blob/main/docs/docker.md"><code>docs/docker.md</code></a>.</p>
+            <p>Serves the current folder, read-only, on <code>http://localhost:8080</code>. Tags, Compose, reverse proxy and Kubernetes setups are in <a href="docs/docker/">Running serv in Docker</a>.</p>
           </div>
         </div>
       </div>
@@ -579,8 +579,8 @@ cargo install --path .</code>
         </div>
         <div class="pkgnotes">
           <p>The Linux packages and archives are static builds for x86_64 and aarch64.</p>
-          <p>The <code>.deb</code>, <code>.rpm</code> and AUR packages also install a <code>serv@.service</code> systemd unit. See <a href="https://github.com/codemonkey800/serv/blob/main/docs/systemd.md"><code>docs/systemd.md</code></a>.</p>
-          <p>Homebrew and the Linux packages (<code>.deb</code>, <code>.rpm</code> and AUR) also install shell completions and the man page. For other installs, see <a href="https://github.com/codemonkey800/serv/blob/main/docs/configuration.md#shell-completions-and-man-page">Shell completions and man page</a>.</p>
+          <p>The <code>.deb</code>, <code>.rpm</code> and AUR packages also install a <code>serv@.service</code> systemd unit. See <a href="docs/systemd/">Running serv with systemd</a>.</p>
+          <p>Homebrew and the Linux packages (<code>.deb</code>, <code>.rpm</code> and AUR) also install shell completions and the man page. For other installs, see <a href="docs/configuration/#shell-completions-and-man-page">Shell completions and man page</a>.</p>
         </div>
       </details>
       <p class="ff"><code>ffmpeg</code> is optional. When it’s on your <code>PATH</code>, serv adds video thumbnails, audio cover art thumbnails and video metadata.</p>
@@ -597,7 +597,7 @@ cargo install --path .</code>
         </ul>
         <div>
           <img class="shot i-terminal" src="media/terminal.png" alt="serv's startup banner with local and network URLs and a QR code" width="1456" height="1296" loading="lazy">
-          <p>The banner prints a URL for every address serv listens on, and a QR code for your phone. More examples, every flag, the environment variables and the config file are in <a href="https://github.com/codemonkey800/serv/blob/main/docs/configuration.md">Configuration</a>.</p>
+          <p>The banner prints a URL for every address serv listens on, and a QR code for your phone. More examples, every flag, the environment variables and the config file are in <a href="docs/configuration/">Configuration</a>.</p>
         </div>
       </div>
     </section>
@@ -607,30 +607,32 @@ cargo install --path .</code>
         <p>serv is built for your own machine and your local network. Keep these in mind before you share it more widely.</p>
       </div>
       <ul class="hair">
-        <li>It listens on every interface by default, over IPv4 and IPv6, so anyone on your network can browse the folder. <code>-a 127.0.0.1</code> keeps it local. <a href="https://github.com/codemonkey800/serv/blob/main/docs/configuration.md#ports-and-addresses">Ports and addresses</a></li>
-        <li>It isn’t hardened for the public internet. To expose it, put it <a href="https://github.com/codemonkey800/serv/blob/main/docs/reverse-proxy.md">behind a reverse proxy</a> with TLS, turn on logins (serv’s own, or <a href="https://github.com/codemonkey800/serv/blob/main/docs/reverse-proxy.md#let-the-proxy-sign-people-in">the proxy’s</a>) and list its public hostname with <a href="https://github.com/codemonkey800/serv/blob/main/docs/configuration.md#allowed-hosts"><code>--allowed-hosts</code></a>.</li>
-        <li>Basic auth over plain HTTP sends the password in clear text, so serv warns at startup when a login has a password and it listens beyond loopback without TLS. A password given as a flag shows up in <code>ps</code>. <a href="https://github.com/codemonkey800/serv/blob/main/docs/auth.md#keeping-passwords-safe">Keeping passwords safe</a></li>
-        <li>Every login has the same rights until you write <a href="https://github.com/codemonkey800/serv/blob/main/docs/auth.md#permissions">per-folder rules</a>, and rules cover what happens through serv, not hard links or the rest of the disk.</li>
-        <li>Delete is permanent, with no undo, unless <a href="https://github.com/codemonkey800/serv/blob/main/docs/write-mode.md#trash"><code>--trash</code></a> is on. <a href="https://github.com/codemonkey800/serv/blob/main/docs/write-mode.md#safety-checks">Safety checks</a></li>
+        <li>It listens on every interface by default, over IPv4 and IPv6, so anyone on your network can browse the folder. <code>-a 127.0.0.1</code> keeps it local. <a href="docs/configuration/#ports-and-addresses">Ports and addresses</a></li>
+        <li>It isn’t hardened for the public internet. To expose it, put it <a href="docs/reverse-proxy/">behind a reverse proxy</a> with TLS, turn on logins (serv’s own, or <a href="docs/reverse-proxy/#let-the-proxy-sign-people-in">the proxy’s</a>) and list its public hostname with <a href="docs/configuration/#allowed-hosts"><code>--allowed-hosts</code></a>.</li>
+        <li>Basic auth over plain HTTP sends the password in clear text, so serv warns at startup when a login has a password and it listens beyond loopback without TLS. A password given as a flag shows up in <code>ps</code>. <a href="docs/auth/#keeping-passwords-safe">Keeping passwords safe</a></li>
+        <li>Every login has the same rights until you write <a href="docs/auth/#permissions">per-folder rules</a>, and rules cover what happens through serv, not hard links or the rest of the disk.</li>
+        <li>Delete is permanent, with no undo, unless <a href="docs/write-mode/#trash"><code>--trash</code></a> is on. <a href="docs/write-mode/#safety-checks">Safety checks</a></li>
       </ul>
     </section>
     <section class="band side docs" id="docs">
       <div>
         <h2>Documentation</h2>
+        <p class="morelink"><a href="docs/">All guides</a></p>
       </div>
       <ul class="hair dl">
-        <li><span class="topic"><a href="https://github.com/codemonkey800/serv/blob/main/docs/file-browser.md">File browser</a></span><span class="covers">Views, sorting, the README panel, <code>--title</code>, plain listings, <code>--hide</code>, search</span></li>
-        <li><span class="topic"><a href="https://github.com/codemonkey800/serv/blob/main/docs/viewers.md">Viewers</a></span><span class="covers">Every supported format and browser codec limits</span></li>
-        <li><span class="topic"><a href="https://github.com/codemonkey800/serv/blob/main/docs/write-mode.md">Write mode</a></span><span class="covers"><code>--write</code>, the <code>--allow-*</code> switches, editing, uploads from scripts, resumable uploads, <code>--trash</code>, safety checks</span></li>
-        <li><span class="topic"><a href="https://github.com/codemonkey800/serv/blob/main/docs/auth.md">Logins and permissions</a></span><span class="covers"><code>--auth</code>, <code>--auth-file</code>, <code>--auth-header</code>, Argon2id password hashes, failed sign-in limits, <code>--anonymous</code>, <code>[[access]]</code> rules</span></li>
-        <li><span class="topic"><a href="https://github.com/codemonkey800/serv/blob/main/docs/webdav.md">WebDAV</a></span><span class="covers">Mounting the folder, who can write, locks, client notes</span></li>
-        <li><span class="topic"><a href="https://github.com/codemonkey800/serv/blob/main/docs/configuration.md">Configuration</a></span><span class="covers">Every flag, environment variables, the config file, URLs, single-file mode, random route, headers, health check</span></li>
-        <li><span class="topic"><a href="https://github.com/codemonkey800/serv/blob/main/docs/reverse-proxy.md">Behind a reverse proxy</a></span><span class="covers"><code>--path-prefix</code>, <code>--allowed-hosts</code>, nginx and Caddy, upload limits, sign-in at the proxy with <code>--auth-header</code>, writes without a serv login, Unix sockets</span></li>
-        <li><span class="topic"><a href="https://github.com/codemonkey800/serv/blob/main/docs/keyboard-shortcuts.md">Keyboard shortcuts</a></span><span class="covers">Browser, search, viewers and editor</span></li>
-        <li><span class="topic"><a href="https://github.com/codemonkey800/serv/blob/main/docs/logging.md">Request log</a></span><span class="covers">Formats, templates, JSON, log files</span></li>
-        <li><span class="topic"><a href="https://github.com/codemonkey800/serv/blob/main/docs/docker.md">Docker</a> and <a href="https://github.com/codemonkey800/serv/blob/main/docs/systemd.md">systemd</a></span><span class="covers">Running serv as a service</span></li>
-        <li><span class="topic"><a href="https://github.com/codemonkey800/serv/blob/main/docs/api.md">JSON API</a></span><span class="covers">Every route, field and error code</span></li>
-        <li><span class="topic"><a href="https://github.com/codemonkey800/serv/blob/main/docs/architecture.md">Architecture</a> and <a href="https://github.com/codemonkey800/serv/blob/main/docs/access-control.md">access control design</a></span><span class="covers">How serv works inside</span></li>
+        <li><span class="topic"><a href="docs/file-browser/">File browser</a></span><span class="covers">Views, sorting, the README panel, <code>--title</code>, plain listings, <code>--hide</code>, search</span></li>
+        <li><span class="topic"><a href="docs/viewers/">Viewers</a></span><span class="covers">Every supported format and browser codec limits</span></li>
+        <li><span class="topic"><a href="docs/write-mode/">Write mode</a></span><span class="covers"><code>--write</code>, the <code>--allow-*</code> switches, editing, uploads from scripts, resumable uploads, <code>--trash</code>, safety checks</span></li>
+        <li><span class="topic"><a href="docs/phone-uploads/">Phone uploads</a></span><span class="covers">The QR code, photos and video from the camera, <code>--allow-upload</code>, names already taken</span></li>
+        <li><span class="topic"><a href="docs/auth/">Logins and permissions</a></span><span class="covers"><code>--auth</code>, <code>--auth-file</code>, <code>--auth-header</code>, Argon2id password hashes, failed sign-in limits, <code>--anonymous</code>, <code>[[access]]</code> rules</span></li>
+        <li><span class="topic"><a href="docs/webdav/">WebDAV</a></span><span class="covers">Mounting the folder, who can write, locks, client notes</span></li>
+        <li><span class="topic"><a href="docs/configuration/">Configuration</a></span><span class="covers">Every flag, environment variables, the config file, URLs, single-file mode, random route, headers, health check</span></li>
+        <li><span class="topic"><a href="docs/reverse-proxy/">Behind a reverse proxy</a></span><span class="covers"><code>--path-prefix</code>, <code>--allowed-hosts</code>, nginx and Caddy, upload limits, sign-in at the proxy with <code>--auth-header</code>, writes without a serv login, Unix sockets</span></li>
+        <li><span class="topic"><a href="docs/keyboard-shortcuts/">Keyboard shortcuts</a></span><span class="covers">Browser, search, viewers and editor</span></li>
+        <li><span class="topic"><a href="docs/logging/">Request log</a></span><span class="covers">Formats, templates, JSON, log files</span></li>
+        <li><span class="topic"><a href="docs/docker/">Docker</a> and <a href="docs/systemd/">systemd</a></span><span class="covers">Running serv as a service</span></li>
+        <li><span class="topic"><a href="docs/api/">JSON API</a></span><span class="covers">Every route, field and error code</span></li>
+        <li><span class="topic"><a href="docs/architecture/">Architecture</a> and <a href="docs/access-control/">access control design</a></span><span class="covers">How serv works inside</span></li>
       </ul>
     </section>
   </main>

@@ -57,6 +57,12 @@ const nested = (bodies) => ({
 
 const image = (src, extra = '') => `<img src="${src}" alt="" width="1" height="1" ${extra}>`;
 
+// For rule 15, a manifest of the given guides. The other rules are tested with no guides.
+const manifest = (guides = [], excluded = []) => ({
+  groups: [{ title: 'Guides', guides: guides.map((file) => ({ file })) }],
+  excluded: excluded.map((file) => ({ file })),
+});
+
 async function write(root, files) {
   for (const [name, content] of Object.entries(files)) {
     const target = path.join(root, name);
@@ -72,14 +78,14 @@ async function temp(t) {
 }
 
 // Checks a dist holding `dist` (plus a plain index.html unless it brings its own).
-async function run(t, dist, repo = {}) {
+async function run(t, dist, repo = {}, guides = manifest()) {
   const root = await temp(t);
   const distDir = path.join(root, 'dist');
   const repoRoot = path.join(root, 'repo');
   await fs.mkdir(repoRoot);
   await write(distDir, { 'index.html': page(), ...dist });
   await write(repoRoot, repo);
-  return check({ distDir, repoRoot });
+  return check({ distDir, repoRoot, manifest: guides });
 }
 
 // Each pattern must match its own problem line, and there must be no other lines.
@@ -128,7 +134,8 @@ test('rule 1 checks every page, and asks no description of 404.html', async (t) 
 
 test('rule 1 fails when index.html is missing', async (t) => {
   const root = await temp(t);
-  const problems = await check({ distDir: path.join(root, 'dist'), repoRoot: root });
+  const distDir = path.join(root, 'dist');
+  const problems = await check({ distDir, repoRoot: root, manifest: manifest() });
   reports(problems, /^index\.html: missing$/);
 });
 
@@ -364,7 +371,8 @@ test('rule 8 passes on repository links to existing paths', async (t) => {
   const body = `<a href="${REPO}">repo</a><a href="${REPO}/blob/main/docs/api.md?plain=1#x">a</a>
     <a href="${REPO}/tree/main/docs/">b</a><a href="${REPO}/releases/latest">c</a>
     <a href="${REPO}/edit/main/docs/api.md">d</a>`;
-  reports(await run(t, { 'index.html': page(body) }, { 'docs/api.md': '' }));
+  const repo = { 'docs/api.md': '' };
+  reports(await run(t, { 'index.html': page(body) }, repo, manifest([], ['api.md'])));
 });
 
 const readme = { 'README.md': 'Run:\r\n\r\nscoop add a "b" && x\r\nscoop install serv-cli\r\n' };
@@ -580,13 +588,32 @@ test('rule 14 checks a sitemap even without docs pages, and ignores its comments
   reports(await run(t, { 'sitemap.xml': sitemap() }), /^sitemap\.xml: ".*\/serv\/" is missing$/);
 });
 
+test('rule 15 fails on guides the manifest and docs/ disagree on', async (t) => {
+  const repo = { 'docs/a.md': '', 'docs/b.md': '', 'docs/new.md': '' };
+  const file = 'docs/a/index.html';
+  reports(
+    await run(t, nested({ [file]: '' }), repo, manifest(['a.md', 'b.md'], ['a.md', 'gone.md'])),
+    /^docs\/new\.md: not in site\/docs-manifest\.mjs; add it to a group or to "excluded"$/,
+    /^docs\/a\.md: both a guide and excluded/,
+    /^docs\/gone\.md: named by site\/docs-manifest\.mjs but missing$/,
+    /^docs\/b\.md: the build has no docs\/b\/index\.html$/,
+  );
+});
+
+test('rule 15 passes when every file in docs/ is a guide with a page, or excluded', async (t) => {
+  const repo = { 'docs/a.md': '', 'docs/releasing.md': '', 'docs/design/plan.md': '' };
+  const guides = manifest(['a.md'], ['releasing.md']);
+  reports(await run(t, nested({ 'docs/a/index.html': '' }), repo, guides));
+});
+
 test('the CLI checks site/dist from any directory', async (t) => {
   const root = await temp(t);
   const scripts = path.join(root, 'site/scripts');
   await fs.mkdir(scripts, { recursive: true });
-  for (const name of ['build.mjs', 'check.mjs']) {
+  for (const name of ['build.mjs', 'check.mjs', 'docs-pages.mjs']) {
     await fs.copyFile(path.join(import.meta.dirname, name), path.join(scripts, name));
   }
+  await write(root, { 'site/docs-manifest.mjs': 'export default { groups: [], excluded: [] };' });
   const script = path.join(scripts, 'check.mjs');
   const options = { cwd: os.tmpdir(), encoding: 'utf8' };
 

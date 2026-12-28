@@ -1,5 +1,6 @@
-// Builds site/src, plus every media/<name> it references from docs/images, into site/dist.
-// Also home to the small HTML, CSS and JS scanner that check.mjs shares.
+// Builds site/src and the guides in docs/, plus every media/<name> they reference from
+// docs/images, into site/dist. Also home to the small HTML, CSS and JS scanner that check.mjs
+// shares. It imports no npm package itself: the docs code is loaded only to build the guides.
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 
@@ -290,9 +291,16 @@ async function prepareOutDir(outDir, inputs) {
   await fs.writeFile(path.join(outDir, '.nojekyll'), '');
 }
 
-export async function build({ srcDir, imagesDir, outDir }) {
+/** Builds the site. The docs pages and sitemap.xml are built only when `docsDir` is given. */
+export async function build({ srcDir, imagesDir, outDir, docsDir, manifest }) {
   const { sources } = await readSite(srcDir);
-  const media = referencedMedia(sources);
+  // Whatever can fail comes before the output is emptied, so a failed build writes nothing.
+  let docs = { pages: [], media: [] };
+  if (docsDir) {
+    const { renderDocs } = await import('./docs-pages.mjs');
+    docs = await renderDocs({ docsDir, imagesDir, srcDir, manifest });
+  }
+  const media = [...new Set([...referencedMedia(sources), ...docs.media])].sort();
   const missing = [];
   for (const name of media) {
     const found = await fs.stat(path.join(imagesDir, name)).then(
@@ -305,7 +313,7 @@ export async function build({ srcDir, imagesDir, outDir }) {
     throw new Error(`referenced media missing from ${imagesDir}:\n${missing.join('\n')}`);
   }
 
-  await prepareOutDir(outDir, [srcDir, imagesDir]);
+  await prepareOutDir(outDir, [srcDir, imagesDir, ...(docsDir ? [docsDir] : [])]);
   const marker = path.join(path.resolve(srcDir), '.nojekyll');
   await fs.cp(srcDir, outDir, {
     recursive: true,
@@ -317,6 +325,12 @@ export async function build({ srcDir, imagesDir, outDir }) {
     await fs.mkdir(path.dirname(target), { recursive: true });
     await fs.copyFile(path.join(imagesDir, name), target);
   }
+  for (const page of docs.pages) {
+    const target = path.join(outDir, page.path);
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    await fs.writeFile(target, page.html);
+  }
+  if (docs.sitemap) await fs.writeFile(path.join(outDir, 'sitemap.xml'), docs.sitemap);
 
   const files = [];
   for (const file of await listFiles(outDir)) {
@@ -325,14 +339,17 @@ export async function build({ srcDir, imagesDir, outDir }) {
   return { files };
 }
 
-if (import.meta.main) {
+async function main() {
   const site = path.resolve(import.meta.dirname, '..');
   const kilobytes = (bytes) => `${(bytes / 1000).toFixed(1).padStart(9)} kB`;
   try {
+    const { default: manifest } = await import('../docs-manifest.mjs');
     const { files } = await build({
       srcDir: path.join(site, 'src'),
       imagesDir: path.join(site, '..', 'docs', 'images'),
       outDir: path.join(site, 'dist'),
+      docsDir: path.join(site, '..', 'docs'),
+      manifest,
     });
     for (const file of files) console.log(`${kilobytes(file.bytes)}  ${file.path}`);
     const total = files.reduce((sum, file) => sum + file.bytes, 0);
@@ -342,3 +359,7 @@ if (import.meta.main) {
     process.exitCode = 1;
   }
 }
+
+// Not awaited: docs-pages.mjs imports this module, so a top-level await on a build that loads
+// it would never settle.
+if (import.meta.main) main();

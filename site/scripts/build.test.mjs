@@ -190,21 +190,44 @@ test('refuses an output directory that overlaps the source', async (t) => {
 
 test('the CLI builds from any directory', async (t) => {
   const { root } = await fixture(t);
+  const symbols = ['i-copy', 'i-check', 'i-chd', 'i-monitor', 'i-sun', 'i-moon']
+    .map((id) => `<symbol id="${id}"></symbol>`)
+    .join('');
   await write(root, {
-    'site/src/index.html': '<img src="media/a.png">',
+    'site/src/index.html': `<script>try {} catch {}</script>${symbols}
+      <svg class="logo"></svg><img src="media/a.png"><footer></footer>`,
+    'site/docs-manifest.mjs': `export default {
+      home: { title: 'Docs', description: 'Guides.' },
+      groups: [{ title: 'Use', guides: [{ file: 'a.md', title: 'A', description: 'A.' }] }],
+      excluded: [],
+    };`,
+    'docs/a.md': '# A\n',
     'docs/images/a.png': 'png',
+    'docs/images/social-preview.png': 'png',
   });
-  const script = path.join(root, 'site/scripts/build.mjs');
-  await fs.mkdir(path.dirname(script), { recursive: true });
-  await fs.copyFile(path.join(import.meta.dirname, 'build.mjs'), script);
+  const scripts = path.join(root, 'site/scripts');
+  await fs.mkdir(scripts, { recursive: true });
+  for (const name of ['build.mjs', 'docs-pages.mjs', 'docs-markdown.mjs', 'geist-font-table.json']) {
+    await fs.copyFile(path.join(import.meta.dirname, name), path.join(scripts, name));
+  }
+  const modules = path.join(import.meta.dirname, '../node_modules');
+  await fs.symlink(modules, path.join(root, 'site/node_modules'), 'junction');
+  const script = path.join(scripts, 'build.mjs');
 
   const output = execFileSync(process.execPath, [script], { cwd: os.tmpdir(), encoding: 'utf8' });
   assert.match(output, /kB {2}media\/a\.png/);
-  assert.match(output, /total \(3 files\)/);
+  assert.match(output, /kB {2}docs\/a\/index\.html/);
+  assert.match(output, /total \(7 files\)/);
   assert.equal(await read(root, 'site/dist/media/a.png'), 'png');
 
   await fs.rm(path.join(root, 'docs/images/a.png'));
   const failed = spawnSync(process.execPath, [script], { encoding: 'utf8' });
   assert.equal(failed.status, 1);
   assert.match(failed.stderr, /media\/a\.png/);
+
+  // Every problem is printed, one to a line.
+  await write(root, { 'docs/b.md': '# B\n', 'docs/c.md': '# C\n' });
+  const unlisted = spawnSync(process.execPath, [script], { encoding: 'utf8' });
+  assert.equal(unlisted.status, 1);
+  assert.match(unlisted.stderr, /^docs\/b\.md: not in .*\ndocs\/c\.md: not in .*\n$/);
 });
