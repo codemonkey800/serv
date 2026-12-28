@@ -83,6 +83,8 @@ export default function VideoViewer(props: ViewerProps) {
   // file's sound and no picture. So the playlist hears of it only once the answer is in.
   let asking: string | null = null; // The src whose metadata is still on the way.
   let heard: string | null = null; // That src, once it has sent `playing`.
+  // The src that couldn't be passed over, because the browser refused the move.
+  const [stuck, setStuck] = createSignal<string | null>(null, { ownedWrite: true });
 
   createEffect(
     () => props.src,
@@ -91,6 +93,7 @@ export default function VideoViewer(props: ViewerProps) {
       setTracks([]);
       setDefIdx(-1);
       setSel(-1);
+      setStuck(null);
       asking = heard = null;
       if (isServUrl(src)) return;
       const path = untrack(() => props.entry.path);
@@ -293,12 +296,11 @@ export default function VideoViewer(props: ViewerProps) {
   };
   // A file the playlist reached by itself and that can't play is passed over. A memo, not an
   // effect: the player has to stay mounted in the very render where `fallback` appears.
-  // Asked only as `fallback` appears: once the playlist has stopped on a file, `r` must not move it.
-  const skipping = createMemo(() => !!fallback() && untrack(pl.canSkip));
+  const skipping = createMemo(() => !!fallback() && stuck() !== props.src && untrack(pl.canSkip));
   createEffect(
     () => (skipping() ? props.src : null),
     (src) => {
-      if (src != null) pl.skip();
+      if (src != null && !pl.skip()) setStuck(src);
     },
   );
 
@@ -337,6 +339,8 @@ export default function VideoViewer(props: ViewerProps) {
   // Built here: the effect phase has no owner to create JSX under.
   const pipIcon = <IconPip />;
   createEffect(unplayable, (fb) => {
+    // Once the card shows, nothing that arrives later, such as the metadata, may move on from it.
+    if (fb) pl.halt();
     const ok = !fb && document.pictureInPictureEnabled === true && !probe.disablePictureInPicture;
     props.setActions(ok ? [{ id: 'pip', label: 'Picture in picture', icon: pipIcon, run: togglePip }] : []);
   });

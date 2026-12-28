@@ -94,8 +94,10 @@ export interface Playlist {
   started(): void;
   /** Whether the current file, which can't be played, may be passed over. Safe in a memo. */
   canSkip(): boolean;
-  /** Passes over the current file. */
-  skip(): void;
+  /** Passes over the current file. False when it stays the current one. */
+  skip(): boolean;
+  /** The playlist has stopped on the current file, which can't be played: it stays there. */
+  halt(): void;
   trackUrl(e: Entry): string;
 }
 
@@ -298,11 +300,25 @@ export function createPlaylist(o: PlaylistOptions): Playlist {
   const skip = () => {
     const s = ensure();
     const out = untrack(() => pastUnplayable(s, o.props.entry.path, rng));
-    if (out.do !== 'go') return;
+    if (out.do !== 'go') return false;
+    const before = { ...s };
+    const url = location.href;
     s.skips++;
     advanceTo(s, out.to, out.shuffle);
-    // Replaced, so that Back doesn't land on the file that was passed over.
-    navigate(trackUrl(out.to), { replace: true });
+    try {
+      // Replaced, so that Back doesn't land on the file that was passed over.
+      navigate(trackUrl(out.to), { replace: true });
+    } catch {
+      // Some browsers throw after many history calls in a short time, as in a long run of skips.
+    }
+    if (location.href !== url) return true;
+    // Refused, so the same file is still shown.
+    Object.assign(s, before);
+    return false;
+  };
+  const halt = () => {
+    const s = ensure();
+    s.auto = s.play = null;
   };
 
   // ---- keys ----
@@ -321,7 +337,7 @@ export function createPlaylist(o: PlaylistOptions): Playlist {
     { scope: 'viewer' },
   );
 
-  return { tracks, index, next, prev, goTo, ended, started, canSkip, skip, trackUrl };
+  return { tracks, index, next, prev, goTo, ended, started, canSkip, skip, halt, trackUrl };
 }
 
 export interface MediaSessionOptions {

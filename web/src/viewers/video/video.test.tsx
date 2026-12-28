@@ -946,6 +946,72 @@ describe('skipping', () => {
     expect(card()).not.toBeNull();
   });
 
+  it('stays on the card when repeat changes and the metadata arrives after it', async () => {
+    const late = held();
+    stubMeta({ 'b.mkv': late.meta });
+    const t = mount([a, entry('b.mkv')]);
+    await settle();
+    t.end();
+    t.error();
+    expect(card()).not.toBeNull();
+    key('r');
+    late.send(hevc);
+    await settle();
+    // The card picked up the codec, and nothing moved.
+    expect(screen.getByText(/It holds hevc video/)).toBeInTheDocument();
+    expect(here()).toBe(url(entry('b.mkv')));
+    expect(t.shown).toEqual(['a.mp4', 'b.mkv']);
+  });
+
+  it.each([
+    [
+      'throws on',
+      () => {
+        throw new DOMException('', 'SecurityError');
+      },
+    ],
+    ['ignores', () => {}],
+  ])('stops on the card when the browser %s another history call', (_, refuse) => {
+    setRepeat('all');
+    const t = mount([a, b, c]);
+    t.end();
+    const replace = vi.spyOn(history, 'replaceState').mockImplementationOnce(refuse);
+    const error = vi.spyOn(console, 'error');
+    t.error();
+    expect(replace).toHaveBeenCalledOnce();
+    expect(here()).toBe(url(b));
+    expect(card()).not.toBeNull();
+    expect(error).not.toHaveBeenCalled();
+    // The playlist still has `b` as the current file, and the viewer still works.
+    key('n');
+    expect(here()).toBe(url(c));
+    expect(vid(t.container)).not.toBeNull();
+    expect(card()).toBeNull();
+    // Coming round to `b` again, the playlist passes it over as usual.
+    key('p');
+    key('p');
+    expect(here()).toBe(url(a));
+    fireEvent(vid(t.container), new Event('ended'));
+    expect(here()).toBe(url(c));
+    expect(card()).toBeNull();
+  });
+
+  it('keeps the shuffle history right when the browser refuses the move', () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    setShuffle(true);
+    const t = mount([a, b, c]);
+    t.end();
+    expect(here()).toBe(url(b));
+    vi.spyOn(history, 'replaceState').mockImplementationOnce(() => {
+      throw new DOMException('', 'SecurityError');
+    });
+    t.error();
+    expect(card()).not.toBeNull();
+    // `b` is the file shown, so previous goes to the one before it.
+    key('p');
+    expect(here()).toBe(url(a));
+  });
+
   it('keeps a passed-over video out of the shuffle history', () => {
     vi.spyOn(Math, 'random').mockReturnValue(0);
     setShuffle(true);
