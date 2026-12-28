@@ -3,7 +3,15 @@ name: Pages
 on:
   push:
     branches: [main]
-    paths: ['site/**', 'docs/*.md', 'docs/images/**', 'README.md', '.github/workflows/pages.yml']
+    paths:
+      - 'site/**'
+      - 'docs/*.md'
+      - 'docs/images/**'
+      - 'README.md'
+      # The guides or the footer link to these, and the site check wants them there.
+      - 'packaging/systemd/serv@.service'
+      - 'LICENSE'
+      - '.github/workflows/pages.yml'
   workflow_dispatch:
 
 permissions:

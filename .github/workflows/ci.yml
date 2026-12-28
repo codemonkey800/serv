@@ -63,6 +63,9 @@ jobs:
               - 'docs/*.md'
               - 'docs/images/**'
               - 'README.md'
+              # The guides or the footer link to these, and the site check wants them there.
+              - 'packaging/systemd/serv@.service'
+              - 'LICENSE'
             # tests/release_workflow.rs reads the workflows, build-setup.yml, dependabot.yml
             # and dist-workspace.toml;
             # tests/homebrew_formula.rs runs packaging/homebrew/add-completions.sh;
