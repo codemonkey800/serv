@@ -9,17 +9,51 @@ import { check } from './check.mjs';
 const SITE = 'https://codemonkey800.github.io/serv/';
 const REPO = 'https://github.com/codemonkey800/serv';
 
-const page = (body = '', head = '') => `<!doctype html>
+const url = (file) => SITE + file.replace(/index\.html$/, '');
+const canonical = (href) => `<link rel="canonical" href="${href}">`;
+const ogUrl = (href) => `<meta property="og:url" content="${href}">`;
+const share = `<meta property="og:title" content="serv">
+  <meta property="og:description" content="A file server you can look at.">`;
+
+// A page with everything rules 1 and 13 ask of the one at `file`. `address` is its canonical
+// link and og:url, for the tests that bring their own.
+const page = (
+  body = '',
+  head = '',
+  { file = 'index.html', address = canonical(url(file)) + ogUrl(url(file)) } = {},
+) => `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="A file server you can look at.">
-  <title>serv</title>
+  <meta name="description" content="What ${file} is about.">
+  <title>serv: ${file}</title>
+  ${share}
+  ${address}
   ${head}
 </head>
 <body><h1>serv</h1>${body}</body>
 </html>`;
+
+// 404.html: no description, canonical link or share metadata.
+const notFound = (body = '') => `<!doctype html>
+<html lang="en">
+<head><meta name="viewport" content="width=device-width"><title>404</title></head>
+<body><h1>Page not found.</h1>${body}</body>
+</html>`;
+
+const sitemap = (...files) => `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+${files.map((file) => `  <url><loc>${url(file)}</loc></url>`).join('\n')}
+</urlset>`;
+
+// Pages holding the given bodies, and the sitemap.xml that lists them and the landing page.
+const nested = (bodies) => ({
+  ...Object.fromEntries(
+    Object.entries(bodies).map(([file, body]) => [file, page(body, '', { file })]),
+  ),
+  'sitemap.xml': sitemap('index.html', ...Object.keys(bodies).filter((f) => f !== 'index.html')),
+});
 
 const image = (src, extra = '') => `<img src="${src}" alt="" width="1" height="1" ${extra}>`;
 
@@ -60,7 +94,8 @@ function reports(problems, ...patterns) {
 }
 
 test('rule 1 fails on missing document basics', async (t) => {
-  const html = '<html><head><meta name="description" content=""></head><body><svg><title>icon';
+  const head = `${canonical(SITE)}${ogUrl(SITE)}${share}<meta name="description" content="">`;
+  const html = `<html><head>${head}</head><body><svg><title>icon`;
   reports(
     await run(t, { 'index.html': `${html}</title></svg><h1>a</h1><h1>b</h1></body></html>` }),
     /^index\.html: <html> has no lang$/,
@@ -68,6 +103,26 @@ test('rule 1 fails on missing document basics', async (t) => {
     /^index\.html: no meta description$/,
     /^index\.html: no meta viewport$/,
     /^index\.html: expected exactly one <h1>, found 2$/,
+  );
+});
+
+test('rule 1 checks every page, and asks no description of 404.html', async (t) => {
+  const svgTitle = '<svg><title>Diagram</title></svg>';
+  const bare = `<html><head>${canonical(url('docs/a/index.html'))}${ogUrl(url('docs/a/index.html'))}
+    ${share}</head><body>${svgTitle}</body></html>`;
+  reports(
+    await run(t, {
+      'docs/a/index.html': bare,
+      '404.html': '<html lang="en"><body><h1>a</h1></body></html>',
+      'sitemap.xml': sitemap('index.html', 'docs/a/index.html'),
+    }),
+    /^docs\/a\/index\.html: <html> has no lang$/,
+    /^docs\/a\/index\.html: no <title>$/,
+    /^docs\/a\/index\.html: no meta description$/,
+    /^docs\/a\/index\.html: no meta viewport$/,
+    /^docs\/a\/index\.html: expected exactly one <h1>, found 0$/,
+    /^404\.html: no <title>$/,
+    /^404\.html: no meta viewport$/,
   );
 });
 
@@ -105,10 +160,37 @@ test('rule 2 passes on resolving references, queries, hashes and folders', async
   reports(
     await run(t, {
       'index.html': page(body, '<link rel="stylesheet" href="css/styles.css">'),
-      'docs/index.html': '<a href="../index.html">up</a>',
+      'docs/index.html': page('<a href="../index.html" id="y">up</a>', '', {
+        file: 'docs/index.html',
+      }),
+      'sitemap.xml': sitemap('index.html', 'docs/index.html'),
       'my shot.png': '',
       'css/styles.css': 'p { background: url(../my%20shot.png), url(data:image/png;base64,AA) }',
     }),
+  );
+});
+
+test('rule 2 resolves references from the folder of a nested page', async (t) => {
+  const styles = '<link rel="stylesheet" href="../../styles.css">';
+  const links = `<a href="../auth/">auth</a><a href="../">docs</a><a href="../../">home</a>
+    <a href="../../#install">install</a>${image('../../media/a.png')}`;
+  const broken = `<a href="../gone/">x</a><a href="../../../">y</a>${image('media/a.png')}`;
+  reports(
+    await run(t, {
+      ...nested({
+        'index.html': '<h2 id="install">Install</h2>',
+        'docs/index.html': '',
+        'docs/auth/index.html': '',
+        'docs/a/index.html': '',
+        'docs/b/index.html': broken,
+      }),
+      'docs/a/index.html': page(links, styles, { file: 'docs/a/index.html' }),
+      'styles.css': '',
+      'media/a.png': '',
+    }),
+    /^docs\/b\/index\.html: <a href> "\.\.\/gone\/" does not resolve/,
+    /^docs\/b\/index\.html: <a href> "\.\.\/\.\.\/\.\.\/" does not resolve/,
+    /^docs\/b\/index\.html: <img src> "media\/a\.png" does not resolve/,
   );
 });
 
@@ -130,8 +212,15 @@ test('rule 3 passes on relative URLs, a lone slash and 404.html', async (t) => {
   reports(
     await run(t, {
       'main.js': "if (key === '/') open('docs/a'); // '/not-a-url'",
-      '404.html': '<a href="/serv/">home</a>',
+      '404.html': notFound('<a href="/serv/">home</a>'),
     }),
+  );
+});
+
+test('rule 3 fails on a root-relative URL in a nested page', async (t) => {
+  reports(
+    await run(t, nested({ 'docs/a/index.html': '<a href="/serv/">home</a>' })),
+    /^docs\/a\/index\.html: root-relative URL "\/serv\/"$/,
   );
 });
 
@@ -185,7 +274,7 @@ test('rule 5 fails on absolute URLs outside the allowed places', async (t) => {
   const body = `<a href="http://example.com">a</a><a href="//example.com">b</a>
     <a href="mailto:a@example.com">c</a><form action="https://example.com/f"></form>`;
   reports(
-    await run(t, { 'index.html': page(body, head) }),
+    await run(t, { 'index.html': page(body, head, { address: '' }) }),
     /^index\.html: canonical link .* must start with/,
     /^index\.html: og:url "index\.html" must start with/,
     /^index\.html: og:image .* has no file in the build$/,
@@ -245,11 +334,27 @@ test('rule 7 passes on matching anchors, including inside SVG', async (t) => {
   reports(await run(t, { 'index.html': page(body) }));
 });
 
+test('rule 7 checks each nested page on its own', async (t) => {
+  const body = '<main id="main"><a href="#main">a</a></main>';
+  reports(
+    await run(t, {
+      ...nested({
+        'index.html': body,
+        'docs/a/index.html': body,
+        'docs/b/index.html': `${body}<a href="#install">x</a><h2 id="main">Main</h2>`,
+      }),
+    }),
+    /^docs\/b\/index\.html: href "#install" has no matching id$/,
+    /^docs\/b\/index\.html: duplicate id "main"$/,
+  );
+});
+
 test('rule 8 fails on repository links to missing paths', async (t) => {
   const body = `<a href="${REPO}/blob/main/docs/gone.md">a</a>
-    <a href="${REPO}/tree/main/gone">b</a>`;
+    <a href="${REPO}/tree/main/gone">b</a><a href="${REPO}/edit/main/docs/typo.md">c</a>`;
   reports(
     await run(t, { 'index.html': page(body) }),
+    /^index\.html: link ".*edit\/main\/docs\/typo\.md" names no file/,
     /^index\.html: link ".*docs\/gone\.md" names no file/,
     /^index\.html: link ".*tree\/main\/gone" names no file/,
   );
@@ -257,7 +362,8 @@ test('rule 8 fails on repository links to missing paths', async (t) => {
 
 test('rule 8 passes on repository links to existing paths', async (t) => {
   const body = `<a href="${REPO}">repo</a><a href="${REPO}/blob/main/docs/api.md?plain=1#x">a</a>
-    <a href="${REPO}/tree/main/docs/">b</a><a href="${REPO}/releases/latest">c</a>`;
+    <a href="${REPO}/tree/main/docs/">b</a><a href="${REPO}/releases/latest">c</a>
+    <a href="${REPO}/edit/main/docs/api.md">d</a>`;
   reports(await run(t, { 'index.html': page(body) }, { 'docs/api.md': '' }));
 });
 
@@ -305,11 +411,20 @@ test('rule 10 passes when all but one clip is lazy', async (t) => {
   reports(await run(t, { ...clips, 'index.html': page(body) }));
 });
 
+test('rule 10 counts the clips of a nested page from its folder', async (t) => {
+  const two = image('../../media/demo.webp') + image('../../media/phone.webp');
+  const one = image('../../media/demo.webp') + image('../../media/phone.webp', 'loading="lazy"');
+  reports(
+    await run(t, { ...clips, ...nested({ 'docs/a/index.html': two, 'docs/b/index.html': one }) }),
+    /^docs\/a\/index\.html: only one clip .* not media\/demo\.webp, media\/phone\.webp$/,
+  );
+});
+
 test('rule 11 fails on 404.html URLs outside /serv/ or unresolved', async (t) => {
-  const html = `<link rel="stylesheet" href="styles.css"><a href="/">home</a>
+  const body = `<link rel="stylesheet" href="styles.css"><a href="/">home</a>
     <img src="/serv/gone.png" alt="" width="1" height="1">`;
   reports(
-    await run(t, { '404.html': html, 'styles.css': '' }),
+    await run(t, { '404.html': notFound(body), 'styles.css': '' }),
     /^404\.html: <link href> "styles\.css" must start with \/serv\/$/,
     /^404\.html: <a href> "\/" must start with \/serv\/$/,
     /^404\.html: <img src> "\/serv\/gone\.png" does not resolve to a file$/,
@@ -317,9 +432,152 @@ test('rule 11 fails on 404.html URLs outside /serv/ or unresolved', async (t) =>
 });
 
 test('rule 11 passes on /serv/ URLs, anchors and external links', async (t) => {
-  const html = `<link rel="stylesheet" href="/serv/styles.css"><a href="/serv/">home</a>
+  const body = `<link rel="stylesheet" href="/serv/styles.css"><a href="/serv/">home</a>
     <a href="/serv/#install">install</a><a href="#main" id="main">skip</a><a href="${REPO}">x</a>`;
-  reports(await run(t, { '404.html': html, 'styles.css': '' }));
+  reports(
+    await run(t, {
+      'index.html': page('<h2 id="install">Install</h2>'),
+      '404.html': notFound(body),
+      'styles.css': '',
+    }),
+  );
+});
+
+test('rule 12 fails on a fragment the linked page does not have', async (t) => {
+  reports(
+    await run(
+      t,
+      nested({
+        'docs/a/index.html': '<a href="../b/#missing">x</a>',
+        'docs/b/index.html': '<h2 id="present">Present</h2>',
+      }),
+    ),
+    /^docs\/a\/index\.html: <a href> "\.\.\/b\/#missing" has no matching id in docs\/b\/index\.html$/,
+  );
+});
+
+test('rule 12 fails on links home, to itself by path, and from 404.html', async (t) => {
+  reports(
+    await run(t, {
+      ...nested({
+        'docs/a/index.html': '<a href="../../#nope">x</a><a href="./?v=1#gone">y</a>',
+      }),
+      '404.html': notFound('<a href="/serv/#lost">z</a>'),
+    }),
+    /^docs\/a\/index\.html: <a href> "\.\.\/\.\.\/#nope" has no matching id in index\.html$/,
+    /^docs\/a\/index\.html: <a href> "\.\/\?v=1#gone" .* in docs\/a\/index\.html$/,
+    /^404\.html: <a href> "\/serv\/#lost" has no matching id in index\.html$/,
+  );
+});
+
+test('rule 12 passes on matching fragments and links with none to match', async (t) => {
+  const body = `<a href="../b/#caf%C3%A9">a</a><a href="../b/index.html#form">b</a>
+    <a href="../b/#">c</a><a href="../b/">d</a><a href="../../shape.svg#part">e</a>
+    <a href="https://example.com/#nope">f</a>`;
+  reports(
+    await run(t, {
+      ...nested({
+        'docs/a/index.html': body,
+        'docs/b/index.html': '<h2 id="café">Café</h2><a id="form"></a>',
+      }),
+      'shape.svg': '<svg/>',
+    }),
+  );
+});
+
+test('rule 12 leaves a link to a missing page to rule 2', async (t) => {
+  reports(
+    await run(t, nested({ 'docs/a/index.html': '<a href="../gone/#x">x</a>' })),
+    /^docs\/a\/index\.html: <a href> "\.\.\/gone\/#x" does not resolve to a file$/,
+  );
+});
+
+test('rule 13 fails on a page with no canonical link or share metadata', async (t) => {
+  const blank = '<meta property="og:title" content=" ">';
+  const html = page('', '', { address: '' }).replace(share, blank);
+  reports(
+    await run(t, { 'index.html': html }),
+    /^index\.html: no canonical link$/,
+    /^index\.html: no og:url$/,
+    /^index\.html: no og:title$/,
+    /^index\.html: no og:description$/,
+  );
+});
+
+test('rule 13 fails on the address of another page', async (t) => {
+  const file = 'docs/a/index.html';
+  const wrong = canonical(url(file) + 'index.html') + ogUrl(SITE);
+  reports(
+    await run(t, {
+      [file]: page('', '', { file, address: wrong }),
+      'sitemap.xml': sitemap('index.html', file),
+    }),
+    /^docs\/a\/index\.html: canonical link ".*a\/index\.html" must be ".*\/docs\/a\/"$/,
+    /^docs\/a\/index\.html: og:url ".*\/serv\/" must be ".*\/docs\/a\/"$/,
+  );
+});
+
+test('rule 13 fails on a title or a description two pages share', async (t) => {
+  const pages = nested({ 'docs/a/index.html': '', 'docs/b/index.html': '' });
+  const described = pages['docs/b/index.html'].replace(
+    'What docs/b/index.html is about.',
+    'What index.html is about.',
+  );
+  reports(
+    await run(t, { ...pages, 'docs/b/index.html': described }),
+    /^index\.html: same meta description as docs\/b\/index\.html$/,
+  );
+  const titled = pages['docs/b/index.html'].replace(
+    'serv: docs/b/index.html',
+    'serv: docs/a/index.html',
+  );
+  reports(
+    await run(t, { ...pages, 'docs/b/index.html': titled }),
+    /^docs\/b\/index\.html: same <title> as docs\/a\/index\.html$/,
+  );
+});
+
+test('rule 13 passes on pages at their own addresses, and skips 404.html', async (t) => {
+  reports(
+    await run(t, {
+      ...nested({ 'docs/index.html': '', 'docs/a/index.html': '', 'about.html': '' }),
+      '404.html': notFound(),
+    }),
+  );
+});
+
+test('rule 14 fails on a sitemap that misses a page', async (t) => {
+  reports(
+    await run(t, {
+      ...nested({ 'docs/a/index.html': '', 'docs/b/index.html': '' }),
+      'sitemap.xml': sitemap('index.html', 'docs/a/index.html'),
+    }),
+    /^sitemap\.xml: ".*\/docs\/b\/" is missing$/,
+  );
+});
+
+test('rule 14 fails on an address that is no page, and on one listed twice', async (t) => {
+  const listed = ['index.html', 'docs/a/index.html', 'docs/a/index.html', '404.html'];
+  reports(
+    await run(t, {
+      ...nested({ 'docs/a/index.html': '' }),
+      '404.html': notFound(),
+      'sitemap.xml': sitemap(...listed),
+    }),
+    /^sitemap\.xml: ".*\/docs\/a\/" is listed twice$/,
+    /^sitemap\.xml: ".*404\.html" is not the address of a page$/,
+  );
+});
+
+test('rule 14 fails on pages under docs/ with no sitemap', async (t) => {
+  const file = 'docs/a/index.html';
+  reports(await run(t, { [file]: page('', '', { file }) }), /^sitemap\.xml: missing$/);
+});
+
+test('rule 14 checks a sitemap even without docs pages, and ignores its comments', async (t) => {
+  const xml = sitemap('index.html').replace('</urlset>', '<!-- <loc>old</loc> --></urlset>');
+  reports(await run(t, { 'sitemap.xml': xml }));
+  reports(await run(t, { 'sitemap.xml': sitemap() }), /^sitemap\.xml: ".*\/serv\/" is missing$/);
 });
 
 test('the CLI checks site/dist from any directory', async (t) => {
