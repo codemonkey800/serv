@@ -58,6 +58,6 @@ Uploading from a phone needs only `--allow-upload`. Use it instead of `--write` 
 serv --allow-upload --auth you:pw ~/inbox
 ```
 
-serv listens on your network by default, and there it won't start with `--write` or any `--allow-*` switch unless you add a login: `--auth`, or `--username` and `--password`. See the write-mode [safety checks](write-mode.md#safety-checks).
+serv listens on your network by default, and there it won't start with `--write` or any `--allow-*` switch without a login: `--auth`, or `--username` and `--password`. See the write-mode [safety checks](write-mode.md#safety-checks).
 
 Over plain HTTP, the password and your files cross the network unencrypted. On a network you don't trust, use `--tls` or put serv [behind a reverse proxy](reverse-proxy.md). For more on logins, see [Logins and permissions](auth.md). For the banner, ports and addresses, see [Configuration](configuration.md#ports-and-addresses).
