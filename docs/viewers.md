@@ -47,8 +47,8 @@ The repeat button has three states:
 | Repeat all | The next file plays, and the first one follows the last |
 | Repeat one | The same file plays again, even with video autoplay off |
 
-- **Shuffle** plays the folder in a random order, each file once before any repeats. With repeat all, a new pass then starts, and not with the file that just played. Previous goes back through the files that played. Turning shuffle off carries on in folder order from the current file.
-- **Next and previous.** The buttons, the media keys and the system's media controls wrap around at both ends, whatever repeat is set to. A file that was playing keeps playing.
+- **Shuffle** plays the folder in a random order, each file once before any repeats. With repeat all, a new pass then starts, and not with the file that just played. Previous goes back through the files that played, and restarts the current one when there are none left. Turning shuffle off carries on in folder order from the current file.
+- **Next and previous.** The buttons, the media keys and the system's media controls go past either end of the folder to the other, whatever repeat is set to. A file that was playing keeps playing.
 - **Remembered settings.** The browser remembers repeat and shuffle, which the two viewers share, and video autoplay.
 - **Videos that won't play.** A video your browser can't decode is passed over when the playlist reaches it by itself. When you open it or step to it, you see why it won't play, with a download link. A folder where nothing plays stops after one pass.
 
