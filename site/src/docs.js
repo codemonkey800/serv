@@ -22,13 +22,16 @@
     const system = matchMedia('(prefers-color-scheme: dark)');
     const buttons = document.querySelectorAll('[data-theme-toggle]');
     const icons = { system: '#i-monitor', light: '#i-sun', dark: '#i-moon' };
-    let setting = 'system';
-    try {
-      const stored = localStorage.getItem(key);
-      if (stored === 'light' || stored === 'dark') setting = stored;
-    } catch {
-      // Use the system setting when storage is unavailable.
+    function storedSetting() {
+      try {
+        const stored = localStorage.getItem(key);
+        if (stored === 'light' || stored === 'dark') return stored;
+      } catch {
+        // Use the system setting when storage is unavailable.
+      }
+      return 'system';
     }
+    let setting = storedSetting();
 
     function render() {
       document.documentElement.dataset.theme = resolveTheme(setting, system.matches);
@@ -56,6 +59,12 @@
       });
     }
     system.addEventListener('change', render);
+    // Back can restore a page as it was left, with a theme that was changed on a later one.
+    addEventListener('pageshow', (event) => {
+      if (!event.persisted) return;
+      setting = storedSetting();
+      render();
+    });
     render();
     for (const button of buttons) button.hidden = false;
   }

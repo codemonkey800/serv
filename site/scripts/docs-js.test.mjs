@@ -123,6 +123,23 @@ test('a stored theme is applied on load', () => {
   assert.equal(icon.use.href, '#i-moon');
 });
 
+test('a page restored by Back takes the theme chosen since', () => {
+  const icon = toggle();
+  const { document, window, stored } = load({ toggles: [icon] });
+  stored['serv-site-theme'] = 'dark';
+
+  window.fire('pageshow', { persisted: false });
+  assert.equal(document.documentElement.dataset.theme, 'light');
+
+  window.fire('pageshow', { persisted: true });
+  assert.equal(document.documentElement.dataset.theme, 'dark');
+  assert.equal(icon.use.href, '#i-moon');
+
+  delete stored['serv-site-theme'];
+  window.fire('pageshow', { persisted: true });
+  assert.equal(icon.attributes['aria-label'], 'Theme: system');
+});
+
 test('loading on a page with no contents list does not throw', () => {
   // The docs home has no headings to mark; a guide with one section has a heading and no list.
   assert.doesNotThrow(() => load());
