@@ -74,7 +74,7 @@ Rules:
 - **Keep the README short.** About 250 lines. A new feature gets one line in Also included, or a Features block if it's a headline. Its details go in the matching guide.
 - **Keep the landing page in step.** When the README's pitch, feature copy or install commands change, update the matching copy in `site/src/index.html`. The site check fails if a `data-copy` command no longer appears in `README.md`. Its links to guides go to the site's pages (`docs/<name>/#section`), not to GitHub.
 - **The guides are site pages too.** Every `docs/*.md` but the excluded ones is published at `/serv/docs/<name>/`. [`site/README.md`](../../../site/README.md) says what a guide can hold.
-  - A new guide goes in `site/docs-manifest.mjs`, in a group or in `excluded`, or the build fails. A published one also raises the two counts in `site/scripts/docs-pages.test.mjs`.
+  - A new guide goes in `site/docs-manifest.mjs`, in a group or in `excluded`, or the build fails.
   - Don't rename or remove a guide's file: its address is public.
   - A renamed heading changes its anchor. The site check finds the broken links between site pages; search `README.md` and `CONTRIBUTING.md` for the old anchor yourself.
   - The manifest's description of `docs/comparison.md` repeats its row count, the versions checked and the month. Change them together.

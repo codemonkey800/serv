@@ -277,10 +277,19 @@ test('the real guides build into a site that passes every check, the same each t
   const first = await site('first');
   assert.deepEqual(await check({ distDir: first.outDir, repoRoot }), []);
 
+  const names = manifest.groups
+    .flatMap((group) => group.guides)
+    .map(({ file }) => file.replace(/\.md$/, ''));
   assert.ok(first.files.includes('docs/index.html'));
-  assert.equal(first.files.filter((file) => /^docs\/[^/]+\/index\.html$/.test(file)).length, 16);
+  assert.deepEqual(
+    first.files.filter((file) => /^docs\/[^/]+\/index\.html$/.test(file)),
+    names.map((name) => `docs/${name}/index.html`).sort(),
+  );
   const sitemap = await fs.readFile(path.join(first.outDir, 'sitemap.xml'), 'utf8');
-  assert.equal(sitemap.match(/<loc>/g).length, 18);
+  assert.deepEqual(
+    Array.from(sitemap.matchAll(/<loc>(.*)<\/loc>/g), (match) => match[1]),
+    [SITE, `${SITE}docs/`, ...names.map((name) => `${SITE}docs/${name}/`)],
+  );
 
   const second = await site('second');
   assert.deepEqual(second.files, first.files);

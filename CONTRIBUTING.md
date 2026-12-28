@@ -71,7 +71,7 @@ After building, run `serv site/dist` (or `cargo run -- site/dist`) and open the 
 
 Two things that fail the build are easy to miss:
 
-- A new `docs/*.md` file must be listed in [`site/docs-manifest.mjs`](site/docs-manifest.mjs), as a guide or as excluded. A new guide also raises two counts in `site/scripts/docs-pages.test.mjs`.
+- A new `docs/*.md` file must be listed in [`site/docs-manifest.mjs`](site/docs-manifest.mjs), as a guide or as excluded.
 - The guide pages copy the icons, logo, footer and theme script from `site/src/index.html`, so removing or renaming one there breaks them.
 
 See [`site/README.md`](site/README.md) for what a guide can hold and how its links, images and diagrams are converted.

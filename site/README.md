@@ -64,9 +64,7 @@ own copy of the theme code in `src/main.js`, and a test keeps the two in step.
    characters, not counting backticks, which mark code. No two pages share either.
 3. To keep a file off the site, add it to `excluded` instead, with the reason. A `docs/*.md`
    file in neither list fails the build and the check.
-4. Raise the two counts in `scripts/docs-pages.test.mjs`: the guide pages, and the sitemap's
-   addresses (the guides, the docs home and the landing page).
-5. Add it to the Documentation table in the root `README.md` and, if readers of the landing page
+4. Add it to the Documentation table in the root `README.md` and, if readers of the landing page
    should see it, to the Documentation section of `src/index.html`.
 
 ### What a guide can hold
