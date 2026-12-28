@@ -201,6 +201,19 @@ test('rule 2 resolves references from the folder of a nested page', async (t) =>
   );
 });
 
+test("rule 2 resolves links to the site's own address from its root", async (t) => {
+  const body = `<a href="${SITE}">home</a><a href="${SITE}docs/a/?q=1">a</a>
+    <a href="${SITE}docs/gone/">x</a>`;
+  reports(
+    await run(t, {
+      ...nested({ 'docs/a/index.html': body }),
+      '404.html': notFound(`<a href="${SITE}lost.html">y</a>`),
+    }),
+    /^docs\/a\/index\.html: <a href> ".*\/serv\/docs\/gone\/" does not resolve to a file$/,
+    /^404\.html: <a href> ".*\/serv\/lost\.html" does not resolve to a file$/,
+  );
+});
+
 test('rule 3 fails on root-relative URLs and <base>', async (t) => {
   reports(
     await run(t, {
@@ -497,6 +510,21 @@ test('rule 12 leaves a link to a missing page to rule 2', async (t) => {
   reports(
     await run(t, nested({ 'docs/a/index.html': '<a href="../gone/#x">x</a>' })),
     /^docs\/a\/index\.html: <a href> "\.\.\/gone\/#x" does not resolve to a file$/,
+  );
+});
+
+test("rule 12 checks the fragment of a link to the site's own address", async (t) => {
+  const body = `<a href="${url('docs/b/index.html')}#present">a</a><a href="${SITE}#here">b</a>
+    <a href="${url('docs/b/index.html')}#missing">c</a>`;
+  reports(
+    await run(t, {
+      ...nested({
+        'index.html': '<h2 id="here">Here</h2>',
+        'docs/a/index.html': body,
+        'docs/b/index.html': '<h2 id="present">Present</h2>',
+      }),
+    }),
+    /^docs\/a\/index\.html: <a href> ".*\/docs\/b\/#missing" has no matching id in docs\/b\/index\.html$/,
   );
 });
 

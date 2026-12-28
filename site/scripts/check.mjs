@@ -55,6 +55,9 @@ const opening = (page, name) => page.tags.filter((tag) => !tag.closing && tag.na
 const listedPages = (site) => htmlPages(site).filter((page) => page.path !== NOT_FOUND);
 const pageUrl = (file) => SITE_URL + file.replace(/(?<=^|\/)index\.html$/, '');
 const isLink = (ref) => isHref(ref) && (ref.tag.name === 'a' || ref.tag.name === 'area');
+// A link that spells out this site's address, as a URL to resolve from the site's root, or null.
+const ownAddress = (ref) =>
+  isLink(ref) && ref.url.startsWith(SITE_URL) ? ref.url.slice(SITE_URL.length) : null;
 
 /** The non-empty `content` of every `<meta {attribute}="{key}">`. */
 const metaValues = (page, attribute, key) =>
@@ -125,15 +128,21 @@ function documentBasics(site) {
   return problems;
 }
 
-// Rule 2: local references in HTML and CSS resolve. 404.html is rule 11's.
+// Rule 2: local references in HTML and CSS resolve, and so do links to this site's address.
+// 404.html's local references are rule 11's.
 function localReferences({ files, sources }) {
   const problems = [];
   for (const source of sources) {
-    if (source.path === '404.html' || !/\.(html?|css)$/i.test(source.path)) continue;
+    if (!/\.(html?|css)$/i.test(source.path)) continue;
     for (const ref of source.refs) {
-      // Root-relative URLs are rule 3's.
-      if (!FILE_ATTRS.has(ref.attr) || !isLocalFile(ref) || ref.url.startsWith('/')) continue;
-      if (!resolveFile(files, source.path, ref.url)) {
+      const own = ownAddress(ref);
+      if (own === null) {
+        // Root-relative URLs are rule 3's.
+        if (source.path === NOT_FOUND || ref.url.startsWith('/')) continue;
+        if (!FILE_ATTRS.has(ref.attr) || !isLocalFile(ref)) continue;
+      }
+      const [from, url] = own === null ? [source.path, ref.url] : ['index.html', own];
+      if (!resolveFile(files, from, url)) {
         problems.push(`${source.path}: ${where(ref)} ${quote(ref.url)} does not resolve to a file`);
       }
     }
@@ -356,11 +365,16 @@ function pageAnchors(site) {
   for (const page of pages.values()) {
     for (const ref of page.refs) {
       const hash = ref.url.indexOf('#') + 1;
-      if (!isLink(ref) || !isLocalFile(ref) || hash === 0 || hash === ref.url.length) continue;
+      const own = ownAddress(ref);
+      if (!isLink(ref) || hash === 0 || hash === ref.url.length) continue;
+      if (own === null && !isLocalFile(ref)) continue;
       let from = page.path;
       let url = ref.url;
-      // 404.html's local URLs start with /serv/ (rule 11), and no other page's start with /.
-      if (from === NOT_FOUND && url.startsWith(SITE_PATH)) {
+      if (own !== null) {
+        from = 'index.html';
+        url = own;
+      } else if (from === NOT_FOUND && url.startsWith(SITE_PATH)) {
+        // 404.html's local URLs start with /serv/ (rule 11), and no other page's start with /.
         from = 'index.html';
         url = url.slice(SITE_PATH.length);
       } else if (url.startsWith('/')) continue;
