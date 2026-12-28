@@ -1,0 +1,9 @@
+{
+  "name": "serv-site",
+  "private": true,
+  "devDependencies": {
+    "markdown-it": "15.1.1",
+    "markdown-it-anchor": "10.1.0",
+    "mermaid": "13.0.0"
+  }
+}
