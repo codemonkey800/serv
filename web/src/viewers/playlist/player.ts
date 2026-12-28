@@ -333,10 +333,17 @@ export interface MediaSessionOptions {
   metadata: () => { title: string; album: string; artwork: MediaImage[] };
 }
 
-/** Media Session: metadata and controls for the OS, until the calling component is disposed. */
+/** The `useMediaSession` call the OS media controls belong to: the latest one still alive. */
+let mediaOwner: object | null = null;
+
+/**
+ * Media Session: metadata and controls for the OS, until the calling component is disposed or a
+ * later call takes them over.
+ */
 export function useMediaSession(o: MediaSessionOptions) {
   const media = typeof navigator !== 'undefined' ? navigator.mediaSession : undefined;
   if (!media) return;
+  const owner = (mediaOwner = {});
   const handlers: [MediaSessionAction, MediaSessionActionHandler][] = [
     ['previoustrack', () => o.prev()],
     ['nexttrack', () => o.next()],
@@ -351,6 +358,9 @@ export function useMediaSession(o: MediaSessionOptions) {
     }
   }
   onCleanup(() => {
+    // Stepping between audio and video sets up the next viewer before this one is disposed.
+    if (mediaOwner !== owner) return;
+    mediaOwner = null;
     for (const [action] of handlers) {
       try {
         media.setActionHandler(action, null);
