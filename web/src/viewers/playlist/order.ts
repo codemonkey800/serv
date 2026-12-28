@@ -62,11 +62,18 @@ export function heard(s: Shuffle): Shuffle {
   return s.skipped ? { ...s, skipped: undefined } : s;
 }
 
-/** A file the user went to themselves: drops the redo tail, appends, marks played. */
-export function visit(s: Shuffle, path: string): Shuffle {
+/**
+ * A file the user went to themselves: drops the redo tail, appends, marks played. Once every one of
+ * `tracks` has played, it starts a new pass with only `path` in it, and `history` carries on. An
+ * empty `tracks` stands for a list that isn't known, which leaves the pass as it is.
+ */
+export function visit(s: Shuffle, path: string, tracks: Entry[]): Shuffle {
   const from = heard(s);
-  if (from.history[from.cursor] === path) return { ...from, played: mark(from.played, path) };
-  return append(from, path, from.played);
+  const done = new Set(from.played);
+  const usedUp = tracks.length > 0 && tracks.every((e) => done.has(e.path));
+  const played = usedUp ? [] : from.played;
+  if (from.history[from.cursor] === path) return { ...from, played: mark(played, path) };
+  return append(from, path, played);
 }
 
 /** A file passed over because it can't play: marked played, kept out of `history`. */

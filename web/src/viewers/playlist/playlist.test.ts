@@ -280,13 +280,26 @@ describe('shuffle', () => {
 
   it('records a file the user went to, dropping the redo tail', () => {
     const s: Shuffle = { history: [p('a'), p('b'), p('c')], cursor: 0, played: [p('a'), p('b'), p('c')] };
-    expect(visit(s, p('d'))).toEqual({
+    const tracks = ['a', 'b', 'c', 'd'].map((n) => e(n));
+    expect(visit(s, p('d'), tracks)).toEqual({
       history: [p('a'), p('d')],
       cursor: 1,
       played: [p('a'), p('b'), p('c'), p('d')],
     });
     // Going to the file that is already current changes nothing.
-    expect(visit(s, p('a'))).toEqual(s);
+    expect(visit(s, p('a'), tracks)).toEqual(s);
+  });
+
+  it('starts a new pass when the user goes to a file with every current track played', () => {
+    const tracks = ['a', 'b', 'c'].map((n) => e(n));
+    const [a, b, c] = tracks.map((t) => t.path);
+    const s: Shuffle = { history: [a, b, c], cursor: 2, played: [a, b, c] };
+    expect(visit(s, a, tracks)).toEqual({ history: [a, b, c, a], cursor: 3, played: [a] });
+    expect(visit(s, c, tracks)).toEqual({ history: [a, b, c], cursor: 2, played: [c] });
+    // A track added since is still to be played, so the pass isn't over.
+    expect(visit(s, a, [...tracks, e('d')]).played).toEqual([a, b, c]);
+    // Nor is it judged without the list.
+    expect(visit(s, a, []).played).toEqual([a, b, c]);
   });
 
   it('keeps a passed-over file out of the history', () => {
@@ -361,7 +374,7 @@ describe('shuffle', () => {
     const [a, b] = list(2).map((t) => t.path);
     const s = passOver(startShuffle(a), b);
     expect(heard(s).skipped).toBeUndefined();
-    expect(visit(s, b).skipped).toBeUndefined();
+    expect(visit(s, b, []).skipped).toBeUndefined();
   });
 
   it('never returns a removed file, from the candidates or the history', () => {
@@ -398,7 +411,7 @@ describe('shuffle', () => {
 
   it(`keeps the last ${HISTORY_MAX} files of the history`, () => {
     let s = startShuffle(p('0'));
-    for (let i = 1; i <= HISTORY_MAX + 20; i++) s = visit(s, p(String(i)));
+    for (let i = 1; i <= HISTORY_MAX + 20; i++) s = visit(s, p(String(i)), []);
     expect(s.history).toHaveLength(HISTORY_MAX);
     expect(s.cursor).toBe(HISTORY_MAX - 1);
     expect(s.history[s.cursor]).toBe(p(String(HISTORY_MAX + 20)));

@@ -34,6 +34,8 @@ type Options = Partial<Pick<PlaylistOptions, 'kind' | 'advance' | 'onReplay' | '
   at?: Entry;
   /** The archive the siblings are entries of. */
   archive?: string;
+  /** Start as the frame does before its listing is in: `pending`, with only the current file. */
+  pending?: boolean;
 };
 
 /**
@@ -47,6 +49,7 @@ function mount(siblings: Entry[], o: Options = {}) {
   flush();
 
   const [sibs, setSibs] = createSignal(siblings, { ownedWrite: true });
+  const [pending, setPending] = createSignal(!!o.pending, { ownedWrite: true });
   const onEnded = vi.fn(() => {
     const i = sibs().findIndex((x) => x.path === currentPath());
     navigate(urlFor(sibs()[(i + 1) % sibs().length]));
@@ -73,7 +76,8 @@ function mount(siblings: Entry[], o: Options = {}) {
       <Viewer
         entry={current()}
         src={'/raw' + current().path}
-        siblings={sibs()}
+        siblings={pending() ? [current()] : sibs()}
+        pending={pending()}
         onEnded={onEnded}
         setActions={() => {}}
       />
@@ -85,6 +89,10 @@ function mount(siblings: Entry[], o: Options = {}) {
   return {
     ...r,
     onEnded,
+    listed() {
+      setPending(false);
+      flush();
+    },
     setSiblings: (next: Entry[]) => {
       setSibs(next);
       flush();
@@ -102,6 +110,11 @@ function mount(siblings: Entry[], o: Options = {}) {
     },
     end() {
       el.dispatchEvent(new Event('ended'));
+      flush();
+    },
+    /** The element's `playing`. */
+    started() {
+      el.dispatchEvent(new Event('playing'));
       flush();
     },
     /** The user's own move: a frame arrow, a swipe, Back. */
@@ -343,6 +356,92 @@ describe('shuffle', () => {
     expect(here()).toBe(url(b));
     t.act(t.pl.prev);
     expect(here()).toBe(url(c));
+  });
+
+  /** Shuffles a-d until the playlist stops: a, d, c, b. */
+  function finishPass() {
+    setShuffle(true);
+    const t = mount([a, b, c, d], { rng });
+    for (const x of [d, c, b]) {
+      t.started();
+      t.end();
+      expect(here()).toBe(url(x));
+    }
+    // The last file, which the playlist reached by itself, ends the pass when it ends.
+    t.started();
+    t.end();
+    expect(here()).toBe(url(b));
+    return t;
+  }
+
+  it.each([
+    ['the frame', (t: ReturnType<typeof mount>) => t.visit(a)],
+    ['the playlist', (t: ReturnType<typeof mount>) => t.act(() => t.pl.goTo(a))],
+  ])('starts a new pass with a file picked from %s after a finished one', (_, pick) => {
+    const t = finishPass();
+    pick(t);
+    for (const x of [d, c, b, b]) {
+      t.started();
+      t.end();
+      expect(here()).toBe(url(x));
+    }
+  });
+
+  it('keeps the history when a new pass starts', () => {
+    const t = finishPass();
+    t.visit(a);
+    t.act(t.pl.prev);
+    expect(here()).toBe(url(b));
+    t.act(t.pl.prev);
+    expect(here()).toBe(url(c));
+  });
+
+  it('starts a new pass when the folder is reopened, once its listing is in', () => {
+    finishPass().unmount();
+    const t = mount([a, b, c, d], { at: a, rng, pending: true });
+    t.listed();
+    t.started();
+    t.end();
+    expect(here()).toBe(url(d));
+  });
+
+  it('leaves an unfinished pass alone while the listing is on its way', () => {
+    setShuffle(true);
+    const first = mount([a, b, c, d], { rng });
+    first.end();
+    first.unmount();
+    // Back on a, which has played: alone in a pending listing, it would look like the whole pass.
+    const t = mount([a, b, c, d], { at: a, rng, pending: true });
+    t.listed();
+    t.end();
+    expect(here()).toBe(url(c));
+  });
+
+  it('starts a new pass when the file the last one ended on is played again', () => {
+    const t = finishPass();
+    t.started();
+    for (const x of [d, c, a, a]) {
+      t.end();
+      expect(here()).toBe(url(x));
+      t.started();
+    }
+  });
+
+  it('keeps a finished pass finished while repeat one replays its last file', () => {
+    const t = finishPass();
+    t.started();
+    // That was the user playing it again; finish the new pass too.
+    for (const x of [d, c, a]) {
+      t.end();
+      expect(here()).toBe(url(x));
+      t.started();
+    }
+    t.act(() => setRepeat('one'));
+    t.end();
+    t.started();
+    t.act(() => setRepeat('off'));
+    t.end();
+    expect(here()).toBe(url(a));
   });
 
   it('keeps the pass across a file of another kind', () => {

@@ -45,6 +45,8 @@ interface Session {
    * A path, not a flag, so it is already false for any other file the user goes to.
    */
   auto: string | null;
+  /** The file whose end stopped the playlist, until something plays. */
+  over: string | null;
   /** Unplayable files passed over since something last played. */
   skips: number;
 }
@@ -114,26 +116,30 @@ export function createPlaylist(o: PlaylistOptions): Playlist {
   };
   /** The current file, read without tracking. */
   const here = () => untrack(() => o.props.entry.path);
+  /** The tracks, read without tracking; none while the listing is still on its way. */
+  const listed = () => untrack(() => (o.props.pending ? [] : tracks()));
   /** The session of the current file's folder, started here if the folder is new. */
   const ensure = (): Session =>
     untrack(() => {
       const file = o.props.entry.path;
       const scope = scopeOf(file);
       if (session?.scope !== scope) {
-        session = { scope, shuffle: shuffle() ? startShuffle(file) : null, expect: file, play: null, auto: null, skips: 0 };
+        const fresh = shuffle() ? startShuffle(file) : null;
+        session = { scope, shuffle: fresh, expect: file, play: null, auto: null, over: null, skips: 0 };
       }
       return session;
     });
 
   // A path this module didn't ask for is the user's move.
   createEffect(
-    () => ({ file: current(), scope: scopeOf(current()) }),
+    // `pending` too: whether a shuffle pass is used up can only be told once the listing is in.
+    () => ({ file: current(), scope: scopeOf(current()), pending: !!o.props.pending }),
     ({ file }) => {
       const s = ensure();
       if (s.expect !== file) {
         s.auto = null;
         s.play = null;
-        if (s.shuffle) s.shuffle = visit(s.shuffle, file);
+        if (s.shuffle) s.shuffle = visit(s.shuffle, file, listed());
       }
       s.expect = null;
     },
@@ -219,7 +225,7 @@ export function createPlaylist(o: PlaylistOptions): Playlist {
   const goTo = (e: Entry | null) => {
     if (!e) return;
     const s = ensure();
-    if (s.shuffle && e.path !== here()) s.shuffle = visit(s.shuffle, e.path);
+    if (s.shuffle && e.path !== here()) s.shuffle = visit(s.shuffle, e.path, listed());
     move(e);
   };
 
@@ -241,7 +247,10 @@ export function createPlaylist(o: PlaylistOptions): Playlist {
       shuffle: s.shuffle,
       rng,
     });
-    if (out.do === 'stop') return;
+    if (out.do === 'stop') {
+      s.over = file;
+      return;
+    }
     if (out.do === 'replay') {
       o.onReplay?.();
       const el = o.media();
@@ -264,7 +273,9 @@ export function createPlaylist(o: PlaylistOptions): Playlist {
     const s = ensure();
     s.skips = 0;
     s.auto = null;
-    if (s.shuffle) s.shuffle = heard(s.shuffle);
+    // Playing the file the playlist stopped on is going to it again.
+    if (s.shuffle) s.shuffle = s.over === here() ? visit(s.shuffle, here(), listed()) : heard(s.shuffle);
+    s.over = null;
   };
 
   /** Where passing over `file` leads. Repeat one counts as off: it can't be reached by itself. */
