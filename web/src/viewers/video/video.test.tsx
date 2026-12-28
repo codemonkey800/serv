@@ -1,10 +1,13 @@
 import { fireEvent as fire, render, screen } from '@solidjs/testing-library';
-import { createSignal, flush } from 'solid-js';
+import { createMemo, createSignal, flush } from 'solid-js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Entry, MetaResponse, SubtitleTrack } from '../../api/types';
+import { entry as zipEntry, navigate, path as routePath, viewUrl } from '../../app/router';
 import { useShortcut } from '../../lib/keys';
 import type { ViewerAction, ViewerProps } from '../types';
 import VideoViewer from '.';
+import { resetPlaylist } from '../playlist/player';
+import { setRepeat, setShuffle } from '../playlist/settings';
 import {
   RESUME_MAX,
   SPEED_KEY,
@@ -80,6 +83,9 @@ function key(k: string, init: KeyboardEventInit = {}) {
 
 beforeEach(() => {
   localStorage.clear();
+  resetPlaylist();
+  navigate('/?view');
+  flush();
   vi.spyOn(HTMLMediaElement.prototype, 'canPlayType').mockReturnValue('maybe');
 });
 
@@ -468,5 +474,263 @@ describe('codec fallback', () => {
     expect(screen.getByRole('heading')).toHaveTextContent("This browser can't play MKV (video/x-matroska)");
     expect(screen.getByText(/vp9 video/)).toBeInTheDocument();
     expect(screen.getByText(/^Download/)).toBeInTheDocument();
+  });
+});
+
+// ---- playlist ----
+
+describe('playlist', () => {
+  const [a, b, c, d] = ['a.mp4', 'b.mp4', 'c.mp4', 'd.mp4'].map((n) => entry(n));
+  const notes = entry('notes.txt', { kind: 'text', mime: 'text/plain' });
+  const here = () => location.pathname + location.search;
+  const url = (e: Entry) => `${e.path}?view`;
+  const button = (name: string) => screen.getByRole('button', { name });
+
+  let play: ReturnType<typeof vi.fn<() => Promise<void>>>;
+  beforeEach(() => {
+    stubApi();
+    play = vi.fn(() => Promise.resolve());
+    vi.spyOn(HTMLMediaElement.prototype, 'play').mockImplementation(play);
+  });
+
+  /**
+   * The video viewer in a stand-in frame: the current file follows the route and `onEnded` steps to
+   * the next sibling, as the viewer frame does.
+   */
+  function mount(siblings: Entry[], o: { at?: Entry; archive?: string } = {}) {
+    const urlFor = (x: Entry) => (o.archive ? viewUrl(o.archive, x.path) : viewUrl(x.path));
+    const currentPath = () => zipEntry() ?? routePath();
+    const srcOf = (x: Entry) =>
+      o.archive ? `/__serv/zip/entry?path=${o.archive}&entry=${encodeURIComponent(x.path)}` : x.path;
+    navigate(urlFor(o.at ?? siblings[0]));
+    flush();
+    const onEnded = vi.fn(() => {
+      const i = siblings.findIndex((x) => x.path === currentPath());
+      navigate(urlFor(siblings[(i + 1) % siblings.length]));
+    });
+    function Frame() {
+      const current = createMemo(() => siblings.find((x) => x.path === currentPath()) ?? siblings[0]);
+      return (
+        <VideoViewer
+          entry={current()}
+          src={srcOf(current())}
+          siblings={siblings}
+          onEnded={onEnded}
+          setActions={() => {}}
+        />
+      );
+    }
+    const r = render(() => <Frame />);
+    flush();
+    const video = vid(r.container);
+    let paused = true;
+    Object.defineProperty(video, 'paused', { configurable: true, get: () => paused });
+    return {
+      ...r,
+      video,
+      onEnded,
+      playing: () => (paused = false),
+      end() {
+        // As in a browser, where `paused` is already true when `ended` fires.
+        paused = true;
+        fireEvent(video, new Event('ended'));
+      },
+    };
+  }
+
+  it('moves on to the next video when one ends, on the same player', () => {
+    const t = mount([a, notes, b]);
+    const wrap = t.container.querySelector('.vvwrap');
+    t.end();
+    expect(here()).toBe(url(b));
+    expect(t.onEnded).not.toHaveBeenCalled();
+    expect(vid(t.container)).toBe(t.video);
+    expect(t.container.querySelector('.vvwrap')).toBe(wrap);
+    expect(t.video).toHaveAttribute('src', b.path);
+    expect(play).toHaveBeenCalledOnce();
+    expect(play.mock.contexts).toEqual([t.video]);
+  });
+
+  it('lets the frame step when its next file is the next video', () => {
+    const t = mount([a, b]);
+    t.end();
+    expect(t.onEnded).toHaveBeenCalledOnce();
+    expect(here()).toBe(url(b));
+    expect(play).toHaveBeenCalledOnce();
+  });
+
+  it('stays put with autoplay off, which is remembered, and still clears the resume entry', () => {
+    const t = mount([a, b]);
+    const auto = button('Autoplay next video');
+    expect(auto).toHaveAttribute('aria-pressed', 'true');
+    click(auto);
+    expect(auto).toHaveAttribute('aria-pressed', 'false');
+    expect(localStorage.getItem('serv:autoplay')).toBe('0');
+    saveResume(resumeKey(a), 40, 100);
+    t.end();
+    expect(here()).toBe(url(a));
+    expect(t.onEnded).not.toHaveBeenCalled();
+    expect(play).not.toHaveBeenCalled();
+    expect(loadResume(resumeKey(a))).toBeNull();
+  });
+
+  it('plays the same video from the start with repeat one', () => {
+    const t = mount([a, b]);
+    click(button('Repeat'));
+    click(button('Repeat all'));
+    t.video.currentTime = 40;
+    fireEvent(t.video, new Event('timeupdate'));
+    saveResume(resumeKey(a), 40, 100);
+    t.end();
+    expect(here()).toBe(url(a));
+    expect(t.video.currentTime).toBe(0);
+    expect(play).toHaveBeenCalledOnce();
+    expect(t.onEnded).not.toHaveBeenCalled();
+    expect(loadResume(resumeKey(a))).toBeNull();
+    expect(screen.queryByText(/Resuming from/)).toBeNull();
+    // Nor is the old position written back on the way out.
+    t.unmount();
+    expect(loadResume(resumeKey(a))).toBeNull();
+  });
+
+  it('resumes a video it reaches by itself only when that one has a saved position', () => {
+    saveResume(resumeKey(b), 120, 300);
+    const t = mount([a, b, c]);
+    fireEvent(t.video, new Event('loadedmetadata'));
+    t.end();
+    fireEvent(t.video, new Event('loadedmetadata'));
+    expect(t.video.currentTime).toBe(120);
+    expect(screen.getByRole('status')).toHaveTextContent('Resuming from 2:00');
+    expect(play).toHaveBeenCalledOnce();
+
+    // A new src starts at 0 in a browser.
+    t.video.currentTime = 0;
+    t.end();
+    fireEvent(t.video, new Event('loadedmetadata'));
+    expect(here()).toBe(url(c));
+    expect(t.video.currentTime).toBe(0);
+    expect(screen.queryByText(/Resuming from/)).toBeNull();
+  });
+
+  it('stops after the last video with repeat off and wraps with repeat all', () => {
+    const t = mount([a, b, c], { at: c });
+    t.end();
+    expect(here()).toBe(url(c));
+    expect(play).not.toHaveBeenCalled();
+    setRepeat('all');
+    flush();
+    t.end();
+    expect(here()).toBe(url(a));
+    expect(play).toHaveBeenCalledOnce();
+  });
+
+  it('follows the shuffled order, and previous goes back through what played', () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0.99);
+    const t = mount([a, b, c, d]);
+    click(button('Shuffle'));
+    expect(button('Shuffle')).toHaveAttribute('aria-pressed', 'true');
+    t.end();
+    expect(here()).toBe(url(d));
+    t.end();
+    expect(here()).toBe(url(c));
+    click(button('Previous video'));
+    expect(here()).toBe(url(d));
+    click(button('Previous video'));
+    expect(here()).toBe(url(a));
+    expect(t.onEnded).not.toHaveBeenCalled();
+    setShuffle(false);
+    flush();
+    t.end();
+    expect(here()).toBe(url(b));
+  });
+
+  it('steps with its previous and next buttons, playing only if the video was', () => {
+    const t = mount([a, notes, b]);
+    const group = screen.getByRole('group', { name: 'Playlist' });
+    expect([...group.querySelectorAll('button')].map((x) => x.getAttribute('aria-label'))).toEqual([
+      'Previous video',
+      'Next video',
+      'Autoplay next video',
+      'Repeat',
+      'Shuffle',
+    ]);
+    expect(button('Previous video')).toHaveAttribute('title', 'Previous video (p)');
+    expect(button('Next video')).toHaveAttribute('title', 'Next video (n)');
+    click(button('Next video'));
+    expect(here()).toBe(url(b));
+    expect(play).not.toHaveBeenCalled();
+    t.playing();
+    click(button('Previous video'));
+    expect(here()).toBe(url(a));
+    expect(play).toHaveBeenCalledOnce();
+    expect(vid(t.container)).toBe(t.video);
+  });
+
+  it('takes n, p, r and s', () => {
+    mount([a, b, c]);
+    key('n');
+    expect(here()).toBe(url(b));
+    key('p');
+    expect(here()).toBe(url(a));
+    key('r');
+    expect(button('Repeat all')).toHaveAttribute('aria-pressed', 'true');
+    key('s');
+    expect(button('Shuffle')).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  it('gives the OS media controls the video and its folder, and takes them back', () => {
+    const handlers = new Map<string, (() => void) | null>();
+    const session = {
+      metadata: null as unknown,
+      setActionHandler: vi.fn((action: string, h: (() => void) | null) => handlers.set(action, h)),
+    };
+    vi.stubGlobal('navigator', Object.assign(Object.create(navigator), { mediaSession: session }));
+    class FakeMetadata {
+      constructor(public init: { title: string; album: string; artwork: unknown[] }) {}
+    }
+    vi.stubGlobal('MediaMetadata', FakeMetadata);
+    const pause = vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {});
+
+    const t = mount([a, b, c]);
+    const metadata = () => (session.metadata as FakeMetadata).init;
+    expect(metadata()).toEqual({ title: 'a', album: 'd', artwork: [] });
+    handlers.get('nexttrack')?.();
+    flush();
+    expect(here()).toBe(url(b));
+    expect(metadata().title).toBe('b');
+    handlers.get('previoustrack')?.();
+    flush();
+    expect(here()).toBe(url(a));
+    handlers.get('play')?.();
+    expect(play).toHaveBeenCalledOnce();
+    handlers.get('pause')?.();
+    expect(pause).toHaveBeenCalledOnce();
+
+    t.unmount();
+    for (const action of ['previoustrack', 'nexttrack', 'play', 'pause']) expect(handlers.get(action)).toBeNull();
+    expect(session.metadata).toBeNull();
+  });
+
+  it('leaves the next video in place when the browser refuses to play it', async () => {
+    play.mockImplementation(() => Promise.reject(new DOMException('', 'NotAllowedError')));
+    const t = mount([a, b, c]);
+    t.end();
+    await settle();
+    expect(here()).toBe(url(b));
+    expect(vid(t.container)).toBe(t.video);
+    expect(play).toHaveBeenCalledOnce();
+    // Nothing is left pending: a later move while paused plays nothing.
+    click(button('Next video'));
+    expect(here()).toBe(url(c));
+    expect(play).toHaveBeenCalledOnce();
+  });
+
+  it('moves on inside an archive', () => {
+    const [x, y] = ['x.mp4', 'y.mp4'].map((n) => entry(n, { path: 'clips/' + n }));
+    const t = mount([x, notes, y], { archive: '/d/a.zip' });
+    t.end();
+    expect(here()).toBe('/d/a.zip?view&entry=clips%2Fy.mp4');
+    expect(t.video).toHaveAttribute('src', '/__serv/zip/entry?path=/d/a.zip&entry=clips%2Fy.mp4');
+    expect(play).toHaveBeenCalledOnce();
   });
 });

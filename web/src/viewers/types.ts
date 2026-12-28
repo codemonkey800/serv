@@ -16,7 +16,7 @@ export interface ViewerProps {
   siblings: Entry[];
   /** True until the folder or archive listing is in, while `siblings` holds only this file. */
   pending?: boolean;
-  /** Advance to the next file (audio, slideshow). */
+  /** Advance to the next file (audio, video, slideshow). */
   onEnded: () => void;
   /** Toolbar buttons this viewer adds. */
   setActions: (a: ViewerAction[]) => void;

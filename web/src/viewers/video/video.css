@@ -10,9 +10,14 @@
 .vbar .menu .mi{color:var(--c-text)}
 .vbar .menu.spd{min-width:150px}
 .vbar .mhead.note{max-width:260px;white-space:normal}
+/* The playlist buttons sit on the left, the player's own on the right. */
+.vpl{display:flex;gap:2px;margin-right:auto}
 .vtoast{position:absolute;left:var(--s-4);bottom:92px;display:flex;align-items:center;gap:var(--s-3);padding:8px 8px 8px var(--s-4);border-radius:var(--r-md);background:var(--c-surface);border:1px solid var(--c-border-strong);color:var(--c-text);box-shadow:var(--sh-pop);font-size:var(--fs-sm);z-index:8}
 .vtoast .btn{height:28px;padding:0 10px}
 @container (max-width:700px){
+  /* Eight buttons have to fit a 320px screen in one row. */
+  .vbar{gap:0;padding-inline:4px}
+  .vpl{gap:0}
   .vbar .ibtn{width:32px}
   .vbar .lblbtn{width:auto}
   .vtoast{top:8px;bottom:auto;left:8px;right:8px}

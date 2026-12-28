@@ -6,6 +6,10 @@ import { isServUrl } from '../../app/prefix';
 import { Icon } from '../../lib/icons';
 import { useShortcut } from '../../lib/keys';
 import Fallback from '../fallback';
+import { AutoplayButton, RepeatButton, ShuffleButton } from '../playlist/controls';
+import { IconNext, IconPrev } from '../playlist/icons';
+import { createPlaylist, useMediaSession } from '../playlist/player';
+import { videoAutoplay } from '../playlist/settings';
 import type { Entry, ViewerProps } from '../types';
 import { IconCc, IconFit, IconPip } from './icons';
 import {
@@ -51,9 +55,9 @@ interface Reason {
 }
 
 /**
- * Video viewer: native controls plus sidecar subtitles, a speed menu, fullscreen,
- * picture-in-picture, resume position and keyboard shortcuts. Falls back when the browser
- * can't play the codec or container.
+ * Video viewer with the folder as its playlist: native controls plus sidecar subtitles, a speed
+ * menu, fullscreen, picture-in-picture, resume position and keyboard shortcuts. Falls back when the
+ * browser can't play the codec or container.
  */
 export default function VideoViewer(props: ViewerProps) {
   let video: HTMLVideoElement | undefined;
@@ -174,10 +178,13 @@ export default function VideoViewer(props: ViewerProps) {
     clearTimeout(toastTimer);
     setResumeAt(null);
   };
-  const startOver = () => {
+  const forgetResume = () => {
     const k = untrack(key);
     if (k) clearResume(k);
     last = null;
+  };
+  const startOver = () => {
+    forgetResume();
     if (video) video.currentTime = 0;
     hideToast();
   };
@@ -247,14 +254,34 @@ export default function VideoViewer(props: ViewerProps) {
     pendingSeek = null;
     p?.();
   };
+
+  // ---- playlist ----
+  const live = () => (video && video.isConnected && !untrack(fallback) ? video : null);
+  const pl = createPlaylist({
+    kind: 'video',
+    props,
+    media: live,
+    advance: videoAutoplay,
+    onReplay: forgetResume,
+  });
   const onEnded = () => {
-    const k = untrack(key);
-    if (k) clearResume(k);
-    last = null;
+    // First, so that the file that just ended has no saved position when the playlist moves on.
+    forgetResume();
+    pl.ended();
   };
+  useMediaSession({
+    prev: pl.prev,
+    next: pl.next,
+    play: () => void live()?.play()?.catch(() => {}),
+    pause: () => live()?.pause(),
+    metadata: () => {
+      const { name, path } = props.entry;
+      const dot = name.lastIndexOf('.');
+      return { title: dot > 0 ? name.slice(0, dot) : name, album: path.split('/').slice(-2, -1)[0] ?? '', artwork: [] };
+    },
+  });
 
   // ---- fullscreen and picture-in-picture ----
-  const live = () => (video && video.isConnected && !untrack(fallback) ? video : null);
   const toggleFullscreen = () => {
     const v = live();
     if (!v) return;
@@ -355,6 +382,7 @@ export default function VideoViewer(props: ViewerProps) {
           onLoadedMetadata={onLoadedMetadata}
           onTimeUpdate={onTimeUpdate}
           onPause={save}
+          onPlaying={pl.started}
           onEnded={onEnded}
         >
           <For each={tracks()}>
@@ -379,6 +407,17 @@ export default function VideoViewer(props: ViewerProps) {
           </div>
         </Show>
         <div class="vbar" ref={(el) => (bar = el)}>
+          <div class="vpl" role="group" aria-label="Playlist">
+            <button class="ibtn" aria-label="Previous video" title="Previous video (p)" data-prev onClick={() => pl.prev()}>
+              <IconPrev />
+            </button>
+            <button class="ibtn" aria-label="Next video" title="Next video (n)" data-next onClick={() => pl.next()}>
+              <IconNext />
+            </button>
+            <AutoplayButton />
+            <RepeatButton />
+            <ShuffleButton />
+          </div>
           <div class="pop">
             <button
               class="ibtn"
