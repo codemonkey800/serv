@@ -17,8 +17,8 @@ The code, text and Markdown viewers can also edit the file. See [Editing in the 
 | Kind      | Formats | Notes |
 | --------- | ------- | ----- |
 | Image     | png, jpg, jpeg, gif, webp, avif, bmp, ico, svg, apng, tif, tiff, heic, heif | Zoom, rotate, EXIF info, slideshow. TIFF shows only in browsers that decode it, such as Safari |
-| Video     | mp4, m4v, webm, mov, mkv, ogv, avi | Subtitles from same-folder `.vtt` and `.srt` files, playback speed, picture in picture, resume |
-| Audio     | mp3, m4a, aac, ogg, oga, opus, wav, flac, weba | Plays the folder as a playlist. Shows the folder's cover image (`cover`, `folder` or `front`), or else the track's [embedded cover art](#video-thumbnails-and-metadata) |
+| Video     | mp4, m4v, webm, mov, mkv, ogv, avi | Plays the folder as a [playlist](#playlists). Subtitles from same-folder `.vtt` and `.srt` files, playback speed, picture in picture, resume |
+| Audio     | mp3, m4a, aac, ogg, oga, opus, wav, flac, weba | Plays the folder as a [playlist](#playlists). Shows the folder's cover image (`cover`, `folder` or `front`), or else the track's [embedded cover art](#video-thumbnails-and-metadata) |
 | PDF       | pdf | pdf.js, with find, outline, zoom, passwords and a dark-mode invert |
 | Markdown  | md, markdown, mdx | Rendered and sanitized, with footnotes, task lists and Mermaid diagrams, which can use `$$` math, `fa:` icons (Font Awesome solid), the hand-drawn look and the ELK and grid layouts |
 | Code      | rs, ts, js, py, go, c, sh, toml, yaml, css, sql and many more, plus Dockerfile and Makefile | Syntax highlighting for dozens of languages with Shiki, line wrap and copy |
@@ -32,6 +32,25 @@ The code, text and Markdown viewers can also edit the file. See [Editing in the 
 Anything else gets a card with download and raw-file links.
 
 The viewer keys are in [Keyboard shortcuts](keyboard-shortcuts.md).
+
+## Playlists
+
+The video and audio viewers treat the folder as a playlist: its videos or its audio files, in the browser's sort order. Inside an archive, it's the files in the same archive folder.
+
+When a file ends, the next one starts. Video has an **Autoplay next video** button, on by default. Turn it off and a video ends and stays put.
+
+The repeat button has three states:
+
+| Repeat     | At the end of a file |
+| ---------- | -------------------- |
+| Off        | The next file plays, and the playlist stops after the last one |
+| Repeat all | The next file plays, and the first one follows the last |
+| Repeat one | The same file plays again, even with video autoplay off |
+
+- **Shuffle** plays the folder in a random order, each file once before any repeats. With repeat all, a new pass then starts, and not with the file that just played. Previous goes back through the files that played. Turning shuffle off carries on in folder order from the current file.
+- **Next and previous.** The buttons, the media keys and the system's media controls wrap around at both ends, whatever repeat is set to. A file that was playing keeps playing.
+- **Remembered settings.** The browser remembers repeat and shuffle, which the two viewers share, and video autoplay.
+- **Videos that won't play.** A video your browser can't decode is passed over when the playlist reaches it by itself. When you open it or step to it, you see why it won't play, with a download link. A folder where nothing plays stops after one pass.
 
 ## Browser codecs
 

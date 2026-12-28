@@ -63,6 +63,8 @@ The search box also takes size and date filters, such as `size:>100mb` and `newe
 | `Esc`      | Close the viewer, or the open menu or dialog first |
 | `E`        | Edit the file, in the code, text and Markdown viewers, with `--allow-edit` |
 
+`←` / `→` follow the folder. In the video and audio viewers, `n` / `p` follow the [playlist](viewers.md#playlists).
+
 ## Image
 
 | Key                | Action |
@@ -83,10 +85,18 @@ The search box also takes size and date filters, such as `size:>100mb` and `newe
 | `Shift+←` / `Shift+→`     | Seek back or forward 5 seconds |
 | `f`                       | Fullscreen |
 | `m`                       | Mute |
+| `n`, `p`                  | Next or previous video in the playlist |
+| `r`                       | Change repeat: off, all, one |
+| `s`                       | Turn shuffle on or off |
 
 ## Audio
 
-`Space` plays or pauses.
+| Key        | Action |
+| ---------- | ------ |
+| `Space`    | Play or pause |
+| `n`, `p`   | Next or previous track in the playlist |
+| `r`        | Change repeat: off, all, one |
+| `s`        | Turn shuffle on or off |
 
 ## PDF
 

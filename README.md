@@ -57,13 +57,13 @@ Click a file, or add `?view` to its URL, to open it in a viewer. The arrow keys 
 | | |
 | --- | --- |
 | ![Image viewer showing EXIF details](docs/images/viewer-image.jpg) | ![Video player with subtitles](docs/images/viewer-video.jpg) |
-| **Images.** Zoom, rotate, EXIF details and a slideshow. | **Video.** Subtitles from nearby `.vtt` and `.srt` files, playback speed, picture in picture and resume. |
+| **Images.** Zoom, rotate, EXIF details and a slideshow. | **Video.** Plays the folder as a playlist, with repeat and shuffle. Subtitles from nearby `.vtt` and `.srt` files, playback speed, picture in picture and resume. |
 | ![Markdown viewer rendering a Mermaid diagram](docs/images/viewer-markdown.png) | ![Code viewer with Rust syntax highlighting](docs/images/viewer-code.png) |
 | **Markdown.** Sanitized rendering with Mermaid diagrams, footnotes and task lists. | **Code.** Syntax highlighting for dozens of languages, with line wrap and copy. |
 | ![CSV viewer filtering 2,500 rows](docs/images/viewer-csv.png) | ![PDF viewer showing a report](docs/images/viewer-pdf.png) |
 | **CSV and TSV.** A virtualized table with a filter box. | **PDF.** Rendered with pdf.js, with find, outline, zoom and a dark-mode invert. |
 | ![JSON viewer showing a collapsible tree](docs/images/viewer-json.png) | ![Audio player with a playlist of the folder](docs/images/viewer-audio.png) |
-| **JSON.** A collapsible tree with a raw view. | **Audio.** Plays the whole folder as a playlist. |
+| **JSON.** A collapsible tree with a raw view. | **Audio.** Plays the whole folder as a playlist, with repeat and shuffle. |
 
 Fonts, zip archives and HTML have viewers too.
 
