@@ -267,6 +267,19 @@ The listing gives each file a type icon, a monospaced filename, a short descript
 
 With motion allowed, the selection fill changes over 150ms and the capture wipes open over 320ms, horizontally beside the list and vertically within it. The initial capture can wipe once on entry. The reduced-motion version keeps the same selection and layout with immediate changes.
 
+## Docs pages
+
+The guides under `docs/` use the same sheet, type and tokens. `src/docs.css` adds what long reading needs.
+
+- **Three columns.** The guide list (216px), the guide (up to 760px) and its contents (216px), inside the shared gutter and at least 40px apart. The side columns stick and scroll by themselves. The current guide and the section being read take the blue wash and accent text. A guide with one section or none leaves the contents column empty.
+- **At 1080px and below**, one 56px sticky row replaces the header and both side columns: the brand, **On this page** and **Menu**. The two panels span the screen in the surface tone, and one is open at a time. The contents panel stops at 55% of the screen's height, so the section jumped to shows below it. Menu lists the guides in three columns, and in one at 760px and below.
+- **Headings.** A hairline sets off each `h2`. A `#` link to the heading shows on hover or focus, and always where there is no hover.
+- **Code blocks** are command strips: inset surface, hairline, control radius. Long lines scroll inside. Only shell blocks have Copy, which becomes a 44px button behind a rule at 760px and below. There is no syntax highlighting.
+- **Tables** scroll inside their own box, with hairlines between rows. A fade at an edge of a table or code block shows there is more to scroll to.
+- **Notes** are bordered boxes with the control radius and a titled first line, with no color fill.
+- **Diagrams** are one SVG drawn in the page's tokens, so they follow the theme, inside a hairline frame with the media radius. A wide one scrolls sideways before its text gets too small.
+- **The docs home** is a large heading, then one band per group with a hairline list of titles and descriptions.
+
 ## Do's and Don'ts
 
 ### Do

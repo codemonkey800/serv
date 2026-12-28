@@ -54,12 +54,13 @@ Where things live:
 | File | Holds |
 |---|---|
 | `README.md` | The pitch: hero, Features (one `###` per headline feature, each a one-line claim, a command and a picture), Also included (one line per smaller feature, linking to its doc), Install, Quick start (five commands at most), Why serv (the trimmed comparison table), Documentation (a table of links), Security and limits (about five bullets). Reference detail never goes here |
-| `docs/file-browser.md`, `docs/viewers.md`, `docs/write-mode.md`, `docs/auth.md`, `docs/webdav.md`, `docs/reverse-proxy.md`, `docs/keyboard-shortcuts.md` | user guides, one per area |
+| `docs/file-browser.md`, `docs/viewers.md`, `docs/write-mode.md`, `docs/phone-uploads.md`, `docs/auth.md`, `docs/logging.md`, `docs/webdav.md`, `docs/reverse-proxy.md`, `docs/keyboard-shortcuts.md` | user guides, one per area |
 | `docs/configuration.md` | the flag table, env vars, config file, URLs, single-file mode, random route, live reload, custom headers, health check, completions |
 | `docs/comparison.md` | the full comparison table. The README keeps only the rows where the tools differ most |
 | `docs/api.md` | the JSON API, routes and fields |
 | `docs/access-control.md`, `docs/architecture.md` | design docs. Each opens with a **Status:** line naming which issues are done and which are still proposed; update it |
-| `docs/systemd.md`, `docs/releasing.md`, `packaging/nix/README.md` | operations |
+| `docs/docker.md`, `docs/systemd.md`, `docs/releasing.md`, `packaging/nix/README.md` | operations |
+| `site/docs-manifest.mjs` | which guides the site publishes, with each one's search title, description and sidebar group |
 | `CONTRIBUTING.md` | dev setup and checks |
 | `docs/demo/README.md` | how the media is made. Update it when you change the pipeline |
 
@@ -71,8 +72,13 @@ Rules:
 - **Voice:** match the existing docs. Short plain sentences, present tense, the second person. Lead with what the user types. Link issues as `[#N](https://github.com/codemonkey800/serv/issues/N)`.
 - **Don't duplicate.** A detail lives in one place: the README sells and orients, the guides in `docs/` hold usage detail, and the design docs and `docs/api.md` hold the internals. Link between them.
 - **Keep the README short.** About 250 lines. A new feature gets one line in Also included, or a Features block if it's a headline. Its details go in the matching guide.
-- **Keep the landing page in step.** When the README's pitch, feature copy or install commands change, update the matching copy in `site/src/index.html`. The site check fails if a `data-copy` command no longer appears in `README.md`.
-- **Check image dimensions on the landing page.** The build picks up retaken media from `docs/images/` with no extra step. If an image changes pixel size, update the `width` and `height` on its `<img>` in `site/src/index.html` too. If it has a `<name>-1280.webp` copy, remake that as well. See [`site/README.md`](../../../site/README.md).
+- **Keep the landing page in step.** When the README's pitch, feature copy or install commands change, update the matching copy in `site/src/index.html`. The site check fails if a `data-copy` command no longer appears in `README.md`. Its links to guides go to the site's pages (`docs/<name>/#section`), not to GitHub.
+- **The guides are site pages too.** Every `docs/*.md` but the excluded ones is published at `/serv/docs/<name>/`. [`site/README.md`](../../../site/README.md) says what a guide can hold.
+  - A new guide goes in `site/docs-manifest.mjs`, in a group or in `excluded`, or the build fails. A published one also raises the two counts in `site/scripts/docs-pages.test.mjs`.
+  - Don't rename or remove a guide's file: its address is public.
+  - A renamed heading changes its anchor. The site check finds the broken links between site pages; search `README.md` and `CONTRIBUTING.md` for the old anchor yourself.
+  - The manifest's description of `docs/comparison.md` repeats its row count, the versions checked and the month. Change them together.
+- **Check image dimensions on the landing page.** The build picks up retaken media from `docs/images/` with no extra step. If an image changes pixel size, update the `width` and `height` on its `<img>` in `site/src/index.html` too. Guide pages read sizes from the files. Whether the landing page or a guide shows it, remake its `<name>-1280.webp` copy if it has one. A guide image over 250 kB needs that copy, or the build fails. See [`site/README.md`](../../../site/README.md).
 - **Alt text:** every image gets alt text that says what the picture shows, such as "Upload queue showing four files in progress". Update it when the picture changes.
 
 ## 3. Screenshots (stills)
@@ -123,6 +129,14 @@ Look at everything you made before you call it done.
 - **Stills:** Read every new PNG and compare it with the old one (`git show HEAD:docs/images/<name>.png > /tmp/old.png`). Check what changed, what didn't, that the text is sharp, and that no real paths or hostnames show.
 - **WebP:** run `docs/demo/check-webp.sh <frames-dir> docs/images/<name>.webp` and fix any failed gate first. Then pull frames and read them with `ffmpeg -i docs/images/<name>.webp -vf "select='not(mod(n\,24))'" -vsync 0 /tmp/f%03d.png`. Check the first and last frames for the loop seam. Confirm the frame count and duration with `ffprobe`.
 - **Text:** read each edited section rendered (the PR's rich diff on GitHub). Check that links resolve and that the image paths and dimensions in `<img width=…>` still fit.
+- **Site:** after any change under `docs/`, to `README.md` or to `site/`, run these from the repo root:
+
+  ```sh
+  pnpm --dir site install --frozen-lockfile
+  node --test "site/scripts/*.test.mjs"
+  node site/scripts/build.mjs
+  node site/scripts/check.mjs
+  ```
 - Offer to copy the media to `/storage/files` so the user can review it at `https://files.lilnas.io/<path>`.
 
 ## 6. Hand off

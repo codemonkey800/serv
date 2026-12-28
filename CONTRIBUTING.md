@@ -56,17 +56,25 @@ SERV_URL=http://127.0.0.1:9000 pnpm --dir web dev
 
 The proxy rewrites `Host` but keeps the browser's `Origin`, so write routes refuse requests from the dev server, as does the `POST` that downloads a selection too long for a URL. Test write mode and long selections against serv's own port.
 
-### Working on the landing page
+### Working on the site
 
-Edit the static source in `site/src/`. The build pulls screenshots and clips from `docs/images/`. Run the commands below from the repo root.
+The site is the landing page, whose source is in `site/src/`, plus a page for each guide in `docs/`. The build pulls screenshots and clips from `docs/images/`. Run the commands below from the repo root.
 
 ```sh
+pnpm --dir site install --frozen-lockfile
 node --test "site/scripts/*.test.mjs"
 node site/scripts/build.mjs
 node site/scripts/check.mjs
 ```
 
-After building, run `serv site/dist` (or `cargo run -- site/dist`) and open the URL it prints. CI's `site` job runs the three commands above. Merging landing page changes into `main` deploys the site to GitHub Pages. See [`site/README.md`](site/README.md).
+After building, run `serv site/dist` (or `cargo run -- site/dist`) and open the URL it prints. CI's `site` job runs the four commands above. Merging changes to the landing page or the guides into `main` deploys the site to GitHub Pages.
+
+Two things that fail the build are easy to miss:
+
+- A new `docs/*.md` file must be listed in [`site/docs-manifest.mjs`](site/docs-manifest.mjs), as a guide or as excluded. A new guide also raises two counts in `site/scripts/docs-pages.test.mjs`.
+- The guide pages copy the icons, logo, footer and theme script from `site/src/index.html`, so removing or renaming one there breaks them.
+
+See [`site/README.md`](site/README.md) for what a guide can hold and how its links, images and diagrams are converted.
 
 ### Checks
 
@@ -81,9 +89,10 @@ pnpm --dir web test
 pnpm --dir web typecheck
 ```
 
-Run these commands for changes under `site/`.
+Run these commands for changes under `site/` or to `docs/*.md`, `docs/images/` or `README.md`.
 
 ```sh
+pnpm --dir site install --frozen-lockfile
 node --test "site/scripts/*.test.mjs"
 node site/scripts/build.mjs
 node site/scripts/check.mjs
@@ -103,7 +112,7 @@ cargo run --release --example bench -- -c 16 -d 5 http://127.0.0.1:8080/some/fil
 
 1. Fork the repo and create a branch with a descriptive name, like `fix/range-header` or `feat/epub-viewer`.
 2. Add or update tests. Server behavior is covered by integration tests in `tests/`. UI logic has Vitest tests next to the source files.
-3. Update the docs when behavior changes. That includes the [README](README.md) for a feature worth showing, the guide in `docs/` that covers it (such as [`docs/configuration.md`](docs/configuration.md) or [`docs/write-mode.md`](docs/write-mode.md)), and [`docs/api.md`](docs/api.md) for any API change.
+3. Update the docs when behavior changes. That includes the [README](README.md) for a feature worth showing, the guide in `docs/` that covers it (such as [`docs/configuration.md`](docs/configuration.md) or [`docs/write-mode.md`](docs/write-mode.md)), and [`docs/api.md`](docs/api.md) for any API change. The guides are also [published on the site](#working-on-the-site), where a new one has to be listed.
 4. Run all the checks listed under [Checks](#checks).
 5. Write commit messages in the [Conventional Commits](https://www.conventionalcommits.org/) style, like `feat(viewer): add EPUB support` or `fix(files): handle empty Range`.
 

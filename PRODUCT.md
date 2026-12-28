@@ -8,7 +8,7 @@ web
 
 ## Stack
 
-The user chose plain static HTML, CSS and JavaScript for the landing page in `site/`, with no framework or npm dependencies. The site is hosted on GitHub Pages at <https://codemonkey800.github.io/serv/>.
+The user chose plain static HTML, CSS and JavaScript for the site in `site/`, with no framework and no npm dependencies at run time. Three packages at build time (`markdown-it`, `markdown-it-anchor` and `mermaid`) turn the guides in `docs/` into pages beside the landing page. The site is hosted on GitHub Pages at <https://codemonkey800.github.io/serv/>.
 
 The app is a Rust binary with an embedded web UI from `web/`. (From `Cargo.toml` and the README.)
 
