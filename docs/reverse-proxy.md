@@ -64,7 +64,7 @@ Check the proxy's limits on how long a request may take and how big its body may
 - **Your own pages need relative links.** serv doesn't rewrite HTML it serves. A page with `<link href="/style.css">` asks for `/style.css` outside the prefix. Use `style.css` or `../style.css`.
 - **`robots.txt` is at `/files/robots.txt`.** Crawlers only read the host's root, so set the site's `robots.txt` at the proxy. `-r` isn't useful here.
 - **`-P` proxy fallback.** The upstream sees the path inside the prefix (`/api/x`, not `/files/api/x`) plus an `X-Forwarded-Prefix: /files` header, and any `X-Forwarded-Prefix` the client sent is dropped. serv doesn't rewrite the upstream's responses, so a redirect like `Location: /login` points outside the prefix. The upstream has to honour `X-Forwarded-Prefix` or redirect with relative URLs.
-- **Paths in the JSON API don't change.** They stay root-relative. Only URLs that serv writes, like redirects, WebDAV hrefs and the live reload script, carry the prefix. See [`api.md`](api.md).
+- **Paths in the JSON API don't change.** They stay root-relative. Only URLs that serv writes, like redirects, WebDAV hrefs and the live reload script, carry the prefix. See the [HTTP API reference](api.md).
 - **Health check.** It moves to `/files/__serv/health`. See [Health check](configuration.md#health-check).
 - **Random route.** With `--random-route`, the route goes under the prefix. See [Random route](configuration.md#random-route).
 

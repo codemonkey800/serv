@@ -1,11 +1,13 @@
 # How serv works
 
-This is an overview for contributors. For usage, see the [README](../README.md). For the JSON API, see [`api.md`](api.md).
+This is an overview for contributors. For usage, see the [README](../README.md). For the JSON API, see the [HTTP API reference](api.md).
 
 serv is a Rust server built on [axum](https://github.com/tokio-rs/axum) and [tower-http](https://github.com/tower-rs/tower-http), with a [SolidJS](https://www.solidjs.com/) web UI. At build time, `build.rs` runs Vite on `web/` and embeds the output in the binary with [rust-embed](https://github.com/pyrossh/rust-embed). At runtime, everything comes from one process with no files on disk besides the ones you serve, an optional thumbnail cache and, while an upload is unfinished, its hidden `.serv-upload-*.part` file in the folder it is going to. With `--trash`, deleted entries also stay in `.serv-trash` inside the served folder until they expire.
 
 ```mermaid
-flowchart LR
+flowchart TD
+  accTitle: The path of a request through serv
+  accDescr: A request passes the request log, the path prefix check and the middleware, then the router sends it to the internal routes, WebDAV, the write code or a file lookup that answers with the file, the web UI or a fallback.
   client["Browser or curl"] --> log["Request log"]
   log --> prefix{"Inside the<br/>path prefix?"}
   prefix -->|"no"| outside["404, or 301 for<br/>the bare prefix"]
@@ -40,7 +42,7 @@ The prefix rule: paths stay root-relative, and a URL the server writes goes thro
 
 **How the UI learns the prefix.** One binary serves any prefix, so nothing is fixed at build time. The bundle is built with a relative Vite base. When `ui.rs` sends the shell, it turns the `./` asset references into `{prefix}/__serv/assets/…` and adds `<meta name="serv-path-prefix" content="/files">` to `<head>`. (An inline script would be refused by the shell's CSP.) `web/src/app/prefix.ts` reads the tag once, and a missing or malformed one means no prefix. The router strips the prefix from `location.pathname` once, and every URL helper adds it back.
 
-The same way, the shell carries `<meta name="serv-single-file" content="1" />` only when serving one file. `web/src/app/single.ts` reads it once, so the UI starts as a viewer, without a flash of browser chrome or a `list` request. It gets the file's size and modification time from `info.file`. A route that isn't that file's viewer, such as a Markdown link to `docs/` or another file, shows a "serv is sharing only <name>" page with a link back, and hides the share and download buttons.
+The same way, the shell carries `<meta name="serv-single-file" content="1" />` only when serving one file. `web/src/app/single.ts` reads it once, so the UI starts as a viewer, without a flash of browser chrome or a `list` request. It gets the file's size and modification time from `info.file`. A route that isn't that file's viewer, such as a Markdown link to `docs/` or another file, shows a `serv is sharing only <name>` page with a link back, and hides the share and download buttons.
 
 **The shell's CSP.** Each shell response gets a fresh 128-bit nonce. `ui.rs` writes `nonce="…"` into every `<script>` of the page and sends `script-src 'nonce-…' 'strict-dynamic' 'wasm-unsafe-eval'`. Only the shell's own scripts run, plus what they load: lazy chunks, the pdf.js worker, Mermaid and the Shiki highlighter's WebAssembly. A file served from the same origin can't be run by markup that lacks the nonce. Because the nonce changes on every response, the shell is sent `no-cache` with no ETag, so a 304 never hands back a page whose nonce doesn't match the new header. The policy also has `base-uri 'none'`, `form-action 'self'` and `frame-ancestors 'self'`. The shell is sent with `Referrer-Policy: same-origin`, so a `--random-route` secret in the page's URL never reaches another site in a `Referer` header.
 

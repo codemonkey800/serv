@@ -181,7 +181,7 @@ SERV_PORT=3000 SERV_WRITE=1 SERV_USERNAME=me SERV_PASSWORD=secret SERV_PATH=~/sh
 - **Optional values and `=`.** The boolean rule holds on the command line too, so `--spa=true` is the same as a bare `--spa`.
 - **Empty is unset.** `SERV_PORT=` is the same as no variable at all, so `SERV_LOG_FORMAT=off` is how the environment turns the request log off. The exception is `SERV_USERNAME`, `SERV_PASSWORD`, `SERV_AUTH` and `SERV_AUTH_FILE`: when one is set but empty (and its flag isn't given), serv stops with an error instead of starting without auth. Unset it or give it a value.
 - **Kubernetes and Docker links.** `SERV_PORT` collides with the variables Kubernetes and Docker links inject for a service. A Service named `serv` sets `SERV_PORT=tcp://10.0.0.1:80`, which isn't a port. Name the Service something other than `serv`, or set `enableServiceLinks: false` on the pod. The [Kubernetes section](docker.md#kubernetes) of the Docker guide has a complete Deployment.
-- **systemd.** Set the variables in a drop-in for the `serv@.service` unit that the Linux packages ship. [`systemd.md`](systemd.md) covers that, plus keeping passwords out of the unit and loading a config file.
+- **systemd.** Set the variables in a drop-in for the `serv@.service` unit that the Linux packages ship. The [systemd guide](systemd.md) covers that, plus keeping passwords out of the unit and loading a config file.
 - **Help.** `serv --help` lists the variable of every flag as `[env: SERV_…]`. It never prints their values.
 
 ## Config file

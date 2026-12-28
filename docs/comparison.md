@@ -1,6 +1,6 @@
 # serv compared
 
-The README shows the rows where serv, miniserve and dufs differ most. This is the full table.
+This is the full comparison of serv, miniserve and dufs, with `python -m http.server` as a baseline. The README shows only the rows where the first three differ most.
 
 | | serv | [miniserve](https://github.com/svenstaro/miniserve) | [dufs](https://github.com/sigoden/dufs) | `python -m http.server` |
 | --- | --- | --- | --- | --- |

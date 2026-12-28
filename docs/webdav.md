@@ -9,7 +9,7 @@
 | rclone | `rclone lsf :webdav: --webdav-url http://host:port/dav/ --webdav-vendor other` |
 | davfs2 (Linux) | `mount -t davfs http://host:port/dav/ /mnt/dav` |
 
-With `--path-prefix /files`, the mount is at `/files/dav/`. The protocol details are in [`api.md`](api.md#webdav).
+With `--path-prefix /files`, the mount is at `/files/dav/`. The protocol details are in the [WebDAV section of the API reference](api.md#webdav).
 
 ## Who can write
 

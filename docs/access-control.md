@@ -220,6 +220,8 @@ Browsers only send basic credentials after a 401. With anonymous read, a visitor
 
 ```mermaid
 flowchart TD
+  accTitle: Request flow, part 1: who is asking
+  accDescr: A request is answered as a health check, refused with 401 or 403, or given a caller, who is a user by password, a user named by a proxy header or anonymous, before it reaches the route.
   reqIn["Request"] --> healthCheck{"Exact path<br/>/__serv/health?"}
   healthCheck -->|"yes"| healthNode["200 ok, no credentials asked"]
   healthCheck -->|"no"| peerCheck{"Proxy header from an<br/>untrusted peer?"}
@@ -238,6 +240,15 @@ flowchart TD
   gateCheck -->|"no"| deny401
   gateCheck -->|"yes"| routeNode
   userNode --> routeNode
+```
+
+Once the caller is known, the route checks what that caller may do with the path.
+
+```mermaid
+flowchart TD
+  accTitle: Request flow, part 2: what they may do
+  accDescr: The rule is checked for the path as asked and again for the real location that safe_path resolves, and the handler runs only when both allow the operation, else the answer is 401 or 403.
+  routeNode["Route works out<br/>the operation and path"]
   routeNode --> askedCheck{"Rule for the path<br/>as asked allows it?"}
   askedCheck -->|"no"| denyNode["401 if anonymous and users exist<br/>else 403"]
   askedCheck -->|"yes"| resolveNode["safe_path resolves the path"]
@@ -288,7 +299,7 @@ A request is checked twice: once against the path as asked, and once against whe
 | `PUT` on a file's own path (`curl -T`) | The same as `fs/upload` with `path=/` and `name=<the path>`: `upload` on the target folder, `mkdir` on each folder it has to create, and `delete` to replace a file (`onConflict` defaults to `overwrite`, which acts as `fail` without `delete`). It also needs a caller **signed in by password**, even where a rule gives `anyone` `upload`. It exists only with a user who has a password, a rule that grants `upload`, no `-P` and a folder root. A path whose first decoded segment is `__serv` (or `dav` with `--webdav`) is refused with 403, for `fs/upload` too. See [write guards](#write-guards). |
 | Resumable uploads ([#23](https://github.com/codemonkey800/serv/issues/23)): `PATCH`, `HEAD` and `DELETE` on `fs/upload` | The same as `fs/upload`: `upload` on the target folder, `mkdir` on each folder a `PATCH` has to create, and `delete` to replace a file (`onConflict` acts as `fail` without it). `HEAD` and `DELETE` check `upload` and the folder rules but create nothing and run no conflict check. All of it is checked before the body is read, and again when the last byte arrives. There is no new permission. A partial belongs to the caller who started it: two users, or a user and an anonymous caller, never share one. One name has the same partials however it signed in. |
 | Resumable uploads on a file's own path: `PATCH /<path>`, `HEAD /<path>?upload` | The same as a `PUT` on a file's own path, with `onConflict` defaulting to `overwrite`: a caller **signed in by password**, even where a rule gives `anyone` `upload`, and the same door conditions. There is no `DELETE`: an unfinished upload expires after `--upload-expiry`. A first segment of `__serv` (or `dav` with `--webdav`) is refused as for `PUT`. |
-| `fs/edit` | `edit` on the target folder, and nothing else: no `upload`, `delete` or `mkdir`. `onConflict=overwrite` replaces with `edit` alone. The name is one segment, so no folder is ever created. The body is UTF-8 text of at most 1 MiB (or `--max-upload`), and an existing target must be a regular file that is UTF-8 text of at most 1 MiB, else 409. The server enforces that, so `edit` alone is not an upload door. A replaced file keeps its permission bits. It is not the raw `PUT` door: `curl -T` still needs `upload`. See [api.md](api.md#write-routes). |
+| `fs/edit` | `edit` on the target folder, and nothing else: no `upload`, `delete` or `mkdir`. `onConflict=overwrite` replaces with `edit` alone. The name is one segment, so no folder is ever created. The body is UTF-8 text of at most 1 MiB (or `--max-upload`), and an existing target must be a regular file that is UTF-8 text of at most 1 MiB, else 409. The server enforces that, so `edit` alone is not an upload door. A replaced file keeps its permission bits. It is not the raw `PUT` door: `curl -T` still needs `upload`. See [the API's write routes](api.md#write-routes). |
 | `fs/mkdir` | `mkdir` on the parent folder. |
 | `fs/rename` | `rename` on the entry and on the folder holding it. For a symlink, the entry is the link. See [folders with rules](#operations-that-span-rules). |
 | `fs/move` | The [move permissions below](#operations-that-span-rules) apply to the source and destination, as asked and at their real locations. A folder with a rule at or below it can't be moved (see [folders with rules](#operations-that-span-rules)). It respects `--no-dotfiles` and `--hide`: a hidden source, or a destination folder that is hidden or under a hidden folder, gives 404. |
@@ -553,7 +564,7 @@ On Unix, serv also warns, once on stderr and even with `--silent`, when group or
 
 ### Write guards
 
-The four guards in [`api.md`](api.md) stay, in the same order, with two changes.
+The four guards in the [HTTP API reference](api.md) stay, in the same order, with two changes.
 
 - **Guard 1** was "`--write` is on". It becomes "some rule grants a write operation", followed by the permission check for this caller and path.
 - **Guard 4**, the DNS rebinding check, applied "without `--username`". It now applies to every request that isn't signed in by password, so an anonymous write needs an IP address or `localhost` in the URL. A header identity is held to the same rule by [the gate](#the-gate), on reads too. A password sign-in is safe, because browsers bind basic credentials to the hostname. Since [#128](https://github.com/codemonkey800/serv/issues/128), a hostname listed in `--allowed-hosts` passes too.

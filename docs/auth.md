@@ -1,6 +1,6 @@
 # Logins and permissions
 
-serv uses HTTP basic auth, or takes the user's name from [a reverse proxy that already signs people in](#sign-in-through-a-reverse-proxy). This page covers how to add logins, how to keep passwords out of sight, and how to give people different rights per folder. The design behind it, with the reasons for each choice, is in [`access-control.md`](access-control.md). Routes and error codes are in [`api.md`](api.md).
+serv uses HTTP basic auth, or takes the user's name from [a reverse proxy that already signs people in](#sign-in-through-a-reverse-proxy). This page covers how to add logins, how to keep passwords out of sight, and how to give people different rights per folder. The design behind it, with the reasons for each choice, is in the [access control design](access-control.md). Routes and error codes are in the [HTTP API reference](api.md).
 
 ## Contents
 

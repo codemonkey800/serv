@@ -4,7 +4,7 @@ The official image is `ghcr.io/codemonkey800/serv`. It holds the static serv bin
 
 ## Quick start
 
-Serve the current folder, read-only, on <http://localhost:8080>:
+Serve the current folder, read-only, on `http://localhost:8080`:
 
 ```sh
 docker run --rm -p 8080:8080 -v "$PWD:/data:ro" ghcr.io/codemonkey800/serv
