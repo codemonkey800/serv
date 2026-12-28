@@ -230,4 +230,12 @@ test('the CLI builds from any directory', async (t) => {
   const unlisted = spawnSync(process.execPath, [script], { encoding: 'utf8' });
   assert.equal(unlisted.status, 1);
   assert.match(unlisted.stderr, /^docs\/b\.md: not in .*\ndocs\/c\.md: not in .*\n$/);
+
+  // A build that stalls on a promise nothing settles has failed too.
+  await write(root, {
+    'site/docs-manifest.mjs': 'await new Promise(() => {});\nexport default {};',
+  });
+  const stalled = spawnSync(process.execPath, [script], { encoding: 'utf8' });
+  assert.equal(stalled.status, 1);
+  assert.equal(stalled.stdout, '');
 });

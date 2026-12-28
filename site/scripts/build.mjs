@@ -340,6 +340,9 @@ export async function build({ srcDir, imagesDir, outDir, docsDir, manifest }) {
 }
 
 async function main() {
+  // Stays 1 unless the build finishes. A promise that never settles leaves Node with nothing to
+  // run, and it would otherwise exit 0 as though the build had worked.
+  process.exitCode = 1;
   const site = path.resolve(import.meta.dirname, '..');
   const kilobytes = (bytes) => `${(bytes / 1000).toFixed(1).padStart(9)} kB`;
   try {
@@ -354,9 +357,9 @@ async function main() {
     for (const file of files) console.log(`${kilobytes(file.bytes)}  ${file.path}`);
     const total = files.reduce((sum, file) => sum + file.bytes, 0);
     console.log(`${kilobytes(total)}  total (${files.length} files)`);
+    process.exitCode = 0;
   } catch (error) {
     console.error(error.message);
-    process.exitCode = 1;
   }
 }
 
