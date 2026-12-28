@@ -191,7 +191,7 @@
     function mark() {
       queued = false;
       // Where a jump puts a heading, and a little below.
-      const line = parseFloat(getComputedStyle(root).scrollPaddingTop) + 12;
+      const line = parseFloat(getComputedStyle(headings[0]).scrollMarginTop) + 12;
       const atEnd = scrollY > 0 && Math.ceil(scrollY + innerHeight) >= root.scrollHeight;
       const next = sectionBeingRead(headings, line, atEnd);
       if (next === current) return;

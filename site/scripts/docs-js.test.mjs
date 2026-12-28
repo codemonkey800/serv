@@ -74,7 +74,7 @@ function load({ toggles = [], headings = [], lists = [], stored = {} } = {}) {
     },
     addEventListener: window.addEventListener,
     requestAnimationFrame: (callback) => callback(),
-    getComputedStyle: () => ({ scrollPaddingTop: '24px' }),
+    getComputedStyle: () => ({ scrollMarginTop: '24px' }),
     CSS: { escape: (text) => text },
     scrollY: 0,
     innerHeight: 800,
@@ -293,4 +293,12 @@ test('docs.css has a rule for every width a guide gives an image', () => {
   for (const width of new Set(widths)) {
     assert.ok(source('docs.css').includes(`.shot[width='${width}']`), `no rule for width=${width}`);
   }
+});
+
+test('docs.css keeps the jump offset off the page itself', () => {
+  // As scroll-padding it also applied to the sticky row and the side columns, and tabbing through
+  // the contents scrolled the page to the top.
+  const css = source('docs.css').replace(/\/\*[\s\S]*?\*\//g, '');
+  assert.doesNotMatch(css, /scroll-padding/);
+  assert.match(css, /scroll-margin-top: var\(--jump\);/);
 });

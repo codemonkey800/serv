@@ -1,10 +1,15 @@
 /* Docs pages only. Loads after styles.css, which holds the tokens and the shared parts. */
 :root {
   --docbar: 0px;
+  --jump: 24px;
 }
 
-html {
-  scroll-padding-top: 24px;
+/* Where a jump, or moving focus, puts something below the row. It is a margin on the targets, not
+   scroll-padding on the page: padding also counts for the links in the sticky row and the side
+   columns, so tabbing through them scrolled the page away from where the reader was. */
+:is(#main, footer),
+:is(#main, footer) :is([id], a, button, summary, [tabindex]) {
+  scroll-margin-top: var(--jump);
 }
 
 .hh nav a[aria-current] {
@@ -415,15 +420,12 @@ html {
     --docbar: 56px;
     --toc-menu: 55vh;
     --toc-menu: 55dvh;
-  }
-
-  html {
-    scroll-padding-top: calc(var(--docbar) + 20px);
+    --jump: calc(var(--docbar) + 20px);
   }
 
   /* With the contents left open (no JavaScript), a jump lands below the panel rather than under it. */
   html:has(.d-toc[open]) {
-    scroll-padding-top: calc(var(--docbar) + var(--toc-menu) + 16px);
+    --jump: calc(var(--docbar) + var(--toc-menu) + 16px);
   }
 
   .hh,
