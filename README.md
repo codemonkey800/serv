@@ -97,7 +97,7 @@ A big upload carries on from where it stopped after a dropped connection, and af
 
 ### Upload from your phone
 
-Scan the QR code in the banner, then upload files or take a photo straight into the folder. [Phone uploads](docs/write-mode.md#uploads-from-a-phone).
+Scan the QR code in the banner, then upload files or take a photo straight into the folder. [Phone uploads](docs/phone-uploads.md).
 
 ```sh
 serv --write --auth you:pw ~/Pictures
@@ -252,11 +252,14 @@ The [full comparison](docs/comparison.md) has 25 rows. Need only a quick listing
 
 ## Documentation
 
+The guides are also on the site, at <https://codemonkey800.github.io/serv/docs/>.
+
 | Topic | Covers |
 | --- | --- |
 | [File browser](docs/file-browser.md) | Views, sorting, the README panel, `--title`, plain listings, `--hide`, search |
 | [Viewers](docs/viewers.md) | Every supported format and browser codec limits |
 | [Write mode](docs/write-mode.md) | `--write`, the `--allow-*` switches, editing, uploads from scripts, resumable uploads, `--trash`, safety checks |
+| [Phone uploads](docs/phone-uploads.md) | The QR code, **Take photo**, **Record video**, what happens when a name is taken |
 | [Logins and permissions](docs/auth.md) | `--auth`, `--auth-file`, `--auth-header`, Argon2id password hashes, failed sign-in limits, `--anonymous`, `[[access]]` rules |
 | [WebDAV](docs/webdav.md) | Mounting the folder, who can write, locks, client notes |
 | [Configuration](docs/configuration.md) | Every flag, environment variables, the config file, URLs, single-file mode, random route, headers, health check |

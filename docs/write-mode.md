@@ -79,7 +79,7 @@ serv -a 127.0.0.1 --allow-upload --allow-delete=trash ~/share   # upload anywher
 
 The browser's menus go by the folder you're in. So **Upload here…** can be offered on a subfolder with its own [rule](auth.md#permissions), and then refused with 403: the upload's row shows the message, such as `upload is not allowed in /reports/`, and a notice names the file. It also works the other way: under `--allow-upload=inbox`, the menu of `inbox` in `/` has no **Upload here…**, so open the folder to upload there. **Copy to…** is offered in any folder you can read. Its picker turns **Copy here** off in a folder that doesn't allow the copy, and if serv refuses a copy anyway, the picker stays open with the message.
 
-The rules for empty values, boolean words and two flags on one folder are in [`access-control.md`](access-control.md#new-and-changed-flags).
+The rules for empty values, boolean words and two flags on one folder are in the [access control design](access-control.md#new-and-changed-flags).
 
 ## Several at once
 
@@ -108,11 +108,11 @@ A failure doesn't stop the rest. A name taken in the destination or a [pinned fo
 - **One request.** serv does the whole copy in one request. While **Copy to…** runs, only **Stop** ends its dialog. A **Duplicate** that takes more than a moment shows its progress, with a **Stop** button too. What was copied before a stop stays.
 - **Behind a reverse proxy.** The proxy's read timeout can cut a long copy short and leave part of it, so raise it if you copy large folders.
 
-Scripts can copy with `POST /__serv/api/fs/copy` ([`api.md`](api.md#write-routes)).
+Scripts can copy with `POST /__serv/api/fs/copy` ([the API's write routes](api.md#write-routes)).
 
 ## Uploads from a phone
 
-On a phone or tablet, Upload also offers **Take photo** and **Record video**. Each opens the camera and uploads the shot into the folder you're in. It needs only `--allow-upload`, and a shot whose name is taken is kept under a numbered name instead of replacing the old one. Scan the QR code in the startup banner to open the server on your phone.
+On a phone or tablet, Upload also offers **Take photo** and **Record video**, which send a shot from the camera into the folder you're in. [Phone uploads](phone-uploads.md) covers the QR code, the login you need and what happens when a name is taken.
 
 ## New paste
 
@@ -124,7 +124,7 @@ On a phone or tablet, Upload also offers **Take photo** and **Record video**. Ea
 
 **New file** makes an empty or short text file with a name you choose. It is in the header, in the Upload menu on a phone, and on `Shift+F`.
 
-Both need only `--allow-edit`, with no `--allow-upload`, `--allow-delete` or `--allow-mkdir`, and both go through `PUT /__serv/api/fs/edit` ([`api.md`](api.md#write-routes)). The server enforces the limits below. They are not only hidden in the UI.
+Both need only `--allow-edit`, with no `--allow-upload`, `--allow-delete` or `--allow-mkdir`, and both go through `PUT /__serv/api/fs/edit` ([the API's write routes](api.md#write-routes)). The server enforces the limits below. They are not only hidden in the UI.
 
 - **UTF-8 text of at most 1 MiB**, or `--max-upload` when that is smaller. A file over the limit, a binary file, one that isn't UTF-8 and a symlink stay read-only, and the viewer says why. `--allow-edit` is not a way to upload a photo or replace a big file.
 - **No silent overwrite.** A save is checked against the version the editor loaded (`If-Match`). If the file changed meanwhile, the editor says so and offers **Reload** (drop your changes), **Overwrite** (save yours anyway) or **Keep editing**.
@@ -152,7 +152,7 @@ It is the same upload as the browser's, so every rule above applies: it needs a 
 - **When it's on.** Only when a user with a password is defined, some folder allows `upload`, there is no `-P`, and you serve a folder. There is no flag for it. Otherwise a `PUT` gets 405. The request has to send that password: a name from a [proxy's header](auth.md#sign-in-through-a-reverse-proxy) gets 401.
 - **WebDAV.** With `--webdav`, `PUT /dav/...` is the [WebDAV](webdav.md) one instead, with its own rules.
 
-Details are in [`api.md`](api.md#put-on-a-files-own-path).
+Details are in the [`PUT` section of the API reference](api.md#put-on-a-files-own-path).
 
 To read a file, edit it and save it back, mind `--live-reload`. It adds a script tag to the HTML that `GET` returns (and `?download` and `?raw` don't remove it), so a round trip would write the tag into your file. Fetch the original bytes from `/dav/<path>` with `--webdav` instead (`curl -u me http://192.168.1.20:8080/dav/inbox/page.html`), and save to the plain path.
 
@@ -192,7 +192,7 @@ Run the same two commands again after an interruption and it continues where it 
 - **Expiry.** An upload nobody finishes is deleted after `--upload-expiry`, `24h` by default (`30m`, `12h`, `7d`; also `SERV_UPLOAD_EXPIRY` and `upload-expiry` in the config file). Each chunk starts the time again. On Unix, the sweeper also removes expired folders left behind by replacements. On Windows, serv leaves those folders in place because it can't safely verify their paths. They stay hidden and are never listed, served or downloaded. They take up disk space until removed by hand.
 - **Request log.** Each piece is a request, so a large browser upload writes one log line per 8 MiB.
 
-The wire format and the answer for every case are in [`api.md`](api.md#resumable-uploads).
+The wire format and the answer for every case are in the [resumable uploads section of the API reference](api.md#resumable-uploads).
 
 ## Trash
 
