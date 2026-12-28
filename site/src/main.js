@@ -52,8 +52,51 @@
   const easing = 'cubic-bezier(.22, 1, .36, 1)';
   const feedbackDuration = 150;
 
+  function setupTheme() {
+    const key = 'serv-site-theme';
+    const system = matchMedia('(prefers-color-scheme: dark)');
+    const button = document.querySelector('#theme-toggle');
+    const icons = { system: '#i-monitor', light: '#i-sun', dark: '#i-moon' };
+    function storedSetting() {
+      try {
+        const stored = localStorage.getItem(key);
+        if (stored === 'light' || stored === 'dark') return stored;
+      } catch {
+        // Use the system setting when storage is unavailable.
+      }
+      return 'system';
+    }
+    let setting = storedSetting();
+
+    function render() {
+      document.documentElement.dataset.theme = resolveTheme(setting, system.matches);
+      button.setAttribute('aria-label', 'Theme: ' + setting);
+      button.title = 'Theme: ' + setting;
+      button.querySelector('use').setAttribute('href', icons[setting]);
+    }
+
+    button.addEventListener('click', () => {
+      setting = nextTheme(setting);
+      try {
+        localStorage.setItem(key, setting);
+      } catch {
+        // Keep the choice for the current visit.
+      }
+      render();
+    });
+    system.addEventListener('change', render);
+    // Back can restore the page as it was left, with a theme that was changed on a docs page.
+    addEventListener('pageshow', (event) => {
+      if (!event.persisted) return;
+      setting = storedSetting();
+      render();
+    });
+    render();
+    button.hidden = false;
+  }
+
   if (typeof module !== 'undefined') {
-    module.exports = { resolveTheme, nextTheme, setupClip, setupCopy };
+    module.exports = { resolveTheme, nextTheme, setupTheme, setupClip, setupCopy };
     return;
   }
 
@@ -80,40 +123,6 @@
       watch();
     }
     events.forEach((event) => window.addEventListener(event, start, { passive: true }));
-  }
-
-  function setupTheme() {
-    const key = 'serv-site-theme';
-    const system = matchMedia('(prefers-color-scheme: dark)');
-    const button = document.querySelector('#theme-toggle');
-    const icons = { system: '#i-monitor', light: '#i-sun', dark: '#i-moon' };
-    let setting = 'system';
-    try {
-      const stored = localStorage.getItem(key);
-      if (stored === 'light' || stored === 'dark') setting = stored;
-    } catch {
-      // Use the system setting when storage is unavailable.
-    }
-
-    function render() {
-      document.documentElement.dataset.theme = resolveTheme(setting, system.matches);
-      button.setAttribute('aria-label', 'Theme: ' + setting);
-      button.title = 'Theme: ' + setting;
-      button.querySelector('use').setAttribute('href', icons[setting]);
-    }
-
-    button.addEventListener('click', () => {
-      setting = nextTheme(setting);
-      try {
-        localStorage.setItem(key, setting);
-      } catch {
-        // Keep the choice for the current visit.
-      }
-      render();
-    });
-    system.addEventListener('change', render);
-    render();
-    button.hidden = false;
   }
 
   async function copyText(text, document) {

@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import test from 'node:test';
+import vm from 'node:vm';
 import { readSite } from './build.mjs';
 
 const require = createRequire(import.meta.url);
@@ -42,6 +44,47 @@ test('nextTheme cycles from Light to Dark', () => {
 
 test('nextTheme cycles from Dark to System', () => {
   assert.equal(nextTheme('dark'), 'system');
+});
+
+/** Runs setupTheme on a page with one theme button, in a light system. */
+function themeFixture(stored) {
+  const listeners = {};
+  const use = { setAttribute: (_name, value) => (use.href = value) };
+  const button = {
+    hidden: true,
+    querySelector: () => use,
+    setAttribute: () => {},
+    addEventListener: () => {},
+  };
+  const document = { documentElement: { dataset: {} }, querySelector: () => button };
+  const module = { exports: {} };
+  vm.runInNewContext(readFileSync(path.join(import.meta.dirname, '../src/main.js'), 'utf8'), {
+    module,
+    document,
+    matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+    localStorage: { getItem: (key) => stored[key] ?? null },
+    addEventListener: (type, listener) => (listeners[type] = listener),
+  });
+  module.exports.setupTheme();
+  return { document, button, use, listeners };
+}
+
+test('a landing page restored by Back takes the theme chosen since', () => {
+  const stored = {};
+  const { document, button, use, listeners } = themeFixture(stored);
+  stored['serv-site-theme'] = 'dark';
+
+  listeners.pageshow({ persisted: false });
+  assert.equal(document.documentElement.dataset.theme, 'light');
+
+  listeners.pageshow({ persisted: true });
+  assert.equal(document.documentElement.dataset.theme, 'dark');
+  assert.equal(button.title, 'Theme: dark');
+  assert.equal(use.href, '#i-moon');
+
+  delete stored['serv-site-theme'];
+  listeners.pageshow({ persisted: true });
+  assert.equal(button.title, 'Theme: system');
 });
 
 function clipFixture(reduce = false, visible = true) {
