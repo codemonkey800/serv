@@ -1,4 +1,4 @@
-// Audio player icons from docs/design/mockups/viewers.html that lib/icons.tsx doesn't have.
+// The audio player's pause icon, from docs/design/mockups/viewers.html; lib/icons.tsx doesn't have it.
 
 const stroke = {
   fill: 'none',
@@ -7,22 +7,6 @@ const stroke = {
   'stroke-linejoin': 'round',
   'stroke-width': '2',
 } as const;
-
-export function IconPrev() {
-  return (
-    <svg class="i" viewBox="0 0 24 24" aria-hidden="true">
-      <path {...stroke} d="M17.971 4.285A2 2 0 0 1 21 6v12a2 2 0 0 1-3.029 1.715l-9.997-5.998a2 2 0 0 1-.003-3.432zM3 20V4" />
-    </svg>
-  );
-}
-
-export function IconNext() {
-  return (
-    <svg class="i" viewBox="0 0 24 24" aria-hidden="true">
-      <path {...stroke} d="M21 4v16M6.029 4.285A2 2 0 0 0 3 6v12a2 2 0 0 0 3.029 1.715l9.997-5.998a2 2 0 0 0 .003-3.432z" />
-    </svg>
-  );
-}
 
 export function IconPause() {
   return (

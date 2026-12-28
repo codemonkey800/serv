@@ -7,9 +7,10 @@ import { navigate } from '../../app/router';
 import { markThumbFailed, resetThumbFailures, thumbFailed } from '../../browser/sizes';
 import { INFO, stubServer } from '../../browser/testutil';
 import { synthEntry } from '../../viewer/kind';
+import { resetPlaylist } from '../playlist/player';
 import type { ViewerProps } from '../types';
 import AudioViewer from '.';
-import { audioTracks, findCover, nextTrack, prevTrack, resetAudio, resume, setRepeatAll, trackTitle } from './playlist';
+import { findCover, trackTitle } from './playlist';
 
 const e = (name: string, over: Partial<Entry> = {}): Entry => ({ ...synthEntry('/m/' + name), ...over });
 
@@ -22,7 +23,7 @@ const here = () => location.pathname + location.search;
 let play: ReturnType<typeof vi.fn>;
 beforeEach(() => {
   localStorage.clear();
-  resetAudio();
+  resetPlaylist();
   resetInfo();
   resetThumbFailures();
   navigate('/m/a.mp3?view');
@@ -38,25 +39,14 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe('playlist helpers', () => {
-  it('keeps the audio siblings in the given order', () => {
-    const sibs = [e('b.flac'), e('cover.jpg'), e('notes.txt'), e('a.mp3'), e('sub', { isDir: true, kind: 'directory' }), e('c.m4a')];
-    expect(audioTracks(sibs).map((t) => t.name)).toEqual(['b.flac', 'a.mp3', 'c.m4a']);
-  });
-
+describe('audio helpers', () => {
   it('finds the first cover, folder or front image, in any case', () => {
     expect(findCover([e('a.mp3'), e('Folder.PNG'), e('cover.jpg')])?.name).toBe('Folder.PNG');
     expect(findCover([e('front.webp')])?.name).toBe('front.webp');
     expect(findCover([e('cover.txt'), e('covers.jpg'), e('back.jpg'), e('cover')])).toBeNull();
   });
 
-  it('steps forward and back, wrapping only when asked', () => {
-    const t = [e('a.mp3'), e('b.mp3'), e('c.mp3')];
-    expect(nextTrack(t, '/m/a.mp3', false)?.name).toBe('b.mp3');
-    expect(nextTrack(t, '/m/c.mp3', false)).toBeNull();
-    expect(nextTrack(t, '/m/c.mp3', true)?.name).toBe('a.mp3');
-    expect(prevTrack(t, '/m/a.mp3', false)).toBeNull();
-    expect(prevTrack(t, '/m/a.mp3', true)?.name).toBe('c.mp3');
+  it('titles a track by its name without the extension', () => {
     expect(trackTitle(e('Fado Night.mp3'))).toBe('Fado Night');
   });
 });
@@ -110,7 +100,6 @@ describe('audio viewer', () => {
     const { container } = render(() => <AudioViewer {...props(a, [a, e('b.mp3')], { onEnded })} />);
     (container.querySelector('audio') as HTMLAudioElement).dispatchEvent(new Event('ended'));
     expect(onEnded).toHaveBeenCalledOnce();
-    expect(resume.pending).toBe(true);
   });
 
   it('skips non-audio siblings on ended, whatever the same-type toggle says', () => {
@@ -135,34 +124,157 @@ describe('audio viewer', () => {
     flush();
     expect(container.querySelector('audio')).toHaveAttribute('src', '/m/b.mp3');
     expect(play).toHaveBeenCalledOnce();
-    expect(resume.pending).toBe(false);
   });
 
-  it('stops at the last track with repeat off, and wraps with repeat on', () => {
+  it('shows Play again when the browser refuses to start the next track', async () => {
+    play.mockImplementation(() => Promise.reject(new DOMException('blocked', 'NotAllowedError')));
+    const a = e('a.mp3');
+    const b = e('b.mp3');
+    const [cur, setCur] = createSignal(a, { ownedWrite: true });
+    const { container } = render(() => (
+      <AudioViewer {...props(a, [a, b], { onEnded: () => setCur(() => b) })} entry={cur()} src={'/m/' + cur().name} />
+    ));
+    flush();
+    const el = container.querySelector('audio') as HTMLAudioElement;
+    el.dispatchEvent(new Event('play'));
+    flush();
+    expect(container.querySelector('.ctrls .play')).toHaveAttribute('aria-label', 'Pause');
+    el.dispatchEvent(new Event('ended'));
+    flush();
+    await vi.waitFor(() => expect(container.querySelector('.ctrls .play')).toHaveAttribute('aria-label', 'Play'));
+  });
+
+  it('stops at the last track with repeat off, and wraps with repeat all', () => {
     const onEnded = vi.fn();
     const a = e('a.mp3');
     const c = e('c.mp3');
     const { container } = render(() => <AudioViewer {...props(c, [a, e('b.mp3'), c], { onEnded })} />);
+    flush();
     const el = container.querySelector('audio') as HTMLAudioElement;
     el.dispatchEvent(new Event('ended'));
     expect(onEnded).not.toHaveBeenCalled();
     expect(here()).toBe('/m/a.mp3?view');
-    expect(resume.pending).toBe(false);
+    expect(play).not.toHaveBeenCalled();
 
     fireEvent.click(container.querySelector('[data-repeat]') as Element);
     flush();
-    expect(localStorage.getItem('serv:repeat')).toBe('1');
-    expect(container.querySelector('[data-repeat]')).toHaveAttribute('aria-checked', 'true');
     el.dispatchEvent(new Event('ended'));
     expect(onEnded).toHaveBeenCalledOnce();
   });
 
-  it('reads the repeat toggle from serv:repeat', () => {
+  it('puts shuffle and repeat around the transport buttons, with no repeat switch', () => {
+    const a = e('a.mp3');
+    const { container } = render(() => <AudioViewer {...props(a, [a, e('b.mp3')])} />);
+    flush();
+    const names = [...container.querySelectorAll('.ctrls button')].map((b) => b.getAttribute('aria-label'));
+    expect(names).toEqual(['Shuffle', 'Previous track', 'Play', 'Next track', 'Repeat']);
+    expect(container.querySelector('[role="switch"]')).toBeNull();
+    expect(container.querySelector('.vacts')).toBeNull();
+    expect(container).not.toHaveTextContent('Repeat all');
+  });
+
+  it('cycles the repeat button through all, one and off, and stores each', () => {
+    const a = e('a.mp3');
+    const { container } = render(() => <AudioViewer {...props(a, [a])} />);
+    const button = container.querySelector('[data-repeat]') as Element;
+    for (const [mode, name, pressed] of [
+      ['all', 'Repeat all', 'true'],
+      ['one', 'Repeat one', 'true'],
+      ['off', 'Repeat', 'false'],
+    ]) {
+      fireEvent.click(button);
+      flush();
+      expect(localStorage.getItem('serv:repeat')).toBe(mode);
+      expect(button).toHaveAttribute('aria-label', name);
+      expect(button).toHaveAttribute('aria-pressed', pressed);
+    }
+  });
+
+  it("reads the old repeat switch's stored '1' as repeat all", () => {
     localStorage.setItem('serv:repeat', '1');
-    resetAudio();
-    const { container } = render(() => <AudioViewer {...props(e('a.mp3'), [e('a.mp3')])} />);
-    expect(container.querySelector('[data-repeat]')).toHaveAttribute('aria-checked', 'true');
-    setRepeatAll(false);
+    resetPlaylist();
+    const onEnded = vi.fn();
+    const a = e('a.mp3');
+    const b = e('b.mp3');
+    const { container } = render(() => <AudioViewer {...props(b, [a, b], { onEnded })} />);
+    flush();
+    const button = container.querySelector('[data-repeat]');
+    expect(button).toHaveAttribute('aria-label', 'Repeat all');
+    expect(button).toHaveAttribute('aria-pressed', 'true');
+    (container.querySelector('audio') as HTMLAudioElement).dispatchEvent(new Event('ended'));
+    expect(onEnded).toHaveBeenCalledOnce();
+  });
+
+  it('plays the same track again with repeat one, without navigating', () => {
+    localStorage.setItem('serv:repeat', 'one');
+    resetPlaylist();
+    const onEnded = vi.fn();
+    const a = e('a.mp3');
+    const { container } = render(() => <AudioViewer {...props(a, [a, e('b.mp3')], { onEnded })} />);
+    flush();
+    const el = container.querySelector('audio') as HTMLAudioElement;
+    el.currentTime = 5;
+    el.dispatchEvent(new Event('ended'));
+    expect(el.currentTime).toBe(0);
+    expect(play).toHaveBeenCalledOnce();
+    expect(onEnded).not.toHaveBeenCalled();
+    expect(here()).toBe('/m/a.mp3?view');
+  });
+
+  /** A viewer whose current track can be moved to wherever the route went. */
+  function follow(tracks: Entry[]) {
+    const [cur, setCur] = createSignal(tracks[0], { ownedWrite: true });
+    const r = render(() => <AudioViewer {...props(tracks[0], tracks)} entry={cur()} src={'/m/' + cur().name} />);
+    flush();
+    return {
+      ...r,
+      sync() {
+        flush();
+        setCur(() => tracks.find((t) => `/m/${t.name}?view` === here())!);
+        flush();
+      },
+    };
+  }
+
+  it('follows a shuffled order, and previous goes back to the track that played', () => {
+    // Always draws the last of the tracks that haven't played.
+    vi.spyOn(Math, 'random').mockReturnValue(0.99);
+    const { container, sync } = follow([e('a.mp3'), e('b.mp3'), e('c.mp3'), e('d.mp3')]);
+    const button = container.querySelector('[data-shuffle]') as Element;
+    fireEvent.click(button);
+    flush();
+    expect(button).toHaveAttribute('aria-pressed', 'true');
+    expect(localStorage.getItem('serv:shuffle')).toBe('1');
+
+    const el = container.querySelector('audio') as HTMLAudioElement;
+    el.dispatchEvent(new Event('ended'));
+    expect(here()).toBe('/m/d.mp3?view');
+    sync();
+    el.dispatchEvent(new Event('ended'));
+    expect(here()).toBe('/m/c.mp3?view');
+    sync();
+    fireEvent.click(container.querySelector('[data-prev]') as Element);
+    expect(here()).toBe('/m/d.mp3?view');
+
+    fireEvent.click(button);
+    flush();
+    expect(button).toHaveAttribute('aria-pressed', 'false');
+    expect(localStorage.getItem('serv:shuffle')).toBe('0');
+  });
+
+  it('moves with n and p, and changes repeat and shuffle with r and s', () => {
+    const { container, sync } = follow([e('a.mp3'), e('b.mp3'), e('c.mp3')]);
+    fireEvent.keyDown(window, { key: 'n' });
+    expect(here()).toBe('/m/b.mp3?view');
+    sync();
+    fireEvent.keyDown(window, { key: 'p' });
+    expect(here()).toBe('/m/a.mp3?view');
+    sync();
+    fireEvent.keyDown(window, { key: 'r' });
+    fireEvent.keyDown(window, { key: 's' });
+    flush();
+    expect(container.querySelector('[data-repeat]')).toHaveAttribute('data-repeat', 'all');
+    expect(container.querySelector('[data-shuffle]')).toHaveAttribute('aria-pressed', 'true');
   });
 
   it('plays and pauses with Space', () => {
