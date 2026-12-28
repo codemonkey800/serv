@@ -69,18 +69,29 @@ export default function VideoViewer(props: ViewerProps) {
   const isRaw = () => !isServUrl(props.src);
 
   // ---- metadata and subtitles, per file ----
-  const [info, setInfo] = createSignal<MetaResponse | null>(null, { ownedWrite: true });
+  // Kept with the src it answers for: the reset below is an effect, so the first render of the next
+  // file still sees the last answer, and must not judge that file by it.
+  const [answer, setAnswer] = createSignal<{ src: string; meta: MetaResponse } | null>(null, { ownedWrite: true });
+  const info = () => {
+    const a = answer();
+    return a?.src === props.src ? a.meta : null;
+  };
   const [tracks, setTracks] = createSignal<SubtitleTrack[]>([], { ownedWrite: true });
   const [defIdx, setDefIdx] = createSignal(-1, { ownedWrite: true });
   const [sel, setSel] = createSignal(-1, { ownedWrite: true });
+  // `playing` can beat the metadata that rules a file out: a browser without HEVC plays such a
+  // file's sound and no picture. So the playlist hears of it only once the answer is in.
+  let asking: string | null = null; // The src whose metadata is still on the way.
+  let heard: string | null = null; // That src, once it has sent `playing`.
 
   createEffect(
     () => props.src,
     (src) => {
-      setInfo(null);
+      setAnswer(null);
       setTracks([]);
       setDefIdx(-1);
       setSel(-1);
+      asking = heard = null;
       if (isServUrl(src)) return;
       const path = untrack(() => props.entry.path);
       const ctrl = new AbortController();
@@ -95,12 +106,14 @@ export default function VideoViewer(props: ViewerProps) {
         },
         () => {},
       );
-      fetchMeta(path, ctrl.signal).then(
-        (m) => {
-          if (!ctrl.signal.aborted) setInfo(m);
-        },
-        () => {},
-      );
+      asking = src;
+      const answered = (m: MetaResponse | null) => {
+        if (ctrl.signal.aborted) return;
+        asking = null;
+        if (m) setAnswer({ src, meta: m });
+        if (heard === src && !hevcFallback(m, (t) => probe.canPlayType(t))) pl.started();
+      };
+      fetchMeta(path, ctrl.signal).then(answered, () => answered(null));
       return () => ctrl.abort();
     },
   );
@@ -264,11 +277,31 @@ export default function VideoViewer(props: ViewerProps) {
     advance: videoAutoplay,
     onReplay: forgetResume,
   });
+  const onPlaying = () => {
+    if (asking === props.src) heard = props.src;
+    else pl.started();
+  };
+  const onError = () => {
+    // It did play, whatever the metadata turns out to say.
+    if (heard === props.src) pl.started();
+    setFailed(props.src);
+  };
   const onEnded = () => {
     // First, so that the file that just ended has no saved position when the playlist moves on.
     forgetResume();
     pl.ended();
   };
+  // A file the playlist reached by itself and that can't play is passed over. A memo, not an
+  // effect: the player has to stay mounted in the very render where `fallback` appears.
+  // Asked only as `fallback` appears: once the playlist has stopped on a file, `r` must not move it.
+  const skipping = createMemo(() => !!fallback() && untrack(pl.canSkip));
+  createEffect(
+    () => (skipping() ? props.src : null),
+    (src) => {
+      if (src != null) pl.skip();
+    },
+  );
+
   useMediaSession({
     prev: pl.prev,
     next: pl.next,
@@ -299,15 +332,14 @@ export default function VideoViewer(props: ViewerProps) {
     else void v.requestPictureInPicture?.()?.catch(() => {});
   };
 
+  const unplayable = () => !!fallback() && !skipping();
+
   // Built here: the effect phase has no owner to create JSX under.
   const pipIcon = <IconPip />;
-  createEffect(
-    () => !!fallback(),
-    (fb) => {
-      const ok = !fb && document.pictureInPictureEnabled === true && !probe.disablePictureInPicture;
-      props.setActions(ok ? [{ id: 'pip', label: 'Picture in picture', icon: pipIcon, run: togglePip }] : []);
-    },
-  );
+  createEffect(unplayable, (fb) => {
+    const ok = !fb && document.pictureInPictureEnabled === true && !probe.disablePictureInPicture;
+    props.setActions(ok ? [{ id: 'pip', label: 'Picture in picture', icon: pipIcon, run: togglePip }] : []);
+  });
 
   // ---- keys (viewer scope; plain ←/→ stay prev/next in the frame) ----
   useShortcut(
@@ -362,7 +394,7 @@ export default function VideoViewer(props: ViewerProps) {
 
   return (
     <Show
-      when={!fallback()}
+      when={!unplayable()}
       fallback={<Fallback {...props} reason={fallback()?.reason} detail={fallback()?.detail} />}
     >
       <div class="vvwrap" ref={(el) => (wrap = el)}>
@@ -378,11 +410,11 @@ export default function VideoViewer(props: ViewerProps) {
           playsinline
           preload="metadata"
           src={props.src}
-          onError={() => setFailed(props.src)}
+          onError={onError}
           onLoadedMetadata={onLoadedMetadata}
           onTimeUpdate={onTimeUpdate}
           onPause={save}
-          onPlaying={pl.started}
+          onPlaying={onPlaying}
           onEnded={onEnded}
         >
           <For each={tracks()}>

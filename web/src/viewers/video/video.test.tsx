@@ -1,5 +1,5 @@
 import { fireEvent as fire, render, screen } from '@solidjs/testing-library';
-import { createMemo, createSignal, flush } from 'solid-js';
+import { createEffect, createMemo, createSignal, flush } from 'solid-js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Entry, MetaResponse, SubtitleTrack } from '../../api/types';
 import { entry as zipEntry, navigate, path as routePath, viewUrl } from '../../app/router';
@@ -732,5 +732,241 @@ describe('playlist', () => {
     expect(here()).toBe('/d/a.zip?view&entry=clips%2Fy.mp4');
     expect(t.video).toHaveAttribute('src', '/__serv/zip/entry?path=/d/a.zip&entry=clips%2Fy.mp4');
     expect(play).toHaveBeenCalledOnce();
+  });
+});
+
+// ---- skipping what can't play ----
+
+describe('skipping', () => {
+  const [a, b, c] = ['a.mp4', 'b.mp4', 'c.mp4'].map((n) => entry(n));
+  const hevc: MetaResponse = { video: { codec: 'hevc', width: 1, height: 1, durationMs: 1 } };
+  const here = () => location.pathname + location.search;
+  const url = (e: Entry) => `${e.path}?view`;
+  const button = (name: string) => screen.getByRole('button', { name });
+  const card = () => screen.queryByRole('heading');
+
+  let play: ReturnType<typeof vi.fn<() => Promise<void>>>;
+  beforeEach(() => {
+    stubApi();
+    play = vi.fn(() => Promise.resolve());
+    vi.spyOn(HTMLMediaElement.prototype, 'play').mockImplementation(play);
+  });
+
+  /** Answers the metadata request for the files named in `metas`; `{}` for the rest. */
+  function stubMeta(metas: Record<string, MetaResponse | Promise<MetaResponse>>) {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (u: string) => {
+        if (!u.startsWith('/__serv/api/meta')) return Response.json({ tracks: [] });
+        const name = u.slice(u.lastIndexOf('/') + 1);
+        return Response.json((await metas[name]) ?? {});
+      }),
+    );
+  }
+  /** An HEVC answer that arrives when `send` is called. */
+  function held() {
+    let send = (_m: MetaResponse) => {};
+    const meta = new Promise<MetaResponse>((r) => (send = r));
+    return { meta, send };
+  }
+  const noHevc = () =>
+    vi.mocked(HTMLMediaElement.prototype.canPlayType).mockImplementation((t) => (/hvc1|hev1/.test(t) ? '' : 'maybe'));
+
+  /** The video viewer in a stand-in frame, as in the playlist tests, recording each file shown. */
+  function mount(siblings: Entry[], at = siblings[0], setActions: ViewerProps['setActions'] = () => {}) {
+    navigate(url(at));
+    flush();
+    const shown: string[] = [];
+    function Frame() {
+      const current = createMemo(() => siblings.find((x) => x.path === routePath()) ?? siblings[0]);
+      createEffect(
+        () => current().name,
+        (n) => void shown.push(n),
+      );
+      const onEnded = () => {
+        const i = siblings.findIndex((x) => x.path === routePath());
+        navigate(url(siblings[(i + 1) % siblings.length]));
+      };
+      return (
+        <VideoViewer
+          entry={current()}
+          src={current().path}
+          siblings={siblings}
+          onEnded={onEnded}
+          setActions={setActions}
+        />
+      );
+    }
+    const r = render(() => <Frame />);
+    flush();
+    const video = vid(r.container);
+    const wrap = r.container.querySelector('.vvwrap');
+    return {
+      ...r,
+      video,
+      shown,
+      end: () => fireEvent(video, new Event('ended')),
+      error: () => fireEvent(vid(r.container), new Event('error')),
+      playing: () => fireEvent(vid(r.container), new Event('playing')),
+      /** The player was never swapped out for the card. */
+      expectSamePlayer() {
+        expect(card()).toBeNull();
+        expect(vid(r.container)).toBe(video);
+        expect(r.container.querySelector('.vvwrap')).toBe(wrap);
+      },
+    };
+  }
+
+  it('passes over a video reached by itself that errors, replacing its history entry', () => {
+    const t = mount([a, b, c]);
+    t.end();
+    expect(here()).toBe(url(b));
+    const replace = vi.spyOn(history, 'replaceState');
+    const push = vi.spyOn(history, 'pushState');
+    t.error();
+    expect(here()).toBe(url(c));
+    expect(replace).toHaveBeenCalledOnce();
+    expect(push).not.toHaveBeenCalled();
+    t.expectSamePlayer();
+    expect(play).toHaveBeenCalledTimes(2);
+  });
+
+  it('passes over an HEVC video, and keeps the next one on the same player', async () => {
+    noHevc();
+    stubMeta({ 'b.mp4': hevc });
+    const t = mount([a, b, c]);
+    await settle();
+    const replace = vi.spyOn(history, 'replaceState');
+    t.end();
+    await settle();
+    expect(here()).toBe(url(c));
+    expect(replace).toHaveBeenCalledOnce();
+    expect(t.shown).toEqual(['a.mp4', 'b.mp4', 'c.mp4']);
+    t.expectSamePlayer();
+  });
+
+  it('passes over an HEVC video that played its sound before the metadata arrived', async () => {
+    noHevc();
+    const late = held();
+    stubMeta({ 'b.mp4': late.meta });
+    const t = mount([a, b, c]);
+    await settle();
+    t.end();
+    t.playing();
+    expect(here()).toBe(url(b));
+    late.send(hevc);
+    await settle();
+    expect(here()).toBe(url(c));
+    t.expectSamePlayer();
+  });
+
+  it('counts a video as played once its metadata allows it, or when it errors after playing', async () => {
+    const late = held();
+    stubMeta({ 'b.mp4': late.meta });
+    const t = mount([a, b, c]);
+    await settle();
+    t.end();
+    t.playing();
+    late.send({});
+    await settle();
+    t.error();
+    expect(here()).toBe(url(b));
+    expect(card()).not.toBeNull();
+  });
+
+  it('shows the card for a video that errors after playing with no metadata yet', async () => {
+    stubMeta({ 'b.mp4': held().meta });
+    const t = mount([a, b, c]);
+    await settle();
+    t.end();
+    t.playing();
+    t.error();
+    expect(here()).toBe(url(b));
+    expect(card()).not.toBeNull();
+  });
+
+  it('passes over a video of a type the browser rejects', () => {
+    vi.mocked(HTMLMediaElement.prototype.canPlayType).mockImplementation((t) => (t === 'video/x-nope' ? '' : 'maybe'));
+    const t = mount([a, entry('b.mp4', { mime: 'video/x-nope' }), c]);
+    const replace = vi.spyOn(history, 'replaceState');
+    t.end();
+    expect(here()).toBe(url(c));
+    expect(replace).toHaveBeenCalledOnce();
+    t.expectSamePlayer();
+  });
+
+  it('shows the card on a video the user opened', () => {
+    const t = mount([a, b, c], b);
+    t.error();
+    expect(here()).toBe(url(b));
+    expect(card()).not.toBeNull();
+    expect(t.container.querySelector('video')).toBeNull();
+  });
+
+  it('shows the card on a video reached with the next button', () => {
+    const t = mount([a, b, c]);
+    click(button('Next video'));
+    t.error();
+    expect(here()).toBe(url(b));
+    expect(card()).not.toBeNull();
+  });
+
+  it('shows the card on a video that had started playing', () => {
+    const t = mount([a, b, c]);
+    t.end();
+    t.playing();
+    t.error();
+    expect(here()).toBe(url(b));
+    expect(card()).not.toBeNull();
+  });
+
+  it('gives up after one lap of a folder where nothing plays', () => {
+    setRepeat('all');
+    const t = mount([a, b, c]);
+    t.end();
+    let errors = 0;
+    while (!card() && errors < 10) {
+      errors++;
+      t.error();
+    }
+    // Three files passed over, then the card on the fourth.
+    expect(errors).toBe(4);
+    expect(t.shown).toEqual(['a.mp4', 'b.mp4', 'c.mp4', 'a.mp4', 'b.mp4']);
+    expect(here()).toBe(url(b));
+  });
+
+  it('stops on a last video that can’t play, and stays there when repeat changes', () => {
+    const t = mount([a, b]);
+    t.end();
+    t.error();
+    expect(here()).toBe(url(b));
+    expect(card()).not.toBeNull();
+    key('r');
+    expect(here()).toBe(url(b));
+    expect(card()).not.toBeNull();
+  });
+
+  it('keeps a passed-over video out of the shuffle history', () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    setShuffle(true);
+    const t = mount([a, b, c]);
+    t.end();
+    expect(here()).toBe(url(b));
+    t.error();
+    expect(here()).toBe(url(c));
+    click(button('Previous video'));
+    expect(here()).toBe(url(a));
+  });
+
+  it('keeps the picture-in-picture action while passing over a video', () => {
+    Object.defineProperty(document, 'pictureInPictureEnabled', { value: true, configurable: true });
+    const setActions = vi.fn<ViewerProps['setActions']>();
+    const t = mount([a, b, c], a, setActions);
+    t.end();
+    t.error();
+    expect(here()).toBe(url(c));
+    expect(setActions.mock.calls.length).toBeGreaterThan(0);
+    for (const [acts] of setActions.mock.calls) expect(acts.map((x) => x.id)).toEqual(['pip']);
+    delete (document as { pictureInPictureEnabled?: unknown }).pictureInPictureEnabled;
   });
 });
