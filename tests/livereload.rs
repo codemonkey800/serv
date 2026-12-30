@@ -288,10 +288,16 @@ async fn event_for(s: &common::TestServer, path: &str, act: impl FnOnce()) -> (S
 
 #[tokio::test]
 async fn html_change_sends_reload() {
-    let s = common::spawn(|c| c.live_reload = true).await;
-    let (event, data) = next_event(&s, || s.write("pages/a.html", b"<p>hi")).await;
+    // As in `css_change_sends_css`, the folder exists before the watcher starts. Otherwise
+    // the first event is for the new folder, not the file.
+    let s = common::spawn(|c| {
+        c.live_reload = true;
+        std::fs::create_dir(c.root.join("pages")).unwrap();
+    })
+    .await;
+    let (event, data) = event_for(&s, "pages/a.html", || s.write("pages/a.html", b"<p>hi")).await;
     assert_eq!(event, "reload");
-    assert!(data.ends_with("a.html"), "{data}");
+    assert_eq!(data, "pages/a.html");
 }
 
 #[tokio::test]

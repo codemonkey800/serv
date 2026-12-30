@@ -157,12 +157,11 @@ jobs:
       - name: Use the prebuilt web UI for the rest of the job
         shell: bash
         run: echo "SERV_WEB_PREBUILT=1" >> "$GITHUB_ENV"
-      # html_change_sends_reload (tests/livereload.rs) already fails on main, so it is skipped here.
       # Tests that can't run on Windows are marked `ignore` in the test files, with the reason.
       # --no-fail-fast runs every test binary, so one failure doesn't hide the rest.
       - name: Test
         shell: bash
-        run: cargo test --locked --no-fail-fast -- --skip html_change_sends_reload
+        run: cargo test --locked --no-fail-fast
 
   lint:
     needs: changes
