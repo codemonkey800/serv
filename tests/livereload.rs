@@ -388,19 +388,26 @@ async fn single_file_html_change_sends_reload() {
     })
     .await;
     let sibling = s.path("sibling.html");
-    // The primer write in `settle` goes to a sibling, which must produce no event, so open
-    // the stream by hand and settle with a quiet period instead.
+    // `settle` waits for its primer's event, but here the primer is a sibling, which must
+    // produce none. So write one by hand and drain until quiet: macOS can deliver the setup
+    // write of doc.html late, together with the next change in the folder (see `settle`).
     let mut sse = Sse::open(&s).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
+    std::fs::write(s.path("settle-primer.txt"), "settle").unwrap();
+    let drain = async {
+        while let Ok((_, path)) = tokio::time::timeout(Duration::from_millis(600), sse.next()).await
+        {
+            assert_eq!(path, "doc.html", "only the served file may send an event");
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), drain)
+        .await
+        .expect("watcher settles within 5 s");
 
     // A sibling change sends nothing.
     std::fs::write(&sibling, "x").unwrap();
-    assert!(
-        tokio::time::timeout(Duration::from_millis(600), sse.next())
-            .await
-            .is_err(),
-        "a sibling change must not reload"
-    );
+    let got = tokio::time::timeout(Duration::from_millis(600), sse.next()).await;
+    assert!(got.is_err(), "a sibling change must not reload: {got:?}");
 
     // Saving by rename-over (the atomic save most editors do) reloads with the file name.
     let tmp = s.path(".doc.html.tmp");
