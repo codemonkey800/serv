@@ -87,17 +87,25 @@ impl Fx {
 
     /// Sends `req`, and checks that the answer names nothing outside the root.
     async fn answer(&self, req: reqwest::RequestBuilder) -> (StatusCode, Value) {
+        self.try_answer(req).await.expect("POST")
+    }
+
+    /// Like `answer`, for a body the server refuses without reading it all. The connection can
+    /// then drop before the reply is read, which is not a failure: see `common::assert_refused`.
+    async fn try_answer(
+        &self,
+        req: reqwest::RequestBuilder,
+    ) -> reqwest::Result<(StatusCode, Value)> {
         let res = tokio::time::timeout(Duration::from_secs(30), req.send())
             .await
-            .expect("the copy returns")
-            .expect("POST");
+            .expect("the copy returns")?;
         let status = res.status();
-        let text = res.text().await.expect("body");
+        let text = res.text().await?;
         let outer = self.outer.to_string_lossy();
         assert!(!text.contains(outer.as_ref()), "a real path: {text}");
         assert!(!text.contains(SENTINEL), "outside bytes: {text}");
         let body = serde_json::from_str(&text).unwrap_or(Value::Null);
-        (status, body)
+        Ok((status, body))
     }
 
     async fn copy(&self, body: Value) -> (StatusCode, Value) {
@@ -593,8 +601,10 @@ async fn rename_delete_or_edit_alone_are_refused_before_the_body_is_read() {
         fx.mkdir("d");
         let before = fx.tree();
         // Reading either body would be a 400.
-        for body in ["not json".to_owned(), "x".repeat(70 * 1024)] {
-            let (status, v) = fx.answer(fx.request().body(body)).await;
+        let small = fx.answer(fx.request().body("not json")).await;
+        let large = fx.request().body("x".repeat(70 * 1024));
+        let large = fx.try_answer(large).await.ok();
+        for (status, v) in std::iter::once(small).chain(large) {
             assert_eq!(status, StatusCode::FORBIDDEN, "{op}: {v}");
             assert_eq!(v["error"], "forbidden", "{op}: {v}");
             let message = v["message"].as_str().expect("message");
@@ -1122,8 +1132,9 @@ async fn a_body_over_64_kib_is_400() {
     fx.mkdir("d");
     let before = fx.tree();
     let body = json!({"path": "/a.txt", "dest": "/d", "pad": "x".repeat(64 * 1024)});
-    let (status, v) = fx.copy(body).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
-    assert_eq!(v["message"], "unreadable or oversized body");
+    if let Ok((status, v)) = fx.try_answer(fx.request().json(&body)).await {
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(v["message"], "unreadable or oversized body");
+    }
     assert_eq!(fx.tree(), before);
 }
