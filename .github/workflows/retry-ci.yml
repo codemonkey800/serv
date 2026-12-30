@@ -1,15 +1,15 @@
 name: Retry CI
 
-# Reruns CI when GitHub had no runner for a job. GitHub gives up on such a job after 15 minutes,
-# mostly on macOS, and the run fails without having tested anything. A run in which any job
-# failed for another reason is left alone.
+# Reruns CI or Release when GitHub had no runner for a job. GitHub gives up on such a job after
+# 15 minutes, mostly on macOS, and the run fails without having tested or published everything.
+# A run in which any job failed for another reason is left alone.
 #
 # This runs with write access after pull request runs too, so it must never check out or run
 # their code.
 
 on:
   workflow_run:
-    workflows: [CI]
+    workflows: [CI, Release]
     types: [completed]
 
 permissions: {}
@@ -30,6 +30,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.event.workflow_run.id }}
           ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          WORKFLOW: ${{ github.event.workflow_run.name }}
           WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
           EVENT: ${{ github.event.workflow_run.event }}
           BRANCH: ${{ github.event.workflow_run.head_branch }}
@@ -67,4 +68,4 @@ jobs:
           fi
 
           gh api --method POST "$api/actions/runs/$RUN_ID/rerun-failed-jobs" > /dev/null
-          echo "::notice::Rerunning CI run $RUN_ID after attempt $ATTEMPT."
+          echo "::notice::Rerunning $WORKFLOW run $RUN_ID after attempt $ATTEMPT."

@@ -39,6 +39,10 @@ run `gh workflow run publish-docker.yml -f tag=v0.2.0-rc.1`. It gets only its ow
 | `custom-publish-docker` | Builds and smoke tests the Docker image from the musl archives on the release, then pushes `ghcr.io/codemonkey800/serv` (`linux/amd64` and `linux/arm64`) and attests it (`.github/workflows/publish-docker.yml`) |
 | `announce` | Runs last, once every job above succeeded or was skipped |
 
+If GitHub has no runner for a job, `.github/workflows/retry-ci.yml` reruns the failed jobs, up to four
+attempts in total. After that, or when a job failed for another reason, look at the failure and use
+`gh run rerun <run-id> --failed`. The tag stays where it is.
+
 ## Secrets and variables
 
 Set these under Settings, Secrets and variables, Actions. The Homebrew, Scoop, AUR, winget and
