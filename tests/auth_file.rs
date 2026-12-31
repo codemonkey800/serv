@@ -306,7 +306,9 @@ fn hash_password_does_not_read_the_file() {
 
 #[test]
 fn help_lists_the_flag_and_its_variable() {
-    let help = Cli::command().render_long_help().to_string();
+    // Through the locked helper, which also clears the variables: an empty `SERV_AUTH_FILE`
+    // drops the variable from the help, and another test here sets one.
+    let help = try_parse_cli(&["--help"], &[]).unwrap_err().to_string();
     assert!(help.contains("--auth-file"), "{help}");
     assert!(help.contains("SERV_AUTH_FILE"), "{help}");
 }
