@@ -177,24 +177,16 @@ fn top_listing(s: &AppState, caller: &Caller) -> impl FnOnce() -> Listing + Send
     let access = s.access.clone();
     let caller = caller.clone();
     move || {
+        let filter = access.read_filter(&caller);
+        // A root that is itself the reserved cache answers 404, like anything in it, and one
+        // swapped for a link since startup, or under a folder that was, is left out.
         let mut entries: Vec<Entry> = roots
-            .mounts()
-            .iter()
-            .filter_map(|mount| {
-                let vrel = Path::new(&mount.name);
-                // A root that is itself the reserved cache answers 404, like anything in it.
-                if names.hides_real(vrel) || !access.can(&caller, vrel, Op::Read) {
-                    return None;
-                }
-                // Not followed: a root swapped for a link since startup is left out.
-                let meta = fs::symlink_metadata(&mount.root.canon).ok()?;
-                if !meta.is_dir() {
-                    return None;
-                }
+            .readable_mounts(&names, &filter)
+            .map(|(mount, meta)| {
                 let mut entry = Entry::new("/", &mount.name, &meta, false, None, None);
                 // A root named with a dot was named on purpose.
                 entry.hidden = false;
-                Some(entry)
+                entry
             })
             .collect();
         entries.sort_by(listing_order);
@@ -481,13 +473,18 @@ fn read_listing(roots: &Roots, fs_path: &Path, rel: &str, opts: &ListOpts) -> io
                     opts.follow_external_symlinks,
                     &opts.names,
                 )?;
+                // Outside every root the folder's own path is canonical, and an entry that
+                // isn't a link is judged by it (see [`authz::child_readable`]).
+                let judged = canon
+                    .as_deref()
+                    .or_else(|| opts.real_dir.is_none().then_some(full.as_path()));
                 if !authz::child_readable(
                     &opts.access,
                     &opts.caller,
                     roots,
                     opts.real_dir.as_deref(),
                     name,
-                    canon.as_deref(),
+                    judged,
                 ) {
                     return None;
                 }

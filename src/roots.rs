@@ -486,13 +486,34 @@ impl Roots {
         if opts.names.hides_real(&segs.iter().collect::<PathBuf>()) {
             return Err(PathError::NotFound);
         }
-        let mut found = safe_path::resolve_segments(&mount.root, rest, trailing_slash, opts)?;
+        let mut found = safe_path::resolve_segments(&mount.root, rest, trailing_slash, opts)
+            .map_err(|e| match e {
+                PathError::NotFound
+                    if !opts.follow_external_symlinks && self.enters_another(mount, rest) =>
+                {
+                    PathError::Forbidden
+                }
+                e => e,
+            })?;
         // A followed link may land in another root, whose reservations apply there.
         if self.hides(&opts.names, &found.fs_path) {
             return Err(PathError::NotFound);
         }
         found.rel = format!("/{}{}", mount.name, found.rel);
         Ok(found)
+    }
+
+    /// Whether `segs` under `mount` go through a link into another root, however much of the
+    /// rest is there. A missing name past such a link must be refused like an existing one, or
+    /// the link would tell which names the other root holds.
+    fn enters_another(&self, mount: &Mount, segs: &[String]) -> bool {
+        let base = &mount.root.canon;
+        let asked = segs.iter().fold(base.clone(), |path, seg| path.join(seg));
+        asked
+            .ancestors()
+            .take_while(|path| path.starts_with(base))
+            .find_map(|path| fs::canonicalize(path).ok())
+            .is_some_and(|canon| !canon.starts_with(base) && self.contains(&canon))
     }
 
     /// The canonical path `canon` as a root-relative path (virtual with a top level), or `None`

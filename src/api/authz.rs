@@ -170,6 +170,13 @@ pub(crate) fn denied_when_missing(
     };
     match roots.real_of_new(&target) {
         Ok(real) => !access.can(caller, &real, Op::Read),
+        // Under a file, say. With a top level that file may be in another root, reached by a
+        // link, so the deepest thing that is there decides.
+        Err(_) if roots.has_top() => target
+            .ancestors()
+            .find_map(|path| std::fs::canonicalize(path).ok())
+            .and_then(|canon| roots.rel_of(&canon).map(|real| real.into_owned()))
+            .is_some_and(|real| !access.can(caller, &real, Op::Read)),
         Err(_) => false,
     }
 }
@@ -252,11 +259,16 @@ pub fn can_read_canon(s: &AppState, caller: &Caller, canon: &Path) -> bool {
 
 /// Whether one entry of a folder the caller can already read belongs in its listing.
 ///
-/// `real_parent` is the folder's real root-relative location, virtual with a top level
-/// (`None` when it is outside every root, where everything is readable). A plain file takes its folder's answer, which is
-/// already `true`, since rules are per folder. A real child folder is judged at
-/// `real_parent/name`. A symlink is judged at its target's real location (`link_target`, a
-/// canonical path; one outside every root is readable). With one rule, the answer is always yes.
+/// `real_parent` is the folder's real root-relative location, virtual with a top level. A
+/// plain file takes its folder's answer, which is already `true`, since rules are per folder. A
+/// real child folder is judged at `real_parent/name`. A symlink is judged at its target's real
+/// location (`link_target`, a canonical path; one outside every root is readable). With one
+/// rule, the answer is always yes.
+///
+/// `real_parent` is `None` for a folder outside every root. With one root everything there is
+/// readable. With a top level such a folder can hold roots, and links back into them, so the
+/// caller passes the canonical path of every entry as `link_target`, and one inside a root is
+/// judged by that root's rules.
 pub fn child_readable(
     access: &Access,
     caller: &Caller,
@@ -268,15 +280,16 @@ pub fn child_readable(
     if access.rule_count() < 2 {
         return true;
     }
-    let Some(real_parent) = real_parent else {
+    if real_parent.is_none() && !roots.has_top() {
         return true;
-    };
-    match link_target {
-        Some(target) => match roots.rel_of(target) {
+    }
+    match (link_target, real_parent) {
+        (Some(target), _) => match roots.rel_of(target) {
             Some(real) => access.can(caller, &real, Op::Read),
             None => true,
         },
-        None => access.can(caller, &real_parent.join(name), Op::Read),
+        (None, Some(real_parent)) => access.can(caller, &real_parent.join(name), Op::Read),
+        (None, None) => true,
     }
 }
 

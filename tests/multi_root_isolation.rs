@@ -1752,3 +1752,564 @@ async fn a_dav_destination_cannot_use_dot_dot_to_reach_another_root() {
     }
     assert_eq!(contents(&server.base), before);
 }
+
+// ---- the audit: every route against every way out of a root ----
+
+/// Like [`get_as`] for any method, with the target on the wire as written: a URL library would
+/// resolve the `..` itself. Returns the status and the whole response.
+async fn wire(
+    server: &RootsServer,
+    user: &str,
+    method: &str,
+    target: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> (u16, String) {
+    let host = server.url.trim_start_matches("http://");
+    let mut stream = tokio::net::TcpStream::connect(host).await.expect("connect");
+    let mut request = format!("{method} {target} HTTP/1.1\r\nHost: {host}\r\n");
+    // `alice:pw` and `bob:pw`.
+    match user {
+        "alice" => request.push_str("Authorization: Basic YWxpY2U6cHc=\r\n"),
+        "bob" => request.push_str("Authorization: Basic Ym9iOnB3\r\n"),
+        _ => {}
+    }
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    ));
+    stream.write_all(request.as_bytes()).await.expect("send");
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.expect("read");
+    let response = String::from_utf8_lossy(&response).into_owned();
+    let status = response.split_whitespace().nth(1).expect("a status");
+    (status.parse().expect("a number"), response)
+}
+
+/// Every name a file route needs, in the folder `dir`.
+#[cfg(unix)]
+fn files_of_each_kind(base: &Path, dir: &str) {
+    for name in ["x", "img.png", "v.mp4", "s.srt"] {
+        write(base, &format!("{dir}/{name}"), SECRET);
+    }
+    let file = std::fs::File::create(base.join(dir).join("a.zip")).expect("zip");
+    let mut zip = zip::ZipWriter::new(file);
+    zip.start_file("e", zip::write::SimpleFileOptions::default())
+        .expect("entry");
+    std::io::Write::write_all(&mut zip, SECRET.as_bytes()).expect("bytes");
+    zip.finish().expect("finish");
+}
+
+/// Roots `A` and `B`, with `C` beside them unserved and `outside` outside: each of `B`, `C` and
+/// `outside` has a `dir` of secrets. `A` links into `B` and out of every root. With `follow`,
+/// `B` is closed to `bob`, who has everything in `A`; without it, `alice` has everything
+/// everywhere, so nothing but confinement stands in the way.
+#[cfg(unix)]
+async fn ways_out(follow: bool) -> (RootsServer, &'static str) {
+    let server = spawn_roots(&["A", "B"], |base, c| {
+        for dir in ["B/dir", "C/dir", "outside/dir"] {
+            std::fs::create_dir_all(base.join(dir)).unwrap();
+            files_of_each_kind(base, dir);
+        }
+        write(base, "A/own", "a");
+        link(base, "B/dir", "A/link");
+        link(base, "B/dir/x", "A/file");
+        link(base, "outside/dir", "A/out");
+        link(base, "outside/dir/x", "A/outfile");
+        c.webdav = true;
+        c.follow_external_symlinks = follow;
+        if follow {
+            rules(c, &[("/", &[("bob", "all")]), ("B", &[("alice", "all")])]);
+        } else {
+            rules(c, &[("/", &[("alice", "all")])]);
+        }
+    })
+    .await;
+    server.get("/__serv/api/info").await;
+    (server, if follow { "bob" } else { "alice" })
+}
+
+/// The folders, and the single files, that lead out of the root they name. With `follow` a link
+/// out of every root is an ordinary read, so it is left out.
+fn attacks(follow: bool) -> (Vec<&'static str>, Vec<&'static str>) {
+    let mut folders = vec![
+        "/A/../B/dir",
+        "/A/%2e%2e/B/dir",
+        "/A/..%2fB/dir",
+        "/A/link",
+        "/b/dir",
+        "/C/dir",
+    ];
+    let mut files = vec!["/A/file"];
+    if !follow {
+        folders.push("/A/out");
+        files.push("/A/outfile");
+    }
+    (folders, files)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn every_read_route_stays_in_its_root() {
+    for follow in [false, true] {
+        let (server, user) = ways_out(follow).await;
+        let (folders, files) = attacks(follow);
+        let mut targets: Vec<(&str, String)> = Vec::new();
+        for dir in &folders {
+            for target in [
+                dir.to_string(),
+                format!("{dir}/"),
+                format!("{dir}?raw"),
+                format!("{dir}?simple"),
+                format!("/__serv/api/list?path={dir}"),
+                format!("/__serv/api/search?q=x&path={dir}"),
+                format!("/__serv/api/size?path={dir}"),
+                format!("/__serv/download?path={dir}"),
+            ] {
+                targets.push(("GET", target));
+            }
+            targets.push(("PROPFIND", format!("/dav{dir}")));
+            for (route, name) in [
+                ("/__serv/api/meta?path=", "img.png"),
+                ("/__serv/thumb?size=128&path=", "img.png"),
+                ("/__serv/api/zip/list?path=", "a.zip"),
+                ("/__serv/zip/entry?entry=e&path=", "a.zip"),
+                ("/__serv/api/subtitles?path=", "v.mp4"),
+                ("/__serv/vtt?path=", "s.srt"),
+            ] {
+                targets.push(("GET", format!("{route}{dir}/{name}")));
+            }
+        }
+        let inside = folders.iter().map(|dir| format!("{dir}/x"));
+        for file in inside.chain(files.iter().map(|f| f.to_string())) {
+            for target in [
+                file.clone(),
+                format!("{file}?hash"),
+                format!("{file}?view"),
+                format!("/dav{file}"),
+                format!("/__serv/api/meta?path={file}"),
+            ] {
+                targets.push(("GET", target));
+            }
+            targets.push(("PROPFIND", format!("/dav{file}")));
+        }
+        for (method, target) in targets {
+            let (status, response) = wire(&server, user, method, &target, &[], "").await;
+            let what = format!("{method} {target} ({follow}): {response}");
+            // A search of a folder the caller can't read finds nothing, and says no more.
+            if status == 200 && target.starts_with("/__serv/api/search") {
+                assert!(response.contains("\"results\":[]"), "{what}");
+            } else {
+                assert!((400..500).contains(&status), "{what}");
+            }
+            assert!(!response.contains(SECRET), "{what}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn every_write_route_stays_in_its_root() {
+    let api = |route: &str, body: Value| {
+        let target = format!("/__serv/api/fs/{route}");
+        ("POST", target, body.to_string(), "")
+    };
+    for follow in [false, true] {
+        let (server, user) = ways_out(follow).await;
+        let before = contents(&server.base);
+        let (folders, files) = attacks(follow);
+        // Method, target, body and `Destination`.
+        let mut requests: Vec<(&str, String, String, &str)> = Vec::new();
+        for dir in &folders {
+            let inside = format!("{dir}/x");
+            let upload = format!("/__serv/api/fs/upload?path={dir}&name=new");
+            let from_top = format!(
+                "/__serv/api/fs/upload?path=/&name={}/new",
+                dir.trim_start_matches('/')
+            );
+            for target in [upload, from_top] {
+                requests.push(("PUT", target.clone(), "new".into(), ""));
+                requests.push(("PATCH", target, "new".into(), ""));
+            }
+            requests.extend([
+                (
+                    "PUT",
+                    format!("/__serv/api/fs/edit?path={dir}&name=x&onConflict=overwrite"),
+                    "new".into(),
+                    "",
+                ),
+                api("mkdir", json!({"path": dir, "name": "new"})),
+                api("rename", json!({"path": inside, "newName": "y"})),
+                api("delete", json!({"path": inside, "recursive": true})),
+                api("move", json!({"path": inside, "dest": "/A"})),
+                api("move", json!({"path": "/A/own", "dest": dir})),
+                api("copy", json!({"path": inside, "dest": "/A"})),
+                api("copy", json!({"path": "/A/own", "dest": dir})),
+                ("PUT", format!("{dir}/new"), "new".into(), ""),
+                ("PATCH", format!("{dir}/new"), "new".into(), ""),
+                ("PUT", format!("/dav{dir}/new"), "new".into(), ""),
+                ("MKCOL", format!("/dav{dir}/new"), String::new(), ""),
+                ("DELETE", format!("/dav{inside}"), String::new(), ""),
+                ("LOCK", format!("/dav{dir}/new"), LOCKINFO.into(), ""),
+                (
+                    "PROPPATCH",
+                    format!("/dav{inside}"),
+                    PROPERTYUPDATE.into(),
+                    "",
+                ),
+            ]);
+            for verb in ["MOVE", "COPY"] {
+                requests.push((verb, format!("/dav{inside}"), String::new(), "/dav/A/new"));
+                requests.push((verb, "/dav/A/own".into(), String::new(), dir));
+            }
+        }
+        // A link to a file is no way to write to it.
+        for file in &files {
+            let name = &file["/A/".len()..];
+            requests.extend([
+                (
+                    "PUT",
+                    format!("/__serv/api/fs/upload?path=/A&name={name}&onConflict=overwrite"),
+                    "new".into(),
+                    "",
+                ),
+                (
+                    "PUT",
+                    format!("/__serv/api/fs/edit?path=/A&name={name}&onConflict=overwrite"),
+                    "new".into(),
+                    "",
+                ),
+                ("PUT", file.to_string(), "new".into(), ""),
+                ("PUT", format!("/dav{file}"), "new".into(), ""),
+                ("LOCK", format!("/dav{file}"), LOCKINFO.into(), ""),
+            ]);
+        }
+        for (method, target, body, dest) in requests {
+            // A folder as `Destination` takes the new name under it.
+            let destination = match dest {
+                "" => None,
+                dest if dest.starts_with("/dav") => Some(dest.to_owned()),
+                dir => Some(format!("/dav{dir}/new")),
+            };
+            let mut headers = vec![
+                ("X-Serv-Write", "1"),
+                ("Upload-Offset", "0"),
+                ("Upload-Length", "3"),
+                ("Depth", "infinity"),
+            ];
+            if body.starts_with('{') {
+                headers.push(("Content-Type", "application/json"));
+            }
+            if let Some(destination) = &destination {
+                headers.push(("Destination", destination));
+            }
+            let (status, response) = wire(&server, user, method, &target, &headers, &body).await;
+            let what = format!("{method} {target} {destination:?} ({follow}): {response}");
+            assert!((400..500).contains(&status), "{what}");
+            assert!(!response.contains(SECRET), "{what}");
+        }
+        assert_eq!(contents(&server.base), before, "({follow})");
+    }
+}
+
+/// Without `-I`, or through a link the write doors never follow, a name under a link into
+/// another root answers the same whether it is there or not: otherwise a link in one root would
+/// list a closed folder of another, one guess at a time.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_into_another_root_never_tells_which_names_exist() {
+    for follow in [false, true] {
+        let server = spawn_roots(&["A", "B"], |base, c| {
+            write(base, "A/own", "a");
+            write(base, "B/private/there.txt", SECRET);
+            write(base, "B/private/folder/x", SECRET);
+            link(base, "B/private", "A/link");
+            link(base, "B", "A/whole");
+            c.webdav = true;
+            c.follow_external_symlinks = follow;
+            rules(
+                c,
+                &[
+                    ("/", &[("anyone", "read"), ("bob", "all")]),
+                    ("B", &[("alice", "all")]),
+                ],
+            );
+        })
+        .await;
+        server.get("/__serv/api/info").await;
+        let before = contents(&server.base);
+
+        // A name that is there, and one like it that isn't.
+        let pairs = [
+            ("there.txt", "absent.txt"),
+            ("folder", "absent"),
+            ("there.txt/y", "absent.txt/y"),
+            ("folder/x", "absent/x"),
+        ];
+        for link in ["/A/link", "/A/whole/private"] {
+            for (there, absent) in pairs {
+                for user in ["", "bob"] {
+                    let answers = probe(&server, user, link, there).await;
+                    let others = probe(&server, user, link, absent).await;
+                    for ((what, answer), (_, other)) in answers.iter().zip(&others) {
+                        let answer = (answer.0, answer.1.replace(there, "NAME"));
+                        let other = (other.0, other.1.replace(absent, "NAME"));
+                        assert_eq!(answer, other, "{what} {user:?} {link}/{there} ({follow})");
+                        // A search of a closed folder is an empty answer, not an error.
+                        let empty = answer.0 == 200 && answer.1.contains("\"results\":[]");
+                        assert!(
+                            empty || (400..500).contains(&answer.0),
+                            "{what}: {answer:?}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(contents(&server.base), before);
+    }
+}
+
+/// The status and body of every route that takes a path, asked about `name` under `link`.
+#[cfg(unix)]
+async fn probe(
+    server: &RootsServer,
+    user: &str,
+    link: &str,
+    name: &str,
+) -> Vec<(String, (u16, String))> {
+    let path = format!("{link}/{name}");
+    let json = |route: &str, body: Value| {
+        let target = format!("/__serv/api/fs/{route}");
+        ("POST", target, body.to_string(), None)
+    };
+    let mut requests = vec![
+        ("GET", path.clone(), String::new(), None),
+        (
+            "GET",
+            format!("/__serv/api/list?path={path}"),
+            String::new(),
+            None,
+        ),
+        (
+            "GET",
+            format!("/__serv/api/meta?path={path}"),
+            String::new(),
+            None,
+        ),
+        (
+            "GET",
+            format!("/__serv/api/search?q=x&path={path}"),
+            String::new(),
+            None,
+        ),
+        (
+            "GET",
+            format!("/__serv/api/size?path={path}"),
+            String::new(),
+            None,
+        ),
+        (
+            "GET",
+            format!("/__serv/download?path={path}"),
+            String::new(),
+            None,
+        ),
+        ("PROPFIND", format!("/dav{path}"), String::new(), None),
+    ];
+    // Writes never follow the link, with the flag or without.
+    if !user.is_empty() {
+        let upload = format!("/__serv/api/fs/upload?path={path}&name=new");
+        requests.extend([
+            ("PUT", upload.clone(), "new".into(), None),
+            ("PATCH", upload.clone(), "new".into(), None),
+            ("HEAD", upload, String::new(), None),
+            json("mkdir", json!({"path": path, "name": "new"})),
+            json(
+                "delete",
+                json!({"path": format!("{path}/z"), "recursive": true}),
+            ),
+            json(
+                "rename",
+                json!({"path": format!("{path}/z"), "newName": "y"}),
+            ),
+            json("move", json!({"path": "/A/own", "dest": path})),
+            json("copy", json!({"path": "/A/own", "dest": path})),
+            ("PUT", format!("{path}/new"), "new".into(), None),
+            ("PUT", format!("/dav{path}/new"), "new".into(), None),
+            ("MKCOL", format!("/dav{path}/new"), String::new(), None),
+            ("LOCK", format!("/dav{path}/new"), LOCKINFO.into(), None),
+            (
+                "MOVE",
+                "/dav/A/own".into(),
+                String::new(),
+                Some(format!("/dav{path}/new")),
+            ),
+            (
+                "COPY",
+                "/dav/A/own".into(),
+                String::new(),
+                Some(format!("/dav{path}/new")),
+            ),
+        ]);
+    }
+    let mut out = Vec::new();
+    for (method, target, body, destination) in requests {
+        let mut headers = vec![
+            ("X-Serv-Write", "1"),
+            ("Upload-Offset", "0"),
+            ("Upload-Length", "3"),
+            ("Depth", "1"),
+        ];
+        if body.starts_with('{') {
+            headers.push(("Content-Type", "application/json"));
+        }
+        if let Some(destination) = &destination {
+            headers.push(("Destination", destination));
+        }
+        let (status, response) = wire(server, user, method, &target, &headers, &body).await;
+        assert!(!response.contains(SECRET), "{method} {target}: {response}");
+        let body = response.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+        let what = format!("{method} {}", target.replace(name, "NAME"));
+        out.push((what, (status, body.to_owned())));
+    }
+    out
+}
+
+/// A `LOCK` through a link into another root is refused like any write through it, so nothing
+/// is made or held, with the flag or without.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_lock_on_a_link_into_another_root_is_refused() {
+    for follow in [false, true] {
+        let server = linked_roots(follow, |c| rules(c, &[("/", &[("alice", "all")])])).await;
+        let before = contents(&server.base);
+        for path in ["/A/file", "/A/link", "/A/link/"] {
+            let (status, answer) = dav_as(&server, "alice", "LOCK", path, "", LOCKINFO).await;
+            // A folder's own URL gets the same answer as any folder URL with nothing to lock.
+            assert!(status.is_client_error(), "{path} ({follow}): {answer}");
+        }
+        assert_eq!(contents(&server.base), before);
+        // Nothing is held over the target.
+        let (status, answer) = dav_as(&server, "alice", "PUT", "/B/sub/g.txt", "", "new").await;
+        assert!(status.is_success(), "{status}: {answer}");
+    }
+}
+
+/// A link that leaves every root leads where serv serves it as the asked path allows, but what
+/// it finds back inside a root is judged by that root's rules.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_listing_outside_every_root_still_judges_what_is_in_one() {
+    let server = spawn_roots(&["served/A", "served/B"], |base, c| {
+        write(base, "served/B/private/x", SECRET);
+        write(base, "beside/own", "o");
+        link(base, "served/B/private", "beside/back");
+        link(base, "served/B/private/x", "beside/back-file");
+        link(base, "", "served/A/up");
+        c.webdav = true;
+        c.follow_external_symlinks = true;
+        rules(
+            c,
+            &[("/", &[("anyone", "read")]), ("B", &[("alice", "all")])],
+        );
+    })
+    .await;
+    let path = "/A/up/beside/";
+    assert_eq!(names(&server, "bob", path).await, ["own"]);
+    assert_eq!(
+        names(&server, "alice", path).await,
+        ["back", "back-file", "own"]
+    );
+    assert_eq!(names(&server, "bob", "/A/up/served/").await, ["A"]);
+    assert_eq!(names(&server, "alice", "/A/up/served/").await, ["A", "B"]);
+    let (status, body) = dav_as(&server, "bob", "PROPFIND", path, "", "").await;
+    assert_eq!(status, StatusCode::MULTI_STATUS, "{body}");
+    assert!(body.contains("own") && !body.contains("back"), "{body}");
+    let (_, body) = dav_as(&server, "bob", "PROPFIND", "/A/up/served/", "", "").await;
+    assert!(!body.contains("/up/served/B"), "{body}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_top_listing_leaves_out_a_root_under_a_swapped_folder() {
+    let server = spawn_roots(&["p/A", "B"], |base, _| write(base, "p/A/x", "a")).await;
+    server.get("/__serv/api/info").await;
+    assert_eq!(names(&server, "", "/").await, ["A", "B"]);
+    // Not the root itself but the folder above it: the root's path now goes through a link.
+    std::fs::rename(server.path("p"), server.path("moved")).unwrap();
+    link(&server.base, "moved", "p");
+    assert_eq!(names(&server, "", "/").await, ["B"]);
+    for path in ["/?simple", "/?raw"] {
+        let (status, body) = get_as(&server, "", path).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("B") && !body.contains("A/"), "{path}: {body}");
+    }
+    assert_eq!(status(&server, "", "/A/x").await, StatusCode::FORBIDDEN);
+}
+
+/// An upload into `/` named after a root is that root's upload, under its rules and not those
+/// of `/`.
+#[tokio::test]
+async fn an_upload_from_the_top_goes_by_its_roots_rules() {
+    let server = spawn_roots(&["A", "B"], |_, c| {
+        rules(
+            c,
+            &[("/", &[("alice", "all")]), ("B", &[("alice", "read")])],
+        );
+    })
+    .await;
+    let upload = |root: &str| format!("/__serv/api/fs/upload?path=/&name={root}/new");
+    for method in [Method::PUT, Method::PATCH] {
+        let (status, answer) = send(&server, method, &upload("B"), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+    }
+    let (status, _) = send(&server, Method::PUT, "/B/new", None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(!server.path("B/new").exists());
+    let (status, answer) = send(&server, Method::PUT, &upload("A"), None).await;
+    assert!(status.is_success(), "{status}: {answer}");
+    assert!(server.path("A/new").exists());
+}
+
+#[tokio::test]
+async fn a_single_path_is_unchanged() {
+    let (_tmp, base) = multi_root_common::tree(&["share/A", "share/B"]);
+    write(&base, "share/A/x", "x");
+    write(&base, "share/top.txt", "t");
+    let cache = tempfile::tempdir().unwrap();
+    let mut config = Config::for_root(base.join("share"));
+    config.cache_dir = cache.path().to_path_buf();
+    config.write = true;
+    let url = multi_root_common::serve(config).await;
+    let client = reqwest::Client::new();
+    let get = async |path: &str| {
+        let response = client.get(format!("{url}{path}")).send().await.unwrap();
+        response.text().await.unwrap()
+    };
+    let info: Value = serde_json::from_str(&get("/__serv/api/info").await).unwrap();
+    assert_eq!(info.get("multiRoot"), None);
+    assert_eq!(info["rootName"], "share");
+    let listing: Value = serde_json::from_str(&get("/__serv/api/list?path=/").await).unwrap();
+    let names: Vec<&Value> = listing["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| &e["name"])
+        .collect();
+    assert_eq!(names, ["A", "B", "top.txt"]);
+    assert_eq!(listing["writable"], true);
+    // A folder called like a would-be root is an ordinary folder, and `/` takes writes.
+    assert_eq!(get("/A/x").await, "x");
+    let response = client
+        .put(format!("{url}/__serv/api/fs/upload?path=/&name=new.txt"))
+        .header("X-Serv-Write", "1")
+        .body("new")
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success(), "{}", response.status());
+    assert!(base.join("share/new.txt").exists());
+}

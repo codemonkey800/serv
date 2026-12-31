@@ -589,13 +589,17 @@ fn walk_dir(
         ) else {
             continue;
         };
+        let full = item.path();
+        let judged = canon
+            .as_deref()
+            .or_else(|| walk.real_dir.is_none().then_some(full.as_path()));
         if !authz::child_readable(
             &walk.access,
             &walk.caller,
             &walk.roots,
             walk.real_dir.as_deref(),
             &name,
-            canon.as_deref(),
+            judged,
         ) {
             continue;
         }
