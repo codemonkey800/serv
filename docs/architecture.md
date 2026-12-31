@@ -121,6 +121,7 @@ web/src/
   app/              routing, theme and the path prefix
   browser/          folder browser: list, grid, sorting, selection
   search/           search palette
+  save/             Save to Photos: the share sheet hand-off and its dialog
   viewer/           shared viewer chrome and prev/next navigation
   viewers/          one folder per viewer: image, video, pdf, markdown... `edit/` is the shared text editor the code, text and Markdown viewers open; for code it re-highlights in chunks through `lib/highlight`. `playlist/` is the order, settings and buttons the video and audio viewers share
   write/            uploads, pastes, new files, dialogs and the upload queue; `upload-store.ts` remembers the tokens of unfinished uploads in `localStorage`, so a reload can continue them
