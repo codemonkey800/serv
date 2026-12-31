@@ -4797,3 +4797,142 @@ async fn pinned_folders_cannot_be_renamed_or_deleted() {
         assert!(fx.root.join("sub/deep").is_dir());
     }
 }
+
+// ---------------------------------------------------------------------------------------
+// Servers without access rules
+// ---------------------------------------------------------------------------------------
+
+/// The two servers that have no access rules to apply, each with who signs in to it: one with
+/// no users, and one with a user and so only the default rule. Both mount WebDAV and serve
+/// `/private/s.txt` and `/pub`.
+#[cfg(unix)]
+async fn without_rules(
+    f: impl Fn(&mut Config),
+) -> [(TestServer, Option<(&'static str, &'static str)>); 2] {
+    let open = spawn(|c| {
+        c.webdav = true;
+        f(c);
+    })
+    .await;
+    let auth = spawn(|c| {
+        c.webdav = true;
+        c.auth = vec![format!("{USER}:{PASS}")];
+        f(c);
+    })
+    .await;
+    let servers = [(open, None), (auth, Some((USER, PASS)))];
+    for (ts, _) in &servers {
+        ts.write("private/s.txt", b"s");
+        ts.mkdir("pub");
+    }
+    servers
+}
+
+#[cfg(unix)]
+fn request_as(
+    ts: &TestServer,
+    who: Option<(&str, &str)>,
+    method: &str,
+    target: &str,
+) -> reqwest::RequestBuilder {
+    let method = Method::from_bytes(method.as_bytes()).expect("method");
+    let req = ts.client.request(method, ts.at(target));
+    match who {
+        Some((user, pass)) => req.basic_auth(user, Some(pass)),
+        None => req,
+    }
+}
+
+/// Access rules refuse a path like these below a link into a closed folder. Without rules
+/// nothing is closed, so it stays a plain "not found".
+#[cfg(unix)]
+#[tokio::test]
+async fn without_rules_a_path_past_a_file_below_a_link_is_a_404() {
+    for (ts, who) in without_rules(|_| {}).await {
+        symlink(Path::new("../private"), &ts.path("pub/link"));
+        symlink(Path::new("nowhere"), &ts.path("private/dangling"));
+        // The link itself works, so the answers below are not about a broken `/pub/link`.
+        let res = request_as(&ts, who, "GET", "/pub/link/s.txt").send().await;
+        let res = res.expect("GET");
+        assert_eq!(res.status(), StatusCode::OK, "{who:?}");
+
+        for path in [
+            "/pub/link/s.txt/x",
+            "/pub/link/dangling",
+            "/pub/link/dangling/x",
+        ] {
+            for (method, target) in [
+                ("GET", path.to_string()),
+                ("GET", format!("/__serv/api/list?path={path}")),
+                ("GET", format!("/__serv/api/meta?path={path}")),
+                ("GET", format!("/__serv/api/size?path={path}")),
+                ("GET", format!("/__serv/api/search?q=s&path={path}")),
+                ("PROPFIND", format!("/dav{path}")),
+            ] {
+                let what = format!("{method} {target} as {who:?}");
+                let res = request_as(&ts, who, method, &target)
+                    .header("accept", "application/json")
+                    .header("depth", "0")
+                    .send()
+                    .await
+                    .expect("send");
+                assert_eq!(res.status(), StatusCode::NOT_FOUND, "{what}");
+                let body: Value = res.json().await.expect("json");
+                assert_eq!(body["error"], "not_found", "{what}");
+            }
+        }
+    }
+}
+
+/// Access rules leave a link into a closed folder out of these listings. Without rules every
+/// entry of a folder outside the served folder is listed, links back into it included.
+#[cfg(unix)]
+#[tokio::test]
+async fn without_rules_an_outside_folder_lists_links_back_into_the_root() {
+    let outside = tempfile::tempdir().expect("outside folder");
+    for (ts, who) in without_rules(|c| c.follow_external_symlinks = true).await {
+        // Each server has its own folder outside, with links back into that server's root.
+        let out = outside
+            .path()
+            .join(if who.is_some() { "auth" } else { "open" });
+        std::fs::create_dir(&out).expect("mkdir outside");
+        symlink(&ts.path("private"), &out.join("back"));
+        symlink(&ts.path("private/s.txt"), &out.join("backfile"));
+        symlink(&out, &ts.path("pub/out"));
+
+        let res = request_as(&ts, who, "GET", "/__serv/api/list?path=/pub/out/");
+        let res = res.send().await.expect("list");
+        assert_eq!(res.status(), StatusCode::OK, "{who:?}");
+        let listing: Value = res.json().await.expect("json");
+        let entries: Vec<(&Value, &Value)> = listing["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .map(|e| (&e["name"], &e["linkTarget"]))
+            .collect();
+        assert_eq!(
+            entries,
+            [
+                (&json!("back"), &json!("/private/")),
+                (&json!("backfile"), &json!("/private/s.txt")),
+            ],
+            "{who:?}"
+        );
+
+        let res = request_as(&ts, who, "GET", "/pub/out/?simple").send().await;
+        let res = res.expect("?simple");
+        assert_eq!(res.status(), StatusCode::OK, "{who:?}");
+        assert_eq!(res.text().await.expect("text"), "back/\nbackfile\n");
+
+        let res = request_as(&ts, who, "PROPFIND", "/dav/pub/out/").header("depth", "1");
+        let res = res.send().await.expect("PROPFIND");
+        assert_eq!(res.status(), StatusCode::MULTI_STATUS, "{who:?}");
+        let body = res.text().await.expect("text");
+        for href in ["/dav/pub/out/back/", "/dav/pub/out/backfile"] {
+            assert!(
+                body.contains(&format!("<D:href>{href}</D:href>")),
+                "no {href} as {who:?} in {body}"
+            );
+        }
+    }
+}
