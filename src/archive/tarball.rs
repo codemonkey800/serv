@@ -22,7 +22,7 @@ use futures_util::Stream;
 use tar::{Builder, EntryType, Header};
 use tokio::sync::{OwnedSemaphorePermit, mpsc};
 
-use super::download::{Item, WalkOpts, sanitize_component, walk};
+use super::download::{Item, Part, WalkOpts, walk};
 
 /// The size of each chunk sent down the channel.
 const CHUNK: usize = 64 * 1024;
@@ -41,12 +41,26 @@ pub fn stream_folder(
     gzip: bool,
     permit: OwnedSemaphorePermit,
 ) -> impl Stream<Item = io::Result<Bytes>> + Send + 'static {
+    let part = Part {
+        name: Some(top),
+        dir,
+    };
+    stream_parts(vec![part], opts, gzip, permit)
+}
+
+/// [`stream_folder`] for an archive of several folders, each under its own name.
+pub fn stream_parts(
+    parts: Vec<Part>,
+    opts: WalkOpts,
+    gzip: bool,
+    permit: OwnedSemaphorePermit,
+) -> impl Stream<Item = io::Result<Bytes>> + Send + 'static {
     let (tx, mut rx) = mpsc::channel::<Chunk>(CHANNEL_CHUNKS);
     let permit = Arc::new(permit);
     let worker_permit = permit.clone();
     tokio::task::spawn_blocking(move || {
         let _permit = worker_permit;
-        run(&dir, &opts, &sanitize_component(&top), gzip, tx);
+        run(&parts, &opts, gzip, tx);
     });
     futures_util::stream::poll_fn(move |cx| {
         let _permit = &permit;
@@ -55,21 +69,20 @@ pub fn stream_folder(
 }
 
 /// Builds the whole archive and reports how it ended.
-fn run(dir: &Path, opts: &WalkOpts, top: &str, gzip: bool, tx: mpsc::Sender<Chunk>) {
+fn run(parts: &[Part], opts: &WalkOpts, gzip: bool, tx: mpsc::Sender<Chunk>) {
     let discard = Arc::new(AtomicBool::new(false));
     let out = ChannelWriter::new(tx.clone(), discard.clone());
     let result = if gzip {
         write_tar(
             GzEncoder::new(out, Compression::default()),
-            dir,
+            parts,
             opts,
-            top,
             &discard,
             || tx.is_closed(),
         )
         .and_then(GzEncoder::finish)
     } else {
-        write_tar(out, dir, opts, top, &discard, || tx.is_closed())
+        write_tar(out, parts, opts, &discard, || tx.is_closed())
     }
     .and_then(|mut out| out.flush());
     match result {
@@ -90,14 +103,13 @@ fn run(dir: &Path, opts: &WalkOpts, top: &str, gzip: bool, tx: mpsc::Sender<Chun
 /// with a valid trailer.
 fn write_tar<W: Write>(
     w: W,
-    dir: &Path,
+    parts: &[Part],
     opts: &WalkOpts,
-    top: &str,
     discard: &AtomicBool,
     cancelled: impl Fn() -> bool,
 ) -> io::Result<W> {
     let mut builder = Builder::new(w);
-    if let Err(e) = append_all(&mut builder, dir, opts, top, cancelled) {
+    if let Err(e) = append_all(&mut builder, parts, opts, cancelled) {
         discard.store(true, Ordering::Relaxed);
         return Err(e);
     }
@@ -106,43 +118,22 @@ fn write_tar<W: Write>(
 
 fn append_all<W: Write>(
     builder: &mut Builder<W>,
-    dir: &Path,
+    parts: &[Part],
     opts: &WalkOpts,
-    top: &str,
     cancelled: impl Fn() -> bool,
 ) -> io::Result<()> {
-    let meta = fs::metadata(dir)?;
-    let root = Item {
-        rel: String::new(),
-        path: dir.to_path_buf(),
-        is_dir: true,
-        mtime: meta.modified().ok(),
-        mode: mode_of(&meta),
-    };
-    append_dir(builder, &format!("{top}/"), &root)?;
-    walk(dir, opts, &cancelled, |item| {
-        append_item(builder, top, &item, &cancelled)
+    walk(parts, opts, &cancelled, |item| {
+        append_item(builder, &item, &cancelled)
     })
-}
-
-#[cfg(unix)]
-fn mode_of(meta: &fs::Metadata) -> u32 {
-    std::os::unix::fs::PermissionsExt::mode(&meta.permissions())
-}
-
-#[cfg(not(unix))]
-fn mode_of(_: &fs::Metadata) -> u32 {
-    0
 }
 
 fn append_item<W: Write>(
     builder: &mut Builder<W>,
-    top: &str,
     item: &Item,
     cancelled: &dyn Fn() -> bool,
 ) -> io::Result<()> {
     if item.is_dir {
-        return append_dir(builder, &format!("{top}/{}/", item.rel), item);
+        return append_dir(builder, &format!("{}/", item.rel), item);
     }
     let file = match fs::File::open(&item.path) {
         Ok(f) => f,
@@ -162,7 +153,7 @@ fn append_item<W: Write>(
     let mut header = header_for(item, EntryType::Regular);
     header.set_size(size);
     let mut data = ExactReader::new(file, size, &item.path, cancelled);
-    builder.append_data(&mut header, format!("{top}/{}", item.rel), &mut data)
+    builder.append_data(&mut header, &item.rel, &mut data)
 }
 
 fn append_dir<W: Write>(builder: &mut Builder<W>, name: &str, item: &Item) -> io::Result<()> {

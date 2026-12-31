@@ -8,10 +8,13 @@
 //!
 //! `path` names the folder and goes through `safe_path`. A `name` picks one of the folder's own
 //! entries: the walker compares it with the names it reads, and it is never joined to a path.
+//!
+//! The virtual top level of several roots downloads as one archive, `serv`, with a folder for
+//! each root the caller can read; there a `name` picks a root.
 
 use std::collections::HashSet;
-use std::ffi::OsString;
-use std::path::Path;
+use std::ffi::{OsStr, OsString};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -20,13 +23,16 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 
-use super::authz::Asker;
+use super::authz::{self, Asker, Target};
 use super::fs::{
     content_length, fetch_site_allowed, next_upload_chunk, origin_allowed, write_error,
 };
-use crate::archive::download::{self, Format, WalkOpts};
+use crate::access::ReadFilter;
+use crate::archive::download::{self, Format, Part, WalkOpts};
 use crate::archive::tarball;
 use crate::layers::NoCompress;
+use crate::names::NameFilter;
+use crate::roots::{Roots, TOP_NAME};
 use crate::state::AppState;
 
 /// The largest form a `POST` reads. It is the only memory the route holds for a request.
@@ -171,45 +177,70 @@ async fn download(s: &AppState, asker: &Asker, params: &str) -> Response {
         Ok(names) => names,
         Err(r) => return r,
     };
-    let resolved = match super::zip::resolve_param(s, asker, params).await {
-        Ok(r) => r,
-        Err(r) => return r,
+    let Some(path) = super::zip::raw_param(params, "path").map(super::search::raw_path) else {
+        return bad_request("path is required");
     };
-    if !resolved.is_dir() {
-        return bad_request("path must be a folder");
-    }
-    let name = match resolved.rel.trim_end_matches('/').rsplit('/').next() {
-        Some(n) if !n.is_empty() => n.to_owned(),
-        _ => root_name(s),
+    let target = match authz::resolve_target(s, asker, &path).await {
+        Ok(target) => target,
+        Err(e) => return e.into_response(),
     };
-    let opts = WalkOpts {
-        root: s.root.canon.clone(),
+    let folder = match target {
+        Target::Top => None,
+        Target::Path(resolved) if resolved.is_dir() => Some(resolved),
+        Target::Path(_) => return bad_request("path must be a folder"),
+    };
+    let name = match &folder {
+        None => TOP_NAME.to_owned(),
+        Some(resolved) => match resolved.rel.trim_end_matches('/').rsplit('/').next() {
+            Some(n) if !n.is_empty() => n.to_owned(),
+            _ => root_name(s),
+        },
+    };
+    let mut opts = WalkOpts {
+        roots: s.roots.clone(),
         names: s.names.clone(),
         follow_external_symlinks: s.config.follow_external_symlinks,
         filter: s.access.read_filter(&asker.caller),
-        real_base: s.root.rel_of(&resolved.fs_path).map(Path::to_path_buf),
+        real_base: None,
         max_dir_children: limit,
-        only: (!selected.is_empty()).then(|| Arc::new(selected)),
+        only: None,
     };
     let Ok(permit) = s.archive_streams.clone().try_acquire_owned() else {
         return busy();
     };
+    let parts = match folder {
+        Some(resolved) => {
+            opts.real_base = s
+                .roots
+                .rel_of(&resolved.fs_path)
+                .map(|real| real.into_owned());
+            opts.only = (!selected.is_empty()).then(|| Arc::new(selected));
+            // A tar holds the folder itself, a zip what is in it.
+            vec![Part {
+                name: (format != Format::Zip).then(|| name.clone()),
+                dir: resolved.fs_path,
+            }]
+        }
+        None => {
+            let (roots, names) = (s.roots.clone(), s.names.clone());
+            let filter = opts.filter.clone();
+            let picked =
+                tokio::task::spawn_blocking(move || root_parts(&roots, &names, &filter, &selected));
+            picked.await.unwrap_or_default()
+        }
+    };
     // Refuse a folder that is itself over the bound before the stream starts. A folder deeper in
     // the tree is found mid-walk and fails the stream.
-    let fs_path = resolved.fs_path.clone();
-    let counted =
-        tokio::task::spawn_blocking(move || crate::dir_limit::check(&fs_path, limit)).await;
-    if let Ok(Err(e)) = counted
-        && let Some(limit) = crate::dir_limit::too_many(&e)
-    {
+    let dirs: Vec<PathBuf> = parts.iter().map(|part| part.dir.clone()).collect();
+    let counted = tokio::task::spawn_blocking(move || over_the_bound(&dirs, limit)).await;
+    if let Ok(Some(limit)) = counted {
         return super::too_many_entries(limit);
     }
     let body = match format {
-        Format::Zip => Body::from_stream(download::stream_folder(resolved.fs_path, opts, permit)),
-        Format::Tar | Format::TarGz => Body::from_stream(tarball::stream_folder(
-            resolved.fs_path,
+        Format::Zip => Body::from_stream(download::stream_parts(parts, opts, permit)),
+        Format::Tar | Format::TarGz => Body::from_stream(tarball::stream_parts(
+            parts,
             opts,
-            name.clone(),
             format == Format::TarGz,
             permit,
         )),
@@ -239,10 +270,40 @@ pub(super) fn busy() -> Response {
     res
 }
 
+/// The parts of an archive of the top level: the roots the caller can read, or those of them
+/// `selected` names. Blocking.
+fn root_parts(
+    roots: &Roots,
+    names: &NameFilter,
+    filter: &ReadFilter,
+    selected: &HashSet<OsString>,
+) -> Vec<Part> {
+    roots
+        .readable_mounts(names, filter)
+        .filter(|(mount, _)| {
+            selected.is_empty() || selected.contains(OsStr::new(mount.name.as_str()))
+        })
+        .map(|(mount, _)| Part {
+            name: Some(mount.name.clone()),
+            dir: mount.root.canon.clone(),
+        })
+        .collect()
+}
+
+/// The bound, when one of `dirs` holds more entries than it.
+fn over_the_bound(dirs: &[PathBuf], limit: usize) -> Option<usize> {
+    dirs.iter().find_map(|dir| {
+        let error = crate::dir_limit::check(dir, limit).err()?;
+        crate::dir_limit::too_many(&error)
+    })
+}
+
+/// The served folder's own name, for a download of it with one root.
 fn root_name(s: &AppState) -> String {
-    s.root
-        .canon
-        .file_name()
+    s.roots
+        .mounts()
+        .first()
+        .and_then(|mount| mount.root.canon.file_name())
         .map(|n| n.to_string_lossy().into_owned())
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| "root".to_owned())

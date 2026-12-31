@@ -30,6 +30,8 @@ use tokio_util::sync::CancellationToken;
 use crate::access::ReadFilter;
 use crate::kind::{self, Kind};
 use crate::names::NameFilter;
+use crate::roots::Roots;
+use crate::safe_path::Root;
 
 const PIPE_BYTES: usize = 64 * 1024;
 const READ_CHUNK: usize = 64 * 1024;
@@ -44,8 +46,8 @@ const MAX_DEPTH: usize = 256;
 /// What to include in a folder download.
 #[derive(Debug, Clone)]
 pub struct WalkOpts {
-    /// The canonical served root; symlinks resolving outside it are skipped.
-    pub root: PathBuf,
+    /// What is served; symlinks resolving outside the root that holds them are skipped.
+    pub roots: Arc<Roots>,
     /// Names left out of the archive: dotfiles with `--no-dotfiles`, and `--hide` matches.
     pub names: Arc<NameFilter>,
     /// Follow symlinks that leave the root (`--follow-external-symlinks`).
@@ -54,7 +56,7 @@ pub struct WalkOpts {
     /// can't read is left out.
     pub filter: ReadFilter,
     /// The root-relative real location of the folder being archived, or `None` when it lies
-    /// outside the root.
+    /// outside every root. `None` also for an archive of the top level.
     pub real_base: Option<PathBuf>,
     /// Most children read from any one folder; a folder over it fails the download.
     pub max_dir_children: usize,
@@ -65,14 +67,18 @@ pub struct WalkOpts {
 }
 
 impl WalkOpts {
-    /// Options with no read rules to apply: everything the other options allow is included.
+    /// Options for the one root `root` with no read rules to apply: everything the other
+    /// options allow is included.
     pub fn unfiltered(
         root: PathBuf,
         names: Arc<NameFilter>,
         follow_external_symlinks: bool,
     ) -> WalkOpts {
         WalkOpts {
-            root,
+            roots: Arc::new(Roots::single(Root {
+                canon: root,
+                file: None,
+            })),
             names,
             follow_external_symlinks,
             filter: ReadFilter::all(),
@@ -81,6 +87,16 @@ impl WalkOpts {
             only: None,
         }
     }
+}
+
+/// One folder of an archive.
+#[derive(Debug, Clone)]
+pub struct Part {
+    /// The folder of the archive its entries go in, itself an entry; `None` puts them at the
+    /// top of the archive.
+    pub name: Option<String>,
+    /// Canonical.
+    pub dir: PathBuf,
 }
 
 /// The archive format of a folder download.
@@ -150,11 +166,11 @@ impl Item {
     }
 }
 
-/// Starts zipping the folder `dir` (canonical) and returns the zip bytes as a stream. A
-/// failure after the first byte surfaces as a stream error, so the client sees a broken
-/// download rather than a silently truncated one.
-pub fn stream_folder(
-    dir: PathBuf,
+/// Starts zipping `parts` and returns the zip bytes as a stream. A failure after the first byte
+/// surfaces as a stream error, so the client sees a broken download rather than a silently
+/// truncated one.
+pub fn stream_parts(
+    parts: Vec<Part>,
     opts: WalkOpts,
     permit: OwnedSemaphorePermit,
 ) -> impl Stream<Item = io::Result<Bytes>> {
@@ -167,7 +183,7 @@ pub fn stream_folder(
     tokio::task::spawn_blocking(move || {
         let _permit = walker_permit;
         let result = walk(
-            &dir,
+            &parts,
             &opts,
             || items_tx.is_closed(),
             |item| {
@@ -314,15 +330,58 @@ pub fn stored(name: &str) -> bool {
     }
 }
 
-/// Calls `sink` for every folder and regular file under `dir`, in name order.
+/// Calls `sink` for every folder and regular file of `parts`, one part after another, each in
+/// name order, a named part's own folder first. The entry cap covers them all.
 /// Blocking: run it on a blocking thread.
 pub(super) fn walk(
-    dir: &Path,
+    parts: &[Part],
     opts: &WalkOpts,
     cancelled: impl Fn() -> bool,
     sink: impl FnMut(Item) -> io::Result<()>,
 ) -> io::Result<()> {
-    walk_with_limits(dir, opts, MAX_ENTRIES, MAX_DEPTH, cancelled, sink)
+    walk_parts(parts, opts, MAX_ENTRIES, MAX_DEPTH, cancelled, sink)
+}
+
+fn walk_parts(
+    parts: &[Part],
+    opts: &WalkOpts,
+    max_entries: usize,
+    max_depth: usize,
+    cancelled: impl Fn() -> bool,
+    mut sink: impl FnMut(Item) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut seen = 0;
+    for part in parts {
+        let prefix = part.name.as_deref().map(sanitize_component);
+        if let Some(rel) = &prefix {
+            let meta = fs::metadata(&part.dir)?;
+            sink(item(rel.clone(), part.dir.clone(), &meta))?;
+        }
+        walk_tree(
+            &part.dir,
+            prefix.as_deref(),
+            opts,
+            (max_entries, max_depth),
+            &mut seen,
+            &cancelled,
+            &mut sink,
+        )?;
+    }
+    Ok(())
+}
+
+fn item(rel: String, path: PathBuf, meta: &fs::Metadata) -> Item {
+    #[cfg(unix)]
+    let mode = std::os::unix::fs::MetadataExt::mode(meta);
+    #[cfg(not(unix))]
+    let mode = 0;
+    Item {
+        rel,
+        path,
+        is_dir: meta.is_dir(),
+        mtime: meta.modified().ok(),
+        mode,
+    }
 }
 
 /// One open directory of the depth-first walk.
@@ -396,28 +455,40 @@ fn open_frame(
     })
 }
 
+#[cfg(test)]
 fn walk_with_limits(
     dir: &Path,
     opts: &WalkOpts,
     max_entries: usize,
     max_depth: usize,
     cancelled: impl Fn() -> bool,
-    mut sink: impl FnMut(Item) -> io::Result<()>,
+    sink: impl FnMut(Item) -> io::Result<()>,
+) -> io::Result<()> {
+    let part = Part {
+        name: None,
+        dir: dir.to_path_buf(),
+    };
+    walk_parts(&[part], opts, max_entries, max_depth, cancelled, sink)
+}
+
+/// The walk of one part: the entries under `dir`, named below `prefix` in the archive.
+fn walk_tree(
+    dir: &Path,
+    prefix: Option<&str>,
+    opts: &WalkOpts,
+    (max_entries, max_depth): (usize, usize),
+    seen: &mut usize,
+    cancelled: &dyn Fn() -> bool,
+    sink: &mut dyn FnMut(Item) -> io::Result<()>,
 ) -> io::Result<()> {
     let check = opts.names.has_hidden_cache() || opts.filter.uniform() != Some(true);
     let top_real = opts
         .real_base
         .as_ref()
-        .map_or_else(|| dir.to_path_buf(), |rel| opts.root.join(rel));
-    let mut seen = 0;
+        .and_then(|rel| opts.roots.fs_path(rel))
+        .unwrap_or_else(|| dir.to_path_buf());
     let mut stack = Vec::new();
-    match open_frame(
-        dir.to_path_buf(),
-        Some(top_real),
-        opts,
-        max_entries,
-        &mut seen,
-    ) {
+    match open_frame(dir.to_path_buf(), Some(top_real), opts, max_entries, seen) {
         Ok(frame) => stack.push(frame),
         Err(ReadError::Fatal(e)) => return Err(e),
         Err(ReadError::Unreadable(_)) => return Ok(()),
@@ -448,7 +519,9 @@ fn walk_with_limits(
         let canon = if is_symlink {
             let canon = fs::canonicalize(&path).ok();
             if !opts.follow_external_symlinks
-                && !canon.as_ref().is_some_and(|c| c.starts_with(&opts.root))
+                && !canon
+                    .as_ref()
+                    .is_some_and(|c| opts.roots.stays_in_root(&path, c))
             {
                 continue;
             }
@@ -484,9 +557,12 @@ fn walk_with_limits(
         if !meta.is_dir() && !meta.is_file() {
             continue;
         }
-        let Some(rel) = archive_path(&path, dir) else {
+        let Some(mut rel) = archive_path(&path, dir) else {
             continue;
         };
+        if let Some(prefix) = prefix {
+            rel = format!("{prefix}/{rel}");
+        }
         // A file and a directory with the same archive name also collide.
         let leaf = rel.rsplit_once('/').map_or(rel.as_str(), |(_, name)| name);
         if !frame.names.insert(leaf.to_owned()) {
@@ -495,17 +571,7 @@ fn walk_with_limits(
                 format!("folder download has colliding archive path {rel:?}"),
             ));
         }
-        #[cfg(unix)]
-        let mode = std::os::unix::fs::MetadataExt::mode(&meta);
-        #[cfg(not(unix))]
-        let mode = 0;
-        let item = Item {
-            rel,
-            path: path.clone(),
-            is_dir: meta.is_dir(),
-            mtime: meta.modified().ok(),
-            mode,
-        };
+        let item = item(rel, path.clone(), &meta);
         sink(item)?;
         if !meta.is_dir() {
             continue;
@@ -517,7 +583,7 @@ fn walk_with_limits(
         {
             continue;
         }
-        match open_frame(path, real, opts, max_entries, &mut seen) {
+        match open_frame(path, real, opts, max_entries, seen) {
             Ok(frame) => stack.push(frame),
             Err(ReadError::Fatal(e)) => return Err(e),
             Err(ReadError::Unreadable(e)) => {
@@ -530,8 +596,8 @@ fn walk_with_limits(
 /// Whether the caller may read what an entry really is. `real` is its real location, when
 /// known. A plain file takes its folder's answer, which was checked when the walk entered it.
 fn readable(is_symlink: bool, is_dir: bool, real: Option<&Path>, opts: &WalkOpts) -> bool {
-    let rel = real.and_then(|path| path.strip_prefix(&opts.root).ok());
-    match rel {
+    let rel = real.and_then(|path| opts.roots.rel_of(path));
+    match rel.as_deref() {
         Some(rel) if opts.names.hides_real(rel) => false,
         Some(rel) if is_symlink || is_dir => opts.filter.allows_path(rel),
         _ => true,
@@ -588,6 +654,42 @@ mod tests {
                 &opts,
                 entries,
                 depth,
+                || false,
+                |item| {
+                    seen.push(item.rel);
+                    Ok(())
+                },
+            );
+            assert_eq!(seen, expected);
+            assert_eq!(result.err().map(|e| e.to_string()).as_deref(), error);
+        }
+    }
+
+    #[test]
+    fn named_parts_go_under_their_folders_and_share_the_entry_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        touch(&dir.join("a"), &["1"]);
+        touch(&dir.join("b"), &["2"]);
+        let part = |name: &str| Part {
+            name: Some(name.to_owned()),
+            dir: dir.join(name),
+        };
+        let parts = [part("a"), part("b")];
+        for (max_entries, expected, error) in [
+            (2, &["a", "a/1", "b", "b/2"][..], None),
+            (
+                1,
+                &["a", "a/1", "b"][..],
+                Some("folder download exceeds 1 entries"),
+            ),
+        ] {
+            let mut seen = Vec::new();
+            let result = walk_parts(
+                &parts,
+                &opts_in(&dir, 100),
+                max_entries,
+                MAX_DEPTH,
                 || false,
                 |item| {
                     seen.push(item.rel);

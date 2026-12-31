@@ -102,11 +102,20 @@ fn find_tracks(
             if !std::fs::metadata(e.path()).ok()?.is_file() {
                 return None;
             }
+            let canon = std::fs::canonicalize(e.path()).ok();
+            // With a top level a link that leaves its root isn't listed. With one root it is,
+            // and fetching it is refused.
+            if roots.has_top()
+                && !opts.follow_external_symlinks
+                && !canon
+                    .as_ref()
+                    .is_some_and(|c| roots.stays_in_root(&e.path(), c))
+            {
+                return None;
+            }
             // A target outside every root (`--follow-external-symlinks`) is judged by the
             // sidecar's own path, which the folder's `read` already covers.
-            if let Some(real) = std::fs::canonicalize(e.path())
-                .ok()
-                .and_then(|c| roots.rel_of(&c).map(Cow::into_owned))
+            if let Some(real) = canon.and_then(|c| roots.rel_of(&c).map(Cow::into_owned))
                 && (opts.names.hides_real(&real) || !access.can(caller, &real, Op::Read))
             {
                 return None;

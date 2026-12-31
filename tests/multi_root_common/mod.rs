@@ -1,6 +1,8 @@
 //! A server over several roots, for the `multi_root*` tests: `common::spawn` with a top level.
 #![allow(dead_code)]
 
+use std::collections::BTreeMap;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
 use serv::config::Config;
@@ -72,4 +74,39 @@ impl RootsServer {
         let url = format!("{}{path}", self.url);
         self.client.get(url).send().await.expect("GET")
     }
+}
+
+/// What an archive in `format` holds: entry name to bytes. Folders end with `/` and are empty.
+pub fn unpack(format: &str, bytes: &[u8]) -> BTreeMap<String, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    let mut put = |name: String, data: Vec<u8>| {
+        assert!(out.insert(name, data).is_none(), "an entry is in twice");
+    };
+    if format == "zip" {
+        let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).expect("valid zip");
+        for i in 0..zip.len() {
+            let mut entry = zip.by_index(i).expect("entry");
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).expect("read entry");
+            put(entry.name().expect("utf-8 name").into_owned(), data);
+        }
+        return out;
+    }
+    let mut plain = Vec::new();
+    if format == "tar" {
+        plain.extend_from_slice(bytes);
+    } else {
+        flate2::read::GzDecoder::new(bytes)
+            .read_to_end(&mut plain)
+            .expect("valid gzip");
+    }
+    let mut tar = tar::Archive::new(Cursor::new(plain));
+    for entry in tar.entries().expect("valid tar") {
+        let mut entry = entry.expect("entry");
+        let name = entry.path().expect("path").to_string_lossy().into_owned();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).expect("read entry");
+        put(name, data);
+    }
+    out
 }

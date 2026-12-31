@@ -42,7 +42,7 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
     let asker = Asker::of(&req);
     match s
         .search
-        .query_as(&s.root, &s.access, &asker.caller, &q)
+        .query_in(&s.roots, &s.access, &asker.caller, &q)
         .await
     {
         Ok(body) => super::json_ok(&body),

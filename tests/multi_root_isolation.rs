@@ -5,7 +5,7 @@ mod multi_root_common;
 
 use std::path::Path;
 
-use multi_root_common::{RootsServer, spawn_roots};
+use multi_root_common::{RootsServer, spawn_roots, unpack};
 use reqwest::header::CONTENT_SECURITY_POLICY;
 use reqwest::{Method, StatusCode};
 use serde_json::Value;
@@ -494,4 +494,331 @@ async fn the_sandbox_header_follows_the_rule_of_the_files_own_root() {
     assert!(sandboxed("/B/page.html").await);
     #[cfg(unix)]
     assert!(sandboxed("/A/link.html").await);
+}
+
+/// The result paths of a search as `user`, sorted, once the index is built.
+async fn found(server: &RootsServer, user: &str, query: &str) -> Vec<String> {
+    let url = format!("/__serv/api/search?{query}");
+    for _ in 0..100 {
+        let (status, body) = get_as(server, user, &url).await;
+        assert_eq!(status, StatusCode::OK, "{query}: {body}");
+        let body: Value = serde_json::from_str(&body).expect("JSON");
+        if body["indexing"] != true {
+            let results = body["results"].as_array().expect("results");
+            let mut paths: Vec<String> = results
+                .iter()
+                .map(|r| r["path"].as_str().expect("path").to_owned())
+                .collect();
+            paths.sort();
+            return paths;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("index never finished building");
+}
+
+/// The entry names of the download `query` as `user`, the same in every format once a tar's
+/// wrapping folder is taken off, and holding nothing of `SECRET` unless the caller is alice.
+async fn archived(server: &RootsServer, user: &str, query: &str) -> Vec<String> {
+    // A tar of one folder holds the folder itself, a zip only what is in it.
+    let top = query == "path=/" || query.starts_with("path=/&");
+    let wrapper = query
+        .trim_start_matches("path=/")
+        .split(['/', '&'])
+        .next()
+        .map(|name| format!("{name}/"))
+        .expect("a folder");
+    let mut names: Option<Vec<String>> = None;
+    for format in ["zip", "tar", "tar.gz"] {
+        let url = format!("{}/__serv/download?{query}&format={format}", server.url);
+        let mut request = server.client.get(url);
+        if !user.is_empty() {
+            request = request.basic_auth(user, Some("pw"));
+        }
+        let response = request.send().await.expect("download");
+        assert_eq!(response.status(), StatusCode::OK, "{format} {query}");
+        let entries = unpack(format, &response.bytes().await.expect("body"));
+        for (name, data) in &entries {
+            assert!(!String::from_utf8_lossy(data).contains(SECRET), "{name}");
+        }
+        let found: Vec<String> = entries
+            .into_keys()
+            .filter_map(|name| {
+                if top || format == "zip" {
+                    return Some(name);
+                }
+                let inner = name.strip_prefix(&wrapper).expect("inside the folder");
+                (!inner.is_empty()).then(|| inner.to_owned())
+            })
+            .collect();
+        match &names {
+            Some(names) => assert_eq!(&found, names, "{format} {query}"),
+            None => names = Some(found),
+        }
+    }
+    names.unwrap_or_default()
+}
+
+#[tokio::test]
+async fn search_never_returns_another_roots_closed_folder() {
+    let server = spawn_roots(&["A", "B"], |base, c| {
+        write(base, "A/private/note.txt", "open");
+        write(base, "B/private/note.txt", SECRET);
+        write(base, "B/open.note", "b");
+        closed_to_bob(c, "B/private");
+    })
+    .await;
+    let open = ["/A/private/note.txt", "/B/open.note"];
+    for query in ["q=note", "q=note&path=/", "q=size:>=0 note"] {
+        assert_eq!(found(&server, "bob", query).await, open, "{query}");
+        assert_eq!(found(&server, "", query).await, open, "{query}");
+    }
+    for scope in ["/B/private", "/B/private/nope"] {
+        let query = format!("q=note&path={scope}");
+        assert!(found(&server, "bob", &query).await.is_empty(), "{scope}");
+    }
+    assert_eq!(found(&server, "alice", "q=note").await.len(), 3);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn search_skips_a_link_into_another_root_without_follow() {
+    let server = spawn_roots(&["A", "B"], |base, _| {
+        write(base, "B/dir/note.txt", SECRET);
+        link(base, "B/dir", "A/note-dir");
+        link(base, "B/dir/note.txt", "A/note-file");
+        write(base, "A/note.txt", "a");
+    })
+    .await;
+    assert_eq!(
+        found(&server, "", "q=note").await,
+        ["/A/note.txt", "/B/dir/note.txt"]
+    );
+    let response = server
+        .get("/__serv/api/search?q=note&path=/A/note-dir")
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn with_follow_search_judges_a_link_by_the_other_roots_rules() {
+    let server = spawn_roots(&["A", "B"], |base, c| {
+        c.follow_external_symlinks = true;
+        write(base, "B/private/x", SECRET);
+        write(base, "B/.serv-trash/x", SECRET);
+        link(base, "B/private", "A/note-private");
+        link(base, "B/private/x", "A/note-file");
+        link(base, "B/.serv-trash", "A/note-trash");
+        closed_to_bob(c, "B/private");
+    })
+    .await;
+    assert!(found(&server, "bob", "q=note").await.is_empty());
+    assert_eq!(
+        found(&server, "alice", "q=note").await,
+        ["/A/note-file", "/A/note-private/"]
+    );
+}
+
+#[tokio::test]
+async fn an_archive_of_the_top_leaves_out_unreadable_roots() {
+    let server = spawn_roots(&["A", "B"], |base, c| {
+        write(base, "A/x", "a");
+        write(base, "A/closed/x", SECRET);
+        write(base, "B/x", SECRET);
+        write(base, "B/pub/x", SECRET);
+        rules(
+            c,
+            &[
+                ("/", &[("anyone", "read")]),
+                ("A/closed", &[("alice", "all")]),
+                ("B", &[("alice", "all")]),
+                ("B/pub", &[("anyone", "read")]),
+            ],
+        );
+    })
+    .await;
+    assert_eq!(archived(&server, "bob", "path=/").await, ["A/", "A/x"]);
+    // Asking for a closed root by name gets no more.
+    assert!(archived(&server, "bob", "path=/&name=B").await.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_archive_skips_a_link_into_another_root_without_follow() {
+    let server = spawn_roots(&["A", "B"], |base, _| {
+        write(base, "B/dir/x", SECRET);
+        link(base, "B/dir", "A/link");
+        link(base, "B/dir/x", "A/file-link");
+        write(base, "A/own", "a");
+        write(base, "B/dir/x", SECRET);
+    })
+    .await;
+    assert_eq!(archived(&server, "", "path=/A/").await, ["own"]);
+    // B itself is in the archive of the top, under its own name only.
+    let url = format!("{}/__serv/download?path=/", server.url);
+    let response = server.client.get(url).send().await.unwrap();
+    let entries = unpack("zip", &response.bytes().await.unwrap());
+    let names: Vec<&str> = entries.keys().map(String::as_str).collect();
+    assert_eq!(names, ["A/", "A/own", "B/", "B/dir/", "B/dir/x"]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn with_follow_an_archive_applies_the_other_roots_rules() {
+    let server = spawn_roots(&["A", "B"], |base, c| {
+        c.follow_external_symlinks = true;
+        write(base, "B/private/x", SECRET);
+        write(base, "B/.serv-trash/x", SECRET);
+        write(base, "B/open/y", "y");
+        link(base, "B/private", "A/link");
+        link(base, "B/private/x", "A/file-link");
+        link(base, "B/.serv-trash", "A/trash-link");
+        link(base, "B/.serv-trash/x", "A/deleted-link");
+        link(base, "B/open", "A/open-link");
+        // A link to the folder holding every root: B's rules still apply on the way down.
+        link(base, "", "A/up");
+        closed_to_bob(c, "B/private");
+    })
+    .await;
+    let entries = archived(&server, "bob", "path=/A/").await;
+    assert_eq!(
+        entries,
+        [
+            "open-link/",
+            "open-link/y",
+            "up/",
+            "up/A/",
+            "up/A/open-link/",
+            "up/A/open-link/y",
+            "up/A/up/",
+            "up/B/",
+            "up/B/open/",
+            "up/B/open/y",
+        ]
+    );
+    // The same walk as a size: B's private file and trash don't count.
+    let (status, body) = get_as(&server, "bob", "/__serv/api/size?path=/A/up/").await;
+    assert_eq!(status, StatusCode::OK);
+    let size: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!((&size["files"], &size["bytes"]), (&1.into(), &1.into()));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_root_swapped_for_a_link_is_not_walked() {
+    let server = spawn_roots(&["A", "B"], |base, _| {
+        write(base, "A/x", "a");
+        write(base, "B/y", "b");
+        write(base, "outside/note", SECRET);
+    })
+    .await;
+    // An answered request means the roots have been opened.
+    assert_eq!(status(&server, "", "/A/x").await, StatusCode::OK);
+    std::fs::rename(server.path("A"), server.path("A.old")).unwrap();
+    link(&server.base, "outside", "A");
+    // A negated word alone matches every entry, folders too.
+    assert_eq!(found(&server, "", "q=!zzz").await, ["/B/", "/B/y"]);
+    assert_eq!(archived(&server, "", "path=/").await, ["B/", "B/y"]);
+    let (_, body) = get_as(&server, "", "/__serv/api/size?path=/").await;
+    let size: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!((&size["files"], &size["bytes"]), (&1.into(), &1.into()));
+}
+
+/// The routes that answer about one file, each with `path=` to fill in.
+const FILE_ROUTES: [&str; 6] = [
+    "/__serv/api/meta?",
+    "/__serv/thumb?size=128&",
+    "/__serv/api/zip/list?",
+    "/__serv/zip/entry?entry=x&",
+    "/__serv/api/subtitles?",
+    "/__serv/vtt?",
+];
+
+#[tokio::test]
+async fn file_routes_are_404_on_the_top_level() {
+    let server = spawn_roots(&["A", "B"], |base, _| write(base, "B/x", SECRET)).await;
+    for route in FILE_ROUTES {
+        for path in ["/", "", "%2F"] {
+            let url = format!("{route}path={path}");
+            assert_eq!(
+                status(&server, "", &url).await,
+                StatusCode::NOT_FOUND,
+                "{url}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn file_routes_cannot_reach_across_roots_with_dot_dot() {
+    let server = spawn_roots(&["A", "B"], |base, c| {
+        write(base, "B/x.srt", SECRET);
+        write(base, "B/x.png", SECRET);
+        closed_to_bob(c, "B");
+    })
+    .await;
+    for route in FILE_ROUTES {
+        for path in ["/A/../B/x.srt", "/A/%2e%2e/B/x.png", "/A/..%2FB/x.srt"] {
+            let url = format!("{route}path={path}");
+            assert_eq!(raw_status(&server, &url).await, 400, "{url}");
+        }
+        let url = format!("{route}path=/B/x.srt");
+        assert_eq!(
+            status(&server, "bob", &url).await,
+            StatusCode::FORBIDDEN,
+            "{url}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn thumbnails_of_same_named_files_in_two_roots_differ() {
+    let server = spawn_roots(&["A", "B"], |base, _| {
+        for (file, shade) in [("A/p.png", 10), ("B/p.png", 240)] {
+            let pixels = image::RgbImage::from_pixel(32, 32, image::Rgb([shade; 3]));
+            pixels.save(base.join(file)).unwrap();
+            // The same time in both, so only the location tells them apart.
+            let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+            let image = std::fs::File::options().write(true).open(base.join(file));
+            image.unwrap().set_modified(time).unwrap();
+        }
+    })
+    .await;
+    let mut shades = Vec::new();
+    for root in ["A", "B"] {
+        let response = server
+            .get(&format!("/__serv/thumb?path=/{root}/p.png&size=128"))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK, "{root}");
+        let thumb = image::load_from_memory(&response.bytes().await.unwrap()).unwrap();
+        shades.push(thumb.to_rgb8().get_pixel(0, 0)[0]);
+    }
+    assert!(shades[0] < 60 && shades[1] > 190, "{shades:?}");
+}
+
+#[tokio::test]
+async fn subtitles_beside_a_video_are_found_only_in_its_own_root() {
+    let server = spawn_roots(&["A", "B"], |base, _| {
+        write(base, "A/movie.mp4", "v");
+        write(base, "A/movie.fr.srt", "");
+        write(base, "B/movie.mp4", "v");
+        write(base, "B/movie.en.srt", SECRET);
+        #[cfg(unix)]
+        link(base, "B/movie.en.srt", "A/movie.de.srt");
+    })
+    .await;
+    let tracks = async |root: &str| {
+        let url = format!("/__serv/api/subtitles?path=/{root}/movie.mp4");
+        let (status, body) = get_as(&server, "", &url).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let body: Value = serde_json::from_str(&body).unwrap();
+        let tracks = body["tracks"].as_array().unwrap();
+        tracks
+            .iter()
+            .map(|t| t["path"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(tracks("A").await, ["/A/movie.fr.srt"]);
+    assert_eq!(tracks("B").await, ["/B/movie.en.srt"]);
 }

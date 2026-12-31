@@ -61,7 +61,8 @@ type SizeKey = (PathBuf, Option<String>);
 /// One indexed file or folder.
 #[derive(Debug, Clone)]
 pub struct IndexEntry {
-    /// Root-relative path with a leading `/`, and a trailing `/` for folders.
+    /// Root-relative path (virtual with a top level: `/<root>/…`) with a leading `/`, and a
+    /// trailing `/` for folders.
     pub path: String,
     /// Byte range of the name within `path`.
     name_start: u32,
@@ -72,7 +73,7 @@ pub struct IndexEntry {
     pub kind: Kind,
     /// True when any segment is a dotfile.
     pub hidden: bool,
-    /// For a symlink whose target is inside the root: the target's root-relative path in
+    /// For a symlink whose target is inside a root: the target's root-relative path in
     /// [`ReadFilter`] form (leading `/`, trailing `/` for a folder). The index never descends
     /// into links, so every other entry's path is its real location.
     pub link_real: Option<String>,
@@ -90,7 +91,7 @@ impl IndexEntry {
     }
 }
 
-/// A snapshot of every path under the root.
+/// A snapshot of every path served.
 #[derive(Debug, Default)]
 pub struct Index {
     pub entries: Vec<IndexEntry>,
@@ -109,6 +110,67 @@ pub struct IndexOpts {
 /// ones whose target leaves the root are dropped unless `follow_external_symlinks`, and
 /// broken ones are dropped. Non-UTF-8 names are skipped.
 pub fn build_index(root: &Path, opts: IndexOpts) -> Index {
+    build_index_in(&single(root), opts)
+}
+
+/// [`build_index`] over everything served. With a top level each root is an entry, its own
+/// entries come under its name, and the roots share the one cap. A link into another root
+/// leaves its root like any other.
+pub fn build_index_in(roots: &Roots, opts: IndexOpts) -> Index {
+    let mut index = Index::default();
+    if !roots.has_top() {
+        for mount in roots.mounts() {
+            index_folder(&mut index, roots, &mount.root.canon, None, &opts);
+        }
+        return index;
+    }
+    let everything = ReadFilter::all();
+    let mounts: Vec<_> = roots.readable_mounts(&opts.names, &everything).collect();
+    // The roots themselves first, so that a cut index still finds them.
+    for (mount, meta) in &mounts {
+        let canon = &mount.root.canon;
+        if let Some(mut entry) = make_entry_in(Some(&mount.name), canon, canon, true) {
+            set_meta(&mut entry, meta);
+            push_entry(&mut index, entry, opts.max_entries);
+        }
+    }
+    for (mount, _) in mounts {
+        if index.truncated {
+            break;
+        }
+        let name = Some(mount.name.as_str());
+        index_folder(&mut index, roots, &mount.root.canon, name, &opts);
+    }
+    index
+}
+
+/// The one root at the canonical folder `root`, for the callers that have no [`Roots`].
+fn single(root: &Path) -> Roots {
+    Roots::single(Root {
+        canon: root.to_path_buf(),
+        file: None,
+    })
+}
+
+/// Adds `entry`, or marks the index cut short when it is full.
+fn push_entry(index: &mut Index, entry: IndexEntry, max_entries: usize) -> bool {
+    if index.entries.len() >= max_entries {
+        index.truncated = true;
+        return false;
+    }
+    index.entries.push(entry);
+    true
+}
+
+/// Adds what is under the canonical folder `root`, one of `roots` and called `mount` in the
+/// paths, until the index is full.
+fn index_folder(
+    index: &mut Index,
+    roots: &Roots,
+    root: &Path,
+    mount: Option<&str>,
+    opts: &IndexOpts,
+) {
     let mut walk = ignore::WalkBuilder::new(root);
     // `.hidden()` also skips files with the Windows hidden attribute, so it stays alongside
     // the predicate.
@@ -123,7 +185,6 @@ pub fn build_index(root: &Path, opts: IndexOpts) -> Index {
         })
         .follow_links(false)
         .sort_by_file_name(|a, b| a.cmp(b));
-    let mut index = Index::default();
     for result in walk.build() {
         let Ok(entry) = result else { continue };
         if entry.depth() == 0 {
@@ -137,7 +198,7 @@ pub fn build_index(root: &Path, opts: IndexOpts) -> Index {
             let Ok(canon) = std::fs::canonicalize(entry.path()) else {
                 continue;
             };
-            if opts.names.hides_path(root, &canon)
+            if roots.hides(&opts.names, &canon)
                 || (!canon.starts_with(root) && !opts.follow_external_symlinks)
             {
                 continue;
@@ -151,20 +212,18 @@ pub fn build_index(root: &Path, opts: IndexOpts) -> Index {
         } else {
             (file_type.is_dir(), walked_metadata(&entry))
         };
-        let Some(mut entry) = make_entry(root, entry.path(), is_dir) else {
+        let Some(mut entry) = make_entry_in(mount, root, entry.path(), is_dir) else {
             continue;
         };
         if let Some(meta) = &meta {
             set_meta(&mut entry, meta);
         }
-        entry.link_real = link_canon.and_then(|canon| real_path(root, &canon, is_dir));
-        if index.entries.len() >= opts.max_entries {
-            index.truncated = true;
+        entry.link_real =
+            link_canon.and_then(|canon| roots.rel_of(&canon).map(|real| real_path(&real, is_dir)));
+        if !push_entry(index, entry, opts.max_entries) {
             break;
         }
-        index.entries.push(entry);
     }
-    index
 }
 
 /// The metadata of a walked entry that is not a link.
@@ -181,14 +240,28 @@ fn walked_metadata(entry: &ignore::DirEntry) -> Option<std::fs::Metadata> {
     std::fs::symlink_metadata(entry.path()).ok()
 }
 
+#[cfg(test)]
 fn make_entry(root: &Path, path: &Path, is_dir: bool) -> Option<IndexEntry> {
+    make_entry_in(None, root, path, is_dir)
+}
+
+/// The entry for `path`, under `root`. `mount` is the root's name with a top level, the first
+/// segment of the entry's path; `path` may then be `root` itself.
+fn make_entry_in(
+    mount: Option<&str>,
+    root: &Path,
+    path: &Path,
+    is_dir: bool,
+) -> Option<IndexEntry> {
     let rel = path.strip_prefix(root).ok()?;
     let mut out = String::from("/");
+    // A root's own name never hides it: it was named on purpose.
     let mut hidden = false;
     let mut name_start = 1;
-    for (i, comp) in rel.components().enumerate() {
+    out.push_str(mount.unwrap_or_default());
+    for comp in rel.components() {
         let seg = comp.as_os_str().to_str()?;
-        if i > 0 {
+        if out.len() > 1 {
             out.push('/');
         }
         name_start = out.len();
@@ -220,12 +293,12 @@ fn make_entry(root: &Path, path: &Path, is_dir: bool) -> Option<IndexEntry> {
     })
 }
 
-/// A link target's location in [`ReadFilter`] form, `None` outside the root. A name that is not
+/// A link target's root-relative location `rel` in [`ReadFilter`] form. A name that is not
 /// UTF-8 is converted lossily rather than given up on: the target must still be judged where it
 /// is.
-fn real_path(root: &Path, canon: &Path, is_dir: bool) -> Option<String> {
+fn real_path(rel: &Path, is_dir: bool) -> String {
     let mut out = String::from("/");
-    for comp in canon.strip_prefix(root).ok()?.components() {
+    for comp in rel.components() {
         out.push_str(&comp.as_os_str().to_string_lossy());
         out.push('/');
     }
@@ -233,7 +306,7 @@ fn real_path(root: &Path, canon: &Path, is_dir: bool) -> Option<String> {
     if !is_dir && out.len() > 1 {
         out.pop();
     }
-    Some(out)
+    out
 }
 
 /// Fills an entry's size and modified time from `meta`, which follows symlinks for a link.
@@ -255,7 +328,8 @@ fn set_meta(entry: &mut IndexEntry, meta: &std::fs::Metadata) {
 #[derive(Debug, Clone, Default)]
 pub struct SearchQuery {
     pub q: String,
-    /// Percent-encoded folder to scope results to, as accepted by [`safe_path::resolve`].
+    /// Percent-encoded folder to scope results to, as accepted by [`Roots::resolve`]. The top
+    /// level is everything, as no path is.
     pub path: Option<String>,
     pub limit: Option<usize>,
     pub hidden: bool,
@@ -405,17 +479,17 @@ impl Search {
     }
 
     /// Starts a build unless one is running. Call with the state locked.
-    fn start_build(&self, st: &mut IndexState, root: &Root) {
+    fn start_build(&self, st: &mut IndexState, roots: &Roots) {
         if st.building.is_some() {
             return;
         }
         let (tx, rx) = watch::channel(false);
         st.building = Some(rx);
         let state = Arc::clone(&self.state);
-        let root = root.canon.clone();
+        let roots = roots.clone();
         let opts = self.index_opts.clone();
         tokio::spawn(async move {
-            let built = tokio::task::spawn_blocking(move || build_index(&root, opts)).await;
+            let built = tokio::task::spawn_blocking(move || build_index_in(&roots, opts)).await;
             {
                 let mut st = lock(&state);
                 match built {
@@ -433,16 +507,16 @@ impl Search {
 
     /// The current index, starting a build when there is none or it went stale. Without an
     /// index, returns the receiver of the running build.
-    fn current(&self, root: &Root) -> Result<Arc<Index>, watch::Receiver<bool>> {
+    fn current(&self, roots: &Roots) -> Result<Arc<Index>, watch::Receiver<bool>> {
         let mut st = lock(&self.state);
         if let Some(index) = st.index.clone() {
             let stale = st.built_at.is_none_or(|at| at.elapsed() > self.stale_after);
             if stale {
-                self.start_build(&mut st, root);
+                self.start_build(&mut st, roots);
             }
             return Ok(index);
         }
-        self.start_build(&mut st, root);
+        self.start_build(&mut st, roots);
         match &st.building {
             Some(rx) => Err(rx.clone()),
             None => Err(watch::channel(true).1),
@@ -455,12 +529,24 @@ impl Search {
             .await
     }
 
-    /// Runs a query for `caller`: only entries the caller can read come back, a symlink judged
-    /// at its target too. A scope the caller can't read is never looked up on disk: the answer
-    /// comes from the rules and the path as asked, so a hidden folder shows nothing about itself.
+    /// [`Search::query_in`] for one root.
     pub async fn query_as(
         &self,
         root: &Root,
+        access: &Access,
+        caller: &Caller,
+        q: &SearchQuery,
+    ) -> Result<SearchResponse, QueryError> {
+        self.query_in(&Roots::single(root.clone()), access, caller, q)
+            .await
+    }
+
+    /// Runs a query for `caller`: only entries the caller can read come back, a symlink judged
+    /// at its target too. A scope the caller can't read is never looked up on disk: the answer
+    /// comes from the rules and the path as asked, so a hidden folder shows nothing about itself.
+    pub async fn query_in(
+        &self,
+        roots: &Roots,
         access: &Access,
         caller: &Caller,
         q: &SearchQuery,
@@ -487,6 +573,7 @@ impl Search {
         let filters = parsed.filters.tokens().to_vec();
         let prefix = match q.path.as_deref() {
             None | Some("") => None,
+            Some(p) if roots.is_top(p) => None,
             Some(p) => {
                 let asked = safe_path::asked(p, &self.names)?;
                 let asked_prefix = || {
@@ -500,19 +587,17 @@ impl Search {
                 if !access.can(caller, &asked, Op::Read) {
                     asked_prefix()
                 } else {
-                    let (root2, p2, opts) = (root.clone(), p.to_owned(), self.resolve_opts.clone());
+                    let (roots2, p2, opts) =
+                        (roots.clone(), p.to_owned(), self.resolve_opts.clone());
                     let (access2, caller2, asked2) =
                         (access.clone(), caller.clone(), asked.clone());
                     let resolved = tokio::task::spawn_blocking(move || {
-                        let found = safe_path::resolve(&root2, &p2, &opts);
+                        let found = roots2.resolve(&p2, &opts);
                         // A missing name under a link into a folder the caller can't read
                         // answers like an existing one there (an empty result), never 404.
                         let hide = matches!(found, Err(PathError::NotFound))
                             && crate::api::authz::denied_when_missing(
-                                &access2,
-                                &caller2,
-                                &Roots::single(root2),
-                                &asked2,
+                                &access2, &caller2, &roots2, &asked2,
                             );
                         (!hide).then_some(found)
                     })
@@ -522,9 +607,9 @@ impl Search {
                         None => asked_prefix(),
                         Some(found) => {
                             let resolved = found?;
-                            let readable = root
+                            let readable = roots
                                 .rel_of(&resolved.fs_path)
-                                .is_none_or(|real| access.can(caller, real, Op::Read));
+                                .is_none_or(|real| access.can(caller, &real, Op::Read));
                             if !readable {
                                 asked_prefix()
                             } else if !resolved.is_dir() {
@@ -540,7 +625,7 @@ impl Search {
         let limit = q.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
         let hidden = q.hidden && self.names.dotfiles();
 
-        let index = match self.current(root) {
+        let index = match self.current(roots) {
             Ok(index) => index,
             Err(mut rx) => {
                 if !self.first_wait.is_zero() {
@@ -598,9 +683,7 @@ impl Search {
             .await
     }
 
-    /// The size of the folder at `path` as `caller` sees it: folders the caller can't read are
-    /// left out of the count. The cache is per caller. The route has already checked that the
-    /// caller can read `path` itself.
+    /// [`Search::size_in`] for one root.
     pub async fn size_as(
         &self,
         root: &Root,
@@ -608,32 +691,54 @@ impl Search {
         caller: &Caller,
         path: &str,
     ) -> Result<SizeResponse, QueryError> {
-        let (root2, p, opts) = (root.clone(), path.to_owned(), self.resolve_opts.clone());
-        let resolved = tokio::task::spawn_blocking(move || safe_path::resolve(&root2, &p, &opts))
+        self.size_in(&Roots::single(root.clone()), access, caller, path)
             .await
-            .map_err(|_| QueryError::Internal)??;
-        if !resolved.is_dir() {
-            return Err(QueryError::NotAFolder);
-        }
-        let key = (resolved.fs_path, caller.name().map(str::to_owned));
+    }
+
+    /// The size of the folder at `path` as `caller` sees it: folders the caller can't read are
+    /// left out of the count, and the top level counts the roots the caller can read. The cache
+    /// is per caller. The route has already checked that the caller can read `path` itself.
+    pub async fn size_in(
+        &self,
+        roots: &Roots,
+        access: &Access,
+        caller: &Caller,
+        path: &str,
+    ) -> Result<SizeResponse, QueryError> {
+        let dir = if roots.is_top(path) {
+            // No folder is the top level: the empty path stands for it, as in the rules.
+            PathBuf::new()
+        } else {
+            let (roots2, p, opts) = (roots.clone(), path.to_owned(), self.resolve_opts.clone());
+            let resolved = tokio::task::spawn_blocking(move || roots2.resolve(&p, &opts))
+                .await
+                .map_err(|_| QueryError::Internal)??;
+            if !resolved.is_dir() {
+                return Err(QueryError::NotAFolder);
+            }
+            resolved.fs_path
+        };
+        let key = (dir, caller.name().map(str::to_owned));
         if let Some((at, hit)) = lock(&self.sizes).get(&key).copied()
             && at.elapsed() < SIZE_TTL
         {
             return Ok(hit);
         }
         let size = self
-            .measure_size(key.0.clone(), access, caller, &root.canon)
+            .measure_size(key.0.clone(), access, caller, roots)
             .await?;
         lock(&self.sizes).put(key, (Instant::now(), size));
         Ok(size)
     }
 
+    /// Counts the folder `dir`, or with an empty `dir` every root the caller can read, under
+    /// one deadline.
     async fn measure_size(
         &self,
         dir: PathBuf,
         access: &Access,
         caller: &Caller,
-        canon: &Path,
+        judged: impl Into<Judged>,
     ) -> Result<SizeResponse, QueryError> {
         let permit = self
             .size_walks
@@ -642,25 +747,48 @@ impl Search {
             .await
             .map_err(|_| QueryError::Internal)?;
         let (deadline, names) = (self.size_deadline, self.names.clone());
-        let (filter, canon) = (access.read_filter(caller), canon.to_path_buf());
+        let (filter, Judged(roots)) = (access.read_filter(caller), judged.into());
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            dir_size(&dir, deadline, &names, &filter, &canon)
+            let dirs = if dir.as_os_str().is_empty() {
+                roots
+                    .readable_mounts(&names, &filter)
+                    .map(|(mount, _)| mount.root.canon.clone())
+                    .collect()
+            } else {
+                vec![dir]
+            };
+            dir_size(&dirs, deadline, &names, &filter, &roots)
         })
         .await
         .map_err(|_| QueryError::Internal)
     }
 }
 
-/// Sums regular file sizes under `dir` without following symlinks, stopping at `deadline`.
-/// A folder `filter` refuses (judged at its path under `root`, which is canonical) is skipped
-/// with everything in it. The walk never follows links, so every path is a real location.
+/// The roots a size walk is judged against. A canonical folder alone is the single root.
+struct Judged(Roots);
+
+impl From<&Roots> for Judged {
+    fn from(roots: &Roots) -> Judged {
+        Judged(roots.clone())
+    }
+}
+
+impl From<&PathBuf> for Judged {
+    fn from(root: &PathBuf) -> Judged {
+        Judged(single(root))
+    }
+}
+
+/// Sums regular file sizes under each of `dirs` without following symlinks, stopping at
+/// `deadline`. A folder `filter` refuses (judged at its place in `roots`) is skipped with
+/// everything in it. The walk never follows links, so every path is a real location.
 pub fn dir_size(
-    dir: &Path,
+    dirs: &[PathBuf],
     deadline: Duration,
     names: &NameFilter,
     filter: &ReadFilter,
-    root: &Path,
+    roots: &Roots,
 ) -> SizeResponse {
     let end = Instant::now() + deadline;
     let mut out = SizeResponse {
@@ -668,38 +796,40 @@ pub fn dir_size(
         files: 0,
         partial: false,
     };
-    let walk = walkdir::WalkDir::new(dir)
-        .follow_links(false)
-        .max_open(crate::WALK_MAX_OPEN)
-        .into_iter()
-        .filter_entry(|e| {
-            if e.depth() == 0 {
-                return true;
+    for dir in dirs {
+        let walk = walkdir::WalkDir::new(dir)
+            .follow_links(false)
+            .max_open(crate::WALK_MAX_OPEN)
+            .into_iter()
+            .filter_entry(|e| {
+                if e.depth() == 0 {
+                    return true;
+                }
+                if names.excludes(&e.file_name().to_string_lossy()) || roots.hides(names, e.path())
+                {
+                    return false;
+                }
+                if filter.uniform() == Some(true) || !e.file_type().is_dir() {
+                    return true;
+                }
+                // A location outside every root (an external link's target) has no rule: it
+                // counts as readable, as it does everywhere else.
+                roots
+                    .rel_of(e.path())
+                    .is_none_or(|rel| filter.allows_path(&rel))
+            });
+        for entry in walk {
+            if Instant::now() >= end {
+                out.partial = true;
+                return out;
             }
-            if names.excludes(&e.file_name().to_string_lossy()) || names.hides_path(root, e.path())
-            {
-                return false;
+            let Ok(entry) = entry else { continue };
+            if !entry.file_type().is_file() {
+                continue;
             }
-            if filter.uniform() == Some(true) || !e.file_type().is_dir() {
-                return true;
+            if let Ok(meta) = entry.metadata() {
+                out.add_file(meta.len());
             }
-            // A location outside the root (an external link's target) has no rule: it counts as
-            // readable, as it does everywhere else.
-            e.path()
-                .strip_prefix(root)
-                .map_or(true, |rel| filter.allows_path(rel))
-        });
-    for entry in walk {
-        if Instant::now() >= end {
-            out.partial = true;
-            break;
-        }
-        let Ok(entry) = entry else { continue };
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        if let Ok(meta) = entry.metadata() {
-            out.add_file(meta.len());
         }
     }
     out

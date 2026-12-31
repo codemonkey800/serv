@@ -17,12 +17,12 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
         .map(|(_, v)| raw_path(v))
         .unwrap_or_else(|| "/".to_owned());
     let asker = Asker::of(&req);
-    if let Err(e) = authz::resolve_read(&s, &asker, &path).await {
+    if let Err(e) = authz::resolve_target(&s, &asker, &path).await {
         return e.into_response();
     }
     match s
         .search
-        .size_as(&s.root, &s.access, &asker.caller, &path)
+        .size_in(&s.roots, &s.access, &asker.caller, &path)
         .await
     {
         Ok(body) => super::json_ok(&body),

@@ -13,12 +13,14 @@
 
 use std::borrow::Cow;
 use std::ffi::OsStr;
+use std::fs::{self, Metadata};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use unicode_normalization::UnicodeNormalization;
 
+use crate::access::ReadFilter;
 use crate::names::{Excluded, NameFilter};
 use crate::safe_path::{self, PathError, ResolveOpts, Resolved, Root, RuleFolderError};
 
@@ -420,6 +422,28 @@ impl Roots {
         }
     }
 
+    /// The roots a walk of the top level covers, each with its folder's metadata: those
+    /// `filter` lets the caller read that are neither reserved nor, since startup, gone or
+    /// swapped for a link (themselves or a folder above them). Blocking.
+    pub fn readable_mounts<'a>(
+        &'a self,
+        names: &'a NameFilter,
+        filter: &'a ReadFilter,
+    ) -> impl Iterator<Item = (&'a Mount, Metadata)> {
+        self.mounts.iter().filter_map(move |mount| {
+            let vrel = Path::new(&mount.name);
+            let canon = &mount.root.canon;
+            if names.hides_real(vrel)
+                || !filter.allows_path(vrel)
+                || fs::canonicalize(canon).ok()? != *canon
+            {
+                return None;
+            }
+            let meta = fs::metadata(canon).ok()?;
+            meta.is_dir().then_some((mount, meta))
+        })
+    }
+
     /// Whether `/` is the virtual top level.
     pub fn has_top(&self) -> bool {
         self.top
@@ -656,7 +680,6 @@ impl Roots {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
     use std::sync::Arc;
 
     use tempfile::TempDir;
