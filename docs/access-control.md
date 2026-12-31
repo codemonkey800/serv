@@ -272,6 +272,7 @@ A request is checked twice: once against the path as asked, and once against whe
 | Symlink leaving the root | With `--follow-external-symlinks`, only the link's path is checked. The target has no path inside the root. A listing of such a folder reports only `read` in `can`, since writes there are refused. What that folder holds is still judged: a link back into the root shows only to a caller who can read its target. |
 | Missing path | Checked through its deepest existing ancestor, so a 404 never reveals what exists inside a folder the caller can't read. So is any other path there that can't be resolved, such as one that runs on past a file or a broken link. |
 | New entry | Checked against the canonical parent folder plus the new name. Writes never follow links out of the root, as today. |
+| Check and open | A read opens the file at the real location that was checked, and a path that changes in between is not found. On Unix it is walked without following a link; on Windows the open handle must be at that path. |
 | Files opened in place of the one asked | `index.html`, the `-e` extension, a `.br` or `.gz` sibling, sidecar subtitles, the `--spa` file and `404.html` are each checked at their own real location. If that check fails, serv acts as if the file weren't there. |
 | Names in listings and search | A name shows when the caller has `read` on the folder holding it. A symlink shows only when the caller can also read its target. Opening it then needs both checks. `linkTarget` follows the same rule, so a target is only ever shown to a caller who can read it. This holds in a folder outside the root too, where a link back into the root shows only to a caller who can read its target. |
 | Read filters | Every read filter (child folders in `list`, search hits, the `size` and `download` subtrees) is evaluated at the real location. A walker tracks the canonical base of each link it follows. With `/pub/link` pointing at `/shared`, `/pub/link/private` is checked as `/shared/private`. |
@@ -284,7 +285,7 @@ With [several or named PATHs](configuration.md#serve-several-folders), there is 
 
 - **Rule paths.** `[[access]] path`, `--anonymous=DIR` and `--allow-*=DIR` start with a served folder's exact name. A first part that names none stops startup, with the names there are. The rest is checked inside that folder, as above.
 - **`/`** is the rule for the top level and the default for every folder. The top level only lists the folders, so only `read` means anything there: every write at it is a 403, whatever the rule grants. Its listing holds the folders the caller can read.
-- **A path is judged in the folder that really holds it.** The real location is named after that folder, so a same-named folder in another one doesn't match a rule, and a link can't borrow a more open rule. Each folder is confined on its own: a link into another served folder is an external link, refused without `--follow-external-symlinks`. With the flag, the rules, reserved trash and thumbnail cache of the folder it lands in apply. Writes never follow it.
+- **A path is judged in the folder that really holds it.** The real location is named after that folder, so a same-named folder in another one doesn't match a rule, and a link can't borrow a more open rule. Each folder is confined on its own: a link into another served folder is an external link, refused without `--follow-external-symlinks`. With the flag, the rules, reserved trash and thumbnail cache of the folder it lands in apply. Writes never follow it. A read opens the real location that was checked, so the rules applied are those of the folder that holds the file it opens.
 - **Overlap is refused at startup**, so no file has two virtual paths with two sets of rules.
 
 ## What each route checks
@@ -367,6 +368,7 @@ Rules decide who may do what through serv. They don't make a file safe to open.
 | Anyone who can connect from a trusted address | No | To serv they are the proxy. `127.0.0.1` trusts every process on the machine, and `unix` every process that can open the socket. |
 | A DNS-rebound page sends the proxy's header itself | Yes | The header is taken only under an IP address, `localhost` or, with `--allowed-hosts`, a listed name. A proxy has to pass the original `Host` on. |
 | Another site reads with a proxy's sign-in | Yes | No response to a header identity carries an `Access-Control-*` header. |
+| A folder is swapped for a link while a read is in flight | Yes | Reads open the checked real location without following a link (Unix), or verify the open handle (Windows). |
 | Hard links | No | See [Paths and symlinks](#paths-and-symlinks). |
 | Files outside the root with `--follow-external-symlinks` | No | Only the link's path is checked. |
 | Uploaded active content | Yes, where a limited caller can upload | `Content-Security-Policy: sandbox` on raw files there. See below. |
@@ -616,6 +618,7 @@ The raw `PUT` door ([#22](https://github.com/codemonkey800/serv/issues/22)) runs
 | `src/layers/mod.rs`, `src/access/mod.rs`, `src/bind.rs` | #134: the gate is a `Gate` struct that follows [the table above](#the-gate). `Caller::Proxied` is a header identity, `Caller::by_password` is what the password-only doors ask, and a user may have no password. A Unix listener marks its requests with `UnixPeer`, so a socket peer and an unknown one differ. |
 | `tests/auth_header*.rs` (new) | #134: the gate on a real server, the startup checks, the places that need a password, sockets, and writes. |
 | `tests/access.rs`, `tests/security.rs`, `tests/rules/` (new) | `tests/rules/` is one test binary with a module per area (gate, login, info, files, fallback, list, search, media, download, dav, livereload, write, sandbox, security). One test per row of the route table, plus symlink, case and missing-path cases. The existing auth and write suites must pass unchanged, apart from the two [compatibility exceptions](#existing-commands). |
+| `src/opened.rs` (new), `src/files/`, `src/archive/`, `src/thumbs/`, `src/media/`, `src/api/`, `src/write/folder/` | #188: `opened` is the one open for content reads, at the checked canonical path. File responses, `?hash`, zip browsing, folder downloads, thumbnails, metadata and subtitles go through it, with their headers and cache keys taken from the opened file. `write::folder` supplies the Unix folder handles and the Windows final-path call. |
 
 Rule lookup is a scan over a handful of rules, longest first. No trie is needed.
 
