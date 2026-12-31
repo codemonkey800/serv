@@ -89,7 +89,7 @@ With `--path-prefix /files`, every URL above lives under that prefix (`/files/a/
 
 ## Flags
 
-A flag with an optional value takes it only after `=`, as in `--spa=app.html`. That way `serv --spa dist` serves `dist`.
+A flag with an optional value takes it only after `=`, as in `--spa=app.html`. That way `serv --spa dist` serves `dist`. With [several folders](#serve-several-folders), a bare `--anonymous` or `--allow-*` right before a path is [refused](#flags-before-a-path).
 
 | Flag | What it does | Variable |
 | --------------------------------- | ------------ | -------- |
@@ -319,6 +319,23 @@ Each folder is confined on its own. A link from one served folder into another p
 | `--cache-dir` | One cache for all. When it is inside a served folder, it is hidden in that folder |
 | `--log-file`, `--auth-file`, `-K`, a config file with passwords | Refused inside any served folder |
 | `--auth`, `-S`, `--title`, `--path-prefix`, `--random-route`, `-o` | Work as usual |
+
+### Flags before a path
+
+With two or more paths on the command line, serv refuses to start when `--anonymous`, `--allow-upload`, `--allow-mkdir`, `--allow-rename`, `--allow-delete` or `--allow-edit` stands without `=DIR` right before one of them:
+
+```sh
+serv site --anonymous pub --auth me:pw   # refused
+```
+
+It reads like anonymous access to `pub` only, but would serve both folders and let anyone read both. Say which you mean:
+
+```sh
+serv site pub --anonymous=pub --auth me:pw   # visitors read pub alone
+serv site pub --anonymous --auth me:pw       # visitors read both
+```
+
+For one folder give the flag `=DIR`, and for all of them put it after the last path. A flag followed by another option or by `--` is fine too. With one path, `serv --allow-upload ~/inbox` works as it always has, and `--write`, which takes no folder, goes anywhere.
 
 ## Serve one file
 

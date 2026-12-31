@@ -277,7 +277,8 @@ pub struct Cli {
     /// `DIR` is relative to the served folder, as in `--allow-upload=inbox`. With several or
     /// named folders it starts with one's name, as in `--allow-upload=photos/inbox`. Like
     /// --cors, the value needs `=`, so `serv --allow-upload inbox` serves `inbox` with uploads
-    /// everywhere.
+    /// everywhere. With two or more PATHs, this and the other --allow-* flags can't stand bare
+    /// right before a PATH.
     #[arg(long, value_name = "DIR", env = "SERV_ALLOW_UPLOAD", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     pub allow_upload: Option<String>,
 
@@ -301,7 +302,8 @@ pub struct Cli {
     ///
     /// `DIR` is relative to the served folder, as in `--anonymous=pub`. With several or named
     /// folders it starts with one's name, as in `--anonymous=photos/pub`. Like --cors, the value
-    /// needs `=`, so `serv --anonymous pub` serves `pub` with anonymous reads everywhere.
+    /// needs `=`, so `serv --anonymous pub` serves `pub` with anonymous reads everywhere. With
+    /// two or more PATHs, a bare --anonymous right before a PATH is refused.
     #[arg(long, value_name = "DIR", env = "SERV_ANONYMOUS", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     pub anonymous: Option<String>,
 
@@ -452,9 +454,10 @@ impl Cli {
         if action_mode {
             command = command.mut_args(|arg| arg.env(Resettable::Reset));
         }
-        let mut matches = command.try_get_matches_from(args)?;
+        let mut matches = command.try_get_matches_from(args.clone())?;
         if !action_mode {
             reject_empty_credentials(&matches)?;
+            reject_bare_folder_flag(&args, &matches)?;
         }
         let explicit = explicit_ids(&matches);
         let auth_from_env = matches.value_source("auth") == Some(ValueSource::EnvVariable);
@@ -575,6 +578,50 @@ fn reject_empty_credentials(matches: &ArgMatches) -> Result<(), clap::Error> {
                 format!("{var} is set but empty; unset it or give it a value"),
             ));
         }
+    }
+    Ok(())
+}
+
+/// The flags that take an optional `=DIR` and, bare, apply to every folder.
+const FOLDER_FLAGS: [&str; 6] = [
+    "--allow-upload",
+    "--allow-mkdir",
+    "--allow-rename",
+    "--allow-delete",
+    "--allow-edit",
+    "--anonymous",
+];
+
+/// Refuses a bare folder flag right before a PATH when there are several PATHs on the command
+/// line. `serv site --anonymous pub` reads as "anonymous in `pub`", a mistake without the `=`
+/// that would serve `pub` too and open every folder to anyone. With one PATH there is nothing
+/// else to open, so `serv --allow-upload inbox` stays as it is.
+fn reject_bare_folder_flag(args: &[OsString], matches: &ArgMatches) -> Result<(), clap::Error> {
+    let several = matches.value_source("path") == Some(ValueSource::CommandLine)
+        && matches.get_raw("path").is_some_and(|p| p.count() > 1);
+    if !several {
+        return Ok(());
+    }
+    // After `--` every word is a PATH.
+    let words: Vec<&OsString> = args.iter().skip(1).take_while(|a| *a != "--").collect();
+    for pair in words.windows(2) {
+        let (flag, next) = (pair[0], pair[1]);
+        let Some(flag) = FOLDER_FLAGS.iter().find(|f| flag == **f) else {
+            continue;
+        };
+        // A bare flag takes no following word, so one that isn't an option is a PATH.
+        if next != "-" && next.as_encoded_bytes().starts_with(b"-") {
+            continue;
+        }
+        let path = next.to_string_lossy();
+        return Err(Cli::command().error(
+            ErrorKind::ArgumentConflict,
+            format!(
+                "{flag} takes a folder only as {flag}=DIR, so `{flag} {path}` would apply it to \
+                 every PATH and serve {path} as one of them. For one folder, write {flag}=DIR. \
+                 For all of them, put {flag} after the last PATH."
+            ),
+        ));
     }
     Ok(())
 }

@@ -107,6 +107,94 @@ fn several_paths_parse_in_order() {
     assert_eq!(paths(&c), ["b", "-a"].map(PathBuf::from));
 }
 
+const FOLDER_FLAGS: [&str; 6] = [
+    "--allow-upload",
+    "--allow-mkdir",
+    "--allow-rename",
+    "--allow-delete",
+    "--allow-edit",
+    "--anonymous",
+];
+
+/// The refusal of the bare `flag` right before `path`, naming both and both ways out.
+fn assert_refused(args: &[&str], flag: &str, path: &str) {
+    let err = try_parse_env(args, &[]).expect_err(&format!("{args:?} must be refused"));
+    assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    let message = err.to_string();
+    for part in [
+        format!("`{flag} {path}`"),
+        format!("write {flag}=DIR"),
+        format!("put {flag} after the last PATH"),
+    ] {
+        assert!(message.contains(&part), "{args:?}: {message}");
+    }
+}
+
+#[test]
+fn a_bare_folder_flag_before_one_of_several_paths_is_refused() {
+    for flag in FOLDER_FLAGS {
+        // In front of the PATHs, and between them.
+        assert_refused(&[flag, "site", "pub"], flag, "site");
+        assert_refused(&["site", flag, "pub"], flag, "pub");
+        assert_refused(&["site", flag, "pub", "--auth", "alice:pw"], flag, "pub");
+        assert_refused(&["-s", "a", "b", flag, "c"], flag, "c");
+        assert_refused(&[flag, "one=site", "two=pub"], flag, "one=site");
+        assert_refused(&["one=site", flag, "two=pub"], flag, "two=pub");
+    }
+}
+
+#[test]
+fn a_folder_flag_that_reads_one_way_is_accepted() {
+    for flag in FOLDER_FLAGS {
+        let scoped = format!("{flag}=pub");
+        for args in [
+            // After the last PATH.
+            &["site", "pub", flag][..],
+            &["site", "pub", flag, "--auth", "alice:pw"],
+            // Before another option.
+            &["site", flag, "--auth", "alice:pw", "pub"],
+            &[flag, "-s", "site", "pub"],
+            // With its folder.
+            &[&scoped, "site", "pub"],
+            &["site", &scoped, "pub"],
+            // `--` says where the PATHs start.
+            &[flag, "--", "site", "pub"],
+            &["site", flag, "--", "pub"],
+        ] {
+            let c = try_parse_env(args, &[]).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+            assert_eq!(paths(&c), ["site", "pub"].map(PathBuf::from), "{args:?}");
+        }
+        // After `--` it is a PATH, not a flag.
+        let c = parse(&["--", "site", flag, "pub"]);
+        assert_eq!(paths(&c), ["site", flag, "pub"].map(PathBuf::from));
+    }
+    // `--write` takes no folder, so there is nothing to mistake.
+    let c = parse(&["site", "--write", "pub"]);
+    assert!(c.write);
+    assert_eq!(paths(&c), ["site", "pub"].map(PathBuf::from));
+}
+
+#[test]
+fn a_bare_folder_flag_before_the_only_path_is_accepted() {
+    for flag in FOLDER_FLAGS {
+        for args in [
+            &[flag, "inbox"][..],
+            &[flag, "name=inbox"],
+            &["-s", flag, "inbox"],
+        ] {
+            let c = try_parse_env(args, &[]).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+            assert_eq!(paths(&c), [PathBuf::from(args[args.len() - 1])], "{args:?}");
+        }
+        // PATHs that don't come from the command line don't count.
+        let c = try_parse_env(&[flag], &[("SERV_PATH", "site\npub")])
+            .unwrap_or_else(|e| panic!("{flag}: {e}"));
+        assert_eq!(paths(&c), ["site", "pub"].map(PathBuf::from));
+        let c = try_parse_env(&[flag, "inbox"], &[("SERV_PATH", "site\npub")])
+            .unwrap_or_else(|e| panic!("{flag}: {e}"));
+        assert_eq!(paths(&c), [PathBuf::from("inbox")]);
+    }
+}
+
 #[test]
 fn one_path_parses_exactly_as_before() {
     let (_tmp, base) = tree(&["A"]);
@@ -313,23 +401,11 @@ fn a_bad_path_entry_reports_file_line_and_column() {
 #[test]
 fn optional_value_flags_never_swallow_a_path_with_several_paths() {
     let two = ["dist", "other"].map(PathBuf::from);
-    for flag in [
-        "--cors",
-        "--spa",
-        "--robots",
-        "-r",
-        "-o",
-        "--allow-upload",
-        "--allow-mkdir",
-        "--allow-rename",
-        "--allow-delete",
-        "--allow-edit",
-        "--anonymous",
-    ] {
+    // The flags with an optional `=DIR` are refused here instead: see the tests above.
+    for flag in ["--cors", "--spa", "--robots", "-r", "-o"] {
         for args in [[flag, "dist", "other"], ["dist", flag, "other"]] {
             let c = parse(&args);
             assert_eq!(paths(&c), two, "{args:?}");
-            assert!(c.allow_dirs.is_empty() && c.anonymous_dir.is_none());
         }
     }
     // A space-separated `-o` value has to start with `/`.

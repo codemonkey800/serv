@@ -405,7 +405,7 @@ Flags cover one shape: every user has the same rights, visitors may get read acc
 | `--anonymous[=DIR]` | Lets visitors who aren't signed in read, everywhere or only under `DIR`. Takes one folder, like the `--allow-*` switches, and can't be repeated: more folders need the config file. Needs at least one user. | [#16](https://github.com/codemonkey800/serv/issues/16) |
 | `--unsafe-open-write` | Unchanged in spirit. See [startup checks](#startup-checks). | |
 
-Optional values need `=`, like `--cors`, so `serv --allow-upload inbox` serves `inbox`. `DIR` is relative to the served root.
+Optional values need `=`, like `--cors`, so `serv --allow-upload inbox` serves `inbox`. `DIR` is relative to the served root. With two or more PATHs on the command line, a bare `--anonymous` or `--allow-*` right before a PATH stops serv, because it would serve that folder too and apply the flag everywhere.
 
 - **Empty `DIR`.** `--allow-upload=` (or `allow-upload = ""` in the file) stops serv, so an unset shell variable in `--allow-upload=$DIR` can't open uploads everywhere by accident.
 - **`DIR` of `/`.** `/`, `.` and `./` are the root, the same as the bare flag.

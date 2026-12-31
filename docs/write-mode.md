@@ -72,7 +72,7 @@ serv -a 127.0.0.1 --allow-upload --allow-delete=trash ~/share   # upload anywher
 ```
 
 - **Relative to the served folder.** An absolute path is not read from the disk's root. With [several folders](#several-folders), it starts with one's name.
-- **Write the `=`.** `--allow-upload inbox` serves `inbox` with uploads allowed everywhere.
+- **Write the `=`.** `--allow-upload inbox` serves `inbox` with uploads allowed everywhere. With two or more paths, serv [refuses](configuration.md#flags-before-a-path) a switch without `=` right before one.
 - **The folder must exist** when serv starts, and neither it nor any folder on the way to it can be a symlink.
 - **Pinned folders.** A folder named by a switch, and every folder above it, can't be renamed or deleted through serv by anyone, because that would change which folder the rule covers.
 - **Symlinks.** A switch with a folder never lets a write through a symlink that leads out of the folder. Rename and delete of a symlink itself are judged by the folder that holds it.
