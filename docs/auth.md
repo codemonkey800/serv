@@ -65,7 +65,7 @@ serv uses the connection's IPv4 address or IPv6 /64 prefix and ignores `X-Forwar
   - The file adds to `--auth`, the shorthand and `[[user]]` entries, and a name defined twice is an error.
   - A bad line is reported with the file and line number, never the password.
   - serv reads the file once at startup, so restart it after you edit the file.
-  - A file with no users stops serv, and so does a file inside the served folder, where `/users` would be downloadable.
+  - A file with no users stops serv, and so does a file inside a served folder, where it would be downloadable.
   - On Unix, serv warns when group or others can access the file: run `chmod 600` on it.
 - **`--username` and `--password`** are the shorthand for one user. They combine with `--auth`, and the shorthand user comes first. `SERV_USERNAME` and `SERV_PASSWORD` work too.
 - **`[[user]]` entries** in a [config file](configuration.md#config-file) add more users. They combine with the flags.
@@ -184,7 +184,7 @@ serv --auth me:pw --write --anonymous ~/share
 
 Visitors who aren't signed in can browse and read everywhere. `me` can also upload, create, rename, move and delete.
 
-- **One public folder.** To open only one folder to visitors, give it with `=`: `--anonymous=pub` makes `/pub` public and keeps the rest behind the login. The folder is relative to the served folder, and the value needs the `=`, because `--anonymous pub` serves `pub`. `--anonymous` needs at least one user, and takes one folder.
+- **One public folder.** To open only one folder to visitors, give it with `=`: `--anonymous=pub` makes `/pub` public and keeps the rest behind the login. The folder is relative to the served folder (with [several folders](#several-folders), it starts with one's name), and the value needs the `=`, because `--anonymous pub` serves `pub`. `--anonymous` needs at least one user, and takes one folder.
 - **What a visitor gets.** A visitor holds only what a rule grants `anyone`. `--anonymous` grants `read`. Without it, every route needs the login.
 - **Sign in.** The header shows a **Sign in** link when you aren't signed in, and your name when you are. The link goes to `/__serv?login&next=/path`: the browser asks for a login, then lands on `next`. There is no sign-out: serv keeps no session, and the browser decides how long it remembers the login. Scripts and curl just send `-u me:pw` with any request. When no user has a password there is no link, and `/__serv?login` asks for no login: it is a 404, or a 401 with no challenge where the visitor may see nothing. With a name from a [proxy's header](#sign-in-through-a-reverse-proxy), the page header shows that name.
 
@@ -219,7 +219,7 @@ allow = { anyone = "upload", alice = "all" }
 
 | Part | What it is |
 | ---- | ---------- |
-| `path` | A folder, relative to the served folder. It must exist, and neither it nor any folder on the way can be a symlink |
+| `path` | A folder, relative to the served folder, or with [several folders](#several-folders) starting with one's name. It must exist, and neither it nor any folder on the way can be a symlink |
 | Operations | `read`, `upload`, `mkdir`, `rename`, `delete`, `edit`. `write` is the last five, and `all` is all six |
 | A grant | One operation, or a list of them: `alice = ["read", "upload"]` |
 | `anyone` | Everyone, including visitors who aren't signed in |
@@ -251,6 +251,37 @@ allow = { users = "read", alice = "all" }
 - **Mistakes stop serv.** A missing or symlinked folder, an undefined user, two rules on one folder, and a setup nobody could get into (no user, and no rule that gives `anyone` anything) are all startup errors. The banner prints the rule table.
 - **Pinned folders.** A folder with a rule can't be renamed, moved or deleted, and neither can a folder that holds one, because the change would move the folder a rule covers. A rule's folder and every folder above it are pinned.
 
+## Several folders
+
+When serv serves [several folders](configuration.md#serve-several-folders), one set of users and one rule table cover them all. The folder in a rule, in `--anonymous=DIR` and in `--allow-*=DIR` starts with a served folder's exact name:
+
+```toml
+path = ["/srv/photos", "/srv/family"]
+
+[[user]]
+name = "alice"
+password = "sha256:..."
+
+[[user]]
+name = "bob"
+password = "sha256:..."
+
+# The top level, and every folder without a rule of its own.
+[[access]]
+path = "/"
+allow = { users = "read", alice = "all" }
+
+# Only Alice.
+[[access]]
+path = "/family"
+allow = { alice = "all" }
+```
+
+- **`/` is two things.** It is the rule for the top level, and the default for every folder. Nothing can be written at the top level, whatever its rule grants.
+- **The top level needs `read`.** Its list shows only the folders the caller can read, so Bob sees `photos` here. Someone who can read one folder but has no `read` at `/` gets a 401 or 403 at `/`, and opens the folder by its own URL.
+- **A wrong name stops serv.** The error lists the names there are, so a rule can't silently apply somewhere else.
+- **No leaks across folders.** A rule on `/photos/private` says nothing about `/family/private`. A symlink from one folder into another, served only with `--follow-external-symlinks`, needs `read` both on the path as asked and on where it really is.
+
 ## What a caller without `read` sees
 
 - **Left out.** A folder the caller can't read is missing from listings (the browser, `?raw`, `?simple` and WebDAV), search, folder sizes, folder downloads (zip, tar and tar.gz) and live reload. A symlink is judged at its target.
@@ -273,7 +304,7 @@ A name that is taken answers 409, so a visitor can learn that a name exists. Wit
 ## Limits of the rules
 
 - **Uploaded pages are sandboxed where a limited caller can upload or edit.** In a folder where some caller holds `upload` or `edit` without holding everything (or while someone who can open the page holds more somewhere else), raw files that can run script as a page (HTML, SVG and the like) are sent with `Content-Security-Policy: sandbox`. Scripts in those pages don't run, which includes the live-reload script. Images, audio, video, fonts and PDF are left alone, and so is a setup where every caller has the same rights, such as `--allow-upload` with no users. This keeps a planted page from acting with a signed-in visitor's login.
-- **Rules cover serv, not the disk.** Rules decide who may do what through serv. Hard links, and the targets of symlinks that `--follow-external-symlinks` lets out of the root, aren't checked.
+- **Rules cover serv, not the disk.** Rules decide who may do what through serv. Hard links, and the targets of symlinks that `--follow-external-symlinks` lets out of every served folder, aren't checked.
 
 ## Keeping passwords safe
 

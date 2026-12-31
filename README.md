@@ -36,7 +36,7 @@ serv ~/Pictures
   <img src="docs/images/browser-grid-dark.jpg" alt="Demo: serv ~/Pictures prints a URL and QR code, then the browser shows a grid of thumbnails, fuzzy search opens spiral.jpg in the image viewer, and quick cuts show the Markdown, code and PDF viewers">
 </picture>
 
-Point serv at a folder, or a single file, and you get a file browser, viewers for most file types, fuzzy search and, when you allow it, uploads and editing. Use it to share a folder with your phone, collect files in a drop box, preview a project, or put a share behind a reverse proxy with logins. The web UI is compiled into the binary, so there is nothing else to install. Every path still serves the raw file, so serv also works anywhere a plain static server does.
+Point serv at a folder, several folders or a single file, and you get a file browser, viewers for most file types, fuzzy search and, when you allow it, uploads and editing. Use it to share a folder with your phone, collect files in a drop box, preview a project, or put a share behind a reverse proxy with logins. The web UI is compiled into the binary, so there is nothing else to install. Every path still serves the raw file, so serv also works anywhere a plain static server does.
 
 ## Features
 
@@ -116,6 +116,7 @@ serv --write --auth you:pw ~/Pictures
 - Keep deleted files for a while with [`--trash`](docs/write-mode.md#trash), 30 days by default (not on Windows).
 - Share a link nobody can guess with a [random route](docs/configuration.md#random-route).
 - [Share one file](docs/configuration.md#serve-one-file) with `serv report.pdf`, and nothing else in its folder.
+- [Serve several folders](docs/configuration.md#serve-several-folders) at once with `serv ~/Pictures ~/Videos`, each under its own name.
 - Reload open pages when files change with [live reload](docs/configuration.md#live-reload).
 - Serve a single-page app with `--spa`, and send unknown paths to another server with `-P` ([fallback order](docs/configuration.md#urls)).
 - Keep names like `*.key` or `node_modules` out of sight with [`--hide`](docs/file-browser.md#hiding-names).
@@ -220,6 +221,7 @@ Homebrew and the Linux packages (`.deb`, `.rpm` and AUR) also install shell comp
 ```sh
 serv                                    # serve ./public if it exists, else the current folder, on :8080
 serv ~/Pictures                         # serve a folder
+serv ~/Pictures ~/Videos                # serve several folders, at /Pictures/ and /Videos/
 serv report.pdf                         # share one file, and nothing else in its folder
 serv -a 127.0.0.1 --write ~/inbox       # accept uploads, loopback only
 serv --auth alice:pw1 --auth bob:pw2 ~/share   # two logins
@@ -262,7 +264,7 @@ The guides are also on the site, at <https://codemonkey800.github.io/serv/docs/>
 | [Phone uploads](docs/phone-uploads.md) | The QR code, **Take photo**, **Record video**, what happens when a name is taken |
 | [Logins and permissions](docs/auth.md) | `--auth`, `--auth-file`, `--auth-header`, Argon2id password hashes, failed sign-in limits, `--anonymous`, `[[access]]` rules |
 | [WebDAV](docs/webdav.md) | Mounting the folder, who can write, locks, client notes |
-| [Configuration](docs/configuration.md) | Every flag, environment variables, the config file, URLs, single-file mode, random route, headers, health check |
+| [Configuration](docs/configuration.md) | Every flag, environment variables, the config file, URLs, several folders, single-file mode, random route, headers, health check |
 | [Behind a reverse proxy](docs/reverse-proxy.md) | `--path-prefix`, `--allowed-hosts`, nginx and Caddy, upload limits, sign-in at the proxy with `--auth-header`, writes without a serv login, Unix sockets |
 | [Keyboard shortcuts](docs/keyboard-shortcuts.md) | Browser, search, viewers and editor |
 | [Request log](docs/logging.md) | Formats, templates, JSON, log files |

@@ -29,6 +29,7 @@ On Windows and other non-Unix platforms, serv can't hold the folders open for sa
 - [Upload from a script](#upload-from-a-script)
 - [Resumable uploads](#resumable-uploads)
 - [Trash](#trash)
+- [Several folders](#several-folders)
 - [Safety checks](#safety-checks)
 
 ## Choosing what's allowed
@@ -70,7 +71,7 @@ Give a switch a folder with `=`: `--allow-upload=inbox` lets callers upload unde
 serv -a 127.0.0.1 --allow-upload --allow-delete=trash ~/share   # upload anywhere, delete only under /trash
 ```
 
-- **Relative to the served folder.** An absolute path is not read from the disk's root.
+- **Relative to the served folder.** An absolute path is not read from the disk's root. With [several folders](#several-folders), it starts with one's name.
 - **Write the `=`.** `--allow-upload inbox` serves `inbox` with uploads allowed everywhere.
 - **The folder must exist** when serv starts, and neither it nor any folder on the way to it can be a symlink.
 - **Pinned folders.** A folder named by a switch, and every folder above it, can't be renamed or deleted through serv by anyone, because that would change which folder the rule covers.
@@ -196,7 +197,7 @@ The wire format and the answer for every case are in the [resumable uploads sect
 
 ## Trash
 
-With `--trash`, a delete moves the file or folder into a hidden `.serv-trash` folder at the top of the served folder, and serv removes it for good after `--trash-expiry`, `30d` by default.
+With `--trash`, a delete moves the file or folder into a hidden `.serv-trash` folder at the top of the served folder (with [several](#several-folders), of the one that held it), and serv removes it for good after `--trash-expiry`, `30d` by default.
 
 ```sh
 serv -a 127.0.0.1 --write --trash --trash-expiry 7d ~/inbox
@@ -256,6 +257,17 @@ Check that nothing is at the old path first, because `mv` puts a folder inside a
 - **Depth.** Deleting from a folder more than 128 levels below the served folder gives 409 (`this is nested too deeply to move to the trash`).
 - **Something else at the name.** If `.serv-trash` is a symlink or a file, serv refuses to start with `--trash`. If that happens while it runs, deletes give 409 and nothing is removed.
 - **Write access.** serv makes `.serv-trash` at startup, even when nothing grants delete, so it won't start if the folder is missing and can't be made.
+
+## Several folders
+
+With [several folders](configuration.md#serve-several-folders), the write switches work inside every one of them. `=DIR` starts with a folder's name, as in `--allow-upload=photos/inbox`.
+
+- **The top level is read-only.** You can't upload, make a folder or a file there, rename, move or delete a served folder, or move or copy anything into `/`. serv answers 403 `forbidden`: `the top level only lists the served folders, so nothing can be changed there`.
+- **Moves between folders** are the same single rename as a move inside one, and need the same permissions. They work when both folders are on one filesystem and mount. Otherwise serv answers 400 `can't move between filesystems` and changes nothing: it never copies and then deletes. To do that yourself, copy, check the copy, then delete.
+- **Copies between folders** work across filesystems too, and need the same permissions as any [copy](#copy-and-duplicate).
+- **Trash.** Each folder has its own `.serv-trash`, so a deleted file stays in the folder it was in. Restore it from there.
+- **Partial uploads** wait next to their target, so they are in the folder being uploaded to. serv finds and expires them in every folder.
+- **Confinement.** A write never leaves the folder its URL names, not even through a link into another served folder, with or without `--follow-external-symlinks`.
 
 ## Safety checks
 

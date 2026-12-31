@@ -278,6 +278,15 @@ A request is checked twice: once against the path as asked, and once against whe
 | Hard links | Can't be detected. A hard link in a public folder exposes the file. |
 | Rules on files | Not supported. Rules are per folder ([open question 7](#open-questions)). |
 
+### Several served folders
+
+With [several or named PATHs](configuration.md#serve-several-folders), there is still one rule table and one check. The paths it speaks are virtual: `/<name>/<path inside that folder>`.
+
+- **Rule paths.** `[[access]] path`, `--anonymous=DIR` and `--allow-*=DIR` start with a served folder's exact name. A first part that names none stops startup, with the names there are. The rest is checked inside that folder, as above.
+- **`/`** is the rule for the top level and the default for every folder. The top level only lists the folders, so only `read` means anything there: every write at it is a 403, whatever the rule grants. Its listing holds the folders the caller can read.
+- **A path is judged in the folder that really holds it.** The real location is named after that folder, so a same-named folder in another one doesn't match a rule, and a link can't borrow a more open rule. Each folder is confined on its own: a link into another served folder is an external link, refused without `--follow-external-symlinks`. With the flag, the rules, reserved trash and thumbnail cache of the folder it lands in apply. Writes never follow it.
+- **Overlap is refused at startup**, so no file has two virtual paths with two sets of rules.
+
 ## What each route checks
 
 ### Today's routes

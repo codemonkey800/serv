@@ -1,6 +1,6 @@
 # Running serv with systemd
 
-The Linux packages ship a hardened template unit, `serv@.service`. One instance serves one folder, read-only, in a sandbox. This page shows how to start it and how to change its settings.
+The Linux packages ship a hardened template unit, `serv@.service`. One instance serves one folder, read-only, in a sandbox (serv can [serve several](configuration.md#serve-several-folders), but the unit passes it one). This page shows how to start it and how to change its settings.
 
 ## What gets installed
 

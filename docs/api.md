@@ -10,6 +10,11 @@ field is listed here. All internal routes live under `/__serv/`; every other pat
   responses (Entry, Listing, search results) are plain, not encoded; encode them before
   putting them in a URL. The exception is `subtitles`, whose `path` and `src` are already
   URL-encoded so `src` can be used as is.
+- **Several folders**: with [several or named PATHs](configuration.md#serve-several-folders),
+  every path on this page is virtual, `/<name>/…`, in requests and responses alike. The name
+  is matched exactly after one percent-decode, and a path under an unknown name is not found.
+  `..` is a 400 as always, so a path never crosses into another folder. See
+  [The top level](#the-top-level) for `/`.
 - **Path prefix**: with `--path-prefix /files`, serv handles only paths under `/files/` and
   strips the prefix before routing, so every other rule here applies to the rest of the path.
   Paths in JSON, `path=` values and request bodies stay root-relative, with no prefix.
@@ -97,6 +102,26 @@ field is listed here. All internal routes live under `/__serv/`; every other pat
   `--hide` would hide the file's name. Over a `unix:` socket it works the same, and `info` has
   empty `lanUrls`.
 
+### The top level
+
+With several folders, `/` is a read-only list of them, with no folder on disk behind it.
+
+- **Reads.** `list`, `search`, `size`, `download`, `GET` and `HEAD` of `/` (with `?raw` and
+  `?simple`), and WebDAV `OPTIONS`, `PROPFIND` and `GET` of `/dav/` answer for it. They need
+  `read` at `/`, except `search`, and cover only the folders the caller can read. `meta`,
+  `subtitles`, `vtt` and `zip/*` answer 404 for `/`, and `?hash` 400.
+- **Writes** that would change it get 403 `forbidden` with the message
+  `the top level only lists the served folders, so nothing can be changed there`: an upload,
+  edit or mkdir in `/`, a rename, move or delete of a served folder, a move or copy into `/`,
+  and a WebDAV write verb on `/dav/` or on a served folder. A served folder can be the source
+  of a copy. The usual write checks come first, so with writes off it is `write_disabled`, and
+  a WebDAV write from a caller who may write nothing is 405.
+- **Uploading through `/`.** `path=/&name=Videos/a.mp4` is an upload into `/Videos/`, checked
+  there.
+- **Raw URLs.** A method other than `GET` or `HEAD` on `/` itself is 405 with
+  `Allow: GET, HEAD`.
+- **`-d false`** makes it a 404, like any listing.
+
 ### Proxy header
 
 With `--auth-header NAME` and `--trusted-proxy`, a reverse proxy that already signs people
@@ -156,7 +181,7 @@ verbs, and skipping the host check of the [write routes](#write-routes).
 - `kind` is one of `directory`, `image`, `video`, `audio`, `pdf`, `markdown`, `code`, `text`,
   `csv`, `json`, `font`, `archive`, `html`, `other`.
 - `size` is 0 for folders. `hidden` is true for dotfiles.
-- `linkTarget` is present only on a symlink that resolves inside the root. It is the root-relative path of the final target, with a trailing `/` for a folder (`/` for the root itself), and not URL-encoded. It is omitted, never `null`, on every other entry, on a link leaving the root (listed only with `--follow-external-symlinks`), when the target is not valid UTF-8, when a part of the target path is a dotfile and `--no-dotfiles` is set, when a part matches `--hide`, on a broken link in a write response, in a write response when the caller can't read the target's real location, and in every write response when directory listings are off (`-d false`). A write response for a link leaving the root also describes the link itself, not the outside target. Paths outside the root are never shown. Example: `{ "name": "latest", "path": "/pics/latest", "isSymlink": true, "linkTarget": "/pics/2025/", ... }`.
+- `linkTarget` is present only on a symlink that resolves inside the root (with several folders, inside its own folder, or with `--follow-external-symlinks` inside any of them). It is the root-relative path of the final target, with a trailing `/` for a folder (`/` for the root itself), and not URL-encoded. It is omitted, never `null`, on every other entry, on a link leaving the root (listed only with `--follow-external-symlinks`), when the target is not valid UTF-8, when a part of the target path is a dotfile and `--no-dotfiles` is set, when a part matches `--hide`, on a broken link in a write response, in a write response when the caller can't read the target's real location, and in every write response when directory listings are off (`-d false`). A write response for a link leaving the root also describes the link itself, not the outside target. Paths outside the root are never shown. Example: `{ "name": "latest", "path": "/pics/latest", "isSymlink": true, "linkTarget": "/pics/2025/", ... }`.
 
 ### Listing
 
@@ -166,7 +191,7 @@ verbs, and skipping the host check of the [write routes](#write-routes).
 
 `parent` is `null` at the root, and below it when the caller can't read the parent folder, as asked or at its real location (a folder reached by URL under a closed one). `can` lists the operations the caller has in this folder, in the
 order `read`, `upload`, `mkdir`, `rename`, `delete`, `edit`. It is per folder: with `--allow-upload=inbox`,
-`/inbox/` and the folders under it list `upload` and every other folder does not. It is what both
+`/inbox/` and the folders under it list `upload` and every other folder does not. The [top level](#the-top-level) of several folders lists at most `read`, with `writable: false`, and its entries are the folders, never `hidden`, with `parent: null`. A served folder's own `parent` is `/`, or `null` when the caller can't read `/`. It is what both
 [write path checks](#folder-limits) allow, so it is what a write to that folder can do: a symlink
 that leads to a folder with fewer operations lists only what both ends allow. `writable` is true
 when `can` holds any write operation. A folder outside the served folder, reached through a link with
@@ -184,7 +209,7 @@ when `can` holds any write operation. A folder outside the served folder, reache
 | `unauthorized`    | 401    | basic auth missing or wrong, an anonymous caller lacks a permission and a user is defined, or a caller named only by the proxy header is at a door that needs a password |
 | `auth_header_refused` | 403 | the [proxy header](#proxy-header) came from a peer that isn't a trusted proxy, was sent more than once, isn't UTF-8, or names no declared user |
 | `host_not_allowed` | 403   | the request's host isn't allowed by `--allowed-hosts`, or the [proxy header](#proxy-header) came under a hostname that isn't listed there |
-| `forbidden`       | 403    | a cross-origin [download form](#download-form), the path is outside what serv may serve, the operation isn't allowed (`--allow-*`), the operation isn't allowed in that folder, the folder is pinned, or a rule refuses a caller who can't sign in or is signed in (`read is not allowed at <path>`) |
+| `forbidden`       | 403    | a cross-origin [download form](#download-form), a change to the [top level](#the-top-level), the path is outside what serv may serve, the operation isn't allowed (`--allow-*`), the operation isn't allowed in that folder, the folder is pinned, or a rule refuses a caller who can't sign in or is signed in (`read is not allowed at <path>`) |
 | `not_found`       | 404    | nothing there after the applicable path permission checks |
 | `conflict`        | 409, 412 | the target exists, or a folder isn't empty (409); a folder swapped for a symlink or replaced by something that isn't a folder while a write was running on Unix (`the folder changed during the request`, 409); recursive folder deletion on Windows and other non-Unix platforms, including WebDAV `DELETE` on a folder and `COPY` over a folder (`recursive folder deletion is unavailable on this platform`, 409); an edit's target is a symlink, over 1 MiB, not UTF-8 or has a precompressed copy (409); a resumable upload's `Upload-Offset` isn't what the server holds (409, with the real offset in an `Upload-Offset` header); an upload's or an edit's `If-Match`, `If-None-Match` or `If-Unmodified-Since` doesn't hold (412 with `read` in the target folder, otherwise 409); the name a copy would take is taken, or every numbered name is (409) |
 | `timeout`         | 408    | a request body, of an upload or a [download form](#download-form), stalled longer than the body idle timeout |
@@ -203,7 +228,7 @@ when `can` holds any write operation. A folder outside the served folder, reache
 ```
 GET|HEAD /__serv/health      text/plain "ok"; no login needed
 GET|HEAD /__serv?login&next=<path>   401 until signed in, then 303 to next (see below)
-GET  /__serv/api/info        {version, rootName, title?, file: Entry|null, writable, can, auth, user: string|null, signIn: string|null, tls, liveReload, thumbs, readme, ffmpeg, lanUrls[], maxUpload|null, maxEdit, trashExpiry|null, uploadExpiry}
+GET  /__serv/api/info        {version, rootName, multiRoot?, title?, file: Entry|null, writable, can, auth, user: string|null, signIn: string|null, tls, liveReload, thumbs, readme, ffmpeg, lanUrls[], maxUpload|null, maxEdit, trashExpiry|null, uploadExpiry}
 GET  /__serv/api/list?path=&hidden=1   Listing  (also: GET /<dir>/ with Accept: application/json)
 GET  /__serv/api/search?q=&path=&limit=&hidden=1   {results:[{path,name,kind,isDir,size,mtime,score,indices[]}], truncated, indexing, filters[]}
 GET  /__serv/api/size?path=          {bytes, files, partial}
@@ -248,6 +273,7 @@ method returns 405 with code `bad_request`.
   - With no user who has a password it is 404 `not_found`, like any unknown route (at a closed gate an anonymous request gets the gate's 401 first, without a challenge). Without the `login` key, or with another method, it is 404 too. Under a path prefix it is `/files/__serv?login`, and the `Location` carries the prefix. With `--random-route` it is under the random route, and so is the `Location`.
   - `next` is a root-relative path with its query, without the path prefix, percent-encoded once more to travel in this query. It is decoded once, and must start with `/` and hold no `//`, no backslash and no control character. Anything else, and a missing or empty `next`, goes to `/`. That stops an open redirect: browsers drop tabs and newlines from URLs, so `/%09/evil.example` would otherwise turn into `//evil.example`. Characters a URL can't hold are encoded again in `Location`.
 - **info**: `rootName` is the root folder's name, or its full path when it has none. `auth` is true when at least one user is defined.
+  With [several or named PATHs](#the-top-level), `multiRoot` is `true` (it is left out otherwise), `rootName` is `serv`, and `can` is `["read"]`, or empty for a caller without `read` at `/`. `writable` still says whether any folder is.
   `user` is the caller's name, from a password sign-in or the [proxy header](#proxy-header), or `null` for an anonymous caller. `signIn` is the URL that starts a sign-in, `/__serv?login` (`/files/__serv?login` under a path prefix), and is `null` unless the caller is anonymous and some user has a password. The UI adds `&next=` and links to it. `info` needs no permission beyond the gate.
   `file` is `null` when serving a folder. When serving a single file it is that file's Entry, with `path` set to `/<name>`, and `rootName` is the served name (the link's name for a symlink).
   `thumbs` is false with `--no-thumbs`. `readme` is false with `--no-readme`. `ffmpeg` is true when ffmpeg was found on PATH; it enables video thumbnails and audio cover art thumbnails.
@@ -1029,6 +1055,11 @@ filesystem `/INBOX` is the pinned folder `inbox` too.
 ## WebDAV
 
 With `--webdav`, `/dav`, `/dav/` and `/dav/<path>` are a WebDAV mount of the root folder, class 2 (`DAV: 1, 2`): `/dav/a.txt` is `<root>/a.txt`. Everyone who may read can list and download. A caller signed in by password who may write can also create, save, rename, move, copy, delete and lock, so Finder, Windows, rclone and davfs2 work as a drive. Without the flag none of this exists, and `/dav/...` is an ordinary file path. It follows the same rules as the rest of serv for path safety, auth, permissions, `--no-dotfiles`, `--hide` and symlinks, and every write goes through the same code as the [write routes](#write-routes). Errors are the JSON [Error](#error) bodies; only a 207 has an XML body.
+
+With [several folders](configuration.md#serve-several-folders), `/dav/` is a collection whose
+children are the folders the caller can read, with the display name `serv`, and everything below
+applies inside `/dav/<name>/`. Write verbs on `/dav/` or on a served folder itself, destinations
+included, are 403, while `OPTIONS` still answers from the rules.
 
 ### The write door
 

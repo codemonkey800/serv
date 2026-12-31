@@ -1,6 +1,6 @@
 # WebDAV
 
-`serv --webdav` mounts the folder at `http://host:port/dav/`, so `/dav/a.txt` is `<root>/a.txt`. Add the flag, then mount it from your OS or rclone:
+`serv --webdav` mounts the folder at `http://host:port/dav/`, so `/dav/a.txt` is `<root>/a.txt`. With [several folders](#several-folders), `/dav/` lists them instead. Add the flag, then mount it from your OS or rclone:
 
 | Client | Mount |
 | ------ | ----- |
@@ -38,6 +38,15 @@ For `MOVE`, a rule boundary in either the requested paths or the real locations 
 - **No anonymous writes.** Anonymous visitors never write over WebDAV, even with `--write` on localhost or on a host in `--allowed-hosts`, or with a rule that gives `anyone` upload. Neither does a name from a [proxy's header](auth.md#sign-in-through-a-reverse-proxy) (`--auth-header`): WebDAV writes need a password.
 - **Login prompt.** Once a user has a password, a request under `/dav/` with no `Authorization` always gets a 401 with a challenge, even when `anyone` can read or a proxy's header names a user. When no user has a password there is no prompt, and `/dav/` is read-only. See [Logins and permissions](auth.md#what-a-caller-without-read-sees).
 
+## Several folders
+
+With [several folders](configuration.md#serve-several-folders), `/dav/` is a collection with one child for each folder the caller can read, and `/dav/NAME/` is what `/dav/` is for a single folder. Mount the top to see them all, or one folder's URL.
+
+- **The top is read-only.** A write verb on `/dav/` or on a folder itself, as the target or the `Destination`, gets a 403. A folder can be the source of a `COPY`.
+- **`OPTIONS` goes by the rules alone**, so at `/dav/` it may list write verbs that then get the 403.
+- **Between folders.** `MOVE` works when both are on one filesystem and mount, else it gets a 400 and changes nothing. `COPY` works across filesystems too.
+- **A folder can't be named `dav`.** serv refuses to start.
+
 ## Per-folder permissions
 
 `OPTIONS` tells each user which verbs work where, so a user who may write only in `drop` gets a read-only mount at `/dav/` and a read-write one at `/dav/drop/`. Mount that folder's URL. With the write door open, `OPTIONS` lists `MOVE` when the caller holds `rename` at the path or its parent, or holds `delete` there and `upload` in any rule. Rules are set as in [Logins and permissions](auth.md#rules-in-the-config-file).
@@ -61,5 +70,5 @@ For `MOVE`, a rule boundary in either the requested paths or the real locations 
 
 - **Flag conflicts.** `--webdav` can't be combined with `-d false`, because PROPFIND is a folder listing. It can't be used when serving a [single file](configuration.md#serve-one-file) either.
 - **Big folders.** A `PROPFIND` with `Depth: 1` on a folder with more than 100,000 entries gets `507 Insufficient Storage` with a JSON `too_many_entries` error, so a client can't list it. `Depth: 0` on the folder, and `GET` of its files by URL, still work.
-- **A folder named `dav`.** While the flag is on, a `dav` folder in the root is shadowed at its regular URLs. The banner warns about it.
+- **A folder named `dav`.** While the flag is on, a `dav` folder in the root is shadowed at its regular URLs. The banner warns about it. With several folders, one [named `dav`](#several-folders) stops serv instead.
 - **Original bytes.** `GET /dav/<path>` returns a file without the script that `--live-reload` adds to HTML. See [Upload from a script](write-mode.md#upload-from-a-script).

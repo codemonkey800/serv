@@ -11,6 +11,7 @@ Every setting is a flag, an environment variable and a config file key. This pag
 - [Environment variables](#environment-variables)
 - [Config file](#config-file)
 - [Precedence](#precedence)
+- [Serve several folders](#serve-several-folders)
 - [Serve one file](#serve-one-file)
 - [Random route](#random-route)
 - [Live reload](#live-reload)
@@ -26,6 +27,8 @@ Topics with their own page: [file browser](file-browser.md), [viewers](viewers.m
 ```sh
 serv                                                  # serve ./public if it exists, else the current folder, on :8080
 serv -p 0 .                                           # pick any free port; the banner prints it
+serv ~/Pictures ~/Videos                              # several folders, at /Pictures/ and /Videos/
+serv photos=/srv/pictures /srv/videos                 # the same, with a name for one of them
 serv -a 127.0.0.1 -p 3000 dist                        # loopback only, port 3000
 serv -a 127.0.0.1 -a ::1 dist                         # loopback only, IPv4 and IPv6
 serv -a unix:/run/serv/serv.sock dist                 # a Unix socket, for a reverse proxy
@@ -78,7 +81,9 @@ curl 'http://127.0.0.1:8080/__serv/download?path=/photos/&format=tar.gz' | tar x
 | `/a/file?hash`      | The file's SHA-256, as hex |
 | `/dav/`             | The folder over [WebDAV](webdav.md), read-write for users who may write, with `--webdav` |
 
-When a path matches nothing, serv tries these in order: the `--spa` file, the `-P` proxy, a root `404.html`, and then its own 404 page. serv's own login isn't forwarded to the proxy; see [Logins and the rest of serv](auth.md#logins-and-the-rest-of-serv).
+With [several folders](#serve-several-folders), `/` lists them, and each URL above works inside `/NAME/`.
+
+When a path matches nothing, serv tries these in order: the `--spa` file, the `-P` proxy, a root `404.html`, and then its own 404 page. With several folders there is no `--spa` and no `404.html`, so it is the `-P` proxy, then serv's own page. serv's own login isn't forwarded to the proxy; see [Logins and the rest of serv](auth.md#logins-and-the-rest-of-serv).
 
 With `--path-prefix /files`, every URL above lives under that prefix (`/files/a/photo.jpg`, `/files/dav/`) and anything outside it is a 404. See [Behind a reverse proxy](reverse-proxy.md).
 
@@ -88,7 +93,7 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 
 | Flag | What it does | Variable |
 | --------------------------------- | ------------ | -------- |
-| `[path]`                          | Folder or file to serve. A file is served [alone](#serve-one-file), at `/` and at its name. Default `./public` if it exists, else `.` | `SERV_PATH` |
+| `[path]...`                       | Folder or file to serve. A file is served [alone](#serve-one-file), at `/` and at its name. Give several folders, each as `PATH` or `NAME=PATH`, to [serve them together](#serve-several-folders). Default `./public` if it exists, else `.` | `SERV_PATH` |
 | `-p`, `--port <PORT>`             | Port. `0` picks a free one | `SERV_PORT` |
 | `-a`, `--address <ADDR>`          | Address to bind. Repeat it, or separate addresses with commas, to listen on several. `unix:<path>` listens on a [Unix socket](reverse-proxy.md#over-a-unix-socket) (not on Windows). Default `0.0.0.0` and `::`, every interface over IPv4 and IPv6 | `SERV_ADDRESS` |
 | `-d <BOOL>`                       | Show folder listings. Default `true` | `SERV_SHOW_DIR` |
@@ -138,9 +143,9 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `--max-upload <SIZE>`             | Upload size limit, like `500M` or `2G`. Default unlimited | `SERV_MAX_UPLOAD` |
 | `--upload-mode <OCTAL>`           | File mode for uploaded files, like `644`. Unix only. Default: the umask decides | `SERV_UPLOAD_MODE` |
 | `--upload-expiry <DURATION>`      | How long an unfinished upload is kept for [resuming](write-mode.md#resumable-uploads), like `30m`, `24h` or `7d`. Default `24h` | `SERV_UPLOAD_EXPIRY` |
-| `--trash`                         | A delete moves the entry to a hidden [trash folder](write-mode.md#trash) in the served folder instead of removing it. Unix only | `SERV_TRASH` |
+| `--trash`                         | A delete moves the entry to a hidden [trash folder](write-mode.md#trash) in the served folder (with several, the one that held it) instead of removing it. Unix only | `SERV_TRASH` |
 | `--trash-expiry <DURATION>`       | How long the [trash](write-mode.md#trash) keeps a deleted item, like `12h` or `7d`. Default `30d` | `SERV_TRASH_EXPIRY` |
-| `--follow-external-symlinks`      | Serve symlinks that point outside the root | `SERV_FOLLOW_EXTERNAL_SYMLINKS` |
+| `--follow-external-symlinks`      | Serve symlinks that point outside the root. With several folders, that includes a link from one into another | `SERV_FOLLOW_EXTERNAL_SYMLINKS` |
 | `--cache-dir <DIR>`               | Thumbnail cache. Defaults to the OS cache folder plus `/serv`. If its real location is at or inside the served folder, serv hides it and any symlinks to it from reads, listings, search, folder downloads, live reload and WebDAV, and refuses writes to it. Folders that contain the cache cannot be renamed, moved or deleted. Above 512 MiB, a background task removes the oldest thumbnails by modification time until usage reaches about 80% of the cap. | `SERV_CACHE_DIR` |
 | `--no-thumbs`                     | Turn off thumbnails | `SERV_NO_THUMBS` |
 | `--no-readme`                     | Don't show a folder's [README](file-browser.md#readme-panel) below its listing | `SERV_NO_README` |
@@ -155,8 +160,8 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `-h`, `--help`                    | Print help |  |
 
 With `--tls`, serv refuses to start if the private key (`-K`, `--key`, or
-`SERV_KEY`) resolves to a file inside the served folder or to the file being
-served in single-file mode. The check resolves symlinks. The public certificate
+`SERV_KEY`) resolves to a file inside the served folder (any of them, when there
+are several) or to the file being served in single-file mode. The check resolves symlinks. The public certificate
 may be inside the served folder.
 
 ## Environment variables
@@ -172,6 +177,7 @@ SERV_PORT=3000 SERV_WRITE=1 SERV_USERNAME=me SERV_PASSWORD=secret SERV_PATH=~/sh
 | Value flag | The value, as written after the flag | `SERV_PORT=3000` |
 | Switch | A boolean. `true` turns it on, `false` is the same as unset | `SERV_WRITE=1` |
 | `-d` and `-i` | A boolean | `SERV_SHOW_DIR=false` |
+| `[path]` | One `PATH` or `NAME=PATH` per line | `SERV_PATH=$'/srv/photos\nvids=/srv/videos'` |
 | Optional value | A boolean, or the value. `true` is the bare flag | `SERV_SPA=true`, `SERV_SPA=app.html`, `SERV_ALLOW_UPLOAD=inbox` |
 | `--auth` | One `USER:PASS`, or bare `USER`, per line | `SERV_AUTH=$'alice:pw1\nbob:pw2'` |
 | `--header` | One `Name: value` per line | `SERV_HEADER=$'X-Frame-Options: DENY\nReferrer-Policy: no-referrer'` |
@@ -203,11 +209,12 @@ name = "bob"
 password = "$argon2id$v=19$m=19456,t=2,p=1$FGtwg6GiEsfbZQbTn1c1uQ$Gu/HqWkqS4/IQAvfO1o65bqjslvMfe0y1S6yEx/c78k"
 ```
 
-The key is the flag's name without the dashes in front, so `--no-dotfiles` is `no-dotfiles`. As with variables, a short-only flag uses its field name, as the flag table shows: `show-dir`, `index`, `open` and `cache`. The folder is `path`. There is no key for `--config`, `-v`, `-h`, `--hash-password`, `--completions` or `--manpage`.
+The key is the flag's name without the dashes in front, so `--no-dotfiles` is `no-dotfiles`. As with variables, a short-only flag uses its field name, as the flag table shows: `show-dir`, `index`, `open` and `cache`. The folder or file is `path`. There is no key for `--config`, `-v`, `-h`, `--hash-password`, `--completions` or `--manpage`.
 
 | Kind | TOML value | Example |
 | ---- | ---------- | ------- |
 | Switch, `show-dir`, `index` | A boolean | `write = true` |
+| `path` | A string, or a list of strings and `{ name, path }` tables | `path = "/srv/files"`, `path = ["/srv/videos", { name = "photos", path = "/srv/pictures" }]` |
 | `port`, `cache` | An integer | `port = 3000` |
 | Optional value (`cors`, `open`, `spa`, `robots`, `allow-upload`, `allow-mkdir`, `allow-rename`, `allow-delete`, `allow-edit`, `anonymous`) | A boolean, or a string. `true` is the bare flag | `spa = "app.html"`, `allow-upload = "inbox"` |
 | `max-upload` | An integer (bytes), or a string | `max-upload = "500M"` |
@@ -217,8 +224,9 @@ The key is the flag's name without the dashes in front, so `--no-dotfiles` is `n
 | `allowed-hosts` | A list of hostnames | `allowed-hosts = ["files.example", "*.files.example"]` |
 | `header` | A list of strings | `header = ["X-Frame-Options: DENY"]` |
 
+- **Several folders.** A list in `path` [serves them together](#serve-several-folders). A table needs both keys, and it gives its folder that name. A string in the file is always a literal path, never split at `=`, so the file needs a table to name a folder. A table also makes a top level when it is the only entry. An empty list is an error.
 - **Only `--config` or `SERV_CONFIG` loads a file.** serv never looks for `serv.toml` on its own.
-- **Relative paths** in the file (`path`, `cert`, `key`, `mimetypes`, `cache-dir`, `auth-file`, `log-file`) are relative to the file's folder, not to where you start serv. `~` isn't expanded. The folder in `allow-upload = "inbox"` and its four siblings is the exception: it is relative to the served folder, as `--allow-upload=inbox` is.
+- **Relative paths** in the file (`path`, `cert`, `key`, `mimetypes`, `cache-dir`, `auth-file`, `log-file`) are relative to the file's folder, not to where you start serv. `~` isn't expanded. The folder in `allow-upload = "inbox"` and its four siblings is the exception: it is relative to the served folder, as `--allow-upload=inbox` is. With several folders, it [starts with one's name](#serve-several-folders).
 - **Mistakes stop serv.** An unknown key, a wrong type or a syntax error is an error with the file, line and column. It never prints the line itself or a password.
 - **`upload-mode` is a string.** Write `upload-mode = "644"`. A bare number is refused, because TOML reads it as decimal.
 - **`upload-expiry` is a string.** Write `upload-expiry = "12h"`. A bare number is refused.
@@ -226,8 +234,8 @@ The key is the flag's name without the dashes in front, so `--no-dotfiles` is `n
 - **Users without a password.** With `auth-header`, a `[[user]]` may leave `password` out. See [Sign in through a reverse proxy](auth.md#sign-in-through-a-reverse-proxy).
 - **Put top-level keys before the first `[[user]]` or `[[access]]`.** TOML reads a key after either header as part of that table, so serv refuses it.
 - **Passwords can be hashes.** A `password` or `auth` value can be an Argon2id, `sha256:` or `sha512:` [hash](auth.md#hashed-passwords), as `bob` is above.
-- **Keep passwords out of the served folder.** Hashed or not, treat a file with passwords as a secret: keep it out of version control and out of the served folder. serv refuses to start when a file with `[[user]]`, `auth` or `password` is inside the folder it serves, even if a flag overrides those keys, and even if no user in it has a password. Move the file out, give the passwords with `SERV_AUTH`, or move them to an `auth-file` outside the folder. A file with none of those can sit in the folder, but it is served like any other file, so `/serv.toml` is downloadable.
-- **Access rules** go in `[[access]]` tables: a `path` and an `allow` table of grants, such as `allow = { anyone = "read", alice = "all" }`. `path` is relative to the served folder, like the `DIR` in `--allow-upload=DIR`. They only work in a config file, and the flags `--allow-*=DIR` and `--anonymous=DIR` can't be combined with them. See [Rules in the config file](auth.md#rules-in-the-config-file).
+- **Keep passwords out of the served folder.** Hashed or not, treat a file with passwords as a secret: keep it out of version control and out of the served folder. serv refuses to start when a file with `[[user]]`, `auth` or `password` is inside a folder it serves, even if a flag overrides those keys, and even if no user in it has a password. Move the file out, give the passwords with `SERV_AUTH`, or move them to an `auth-file` outside the folder. A file with none of those can sit in the folder, but it is served like any other file, so `/serv.toml` is downloadable.
+- **Access rules** go in `[[access]]` tables: a `path` and an `allow` table of grants, such as `allow = { anyone = "read", alice = "all" }`. `path` is relative to the served folder, like the `DIR` in `--allow-upload=DIR`, and with several folders it starts with one's name. They only work in a config file, and the flags `--allow-*=DIR` and `--anonymous=DIR` can't be combined with them. See [Rules in the config file](auth.md#rules-in-the-config-file).
 
 ## Precedence
 
@@ -236,6 +244,81 @@ A flag beats its variable, a variable beats the config file, and the file beats 
 - **Switches.** A switch turned on by its variable or the file can't be turned off from the command line, because `--write=false` is rejected. Unset the variable instead. A switch the file turns on can be turned off with its variable (`SERV_WRITE=false`).
 - **Optional values.** Optional-value flags (which include the five `--allow-*` switches and `--anonymous`), `-d` and `-i` can be turned off with `=false`, so `--allow-upload=false` turns off a variable's `SERV_ALLOW_UPLOAD=inbox`.
 - **Lists.** `--auth` and `--header` on the command line replace the whole variable, and `SERV_HEADER` replaces the config file's `header` list.
+- **Paths** are replaced as a whole too: any path on the command line replaces `SERV_PATH`, which replaces the file's `path`, names included.
+
+## Serve several folders
+
+Give serv more than one folder to serve them all from one process, under one address and one set of logins.
+
+```sh
+serv ~/Pictures ~/Videos /srv/docs
+```
+
+`/` becomes the top level, a read-only list of the folders, which are at `/Pictures/`, `/Videos/` and `/docs/`. Inside each one, things work as they do when serv serves that folder alone, with the differences below. The banner lists each name and its folder under `Roots:`, in the order given, in place of `Root:`.
+
+The same folders from the environment or a config file:
+
+```sh
+SERV_PATH=$'/srv/videos\nphotos=/srv/pictures' serv
+```
+
+```toml
+path = ["/srv/videos", { name = "photos", path = "/srv/pictures" }]
+```
+
+### Names
+
+A folder is called by the last part of the path you typed, so a symlink is served under the link's name (and `.` under the real folder's name). Write `NAME=PATH` to give it another one:
+
+```sh
+serv photos=$HOME/Pictures backup=/mnt/backup/pictures
+```
+
+A single path with a name also gets a top level: `serv photos=$HOME/Pictures` serves it at `/photos/`. A single path without a name is served at `/`.
+
+- **The `=`.** An argument that is an existing path stays a path, so a folder called `a=b` is served as before. If it could also be read as `NAME=PATH` with an existing path, serv refuses to start: write `./a=b` for the folder, or `a=./b` to name the folder `b`. Otherwise the text before the first `=` is the name, when it can be one. `./` in front always makes it a path.
+- **`~` after the `=`.** serv doesn't expand it, and not every shell does, so write `$HOME`.
+- **What a name can be.** One URL segment: 1 to 255 bytes of UTF-8, not `.` or `..`, with no `/`, `\` or control character (nor `:` on Windows).
+- **Names serv needs.** serv refuses `__serv`, `dav` with `--webdav`, `robots.txt` with `--robots`, and a name that would be hidden: a dotfile with `--no-dotfiles`, a `--hide` match, `.serv-trash` or `.serv-upload-*.part`.
+- **No two alike.** Two folders with the same name, or names that differ only in case or Unicode normalization, stop serv. It never adds a number for you: name one of them.
+- **Exact match.** A URL must spell the name as it is: `/videos/` is a 404 for a folder called `Videos`.
+
+### Which folders
+
+- **Folders only.** A file among several paths, or a named file, stops serv. [Serve it alone](#serve-one-file).
+- **No overlap.** serv refuses the same folder twice and a folder inside another one, after following symlinks. Otherwise one file would have two URLs with two sets of rules. On Unix, a bind mount of a served folder is caught too, but not a bind mount of a folder from deeper inside one.
+- **Fixed at startup.** Restart serv to add or remove a folder.
+
+### The top level
+
+- **Read-only.** Nothing can be uploaded or made there, no folder can be renamed, moved or deleted, and nothing can be moved or copied into it, whatever the flags. These get a 403. A folder can still be copied from.
+- **Permissions.** Listing `/` needs `read` at `/`, and shows only the folders the caller can read. With `-d false` it is a 404. See [rules](auth.md#several-folders).
+- **Search, sizes and downloads** from the top cover every folder the caller can read. Downloading `/` gives one archive named `serv`, such as `serv.zip`, with a folder for each.
+- **No files of its own.** There is no README, `index.html` or `404.html` at the top. Those inside a folder work there.
+- **Links in pages.** A root-absolute link in a served page, such as `<img src="/logo.png">`, points at the top level, not at the page's folder.
+
+[Moves between folders](write-mode.md#several-folders) work when both are on one filesystem and mount.
+
+### Symlinks between folders
+
+Each folder is confined on its own. A link from one served folder into another points outside its folder, so by default it is refused and left out of listings, search, downloads and WebDAV. With `--follow-external-symlinks` it is served, and the rules of the folder it lands in apply. Writes never follow it, with or without the flag.
+
+### Flags
+
+| Flag | With several folders |
+| ---- | -------------------- |
+| `--write`, `--allow-upload`, `--allow-mkdir`, `--allow-rename`, `--allow-delete`, `--allow-edit` | Work inside every folder, never at the top level. `=DIR` starts with a folder's name, as in `--allow-upload=photos` or `--allow-upload=photos/inbox` |
+| `--anonymous=DIR`, `[[access]]` | The folder starts with a name. `/` is the rule for the top level and the default for every folder. A first part that is no folder's name stops serv |
+| `--trash` | Each folder has its own `.serv-trash`, made at startup. serv won't start if it can't make one |
+| `--webdav` | `/dav/` lists the folders, and `/dav/NAME/` is one of them. See [WebDAV](webdav.md#several-folders) |
+| `--spa` | serv refuses to start: a fallback file belongs to one folder |
+| `-P` | Gets every miss, including a path under a name that is no folder |
+| `-d`, `-i`, `-g`, `-b`, `-e` | Work on paths inside each folder. `-d false` covers the top level too |
+| `--no-dotfiles`, `--hide` | Apply in every folder. serv refuses to start if they would hide a folder's name |
+| `--live-reload` | Watches every folder |
+| `--cache-dir` | One cache for all. When it is inside a served folder, it is hidden in that folder |
+| `--log-file`, `--auth-file`, `-K`, a config file with passwords | Refused inside any served folder |
+| `--auth`, `-S`, `--title`, `--path-prefix`, `--random-route`, `-o` | Work as usual |
 
 ## Serve one file
 
@@ -306,7 +389,7 @@ The banner URLs, the QR code and `-o` carry the route. Every other path is a 404
 
 ## Live reload
 
-`--live-reload` watches the served folder, or the served file, and tells open pages about changes over Server-Sent Events. serv adds a small script to every HTML page it serves.
+`--live-reload` watches the served folders, or the served file, and tells open pages about changes over Server-Sent Events. serv adds a small script to every HTML page it serves.
 
 - **CSS in place.** When only `.css` files change, stylesheets reload in place. Any other change reloads the page.
 - **Batched.** Changes are batched for 100 ms, so a build that writes many files causes one reload.

@@ -107,6 +107,34 @@ docker run --rm -p 8080:8080 --user "$(id -u):$(id -g)" -v "$PWD/files:/data" \
 - **Read-only serving** only needs read access. Folders and files must be readable by the container's user, which is the "other" bits (`chmod o+rX`) unless you use `--user`.
 - **SELinux hosts** (Fedora, RHEL) need `:z` or `:Z` on a bind mount (`-v "$PWD:/data:ro,z"`), or the container sees permission errors.
 
+## Several folders
+
+To [serve several folders](configuration.md#serve-several-folders), mount each one and name them after the image. The arguments replace the image's `SERV_PATH`:
+
+```sh
+docker run --rm -p 8080:8080 -v "$PWD/photos:/photos:ro" -v "$PWD/videos:/videos:ro" \
+  ghcr.io/codemonkey800/serv /photos /videos
+```
+
+They are at `/photos/` and `/videos/`. In Compose, set `SERV_PATH` to one path per line, with a `|` block:
+
+```yaml
+services:
+  serv:
+    image: ghcr.io/codemonkey800/serv:latest
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./photos:/photos:ro
+      - ./videos:/videos:ro
+    environment:
+      SERV_PATH: |
+        /photos
+        vids=/videos
+```
+
+Each volume is its own mount, so a [move from one to another](write-mode.md#several-folders) gets a 400, even when both are on one disk on the host. To allow moves, mount their common parent once (`-v /srv:/srv`) and serve folders inside it (`/srv/photos /srv/videos`).
+
 ## Compose
 
 A complete `compose.yaml`: read-only serving of `./files` on the host's port 8080, with a read-only root filesystem.
