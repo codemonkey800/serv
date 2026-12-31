@@ -18,6 +18,7 @@ use crate::layers::headers::{self, ResponseHeaders};
 use crate::layers::log::LogFormat;
 use crate::names::{Excluded, NameFilter, Pattern};
 use crate::prefix::PathPrefix;
+use crate::roots::{Reserved, Roots, Spec, read_arg};
 use crate::safe_path::{Root, rule_folder};
 use crate::server::ConnLimits;
 use crate::sort::Sort;
@@ -49,10 +50,25 @@ fn boolish(value: &str) -> Option<bool> {
 pub const AUTO_PORT_START: u16 = 8080;
 pub const AUTO_PORT_END: u16 = 8100;
 
+/// How the roots get their names. See [`Config::roots`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RootNames {
+    /// The command line or `SERV_PATH`: each PATH may be `NAME=PATH`.
+    InPath,
+    /// The config file or code: paths are literal, and slot `i` names PATH `i` (`root` first). A
+    /// missing or `None` slot means the path's own last component.
+    Given(Vec<Option<String>>),
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// Folder, or the one regular file, to serve, as given (not canonicalized).
+    /// Folder, or the one regular file, to serve, as given (not canonicalized). With several
+    /// PATHs, the first.
     pub root: PathBuf,
+    /// The PATHs after the first, as given.
+    pub more_roots: Vec<PathBuf>,
+    /// Where the roots' names come from.
+    pub root_names: RootNames,
     /// `None` walks 8080..=8100 for a free port. `Some(0)` is ephemeral.
     pub port: Option<u16>,
     pub address: Vec<BindAddr>,
@@ -223,6 +239,12 @@ fn check_user(name_source: &str, password_source: &str, user: &User) -> Result<(
 
 impl Config {
     pub fn from_args(cli: Cli) -> Config {
+        // A path from the config file is literal: it is never split at `=`.
+        let root_names = if cli.file_keys.contains(&"path") {
+            RootNames::Given(Vec::new())
+        } else {
+            RootNames::InPath
+        };
         let root = cli.path.unwrap_or_else(|| default_root_in(Path::new(".")));
         let cors = optional_value(cli.cors, "").map(|s| {
             s.split(',')
@@ -280,6 +302,8 @@ impl Config {
         }
         Config {
             root,
+            more_roots: Vec::new(),
+            root_names,
             port: cli.port,
             address,
             address_is_default,
@@ -357,6 +381,8 @@ impl Config {
     pub fn for_root(path: impl AsRef<Path>) -> Config {
         Config {
             root: path.as_ref().to_path_buf(),
+            more_roots: Vec::new(),
+            root_names: RootNames::Given(Vec::new()),
             port: Some(0),
             address: vec![Ipv4Addr::LOCALHOST.into()],
             address_is_default: false,
@@ -430,6 +456,42 @@ impl Config {
         }
     }
 
+    /// [`Config::for_root`] serving several folders, each with its name, or `None` to call it by
+    /// its last component. Panics when `roots` is empty.
+    pub fn for_roots(roots: &[(Option<&str>, &Path)]) -> Config {
+        let mut config = Config::for_root(roots[0].1);
+        config.more_roots = roots[1..].iter().map(|(_, p)| p.to_path_buf()).collect();
+        let names = roots.iter().map(|(name, _)| name.map(String::from));
+        config.root_names = RootNames::Given(names.collect());
+        config
+    }
+
+    /// What serv serves: `root` and `more_roots` with their names, checked on disk.
+    ///
+    /// One PATH without a name is served at `/`; more, or a name, make a top level.
+    pub fn roots(&self) -> Result<Roots> {
+        let paths = std::iter::once(&self.root).chain(&self.more_roots);
+        let specs = match &self.root_names {
+            RootNames::InPath => paths
+                .map(|path| read_arg(path))
+                .collect::<Result<Vec<_>, _>>()?,
+            RootNames::Given(names) => paths
+                .enumerate()
+                .map(|(i, path)| Spec {
+                    name: names.get(i).cloned().flatten(),
+                    path: path.clone(),
+                })
+                .collect(),
+        };
+        // A bad --hide pattern is reported by `validate`, after the PATH itself.
+        let names = self.names().unwrap_or_default();
+        let reserved = Reserved {
+            webdav: self.webdav,
+            robots: self.robots.is_some(),
+        };
+        Ok(Roots::build(&specs, &names, reserved)?)
+    }
+
     /// Refuses `--random-route` with `--silent`: the banner is the only place the route is shown.
     /// [`run`](crate::run) calls this before it adds the random segment; `serve` and `serve_all`
     /// ignore `random_route`, so they don't need it.
@@ -447,14 +509,15 @@ impl Config {
 
     /// Checks flag combinations that can't work or aren't safe.
     pub fn validate(&self) -> Result<()> {
-        if self.root.is_dir() {
-            // A folder: every flag below applies.
-        } else if self.root.is_file() {
+        let roots = self.roots()?;
+        if roots.file().is_some() {
             self.check_flags_for_single_file()?;
-        } else if !self.root.exists() {
-            bail!("{} does not exist", self.root.display());
-        } else {
-            bail!("{} is not a folder or a regular file", self.root.display());
+        } else if roots.has_top() && self.spa.is_some() {
+            let flag = self.named("spa", "--spa");
+            bail!(
+                "{flag} can't be used with several or named PATHs: a fallback file belongs to \
+                 one served folder. Drop {flag}, or serve one folder without a name"
+            );
         }
         for entry in self.allowed_hosts.iter().flatten() {
             let name = entry.strip_prefix("*.").unwrap_or(entry);
@@ -466,8 +529,8 @@ impl Config {
                 );
             }
         }
-        self.check_config_file_is_not_served()?;
-        self.check_auth_file_is_not_served()?;
+        self.check_config_file_is_not_served(&roots)?;
+        self.check_auth_file_is_not_served(&roots)?;
         let username = self.named("username", "--username");
         let password = self.named("password", "--password");
         match (&self.username, &self.password) {
@@ -494,7 +557,7 @@ impl Config {
                 self.config_file_name()
             );
         }
-        if self.root.is_file() && !self.file_access.is_empty() && access.any_write() {
+        if roots.file().is_some() && !self.file_access.is_empty() && access.any_write() {
             bail!(
                 "an [[access]] rule in {} grants a write operation, but PATH is a file ({}): \
                  there is no folder to write to. Serve the folder, or grant only read",
@@ -511,7 +574,7 @@ impl Config {
                     );
                 }
             }
-            self.check_tls_key_is_not_served()?;
+            self.check_tls_key_is_not_served(&roots)?;
             if let Some(socket) = self.address.iter().find(|a| matches!(a, BindAddr::Unix(_))) {
                 bail!(
                     "--tls can't be used with {socket}; drop --tls and let the proxy terminate \
@@ -572,7 +635,7 @@ impl Config {
         self.check_title()?;
         self.headers()?;
         self.log_format()?;
-        self.check_log_file()?;
+        self.check_log_file(&roots)?;
         let open_addrs: Vec<String> = self
             .address
             .iter()
@@ -769,14 +832,14 @@ impl Config {
     /// Refuses a config file that holds passwords and sits inside the served folder, because
     /// `/serv.toml` would hand every password to any client. See `served_path` for how the path
     /// is compared.
-    fn check_config_file_is_not_served(&self) -> Result<()> {
+    fn check_config_file_is_not_served(&self, roots: &Roots) -> Result<()> {
         let Some(file) = self.config_file.as_deref() else {
             return Ok(());
         };
         if !self.config_file_has_passwords {
             return Ok(());
         }
-        let Some((root_abs, served_as)) = self.served_path(file) else {
+        let Some((root_abs, served_as)) = self.served_path(roots, file) else {
             return Ok(());
         };
         bail!(
@@ -792,11 +855,11 @@ impl Config {
     /// Refuses an auth file inside the served folder, because `/users.txt` would hand every
     /// password to any client. Same path rules as the config file check, whether or not the
     /// passwords are hashed.
-    fn check_auth_file_is_not_served(&self) -> Result<()> {
+    fn check_auth_file_is_not_served(&self, roots: &Roots) -> Result<()> {
         let Some(auth_file) = &self.auth_file else {
             return Ok(());
         };
-        let Some((root_abs, served_as)) = self.served_path(&auth_file.path) else {
+        let Some((root_abs, served_as)) = self.served_path(roots, &auth_file.path) else {
             return Ok(());
         };
         bail!(
@@ -808,10 +871,10 @@ impl Config {
     }
 
     /// Refuses a TLS private key that would be served, including in single-file mode.
-    fn check_tls_key_is_not_served(&self) -> Result<()> {
+    fn check_tls_key_is_not_served(&self, roots: &Roots) -> Result<()> {
         let flag = self.named("key", "-K/--key (or SERV_KEY)");
-        let location = match self.served_path(&self.key) {
-            Some((root, key)) if root != key => {
+        let location = match self.served_path(roots, &self.key) {
+            Some((root, key)) if *root != key => {
                 format!(
                     "{} is inside the served folder {}",
                     key.display(),
@@ -820,7 +883,7 @@ impl Config {
             }
             Some((_, key)) => format!("{} is the served file", key.display()),
             #[cfg(any(unix, windows))]
-            None if self.root.is_file() => {
+            None if roots.file().is_some() => {
                 let same_file = same_file_identity(&self.root, &self.key).with_context(|| {
                     format!(
                         "could not compare {flag} {} with the served file {}",
@@ -851,15 +914,14 @@ impl Config {
         ))
     }
 
-    /// Where `file` would be served from the root: the canonical root and the canonical path of
-    /// the file, or `None` when it is outside the root. Paths are compared canonical, so
+    /// Where `file` would be served: the canonical root that holds it and the canonical path of
+    /// the file, or `None` when it is outside every root. Paths are compared canonical, so
     /// symlinks and `..` can't hide the file.
     ///
     /// With `--follow-external-symlinks` a symlink inside the folder that points at the file is
     /// served too, so the file's own name is checked as well: only its folder is resolved, since
     /// resolving the file itself would follow the link out of the folder.
-    fn served_path(&self, file: &Path) -> Option<(PathBuf, PathBuf)> {
-        let root_abs = self.root.canonicalize().ok()?;
+    fn served_path<'a>(&self, roots: &'a Roots, file: &Path) -> Option<(&'a Path, PathBuf)> {
         let real = file.canonicalize().ok();
         let link = self
             .follow_external_symlinks
@@ -869,11 +931,10 @@ impl Config {
                 Some(dir.join(file.file_name()?))
             })
             .flatten();
-        let served_as = [real, link]
+        [real, link]
             .into_iter()
             .flatten()
-            .find(|p| p.starts_with(&root_abs))?;
-        Some((root_abs, served_as))
+            .find_map(|path| Some((roots.base_of(&path)?, path)))
     }
 
     /// The config file's name, for errors.
@@ -1293,25 +1354,21 @@ impl Config {
     /// client's address and username, and with `--live-reload` each line would trigger a reload
     /// that writes another line. Paths are compared canonical. Nothing is created, so this is
     /// safe to run twice. A log format of `off` never opens the file, so it is not checked.
-    fn check_log_file(&self) -> Result<()> {
+    fn check_log_file(&self, roots: &Roots) -> Result<()> {
         let Some(file) = self.log_file.as_deref() else {
             return Ok(());
         };
         if matches!(self.log_format()?, LogFormat::Off) {
             return Ok(());
         }
-        let Ok(root_abs) = self.root.canonicalize() else {
-            return Ok(());
-        };
         let Some(real) = resolve_for_log(file) else {
             return Ok(());
         };
-        let served = if self.root.is_file() {
-            real == root_abs
-        } else {
-            real.starts_with(&root_abs)
+        let Some(root_abs) = roots.base_of(&real) else {
+            return Ok(());
         };
-        if served {
+        // The single served file holds nothing but itself.
+        if roots.file().is_none() || real == root_abs {
             let flag = self.named("log_file", "--log-file (or SERV_LOG_FILE)");
             bail!(
                 "{flag} is {}, inside the served folder {}, so anyone who can read the folder \
