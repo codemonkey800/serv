@@ -5,6 +5,7 @@ import { listings } from '../api/cache';
 import { resetInfo } from '../api/info';
 import type { Entry, EntryKind, Info, Listing, Op, SizeResponse } from '../api/types';
 import { syncRoute } from '../app/router';
+import { resetSaveSupport } from '../save/photos';
 import { resetBatchActions } from './batch';
 import { resetEntryActions } from './entry';
 import { closeMenu } from './menu';
@@ -103,6 +104,18 @@ export function stubServer(r: Routes) {
   });
   vi.stubGlobal('fetch', fn);
   return fn;
+}
+
+/** Makes this a phone whose browser can share files, which Save to Photos asks for. */
+export function stubSaveSupport() {
+  vi.stubGlobal('isSecureContext', true);
+  vi.stubGlobal('matchMedia', (q: string) => ({
+    matches: q === '(pointer: coarse)',
+    addEventListener() {},
+    removeEventListener() {},
+  }));
+  vi.stubGlobal('navigator', { ...navigator, share: vi.fn(async () => {}), canShare: () => true });
+  resetSaveSupport();
 }
 
 /** Gives every element a layout size, since jsdom has none. The views read clientWidth/Height. */

@@ -7,12 +7,26 @@ import type { Entry, Info, Op } from '../api/types';
 import { setPrefixForTest } from '../app/prefix';
 import { dir } from '../app/router';
 import { dismissToast, toastItems } from '../lib/toast';
+import { openSave } from '../save';
 import { dropEditRequest } from '../viewers/edit/mode';
 import { entryActions, entryContext, folderActions, resetEntryActions, type FolderContext } from './entry';
 import { registerBrowserActions } from './entry-actions';
 import { closeEntryDialog } from './EntryDialogs';
 import { picked } from './selection';
-import { entry, fakeLayout, go, INFO, listing, resetAll, settle, stubServer, type Routes } from './testutil';
+import {
+  entry,
+  fakeLayout,
+  go,
+  INFO,
+  listing,
+  resetAll,
+  settle,
+  stubSaveSupport,
+  stubServer,
+  type Routes,
+} from './testutil';
+
+vi.mock('../save', async (orig) => ({ ...(await orig<typeof import('../save')>()), openSave: vi.fn() }));
 
 const D = '/d/';
 const ALL: Op[] = ['read', 'upload', 'mkdir', 'rename', 'delete', 'edit'];
@@ -35,6 +49,7 @@ beforeEach(() => {
   closeEntryDialog();
   setPrefixForTest('');
   dropEditRequest();
+  vi.mocked(openSave).mockReset();
   for (const t of toastItems()) dismissToast(t.id);
   restoreLayout = fakeLayout();
   go(D);
@@ -115,6 +130,59 @@ describe('which actions an entry has', () => {
       ['download-as', ['zip', 'tar', 'tar.gz']],
       ['copy-command', ['curl-zip', 'curl-tar', 'curl-tar.gz', 'wget']],
     ]);
+  });
+});
+
+describe('Save to Photos on an entry', () => {
+  const photo = entry(D, 'a b.jpg', 'image', { size: 7, mtime: 2 });
+  const ids = async (e: Entry, can?: Op[]) => (await actionsOf(e, can)).actions.map((a) => a.id);
+
+  it('is not there where the browser cannot share files', async () => {
+    expect(await ids(photo)).toEqual(READ_FILE);
+  });
+
+  it('follows Download on a photo or a video', async () => {
+    stubSaveSupport();
+    const after = READ_FILE.indexOf('download') + 1;
+    const expected = [...READ_FILE.slice(0, after), 'save-photos', ...READ_FILE.slice(after)];
+    expect(await ids(photo)).toEqual(expected);
+    expect(await ids(entry(D, 'CLIP.MOV', 'video'))).toEqual(expected);
+    const action = (await actionsOf(photo)).actions[after];
+    expect(action).toMatchObject({ label: 'Save to Photos', icon: 'savephoto', group: 'get' });
+  });
+
+  it.each([
+    ['a text file', file, ['read']],
+    ['a folder, whatever its name', entry(D, 'trip.jpg', 'directory'), ['read']],
+    ['a video iOS cannot take', entry(D, 'a.mkv', 'video'), ['read']],
+    ['a photo without read', photo, ['upload', 'edit']],
+  ] as [string, Entry, Op[]][])('is not there on %s', async (_name, e, can) => {
+    stubSaveSupport();
+    expect(await ids(e, can)).not.toContain('save-photos');
+  });
+
+  it('opens the dialog on the raw file, with Download to fall back on', async () => {
+    stubSaveSupport();
+    await run(photo, 'save-photos');
+    expect(openSave).toHaveBeenCalledExactlyOnceWith({
+      items: [{ name: 'a b.jpg', url: '/d/a%20b.jpg', size: 7, mtime: 2 }],
+      download: expect.any(Function),
+    });
+    expect(clicked).toEqual([]);
+    vi.mocked(openSave).mock.calls[0][0].download();
+    expect(clicked).toEqual(['/d/a%20b.jpg?download']);
+  });
+
+  it('keeps the path prefix in both URLs', async () => {
+    stubSaveSupport();
+    // The info is loaded first: the stubbed server answers only at the root.
+    const { ctx, actions } = await actionsOf(photo);
+    setPrefixForTest('/files');
+    actions.find((a) => a.id === 'save-photos')!.run(ctx);
+    const request = vi.mocked(openSave).mock.calls[0][0];
+    expect(request.items[0].url).toBe('/files/d/a%20b.jpg');
+    request.download();
+    expect(clicked).toEqual(['/files/d/a%20b.jpg?download']);
   });
 });
 

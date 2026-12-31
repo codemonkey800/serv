@@ -5,6 +5,8 @@ import type { ArchiveFormat, Entry } from '../api/types';
 import { browseUrl, navigate, rawUrl, viewUrl } from '../app/router';
 import { isMac } from '../lib/keys';
 import { toast } from '../lib/toast';
+import { openSave } from '../save';
+import { canSave } from '../save/photos';
 import { ARCHIVE_CHOICES, COMMAND_CHOICES, copyDownloadCommand, copyText, downloadHref } from '../share';
 import { downloadCommand, fileCommand, type CommandKind } from '../share/command';
 import { dropEditRequest, requestEdit } from '../viewers/edit/mode';
@@ -123,6 +125,20 @@ function entryActions(ctx: EntryContext): EntryAction[] {
           group: 'get',
           run: (c) => download(downloadHref(c.entry.path, true)),
         },
+  );
+  if (!isDir && canSave(ctx.entry.name))
+    out.push({
+      id: 'save-photos',
+      label: 'Save to Photos',
+      icon: 'savephoto',
+      group: 'get',
+      run: (c) =>
+        openSave({
+          items: [{ name: c.entry.name, url: rawUrl(c.entry.path), size: c.entry.size, mtime: c.entry.mtime }],
+          download: () => download(downloadHref(c.entry.path, true)),
+        }),
+    });
+  out.push(
     {
       id: 'copy-command',
       label: 'Copy download command',

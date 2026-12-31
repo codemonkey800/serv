@@ -20,7 +20,7 @@ export interface BatchChoice {
 }
 
 export interface BatchAction {
-  /** `download`, `copy-command`, `move` or `delete`. */
+  /** `download`, `save-photos`, `copy-command`, `move` or `delete`. */
   id: string;
   label: string;
   icon: IconName;

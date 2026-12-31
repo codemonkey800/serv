@@ -4,11 +4,26 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Browser } from '.';
 import type { Entry, Op, SizeResponse } from '../api/types';
 import { toastItems, dismissToast } from '../lib/toast';
+import { openSave } from '../save';
 import { registerBatchActions, type BatchContext } from './batch';
 import { setShowHidden, setView } from './order';
 import { SelectionBar } from './SelectionBar';
 import { sizes } from './sizes';
-import { entry, fakeLayout, go, INFO, listing, press, resetAll, settle, stubServer, type Routes } from './testutil';
+import {
+  entry,
+  fakeLayout,
+  go,
+  INFO,
+  listing,
+  press,
+  resetAll,
+  settle,
+  stubSaveSupport,
+  stubServer,
+  type Routes,
+} from './testutil';
+
+vi.mock('../save', async (orig) => ({ ...(await orig<typeof import('../save')>()), openSave: vi.fn() }));
 
 const D = '/d/';
 const SIZE: SizeResponse = { bytes: 100, files: 1, partial: false };
@@ -23,6 +38,7 @@ beforeEach(() => {
   resetAll();
   restoreLayout = fakeLayout();
   for (const t of toastItems()) dismissToast(t.id);
+  vi.mocked(openSave).mockReset();
 });
 afterEach(() => {
   restoreLayout();
@@ -202,6 +218,37 @@ describe('the selection bar', () => {
     press('Escape');
     expect(bar()).toBeNull();
     expect(container.querySelector('.hdr')!.contains(chips())).toBe(true);
+  });
+});
+
+describe('saving the selection to Photos', () => {
+  const photos = () => [entry(D, 'a.jpg', 'image', { size: 30 }), entry(D, 'b.png', 'image', { size: 10 })];
+
+  it('has a button after Download that saves the selected photos', async () => {
+    stubSaveSupport();
+    await mount({ entries: photos() });
+    selectAll();
+    expect(inBar().getAllByRole('button').map((b) => b.getAttribute('aria-label'))).toEqual([
+      'Download',
+      'Save to Photos',
+      'Copy command',
+      'Clear selection',
+    ]);
+    const button = inBar().getByRole('button', { name: 'Save to Photos' });
+    expect(button).not.toHaveAttribute('aria-haspopup');
+    tap(button);
+    expect(openSave).toHaveBeenCalledOnce();
+    const request = vi.mocked(openSave).mock.calls[0][0];
+    expect(request.items.map((i) => i.name)).toEqual(['a.jpg', 'b.png']);
+    expect(request.skipped).toBe(0);
+  });
+
+  it('has none when nothing selected can go to Photos', async () => {
+    stubSaveSupport();
+    await mount();
+    selectAll();
+    expect(inBar().getByRole('button', { name: 'Download' })).toBeInTheDocument();
+    expect(inBar().queryByRole('button', { name: 'Save to Photos' })).toBeNull();
   });
 });
 
