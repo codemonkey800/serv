@@ -1,13 +1,14 @@
 //! SHA-256 of a file, read in fixed-size chunks on a blocking thread.
 //!
 //! Digests are cached in memory by canonical path, size and mtime, so a changed file never
-//! gets an old digest. At most [`MAX_HASHES`] files are read at once, and a request whose
-//! client goes away stops reading between chunks.
+//! gets an old digest. At most [`MAX_HASHES`] files are read at once. A request waiting its
+//! turn holds no handle on its file, and one whose client goes away stops reading between
+//! chunks.
 
 use std::fmt::Write as _;
 use std::io::{self, Read};
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -61,6 +62,9 @@ pub enum HashError {
 pub struct Hashes {
     cache: Mutex<LruCache<Key, String>>,
     permits: Arc<Semaphore>,
+    /// How many misses have started to wait for a permit.
+    #[cfg(test)]
+    queued: std::sync::atomic::AtomicUsize,
 }
 
 impl std::fmt::Debug for Hashes {
@@ -95,29 +99,28 @@ impl Hashes {
                 NonZeroUsize::new(CACHE_ENTRIES).unwrap_or(NonZeroUsize::MIN),
             )),
             permits: Arc::new(Semaphore::new(MAX_HASHES)),
+            #[cfg(test)]
+            queued: Default::default(),
         }
     }
 
     /// The lowercase hex SHA-256 of `file`. Cached digests are returned without reading.
     /// Dropping the returned future stops the read.
     pub async fn sha256(&self, file: &Resolved) -> Result<String, HashError> {
-        let opened = crate::opened::file_async(file.fs_path.clone())
-            .await
-            .map_err(|_| HashError::NotFound)?;
-        // The size and time of the open file, which is the one that gets read.
-        let stamp = Stamp::of(&opened.meta);
-        let want = Key {
-            path: file.fs_path.clone(),
-            len: stamp.len,
-            mtime: stamp.mtime,
-        };
-        if let Some(hit) = lock(&self.cache).get(&want) {
+        // Only to look in the cache: the handle is dropped before the wait for a permit, so
+        // the files open here are never more than the permits.
+        let queued = open(&file.fs_path).await?.1;
+        if let Some(hit) = lock(&self.cache).get(&queued) {
             return Ok(hit.clone());
         }
+        #[cfg(test)]
+        self.queued.fetch_add(1, Ordering::Relaxed);
         let permit = Arc::clone(&self.permits)
             .acquire_owned()
             .await
             .map_err(|_| io::Error::other("hash limiter closed"))?;
+        // Opened again, now that it can be read: the key comes from the handle the bytes do.
+        let (handle, want) = open(&file.fs_path).await?;
         // A request for the same file may have finished while this one waited.
         if let Some(hit) = lock(&self.cache).get(&want) {
             return Ok(hit.clone());
@@ -127,7 +130,7 @@ impl Hashes {
         let done = tokio::task::spawn_blocking(move || {
             // Held until the thread is done reading, so the cap counts real readers.
             let _permit = permit;
-            digest(opened.file, &cancel)
+            digest(handle, &cancel)
         })
         .await
         .map_err(|e| io::Error::other(e.to_string()))??;
@@ -144,6 +147,21 @@ impl Hashes {
         }
         Ok(done.hex)
     }
+}
+
+/// Opens the file at the canonical path `path` and says which version of it that is.
+async fn open(path: &Path) -> Result<(std::fs::File, Key), HashError> {
+    let opened = crate::opened::file_async(path.to_path_buf())
+        .await
+        .map_err(|_| HashError::NotFound)?;
+    // The size and time of the open file, which is the one that gets read.
+    let stamp = Stamp::of(&opened.meta);
+    let key = Key {
+        path: path.to_path_buf(),
+        len: stamp.len,
+        mtime: stamp.mtime,
+    };
+    Ok((opened.file, key))
 }
 
 /// A finished read: the digest and the file's stamp before and after it.
@@ -375,6 +393,51 @@ mod tests {
         std::fs::remove_file(f.dir.path().join("a")).unwrap();
         let err = Hashes::new().sha256(&resolved).await.unwrap_err();
         assert!(matches!(err, HashError::NotFound), "{err:?}");
+    }
+
+    /// Runs `request` until it has joined the wait for a permit, which the test holds.
+    async fn until_queued<F: Future>(hashes: &Hashes, request: &mut std::pin::Pin<Box<F>>) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while hashes.queued.load(Ordering::Relaxed) == 0 {
+                assert!(futures_util::poll!(request.as_mut()).is_pending());
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the request never queued");
+    }
+
+    #[tokio::test]
+    async fn a_queued_request_holds_no_handle_and_hashes_the_file_as_it_is_then() {
+        let f = fixture();
+        let hashes = Hashes::new();
+        f.write("a", b"old bytes");
+        let resolved = f.resolve("/a");
+        let held = hashes
+            .permits
+            .acquire_many(MAX_HASHES as u32)
+            .await
+            .unwrap();
+        let mut request = Box::pin(hashes.sha256(&resolved));
+        until_queued(&hashes, &mut request).await;
+        #[cfg(target_os = "linux")]
+        assert_eq!(crate::opened::hook::open_handles(&resolved.fs_path), 0);
+
+        f.write("a", b"longer new bytes");
+        let opened = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&opened);
+        crate::opened::hook::before_open(&resolved.fs_path, move || {
+            flag.store(true, Ordering::SeqCst);
+        });
+        assert!(!opened.load(Ordering::SeqCst));
+        drop(held);
+        assert_eq!(request.await.unwrap(), hex_of(b"longer new bytes"));
+        assert!(opened.load(Ordering::SeqCst), "not opened again");
+
+        // Stored for the file that was read, and nothing for the one that was queued.
+        let cache = lock(&hashes.cache);
+        let lengths: Vec<u64> = cache.iter().map(|(key, _)| key.len).collect();
+        assert_eq!(lengths, [b"longer new bytes".len() as u64]);
     }
 
     #[cfg(unix)]

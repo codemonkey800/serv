@@ -38,7 +38,8 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
     };
 
     let ffmpeg = s.ffmpeg.as_deref();
-    // The key and the thumbnail both come from the file as opened here.
+    // The key comes from the file as opened here. A miss opens it again when its turn comes,
+    // and answers with the key of the file it read.
     let Some(source) = s.thumbs.source(&resolved, ffmpeg).await else {
         return no_thumb();
     };

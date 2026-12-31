@@ -179,6 +179,17 @@ pub(crate) mod hook {
         hooks.push((path.to_path_buf(), Box::new(f)));
     }
 
+    /// How many descriptors this process holds on the file at the canonical path `path`.
+    /// Tests use their own temp files, so others can't add to it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn open_handles(path: &Path) -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .expect("/proc/self/fd")
+            .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+            .filter(|target| target == path)
+            .count()
+    }
+
     pub(super) fn run(path: &Path) {
         let hook = {
             let mut hooks = HOOKS.lock().unwrap_or_else(PoisonError::into_inner);

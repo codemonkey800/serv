@@ -1,10 +1,11 @@
 //! Image, video and audio cover art thumbnails with an on-disk cache.
 //!
 //! Thumbnails live at `<cache_dir>/thumbs/<key>.<jpg|png>`, where the key is the xxh3 of the
-//! source's canonical path, length, mtime and the requested size. The source is opened once, as
-//! a [`ThumbSource`]: the key, the decode and ffmpeg all use that file. Writes go through a temp
-//! file and a rename, concurrent requests for one key share a lock, and decodes and ffmpeg
-//! runs are bounded by semaphores.
+//! source's canonical path, length, mtime and the requested size. The source is opened to make
+//! a [`ThumbSource`], which keeps what the key needs and no handle, so requests that queue hold
+//! no descriptors. A miss opens it again once it has its turn, and the key, the decode and
+//! ffmpeg all come from that file. Writes go through a temp file and a rename, concurrent
+//! requests for one key share a lock, and decodes and ffmpeg runs are bounded by semaphores.
 
 use std::fs::{self, File};
 use std::io::{self, BufReader, Cursor, Seek, SeekFrom};
@@ -24,6 +25,7 @@ use tokio::sync::{Mutex, Semaphore, SemaphorePermit};
 use crate::config::Config;
 use crate::kind::{Kind, classify};
 use crate::media::{FFMPEG_AUDIO_INPUT_GUARD, FFMPEG_INPUT_GUARD, ToolInput};
+use crate::opened::Opened;
 use crate::safe_path::Resolved;
 
 /// The thumbnail edge lengths a client may ask for.
@@ -71,7 +73,8 @@ enum Source {
     Audio,
 }
 
-/// A file a thumbnail is made from: the checked file, opened.
+/// A file a thumbnail is made from, as it was when it was opened. It holds no handle: a
+/// request may wait long for its turn, and the file is opened again when that comes.
 #[derive(Debug)]
 pub struct ThumbSource {
     kind: Source,
@@ -79,12 +82,22 @@ pub struct ThumbSource {
     path: PathBuf,
     /// The requested path, for log lines.
     rel: String,
-    file: File,
     len: u64,
     mtime_nanos: u128,
 }
 
 impl ThumbSource {
+    /// This request with the length and time of the file that `meta` describes.
+    fn stamped(mut self, meta: &fs::Metadata) -> ThumbSource {
+        self.len = meta.len();
+        self.mtime_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        self
+    }
+
     /// The cache key at `size`, also the ETag: xxh3 over the canonical path, length, mtime and
     /// size, as 16 hex digits.
     pub fn key(&self, size: u32) -> String {
@@ -131,6 +144,9 @@ pub struct Thumbs {
     decode: Arc<Semaphore>,
     ffmpeg: Semaphore,
     generated: AtomicU64,
+    /// How many misses have started to wait for their turn.
+    #[cfg(test)]
+    queued: AtomicU64,
 }
 
 #[derive(Debug, Default)]
@@ -166,6 +182,8 @@ impl Thumbs {
             decode: Arc::new(Semaphore::new((cpus / 2).max(1))),
             ffmpeg: Semaphore::new(FFMPEG_CONCURRENCY),
             generated: AtomicU64::new(0),
+            #[cfg(test)]
+            queued: AtomicU64::new(0),
         }
     }
 
@@ -202,23 +220,20 @@ impl Thumbs {
                 return None;
             }
         };
-        let mtime_nanos = opened
-            .meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_nanos());
-        Some(ThumbSource {
+        // The open shows the file can be read, and gives the key. The handle is dropped here.
+        let source = ThumbSource {
             kind,
             path: src.fs_path.clone(),
             rel: src.rel.clone(),
-            file: opened.file,
-            len: opened.meta.len(),
-            mtime_nanos,
-        })
+            len: 0,
+            mtime_nanos: 0,
+        };
+        Some(source.stamped(&opened.meta))
     }
 
-    /// Returns the cached thumbnail for `src`, generating it first on a miss.
+    /// Returns the cached thumbnail for `src`, generating it first on a miss. A miss opens
+    /// the file again when its turn comes; if it has changed by then, the thumbnail is that of
+    /// the new file, under the new key, which [`Thumb::key`] holds.
     /// `None` means there is no thumbnail: unsupported size, corrupt or oversized input, an
     /// audio file without cover art, or a failed ffmpeg run. Failures are logged as warnings;
     /// missing cover art is normal and only logged at debug level.
@@ -233,11 +248,8 @@ impl Thumbs {
             return None;
         }
         let key = src.key(size);
-        if let Some(hit) = self.lookup(&key).await {
-            return Some(hit);
-        }
-        if self.recently_failed(&key) {
-            return None;
+        if let Some(known) = self.known(&key).await {
+            return known;
         }
 
         // Declare cleanup first so the guard and lock handle drop before it.
@@ -252,17 +264,23 @@ impl Thumbs {
             .clone();
         let _guard = lock.lock().await;
         // Another request may have finished this key while we waited.
-        if let Some(hit) = self.lookup(&key).await {
-            return Some(hit);
+        if let Some(known) = self.known(&key).await {
+            return known;
         }
-        if self.recently_failed(&key) {
-            return None;
+        self.generate(src, size, &key, ffmpeg, ffprobe).await
+    }
+
+    /// What is already settled for `key`: its cached thumbnail, or `Some(None)` after a
+    /// recent failure.
+    async fn known(&self, key: &str) -> Option<Option<Thumb>> {
+        if let Some(hit) = self.lookup(key).await {
+            return Some(Some(hit));
         }
-        let result = self.generate(src, size, &key, ffmpeg, ffprobe).await;
-        if result.is_none() {
-            self.failed.lock().unwrap().put(key.clone(), Instant::now());
-        }
-        result
+        self.recently_failed(key).then_some(None)
+    }
+
+    fn remember_failure(&self, key: String) {
+        self.failed.lock().unwrap().put(key, Instant::now());
     }
 
     fn recently_failed(&self, key: &str) -> bool {
@@ -291,77 +309,105 @@ impl Thumbs {
         None
     }
 
+    /// Makes the thumbnail when this request's turn comes. The source is opened again then,
+    /// and everything comes from that handle: when it is no longer the file `queued_key` was
+    /// made from, the result is returned and remembered under the key of the file that was
+    /// read. A file that can't be opened any more is not remembered as a failure.
     async fn generate(
         &self,
         src: ThumbSource,
         size: u32,
-        key: &str,
+        queued_key: &str,
         ffmpeg: Option<&Path>,
         ffprobe: Option<&Path>,
     ) -> Option<Thumb> {
-        let ThumbSource {
-            kind,
-            path,
-            rel: shown,
-            file,
-            len,
-            ..
-        } = src;
-        self.generated.fetch_add(1, Ordering::Relaxed);
-        let (bytes, ext) = match kind {
+        #[cfg(test)]
+        self.queued.fetch_add(1, Ordering::Relaxed);
+        let (key, shown, made) = match src.kind {
             Source::Image => {
                 let permit = Arc::clone(&self.decode).acquire_owned().await.ok()?;
-                match tokio::task::spawn_blocking(move || {
+                let path = src.path.clone();
+                // The permit goes with the open, so a dropped request keeps it until then.
+                let (opened, permit) =
+                    tokio::task::spawn_blocking(move || (crate::opened::file(&path), permit))
+                        .await
+                        .ok()?;
+                let (src, file) = reopened(src, opened)?;
+                let key = src.key(size);
+                if key != queued_key
+                    && let Some(known) = self.known(&key).await
+                {
+                    return known;
+                }
+                self.generated.fetch_add(1, Ordering::Relaxed);
+                let ThumbSource { path, rel, len, .. } = src;
+                let made = match tokio::task::spawn_blocking(move || {
                     let _permit = permit;
                     image_thumb(file, &path, len, size)
                 })
                 .await
                 {
-                    Ok(Ok(out)) => out,
+                    Ok(Ok(out)) => Some(out),
                     Ok(Err(e)) => {
-                        tracing::warn!("no thumbnail for {shown}: {e}");
-                        return None;
+                        tracing::warn!("no thumbnail for {rel}: {e}");
+                        None
                     }
                     Err(e) => {
-                        tracing::warn!("thumbnail task for {shown} failed: {e}");
-                        return None;
+                        tracing::warn!("thumbnail task for {rel} failed: {e}");
+                        None
                     }
-                }
+                };
+                (key, rel, made)
             }
-            Source::Video => {
+            Source::Video | Source::Audio => {
                 let ffmpeg = ffmpeg?;
                 let _permit = self.ffmpeg_permit().await?;
-                let input = ToolInput::new(file, path);
-                match video_thumb(ffmpeg, ffprobe, &input, size).await {
-                    Ok(bytes) => (bytes, Ext::Jpg),
-                    Err(e) => {
-                        tracing::warn!("no video thumbnail for {shown}: {e}");
-                        return None;
-                    }
+                let opened = crate::opened::file_async(src.path.clone()).await;
+                let (src, file) = reopened(src, opened)?;
+                let key = src.key(size);
+                if key != queued_key
+                    && let Some(known) = self.known(&key).await
+                {
+                    return known;
                 }
-            }
-            Source::Audio => {
-                let ffmpeg = ffmpeg?;
-                let _permit = self.ffmpeg_permit().await?;
+                self.generated.fetch_add(1, Ordering::Relaxed);
+                let ThumbSource {
+                    kind, path, rel, ..
+                } = src;
                 let input = ToolInput::new(file, path);
-                match cover_thumb(ffmpeg, &input, size, FFMPEG_TIMEOUT).await {
-                    Ok(Some(bytes)) => (bytes, Ext::Jpg),
-                    Ok(None) => return None,
-                    Err(e) => {
-                        tracing::warn!("no cover thumbnail for {shown}: {e}");
-                        return None;
+                let made = if kind == Source::Video {
+                    match video_thumb(ffmpeg, ffprobe, &input, size).await {
+                        Ok(bytes) => Some((bytes, Ext::Jpg)),
+                        Err(e) => {
+                            tracing::warn!("no video thumbnail for {rel}: {e}");
+                            None
+                        }
                     }
-                }
+                } else {
+                    match cover_thumb(ffmpeg, &input, size, FFMPEG_TIMEOUT).await {
+                        Ok(bytes) => bytes.map(|bytes| (bytes, Ext::Jpg)),
+                        Err(e) => {
+                            tracing::warn!("no cover thumbnail for {rel}: {e}");
+                            None
+                        }
+                    }
+                };
+                (key, rel, made)
             }
         };
-        match self.store(key, ext, bytes).await {
+        let Some((bytes, ext)) = made else {
+            self.remember_failure(key);
+            return None;
+        };
+        match self.store(&key, ext, bytes).await {
             Ok(path) => Some(Thumb {
                 path,
-                key: key.to_string(),
+                key,
                 mime: ext.mime(),
             }),
             Err(e) => {
                 tracing::warn!("could not cache the thumbnail for {shown}: {e}");
+                self.remember_failure(key);
                 None
             }
         }
@@ -482,6 +528,18 @@ fn is_cache_filename(name: &str) -> bool {
     matches!(ext, "jpg" | "png")
         && key.len() == 16
         && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// `src` with the stamp of the file as just opened again, and that file. `None` when it can no
+/// longer be opened as the file that was checked.
+fn reopened(src: ThumbSource, opened: io::Result<Opened>) -> Option<(ThumbSource, File)> {
+    match opened {
+        Ok(opened) => Some((src.stamped(&opened.meta), opened.file)),
+        Err(e) => {
+            tracing::debug!("no thumbnail for {}: {e}", src.rel);
+            None
+        }
+    }
 }
 
 /// Which pipeline makes `src`'s thumbnail, if any.
@@ -967,7 +1025,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 assert!(futures_util::poll!(&mut request).is_pending());
-                if thumbs.generated() == 1 {
+                if thumbs.queued.load(Ordering::Relaxed) == 1 {
                     break;
                 }
                 tokio::task::yield_now().await;
@@ -1004,7 +1062,15 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let path = dir.join("ffmpeg");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        // `cp` writes the script. A test that forks while this process had it open for writing
+        // would make running it fail with "text file busy".
+        let text = dir.join("ffmpeg.sh");
+        std::fs::write(&text, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let copied = std::process::Command::new("cp")
+            .args([&text, &path])
+            .status()
+            .unwrap();
+        assert!(copied.success());
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         path
     }
@@ -1230,6 +1296,137 @@ printf '\377\330\377\331'"#,
         assert_eq!(runs(root.path()), 1);
     }
 
+    /// Runs `request` until it has joined the wait for a permit, which the test holds.
+    async fn until_queued<F: Future>(thumbs: &Thumbs, request: &mut std::pin::Pin<Box<F>>) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while thumbs.queued.load(Ordering::Relaxed) == 0 {
+                assert!(futures_util::poll!(request.as_mut()).is_pending());
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the request never queued");
+    }
+
+    /// Puts another file, with another time, where `path` is.
+    fn replace(path: &Path, bytes: &[u8]) {
+        let replacement = path.with_extension("new");
+        std::fs::write(&replacement, bytes).unwrap();
+        File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+            .unwrap();
+        std::fs::rename(replacement, path).unwrap();
+    }
+
+    /// Notes when `path` is next opened.
+    fn watch_opens(path: &Path) -> Arc<std::sync::atomic::AtomicBool> {
+        let opened = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&opened);
+        crate::opened::hook::before_open(path, move || flag.store(true, Ordering::SeqCst));
+        opened
+    }
+
+    #[tokio::test]
+    async fn a_queued_request_holds_no_handle_and_reads_the_file_as_it_is_then() {
+        let (_root, thumbs, src) = source_file("pic.png", &png(300, 200));
+        let permits = u32::try_from(thumbs.decode.available_permits()).unwrap();
+        let held = thumbs.decode.acquire_many(permits).await.unwrap();
+        let source = thumbs.source(&src, None).await.unwrap();
+        let queued_key = source.key(128);
+        let mut request = Box::pin(thumbs.get(source, 128, None, None));
+        until_queued(&thumbs, &mut request).await;
+        #[cfg(target_os = "linux")]
+        assert_eq!(crate::opened::hook::open_handles(&src.fs_path), 0);
+
+        replace(&src.fs_path, &png(40, 30));
+        let opened = watch_opens(&src.fs_path);
+        assert!(!opened.load(Ordering::SeqCst));
+        drop(held);
+        let made = request.await.unwrap();
+        assert!(opened.load(Ordering::SeqCst), "not opened again");
+
+        // The bytes, the ETag and the cache entry are all the new file's.
+        let now = std::fs::metadata(&src.fs_path).unwrap();
+        assert_eq!(made.key, expected_key(&src.fs_path, &now, 128));
+        assert_ne!(made.key, queued_key);
+        assert_eq!(image::image_dimensions(&made.path).unwrap(), (40, 30));
+        let cached: Vec<_> = std::fs::read_dir(thumbs.dir())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(cached, [made.path]);
+    }
+
+    #[tokio::test]
+    async fn a_failure_of_a_file_changed_while_queued_is_its_own() {
+        let (_root, thumbs, src) = source_file("pic.png", &png(300, 200));
+        let permits = u32::try_from(thumbs.decode.available_permits()).unwrap();
+        let held = thumbs.decode.acquire_many(permits).await.unwrap();
+        let source = thumbs.source(&src, None).await.unwrap();
+        let queued_key = source.key(128);
+        let mut request = Box::pin(thumbs.get(source, 128, None, None));
+        until_queued(&thumbs, &mut request).await;
+
+        replace(&src.fs_path, b"not a PNG");
+        drop(held);
+        assert!(request.await.is_none());
+        let now = std::fs::metadata(&src.fs_path).unwrap();
+        assert!(thumbs.recently_failed(&expected_key(&src.fs_path, &now, 128)));
+        assert!(!thumbs.recently_failed(&queued_key));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_queued_ffmpeg_run_reads_the_file_as_it_is_then() {
+        let (root, thumbs, src) = source_file("song.mp3", b"ID3 the first song");
+        let ffmpeg = fake_ffmpeg(
+            root.path(),
+            "cat >> \"$0.stdin\"\nprintf '\\377\\330\\377\\331'",
+        );
+        let held = thumbs.ffmpeg.acquire_many(2).await.unwrap();
+        let source = thumbs.source(&src, Some(&ffmpeg)).await.unwrap();
+        let queued_key = source.key(128);
+        let mut request = Box::pin(thumbs.get(source, 128, Some(&ffmpeg), None));
+        until_queued(&thumbs, &mut request).await;
+        #[cfg(target_os = "linux")]
+        assert_eq!(crate::opened::hook::open_handles(&src.fs_path), 0);
+
+        replace(&src.fs_path, b"ID3 another, longer song");
+        drop(held);
+        let made = request.await.unwrap();
+        let now = std::fs::metadata(&src.fs_path).unwrap();
+        assert_eq!(made.key, expected_key(&src.fs_path, &now, 128));
+        assert_ne!(made.key, queued_key);
+        let read = std::fs::read(root.path().join("ffmpeg.stdin")).unwrap();
+        assert_eq!(read, b"ID3 another, longer song");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_swapped_for_a_link_while_queued_gives_no_thumbnail() {
+        let (root, thumbs, src) = source_file("pic.png", &png(8, 8));
+        let permits = u32::try_from(thumbs.decode.available_permits()).unwrap();
+        let held = thumbs.decode.acquire_many(permits).await.unwrap();
+        let source = thumbs.source(&src, None).await.unwrap();
+        let key = source.key(128);
+        let mut request = Box::pin(thumbs.get(source, 128, None, None));
+        until_queued(&thumbs, &mut request).await;
+
+        let other = root.path().join("other.png");
+        std::fs::write(&other, png(9, 9)).unwrap();
+        std::fs::remove_file(&src.fs_path).unwrap();
+        std::os::unix::fs::symlink(other, &src.fs_path).unwrap();
+        drop(held);
+        assert!(request.await.is_none());
+        assert_eq!(thumbs.generated(), 0);
+        assert!(!thumbs.dir().exists(), "nothing was cached on disk");
+        // It may be back to normal at the next request.
+        assert!(!thumbs.recently_failed(&key));
+    }
+
     #[test]
     fn oversized_dimensions_are_refused_by_decoder_limits() {
         let limits = image_limits();
@@ -1244,27 +1441,35 @@ printf '\377\330\377\331'"#,
             .max_blocking_threads(1)
             .build()
             .unwrap();
-        let (started, ready) = tokio::sync::oneshot::channel();
-        let (release, wait) = std::sync::mpsc::channel();
-        let worker = runtime.spawn_blocking(move || {
-            started.send(()).unwrap();
-            let _ = wait.recv();
-        });
-        ready.await.unwrap();
-
         let available = thumbs.decode.available_permits();
         let source = thumbs.source(&src, None).await.unwrap();
         let key = source.key(128);
+        // While the source is opened again, on the only blocking thread, queue a task that
+        // holds that thread. The decode then waits behind it.
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let blocking = runtime.handle().clone();
+        crate::opened::hook::before_open(&src.fs_path, move || {
+            blocking.spawn_blocking(move || {
+                let _ = wait.recv();
+            });
+        });
         let remaining = {
-            let _entered = runtime.enter();
             let mut request = Box::pin(thumbs.generate(source, 128, &key, None, None));
-            assert!(futures_util::poll!(&mut request).is_pending());
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while thumbs.generated() == 0 {
+                    let _entered = runtime.enter();
+                    assert!(futures_util::poll!(&mut request).is_pending());
+                    drop(_entered);
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the decode never started");
             assert_eq!(thumbs.decode.available_permits(), available - 1);
             drop(request);
             thumbs.decode.available_permits()
         };
         release.send(()).unwrap();
-        worker.await.unwrap();
         runtime.shutdown_background();
         assert_eq!(remaining, available - 1);
     }
