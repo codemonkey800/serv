@@ -755,10 +755,12 @@ describe('Save to Photos', () => {
   const narrowRows = () =>
     [...openMore().querySelectorAll('[data-narrow] .mi')].map((e) => e.textContent);
   /** Where a click on a new download link would go. */
-  function clickedDownload(run: () => void) {
+  /** The links `run` clicks, and in `names` what each calls its file. */
+  function clickedDownload(run: () => void, names: string[] = []) {
     const hrefs: (string | null)[] = [];
     vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
       hrefs.push(this.getAttribute('href'));
+      names.push(this.download);
     });
     run();
     return hrefs;
@@ -828,7 +830,10 @@ describe('Save to Photos', () => {
     fireEvent.click(barButton()!);
     const url = '/__serv/zip/entry?path=/arch/a.zip&entry=pics%2Fx.png';
     expect(saved()[0].items).toEqual([{ name: 'x.png', url, size: 4, mtime: 0 }]);
-    expect(clickedDownload(() => saved()[0].download())).toEqual([url]);
+    // The zip entry route names no file, so the link has to.
+    const names: string[] = [];
+    expect(clickedDownload(() => saved()[0].download(), names)).toEqual([url]);
+    expect(names).toEqual(['x.png']);
   });
 
   it('is offered in single-file mode', async () => {

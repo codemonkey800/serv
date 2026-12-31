@@ -361,7 +361,7 @@ export function ViewerFrame() {
       const url = downloadHref();
       openSave({
         items: [{ name, url: src(), size, mtime }],
-        download: () => startDownload({ method: 'GET', url }),
+        download: () => startDownload({ method: 'GET', url }, name),
       });
     };
   };

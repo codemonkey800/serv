@@ -38,11 +38,12 @@ function ensureFrame() {
   document.body.appendChild(frame);
 }
 
-export function startDownload(req: DownloadRequest) {
+/** `name` is what to call a `GET`'s file when the server sends no `Content-Disposition`. */
+export function startDownload(req: DownloadRequest, name = '') {
   if (req.method === 'GET') {
     const a = document.createElement('a');
     a.href = req.url;
-    a.download = '';
+    a.download = name;
     document.body.appendChild(a);
     a.click();
     a.remove();
