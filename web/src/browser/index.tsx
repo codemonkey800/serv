@@ -4,6 +4,7 @@ import { list, listings } from '../api/cache';
 import { ApiError, isAbort, isApiError } from '../api/error';
 import { currentInfo, info } from '../api/info';
 import type { Entry, Listing, Op } from '../api/types';
+import { folderHeader } from '../app/chrome';
 import { browseUrl, dir, hash, mode, navigate, path, viewUrl } from '../app/router';
 import { formatSize } from '../lib/format';
 import { isEditable, useShortcut } from '../lib/keys';
@@ -76,7 +77,6 @@ export function hashName(h: string): string | null {
 export function Browser() {
   const [load, setLoad] = createSignal<Load>({ status: 'loading', dir: dir() }, { ownedWrite: true });
   const [retry, setRetry] = createSignal(0, { ownedWrite: true });
-  const [hdr, setHdr] = createSignal<HTMLElement | null>(null, { ownedWrite: true });
   let root: HTMLElement | undefined;
   let handle: ViewHandle | undefined;
 
@@ -375,11 +375,6 @@ export function Browser() {
     },
   );
 
-  // ---- header slots ----
-  onSettled(() => {
-    setHdr((root?.closest('.app')?.querySelector('.hdr') as HTMLElement | null) ?? null);
-  });
-
   onSettled(() => registerBatchActions(browserActions, 0));
   onSettled(registerBrowserActions);
 
@@ -473,7 +468,8 @@ export function Browser() {
     <section class="browser" ref={(el) => (root = el)} aria-label="Folder" data-browser onContextMenu={onContextMenu}>
       <Show when={mode() === 'browse'}>
         <Show
-          when={hdr()}
+          keyed
+          when={folderHeader()}
           fallback={
             <div class="bbar">
               {sub()}
@@ -483,10 +479,10 @@ export function Browser() {
         >
           {(h) => (
             <>
-              <Portal mount={h().querySelector('.hdr-top .actions') ?? h()}>
+              <Portal mount={h.querySelector('.hdr-top .actions') ?? h}>
                 <Controls />
               </Portal>
-              <Portal mount={h()}>{sub()}</Portal>
+              <Portal mount={h}>{sub()}</Portal>
             </>
           )}
         </Show>

@@ -1,9 +1,16 @@
 // Header pieces shared by the folder pages' header and the file viewer's.
 import { Show } from '@solidjs/web';
+import { createSignal } from 'solid-js';
 import { currentInfo } from '../api/info';
 import { currentNext, signInHref } from '../api/signin';
 import { Icon, type IconName } from '../lib/icons';
 import { theme } from './theme';
+
+/**
+ * The folder pages' header, while it is up. It is removed while a file is viewed and comes back as a
+ * new element, so whatever is portalled into it follows this instead of looking it up once.
+ */
+export const [folderHeader, setFolderHeader] = createSignal<HTMLElement | null>(null, { ownedWrite: true });
 
 const THEME_ICON: Record<string, IconName> = { system: 'monitor', light: 'sun', dark: 'moon' };
 

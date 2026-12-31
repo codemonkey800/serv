@@ -10,7 +10,7 @@ import { openSearch, SearchPalette } from '../search';
 import { ShareMenu } from '../share';
 import { ViewerFrame } from '../viewer';
 import { WriteLayer } from '../write';
-import { Account, BrandMark, ThemeToggle } from './chrome';
+import { Account, BrandMark, setFolderHeader, ThemeToggle } from './chrome';
 import { Breadcrumbs, crumbs } from './crumbs';
 import { browseUrl, mode, path, startRouter, viewUrl } from './router';
 import { single } from './single';
@@ -58,6 +58,43 @@ function SharingOnly(props: { file: Entry }) {
   );
 }
 
+function Header() {
+  let el: HTMLElement | undefined;
+  onSettled(() => {
+    setFolderHeader(el!);
+    return () => setFolderHeader(null);
+  });
+  return (
+    <header class="hdr" ref={(e) => (el = e)}>
+      <div class="hdr-top">
+        <Show
+          when={!single()}
+          fallback={
+            <span class="brand">
+              <BrandMark />
+            </span>
+          }
+        >
+          <a class="brand" href={browseUrl('/')}>
+            <BrandMark />
+          </a>
+          <Breadcrumbs items={crumbs(path())} home current />
+          <SearchTrigger />
+        </Show>
+        <div class="actions">
+          <span class="sep hide-sm" />
+          <Account />
+          <ThemeToggle />
+          {/* Off the file's viewer there is nothing to share or download. */}
+          <Show when={!single()}>
+            <ShareMenu />
+          </Show>
+        </div>
+      </div>
+    </header>
+  );
+}
+
 export function App() {
   onSettled(() => {
     const stop = startRouter();
@@ -69,33 +106,7 @@ export function App() {
     <div class="app">
       {/* The viewer brings its own header, so a file being viewed has one bar, not two. */}
       <Show when={mode() !== 'view' || stray()}>
-        <header class="hdr">
-          <div class="hdr-top">
-            <Show
-              when={!single()}
-              fallback={
-                <span class="brand">
-                  <BrandMark />
-                </span>
-              }
-            >
-              <a class="brand" href={browseUrl('/')}>
-                <BrandMark />
-              </a>
-              <Breadcrumbs items={crumbs(path())} home current />
-              <SearchTrigger />
-            </Show>
-            <div class="actions">
-              <span class="sep hide-sm" />
-              <Account />
-              <ThemeToggle />
-              {/* Off the file's viewer there is nothing to share or download. */}
-              <Show when={!single()}>
-                <ShareMenu />
-              </Show>
-            </div>
-          </div>
-        </header>
+        <Header />
       </Show>
       <main class="main">
         <Show

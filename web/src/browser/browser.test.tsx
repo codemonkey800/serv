@@ -1601,6 +1601,31 @@ describe('inside the app shell', () => {
     expect(container.querySelector('.bctl')).toBeNull();
     expect(container.querySelector('.hdr-sub')).toBeNull();
   });
+
+  // The header is removed while a file is viewed, so what comes back is a new element.
+  it.each([
+    ['closing a file opened from the folder', D],
+    ['closing a file the page was loaded on', '/d/pic.png?view'],
+  ])('puts the header controls in the new header after %s', async (_, start) => {
+    const { App } = await import('../app/App');
+    stubServer({ lists: { [D]: { ...basic(), can: ['upload', 'mkdir', 'edit'] } }, info: { ...INFO, writable: true } });
+    go(start);
+    const { container } = render(() => <App />);
+    await settle();
+    if (start === D) {
+      go('/d/pic.png?view');
+      await settle();
+    }
+    expect(container.querySelector('.hdr')).toBeNull();
+    go(D);
+    await settle();
+    const actions = container.querySelector('.hdr-top .actions')!;
+    expect(actions.querySelectorAll('.bctl')).toHaveLength(1);
+    expect(actions.querySelectorAll('[data-write]')).toHaveLength(1);
+    expect(container.querySelectorAll('[data-write]')).toHaveLength(1);
+    expect(container.querySelector('.hdr .hdr-sub')).not.toBeNull();
+    expect(container.querySelector('.browser .bbar')).toBeNull();
+  });
 });
 
 describe('after slot', () => {

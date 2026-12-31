@@ -6,6 +6,7 @@ import { invalidate } from '../api/cache';
 import { isApiError } from '../api/error';
 import { currentInfo, refreshInfo } from '../api/info';
 import type { Entry, Op, OnConflict } from '../api/types';
+import { folderHeader } from '../app/chrome';
 import { browseUrl, mode, navigate, viewUrl } from '../app/router';
 import { registerBatchActions, type BatchAction, type BatchContext } from '../browser/batch';
 import {
@@ -378,7 +379,8 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
     };
   });
 
-  const actionsMount = () => h.root.closest('.app')?.querySelector<HTMLElement>('.hdr-top .actions') ?? null;
+  const actionsMount = () =>
+    (folderHeader() ?? h.root.closest('.app'))?.querySelector<HTMLElement>('.hdr-top .actions') ?? null;
   const buttons = () => (
     <span class="wbtns" data-write>
       <Show when={canMkdir()}>
@@ -438,8 +440,8 @@ function WriteMode(props: { handle: BrowserHandle; send?: Sender }) {
         />
       </Show>
       <Show when={browsing() && (canUpload() || canMkdir() || canEdit())}>
-        <Show when={actionsMount()} fallback={buttons()}>
-          {(m) => <Portal mount={m()}>{buttons()}</Portal>}
+        <Show keyed when={actionsMount()} fallback={buttons()}>
+          {(m) => <Portal mount={m}>{buttons()}</Portal>}
         </Show>
       </Show>
       <Show when={browsing() && canUpload()}>
