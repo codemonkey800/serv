@@ -79,6 +79,50 @@ async fn a_link_is_judged_at_its_target() {
     assert_eq!(target("file-link").as_deref(), Some("/private/s.txt"));
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_folder_outside_the_root_leaves_out_links_into_a_closed_folder() {
+    use std::os::unix::fs::symlink;
+    let srv = standard(|c| c.follow_external_symlinks = true).await;
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("own.txt"), b"o").unwrap();
+    symlink(outside.path(), srv.path("pub/out")).unwrap();
+    symlink(srv.path("private"), outside.path().join("back")).unwrap();
+    symlink(srv.path("private/s.txt"), outside.path().join("backfile")).unwrap();
+    symlink(srv.path("pub"), outside.path().join("backpub")).unwrap();
+
+    let json = |text: &str| -> Value { serde_json::from_str(text).unwrap() };
+    for who in [None, Some(BOB)] {
+        let listing = list(&srv, "/pub/out/", who).await;
+        assert_eq!(names(&listing), ["backpub", "own.txt"], "{who:?}");
+        assert!(!listing.to_string().contains("private"), "{listing}");
+
+        let page = get_with(&srv, "/pub/out/", Some("application/json"), who).await;
+        assert_eq!(names(&json(&page)), ["backpub", "own.txt"], "{who:?}");
+        assert!(!page.contains("private"), "{page}");
+
+        let raw = get_with(&srv, "/pub/out/?raw", None, who).await;
+        assert!(raw.contains("backpub/") && raw.contains("own.txt"), "{raw}");
+        for hidden in ["back/", "backfile", "private"] {
+            assert!(!raw.contains(hidden), "{hidden} {who:?}: {raw}");
+        }
+
+        let simple = get_with(&srv, "/pub/out/?simple", None, who).await;
+        assert_eq!(simple, "backpub/\nown.txt\n", "{who:?}");
+    }
+
+    let listing = list(&srv, "/pub/out/", Some(ALICE)).await;
+    assert_eq!(names(&listing), ["back", "backpub", "backfile", "own.txt"]);
+    assert_eq!(listing["entries"][0]["linkTarget"], "/private/");
+    assert_eq!(listing["entries"][2]["linkTarget"], "/private/s.txt");
+    let page = get_with(&srv, "/pub/out/", Some("application/json"), Some(ALICE)).await;
+    assert_eq!(names(&json(&page)), names(&listing));
+    let raw = get_with(&srv, "/pub/out/?raw", None, Some(ALICE)).await;
+    assert!(raw.contains("back/") && raw.contains("backfile"), "{raw}");
+    let simple = get_with(&srv, "/pub/out/?simple", None, Some(ALICE)).await;
+    assert_eq!(simple, "back/\nbackpub/\nbackfile\nown.txt\n");
+}
+
 #[tokio::test]
 async fn a_hidden_folder_holding_a_visible_one_has_no_parent() {
     let srv = spawn_with(

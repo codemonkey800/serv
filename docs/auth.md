@@ -284,7 +284,7 @@ allow = { alice = "all" }
 
 ## What a caller without `read` sees
 
-- **Left out.** A folder the caller can't read is missing from listings (the browser, `?raw`, `?simple` and WebDAV), search, folder sizes, folder downloads (zip, tar and tar.gz) and live reload. A symlink is judged at its target.
+- **Left out.** A folder the caller can't read is missing from listings (the browser, `?raw`, `?simple` and WebDAV), search, folder sizes, folder downloads (zip, tar and tar.gz) and live reload. A symlink is judged at its target, wherever the link sits, so one in a folder outside the served folders that points back into a closed folder is left out too.
 - **Refused when asked for directly.** The answer is 401 for a visitor when a login exists, and 403 for a signed-in user (one named by the proxy included), with a message like `read is not allowed at /private/s.txt`. It is never a 404, so a browser still prompts on a link someone shared. A file that doesn't exist in such a folder is refused the same way, so the answer reveals nothing.
 - **Search.** Search never fails for its folder. It just returns no results for what the caller can't read.
 - **Checked twice.** `read` is checked on the path as asked and on the real location, so a symlink from a public folder into a private one doesn't open it.

@@ -252,10 +252,10 @@ pub fn can_read_canon(s: &AppState, caller: &Caller, canon: &Path) -> bool {
 /// location (`link_target`, a canonical path; one outside every root is readable). With one
 /// rule, the answer is always yes.
 ///
-/// `real_parent` is `None` for a folder outside every root. With one root everything there is
-/// readable. With a top level such a folder can hold roots, and links back into them, so the
-/// caller passes the canonical path of every entry as `link_target`, and one inside a root is
-/// judged by that root's rules.
+/// `real_parent` is `None` for a folder outside every root. Such a folder can hold links back
+/// into a root, and roots themselves, so every entry is judged by its canonical path: the
+/// caller passes it as `link_target`, link or not, and one inside a root is judged by that
+/// root's rules.
 pub fn child_readable(
     access: &Access,
     caller: &Caller,
@@ -265,9 +265,6 @@ pub fn child_readable(
     link_target: Option<&Path>,
 ) -> bool {
     if access.rule_count() < 2 {
-        return true;
-    }
-    if real_parent.is_none() && !roots.has_top() {
         return true;
     }
     match (link_target, real_parent) {
@@ -727,11 +724,48 @@ mod tests {
         // A link out of the root.
         let out = fs::canonicalize(outside.path()).unwrap();
         assert!(child_readable(access, &bob, root, at_root, "l", Some(&out)));
-        // A folder outside the root: everything is readable.
+        // With no location for the folder or the entry there is nothing to judge.
         assert!(child_readable(access, &bob, root, None, "private", None));
         // A folder below the root.
         let in_pub = Some(Path::new("pub"));
         assert!(child_readable(access, &bob, root, in_pub, "p.txt", None));
+    }
+
+    #[test]
+    fn child_readable_judges_an_outside_folder_by_each_entry() {
+        let tmp = tree();
+        let outside = tempfile::tempdir().unwrap();
+        let mut s = state(&tmp);
+        let canon = |p: &str| fs::canonicalize(tmp.path().join(p)).unwrap();
+        let out = fs::canonicalize(outside.path()).unwrap();
+        // The folder holding the entries is outside the root: `real_parent` is `None`.
+        let shown = |s: &AppState, caller: &Caller, target: &Path| {
+            child_readable(&s.access, caller, &s.roots, None, "l", Some(target))
+        };
+        let to_private = canon("private");
+        let to_secret = canon("private/s.txt");
+        let to_pub = canon("pub");
+        let to_root = canon("");
+        for caller in [bob(), Caller::Anonymous] {
+            assert!(!shown(&s, &caller, &to_private), "{caller:?}");
+            assert!(!shown(&s, &caller, &to_secret), "{caller:?}");
+            assert!(shown(&s, &caller, &to_pub), "{caller:?}");
+            assert!(shown(&s, &caller, &out), "{caller:?}");
+        }
+        assert!(shown(&s, &alice(), &to_private));
+        assert!(shown(&s, &alice(), &to_secret));
+        // The served folder itself, listed in its parent, follows the rule of `/`.
+        assert!(shown(&s, &bob(), &to_root));
+        s.access = Access::from_rules(vec![
+            rule("", Grants::named("alice", Ops::ALL)),
+            rule("pub", Grants::anyone(Ops::READ)),
+        ])
+        .into();
+        assert!(!shown(&s, &bob(), &to_root));
+        assert!(shown(&s, &alice(), &to_root));
+        // One rule: nothing is filtered.
+        s.access = Access::from_rules(vec![rule("", Grants::anyone(Ops::READ))]).into();
+        assert!(shown(&s, &bob(), &to_private));
     }
 
     #[test]

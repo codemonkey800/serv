@@ -110,6 +110,48 @@ async fn a_symlink_into_a_closed_folder_is_left_out_for_bob() {
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn propfind_outside_the_root_leaves_out_links_into_a_closed_folder() {
+    let srv = standard(|c| {
+        c.webdav = true;
+        c.follow_external_symlinks = true;
+    })
+    .await;
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("own.txt"), b"o").unwrap();
+    symlink(outside.path(), srv.path("pub/out")).unwrap();
+    symlink(srv.path("private"), outside.path().join("back")).unwrap();
+    symlink(srv.path("private/s.txt"), outside.path().join("backfile")).unwrap();
+    symlink(srv.path("pub"), outside.path().join("backpub")).unwrap();
+
+    let mut bob = listed(&srv, "/dav/pub/out/", Some(BOB)).await;
+    bob.sort();
+    assert_eq!(
+        bob,
+        [
+            "/dav/pub/out/",
+            "/dav/pub/out/backpub/",
+            "/dav/pub/out/own.txt",
+        ]
+    );
+    let mut alice = listed(&srv, "/dav/pub/out/", Some(ALICE)).await;
+    alice.sort();
+    assert_eq!(
+        alice,
+        [
+            "/dav/pub/out/",
+            "/dav/pub/out/back/",
+            "/dav/pub/out/backfile",
+            "/dav/pub/out/backpub/",
+            "/dav/pub/out/own.txt",
+        ]
+    );
+    // Asking for the link directly is still refused.
+    let res = dav(&srv, "PROPFIND", "/dav/pub/out/back/", "0", Some(BOB)).await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+}
+
 #[tokio::test]
 async fn anonymous_webdav_is_always_challenged_once_a_user_is_defined() {
     let srv = tree().await;

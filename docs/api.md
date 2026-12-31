@@ -77,7 +77,8 @@ field is listed here. All internal routes live under `/__serv/`; every other pat
     `search`, which is never refused for its scope.
   - **Listings leave things out.** A folder, or a link whose target, the caller can't read is
     not listed, searched, sized, archived or announced by live reload. Plain files are never
-    filtered by rule, only the folder they sit in.
+    filtered by rule, only the folder they sit in. A listing of a folder outside the served
+    folder, reached with `--follow-external-symlinks`, leaves out the same links back into it.
   - **Every read route** (`meta`, `thumb`, `subtitles`, `vtt`, `zip/list`, `zip/entry`, `download`, `size`, `list`, raw files, `?hash`, WebDAV) runs the same check, so a refused path gives the same 401 or 403 on each. The thumbnail and zip caches are shared, since the check runs before either is used.
   - **Sign in.** Browsers send credentials only after a challenge, so the UI links to
     [`/__serv?login`](#notes-per-route), and `info.signIn` says where. With no user who has a
@@ -290,7 +291,7 @@ method returns 405 with code `bad_request`.
   and symlinks leaving the root (without `--follow-external-symlinks`) are left out. A folder
   serv can't read gives 403 `forbidden`.
   A folder with more than 100,000 entries is refused with 507 `too_many_entries` (`the folder has more than 100000 entries`), never a shorter list. The count is of every name in the folder, hidden, unreadable and filtered ones included, so `hidden=1` and `--hide` don't change it. The folder is still listed in its parent, and its files are still served by URL.
-  With permissions, the caller needs `read` on the folder (401 or 403 otherwise). Child folders the caller can't read are left out, judged at their real location, and so are symlinks whose target they can't read. A link that is left out never shows its `linkTarget`. Plain files are never left out. `parent` is `null` when the caller can't read the parent. A folder that is hidden from its parent can still be listed by URL, and has `parent: null`.
+  With permissions, the caller needs `read` on the folder (401 or 403 otherwise). Child folders the caller can't read are left out, judged at their real location, and so are symlinks whose target they can't read. A link that is left out never shows its `linkTarget`. Plain files are never left out. This also holds in a folder outside the served folder, reached with `--follow-external-symlinks`: a link there that leads back into the served folder is judged at its target. `parent` is `null` when the caller can't read the parent. A folder that is hidden from its parent can still be listed by URL, and has `parent: null`.
 - **search**: `q` is required, and a query of only filters (below) counts. An empty query, a decoded query longer than 256 UTF-8 bytes,
   or a query with more than 16 fuzzy search atoms gives 400. Filters don't count toward the 16, but they do count toward the 256 bytes. `limit` defaults to 100 and is
   clamped to 1..1000; a non-number gives 400. `path` scopes results to a folder. A readable
