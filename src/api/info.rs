@@ -10,8 +10,7 @@ use crate::access::{Caller, Ops};
 use crate::api::list::Entry;
 use crate::config::Config;
 use crate::files::mime;
-use crate::roots::TOP_NAME;
-use crate::safe_path::Root;
+use crate::roots::{Roots, TOP_NAME};
 use crate::state::AppState;
 use crate::write::EDIT_MAX_BYTES;
 
@@ -54,14 +53,14 @@ pub struct Info {
 pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
     let config = s.config.clone();
     let port = s.local_addr.map(|a| a.port());
-    let root = s.root.clone();
+    let roots = s.roots.clone();
     // Interface enumeration and the file's metadata are syscalls; keep them off the async
     // runtime. A socket-only server has no port, so no URL.
     let (lan_urls, file) = tokio::task::spawn_blocking(move || {
         let lan_urls = port
             .map(|port| crate::banner::lan_urls(&config, port))
             .unwrap_or_default();
-        (lan_urls, served_file(&root, &config))
+        (lan_urls, served_file(&roots, &config))
     })
     .await
     .unwrap_or_default();
@@ -77,7 +76,7 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
         s.roots
             .file()
             .map(str::to_owned)
-            .unwrap_or_else(|| root_name(&s.root.canon))
+            .unwrap_or_else(|| root_name(&s.roots.mounts()[0].root.canon))
     };
     let info = Info {
         version: env!("CARGO_PKG_VERSION"),
@@ -109,9 +108,9 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
 
 /// The served file as an `Entry` in single-file mode. `None` for a folder, or when the file's
 /// metadata can't be read. Blocking.
-fn served_file(root: &Root, config: &Config) -> Option<Entry> {
-    let name = root.file.as_deref()?;
-    let meta = crate::safe_path::served_file_meta(root)?;
+fn served_file(roots: &Roots, config: &Config) -> Option<Entry> {
+    let name = roots.file()?;
+    let meta = crate::safe_path::served_file_meta(&roots.mounts()[0].root)?;
     let overrides = config.mimetypes.as_deref().map(mime::load_overrides);
     Some(Entry::new(
         "/",

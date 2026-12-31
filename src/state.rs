@@ -21,7 +21,7 @@ use crate::livereload::Reload;
 use crate::media::Media;
 use crate::names::{self, NameFilter};
 use crate::roots::{Mount, Roots};
-use crate::safe_path::{self, ResolveOpts, Root};
+use crate::safe_path::{self, ResolveOpts};
 use crate::search::Search;
 use crate::thumbs::Thumbs;
 use crate::write::{Partials, TargetLocks};
@@ -37,8 +37,6 @@ pub struct AppState {
     pub config: Arc<Config>,
     /// Everything served: one root, or several folders under a virtual top level.
     pub roots: Arc<Roots>,
-    /// The first of `roots`: the served folder, or the one served file, when there is one root.
-    pub root: Arc<Root>,
     /// Names and reserved paths that are never listed or served.
     pub names: Arc<NameFilter>,
     /// The `--header` values, added to every response.
@@ -74,7 +72,6 @@ pub struct AppState {
 impl AppState {
     pub fn new(mut config: Config, local_addr: impl Into<Option<SocketAddr>>) -> Result<AppState> {
         let roots = config.roots()?;
-        let root = roots.mounts()[0].root.clone();
         // With a top level a reservation is kept under its root's name.
         let name_of = |mount: &Mount| roots.has_top().then(|| mount.name.clone());
         let users = Arc::new(config.users()?);
@@ -153,7 +150,6 @@ impl AppState {
             users,
             auth_header,
             access,
-            root: Arc::new(root),
             roots: roots.clone(),
             names: names.clone(),
             headers,

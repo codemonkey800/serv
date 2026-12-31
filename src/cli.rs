@@ -12,7 +12,7 @@
 //! have no variable and no config key. The last three return before the config file is loaded.
 
 use std::collections::HashSet;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
 use clap::builder::{BoolishValueParser, Resettable};
@@ -37,9 +37,13 @@ use crate::write::UploadMode;
     disable_version_flag = true
 )]
 pub struct Cli {
-    /// Folder to serve. Defaults to ./public if it exists, else the current folder.
+    /// Folders to serve, or one file. Defaults to ./public if it exists, else the current folder.
+    ///
+    /// Several folders are served under one read-only top level, each at /NAME/, where NAME is
+    /// the folder's own name. Write NAME=PATH to give it another one. A single PATH without a
+    /// name is served at /. `SERV_PATH` takes one PATH per line.
     #[arg(env = "SERV_PATH")]
-    pub path: Option<PathBuf>,
+    pub path: Vec<PathBuf>,
 
     /// Port. An explicit port fails if busy. Omitted: 8080, then the next free port up to 8100.
     /// 0 picks an ephemeral port.
@@ -270,8 +274,10 @@ pub struct Cli {
 
     /// Allow uploading new files, everywhere or only under `=DIR`. Replacing one also needs --allow-delete.
     ///
-    /// `DIR` is relative to the served folder, as in `--allow-upload=inbox`. Like --cors, the
-    /// value needs `=`, so `serv --allow-upload inbox` serves `inbox` with uploads everywhere.
+    /// `DIR` is relative to the served folder, as in `--allow-upload=inbox`. With several or
+    /// named folders it starts with one's name, as in `--allow-upload=photos/inbox`. Like
+    /// --cors, the value needs `=`, so `serv --allow-upload inbox` serves `inbox` with uploads
+    /// everywhere.
     #[arg(long, value_name = "DIR", env = "SERV_ALLOW_UPLOAD", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     pub allow_upload: Option<String>,
 
@@ -293,7 +299,8 @@ pub struct Cli {
 
     /// Let visitors who aren't signed in read, everywhere or only under `=DIR`. Needs at least one user.
     ///
-    /// `DIR` is relative to the served folder, as in `--anonymous=pub`. Like --cors, the value
+    /// `DIR` is relative to the served folder, as in `--anonymous=pub`. With several or named
+    /// folders it starts with one's name, as in `--anonymous=photos/pub`. Like --cors, the value
     /// needs `=`, so `serv --anonymous pub` serves `pub` with anonymous reads everywhere.
     #[arg(long, value_name = "DIR", env = "SERV_ANONYMOUS", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     pub anonymous: Option<String>,
@@ -363,6 +370,11 @@ pub struct Cli {
     /// Read settings from a TOML config file. Flags and environment variables override it.
     #[arg(long, value_name = "FILE", env = "SERV_CONFIG")]
     pub config: Option<PathBuf>,
+
+    /// The names the config file gives its `path` entries, in order. Not a flag:
+    /// [`config_file::File::apply`] fills it.
+    #[arg(skip)]
+    pub file_path_names: Vec<Option<String>>,
 
     /// The config file's `[[user]]` entries. Not a flag: [`config_file::File::apply`] fills it.
     #[arg(skip)]
@@ -447,6 +459,7 @@ impl Cli {
         let explicit = explicit_ids(&matches);
         let auth_from_env = matches.value_source("auth") == Some(ValueSource::EnvVariable);
         let header_from_env = matches.value_source("header") == Some(ValueSource::EnvVariable);
+        let path_from_env = matches.value_source("path") == Some(ValueSource::EnvVariable);
         let mut cli = <Cli as FromArgMatches>::from_arg_matches_mut(&mut matches)
             .map_err(|e| e.format(&mut Cli::command()))?;
         if auth_from_env {
@@ -454,6 +467,9 @@ impl Cli {
         }
         if header_from_env {
             cli.header = split_env_lines(&cli.header);
+        }
+        if path_from_env {
+            cli.path = split_env_paths(cli.path);
         }
         if cli.hash_password.is_some() || cli.completions.is_some() || cli.manpage {
             return Ok(cli);
@@ -517,6 +533,29 @@ fn split_env_lines(values: &[String]) -> Vec<String> {
         .filter(|l| !l.trim().is_empty())
         .map(str::to_owned)
         .collect()
+}
+
+/// `SERV_PATH` holds one PATH per line, so several fit in one variable; blank lines are dropped.
+/// A value with no line break is the one PATH exactly as it is. So is one with only blank lines,
+/// which then fails as a missing path instead of serving the default folder.
+fn split_env_paths(values: Vec<PathBuf>) -> Vec<PathBuf> {
+    let has_break = |v: &PathBuf| v.as_os_str().as_encoded_bytes().contains(&b'\n');
+    if !values.iter().any(has_break) {
+        return values;
+    }
+    let mut paths = Vec::new();
+    for value in &values {
+        for line in value.as_os_str().as_encoded_bytes().split(|&b| b == b'\n') {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if !line.trim_ascii().is_empty() {
+                // SAFETY: the bytes come from an `OsStr` and are split next to ASCII `\r` and
+                // `\n`, which `from_encoded_bytes_unchecked` allows.
+                let line = unsafe { OsStr::from_encoded_bytes_unchecked(line) };
+                paths.push(PathBuf::from(line));
+            }
+        }
+    }
+    if paths.is_empty() { values } else { paths }
 }
 
 /// An empty `SERV_USERNAME`, `SERV_PASSWORD`, `SERV_AUTH` or `SERV_AUTH_FILE` counts as unset

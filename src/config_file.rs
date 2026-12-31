@@ -1,7 +1,8 @@
 //! The config file (`--config FILE`): a TOML file with a key for every flag.
 //!
 //! The key is the flag's arg id with `_` as `-` (`--no-dotfiles` is `no-dotfiles`). Short-only
-//! flags use their field name (`show-dir`, `index`, `open`, `cache`) and the folder is `path`.
+//! flags use their field name (`show-dir`, `index`, `open`, `cache`) and what is served is `path`:
+//! one path, or a list of paths and `{ name, path }` tables.
 //! There is no key for `--config`, `-v`, `-h` or `--hash-password`. The `[[user]]` and
 //! `[[access]]` lists are not flags, so they have no flag either.
 //!
@@ -74,6 +75,7 @@ macro_rules! keys {
             /// Sets each key on `cli` unless `explicit(arg_id)` says the flag or its variable
             /// was given, so flags beat env vars and env vars beat the file.
             pub fn apply(self, cli: &mut Cli, explicit: impl Fn(&str) -> bool) {
+                let path_names = self.path.as_ref().map(FilePaths::names);
                 // Whatever the flags override, the file still holds the passwords it holds.
                 cli.file_has_passwords = !self.user.is_empty()
                     || self.auth.is_some()
@@ -86,6 +88,10 @@ macro_rules! keys {
                         }
                     }
                 )*
+                // The names go with the paths: a flag or variable replaces both.
+                if cli.file_keys.contains(&"path") {
+                    cli.file_path_names = path_names.unwrap_or_default();
+                }
                 cli.file_users = self.user.into_iter().map(User::from).collect();
                 cli.file_access = self.access;
             }
@@ -94,7 +100,7 @@ macro_rules! keys {
 }
 
 keys! {
-    path: FilePath,
+    path: FilePaths,
     port: u16,
     address: Addresses,
     show_dir: bool,
@@ -168,27 +174,35 @@ pub struct FileUser {
 
 const USERS_SHAPE: &str = "expected a list of `[[user]]` tables";
 
-/// Rejects every scalar with [`USERS_SHAPE`] instead of serde's `invalid type: string "..."`,
-/// which would print a `USER:PASS` written in the wrong place.
-macro_rules! reject_scalars {
-    () => {
+/// Rejects every scalar but a string with `$shape` instead of serde's `invalid type: ...`, which
+/// would print the value.
+macro_rules! reject_non_strings {
+    ($shape:expr) => {
         fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
-            Err(E::custom(USERS_SHAPE))
+            Err(E::custom($shape))
         }
         fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
-            Err(E::custom(USERS_SHAPE))
+            Err(E::custom($shape))
         }
         fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-            Err(E::custom(USERS_SHAPE))
+            Err(E::custom($shape))
         }
         fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-            Err(E::custom(USERS_SHAPE))
-        }
-        fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
-            Err(E::custom(USERS_SHAPE))
+            Err(E::custom($shape))
         }
         fn visit_bytes<E: de::Error>(self, _: &[u8]) -> Result<Self::Value, E> {
-            Err(E::custom(USERS_SHAPE))
+            Err(E::custom($shape))
+        }
+    };
+}
+
+/// [`reject_non_strings`] for a value that can't be a string either, which would print a
+/// `USER:PASS` written in the wrong place.
+macro_rules! reject_scalars {
+    ($shape:expr) => {
+        reject_non_strings!($shape);
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+            Err(E::custom($shape))
         }
     };
 }
@@ -204,7 +218,7 @@ fn users<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<FileUser>, D::Error> {
             f.write_str(USERS_SHAPE)
         }
 
-        reject_scalars!();
+        reject_scalars!(USERS_SHAPE);
 
         fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
             let mut users = Vec::new();
@@ -227,7 +241,7 @@ fn users<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<FileUser>, D::Error> {
                     f.write_str(USERS_SHAPE)
                 }
 
-                reject_scalars!();
+                reject_scalars!(USERS_SHAPE);
 
                 fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<Table, A::Error> {
                     FileUser::deserialize(de::value::MapAccessDeserializer::new(map)).map(Table)
@@ -287,6 +301,139 @@ impl<'de> Deserialize<'de> for FilePath {
             return Err(de::Error::custom("a path can't be empty"));
         }
         Ok(FilePath(path))
+    }
+}
+
+const PATH_SHAPE: &str = "expected a path, or a list of paths and `{ name, path }` tables";
+
+/// `path`: one path, or a list of paths and `{ name = "...", path = "..." }` tables. A path is
+/// always literal, never split at `=`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilePaths(pub Vec<NamedPath>);
+
+/// One `path` entry. `name` is set by the table form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedPath {
+    pub name: Option<String>,
+    pub path: PathBuf,
+}
+
+impl FilePaths {
+    /// Each entry's name, in the order of the paths.
+    fn names(&self) -> Vec<Option<String>> {
+        self.0.iter().map(|entry| entry.name.clone()).collect()
+    }
+}
+
+impl Rebase for FilePaths {
+    fn rebase(&mut self, dir: &Path) {
+        for entry in &mut self.0 {
+            entry.path = dir.join(&entry.path);
+        }
+    }
+}
+
+impl From<FilePaths> for Vec<PathBuf> {
+    fn from(v: FilePaths) -> Vec<PathBuf> {
+        v.0.into_iter().map(|entry| entry.path).collect()
+    }
+}
+
+fn non_empty_path<E: de::Error>(path: &str) -> Result<PathBuf, E> {
+    if path.is_empty() {
+        return Err(E::custom("a path can't be empty"));
+    }
+    Ok(PathBuf::from(path))
+}
+
+/// A string in a `path` table. Any other value is an error that does not include it.
+fn text<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    match OrAnything::<String>::deserialize(d)? {
+        OrAnything::Value(s) => Ok(s),
+        OrAnything::Other(_) => Err(de::Error::custom("expected a string")),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PathTable {
+    #[serde(deserialize_with = "text")]
+    name: String,
+    #[serde(deserialize_with = "text")]
+    path: String,
+}
+
+/// One entry of the `path` list.
+struct Entry(NamedPath);
+
+impl<'de> Deserialize<'de> for Entry {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Entry, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Entry;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str(PATH_SHAPE)
+            }
+
+            reject_non_strings!(PATH_SHAPE);
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Entry, E> {
+                let path = non_empty_path(v)?;
+                Ok(Entry(NamedPath { name: None, path }))
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(self, _: A) -> Result<Entry, A::Error> {
+                Err(de::Error::custom(PATH_SHAPE))
+            }
+
+            fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<Entry, A::Error> {
+                let table = PathTable::deserialize(de::value::MapAccessDeserializer::new(map))?;
+                let path = non_empty_path(&table.path)?;
+                Ok(Entry(NamedPath {
+                    name: Some(table.name),
+                    path,
+                }))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+impl<'de> Deserialize<'de> for FilePaths {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<FilePaths, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = FilePaths;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str(PATH_SHAPE)
+            }
+
+            reject_non_strings!(PATH_SHAPE);
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<FilePaths, E> {
+                let path = non_empty_path(v)?;
+                Ok(FilePaths(vec![NamedPath { name: None, path }]))
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<FilePaths, A::Error> {
+                let mut paths = Vec::new();
+                while let Some(Entry(entry)) = seq.next_element()? {
+                    paths.push(entry);
+                }
+                if paths.is_empty() {
+                    return Err(de::Error::custom("a list of paths can't be empty"));
+                }
+                Ok(FilePaths(paths))
+            }
+
+            // A table is only a list entry, so `name` can't be given to the one-path form.
+            fn visit_map<A: de::MapAccess<'de>>(self, _: A) -> Result<FilePaths, A::Error> {
+                Err(de::Error::custom(PATH_SHAPE))
+            }
+        }
+        d.deserialize_any(V)
     }
 }
 
@@ -549,7 +696,7 @@ mod tests {
             max-upload = "2G"
             no-dotfiles = true
             "#);
-        assert_eq!(f.path.map(|p| p.0), Some(PathBuf::from("public")));
+        assert_eq!(f.path.map(Vec::from), Some(vec![PathBuf::from("public")]));
         assert_eq!(f.port, Some(9000));
         assert_eq!(
             f.address,
@@ -758,7 +905,7 @@ mod tests {
         .unwrap();
         let f = load(&file).unwrap();
         let paths = |p: Option<FilePath>| p.map(|p| p.0);
-        assert_eq!(paths(f.path), Some(dir.path().join("site")));
+        assert_eq!(f.path.map(Vec::from), Some(vec![dir.path().join("site")]));
         assert_eq!(paths(f.cert), Some(abs), "absolute paths are kept");
         assert_eq!(paths(f.key), Some(dir.path().join("keys/k.pem")));
         assert_eq!(paths(f.mimetypes), Some(dir.path().join("m.types")));
@@ -775,7 +922,7 @@ mod tests {
     fn load_leaves_paths_alone_for_a_file_in_the_current_folder() {
         let mut f = ok("path = \"site\"");
         f.rebase(Path::new(""));
-        assert_eq!(f.path.map(|p| p.0), Some(PathBuf::from("site")));
+        assert_eq!(f.path.map(Vec::from), Some(vec![PathBuf::from("site")]));
     }
 
     #[test]

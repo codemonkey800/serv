@@ -241,13 +241,18 @@ fn check_user(name_source: &str, password_source: &str, user: &User) -> Result<(
 
 impl Config {
     pub fn from_args(cli: Cli) -> Config {
-        // A path from the config file is literal: it is never split at `=`.
+        // A path from the config file is literal: it is never split at `=`, and the file says
+        // what each is called.
         let root_names = if cli.file_keys.contains(&"path") {
-            RootNames::Given(Vec::new())
+            RootNames::Given(cli.file_path_names)
         } else {
             RootNames::InPath
         };
-        let root = cli.path.unwrap_or_else(|| default_root_in(Path::new(".")));
+        let mut paths = cli.path.into_iter();
+        let root = paths
+            .next()
+            .unwrap_or_else(|| default_root_in(Path::new(".")));
+        let more_roots = paths.collect();
         let cors = optional_value(cli.cors, "").map(|s| {
             s.split(',')
                 .map(str::trim)
@@ -304,7 +309,7 @@ impl Config {
         }
         Config {
             root,
-            more_roots: Vec::new(),
+            more_roots,
             root_names,
             port: cli.port,
             address,

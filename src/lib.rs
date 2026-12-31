@@ -89,8 +89,7 @@ pub async fn run(mut config: Config) -> Result<()> {
     if roots.has_top() {
         banner::print_roots(&config, roots.mounts(), port.unwrap_or(0));
     } else {
-        let root = std::fs::canonicalize(&config.root)?;
-        banner::print(&config, &root, port.unwrap_or(0));
+        banner::print(&config, &roots.mounts()[0].root.canon, port.unwrap_or(0));
     }
     if let Some(path) = &config.open {
         match open_url(&config, port, path) {

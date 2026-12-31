@@ -1086,7 +1086,7 @@ fn hash_password_parses_a_scheme_only_after_equals() {
     // Without `=`, the next word is the folder to serve, not the scheme.
     let cli = parse_cli(&["--hash-password", "sha512"]).unwrap();
     assert_eq!(cli.hash_password, Some(Scheme::Argon2id));
-    assert_eq!(cli.path, Some(PathBuf::from("sha512")));
+    assert_eq!(cli.path, vec![PathBuf::from("sha512")]);
     assert_eq!(parse_cli(&[]).unwrap().hash_password, None);
 }
 
