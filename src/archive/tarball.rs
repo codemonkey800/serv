@@ -8,7 +8,6 @@
 //!
 //! The module is not named `tar`, which would clash with the crate.
 
-use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -135,24 +134,18 @@ fn append_item<W: Write>(
     if item.is_dir {
         return append_dir(builder, &format!("{}/", item.rel), item);
     }
-    let file = match fs::File::open(&item.path) {
-        Ok(f) => f,
+    let opened = match crate::opened::file(&item.path) {
+        Ok(opened) => opened,
         Err(e) => {
             tracing::debug!("skipping {} in a download: {e}", item.path.display());
             return Ok(());
         }
     };
     // The header states the size, so it comes from the open file and no other count is written.
-    let size = match file.metadata() {
-        Ok(m) if m.is_file() => m.len(),
-        _ => {
-            tracing::debug!("skipping {} in a download: not a file", item.path.display());
-            return Ok(());
-        }
-    };
-    let mut header = header_for(item, EntryType::Regular);
+    let size = opened.meta.len();
+    let mut header = header_for(&item.stamped(&opened.meta), EntryType::Regular);
     header.set_size(size);
-    let mut data = ExactReader::new(file, size, &item.path, cancelled);
+    let mut data = ExactReader::new(opened.file, size, &item.path, cancelled);
     builder.append_data(&mut header, &item.rel, &mut data)
 }
 
@@ -282,6 +275,7 @@ impl Write for ChannelWriter {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::path::Path;
 
     use futures_util::StreamExt;

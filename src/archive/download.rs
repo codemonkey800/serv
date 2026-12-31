@@ -4,6 +4,10 @@
 //! formats. The tar writers live in [`super::tarball`]. The walk reads each folder through
 //! [`crate::dir_limit`], so no folder holds more than a bounded number of names in memory.
 //!
+//! Folders are listed by name, but every entry that goes into an archive is opened at its real
+//! location through [`crate::opened`]: folders by the walk, files by the writer. An entry that
+//! is no longer what was judged there is left out.
+//!
 //! For a zip, a blocking walker feeds a bounded channel; an async task writes each file into an
 //! async_zip writer over a duplex pipe, and the pipe's read half is the response body. Every
 //! stage is bounded, so a slow client slows the walk, and a dropped client breaks the pipe,
@@ -141,14 +145,23 @@ impl Format {
 pub(super) struct Item {
     /// Path inside the archive, `/`-separated, without a trailing `/`.
     pub(super) rel: String,
+    /// The entry's real (canonical) location, the one the read filter judged. It is what
+    /// gets opened, and can differ from the walk's path to it, which may go through links.
     pub(super) path: PathBuf,
     pub(super) is_dir: bool,
+    /// This and `mode` are those of the opened folder or file. The walk leaves them empty for
+    /// a file: the writer that opens it fills them in with [`Item::stamped`].
     pub(super) mtime: Option<SystemTime>,
     #[cfg_attr(not(unix), allow(dead_code))]
     pub(super) mode: u32,
 }
 
 impl Item {
+    /// The item with the time and mode of `meta`, that of the file opened for it.
+    pub(super) fn stamped(&self, meta: &fs::Metadata) -> Item {
+        item(self.rel.clone(), self.path.clone(), meta)
+    }
+
     /// The Unix permission bits to store: the file's `mode & 0o7777` on Unix, and 755 for a
     /// folder or 644 for a file when that is 0 or off Unix.
     pub(super) fn unix_mode(&self) -> u32 {
@@ -244,13 +257,15 @@ async fn write_zip<W: AsyncWrite + Unpin>(
             zip.write_entry_whole(entry, &[]).await.map_err(zip_err)?;
             continue;
         }
-        let mut file = match tokio::fs::File::open(&item.path).await {
-            Ok(f) => f,
+        let opened = match crate::opened::file_async(item.path.clone()).await {
+            Ok(opened) => opened,
             Err(e) => {
                 tracing::debug!("skipping {} in a download: {e}", item.path.display());
                 continue;
             }
         };
+        let item = item.stamped(&opened.meta);
+        let mut file = tokio::fs::File::from_std(opened.file);
         let method = if stored(&item.rel) {
             Compression::Stored
         } else {
@@ -354,7 +369,7 @@ fn walk_parts(
     for part in parts {
         let prefix = part.name.as_deref().map(sanitize_component);
         if let Some(rel) = &prefix {
-            let meta = fs::metadata(&part.dir)?;
+            let meta = crate::opened::dir(&part.dir)?;
             sink(item(rel.clone(), part.dir.clone(), &meta))?;
         }
         walk_tree(
@@ -387,8 +402,9 @@ fn item(rel: String, path: PathBuf, meta: &fs::Metadata) -> Item {
 /// One open directory of the depth-first walk.
 struct Frame {
     path: PathBuf,
-    /// The directory's real location, when known: a path under a followed link isn't one.
-    real: Option<PathBuf>,
+    /// The directory's real location: the folder that is listed, and that its children are
+    /// opened in. `path` may reach it through a followed link.
+    real: PathBuf,
     /// The children still to visit, in name order: name, is a symlink, is a folder (not
     /// following links).
     children: std::vec::IntoIter<(OsString, bool, bool)>,
@@ -404,11 +420,11 @@ enum ReadError {
     Unreadable(io::Error),
 }
 
-/// Reads the names in `path` and charges them to `seen`. Nothing is kept past `max_entries`,
+/// Reads the names in `real` and charges them to `seen`. Nothing is kept past `max_entries`,
 /// nor past `opts.max_dir_children` for this one directory.
 fn open_frame(
     path: PathBuf,
-    real: Option<PathBuf>,
+    real: PathBuf,
     opts: &WalkOpts,
     max_entries: usize,
     seen: &mut usize,
@@ -416,7 +432,7 @@ fn open_frame(
     let left = max_entries - *seen;
     let limit = opts.max_dir_children.min(left);
     let mut children = Vec::new();
-    match crate::dir_limit::read_dir(&path, limit) {
+    match crate::dir_limit::read_dir(&real, limit) {
         Ok(iter) => {
             for item in iter {
                 match item {
@@ -488,7 +504,7 @@ fn walk_tree(
         .and_then(|rel| opts.roots.fs_path(rel))
         .unwrap_or_else(|| dir.to_path_buf());
     let mut stack = Vec::new();
-    match open_frame(dir.to_path_buf(), Some(top_real), opts, max_entries, seen) {
+    match open_frame(dir.to_path_buf(), top_real, opts, max_entries, seen) {
         Ok(frame) => stack.push(frame),
         Err(ReadError::Fatal(e)) => return Err(e),
         Err(ReadError::Unreadable(_)) => return Ok(()),
@@ -533,12 +549,13 @@ fn walk_tree(
         } else {
             None
         };
-        let real = if is_symlink {
-            canon.clone()
-        } else {
-            frame.real.as_ref().map(|parent| parent.join(&name))
+        // Where the entry really is: what is judged here, and what gets opened.
+        let real = match canon {
+            Some(canon) => canon,
+            None if is_symlink => continue,
+            None => frame.real.join(&name),
         };
-        if check && !readable(is_symlink, is_dir, real.as_deref(), opts) {
+        if check && !readable(is_symlink, is_dir, &real, opts) {
             continue;
         }
         if depth > max_depth {
@@ -546,6 +563,7 @@ fn walk_tree(
                 "folder download exceeds depth {max_depth}"
             )));
         }
+        // By name, only to tell the kinds apart: nothing else of it goes into the archive.
         let meta = match meta {
             Some(m) => m,
             None => match fs::metadata(&path) {
@@ -553,8 +571,9 @@ fn walk_tree(
                 Err(_) => continue,
             },
         };
-        // Only folders and regular files: never block on a FIFO or a device.
-        if !meta.is_dir() && !meta.is_file() {
+        // Only folders and regular files: never block on a FIFO or a device. One that changed
+        // from file to folder or back since it was listed was judged as something else.
+        if (!meta.is_dir() && !meta.is_file()) || meta.is_dir() != is_dir {
             continue;
         }
         let Some(mut rel) = archive_path(&path, dir) else {
@@ -571,16 +590,26 @@ fn walk_tree(
                 format!("folder download has colliding archive path {rel:?}"),
             ));
         }
-        let item = item(rel, path.clone(), &meta);
-        sink(item)?;
-        if !meta.is_dir() {
+        if !is_dir {
+            sink(Item {
+                rel,
+                path: real,
+                is_dir: false,
+                mtime: None,
+                mode: 0,
+            })?;
             continue;
         }
+        let folder = match crate::opened::dir(&real) {
+            Ok(meta) => meta,
+            Err(e) => {
+                tracing::debug!("skipping {} in a download: {e}", real.display());
+                continue;
+            }
+        };
+        sink(item(rel, real.clone(), &folder))?;
         // A link back to a folder being walked is sent as a folder but not opened.
-        if is_symlink
-            && let Some(c) = &canon
-            && stack.iter().any(|f| f.real.as_ref() == Some(c))
-        {
+        if is_symlink && stack.iter().any(|f| f.real == real) {
             continue;
         }
         match open_frame(path, real, opts, max_entries, seen) {
@@ -593,10 +622,10 @@ fn walk_tree(
     }
 }
 
-/// Whether the caller may read what an entry really is. `real` is its real location, when
-/// known. A plain file takes its folder's answer, which was checked when the walk entered it.
-fn readable(is_symlink: bool, is_dir: bool, real: Option<&Path>, opts: &WalkOpts) -> bool {
-    let rel = real.and_then(|path| opts.roots.rel_of(path));
+/// Whether the caller may read what an entry really is, at its real location `real`. A plain
+/// file takes its folder's answer, which was checked when the walk entered it.
+fn readable(is_symlink: bool, is_dir: bool, real: &Path, opts: &WalkOpts) -> bool {
+    let rel = opts.roots.rel_of(real);
     match rel.as_deref() {
         Some(rel) if opts.names.hides_real(rel) => false,
         Some(rel) if is_symlink || is_dir => opts.filter.allows_path(rel),
@@ -865,6 +894,217 @@ mod tests {
         }
         for n in ["a.txt", "b.svg", "c.json", "d", "e.wav", "f.ttf"] {
             assert!(!stored(n), "{n}");
+        }
+    }
+
+    #[cfg(unix)]
+    mod swapped {
+        use std::io::{Cursor, Read};
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::time::{Duration, UNIX_EPOCH};
+
+        use futures_util::StreamExt;
+        use tokio::sync::Semaphore;
+
+        use super::*;
+        use crate::archive::tarball;
+
+        /// One entry of a finished archive.
+        struct Entry {
+            name: String,
+            data: Vec<u8>,
+            mode: u32,
+            year: u16,
+        }
+
+        const FORMATS: [Format; 2] = [Format::Tar, Format::Zip];
+
+        /// `top/a.txt`, `top/sub/f.txt` and `top/z.txt` to be archived, and an `outside`
+        /// folder with a file of the same name as the one in `sub`.
+        fn tree() -> (tempfile::TempDir, PathBuf) {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = tmp.path().canonicalize().unwrap();
+            touch(&base.join("top/sub"), &[]);
+            touch(&base.join("outside"), &[]);
+            for (file, text) in [
+                ("top/a.txt", "first"),
+                ("top/sub/f.txt", "inside"),
+                ("top/z.txt", "last"),
+                ("outside/f.txt", "OUTSIDE"),
+                ("outside/secret.txt", "OUTSIDE"),
+            ] {
+                fs::write(base.join(file), text).unwrap();
+            }
+            (tmp, base)
+        }
+
+        /// Puts a link to `target` where the folder at `path` was.
+        fn swap_for_link(path: PathBuf, target: PathBuf) -> impl FnOnce() + Send + 'static {
+            move || {
+                let mut aside = path.clone().into_os_string();
+                aside.push(".aside");
+                fs::rename(&path, aside).unwrap();
+                symlink(target, path).unwrap();
+            }
+        }
+
+        /// Archives what is in `dir` with the real stream functions.
+        async fn archive(dir: &Path, name: Option<&str>, format: Format) -> io::Result<Vec<u8>> {
+            let parts = vec![Part {
+                name: name.map(str::to_owned),
+                dir: dir.to_path_buf(),
+            }];
+            let opts = opts_in(dir, 100);
+            let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+            let stream = match format {
+                Format::Zip => stream_parts(parts, opts, permit).boxed(),
+                Format::Tar => tarball::stream_parts(parts, opts, false, permit).boxed(),
+                Format::TarGz => unreachable!("gzip only wraps the tar"),
+            };
+            let chunks: Vec<_> = stream.collect().await;
+            let mut out = Vec::new();
+            for chunk in chunks {
+                out.extend_from_slice(&chunk?);
+            }
+            Ok(out)
+        }
+
+        async fn entries(dir: &Path, format: Format) -> Vec<Entry> {
+            let bytes = archive(dir, None, format).await.unwrap();
+            let mut out = Vec::new();
+            if format == Format::Zip {
+                let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+                for i in 0..zip.len() {
+                    let mut e = zip.by_index(i).unwrap();
+                    let mut data = Vec::new();
+                    e.read_to_end(&mut data).unwrap();
+                    out.push(Entry {
+                        name: e.name().unwrap().into_owned(),
+                        mode: e.unix_mode().unwrap() & 0o777,
+                        year: e.last_modified().unwrap().year(),
+                        data,
+                    });
+                }
+            } else {
+                for e in ::tar::Archive::new(&bytes[..]).entries().unwrap() {
+                    let mut e = e.unwrap();
+                    let mut data = Vec::new();
+                    e.read_to_end(&mut data).unwrap();
+                    assert_eq!(e.header().size().unwrap(), data.len() as u64);
+                    let secs = e.header().mtime().unwrap();
+                    out.push(Entry {
+                        name: e.path().unwrap().to_string_lossy().into_owned(),
+                        mode: e.header().mode().unwrap(),
+                        year: crate::archive::civil(UNIX_EPOCH + Duration::from_secs(secs)).0
+                            as u16,
+                        data,
+                    });
+                }
+            }
+            out
+        }
+
+        fn names(entries: &[Entry]) -> Vec<&str> {
+            entries.iter().map(|e| e.name.as_str()).collect()
+        }
+
+        #[tokio::test]
+        async fn a_folder_swapped_before_the_walk_opens_it_is_left_out() {
+            for format in FORMATS {
+                let (_tmp, base) = tree();
+                let sub = base.join("top/sub");
+                crate::opened::hook::before_open(
+                    &sub,
+                    swap_for_link(sub.clone(), base.join("outside")),
+                );
+                let got = entries(&base.join("top"), format).await;
+                assert_eq!(names(&got), ["a.txt", "z.txt"], "{format:?}");
+                assert_eq!(got[0].data, b"first");
+                assert_eq!(got[1].data, b"last");
+                assert!(sub.is_symlink(), "the swap happened");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_file_whose_folder_is_swapped_before_the_writer_opens_it_is_left_out() {
+            for format in FORMATS {
+                let (_tmp, base) = tree();
+                let sub = base.join("top/sub");
+                crate::opened::hook::before_open(
+                    &sub.join("f.txt"),
+                    swap_for_link(sub.clone(), base.join("outside")),
+                );
+                let got = entries(&base.join("top"), format).await;
+                assert_eq!(names(&got), ["a.txt", "sub/", "z.txt"], "{format:?}");
+                assert!(got.iter().all(|e| e.data != b"OUTSIDE"));
+                assert_eq!(got[2].data, b"last");
+                assert!(sub.is_symlink(), "the swap happened");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_file_is_described_as_it_was_opened() {
+            for format in FORMATS {
+                let (_tmp, base) = tree();
+                let file = base.join("top/a.txt");
+                let changed = file.clone();
+                // After the walk has seen the file, before the writer opens it.
+                crate::opened::hook::before_open(&file, move || {
+                    fs::write(&changed, "a longer text than before").unwrap();
+                    fs::set_permissions(&changed, fs::Permissions::from_mode(0o700)).unwrap();
+                    fs::File::options()
+                        .write(true)
+                        .open(&changed)
+                        .unwrap()
+                        // 2001-09-09.
+                        .set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+                        .unwrap();
+                });
+                let got = entries(&base.join("top"), format).await;
+                assert_eq!(got[0].name, "a.txt");
+                assert_eq!(got[0].data, b"a longer text than before", "{format:?}");
+                assert_eq!((got[0].mode, got[0].year), (0o700, 2001), "{format:?}");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_swapped_top_folder_of_a_named_part_fails_the_download() {
+            for format in FORMATS {
+                let (_tmp, base) = tree();
+                let top = base.join("top");
+                crate::opened::hook::before_open(
+                    &top,
+                    swap_for_link(top.clone(), base.join("outside")),
+                );
+                let err = archive(&top, Some("top"), format).await.unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::NotFound, "{format:?}");
+            }
+        }
+
+        #[test]
+        fn an_entry_that_changed_kind_since_it_was_listed_is_left_out() {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().canonicalize().unwrap();
+            touch(&dir, &["a", "b", "c"]);
+            let mut seen = Vec::new();
+            walk_with_limits(
+                &dir,
+                &opts_in(&dir, 100),
+                1_000,
+                MAX_DEPTH,
+                || false,
+                |item| {
+                    // `b` was listed as a file.
+                    if item.rel == "a" {
+                        fs::remove_file(dir.join("b")).unwrap();
+                        touch(&dir.join("b"), &["inner"]);
+                    }
+                    seen.push(item.rel);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(seen, ["a", "c"]);
         }
     }
 }

@@ -387,8 +387,7 @@ pub struct ZipIndex {
 }
 
 impl ZipIndex {
-    fn parse(path: &Path) -> Result<ZipIndex, ArchiveError> {
-        let file = File::open(path)?;
+    fn parse(file: File) -> Result<ZipIndex, ArchiveError> {
         let len = file.metadata()?.len();
         let parse_budget = Arc::new(AtomicUsize::new(MAX_INDEX_BYTES));
         let mut reader = SharedFile {
@@ -765,14 +764,17 @@ impl ZipCache {
     /// The parsed index of the archive at the canonical path `path`. Concurrent
     /// callers with the same file stamp share one parse and its result.
     pub async fn open(self: &Arc<Self>, path: &Path) -> ParseResult {
-        let meta = tokio::fs::metadata(path).await.map_err(ArchiveError::Io)?;
-        if !meta.is_file() {
-            return Err(Arc::new(ArchiveError::Invalid));
-        }
+        // The stamp and the parse both come from this handle, not from the name.
+        let opened = crate::opened::file_async(path.to_path_buf())
+            .await
+            .map_err(|e| match e.kind() {
+                io::ErrorKind::InvalidInput => ArchiveError::Invalid,
+                _ => ArchiveError::Io(e),
+            })?;
         let key = Key {
             path: path.to_path_buf(),
-            len: meta.len(),
-            mtime: meta.modified().ok(),
+            len: opened.meta.len(),
+            mtime: opened.meta.modified().ok(),
         };
         let mut result = {
             let mut state = self.lock();
@@ -788,7 +790,7 @@ impl ZipCache {
                 let (tx, rx) = watch::channel(None);
                 state.in_flight.insert(key.clone(), rx.clone());
                 // The parse belongs to the cache so it survives request cancellation.
-                tokio::spawn(Arc::clone(self).parse_and_cache(key, tx));
+                tokio::spawn(Arc::clone(self).parse_and_cache(key, opened.file, tx));
                 rx
             }
         };
@@ -799,8 +801,13 @@ impl ZipCache {
         result.as_ref().unwrap().clone()
     }
 
-    async fn parse_and_cache(self: Arc<Self>, key: Key, tx: watch::Sender<Option<ParseResult>>) {
-        let result = self.parse(&key.path).await.map(Arc::new).map_err(Arc::new);
+    async fn parse_and_cache(
+        self: Arc<Self>,
+        key: Key,
+        file: File,
+        tx: watch::Sender<Option<ParseResult>>,
+    ) {
+        let result = self.parse(file).await.map(Arc::new).map_err(Arc::new);
         let mut state = self.lock();
         state.in_flight.remove(&key);
         match &result {
@@ -817,17 +824,16 @@ impl ZipCache {
         tx.send_replace(Some(result));
     }
 
-    async fn parse(&self, path: &Path) -> Result<ZipIndex, ArchiveError> {
+    async fn parse(&self, file: File) -> Result<ZipIndex, ArchiveError> {
         let permit = Arc::clone(&self.permits)
             .acquire_owned()
             .await
             .map_err(|_| ArchiveError::Invalid)?;
-        let path = path.to_path_buf();
         #[cfg(test)]
         self.parse_count.fetch_add(1, Relaxed);
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            ZipIndex::parse(&path)
+            ZipIndex::parse(file)
         })
         .await
         .map_err(|e| ArchiveError::Io(io::Error::other(e)))?
@@ -918,7 +924,10 @@ mod tests {
             "a".repeat(MAX_NAME_BYTES),
         ] {
             write_zip(&path, &name);
-            assert_eq!(ZipIndex::parse(&path).unwrap().len(), 1);
+            assert_eq!(
+                ZipIndex::parse(File::open(&path).unwrap()).unwrap().len(),
+                1
+            );
         }
         for name in [
             vec!["a"; MAX_NAME_SEGMENTS + 1].join("/"),
@@ -926,7 +935,7 @@ mod tests {
         ] {
             write_zip(&path, &name);
             assert!(matches!(
-                ZipIndex::parse(&path),
+                ZipIndex::parse(File::open(&path).unwrap()),
                 Err(ArchiveError::EntryNameTooLarge)
             ));
         }
@@ -950,7 +959,10 @@ mod tests {
         let mut bytes = zip.finish().unwrap().into_inner();
         assert!(bytes.len() < MAX_INDEX_BYTES);
         std::fs::write(&path, &bytes).unwrap();
-        assert_eq!(ZipIndex::parse(&path).unwrap().len(), 280);
+        assert_eq!(
+            ZipIndex::parse(File::open(&path).unwrap()).unwrap().len(),
+            280
+        );
 
         // Replace the ASCII comments with CP437 box-drawing characters. ZIP
         // keeps these original bytes plus three UTF-8 bytes per character.
@@ -966,7 +978,7 @@ mod tests {
         }
         std::fs::write(&path, bytes).unwrap();
         assert!(matches!(
-            ZipIndex::parse(&path),
+            ZipIndex::parse(File::open(&path).unwrap()),
             Err(ArchiveError::IndexTooLarge)
         ));
     }
@@ -993,7 +1005,7 @@ mod tests {
         zip.finish().unwrap().into_inner().unwrap();
 
         PARSE_ALLOCATIONS.set(Some((0, 0)));
-        let result = ZipIndex::parse(&path);
+        let result = ZipIndex::parse(File::open(&path).unwrap());
         let (_, peak) = PARSE_ALLOCATIONS.take().unwrap();
         assert!(matches!(result, Err(ArchiveError::IndexTooLarge)));
         assert!(
@@ -1090,7 +1102,7 @@ mod tests {
     #[tokio::test]
     async fn shares_and_caches_refused_archive_parses() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("refused.zip");
+        let path = dir.path().canonicalize().unwrap().join("refused.zip");
         write_zip(&path, &"a".repeat(MAX_NAME_BYTES + 1));
         let cache = Arc::new(ZipCache::new(&Config::for_root(dir.path())));
 
@@ -1106,6 +1118,37 @@ mod tests {
         write_zip(&path, "ok.txt");
         assert_eq!(cache.open(&path).await.unwrap().len(), 1);
         assert_eq!(cache.parse_count.load(Relaxed), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_zip_whose_folder_became_a_link_is_not_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let (folder, outside) = (base.join("in"), base.join("outside"));
+        for (dir, name) in [(&folder, "checked.txt"), (&outside, "other.txt")] {
+            std::fs::create_dir(dir).unwrap();
+            write_zip(&dir.join("a.zip"), name);
+        }
+        let path = folder.join("a.zip");
+        let cache = Arc::new(ZipCache::new(&Config::for_root(&base)));
+        let aside = base.join("aside");
+        crate::opened::hook::before_open(&path, move || {
+            std::fs::rename(&folder, aside).unwrap();
+            std::os::unix::fs::symlink(&outside, &folder).unwrap();
+        });
+
+        let Err(err) = cache.open(&path).await else {
+            panic!("opened");
+        };
+        assert!(
+            matches!(err.as_ref(), ArchiveError::Io(e) if e.kind() == io::ErrorKind::NotFound),
+            "{err}"
+        );
+        assert_eq!(cache.cached(), 0);
+        assert_eq!(cache.parse_count.load(Relaxed), 0);
+        // The swap did happen: by name, the path now leads to the other zip.
+        assert!(ZipIndex::parse(File::open(&path).unwrap()).is_ok());
     }
 
     #[test]
