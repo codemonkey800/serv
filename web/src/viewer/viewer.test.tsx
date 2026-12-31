@@ -14,6 +14,8 @@ import { openSave, type SaveRequest } from '../save';
 import { resetSaveSupport } from '../save/photos';
 import { clearPreloads } from './preload';
 import { folderSiblings, sameTypeFilter, stepIndex } from './siblings';
+// The frame loads this lazily. A first import inside a test can outlast its timeout on a busy machine.
+import '../viewers/video';
 
 vi.mock('../save', async (orig) => ({ ...(await orig<typeof import('../save')>()), openSave: vi.fn() }));
 
@@ -812,7 +814,7 @@ describe('Save to Photos', () => {
     vi.spyOn(HTMLMediaElement.prototype, 'canPlayType').mockReturnValue('maybe');
     const pause = vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {});
     const { container } = await show('/p/d.mp4?view');
-    // The video viewer is lazy, and its first import can take longer than settle().
+    // The video viewer is lazy.
     await vi.waitFor(() => expect(container.querySelector('.vstage video')).not.toBeNull(), { timeout: 5000 });
     await settle();
     pause.mockClear();
