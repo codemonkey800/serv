@@ -139,9 +139,10 @@ fn check(
     }
 }
 
-/// A missing path under a link into a folder the caller can't read must answer as a refusal,
-/// not a 404: a 404 would show which names exist there. Only with more than one rule, and never
-/// for a root that is one file.
+/// A path that finds nothing under a link into a folder the caller can't read must answer as a
+/// refusal, not a 404: a 404 would show which names exist there. That is a missing name, and
+/// also a path that runs on past a file or reaches a broken link or a link loop. Only with more
+/// than one rule, and never for a root that is one file.
 pub(crate) fn denied_when_missing(
     access: &Access,
     caller: &Caller,
@@ -157,14 +158,13 @@ pub(crate) fn denied_when_missing(
     };
     match roots.real_of_new(&target) {
         Ok(real) => !access.can(caller, &real, Op::Read),
-        // Under a file, say. With a top level that file may be in another root, reached by a
-        // link, so the deepest thing that is there decides.
-        Err(_) if roots.has_top() => target
+        // Past a file, a broken link or a loop. It may be in a closed folder, or with a top
+        // level another root, reached by a link, so the deepest thing that is there decides.
+        Err(_) => target
             .ancestors()
             .find_map(|path| std::fs::canonicalize(path).ok())
             .and_then(|canon| roots.rel_of(&canon).map(|real| real.into_owned()))
             .is_some_and(|real| !access.can(caller, &real, Op::Read)),
-        Err(_) => false,
     }
 }
 
@@ -534,6 +534,66 @@ mod tests {
         let s = state(&tmp);
         let r = resolve_read(&s, &asker(bob()), "/pub/link/nope.txt").await;
         assert!(matches!(r, Err(ReadError::Denied(_))));
+    }
+
+    /// Who may not read `/private`: each caller gets the refusal there, and a user who may
+    /// gets a 404. With one rule there is nothing to refuse.
+    #[cfg(unix)]
+    async fn refused_past_the_closed_link(tmp: &TempDir, path: &str) {
+        let mut s = state(tmp);
+        for caller in [bob(), Caller::Anonymous] {
+            let r = resolve_read(&s, &asker(caller.clone()), path).await;
+            assert!(matches!(r, Err(ReadError::Denied(_))), "{path} {caller:?}");
+        }
+        let r = resolve_read(&s, &asker(alice()), path).await;
+        assert!(
+            matches!(r, Err(ReadError::Path(PathError::NotFound))),
+            "{path} as alice"
+        );
+        s.access = Access::from_rules(vec![rule("", Grants::anyone(Ops::READ))]).into();
+        let r = resolve_read(&s, &asker(bob()), path).await;
+        assert!(
+            matches!(r, Err(ReadError::Path(PathError::NotFound))),
+            "{path} with one rule"
+        );
+    }
+
+    /// Where every caller can read, `path` is just missing.
+    #[cfg(unix)]
+    async fn not_found_for_everyone(tmp: &TempDir, path: &str) {
+        let s = state(tmp);
+        for caller in [alice(), bob(), Caller::Anonymous] {
+            let r = resolve_read(&s, &asker(caller.clone()), path).await;
+            assert!(
+                matches!(r, Err(ReadError::Path(PathError::NotFound))),
+                "{path} {caller:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_path_past_a_file_under_a_closed_link_is_refused() {
+        let tmp = tree();
+        symlink(tmp.path().join("private"), tmp.path().join("pub/link")).unwrap();
+        refused_past_the_closed_link(&tmp, "/pub/link/s.txt/x").await;
+        not_found_for_everyone(&tmp, "/pub/p.txt/x").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_broken_link_under_a_closed_link_is_refused() {
+        let tmp = tree();
+        symlink(tmp.path().join("private"), tmp.path().join("pub/link")).unwrap();
+        symlink("gone", tmp.path().join("private/dangling")).unwrap();
+        symlink("gone", tmp.path().join("pub/dangling")).unwrap();
+        symlink("loop", tmp.path().join("private/loop")).unwrap();
+        refused_past_the_closed_link(&tmp, "/pub/link/dangling").await;
+        refused_past_the_closed_link(&tmp, "/pub/link/dangling/x").await;
+        refused_past_the_closed_link(&tmp, "/pub/link/loop").await;
+        refused_past_the_closed_link(&tmp, "/pub/link/loop/x").await;
+        not_found_for_everyone(&tmp, "/pub/dangling").await;
+        not_found_for_everyone(&tmp, "/pub/dangling/x").await;
     }
 
     #[tokio::test]

@@ -233,11 +233,21 @@ async fn a_missing_scope_below_a_link_into_a_closed_folder_is_not_a_404() {
 async fn a_file_scope_below_a_link_into_a_closed_folder_matches_a_missing_scope() {
     let srv = standard(|_| {}).await;
     symlink("../private", srv.path("pub/dlink")).unwrap();
+    symlink("no-such-target", srv.path("private/dangling")).unwrap();
+    // Past a file and at a broken link there is nothing, which only a reader there learns.
+    let nothing = ["/pub/dlink/s.txt/x", "/pub/dlink/dangling"];
     for who in [None, Some(BOB)] {
         let missing = search(&srv, "q=txt&path=/pub/dlink/nope.txt", who).await;
-        let file = search(&srv, "q=txt&path=/pub/dlink/s.txt", who).await;
         assert_eq!(missing["results"], serde_json::json!([]));
-        assert_eq!(file, missing);
+        for scope in ["/pub/dlink/s.txt"].iter().chain(&nothing) {
+            let there = search(&srv, &format!("q=txt&path={scope}"), who).await;
+            assert_eq!(there, missing, "{scope} {who:?}");
+        }
+    }
+    for scope in nothing {
+        let url = format!("/__serv/api/search?q=txt&path={scope}");
+        let response = get_as(&srv, &url, Some(ALICE)).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{scope}");
     }
     let response = get_as(
         &srv,
