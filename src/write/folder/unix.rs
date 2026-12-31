@@ -9,7 +9,7 @@ use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 use std::ptr::NonNull;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::{DirStat, Kind, PATH_CHANGED, Stat};
 use crate::safe_path::PathError;
@@ -126,6 +126,33 @@ fn changed(error: io::Error) -> io::Error {
             io::Error::new(io::ErrorKind::NotFound, PATH_CHANGED)
         }
         _ => error,
+    }
+}
+
+/// How long a read waits for another process to give up a lease on the file it is opening
+/// (Linux: Samba with kernel oplocks, an NFS server). The open never blocks, so meanwhile it
+/// fails with `EAGAIN`, while the kernel asks the holder to let go and, after
+/// `/proc/sys/fs/lease-break-time` (45 s by default), takes the lease away. A holder usually
+/// answers in milliseconds. A read gives up far sooner than the kernel does, because it waits
+/// on a blocking thread and the pool of those is limited.
+const LEASE_WAIT: Duration = Duration::from_secs(3);
+
+/// Calls `open` again, pausing a little longer each time, while it answers `WouldBlock` and
+/// `limit` has not passed. Blocking.
+pub(super) fn retry_while_leased<T>(
+    limit: Duration,
+    mut open: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    let started = Instant::now();
+    let mut pause = Duration::from_millis(1);
+    loop {
+        match open() {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && started.elapsed() < limit => {
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_millis(50));
+            }
+            answer => return answer,
+        }
     }
 }
 
@@ -269,7 +296,9 @@ impl Folder {
     }
 
     /// Open the regular file `name` for reading. A link there is `NotFound`; anything else
-    /// that is not a regular file (a folder, a FIFO, a device) is `InvalidInput`.
+    /// that is not a regular file (a folder, a FIFO, a device) is `InvalidInput`. A file
+    /// another process holds a lease on is waited for, up to [`LEASE_WAIT`], and is
+    /// `WouldBlock` after that. Blocking.
     pub(crate) fn open_regular(&self, name: &OsStr) -> io::Result<File> {
         let invalid = || io::Error::from(io::ErrorKind::InvalidInput);
         let before = self.lstat(name)?;
@@ -280,7 +309,7 @@ impl Folder {
         if !before.is_file() {
             return Err(invalid());
         }
-        let file = self.open_read(name).map_err(changed)?;
+        let file = retry_while_leased(LEASE_WAIT, || self.open_read(name)).map_err(changed)?;
         // It may have been replaced since the look.
         if !file.metadata()?.is_file() {
             return Err(invalid());

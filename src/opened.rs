@@ -383,6 +383,53 @@ mod tests {
             assert_eq!(top.mode, fs::metadata("/").unwrap().mode());
         }
 
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_file_under_a_write_lease_is_waited_for() {
+            use std::os::fd::AsRawFd;
+            use std::time::{Duration, Instant};
+
+            /// `fcntl`'s command to pick the signal for a lease break. `libc` lacks it here.
+            const F_SETSIG: libc::c_int = 10;
+
+            let (_tmp, base) = tree();
+            let path = base.join("f.txt");
+            fs::write(&path, "hello").unwrap();
+            let holder = fs::File::open(&path).unwrap();
+            let fd = holder.as_raw_fd();
+            // The default signal, SIGIO, would end the test run. SIGURG is ignored.
+            // SAFETY: These commands take an int and the descriptor is open.
+            let leased = unsafe {
+                libc::fcntl(fd, F_SETSIG, libc::SIGURG) == 0
+                    && libc::fcntl(fd, libc::F_SETLEASE, libc::F_WRLCK) == 0
+            };
+            if !leased {
+                eprintln!(
+                    "skipping: no write lease here: {}",
+                    io::Error::last_os_error()
+                );
+                return;
+            }
+            // Gives the lease up once the kernel says an open is waiting for it.
+            let releaser = std::thread::spawn(move || {
+                let started = Instant::now();
+                // SAFETY: As above; `holder` is moved here, so the descriptor stays open.
+                while unsafe { libc::fcntl(holder.as_raw_fd(), libc::F_GETLEASE) } == libc::F_WRLCK
+                {
+                    if started.elapsed() > Duration::from_secs(10) {
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                // Longer than one try, shorter than the read's wait.
+                std::thread::sleep(Duration::from_millis(100));
+                // SAFETY: As above.
+                unsafe { libc::fcntl(holder.as_raw_fd(), libc::F_SETLEASE, libc::F_UNLCK) == 0 }
+            });
+            assert_eq!(contents(file(&path).unwrap()), "hello");
+            assert!(releaser.join().unwrap(), "the open never met the lease");
+        }
+
         #[test]
         fn a_followed_external_link_resolves_to_a_path_that_opens() {
             let (_tmp, base) = tree_with_outside();

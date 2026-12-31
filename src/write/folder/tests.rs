@@ -256,6 +256,37 @@ fn the_before_open_hook_runs_once_with_the_path() {
 }
 
 #[cfg(unix)]
+#[test]
+fn a_leased_open_is_retried_only_so_long() {
+    use std::time::Duration;
+
+    use super::unix::retry_while_leased;
+
+    let busy = || io::Error::from(io::ErrorKind::WouldBlock);
+    let mut tries = 0;
+    let opened = retry_while_leased(Duration::from_secs(10), || {
+        tries += 1;
+        if tries < 3 { Err(busy()) } else { Ok(tries) }
+    });
+    assert_eq!(opened.unwrap(), 3);
+
+    let limit = Duration::from_millis(20);
+    let started = std::time::Instant::now();
+    let held = retry_while_leased(limit, || Err::<(), _>(busy()));
+    assert_eq!(held.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    assert!(started.elapsed() >= limit);
+
+    // Any other answer is passed on at once.
+    let mut tries = 0;
+    let other = retry_while_leased(Duration::from_secs(10), || {
+        tries += 1;
+        Err::<(), _>(io::Error::from(io::ErrorKind::PermissionDenied))
+    });
+    assert_eq!(other.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(tries, 1);
+}
+
+#[cfg(unix)]
 mod race {
     use std::os::unix::fs::symlink;
 
