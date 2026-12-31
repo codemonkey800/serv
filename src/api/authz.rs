@@ -141,8 +141,9 @@ fn check(
 
 /// A path that finds nothing under a link into a folder the caller can't read must answer as a
 /// refusal, not a 404: a 404 would show which names exist there. That is a missing name, and
-/// also a path that runs on past a file or reaches a broken link or a link loop. Only with more
-/// than one rule, and never for a root that is one file.
+/// also anything else that can't be resolved: a path that runs on past a file, reaches a broken
+/// link or a link loop, goes into a folder serv can't open or holds a name that is too long.
+/// Only with more than one rule, and never for a root that is one file.
 pub(crate) fn denied_when_missing(
     access: &Access,
     caller: &Caller,
@@ -158,8 +159,9 @@ pub(crate) fn denied_when_missing(
     };
     match roots.real_of_new(&target) {
         Ok(real) => !access.can(caller, &real, Op::Read),
-        // Past a file, a broken link or a loop. It may be in a closed folder, or with a top
-        // level another root, reached by a link, so the deepest thing that is there decides.
+        // Any other failure to resolve: past a file, a broken link, a loop, a folder serv can't
+        // open. The path may lead into a closed folder, or with a top level another root,
+        // through a link, so the deepest ancestor that does resolve decides.
         Err(_) => target
             .ancestors()
             .find_map(|path| std::fs::canonicalize(path).ok())

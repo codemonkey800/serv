@@ -71,10 +71,10 @@ field is listed here. All internal routes live under `/__serv/`; every other pat
     refusal says `read is not allowed at <path as asked>`, and never names the real location.
     A write refusal says `<op> is not allowed in <folder>`, as under [Folder limits](#folder-limits).
   - **A missing path is refused too**, when the caller can't read where it would be: below a
-    link into a closed folder, or in a folder with no `read`. A path that runs on past a file
-    or a broken link there is refused the same way. Only a missing path in a folder the caller
-    can read is 404, so the answer never says whether a name exists. The exception is
-    `search`, which is never refused for its scope.
+    link into a closed folder, or in a folder with no `read`. So is any other path there that
+    can't be resolved, such as one that runs on past a file or a broken link. Only a missing
+    path in a folder the caller can read is 404, so the answer never says whether a name
+    exists. The exception is `search`, which is never refused for its scope.
   - **Listings leave things out.** A folder, or a link whose target, the caller can't read is
     not listed, searched, sized, archived or announced by live reload. Plain files are never
     filtered by rule, only the folder they sit in. A listing of a folder outside the served

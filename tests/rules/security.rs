@@ -23,6 +23,7 @@ struct Probe {
     url: String,
     accept: Option<&'static str>,
     depth: Option<&'static str>,
+    destination: Option<&'static str>,
 }
 
 fn probe(name: &str, method: &'static str, url: String) -> Probe {
@@ -32,6 +33,7 @@ fn probe(name: &str, method: &'static str, url: String) -> Probe {
         url,
         accept: None,
         depth: None,
+        destination: None,
     }
 }
 
@@ -44,6 +46,10 @@ impl Probe {
         self.depth = Some(v);
         self
     }
+    fn destination(mut self, v: &'static str) -> Probe {
+        self.destination = Some(v);
+        self
+    }
 }
 
 async fn send(srv: &TestServer, p: &Probe, who: Who) -> reqwest::Response {
@@ -54,6 +60,9 @@ async fn send(srv: &TestServer, p: &Probe, who: Who) -> reqwest::Response {
     }
     if let Some(v) = p.depth {
         req = req.header("depth", v);
+    }
+    if let Some(v) = p.destination {
+        req = req.header("destination", v);
     }
     req.send().await.expect("send")
 }
@@ -357,10 +366,15 @@ async fn a_name_below_a_link_into_a_private_folder_answers_the_same_whether_it_e
         ("dangling", "nope", true),
         ("dangling/y", "nope/y", true),
     ];
-    // Every read route that takes a path, and whether it is the search.
+    // Every read route that takes a path, the two WebDAV write verbs that run the read check on
+    // their path or source, and whether it is the search. Bob may write in `/people/bob`, which
+    // gets those two past the write guards.
     let probes = |path: &str| {
         let mut all = file_probes(path, path, path, path, path);
         all.extend(dir_probes(path));
+        let url = format!("/dav/{path}");
+        all.push(probe("dav PROPPATCH", "PROPPATCH", url.clone()));
+        all.push(probe("dav COPY", "COPY", url).destination("/dav/people/bob/copy"));
         let mut all: Vec<_> = all.into_iter().map(|p| (p, false)).collect();
         let url = format!("/__serv/api/search?q=txt&path=/{path}");
         all.push((probe("search", "GET", url), true));
