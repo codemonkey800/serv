@@ -65,7 +65,7 @@ serv uses the connection's IPv4 address or IPv6 /64 prefix and ignores `X-Forwar
   - The file adds to `--auth`, the shorthand and `[[user]]` entries, and a name defined twice is an error.
   - A bad line is reported with the file and line number, never the password.
   - serv reads the file once at startup, so restart it after you edit the file.
-  - A file with no users stops serv, and so does a file inside a served folder, where it would be downloadable. With `--follow-external-symlinks`, so does a path to the file that goes through a symlink in a served folder, wherever the link leads, because the link would serve it.
+  - A file with no users stops serv, and so does a file inside a served folder, where it would be downloadable. With `--follow-external-symlinks`, so does a path to the file that goes through a symlink in a served folder, wherever the link leads, even if a later `..` leaves it again.
   - On Unix, serv warns when group or others can access the file: run `chmod 600` on it.
 - **`--username` and `--password`** are the shorthand for one user. They combine with `--auth`, and the shorthand user comes first. `SERV_USERNAME` and `SERV_PASSWORD` work too.
 - **`[[user]]` entries** in a [config file](configuration.md#config-file) add more users. They combine with the flags.

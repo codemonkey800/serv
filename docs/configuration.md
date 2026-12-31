@@ -163,7 +163,7 @@ With `--tls`, serv refuses to start if the private key (`-K`, `--key`, or
 `SERV_KEY`) resolves to a file inside the served folder (any of them, when there
 are several) or to the file being served in single-file mode. The check resolves symlinks. With
 `--follow-external-symlinks` it also refuses a key path that goes through a symlink in a served
-folder, wherever the link leads, because the link would serve the key. The public certificate
+folder, wherever the link leads, even if a later `..` leaves it again. The public certificate
 may be inside the served folder.
 
 ## Environment variables
@@ -236,7 +236,7 @@ The key is the flag's name without the dashes in front, so `--no-dotfiles` is `n
 - **Users without a password.** With `auth-header`, a `[[user]]` may leave `password` out. See [Sign in through a reverse proxy](auth.md#sign-in-through-a-reverse-proxy).
 - **Put top-level keys before the first `[[user]]` or `[[access]]`.** TOML reads a key after either header as part of that table, so serv refuses it.
 - **Passwords can be hashes.** A `password` or `auth` value can be an Argon2id, `sha256:` or `sha512:` [hash](auth.md#hashed-passwords), as `bob` is above.
-- **Keep passwords out of the served folder.** Hashed or not, treat a file with passwords as a secret: keep it out of version control and out of the served folder. serv refuses to start when a file with `[[user]]`, `auth` or `password` is inside a folder it serves, even if a flag overrides those keys, and even if no user in it has a password. With `--follow-external-symlinks` it also refuses a path to such a file that goes through a symlink in a served folder, wherever the link leads, because the link would serve the file. Move the file out, give the passwords with `SERV_AUTH`, or move them to an `auth-file` outside the folder. A file with none of those can sit in the folder, but it is served like any other file, so `/serv.toml` is downloadable.
+- **Keep passwords out of the served folder.** Hashed or not, treat a file with passwords as a secret: keep it out of version control and out of the served folder. serv refuses to start when a file with `[[user]]`, `auth` or `password` is inside a folder it serves, even if a flag overrides those keys, and even if no user in it has a password. With `--follow-external-symlinks` it also refuses a path to such a file that goes through a symlink in a served folder, wherever the link leads, even if a later `..` leaves it again. Move the file out, give the passwords with `SERV_AUTH`, or move them to an `auth-file` outside the folder. A file with none of those can sit in the folder, but it is served like any other file, so `/serv.toml` is downloadable.
 - **Access rules** go in `[[access]]` tables: a `path` and an `allow` table of grants, such as `allow = { anyone = "read", alice = "all" }`. `path` is relative to the served folder, like the `DIR` in `--allow-upload=DIR`, and with several folders it starts with one's name. They only work in a config file, and the flags `--allow-*=DIR` and `--anonymous=DIR` can't be combined with them. See [Rules in the config file](auth.md#rules-in-the-config-file).
 
 ## Precedence

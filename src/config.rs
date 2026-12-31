@@ -930,8 +930,9 @@ impl Config {
     /// symlinks and `..` can't hide the file. The file need not exist yet.
     ///
     /// With `--follow-external-symlinks` a symlink inside a served folder is served too, wherever
-    /// it leads. So every link the path goes through is checked as well, by where the link itself
-    /// is, and the path returned is then the one a visitor would fetch.
+    /// it leads. So a path that goes through one is refused as well, by where the link itself is.
+    /// That holds even when a `..` later climbs back out of the link, so the path returned need
+    /// not be one the file can be fetched by.
     fn served_path<'a>(&self, roots: &'a Roots, file: &Path) -> Option<(&'a Path, PathBuf)> {
         let FollowedPath { real, mut links } = follow_path(file)?;
         if !self.follow_external_symlinks {
