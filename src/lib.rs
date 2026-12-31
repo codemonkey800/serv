@@ -20,6 +20,7 @@ pub mod livereload;
 pub mod media;
 pub mod names;
 pub mod prefix;
+pub mod roots;
 pub mod safe_path;
 pub mod search;
 pub mod server;

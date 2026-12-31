@@ -53,6 +53,9 @@ pub enum RuleFolderError {
     Symlink(String),
     #[error("the folder {0} is outside the served folder")]
     Outside(String),
+    /// With several roots: the folder's first segment is no root's name.
+    #[error("the folder {0} doesn't start with the name of a served folder")]
+    UnknownRoot(String),
     #[error("cannot read the folder {0}: {1}")]
     Io(String, io::Error),
 }
@@ -145,7 +148,10 @@ pub struct ResolveOpts {
 
 /// Decodes a still percent-encoded path exactly once and splits it into checked segments.
 /// Returns the segments and whether the decoded path ended with `/`.
-fn segments(url_path: &str, names: &NameFilter) -> Result<(Vec<String>, bool), PathError> {
+pub(crate) fn segments(
+    url_path: &str,
+    names: &NameFilter,
+) -> Result<(Vec<String>, bool), PathError> {
     let decoded = percent_decode_str(url_path)
         .decode_utf8()
         .map_err(|_| PathError::BadRequest)?;
@@ -196,7 +202,18 @@ pub fn resolve(root: &Root, url_path: &str, opts: &ResolveOpts) -> Result<Resolv
         return resolve_file(root, name, url_path);
     }
     let (segs, trailing_slash) = segments(url_path, &opts.names)?;
-    let joined = join_all(&root.canon, &segs);
+    resolve_segments(root, &segs, trailing_slash, opts)
+}
+
+/// The rest of [`resolve`] for a folder root, after [`segments`]: `segs` are decoded and checked,
+/// and relative to `root`.
+pub(crate) fn resolve_segments(
+    root: &Root,
+    segs: &[String],
+    trailing_slash: bool,
+    opts: &ResolveOpts,
+) -> Result<Resolved, PathError> {
+    let joined = join_all(&root.canon, segs);
     if opts.names.hides_path(&root.canon, &joined) {
         return Err(PathError::NotFound);
     }
@@ -215,7 +232,7 @@ pub fn resolve(root: &Root, url_path: &str, opts: &ResolveOpts) -> Result<Resolv
     let is_symlink = fs::symlink_metadata(&joined)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false);
-    let rel = build_rel(&segs, meta.is_dir());
+    let rel = build_rel(segs, meta.is_dir());
     Ok(Resolved {
         fs_path: canon,
         rel,
@@ -263,6 +280,15 @@ pub fn validate_rel_name(rel_name: &str) -> Result<(), PathError> {
 /// existing ancestor plus the names that are missing. `Forbidden` when that ancestor is outside
 /// the root, or when a link on the way can't be resolved.
 pub fn real_of_new(root: &Root, target: &Path) -> Result<PathBuf, PathError> {
+    let canon = canon_of_new(target)?;
+    root.rel_of(&canon)
+        .map(Path::to_path_buf)
+        .ok_or(PathError::Forbidden)
+}
+
+/// The canonical path `target` has, or will have once made: [`real_of_new`] before it is placed
+/// in a root, so it may lie outside every one.
+pub(crate) fn canon_of_new(target: &Path) -> Result<PathBuf, PathError> {
     let mut missing = Vec::new();
     let mut cur = target;
     let mut canon = loop {
@@ -293,9 +319,7 @@ pub fn real_of_new(root: &Root, target: &Path) -> Result<PathBuf, PathError> {
             _ => return Err(PathError::Forbidden),
         }
     }
-    root.rel_of(&canon)
-        .map(Path::to_path_buf)
-        .ok_or(PathError::Forbidden)
+    Ok(canon)
 }
 
 /// Whether a request URL names the cache, including through an alias. Used when a
@@ -387,6 +411,16 @@ pub fn resolve_new(root: &Root, parent_rel: &str, rel_name: &str) -> Result<Path
         follow_external_symlinks: false,
     };
     let parent = resolve(root, parent_rel, &opts)?;
+    join_new(root, parent, rel_name)
+}
+
+/// The rest of [`resolve_new`], with the parent already resolved inside `root` without following
+/// external links.
+pub(crate) fn join_new(
+    root: &Root,
+    parent: Resolved,
+    rel_name: &str,
+) -> Result<PathBuf, PathError> {
     if !parent.is_dir() {
         return Err(PathError::BadRequest);
     }
