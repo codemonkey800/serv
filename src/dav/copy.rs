@@ -652,6 +652,7 @@ fn mkdir_numbered(ctx: &Ctx, parent: &Parent, parent_raw: &str, name: &str) -> W
 /// macOS probe names too.
 fn children(ctx: &Ctx, dir: &Dir, skip_probes: bool) -> io::Result<Vec<Child>> {
     let mut out = Vec::new();
+    let roots = ctx.roots();
     for item in fs::read_dir(&dir.fs)? {
         let item = item?;
         let Some(name) = crate::api::list::visible_name(item.file_name(), &ctx.names, true) else {
@@ -665,7 +666,7 @@ fn children(ctx: &Ctx, dir: &Dir, skip_probes: bool) -> io::Result<Vec<Child>> {
         };
         let is_link = ftype.is_symlink();
         let Some((meta, canon)) = crate::api::list::visible(
-            &ctx.root,
+            &roots,
             &item.path(),
             is_link,
             ctx.follow_external,
@@ -676,7 +677,7 @@ fn children(ctx: &Ctx, dir: &Dir, skip_probes: bool) -> io::Result<Vec<Child>> {
         if !authz::child_readable(
             &ctx.access,
             &ctx.caller,
-            &ctx.root,
+            &roots,
             Some(&dir.real),
             &name,
             canon.as_deref(),

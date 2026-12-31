@@ -1,6 +1,6 @@
 //! `GET /__serv/api/subtitles` and `GET /__serv/vtt`.
 
-use std::path::Path;
+use std::borrow::Cow;
 
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -14,7 +14,8 @@ use crate::access::{Access, Caller, Op};
 use crate::files::set_media_cache_control;
 use crate::media::{self, SubFormat};
 use crate::prefix::PathPrefix;
-use crate::safe_path::{self, PathError, ResolveOpts, Resolved, Root};
+use crate::roots::Roots;
+use crate::safe_path::{PathError, ResolveOpts, Resolved};
 use crate::state::AppState;
 
 /// Subtitle files larger than this are refused by `/__serv/vtt`.
@@ -45,16 +46,16 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
         );
     }
     // Sidecar subtitles are other files in the folder: never scan it for one served file.
-    if s.root.file.is_some() {
+    if s.roots.file().is_some() {
         return super::json_ok(&json!({ "tracks": Vec::<Track>::new() }));
     }
-    let root = s.root.clone();
+    let roots = s.roots.clone();
     let opts = s.resolve_opts();
     let prefix = s.config.path_prefix.clone();
     let access = s.access.clone();
     let caller = asker.caller;
     let tracks = tokio::task::spawn_blocking(move || {
-        find_tracks(&root, &opts, &prefix, &resolved, &access, &caller)
+        find_tracks(&roots, &opts, &prefix, &resolved, &access, &caller)
     })
     .await
     .unwrap_or_else(|e| {
@@ -70,7 +71,7 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
 /// A sidecar the caller can't read at its own real location (a link into a closed folder) is
 /// left out.
 fn find_tracks(
-    root: &Root,
+    roots: &Roots,
     opts: &ResolveOpts,
     prefix: &PathPrefix,
     video: &Resolved,
@@ -83,7 +84,7 @@ fn find_tracks(
         return Vec::new();
     };
     let parent_url = format!("{}/", media::encode_path(parent_rel));
-    let Ok(dir) = safe_path::resolve(root, &parent_url, opts) else {
+    let Ok(dir) = roots.resolve(&parent_url, opts) else {
         return Vec::new();
     };
     let Ok(read) = std::fs::read_dir(&dir.fs_path) else {
@@ -101,11 +102,11 @@ fn find_tracks(
             if !std::fs::metadata(e.path()).ok()?.is_file() {
                 return None;
             }
-            // A target outside the root (`--follow-external-symlinks`) is judged by the
+            // A target outside every root (`--follow-external-symlinks`) is judged by the
             // sidecar's own path, which the folder's `read` already covers.
             if let Some(real) = std::fs::canonicalize(e.path())
                 .ok()
-                .and_then(|c| root.rel_of(&c).map(Path::to_path_buf))
+                .and_then(|c| roots.rel_of(&c).map(Cow::into_owned))
                 && (opts.names.hides_real(&real) || !access.can(caller, &real, Op::Read))
             {
                 return None;

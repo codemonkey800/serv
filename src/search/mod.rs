@@ -27,6 +27,7 @@ use crate::access::{Access, Caller, Op, Ops, ReadFilter};
 use crate::config::Config;
 use crate::kind::{self, Kind};
 use crate::names::NameFilter;
+use crate::roots::Roots;
 use crate::safe_path::{self, PathError, ResolveOpts, Root};
 use filter::Resolved;
 
@@ -508,7 +509,10 @@ impl Search {
                         // answers like an existing one there (an empty result), never 404.
                         let hide = matches!(found, Err(PathError::NotFound))
                             && crate::api::authz::denied_when_missing(
-                                &access2, &caller2, &root2, &asked2,
+                                &access2,
+                                &caller2,
+                                &Roots::single(root2),
+                                &asked2,
                             );
                         (!hide).then_some(found)
                     })

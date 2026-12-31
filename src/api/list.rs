@@ -19,7 +19,8 @@ use crate::access::{Access, Caller, Op, Ops};
 use crate::files::mime;
 use crate::kind;
 use crate::names::NameFilter;
-use crate::safe_path::{PathError, Resolved, Root};
+use crate::roots::Roots;
+use crate::safe_path::{PathError, Resolved};
 use crate::state::AppState;
 
 /// One file or folder, as described under "Entry" in `docs/api.md`.
@@ -115,8 +116,11 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
         }
     }
     let asker = authz::Asker::of(&req);
-    match authz::resolve_read(&s, &asker, &path).await {
-        Ok(dir) if dir.is_dir() => listing_json(&s, &dir, hidden, &asker.caller).await,
+    match authz::resolve_target(&s, &asker, &path).await {
+        Ok(authz::Target::Top) => top_json(&s, &asker.caller).await,
+        Ok(authz::Target::Path(dir)) if dir.is_dir() => {
+            listing_json(&s, &dir, hidden, &asker.caller).await
+        }
         Ok(_) => super::error(
             StatusCode::BAD_REQUEST,
             "bad_request",
@@ -129,8 +133,8 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
 /// The operations `caller` holds in `dir`, both as asked and at its real location.
 fn folder_ops(s: &AppState, caller: &Caller, dir: &Resolved) -> Ops {
     let asked = dir.rel.trim_matches('/');
-    let real = s.root.rel_of(&dir.fs_path);
-    let ops = s.access.ops_at(caller, Path::new(asked), real);
+    let real = s.roots.rel_of(&dir.fs_path);
+    let ops = s.access.ops_at(caller, Path::new(asked), real.as_deref());
     // A folder outside the root (an external link followed) has no rule of its own, and writes
     // there are refused, so only `read` is on offer.
     match real {
@@ -146,15 +150,68 @@ pub async fn listing_json(
     include_hidden: bool,
     caller: &Caller,
 ) -> Response {
-    let root = s.root.clone();
+    let roots = s.roots.clone();
     let fs_path = dir.fs_path.clone();
     let rel = dir.rel.clone();
     let opts = list_opts(s, dir, include_hidden, caller);
     // Serializing a big listing is real work too, so it stays on the blocking thread.
     let res = tokio::task::spawn_blocking(move || {
-        read_listing(&root, &fs_path, &rel, &opts).map(|l| listing_body(&l))
+        read_listing(&roots, &fs_path, &rel, &opts).map(|l| listing_body(&l))
     })
     .await;
+    listing_response(res)
+}
+
+/// The listing of the virtual top level as JSON.
+pub(crate) async fn top_json(s: &AppState, caller: &Caller) -> Response {
+    let work = top_listing(s, caller);
+    let res = tokio::task::spawn_blocking(move || Ok(listing_body(&work()))).await;
+    listing_response(res)
+}
+
+/// The virtual top level: one read-only folder entry per root `caller` may read. A closure for
+/// a blocking thread, since it stats every root.
+fn top_listing(s: &AppState, caller: &Caller) -> impl FnOnce() -> Listing + Send + 'static {
+    let roots = s.roots.clone();
+    let names = s.names.clone();
+    let access = s.access.clone();
+    let caller = caller.clone();
+    move || {
+        let mut entries: Vec<Entry> = roots
+            .mounts()
+            .iter()
+            .filter_map(|mount| {
+                let vrel = Path::new(&mount.name);
+                // A root that is itself the reserved cache answers 404, like anything in it.
+                if names.hides_real(vrel) || !access.can(&caller, vrel, Op::Read) {
+                    return None;
+                }
+                // Not followed: a root swapped for a link since startup is left out.
+                let meta = fs::symlink_metadata(&mount.root.canon).ok()?;
+                if !meta.is_dir() {
+                    return None;
+                }
+                let mut entry = Entry::new("/", &mount.name, &meta, false, None, None);
+                // A root named with a dot was named on purpose.
+                entry.hidden = false;
+                Some(entry)
+            })
+            .collect();
+        entries.sort_by(listing_order);
+        Listing {
+            path: "/".to_string(),
+            parent: None,
+            can: Ops::READ,
+            writable: false,
+            entries,
+        }
+    }
+}
+
+/// The answer for a listing serialized on a blocking thread.
+fn listing_response(
+    res: Result<io::Result<serde_json::Result<Vec<u8>>>, tokio::task::JoinError>,
+) -> Response {
     match res {
         Ok(Ok(Ok(body))) => super::json_bytes(body),
         Ok(Ok(Err(e))) => super::serialization_failed(e),
@@ -272,22 +329,23 @@ fn list_opts(s: &AppState, dir: &Resolved, include_hidden: bool, caller: &Caller
         mimetypes: s.config.mimetypes.clone(),
         access: s.access.clone(),
         caller: caller.clone(),
-        real_dir: s.root.rel_of(&dir.fs_path).map(Path::to_path_buf),
+        real_dir: s.roots.rel_of(&dir.fs_path).map(Cow::into_owned),
         max_children: s.config.conn_limits.max_dir_children,
     }
 }
 
 /// The parent of the folder `rel` as asked, or `None` at the root and when the caller can't
-/// read the parent, either as asked or at its real location. Blocking (it canonicalizes).
-fn readable_parent(root: &Root, rel: &str, opts: &ListOpts) -> Option<String> {
+/// read the parent, either as asked or at its real location. With a top level the parent of a
+/// root is `/`, which has no real location. Blocking (it canonicalizes).
+fn readable_parent(roots: &Roots, rel: &str, opts: &ListOpts) -> Option<String> {
     let parent = parent_of(rel)?;
     if opts.access.rule_count() < 2 {
         return Some(parent);
     }
     let asked = Path::new(parent.trim_matches('/'));
-    let real = fs::canonicalize(root.canon.join(asked)).ok();
-    let real = real.as_deref().and_then(|c| root.rel_of(c));
-    let ops = opts.access.ops_at(&opts.caller, asked, real);
+    let real = roots.fs_path(asked).and_then(|p| fs::canonicalize(p).ok());
+    let real = real.as_deref().and_then(|c| roots.rel_of(c));
+    let ops = opts.access.ops_at(&opts.caller, asked, real.as_deref());
     ops.contains(Op::Read).then_some(parent)
 }
 
@@ -312,17 +370,17 @@ pub(crate) fn visible_name(
 }
 
 /// Metadata of a listed entry, following symlinks, or `None` when it must be
-/// skipped: a broken link or loop, a link whose target leaves the root while
+/// skipped: a broken link or loop, a link whose target leaves the root that holds it while
 /// `follow_external_symlinks` is false, or a failed stat.
 #[cfg(all(test, unix))]
 pub(crate) fn visible_meta(
-    root: &Root,
+    roots: &Roots,
     full: &Path,
     is_symlink: bool,
     follow_external_symlinks: bool,
 ) -> Option<fs::Metadata> {
     visible(
-        root,
+        roots,
         full,
         is_symlink,
         follow_external_symlinks,
@@ -334,21 +392,21 @@ pub(crate) fn visible_meta(
 /// Like [`visible_meta`], and for a symlink also the canonical path of its target, which
 /// the listing reuses for `linkTarget` instead of reading the link again.
 pub(crate) fn visible(
-    root: &Root,
+    roots: &Roots,
     full: &Path,
     is_symlink: bool,
     follow_external_symlinks: bool,
     names: &NameFilter,
 ) -> Option<(fs::Metadata, Option<PathBuf>)> {
-    if names.hides_path(&root.canon, full) {
+    if roots.hides(names, full) {
         return None;
     }
     let mut canon = None;
     if is_symlink {
         // Broken links and loops fail to canonicalize.
         let target = fs::canonicalize(full).ok()?;
-        if names.hides_path(&root.canon, &target)
-            || (!follow_external_symlinks && !target.starts_with(&root.canon))
+        if roots.hides(names, &target)
+            || (!follow_external_symlinks && !roots.stays_in_root(full, &target))
         {
             return None;
         }
@@ -358,16 +416,17 @@ pub(crate) fn visible(
 }
 
 /// The root-relative form of a symlink's canonical target `canon`, or `None` when it must
-/// not be shown: it is outside the root, a part isn't valid UTF-8, or `names` excludes a
-/// part. Folders end in `/`; a link to the root itself is `/`.
+/// not be shown: it is outside every root, a part isn't valid UTF-8, or `names` excludes a
+/// part. Folders end in `/`; a link to the root itself is `/`. With a top level the form is
+/// virtual (`/<root>/…`), in whichever root holds the target.
 pub(crate) fn link_target(
-    root: &Root,
+    roots: &Roots,
     canon: &Path,
     is_dir: bool,
     names: &NameFilter,
 ) -> Option<String> {
-    let rel = canon.strip_prefix(&root.canon).ok()?;
-    if names.hides_real(rel) {
+    let rel = roots.rel_of(canon)?;
+    if names.hides_real(&rel) {
         return None;
     }
     let mut out = String::new();
@@ -389,7 +448,7 @@ pub(crate) fn link_target(
 }
 
 /// Reads `fs_path` once and builds the sorted listing. Blocking.
-fn read_listing(root: &Root, fs_path: &Path, rel: &str, opts: &ListOpts) -> io::Result<Listing> {
+fn read_listing(roots: &Roots, fs_path: &Path, rel: &str, opts: &ListOpts) -> io::Result<Listing> {
     let overrides = opts.mimetypes.as_deref().map(mime::load_overrides);
     let overrides = overrides.as_deref();
     // Pass 1: names and types straight from the directory stream, no stat yet.
@@ -416,7 +475,7 @@ fn read_listing(root: &Root, fs_path: &Path, rel: &str, opts: &ListOpts) -> io::
             .filter_map(|(name, is_symlink)| {
                 let full = fs_path.join(name);
                 let (meta, canon) = visible(
-                    root,
+                    roots,
                     &full,
                     *is_symlink,
                     opts.follow_external_symlinks,
@@ -425,14 +484,14 @@ fn read_listing(root: &Root, fs_path: &Path, rel: &str, opts: &ListOpts) -> io::
                 if !authz::child_readable(
                     &opts.access,
                     &opts.caller,
-                    root,
+                    roots,
                     opts.real_dir.as_deref(),
                     name,
                     canon.as_deref(),
                 ) {
                     return None;
                 }
-                let target = canon.and_then(|c| link_target(root, &c, meta.is_dir(), &opts.names));
+                let target = canon.and_then(|c| link_target(roots, &c, meta.is_dir(), &opts.names));
                 Some(Entry::new(rel, name, &meta, *is_symlink, target, overrides))
             })
             .collect();
@@ -471,7 +530,7 @@ fn read_listing(root: &Root, fs_path: &Path, rel: &str, opts: &ListOpts) -> io::
     }
     Ok(Listing {
         path: rel.to_string(),
-        parent: readable_parent(root, rel, opts),
+        parent: readable_parent(roots, rel, opts),
         can: opts.can,
         writable: opts.can.any_write(),
         entries,
@@ -512,14 +571,27 @@ pub(crate) async fn listing_with<F>(
 where
     F: FnOnce(&Listing) -> Response + Send + 'static,
 {
-    let root = s.root.clone();
+    let roots = s.roots.clone();
     let fs_path = dir.fs_path.clone();
     let rel = dir.rel.clone();
     let opts = list_opts(s, dir, include_hidden, caller);
     let res = tokio::task::spawn_blocking(move || {
-        read_listing(&root, &fs_path, &rel, &opts).map(|l| render(&l))
+        read_listing(&roots, &fs_path, &rel, &opts).map(|l| render(&l))
     })
     .await;
+    rendered(res)
+}
+
+/// [`listing_with`] for the virtual top level.
+pub(crate) async fn top_with<F>(s: &AppState, caller: &Caller, render: F) -> Response
+where
+    F: FnOnce(&Listing) -> Response + Send + 'static,
+{
+    let work = top_listing(s, caller);
+    rendered(tokio::task::spawn_blocking(move || Ok(render(&work()))).await)
+}
+
+fn rendered(res: Result<io::Result<Response>, tokio::task::JoinError>) -> Response {
     match res {
         Ok(Ok(res)) => res,
         Ok(Err(e)) => io_error(&e),
@@ -597,6 +669,7 @@ fn digit_run(s: &[u8], start: usize) -> (&[u8], usize, usize) {
 mod tests {
     use super::*;
     use crate::access::Op;
+    use crate::safe_path::Root;
 
     #[test]
     fn natural_order() {
@@ -796,7 +869,7 @@ mod tests {
         fs::write(dir.join("a.txt"), "hello").unwrap();
         symlink(dir.join("a.txt"), dir.join("inner")).unwrap();
         symlink(dir.join("missing"), dir.join("broken")).unwrap();
-        let root = Root::new(&dir).unwrap();
+        let root = Roots::single(Root::new(&dir).unwrap());
 
         let file = visible_meta(&root, &dir.join("a.txt"), false, false).unwrap();
         assert_eq!(file.len(), 5);
@@ -809,10 +882,10 @@ mod tests {
 
     #[test]
     fn link_target_is_root_relative() {
-        let root = Root {
+        let root = Roots::single(Root {
             canon: PathBuf::from("/tmp/root"),
             file: None,
-        };
+        });
         let names = NameFilter::default();
         let t = |p: &str, dir| link_target(&root, Path::new(p), dir, &names);
         assert_eq!(t("/tmp/root/a/b.txt", false), Some("/a/b.txt".into()));
@@ -825,10 +898,10 @@ mod tests {
 
     #[test]
     fn link_target_withholds_dot_parts_without_dotfiles() {
-        let root = Root {
+        let root = Roots::single(Root {
             canon: PathBuf::from("/tmp/root"),
             file: None,
-        };
+        });
         let off = NameFilter::new(false, &[]).unwrap();
         let on = NameFilter::default();
         let p = Path::new("/tmp/root/.secret/key.txt");
@@ -843,10 +916,10 @@ mod tests {
 
     #[test]
     fn link_target_withholds_hidden_names() {
-        let root = Root {
+        let root = Roots::single(Root {
             canon: PathBuf::from("/tmp/root"),
             file: None,
-        };
+        });
         let names = NameFilter::new(
             true,
             &["*.log".parse().unwrap(), "private".parse().unwrap()],
@@ -870,9 +943,10 @@ mod tests {
         fs::write(dir.join("a.txt"), "hello").unwrap();
         symlink("a.txt", dir.join("inner")).unwrap();
         let root = Root::new(&dir).unwrap();
+        let roots = Roots::single(root.clone());
 
         let (_, canon) = visible(
-            &root,
+            &roots,
             &dir.join("a.txt"),
             false,
             false,
@@ -881,7 +955,7 @@ mod tests {
         .unwrap();
         assert_eq!(canon, None);
         let (meta, canon) = visible(
-            &root,
+            &roots,
             &dir.join("inner"),
             true,
             false,
@@ -901,7 +975,7 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         fs::write(tmp.path().join("outside.txt"), "secret").unwrap();
         symlink(tmp.path().join("outside.txt"), dir.join("out")).unwrap();
-        let root = Root::new(&dir).unwrap();
+        let root = Roots::single(Root::new(&dir).unwrap());
 
         assert!(visible_meta(&root, &dir.join("out"), true, false).is_none());
         let meta = visible_meta(&root, &dir.join("out"), true, true).unwrap();

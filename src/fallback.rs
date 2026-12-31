@@ -3,6 +3,9 @@
 //! Rules apply in order: `--spa`, then `-P` proxy, then a root `404.html`, then the
 //! built-in 404 (JSON or a small HTML page). An oversized SPA file goes straight to the built-in 404.
 //!
+//! With several roots neither `--spa` nor `404.html` is used: the top level has no folder to
+//! hold one, and one root's page must not answer for another root's miss.
+//!
 //! The caller's rights apply to each step: a `--spa` file or `404.html` they may not read counts
 //! as missing (the next step runs), and a request they may not read is never proxied.
 
@@ -49,10 +52,10 @@ pub(crate) const HOP_BY_HOP: [&str; 8] = [
 
 pub async fn not_found(s: &AppState, req: Request) -> Response {
     if s.names.has_hidden_cache() {
-        let root = s.root.clone();
+        let roots = s.roots.clone();
         let names = s.names.clone();
         let path = req.uri().path().to_owned();
-        if tokio::task::spawn_blocking(move || safe_path::cache_request(&root, &names, &path))
+        if tokio::task::spawn_blocking(move || roots.cache_request(&names, &path))
             .await
             .unwrap_or(false)
         {
@@ -60,7 +63,10 @@ pub async fn not_found(s: &AppState, req: Request) -> Response {
         }
     }
     let asker = Asker::of(&req);
+    // Both are one site's own files.
+    let one_root = !s.roots.has_top();
     if let Some(spa) = &s.config.spa
+        && one_root
         && wants_spa(&req)
         && let Some(file) = resolve_root_file(s, &asker.caller, spa).await
         && let Ok(res) = serve_spa(s, req.headers(), &file).await
@@ -73,7 +79,7 @@ pub async fn not_found(s: &AppState, req: Request) -> Response {
         }
         return proxy(s, upstream, req).await;
     }
-    if let Some(res) = serve_404_html(s, &asker.caller, req.headers()).await {
+    if one_root && let Some(res) = serve_404_html(s, &asker.caller, req.headers()).await {
         return res;
     }
     builtin_not_found(s, &req)

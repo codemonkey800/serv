@@ -7,10 +7,11 @@
 //! first (`dir_limit::check`) and refused with a 507 when it has more children than the
 //! bound, so the status is decided before the 207 starts.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -28,7 +29,8 @@ use crate::access::{Access, Caller, Ops};
 use crate::api::authz::{self, Asker};
 use crate::files::{etag, mime};
 use crate::names::NameFilter;
-use crate::safe_path::{PathError, Resolved, Root};
+use crate::roots::Roots;
+use crate::safe_path::{PathError, Resolved};
 use crate::state::AppState;
 
 /// Largest PROPFIND body accepted. Real ones are a few hundred bytes.
@@ -110,12 +112,12 @@ pub async fn handle(s: &AppState, req: Request) -> Response {
     let mut res = match dir {
         Some(dir) => {
             let walk = Walk {
-                root: s.root.clone(),
+                roots: s.roots.clone(),
                 names: s.names.clone(),
                 follow_external: s.config.follow_external_symlinks,
                 access: s.access.clone(),
                 caller: asker.caller.clone(),
-                real_dir: s.root.rel_of(&resolved.fs_path).map(Path::to_path_buf),
+                real_dir: s.roots.rel_of(&resolved.fs_path).map(Cow::into_owned),
                 overrides,
                 prop: prop.clone(),
                 parent_href: self_href.clone(),
@@ -450,7 +452,7 @@ fn multistatus(body: Body) -> Response {
 
 /// What the walker needs, owned so it can move to the blocking thread.
 struct Walk {
-    root: Arc<Root>,
+    roots: Arc<Roots>,
     names: Arc<NameFilter>,
     follow_external: bool,
     access: Arc<Access>,
@@ -514,7 +516,7 @@ fn walk_dir(
             continue;
         };
         let Some((meta, canon)) = crate::api::list::visible(
-            &walk.root,
+            &walk.roots,
             &item.path(),
             ftype.is_symlink(),
             walk.follow_external,
@@ -525,7 +527,7 @@ fn walk_dir(
         if !authz::child_readable(
             &walk.access,
             &walk.caller,
-            &walk.root,
+            &walk.roots,
             walk.real_dir.as_deref(),
             &name,
             canon.as_deref(),

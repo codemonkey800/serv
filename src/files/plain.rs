@@ -20,10 +20,11 @@ pub(super) enum Plain {
     Html,
 }
 
-/// The listing of `dir` in the requested form. One folder read, shared with the JSON listing.
+/// The listing of `dir` (`None`: the top level of several roots) in the requested form. One
+/// folder read, shared with the JSON listing.
 pub(super) async fn respond(
     s: &AppState,
-    dir: &Resolved,
+    dir: Option<&Resolved>,
     kind: Plain,
     hidden: bool,
     caller: &crate::access::Caller,
@@ -32,11 +33,14 @@ pub(super) async fn respond(
     let prefix = s.config.path_prefix.clone();
     let title = s.config.title.clone();
     let sort = s.config.sort;
-    crate::api::list::listing_with(s, dir, hidden, caller, move |l| match kind {
+    let render = move |l: &Listing| match kind {
         Plain::Text => text_response(text(l, sort)),
         Plain::Html => html_response(html(l, &prefix, hidden, title.as_deref(), sort)),
-    })
-    .await
+    };
+    match dir {
+        Some(dir) => crate::api::list::listing_with(s, dir, hidden, caller, render).await,
+        None => crate::api::list::top_with(s, caller, render).await,
+    }
 }
 
 /// An href for the root-relative path `rel`: the prefix, the encoded path and `query`, escaped for

@@ -31,6 +31,7 @@ use crate::access::{Access, Caller, Op};
 use crate::api::list::{Entry, link_target};
 use crate::files::mime;
 use crate::names::{Excluded, NameFilter};
+use crate::roots::Roots;
 use crate::safe_path::{self, PathError, ResolveOpts, Resolved, Root};
 
 mod folder;
@@ -178,12 +179,17 @@ pub struct Ctx {
 }
 
 impl Ctx {
+    /// `root` as the read helpers take it.
+    pub(crate) fn roots(&self) -> Roots {
+        Roots::single(Root::clone(&self.root))
+    }
+
     /// What is at `target` now, as `GET` would describe it, with the tags of the precompressed
     /// siblings `GET` could send instead (see [`crate::files::sibling_etags`]).
     fn current(&self, target: &Path) -> Option<Current> {
         let mut cur = Current::at(target)?;
         cur.alt_etags = crate::files::sibling_etags(
-            &self.root,
+            &self.roots(),
             &self.names,
             &self.access,
             &self.caller,
@@ -374,7 +380,7 @@ impl Ctx {
                     .rel_of(c)
                     .is_none_or(|real| self.access.can(&self.caller, real, Op::Read))
             })
-            .and_then(|c| link_target(&self.root, &c, meta.is_dir(), &self.names));
+            .and_then(|c| link_target(&self.roots(), &c, meta.is_dir(), &self.names));
         let overrides = self.mimetypes.as_deref().map(mime::load_overrides);
         Ok(Entry::new(
             dir_rel,

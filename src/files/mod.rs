@@ -23,7 +23,8 @@ use tokio_util::io::ReaderStream;
 use crate::access::{Access, Caller, Op};
 use crate::api::authz::{self, Asker, ReadError};
 use crate::prefix::PathPrefix;
-use crate::safe_path::{PathError, Resolved, Root};
+use crate::roots::Roots;
+use crate::safe_path::{PathError, Resolved};
 use crate::state::AppState;
 
 use self::range::RangeOutcome;
@@ -134,6 +135,11 @@ pub async fn handle(State(s): State<AppState>, req: Request) -> Response {
     }
     let method = req.method().clone();
     let asker = Asker::of(&req);
+    // Before any method is looked at: nothing on disk is the top level of several roots, so no
+    // write door or proxy may take it.
+    if s.roots.is_top(req.uri().path()) {
+        return serve_top(&s, &asker, req).await;
+    }
     let raw_put = crate::api::fs::raw_put_on(&s);
     if method == Method::PUT && raw_put {
         return crate::api::fs::put(&s, req).await;
@@ -156,19 +162,11 @@ pub async fn handle(State(s): State<AppState>, req: Request) -> Response {
                 Ok(_) => {}
             }
         }
-        let mut res = crate::api::error(
-            StatusCode::METHOD_NOT_ALLOWED,
-            "bad_request",
-            "method not allowed",
-        );
-        let allow = if raw_put {
+        return method_not_allowed(if raw_put {
             "GET, HEAD, PUT, PATCH"
         } else {
             "GET, HEAD"
-        };
-        res.headers_mut()
-            .insert(header::ALLOW, HeaderValue::from_static(allow));
-        return res;
+        });
     }
     let query = req.uri().query().map(str::to_owned);
     let ctx = Ctx {
@@ -195,6 +193,50 @@ pub async fn handle(State(s): State<AppState>, req: Request) -> Response {
         }
         Err(e) => e.into_response(),
     }
+}
+
+fn method_not_allowed(allow: &'static str) -> Response {
+    let mut res = crate::api::error(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "bad_request",
+        "method not allowed",
+    );
+    res.headers_mut()
+        .insert(header::ALLOW, HeaderValue::from_static(allow));
+    res
+}
+
+/// The virtual top level of several roots, on every method. It is a folder listing and nothing
+/// else: no `index.html`, no README, no hash, and nothing can be written there.
+async fn serve_top(s: &AppState, asker: &Asker, req: Request) -> Response {
+    let get = req.method() == Method::GET || req.method() == Method::HEAD;
+    // As for any path: only with `-P` is the read check ahead of the 405.
+    if !get && s.config.proxy.is_none() {
+        return method_not_allowed("GET, HEAD");
+    }
+    if let Err(e) = authz::resolve_target(s, asker, req.uri().path()).await {
+        return e.into_response();
+    }
+    if !get {
+        return method_not_allowed("GET, HEAD");
+    }
+    let flags = Flags::parse(req.uri().query());
+    if flags.hash {
+        return hash_needs_a_file();
+    }
+    if !req.uri().path().ends_with('/') {
+        return redirect_to_slash(&s.config.path_prefix, "/", req.uri().query());
+    }
+    if !s.listings_on() {
+        return crate::fallback::not_found(s, req).await;
+    }
+    if let Some(kind) = flags.plain {
+        return plain::respond(s, None, kind, flags.hidden, &asker.caller).await;
+    }
+    if prefers_json(req.headers()) {
+        return crate::api::list::top_json(s, &asker.caller).await;
+    }
+    crate::ui::shell(s)
 }
 
 /// Serves `file` as it is on disk: Range, ETag, conditional requests and `-c` cache
@@ -233,9 +275,13 @@ fn with_default_ext(path: &str, ext: &str) -> Option<String> {
     Some(format!("{path}.{}", utf8_percent_encode(ext, SEGMENT)))
 }
 
+fn hash_needs_a_file() -> Response {
+    crate::api::error(StatusCode::BAD_REQUEST, "bad_request", "hash needs a file")
+}
+
 async fn serve_dir(s: &AppState, ctx: &Ctx, dir: Resolved, req: Request) -> Response {
     if ctx.flags.hash {
-        return crate::api::error(StatusCode::BAD_REQUEST, "bad_request", "hash needs a file");
+        return hash_needs_a_file();
     }
     if !ctx.path.ends_with('/') {
         return redirect_to_slash(&s.config.path_prefix, &dir.rel, ctx.query.as_deref());
@@ -255,7 +301,7 @@ async fn serve_dir(s: &AppState, ctx: &Ctx, dir: Resolved, req: Request) -> Resp
     if let Some(kind) = ctx.flags.plain {
         return plain::respond(
             s,
-            &dir,
+            Some(&dir),
             kind,
             ctx.flags.hidden,
             &crate::access::Caller::of(req.extensions()),
@@ -337,7 +383,7 @@ async fn serve_file(s: &AppState, ctx: &Ctx, file: Resolved) -> Response {
     let content_type = content_type_for(s, &name).await;
 
     // Single-file mode: the file also answers at `/`, which carries no name.
-    let nameless = s.root.file.is_some() && !ctx.raw && !at_file_name(ctx, &file);
+    let nameless = s.roots.file().is_some() && !ctx.raw && !at_file_name(ctx, &file);
 
     if ctx.flags.view && accepts_html(&ctx.headers) {
         if nameless {
@@ -353,7 +399,7 @@ async fn serve_file(s: &AppState, ctx: &Ctx, file: Resolved) -> Response {
     let inject = !ctx.raw && s.config.live_reload && is_html && file.meta.len() <= WHOLE_FILE_LIMIT;
     let has_range = ctx.headers.contains_key(header::RANGE);
     // `report.pdf.gz` is another file in the folder, so it is never a sibling of the one served.
-    let precompress = !ctx.raw && s.root.file.is_none() && (s.config.brotli || s.config.gzip);
+    let precompress = !ctx.raw && s.roots.file().is_none() && (s.config.brotli || s.config.gzip);
 
     let variant = if precompress && !has_range && !inject {
         pick_sibling(s, &ctx.caller, &ctx.headers, &file).await
@@ -688,10 +734,11 @@ fn content_disposition(disposition: &str, name: &str) -> String {
 }
 
 /// The `<base>.<ext>` sibling (`ext` is `br` or `gz`) when it is a file inside the root that
-/// `caller` may read at its real location (a link into a closed folder is skipped). The one
-/// lookup behind both [`pick_sibling`] and [`sibling_etags`].
+/// holds it (anywhere with `follow`) and `caller` may read it at its real location (a link into
+/// a closed folder is skipped). The one lookup behind both [`pick_sibling`] and
+/// [`sibling_etags`].
 fn sibling_file(
-    root: &Root,
+    roots: &Roots,
     names: &crate::names::NameFilter,
     access: &Access,
     caller: &Caller,
@@ -702,12 +749,15 @@ fn sibling_file(
     let mut p = base.to_path_buf().into_os_string();
     p.push(".");
     p.push(ext);
-    let canon = std::fs::canonicalize(PathBuf::from(p)).ok()?;
-    match root.rel_of(&canon) {
-        Some(real) if names.hides_real(real) || !access.can(caller, real, Op::Read) => return None,
-        Some(_) => {}
-        None if !follow => return None,
-        None => {}
+    let p = PathBuf::from(p);
+    let canon = std::fs::canonicalize(&p).ok()?;
+    if !follow && !roots.stays_in_root(&p, &canon) {
+        return None;
+    }
+    if let Some(real) = roots.rel_of(&canon)
+        && (names.hides_real(&real) || !access.can(caller, &real, Op::Read))
+    {
+        return None;
     }
     let meta = std::fs::metadata(&canon).ok()?;
     meta.is_file().then_some((canon, meta))
@@ -717,7 +767,7 @@ fn sibling_file(
 /// could serve to `caller`, whatever its `Accept-Encoding` says. A conditional upload accepts
 /// these next to the file's own tag, because `GET` sends a sibling's tag when it serves one.
 pub fn sibling_etags(
-    root: &Root,
+    roots: &Roots,
     names: &crate::names::NameFilter,
     access: &Access,
     caller: &Caller,
@@ -726,12 +776,12 @@ pub fn sibling_etags(
     exts: &[&str],
 ) -> Vec<String> {
     exts.iter()
-        .filter_map(|ext| sibling_file(root, names, access, caller, follow, base, ext))
+        .filter_map(|ext| sibling_file(roots, names, access, caller, follow, base, ext))
         .map(|(_, meta)| etag(meta.len(), meta.modified().unwrap_or(UNIX_EPOCH)))
         .collect()
 }
 
-/// Finds an allowed `.br` (preferred) or `.gz` sibling that is a file inside the root. A sibling
+/// Finds an allowed `.br` (preferred) or `.gz` sibling that is a file inside its root. A sibling
 /// the caller may not read at its real location (a link into a closed folder) is skipped.
 async fn pick_sibling(
     s: &AppState,
@@ -756,13 +806,13 @@ async fn pick_sibling(
     }
     let base = file.fs_path.clone();
     let names = s.names.clone();
-    let root = s.root.clone();
+    let roots = s.roots.clone();
     let access = s.access.clone();
     let caller = caller.clone();
     let follow = s.config.follow_external_symlinks;
     tokio::task::spawn_blocking(move || {
         wanted.into_iter().find_map(|(enc, ext)| {
-            let (path, meta) = sibling_file(&root, &names, &access, &caller, follow, &base, ext)?;
+            let (path, meta) = sibling_file(&roots, &names, &access, &caller, follow, &base, ext)?;
             Some(Variant {
                 path,
                 meta,
