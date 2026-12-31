@@ -154,6 +154,10 @@ pub struct NameFilter {
 
 #[derive(Debug, Clone)]
 struct CacheReservation {
+    /// The name of the root that holds it, with a virtual top level: a root-relative path then
+    /// starts with that exact name. `None` with one root.
+    mount: Option<String>,
+    /// Relative to `root`.
     real: PathBuf,
     root: PathBuf,
     /// One lookup mode per component of `real`, in root-to-leaf order.
@@ -161,6 +165,16 @@ struct CacheReservation {
 }
 
 impl CacheReservation {
+    /// The root-relative path `path` as a path inside this reservation's root, or `None` when it
+    /// is in another root or is the top level.
+    fn inside<'a>(&self, path: &'a Path) -> Option<&'a Path> {
+        let Some(mount) = &self.mount else {
+            return Some(path);
+        };
+        let mut parts = path.components();
+        (parts.next()?.as_os_str() == mount.as_str()).then_some(parts.as_path())
+    }
+
     fn starts_with(&self, path: &Path, prefix: &Path) -> bool {
         if path.starts_with(prefix) {
             return true;
@@ -241,15 +255,24 @@ impl NameFilter {
     }
 
     /// Reserves the trash folder of `root` by its path, so that a symlink into it, or a name
-    /// the filesystem folds onto it, is hidden like the folder itself.
-    pub(crate) fn hide_trash(&mut self, root: &Path) {
-        self.hide_cache(PathBuf::from(TRASH_DIR), root, vec![true]);
+    /// the filesystem folds onto it, is hidden like the folder itself. `mount` is as for
+    /// [`NameFilter::hide_cache`].
+    pub(crate) fn hide_trash(&mut self, mount: Option<&str>, root: &Path) {
+        self.hide_cache(PathBuf::from(TRASH_DIR), mount, root, vec![true]);
     }
 
-    /// Reserves the cache at its real root-relative location.
-    pub(crate) fn hide_cache(&mut self, real: PathBuf, root: &Path, case_modes: Vec<bool>) {
+    /// Reserves the cache at its real location `real`, relative to `root`. With a virtual top
+    /// level `mount` is the name of `root`.
+    pub(crate) fn hide_cache(
+        &mut self,
+        real: PathBuf,
+        mount: Option<&str>,
+        root: &Path,
+        case_modes: Vec<bool>,
+    ) {
         assert_eq!(real.components().count(), case_modes.len());
         self.cache.push(CacheReservation {
+            mount: mount.map(str::to_owned),
             real,
             root: root.to_path_buf(),
             case_modes,
@@ -261,27 +284,39 @@ impl NameFilter {
         !self.cache.is_empty()
     }
 
-    /// Whether a directory at a root-relative location holds the reserved cache or trash.
+    /// Whether a directory at a root-relative location (virtual with a top level) holds the
+    /// reserved cache or trash. The top level holds every one.
     pub(crate) fn contains_cache(&self, real: &Path) -> bool {
-        self.cache
-            .iter()
-            .any(|cache| cache.starts_with(&cache.real, real))
+        self.cache.iter().any(|cache| {
+            cache
+                .inside(real)
+                .map_or(real.as_os_str().is_empty(), |rel| {
+                    cache.starts_with(&cache.real, rel)
+                })
+        })
     }
 
-    /// Whether a root-relative location is in the reserved cache or trash.
+    /// Whether a root-relative location (virtual with a top level) is in the reserved cache or
+    /// trash.
     pub(crate) fn hides_real(&self, real: &Path) -> bool {
-        self.cache
-            .iter()
-            .any(|cache| cache.starts_with(real, &cache.real))
+        self.cache.iter().any(|cache| {
+            cache
+                .inside(real)
+                .is_some_and(|rel| cache.starts_with(rel, &cache.real))
+        })
     }
 
     /// Whether an absolute location is in the reserved cache or trash. Pass the real location
-    /// when the path has been reached through a symlink.
+    /// when the path has been reached through a symlink. With a top level, `root` is the root
+    /// being looked in, and only its own reservations count.
     pub(crate) fn hides_path(&self, root: &Path, path: &Path) -> bool {
         self.has_hidden_cache()
-            && path
-                .strip_prefix(root)
-                .is_ok_and(|rel| self.hides_real(rel))
+            && path.strip_prefix(root).is_ok_and(|rel| {
+                self.cache
+                    .iter()
+                    .filter(|cache| cache.mount.is_none() || cache.root == root)
+                    .any(|cache| cache.starts_with(rel, &cache.real))
+            })
     }
 
     /// Which rule refuses `name` (one path segment): reserved names first, then dotfiles.
@@ -366,11 +401,13 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         f.hide_cache(
             PathBuf::from("Media/Client-Cache"),
+            None,
             root.path(),
             vec![true, true],
         );
         f.hide_cache(
             PathBuf::from("Media/Other-Cache"),
+            None,
             root.path(),
             vec![false, false],
         );
@@ -390,11 +427,13 @@ mod tests {
         let mut f = NameFilter::default();
         f.hide_cache(
             PathBuf::from("Albums/Previews"),
+            None,
             root.path(),
             vec![true, false],
         );
         f.hide_cache(
             PathBuf::from("Projects/Samples"),
+            None,
             root.path(),
             vec![false, true],
         );
@@ -467,11 +506,59 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut f = NameFilter::default();
         assert!(!f.has_hidden_cache());
-        f.hide_trash(root.path());
+        f.hide_trash(None, root.path());
         assert!(f.has_hidden_cache());
         assert!(f.hides_real(Path::new(".serv-trash/a/b")));
         assert!(f.hides_real(Path::new(".SERV-TRASH/a")));
         assert!(!f.hides_real(Path::new("sub/.serv-trashx")));
+    }
+
+    #[test]
+    fn a_reservation_applies_only_in_its_own_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (tmp.path().join("A"), tmp.path().join("B"));
+        let mut f = NameFilter::default();
+        f.hide_cache("cache".into(), Some("A"), &a, vec![false]);
+        f.hide_trash(Some("B"), &b);
+
+        assert!(f.hides_real(Path::new("A/cache/x")));
+        assert!(!f.hides_real(Path::new("B/cache/x")));
+        assert!(f.hides_real(Path::new("B/.serv-trash/x")));
+        assert!(!f.hides_real(Path::new("A/.serv-trash/x")));
+        // Without the root's name the path is in no root.
+        assert!(!f.hides_real(Path::new("cache/x")));
+        assert!(!f.hides_real(Path::new("")));
+
+        assert!(f.contains_cache(Path::new("")));
+        assert!(f.contains_cache(Path::new("A")));
+        assert!(f.contains_cache(Path::new("A/cache")));
+        assert!(!f.contains_cache(Path::new("A/other")));
+        assert!(!f.contains_cache(Path::new("C")));
+
+        assert!(f.hides_path(&a, &a.join("cache/x")));
+        assert!(!f.hides_path(&b, &b.join("cache/x")));
+        assert!(f.hides_path(&b, &b.join(".serv-trash/x")));
+        assert!(!f.hides_path(&a, &a.join(".serv-trash/x")));
+        // Paths inside one root carry no root name, so another root's name means nothing there.
+        assert!(!f.hides_path(&b, &b.join("A/cache/x")));
+    }
+
+    #[test]
+    fn a_reservation_needs_the_exact_root_name() {
+        let root = tempfile::tempdir().unwrap();
+        let mut f = NameFilter::default();
+        f.hide_cache("cache".into(), Some("Videos"), root.path(), vec![true]);
+        // The folder inside the root folds case as its filesystem does; the root's name never.
+        assert!(f.hides_real(Path::new("Videos/CACHE")));
+        for other in [
+            "videos/cache",
+            "VIDEOS/cache",
+            "Videos2/cache",
+            "Video/cache",
+        ] {
+            assert!(!f.hides_real(Path::new(other)), "{other}");
+            assert!(!f.contains_cache(Path::new(other)), "{other}");
+        }
     }
 
     #[test]

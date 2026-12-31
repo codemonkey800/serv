@@ -22,6 +22,9 @@ use unicode_normalization::UnicodeNormalization;
 use crate::names::{Excluded, NameFilter};
 use crate::safe_path::{self, PathError, ResolveOpts, Resolved, Root, RuleFolderError};
 
+/// What the virtual top level is called wherever it needs a name (`info.rootName`).
+pub const TOP_NAME: &str = "serv";
+
 /// One served folder under the top level.
 #[derive(Debug, Clone)]
 pub struct Mount {
@@ -999,7 +1002,7 @@ mod tests {
         let root = Root::new(base.join("root")).unwrap();
         let roots = build(&[unnamed(base.join("root"))]).unwrap();
         let mut names = NameFilter::default();
-        names.hide_cache("cache".into(), &root.canon, vec![false]);
+        names.hide_cache("cache".into(), None, &root.canon, vec![false]);
         let names = Arc::new(names);
         for follow_external_symlinks in [false, true] {
             let opts = ResolveOpts {
@@ -1161,9 +1164,9 @@ mod tests {
     #[test]
     fn a_reservation_applies_in_every_way_of_reaching_it() {
         let (_tmp, base, roots) = two();
-        // A reservation by vrel, as a top level keeps them.
+        // A reservation in one root, as a top level keeps them.
         let mut names = NameFilter::default();
-        names.hide_cache("B/sub".into(), &base, vec![false, false]);
+        names.hide_cache("sub".into(), Some("B"), &base.join("B"), vec![false]);
         assert!(roots.hides(&names, &base.join("B/sub/x")));
         assert!(!roots.hides(&names, &base.join("A/sub/x")));
         assert!(roots.cache_request(&names, "/B/sub/x"));

@@ -10,6 +10,7 @@ use crate::access::{Caller, Ops};
 use crate::api::list::Entry;
 use crate::config::Config;
 use crate::files::mime;
+use crate::roots::TOP_NAME;
 use crate::safe_path::Root;
 use crate::state::AppState;
 use crate::write::EDIT_MAX_BYTES;
@@ -19,6 +20,9 @@ use crate::write::EDIT_MAX_BYTES;
 pub struct Info {
     pub version: &'static str,
     pub root_name: String,
+    /// Set when `/` is a virtual top level over several roots; left out otherwise.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub multi_root: bool,
     /// `--title`, left out when it isn't set. A label only: `root_name` stays the folder's name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
@@ -63,14 +67,22 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
     .unwrap_or_default();
     let c = &s.config;
     let caller = Caller::of(req.extensions());
-    let can = s.access.ops(&caller, Path::new(""));
+    let multi_root = s.roots.has_top();
+    let mut can = s.access.ops(&caller, Path::new(""));
+    let root_name = if multi_root {
+        // The top level only lists the roots, so nothing but `read` applies to it.
+        can = can.intersect(Ops::READ);
+        TOP_NAME.to_string()
+    } else {
+        s.roots
+            .file()
+            .map(str::to_owned)
+            .unwrap_or_else(|| root_name(&s.root.canon))
+    };
     let info = Info {
         version: env!("CARGO_PKG_VERSION"),
-        root_name: s
-            .root
-            .file
-            .clone()
-            .unwrap_or_else(|| root_name(&s.root.canon)),
+        root_name,
+        multi_root,
         title: c.title.clone(),
         can,
         writable: s.access.ops_anywhere(&caller).any_write(),

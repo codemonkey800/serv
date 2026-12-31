@@ -82,7 +82,7 @@ pub fn shell(s: &AppState) -> Response {
         &s.config.path_prefix,
         &nonce,
     );
-    if s.root.file.is_some() {
+    if s.roots.file().is_some() {
         mark_single_file(&mut html);
     }
     if !s.config.sort.is_default() {

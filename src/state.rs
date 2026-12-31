@@ -20,6 +20,7 @@ use crate::layers::log::AccessLog;
 use crate::livereload::Reload;
 use crate::media::Media;
 use crate::names::{self, NameFilter};
+use crate::roots::{Mount, Roots};
 use crate::safe_path::{self, ResolveOpts, Root};
 use crate::search::Search;
 use crate::thumbs::Thumbs;
@@ -34,7 +35,9 @@ const MAX_CACHE_SYMLINKS: usize = 40;
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<Config>,
-    /// The canonical root: the served folder, or the one served file.
+    /// Everything served: one root, or several folders under a virtual top level.
+    pub roots: Arc<Roots>,
+    /// The first of `roots`: the served folder, or the one served file, when there is one root.
     pub root: Arc<Root>,
     /// Names and reserved paths that are never listed or served.
     pub names: Arc<NameFilter>,
@@ -70,18 +73,29 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(mut config: Config, local_addr: impl Into<Option<SocketAddr>>) -> Result<AppState> {
-        let root = Root::new(&config.root)
-            .with_context(|| format!("cannot open {}", config.root.display()))?;
+        let roots = config.roots()?;
+        let root = roots.mounts()[0].root.clone();
+        // With a top level a reservation is kept under its root's name.
+        let name_of = |mount: &Mount| roots.has_top().then(|| mount.name.clone());
         let users = Arc::new(config.users()?);
         let access = Arc::new(config.access()?);
         let auth_header = config.auth_header()?.map(Arc::new);
         let mut names = config.names()?;
-        if root.file.is_none() {
+        if roots.file().is_none() {
             match cache_location(&config.cache_dir) {
                 Ok(cache) => {
-                    if let Some(real) = root.rel_of(&cache) {
-                        let case_modes = cache_case_modes(&root.canon, real);
-                        names.hide_cache(real.to_path_buf(), &root.canon, case_modes);
+                    for mount in roots.mounts() {
+                        let canon = &mount.root.canon;
+                        if let Some(real) = mount.root.rel_of(&cache) {
+                            let case_modes = cache_case_modes(canon, real);
+                            let name = name_of(mount);
+                            names.hide_cache(
+                                real.to_path_buf(),
+                                name.as_deref(),
+                                canon,
+                                case_modes,
+                            );
+                        }
                     }
                     // Keep using the resolved location if the configured link changes later.
                     config.cache_dir = cache;
@@ -95,33 +109,41 @@ impl AppState {
         }
         let thumbs = Arc::new(Thumbs::new(&config));
         // The thumbnail subdirectory can itself be a symlink into the served tree.
-        if root.file.is_none()
+        if roots.file().is_none()
             && let Ok(cache) = std::path::absolute(thumbs.dir())
-            && let Ok(real) = safe_path::real_of_new(&root, &cache)
-            && !names.hides_real(&real)
         {
-            let case_modes = cache_case_modes(&root.canon, &real);
-            names.hide_cache(real, &root.canon, case_modes);
+            for mount in roots.mounts() {
+                let canon = &mount.root.canon;
+                if let Ok(real) = safe_path::real_of_new(&mount.root, &cache)
+                    && !names.hides_path(canon, &canon.join(&real))
+                {
+                    let case_modes = cache_case_modes(canon, &real);
+                    names.hide_cache(real, name_of(mount).as_deref(), canon, case_modes);
+                }
+            }
         }
         if names.has_hidden_cache() {
             tracing::info!("thumbnail cache is inside the served folder and is hidden");
         }
         // Made before the reservation below, so a new trash is hidden from the first request.
         #[cfg(unix)]
-        if root.file.is_none() && config.trash {
-            crate::write::trash::ensure(&root.canon).with_context(|| {
-                format!(
-                    "cannot prepare the trash folder of {}",
-                    root.canon.display()
-                )
-            })?;
+        if roots.file().is_none() && config.trash {
+            for mount in roots.mounts() {
+                let canon = &mount.root.canon;
+                crate::write::trash::ensure(canon).with_context(|| {
+                    format!("cannot prepare the trash folder of {}", canon.display())
+                })?;
+            }
         }
         // An existing trash is hidden by its path as well as its name, with or without any
         // flag. This comes after the message above, which is about the cache alone.
-        if root.file.is_none()
-            && fs::symlink_metadata(root.canon.join(names::TRASH_DIR)).is_ok_and(|m| m.is_dir())
-        {
-            names.hide_trash(&root.canon);
+        if roots.file().is_none() {
+            for mount in roots.mounts() {
+                let canon = &mount.root.canon;
+                if fs::symlink_metadata(canon.join(names::TRASH_DIR)).is_ok_and(|m| m.is_dir()) {
+                    names.hide_trash(name_of(mount).as_deref(), canon);
+                }
+            }
         }
         let names = Arc::new(names);
         let headers = Arc::new(config.headers()?);
@@ -131,6 +153,7 @@ impl AppState {
             auth_header,
             access,
             root: Arc::new(root),
+            roots: Arc::new(roots),
             names: names.clone(),
             headers,
             log,
@@ -154,7 +177,7 @@ impl AppState {
     /// Whether folder listings, search, sizes and folder downloads are on: `-d` is not `false`
     /// and the root is a folder, not one file.
     pub fn listings_on(&self) -> bool {
-        self.config.show_dir && self.root.file.is_none()
+        self.config.show_dir && self.roots.file().is_none()
     }
 
     /// Path-resolution options for reads.

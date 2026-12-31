@@ -13,6 +13,7 @@ use crate::access::{Access, Op, Ops, parse_dir};
 use crate::bind::BindAddr;
 use crate::config::Config;
 use crate::prefix::PathPrefix;
+use crate::roots::Mount;
 use crate::trusted_proxy::TrustedProxy;
 
 /// URLs the server answers on. Each list puts IPv4 before IPv6 and holds no repeats.
@@ -208,18 +209,50 @@ pub(crate) fn plain_http_auth_warning(config: &Config) -> Option<&'static str> {
     )
 }
 
-/// Renders the banner. `urls` holds origins; `config.path_prefix` is added to each one. `qr`
-/// draws a QR code of the first LAN URL when there is one.
+/// What the banner says is served.
+enum Served<'a> {
+    /// The canonical folder or file served at `/`.
+    One(&'a Path),
+    /// The folders under a virtual top level.
+    Several(&'a [Mount]),
+}
+
+/// Renders the banner for one root served at `/`. `urls` holds origins; `config.path_prefix` is
+/// added to each one. `qr` draws a QR code of the first LAN URL when there is one.
 pub fn render(config: &Config, root: &Path, urls: &Urls, qr: bool) -> String {
+    render_served(config, Served::One(root), urls, qr)
+}
+
+/// [`render`] for several or named roots under a top level, listed in the order given.
+pub fn render_roots(config: &Config, roots: &[Mount], urls: &Urls, qr: bool) -> String {
+    render_served(config, Served::Several(roots), urls, qr)
+}
+
+fn render_served(config: &Config, served: Served, urls: &Urls, qr: bool) -> String {
     let prefix = &config.path_prefix;
     let mut out = String::new();
     let _ = writeln!(out, "serv v{}", env!("CARGO_PKG_VERSION"));
     if let Some(title) = &config.title {
         let _ = writeln!(out, "  Title:    {title}");
     }
-    let single = root.is_file();
-    let label = if single { "File:" } else { "Root:" };
-    let _ = writeln!(out, "  {label:<9} {}", root.display());
+    // The single served file, and the single served folder.
+    let (file, folder) = match served {
+        Served::One(root) if root.is_file() => (Some(root), None),
+        Served::One(root) => (None, Some(root)),
+        Served::Several(_) => (None, None),
+    };
+    match served {
+        Served::One(root) => {
+            let label = if file.is_some() { "File:" } else { "Root:" };
+            let _ = writeln!(out, "  {label:<9} {}", root.display());
+        }
+        Served::Several(roots) => {
+            let _ = writeln!(out, "  Roots:");
+            for Mount { name, root } in roots {
+                let _ = writeln!(out, "    {name} -> {}", root.canon.display());
+            }
+        }
+    }
     for local in &urls.local {
         let _ = writeln!(out, "  Local:    {}", root_url(prefix, local));
     }
@@ -252,8 +285,10 @@ pub fn render(config: &Config, root: &Path, urls: &Urls, qr: bool) -> String {
             prefix.join("/")
         );
     }
-    if single && let Some(base) = urls.lan.first().or(urls.local.first()) {
-        let name = crate::safe_path::served_name(&config.root, root);
+    if let Some(file) = file
+        && let Some(base) = urls.lan.first().or(urls.local.first())
+    {
+        let name = crate::safe_path::served_name(&config.root, file);
         let path = format!("/{}?view", crate::media::encode_path(&name));
         let _ = writeln!(out, "  Viewer:   {}", prefix.url(base, &path));
     }
@@ -268,7 +303,8 @@ pub fn render(config: &Config, root: &Path, urls: &Urls, qr: bool) -> String {
             };
             let _ = writeln!(out, "  WebDAV:   {} ({mode})", prefix.url(base, "/dav/"));
         }
-        if root.join("dav").exists() {
+        // No root under a top level can be called `dav`, so nothing there is shadowed.
+        if folder.is_some_and(|root| root.join("dav").exists()) {
             let _ = writeln!(
                 out,
                 "  ! {} is now the WebDAV mount, so the files in the root's dav folder \
@@ -377,12 +413,21 @@ pub fn qr_code(text: &str) -> Option<String> {
 
 /// Prints the banner to stdout unless `-s`. The QR code needs `--no-qr` off and a TTY.
 pub fn print(config: &Config, root: &Path, port: u16) {
+    print_served(config, Served::One(root), port);
+}
+
+/// [`print()`] for several or named roots under a top level.
+pub fn print_roots(config: &Config, roots: &[Mount], port: u16) {
+    print_served(config, Served::Several(roots), port);
+}
+
+fn print_served(config: &Config, served: Served, port: u16) {
     if config.silent {
         return;
     }
     let urls = urls_for(config, port, &interface_ips());
     let qr = config.qr && std::io::stdout().is_terminal();
-    print!("{}", render(config, root, &urls, qr));
+    print!("{}", render_served(config, served, &urls, qr));
 }
 
 #[cfg(test)]

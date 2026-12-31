@@ -84,9 +84,14 @@ pub async fn run(mut config: Config) -> Result<()> {
     config.address = bound_addrs(&listeners)?;
     anyhow::ensure!(!listeners.is_empty(), "no listener was bound");
     let port = first_tcp_addr(&listeners)?.map(|a| a.port());
-    let root = std::fs::canonicalize(&config.root)?;
+    let roots = config.roots()?;
     // The port is unused when no IP address is bound.
-    banner::print(&config, &root, port.unwrap_or(0));
+    if roots.has_top() {
+        banner::print_roots(&config, roots.mounts(), port.unwrap_or(0));
+    } else {
+        let root = std::fs::canonicalize(&config.root)?;
+        banner::print(&config, &root, port.unwrap_or(0));
+    }
     if let Some(path) = &config.open {
         match open_url(&config, port, path) {
             Some(url) => {
