@@ -42,13 +42,15 @@ export function Loading() {
   );
 }
 
-export function Empty(props: { hiddenOff: boolean; onShowHidden: () => void }) {
+export function Empty(props: { dir: string; hiddenOff: boolean; onShowHidden: () => void }) {
+  // The top level of several served folders has no hidden entries, and nothing can be added to it.
+  const top = () => props.dir === '/' && currentInfo()?.multiRoot === true;
   return (
     <div class="state" data-state="empty">
       <KindIcon kind="directory" class="art" />
-      <h2>This folder is empty</h2>
-      <p>New files show up here when you reload.</p>
-      <Show when={props.hiddenOff}>
+      <h2>{top() ? 'No folders to show' : 'This folder is empty'}</h2>
+      <p>{top() ? 'None of the served folders is available to you.' : 'New files show up here when you reload.'}</p>
+      <Show when={props.hiddenOff && !top()}>
         <div class="row-btns">
           <button class="btn" onClick={props.onShowHidden}>
             <Icon name="eye" />
@@ -95,7 +97,7 @@ export function Forbidden(props: { dir: string }) {
         fallback={
           <p>
             serv isn't allowed to read <span class="path">{props.dir}</span>. Change the folder's permissions on
-            the host, or start serv with a different root.
+            the host{currentInfo()?.multiRoot ? '.' : ', or start serv with a different root.'}
           </p>
         }
       >

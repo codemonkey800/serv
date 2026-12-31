@@ -10,7 +10,7 @@ import type { Entry, SizeResponse } from '../api/types';
 import { mode, path } from '../app/router';
 import { browserOrder, resetOrder, setDefaultSortForTest, setFilter, setView, type FilterId } from './order';
 import { selection } from './selection';
-import { entry, fakeLayout, go, INFO, listing, press, resetAll, settle, stubServer } from './testutil';
+import { entry, fakeLayout, go, INFO, listing, MULTI_INFO, press, resetAll, settle, stubServer } from './testutil';
 
 let restoreLayout: () => void;
 beforeEach(() => {
@@ -1814,5 +1814,45 @@ describe('readme', () => {
     flush();
     expect(ev.defaultPrevented).toBe(false);
     expect(location.pathname + location.search).toBe(before);
+  });
+});
+
+describe('wording with several served folders', () => {
+  it('gives an empty top level its own text', async () => {
+    const { container } = await mount('/', { lists: { '/': listing('/', []) }, info: MULTI_INFO });
+    const state = container.querySelector('[data-state=empty]') as HTMLElement;
+    expect(state.textContent).toContain('No folders to show');
+    expect(state.textContent).toContain('None of the served folders is available to you.');
+    expect(state.textContent).not.toContain('New files show up here');
+    expect(state.querySelector('button')).toBeNull();
+  });
+
+  it('keeps the usual text for an empty folder in a root', async () => {
+    const { container } = await mount('/Videos/', { lists: { '/Videos/': listing('/Videos/', []) }, info: MULTI_INFO });
+    const state = container.querySelector('[data-state=empty]') as HTMLElement;
+    expect(state.textContent).toContain('This folder is empty');
+    expect(state.textContent).toContain('New files show up here');
+    expect(state.querySelector('button')).toHaveTextContent('Show hidden files');
+  });
+
+  it('does not suggest a different root on 403', async () => {
+    const { container } = await mount('/Videos/private/', { lists: { '/Videos/private/': 403 }, info: MULTI_INFO });
+    const state = container.querySelector('[data-state=forbidden]') as HTMLElement;
+    expect(state.textContent).toContain("Change the folder's permissions on the host.");
+    expect(state.textContent).not.toContain('different root');
+  });
+
+  it('shows none of it with a single root', async () => {
+    const { container } = await mount('/', { lists: { '/': listing('/', []) } });
+    const state = container.querySelector('[data-state=empty]') as HTMLElement;
+    expect(state.textContent).toContain('This folder is empty');
+    expect(state.textContent).toContain('New files show up here when you reload.');
+    expect(state.querySelector('button')).toHaveTextContent('Show hidden files');
+  });
+
+  it('keeps the different-root advice on 403 with a single root', async () => {
+    const { container } = await mount('/a/private/', { lists: { '/a/private/': 403 } });
+    const state = container.querySelector('[data-state=forbidden]') as HTMLElement;
+    expect(state.textContent).toContain('on the host, or start serv with a different root.');
   });
 });

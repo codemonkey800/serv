@@ -113,7 +113,9 @@ export function Browser() {
   });
   const can = createMemo((prev?: readonly Op[]): readonly Op[] => {
     const l = load();
-    if (l.status === 'loading') return prev ?? NO_OPS;
+    // The last folder's operations stand while the next one loads, except at the top level of several
+    // served folders, which takes no writes.
+    if (l.status === 'loading') return l.dir === '/' && currentInfo()?.multiRoot ? NO_OPS : (prev ?? NO_OPS);
     return l.status === 'ok' && Array.isArray(l.listing?.can) ? l.listing.can : NO_OPS;
   });
   const shown = createMemo(() => sortEntries(filterEntries(entries(), browserOrder().filter), browserOrder().sort));
@@ -506,7 +508,7 @@ export function Browser() {
           {(err) => <Failed dir={load().dir} error={err()} onRetry={() => setRetry(retry() + 1)} />}
         </Match>
         <Match when={entries().length === 0}>
-          <Empty hiddenOff={!showHidden()} onShowHidden={() => setShowHidden(true)} />
+          <Empty dir={load().dir} hiddenOff={!showHidden()} onShowHidden={() => setShowHidden(true)} />
         </Match>
         <Match when={view() === 'grid'}>
           <Grid {...viewProps} />

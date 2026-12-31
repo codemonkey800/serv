@@ -2,12 +2,12 @@ import { fireEvent, render, screen } from '@solidjs/testing-library';
 import { flush } from 'solid-js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { listings } from '../api/cache';
-import type { Entry, Op } from '../api/types';
+import type { Entry, Info, Op } from '../api/types';
 import { Browser } from '../browser';
 import { setView } from '../browser/order';
 import { select, selection, setPicked } from '../browser/selection';
 import { sizes } from '../browser/sizes';
-import { entry, fakeLayout, go, INFO, listing, press, resetAll, settle, stubServer } from '../browser/testutil';
+import { entry, fakeLayout, go, INFO, listing, MULTI_INFO, press, resetAll, settle, stubServer } from '../browser/testutil';
 import { ToastHost } from '../lib/toast';
 import { WriteLayer } from '.';
 
@@ -34,7 +34,7 @@ interface Call {
 /** A fake server with a few folders. `/fs/move` edits them; `fail` makes the next write answer with an error. */
 function world(
   init: Record<string, Entry[]>,
-  opts: { can?: Record<string, Op[]>; defaultCan?: Op[] } = {},
+  opts: { can?: Record<string, Op[]>; defaultCan?: Op[]; info?: Info } = {},
 ) {
   const dirs: Record<string, Entry[]> = Object.fromEntries(Object.entries(init).map(([k, v]) => [k, [...v]]));
   const state = {
@@ -49,7 +49,7 @@ function world(
     for (const d of Object.keys(dirs)) lists[d] = listing(d, dirs[d], opts.can?.[d] ?? opts.defaultCan ?? ALL);
   };
   sync();
-  const base = stubServer({ info: { ...INFO, writable: true }, lists });
+  const base = stubServer({ info: { ...(opts.info ?? INFO), writable: true }, lists });
   const writes: Call[] = [];
   const json = (b: unknown, status = 200) =>
     new Response(JSON.stringify(b), { status, headers: { 'Content-Type': 'application/json' } });
@@ -101,9 +101,9 @@ const tree = (): Record<string, Entry[]> => ({
   '/top/': [],
 });
 
-async function mount(opts: Parameters<typeof world>[1] = {}, init: Record<string, Entry[]> = tree()) {
+async function mount(opts: Parameters<typeof world>[1] = {}, init: Record<string, Entry[]> = tree(), at = D) {
   const w = world(init, opts);
-  go(D);
+  go(at);
   const r = render(() => (
     <div class="app">
       <Browser />
@@ -1018,5 +1018,71 @@ describe('moving several', () => {
     await go();
     expect(listings.get('/d/sub/inner/', false)).toBeUndefined();
     expect(toasts()).toContain('Moved 2 items to /top/');
+  });
+});
+
+describe('the picker with several served folders', () => {
+  const V = '/Videos/';
+  const served = (): Record<string, Entry[]> => ({
+    '/': [entry('/', 'Photos', 'directory'), entry('/', 'Videos', 'directory')],
+    // A file with a root's name, which would otherwise be said to exist at the top level.
+    [V]: [entry(V, 'a.mp4', 'video'), entry(V, 'Photos', 'text')],
+    '/Photos/': [],
+  });
+  const at = () => mount({ info: MULTI_INFO, can: { '/': ['read'] } }, served(), V);
+  const goUp = async () => {
+    fireEvent.click(dlg().querySelector('.mv-up')!);
+    await settle();
+  };
+
+  it("at the top level asks for a folder and can't confirm", async () => {
+    const { container, writes } = await at();
+    openFromRow(container, '/Videos/Photos');
+    await settle();
+    await goUp();
+    expect(dlg().querySelector('.path')!.textContent).toBe('/');
+    expect(dlg().querySelector('.mv-up')).toBeNull();
+    expect(rowNames()).toEqual(['Photos', 'Videos']);
+    expect(hint().textContent).toBe('Choose a folder to move into.');
+    expect(hint()).not.toHaveClass('err');
+    expect(moveHere()).toBeDisabled();
+    expect(writes).toHaveLength(0);
+  });
+
+  it('asks the same for a selection of several', async () => {
+    await at();
+    setPicked(['/Videos/a.mp4', '/Videos/Photos']);
+    flush();
+    press('M', { shiftKey: true });
+    await settle();
+    await goUp();
+    expect(hint().textContent).toBe('Choose a folder to move into.');
+    expect(moveHere()).toBeDisabled();
+  });
+
+  it('goes up from one root and down into another', async () => {
+    const { container, writes, dirs } = await at();
+    openFromRow(container, '/Videos/a.mp4');
+    await settle();
+    expect(dlg().querySelector('.mv-up')!.textContent).toBe('Up to /');
+    await goUp();
+    await enter('Photos');
+    expect(dlg().querySelector('.path')!.textContent).toBe('/Photos/');
+    expect(moveHere()).not.toBeDisabled();
+    fireEvent.click(moveHere());
+    await settle();
+    expect(writes.map((w) => w.body)).toEqual([{ path: '/Videos/a.mp4', dest: '/Photos/' }]);
+    expect(dirs['/Photos/'].map((e) => e.path)).toEqual(['/Photos/a.mp4']);
+    expect(toasts()).toContain('Moved “a.mp4” to /Photos/');
+  });
+
+  it('says nothing of it with a single root', async () => {
+    const { container } = await mount();
+    openFromRow(container, '/d/a.txt');
+    await settle();
+    await goUp();
+    expect(dlg().querySelector('.path')!.textContent).toBe('/');
+    expect(hint().textContent).not.toContain('Choose a folder');
+    expect(moveHere()).not.toBeDisabled();
   });
 });

@@ -1,11 +1,11 @@
 import { fireEvent, render, screen } from '@solidjs/testing-library';
 import { flush } from 'solid-js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { CopyFailure, Entry, Op } from '../api/types';
+import type { CopyFailure, Entry, Info, Op } from '../api/types';
 import { Browser } from '../browser';
 import { select, selection, setPicked } from '../browser/selection';
 import { sizes } from '../browser/sizes';
-import { entry, fakeLayout, go, INFO, listing, press, resetAll, settle, stubServer } from '../browser/testutil';
+import { entry, fakeLayout, go, INFO, listing, MULTI_INFO, press, resetAll, settle, stubServer } from '../browser/testutil';
 import { dismissToast, ToastHost, toastItems } from '../lib/toast';
 import { WriteLayer } from '.';
 import { PROGRESS_DELAY_MS } from './BatchProgress';
@@ -44,11 +44,14 @@ interface Call {
 interface Options {
   can?: Record<string, Op[]>;
   defaultCan?: Op[];
+  info?: Info;
+  /** The folders, in place of the usual ones. */
+  dirs?: Record<string, Entry[]>;
 }
 
 /** A fake server with a few folders. `/fs/copy` adds to them, unless `answer` says otherwise. */
 function world(opts: Options) {
-  const dirs: Record<string, Entry[]> = {
+  const dirs: Record<string, Entry[]> = opts.dirs ?? {
     '/': [entry('/', 'd', 'directory'), entry('/', 'top', 'directory')],
     '/d/': [
       entry(D, 'a.txt', 'text', { size: 10 }),
@@ -72,7 +75,7 @@ function world(opts: Options) {
     for (const d of Object.keys(dirs)) lists[d] = listing(d, dirs[d], opts.can?.[d] ?? opts.defaultCan ?? ALL);
   };
   sync();
-  const base = stubServer({ info: { ...INFO, writable: true }, lists });
+  const base = stubServer({ info: { ...(opts.info ?? INFO), writable: true }, lists });
   const writes: Call[] = [];
   const fn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
@@ -131,10 +134,10 @@ function sender() {
   return { send, calls };
 }
 
-async function mount(opts: Options = {}) {
+async function mount(opts: Options = {}, at = D) {
   const w = world(opts);
   const { send, calls } = sender();
-  go(D);
+  go(at);
   const r = render(() => (
     <div class="app">
       <Browser />
@@ -646,5 +649,26 @@ describe('the folder menu’s write actions', () => {
     for (const k of ['N', 'F', 'P']) press(k, { shiftKey: true });
     expect(screen.getAllByRole('dialog')).toHaveLength(1);
     expect(screen.getByRole('dialog', { name })).toBeInTheDocument();
+  });
+});
+
+describe('copying a root of several served folders', () => {
+  it('starts at the top level, which takes nothing, and copies into another root', async () => {
+    const served = {
+      '/': [entry('/', 'Photos', 'directory'), entry('/', 'Videos', 'directory')],
+      '/Photos/': [] as Entry[],
+      '/Videos/': [] as Entry[],
+    };
+    const { container, writes } = await mount({ info: MULTI_INFO, dirs: served, can: { '/': ['read'] } }, '/');
+    choose(container, '/Videos/', 'copy-to');
+    await settle();
+    expect(dlg().querySelector('.path')!.textContent).toBe('/');
+    expect(hint()).toBe('Choose a folder to copy into.');
+    expect(copyHere()).toBeDisabled();
+    await enter('Photos');
+    expect(copyHere()).not.toBeDisabled();
+    await click('Copy here');
+    expect(writes).toHaveLength(1);
+    expect(writes[0].body).toMatchObject({ path: '/Videos/', dest: '/Photos/' });
   });
 });

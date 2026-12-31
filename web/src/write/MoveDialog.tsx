@@ -5,6 +5,7 @@ import { For, Show } from '@solidjs/web';
 import { createEffect, createMemo, createSignal, onCleanup, untrack } from 'solid-js';
 import { list, listings } from '../api/cache';
 import { isAbort } from '../api/error';
+import { currentInfo } from '../api/info';
 import type { Entry, Listing } from '../api/types';
 import { showHidden } from '../browser/order';
 import { ab } from '../browser/shared';
@@ -123,6 +124,8 @@ export function MoveDialog(props: {
     const l = load();
     if (l.status === 'error') return { text: l.message, err: true };
     if (l.status === 'loading') return { text: '' };
+    // With several served folders, `/` only lists them.
+    if (dir() === '/' && currentInfo()?.multiRoot) return { text: `Choose a folder to ${copying ? 'copy' : 'move'} into.` };
     if (copying) {
       if (dir() === home) return { text: "It's already in this folder. Use Duplicate for a copy here." };
       if (namesIn(l.listing).has(name)) return { text: `An item named “${name}” already exists here.` };

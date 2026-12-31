@@ -69,6 +69,11 @@ export interface Listing {
 export interface Info {
   version: string;
   rootName: string;
+  /**
+   * Set when several folders are served: `/` then only lists them, and takes no writes. Absent
+   * otherwise.
+   */
+  multiRoot?: boolean;
   /** The share's label from `--title`. Absent when the flag isn't set. */
   title?: string;
   writable: boolean;

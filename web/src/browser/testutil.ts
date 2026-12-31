@@ -35,6 +35,9 @@ export const INFO: Info = {
   file: null,
 };
 
+/** The info of a server with several folders, whose `/` only lists them. */
+export const MULTI_INFO: Info = { ...INFO, rootName: 'serv', multiRoot: true };
+
 export function entry(dir: string, name: string, kind: EntryKind = 'text', over: Partial<Entry> = {}): Entry {
   const isDir = kind === 'directory';
   return {

@@ -864,3 +864,20 @@ describe('the menu on a result', () => {
     expect(within(screen.getByRole('listbox', { name: 'Results' })).getAllByRole('option')).toHaveLength(1);
   });
 });
+
+describe('search with several served folders', () => {
+  it('links a result in another root with the root name', async () => {
+    history.replaceState(null, '', '/Videos/');
+    syncRoute();
+    respond = () => ({ results: [res('/Photos/trip/tram.mp4')], truncated: false, indexing: false, filters: [] });
+    render(() => <SearchPalette />);
+    await openAndSearch('tram');
+    expect(screen.getByRole('option').querySelector('small')!.textContent).toBe('Photos/trip');
+    press('Enter');
+    expect(path()).toBe('/Photos/trip/tram.mp4');
+    expect(mode()).toBe('view');
+    await openAndSearch('tram');
+    press('Enter', { ctrlKey: true, metaKey: true });
+    expect(location.pathname + location.hash).toBe('/Photos/trip/#tram.mp4');
+  });
+});

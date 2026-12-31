@@ -8,7 +8,7 @@ import { setView } from '../browser/order';
 import { browserHandle } from '../browser/hooks';
 import { select, selection, setPicked } from '../browser/selection';
 import { sizes } from '../browser/sizes';
-import { entry, fakeLayout, go, INFO, listing, press, resetAll, settle, stubServer } from '../browser/testutil';
+import { entry, fakeLayout, go, INFO, listing, MULTI_INFO, press, resetAll, settle, stubServer } from '../browser/testutil';
 import { ToastHost } from '../lib/toast';
 import { browseUrl, navigate } from '../app/router';
 import { WriteLayer } from '.';
@@ -1490,5 +1490,59 @@ describe('batch menu', () => {
     pick(...THREE);
     const bar = screen.getByRole('toolbar', { name: 'Selection' });
     expect([...bar.querySelectorAll('[data-action]')].map((b) => b.getAttribute('aria-label'))).toEqual(labels);
+  });
+});
+
+describe('the top level of several served folders', () => {
+  const V = '/Videos/';
+  /** `/Videos/` takes every write and `/` none. A listing of `/` waits for `release`. */
+  async function served() {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const base = stubServer({
+      info: { ...MULTI_INFO, writable: true },
+      lists: {
+        '/': listing('/', [entry('/', 'Videos', 'directory')]),
+        [V]: listing(V, [entry(V, 'a.mp4', 'video')], ALL_OPS),
+      },
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const u = new URL(String(input), 'http://x');
+        if (u.pathname === '/__serv/api/list' && u.searchParams.get('path') === '/') await gate;
+        return base(input, init);
+      }),
+    );
+    go(V);
+    const r = render(() => (
+      <div class="app">
+        <Browser />
+        <WriteLayer />
+        <ToastHost />
+      </div>
+    ));
+    await settle();
+    return { ...r, release };
+  }
+  const controls = () =>
+    [...document.querySelectorAll('[data-write] button, [data-upload-input], [draggable=true]')].length;
+
+  it('shows no write controls, while it loads or after', async () => {
+    const { container, release } = await served();
+    expect(controls()).toBeGreaterThan(0);
+    navigate(browseUrl('/'));
+    await settle();
+    // Nothing is left over from the root while the top level loads.
+    expect(container.querySelector('[data-state=loading]')).not.toBeNull();
+    expect(controls()).toBe(0);
+    expect(browserHandle()!.can()).toEqual([]);
+    release();
+    await settle();
+    expect(container.querySelector('[data-path="/Videos/"]')).not.toBeNull();
+    expect(controls()).toBe(0);
+    expect(browserHandle()!.can()).toEqual(['read']);
+    press('N', { shiftKey: true });
+    expect(screen.queryByRole('dialog')).toBeNull();
   });
 });
