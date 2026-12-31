@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serv::access::AuthFile;
+use serv::access::{Access, AuthFile, Caller, FileRule, Op, Ops};
 use serv::cli::Cli;
 use serv::config::{Config, RootNames};
 
@@ -250,4 +250,228 @@ fn single_root_messages_are_unchanged() {
             format!("{} is not a folder or a regular file", fifo.display())
         );
     }
+}
+
+/// Roots `A` and `B`, each with the folders `inbox` and `private`, and the user alice.
+fn shares() -> (tempfile::TempDir, PathBuf, Config) {
+    let (tmp, base) = tree(&["A/inbox", "A/private", "B/inbox", "B/private"]);
+    let mut config = serving(&[&base.join("A"), &base.join("B")]);
+    config.auth = vec!["alice:a-pw".into()];
+    (tmp, base, config)
+}
+
+fn rule(path: &str, who: &str, grant: &str) -> FileRule {
+    FileRule::new(path, &[(who, grant)])
+}
+
+/// The folders that have a rule, sorted, as the banner writes them.
+fn rule_folders(access: &Access) -> Vec<String> {
+    let mut folders: Vec<_> = access.rules().map(ToString::to_string).collect();
+    folders.sort();
+    folders
+}
+
+/// The rule's folder that covers the vrel `path`.
+fn covering(access: &Access, path: &str) -> String {
+    access.rule_for(Path::new(path)).to_string()
+}
+
+fn alice() -> Caller {
+    Caller::User("alice".into())
+}
+
+#[test]
+fn a_rule_path_starts_with_a_root_name() {
+    let (_tmp, _base, mut config) = shares();
+    config.file_access = vec![
+        rule("A/inbox", "users", "all"),
+        rule("/B/", "alice", "read"),
+    ];
+    config.validate().unwrap();
+    let access = config.access().unwrap();
+    assert_eq!(rule_folders(&access), ["/", "/A/inbox", "/B"]);
+    assert_eq!(covering(&access, "A/inbox/x"), "/A/inbox");
+    assert_eq!(covering(&access, "B/inbox/x"), "/B");
+    assert_eq!(covering(&access, "A/private"), "/");
+
+    // A name the operator gave is the one to write.
+    let (_tmp, base) = tree(&["A/inbox"]);
+    let mut named = Config::for_roots(&[(Some("photos"), &base.join("A"))]);
+    named.file_access = vec![rule("/photos/inbox", "anyone", "read")];
+    assert_eq!(
+        rule_folders(&named.access().unwrap()),
+        ["/", "/photos/inbox"]
+    );
+    named.file_access = vec![rule("A/inbox", "anyone", "read")];
+    assert!(refusal(&named).contains("(\"photos\")"));
+}
+
+#[test]
+fn a_rule_for_a_root_itself_is_allowed() {
+    let (_tmp, _base, mut config) = shares();
+    config.file_access = vec![rule("/A", "users", "write")];
+    config.validate().unwrap();
+    let access = config.access().unwrap();
+    assert_eq!(rule_folders(&access), ["/", "/A"]);
+    assert!(access.can(&alice(), Path::new("A/inbox"), Op::Upload));
+    assert!(!access.can(&alice(), Path::new("B/inbox"), Op::Upload));
+}
+
+#[test]
+fn a_rule_for_slash_covers_every_root() {
+    let (_tmp, _base, mut config) = shares();
+    config.file_access = vec![rule("/", "users", "all")];
+    config.validate().unwrap();
+    let access = config.access().unwrap();
+    assert_eq!(rule_folders(&access), ["/"]);
+    for path in ["", "A", "B/private/x"] {
+        assert_eq!(access.ops(&alice(), Path::new(path)), Ops::ALL, "{path:?}");
+    }
+}
+
+/// `config` is refused for a folder that starts with no root's name, in a message that begins
+/// with `source`, shows the value and lists the names.
+fn assert_unknown_root(config: &Config, source: &str, written: &str) {
+    let msg = refusal(config);
+    let expected = format!(
+        "{source}: the folder {written:?} is in no served folder: with several or named PATHs, \
+         a folder starts with the exact name of one of them (\"A\", \"B\")"
+    );
+    assert!(msg.ends_with(&expected), "{msg}");
+}
+
+/// [`shares`] with one `[[access]]` rule for `path` is refused as naming no root.
+fn assert_rule_path_is_refused(path: &str) {
+    let (_tmp, _base, mut config) = shares();
+    config.file_access = vec![rule(path, "users", "read")];
+    assert_unknown_root(&config, "[[access]] entry 1 in ", path);
+}
+
+#[test]
+fn a_rule_naming_an_unknown_root_stops_startup() {
+    assert_rule_path_is_refused("/C/inbox");
+
+    let (_tmp, _base, mut config) = shares();
+    config.allow_dirs = vec![(Op::Upload, "C".into())];
+    assert_unknown_root(&config, "--allow-upload (or SERV_ALLOW_UPLOAD)", "C");
+
+    config.allow_dirs.clear();
+    config.anonymous_dir = Some("C/inbox".into());
+    assert_unknown_root(&config, "--anonymous (or SERV_ANONYMOUS)", "C/inbox");
+}
+
+#[test]
+fn a_rule_path_in_the_wrong_case_stops_startup() {
+    assert_rule_path_is_refused("/a/inbox");
+}
+
+#[test]
+fn a_bare_folder_name_without_its_root_stops_startup() {
+    assert_rule_path_is_refused("inbox");
+}
+
+#[test]
+fn a_missing_folder_in_a_root_names_the_virtual_path() {
+    let (_tmp, base, mut config) = shares();
+    config.allow_dirs = vec![(Op::Upload, "B/nope".into())];
+    let msg = refusal(&config);
+    assert!(msg.contains("the folder /B/nope does not exist"), "{msg}");
+    let looked = base.join("B").join("nope");
+    assert!(msg.contains(&looked.display().to_string()), "{msg}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_rule_folder_behind_a_symlink_is_refused_in_any_root() {
+    let (_tmp, base, mut config) = shares();
+    for root in ["A", "B"] {
+        let link = base.join(root).join("link");
+        std::os::unix::fs::symlink(base.join(root).join("inbox"), link).unwrap();
+        config.file_access = vec![rule(&format!("{root}/link"), "users", "read")];
+        let msg = refusal(&config);
+        assert!(
+            msg.contains(&format!("the folder /{root}/link goes through a symlink")),
+            "{msg}"
+        );
+    }
+}
+
+#[test]
+fn the_same_folder_twice_in_rules_is_refused() {
+    let (_tmp, _base, mut config) = shares();
+    config.file_access = vec![
+        rule("A/inbox", "users", "read"),
+        rule("/A/./inbox/", "alice", "all"),
+    ];
+    let msg = refusal(&config);
+    assert!(msg.contains("is the same folder as"), "{msg}");
+}
+
+#[test]
+fn anonymous_dir_and_allow_dirs_resolve_per_root() {
+    let (_tmp, _base, mut config) = shares();
+    config.allow_dirs = vec![(Op::Upload, "A/inbox".into()), (Op::Delete, "./B".into())];
+    config.anonymous_dir = Some("/B/inbox".into());
+    config.validate().unwrap();
+    let access = config.access().unwrap();
+    assert_eq!(rule_folders(&access), ["/", "/A/inbox", "/B", "/B/inbox"]);
+
+    let read = Ops::of(Op::Read);
+    let ops = |caller: &Caller, path: &str| access.ops(caller, Path::new(path));
+    assert_eq!(ops(&alice(), "A/inbox"), read.with(Op::Upload));
+    assert_eq!(ops(&alice(), "B/private"), read.with(Op::Delete));
+    assert_eq!(ops(&alice(), "B/inbox"), read.with(Op::Delete));
+    assert_eq!(ops(&alice(), "A/private"), read);
+    assert_eq!(ops(&Caller::Anonymous, "B/inbox"), read);
+    assert_eq!(ops(&Caller::Anonymous, "A/inbox"), Ops::NONE);
+    assert_eq!(ops(&Caller::Anonymous, "B"), Ops::NONE);
+}
+
+#[test]
+fn a_flag_with_a_folder_still_cannot_mix_with_access_rules() {
+    let (_tmp, _base, mut config) = shares();
+    config.file_access = vec![rule("A", "users", "read")];
+    config.allow_dirs = vec![(Op::Upload, "A/inbox".into())];
+    let msg = refusal(&config);
+    assert!(
+        msg.starts_with("--allow-upload=A/inbox can't be used"),
+        "{msg}"
+    );
+}
+
+#[test]
+fn a_boolean_word_that_is_a_root_name_is_refused() {
+    let (_tmp, base) = tree(&["A", "yes/on"]);
+    let mut config = serving(&[&base.join("A"), &base.join("yes")]);
+    config.allow_words = vec![(Op::Upload, "yes".into())];
+    let msg = refusal(&config);
+    assert!(msg.contains("a served folder is named \"yes\""), "{msg}");
+    assert!(msg.contains("--allow-upload=./yes"), "{msg}");
+
+    config.allow_words.clear();
+    config.anonymous_word = Some("yes".into());
+    assert!(refusal(&config).contains("--anonymous=./yes"));
+
+    // Only a root's name counts: `on` is a folder inside one, and `Yes` is another word.
+    config.anonymous_word = Some("on".into());
+    config.allow_words = vec![(Op::Upload, "Yes".into())];
+    config.auth = vec!["alice:a-pw".into()];
+    config.access().unwrap();
+}
+
+#[test]
+fn the_same_folder_name_in_two_roots_gets_two_rules() {
+    let (_tmp, _base, mut config) = shares();
+    config.file_access = vec![
+        rule("A/private", "alice", "all"),
+        rule("B/private", "alice", "read"),
+    ];
+    config.validate().unwrap();
+    let access = config.access().unwrap();
+    assert_eq!(rule_folders(&access), ["/", "/A/private", "/B/private"]);
+    assert_eq!(access.ops(&alice(), Path::new("A/private/x")), Ops::ALL);
+    assert_eq!(
+        access.ops(&alice(), Path::new("B/private/x")),
+        Ops::of(Op::Read)
+    );
 }

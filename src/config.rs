@@ -19,7 +19,7 @@ use crate::layers::log::LogFormat;
 use crate::names::{Excluded, NameFilter, Pattern};
 use crate::prefix::PathPrefix;
 use crate::roots::{Reserved, Roots, Spec, read_arg};
-use crate::safe_path::{Root, rule_folder};
+use crate::safe_path::RuleFolderError;
 use crate::server::ConnLimits;
 use crate::sort::Sort;
 use crate::trusted_proxy::TrustedProxy;
@@ -160,14 +160,16 @@ pub struct Config {
     /// `--allow-edit` with no folder: allow editing text files everywhere.
     pub allow_edit: bool,
     /// The `--allow-*=DIR` forms, as written: the operation and the folder, relative to the
-    /// served root. `access` checks them against the disk.
+    /// served root (with several roots, starting with a root's name). `access` checks them
+    /// against the disk.
     pub allow_dirs: Vec<(Op, String)>,
     /// The `--allow-*=WORD` values that read as the bare flag (`true`, `yes`, `1`, ...), as
-    /// written. `access` refuses one that also names a folder in the root.
+    /// written. `access` refuses one that also names a folder in the root, or with several
+    /// roots one of them.
     pub allow_words: Vec<(Op, String)>,
     /// `--anonymous` with no folder: let anyone read everywhere.
     pub anonymous: bool,
-    /// `--anonymous=DIR`, as written, relative to the served root. `access` checks it on disk.
+    /// `--anonymous=DIR`, as written, a folder like `allow_dirs`'. `access` checks it on disk.
     pub anonymous_dir: Option<String>,
     /// The `--anonymous=WORD` value that reads as the bare flag, as written. `access` refuses
     /// it when it also names a folder in the root.
@@ -1049,9 +1051,10 @@ impl Config {
 
     /// Who may do what, from the flags: a rule for `/` and one for each `=DIR` folder.
     ///
-    /// Each folder is read with [`parse_dir`] and checked on disk with [`rule_folder`], so a
-    /// folder that is missing, not a folder, behind a symlink or outside the root is an error
-    /// that names the flag (or the config file's key) it came from.
+    /// Each folder is read with [`parse_dir`] and checked on disk with [`Roots::rule_folder`],
+    /// so a folder that is missing, not a folder, behind a symlink or outside the root is an
+    /// error that names the flag (or the config file's key) it came from. With several roots a
+    /// folder starts with a root's name, and `/` is every root and the top level.
     pub fn access(&self) -> Result<Access> {
         self.check_boolean_words()?;
         if !self.file_access.is_empty() {
@@ -1066,8 +1069,7 @@ impl Config {
         };
         let mut folders: Vec<(PathBuf, Grants)> = Vec::new();
         if !self.allow_dirs.is_empty() || self.anonymous_dir.is_some() {
-            let root = Root::new(&self.root)
-                .with_context(|| format!("cannot open root folder {}", self.root.display()))?;
+            let roots = self.roots()?;
             for (op, dir) in &self.allow_dirs {
                 let (id, flag) = match op {
                     Op::Upload => ("allow_upload", "--allow-upload (or SERV_ALLOW_UPLOAD)"),
@@ -1079,13 +1081,15 @@ impl Config {
                 };
                 let source = self.named(id, flag);
                 let rel = parse_dir(dir).map_err(|e| anyhow!("{source}: {e}"))?;
-                let folder = rule_folder(&root, &rel).map_err(|e| anyhow!("{source}: {e}"))?;
+                let folder =
+                    folder_for_rule(&roots, dir, &rel).map_err(|e| anyhow!("{source}: {e}"))?;
                 folders.push((folder, group(Ops::of(*op))));
             }
             if let Some(dir) = &self.anonymous_dir {
                 let source = self.named("anonymous", "--anonymous (or SERV_ANONYMOUS)");
                 let rel = parse_dir(dir).map_err(|e| anyhow!("{source}: {e}"))?;
-                let folder = rule_folder(&root, &rel).map_err(|e| anyhow!("{source}: {e}"))?;
+                let folder =
+                    folder_for_rule(&roots, dir, &rel).map_err(|e| anyhow!("{source}: {e}"))?;
                 folders.push((folder, Grants::anyone(Ops::READ)));
             }
         }
@@ -1101,9 +1105,8 @@ impl Config {
     /// build it. Every error names the entry and the file.
     fn access_from_rules(&self) -> Result<Access> {
         let file = self.config_file_name();
-        let single_file = self.root.is_file();
-        let root = Root::new(&self.root)
-            .with_context(|| format!("cannot open root folder {}", self.root.display()))?;
+        let roots = self.roots()?;
+        let single_file = roots.file().is_some();
 
         // A flag with a folder starts as a copy of the rule above it, so it could replace a
         // stricter rule from the file.
@@ -1140,7 +1143,7 @@ impl Config {
                 }
                 rel
             } else {
-                rule_folder(&root, &rel).map_err(|e| anyhow!("{entry}: {e}"))?
+                folder_for_rule(&roots, &rule.path, &rel).map_err(|e| anyhow!("{entry}: {e}"))?
             };
             for who in rule.allow.keys() {
                 if matches!(who.as_str(), "anyone" | "users") {
@@ -1213,11 +1216,29 @@ impl Config {
     }
 
     /// Refuses a `--allow-*=WORD` that reads as the bare flag (`true`, `yes`, `1`, ...) while a
-    /// folder of that name exists in the root: it would silently turn the operation on
-    /// everywhere. The message points at `./WORD`, which names the folder.
+    /// folder of that name exists in the root, or with several roots is one of them: it would
+    /// silently turn the operation on everywhere. The message points at `./WORD`, which names
+    /// the folder.
     fn check_boolean_words(&self) -> Result<()> {
+        if self.allow_words.is_empty() && self.anonymous_word.is_none() {
+            return Ok(());
+        }
+        let roots = self.roots()?;
+        let top = roots.has_top();
+        let taken = |word: &str| {
+            if top {
+                roots.mount(word).is_some()
+            } else {
+                self.root.join(word).is_dir()
+            }
+        };
+        let clash = if top {
+            "a served folder is named"
+        } else {
+            "the served folder has a folder named"
+        };
         for (op, word) in &self.allow_words {
-            if !self.root.join(word).is_dir() {
+            if !taken(word) {
                 continue;
             }
             let flag = format!("--allow-{op}");
@@ -1226,18 +1247,17 @@ impl Config {
                 &format!("{flag} (or SERV_ALLOW_{})", op.to_string().to_uppercase()),
             );
             bail!(
-                "{source}: {word:?} reads as the bare {flag} (the whole share), but the served \
-                 folder has a folder named {word:?}; write {flag}=./{word} to limit {op} to that folder"
+                "{source}: {word:?} reads as the bare {flag} (the whole share), but {clash} \
+                 {word:?}; write {flag}=./{word} to limit {op} to that folder"
             );
         }
         if let Some(word) = &self.anonymous_word
-            && self.root.join(word).is_dir()
+            && taken(word)
         {
             let source = self.named("anonymous", "--anonymous (or SERV_ANONYMOUS)");
             bail!(
-                "{source}: {word:?} reads as the bare --anonymous (read everywhere), but the \
-                 served folder has a folder named {word:?}; write --anonymous=./{word} to limit it \
-                 to that folder"
+                "{source}: {word:?} reads as the bare --anonymous (read everywhere), but \
+                 {clash} {word:?}; write --anonymous=./{word} to limit it to that folder"
             );
         }
         Ok(())
@@ -1383,6 +1403,22 @@ impl Config {
     pub fn scheme(&self) -> &'static str {
         if self.tls { "https" } else { "http" }
     }
+}
+
+/// [`Roots::rule_folder`] for the folder a flag or rule names, written as `written`. A name that
+/// is no root's is refused with the names that are.
+fn folder_for_rule(roots: &Roots, written: &str, rel: &Path) -> Result<PathBuf> {
+    roots.rule_folder(rel).map_err(|e| match e {
+        RuleFolderError::UnknownRoot(_) => {
+            let names = roots.mounts().iter().map(|m| format!("{:?}", m.name));
+            anyhow!(
+                "the folder {written:?} is in no served folder: with several or named PATHs, a \
+                 folder starts with the exact name of one of them ({})",
+                names.collect::<Vec<_>>().join(", ")
+            )
+        }
+        e => e.into(),
+    })
 }
 
 /// Compares filesystem identities so distinct hard links still count as the same file.

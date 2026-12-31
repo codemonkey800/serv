@@ -21,7 +21,8 @@ const WORDS: &str = "read, upload, mkdir, rename, delete, edit, write, all";
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileRule {
-    /// The folder, relative to the served root, as written.
+    /// The folder, relative to the served root (with several roots, starting with a root's
+    /// name), as written.
     pub path: String,
     /// Who gets what: `anyone`, `users` or a username, each with a grant.
     #[serde(deserialize_with = "allow")]
