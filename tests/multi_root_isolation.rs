@@ -1031,6 +1031,54 @@ async fn writes_never_follow_a_link_into_another_root() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn renaming_a_link_says_nothing_about_a_file_in_a_closed_root() {
+    // 2001-09-09, long before the link is made.
+    const MTIME: u64 = 1_000_000_000;
+    let server = spawn_roots(&["A", "B"], |base, c| {
+        write(base, "B/x", SECRET);
+        std::fs::File::options()
+            .write(true)
+            .open(base.join("B/x"))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(MTIME))
+            .unwrap();
+        link(base, "B/x", "A/for-alice");
+        link(base, "B/x", "A/for-bob");
+        c.follow_external_symlinks = true;
+        rules(
+            c,
+            &[
+                (
+                    "A",
+                    &[("anyone", "read"), ("alice", "rename"), ("bob", "rename")],
+                ),
+                ("B", &[("alice", "all")]),
+            ],
+        );
+    })
+    .await;
+    server.get("/__serv/api/info").await;
+
+    let mut entries = Vec::new();
+    for user in ["alice", "bob"] {
+        let rename = json!({"path": format!("/A/for-{user}"), "newName": format!("of-{user}")});
+        let (status, answer) = post_as(&server, user, "rename", rename).await;
+        assert_eq!(status, StatusCode::OK, "{user}: {answer}");
+        entries.push(serde_json::from_str::<Value>(&answer).unwrap());
+    }
+    let [alice, bob] = &entries[..] else {
+        panic!("two answers")
+    };
+    // `alice` reads `B`, so is told about the file; `bob` gets the link's own size and date.
+    assert_eq!(alice["size"], SECRET.len(), "{alice}");
+    assert_eq!(alice["mtime"], MTIME * 1000, "{alice}");
+    assert_ne!(bob["size"], SECRET.len(), "{bob}");
+    assert!(bob["mtime"].as_u64().unwrap() > MTIME * 1000, "{bob}");
+    assert_eq!(bob.get("linkTarget"), None, "{bob}");
+}
+
 #[tokio::test]
 async fn allow_upload_dir_is_scoped_to_its_root() {
     let server = spawn_roots(&["A", "B"], |base, c| {

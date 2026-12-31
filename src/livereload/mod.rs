@@ -1042,6 +1042,29 @@ mod tests {
         assert_eq!(real_rel(&base, &layout), None);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_rescan_of_a_root_skips_a_link_into_another_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, layout) = two_roots(dir.path());
+        std::fs::remove_dir(base.join("A/pub")).unwrap();
+        std::fs::write(base.join("B/pub/site.css"), "body {}").unwrap();
+        std::os::unix::fs::symlink(base.join("B/pub"), base.join("A/to-b")).unwrap();
+        let names = NameFilter::default();
+
+        // `A` holds nothing but the link, so only following it can find a change there.
+        for (follow, found) in [(false, false), (true, true)] {
+            let subscribers = Subscribers::default();
+            let rules = [("", Ops::NONE), ("A", Ops::READ), ("B", Ops::READ)];
+            let mut rx = subscribers.subscribe(anonymous_filter(&rules));
+            let (_, mut entries) = walk_root(&layout, 0).expect("the walk of A");
+            let scan = reconcile_tree(&mut entries, 0, &layout, &names, follow, 1, &subscribers);
+            assert!(matches!(scan, Scan::RootDone | Scan::AllCovered));
+            subscribers.publish();
+            assert_eq!(rx.try_recv().is_ok(), found, "follow {follow}");
+        }
+    }
+
     #[test]
     fn a_rescan_reaches_only_callers_who_read_something_in_a_root() {
         let dir = tempfile::tempdir().unwrap();
