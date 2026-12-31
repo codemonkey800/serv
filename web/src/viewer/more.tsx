@@ -23,6 +23,8 @@ export function MoreMenu(props: {
   /** URL of the file's bytes. */
   src: string;
   download: string;
+  /** Save to Photos. Absent where the file can't go to the share sheet. */
+  save?: () => void;
   actions: ViewerAction[];
   /** False in single-file mode, which has no folder to search. */
   search: boolean;
@@ -86,6 +88,12 @@ export function MoreMenu(props: {
               <Icon name="download" />
               Download
             </a>
+            <Show when={props.save}>
+              <button class="mi" data-item="save-photos" onClick={pick(() => props.save?.())}>
+                <Icon name="savephoto" />
+                Save to Photos
+              </button>
+            </Show>
             <For each={props.actions}>
               {(a) => (
                 <button

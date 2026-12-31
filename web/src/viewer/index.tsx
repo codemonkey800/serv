@@ -9,6 +9,7 @@ import { BrandMark } from '../app/chrome';
 import { Breadcrumbs, crumbs, type Crumb } from '../app/crumbs';
 import { browseUrl, dir, entry as zipEntryParam, navigate, path, rawUrl, setNavGuard, viewUrl } from '../app/router';
 import { single } from '../app/single';
+import { startDownload } from '../browser/download';
 import { browserHandle } from '../browser/hooks';
 import { browserOrder, kindLabel, showHidden, sortEntries } from '../browser/order';
 import { formatRelativeTime, formatSize } from '../lib/format';
@@ -16,6 +17,8 @@ import type { PopHandle } from '../lib/dismiss';
 import { Icon, KindIcon } from '../lib/icons';
 import { useShortcut } from '../lib/keys';
 import { toast } from '../lib/toast';
+import { openSave } from '../save';
+import { canSave } from '../save/photos';
 import { openSearch } from '../search';
 import { ShareButton } from '../share';
 import { dropEditRequest } from '../viewers/edit/mode';
@@ -348,6 +351,21 @@ export function ViewerFrame() {
     return () => offs?.forEach((off) => off());
   });
 
+  /** Save to Photos for the shown file, absent where it can't go to the share sheet. */
+  const save = (): (() => void) | undefined => {
+    if (current().isDir || !canSave(current().name)) return undefined;
+    return () => {
+      // A video left playing could end during the load, and autoplay's step closes the dialog.
+      stage?.querySelector('video')?.pause();
+      const { name, size, mtime } = current();
+      const url = downloadHref();
+      openSave({
+        items: [{ name, url: src(), size, mtime }],
+        download: () => startDownload({ method: 'GET', url }),
+      });
+    };
+  };
+
   let share: PopHandle | undefined;
 
   /** Under the name when there is no path to show there: a single shared file. */
@@ -429,10 +447,25 @@ export function ViewerFrame() {
           <a class="ibtn" href={downloadHref()} download={current().name} aria-label="Download" title="Download">
             <Icon name="download" />
           </a>
+          <Show when={save()}>
+            {(run) => (
+              <button
+                type="button"
+                class="ibtn"
+                aria-label="Save to Photos"
+                title="Save to Photos"
+                data-action="save-photos"
+                onClick={() => run()()}
+              >
+                <Icon name="savephoto" />
+              </button>
+            )}
+          </Show>
           <MoreMenu
             entry={current()}
             src={src()}
             download={downloadHref()}
+            save={save()}
             actions={actions()}
             search={!single()}
             stepping={nav()}

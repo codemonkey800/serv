@@ -10,8 +10,12 @@ import { Browser } from '../browser';
 import { setFilter, setSort } from '../browser/order';
 import { INFO, entry, fakeLayout, go, listing, press, resetAll, settle, stubServer } from '../browser/testutil';
 import { dismissToast, toastItems } from '../lib/toast';
+import { openSave, type SaveRequest } from '../save';
+import { resetSaveSupport } from '../save/photos';
 import { clearPreloads } from './preload';
 import { folderSiblings, sameTypeFilter, stepIndex } from './siblings';
+
+vi.mock('../save', async (orig) => ({ ...(await orig<typeof import('../save')>()), openSave: vi.fn() }));
 
 const D = '/d/';
 const png = (name: string, size = 0) => entry(D, name, 'image', { mime: 'image/png', size });
@@ -703,6 +707,141 @@ describe('single-file mode', () => {
     press('Escape');
     await settle();
     expect(location.pathname + location.search).toBe(viewUrl('/pics.zip'));
+  });
+});
+
+describe('Save to Photos', () => {
+  const P = '/p/';
+  const photo = () => entry(P, 'a.jpg', 'image', { size: 30, mtime: 1234 });
+  const photos = () => [
+    photo(),
+    entry(P, 'b.mkv', 'video'),
+    entry(P, 'c.txt', 'text', { size: 5 }),
+    entry(P, 'd.mp4', 'video', { size: 9 }),
+  ];
+  const saved = () => vi.mocked(openSave).mock.calls.map((c) => c[0] as SaveRequest);
+
+  /** A phone over HTTPS whose share sheet takes files. */
+  function stubSupport() {
+    vi.stubGlobal('isSecureContext', true);
+    vi.stubGlobal('matchMedia', (q: string) => ({
+      matches: q === '(pointer: coarse)',
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }));
+    for (const name of ['share', 'canShare']) {
+      Object.defineProperty(navigator, name, { configurable: true, value: vi.fn(() => true) });
+    }
+  }
+
+  beforeEach(() => {
+    vi.mocked(openSave).mockClear();
+    resetSaveSupport();
+  });
+  afterEach(() => {
+    Reflect.deleteProperty(navigator, 'share');
+    Reflect.deleteProperty(navigator, 'canShare');
+    resetSaveSupport();
+  });
+
+  async function show(url: string) {
+    stubServer({ lists: { [P]: listing(P, photos()) } });
+    go(url);
+    const r = render(() => <ViewerFrame />);
+    await settle();
+    return r;
+  }
+  const barButton = () => screen.queryByRole('button', { name: 'Save to Photos' });
+  const narrowRows = () =>
+    [...openMore().querySelectorAll('[data-narrow] .mi')].map((e) => e.textContent);
+  /** Where a click on a new download link would go. */
+  function clickedDownload(run: () => void) {
+    const hrefs: (string | null)[] = [];
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      hrefs.push(this.getAttribute('href'));
+    });
+    run();
+    return hrefs;
+  }
+
+  it('is not offered where the browser can not share files', async () => {
+    await show('/p/a.jpg?view');
+    expect(barButton()).toBeNull();
+    expect(narrowRows()).not.toContain('Save to Photos');
+  });
+
+  it('is in the bar right after Download, and in the menu rows a phone shows', async () => {
+    stubSupport();
+    await show('/p/a.jpg?view');
+    expect(screen.getByLabelText('Download').nextElementSibling).toBe(barButton());
+    // A direct `.ibtn` of the actions, which the phone width rule hides.
+    expect(barButton()).toHaveClass('ibtn');
+    expect(barButton()?.parentElement).toHaveClass('vacts');
+    expect(narrowRows()).toEqual(['Search this folder', 'Share', 'Download', 'Save to Photos']);
+  });
+
+  it.each(['b.mkv', 'c.txt'])('is not offered for %s', async (name) => {
+    stubSupport();
+    await show('/p/' + name + '?view');
+    expect(barButton()).toBeNull();
+    expect(narrowRows()).not.toContain('Save to Photos');
+  });
+
+  it('saves the raw file from the bar, with the normal download as the way out', async () => {
+    stubSupport();
+    await show('/p/a.jpg?view');
+    fireEvent.click(barButton()!);
+    expect(saved().map((r) => r.items)).toEqual([[{ name: 'a.jpg', url: '/p/a.jpg', size: 30, mtime: 1234 }]]);
+    expect(clickedDownload(() => saved()[0].download())).toEqual(['/p/a.jpg?download']);
+  });
+
+  it('closes the menu before saving from it, with focus back on its button', async () => {
+    stubSupport();
+    await show('/p/a.jpg?view');
+    fireEvent.click(within(openMore()).getByRole('button', { name: 'Save to Photos' }));
+    flush();
+    expect(screen.queryByRole('dialog', { name: 'More' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'More' })).toHaveFocus();
+    expect(saved().map((r) => r.items[0].name)).toEqual(['a.jpg']);
+  });
+
+  it('pauses a playing video, so that autoplay does not step away mid-load', async () => {
+    stubSupport();
+    vi.spyOn(HTMLMediaElement.prototype, 'canPlayType').mockReturnValue('maybe');
+    const pause = vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {});
+    const { container } = await show('/p/d.mp4?view');
+    // The video viewer is lazy, and its first import can take longer than settle().
+    await vi.waitFor(() => expect(container.querySelector('.vstage video')).not.toBeNull(), { timeout: 5000 });
+    await settle();
+    pause.mockClear();
+    fireEvent.click(barButton()!);
+    expect(pause).toHaveBeenCalled();
+    expect(saved().map((r) => r.items[0].name)).toEqual(['d.mp4']);
+  });
+
+  it('saves an image inside an archive from its zip entry', async () => {
+    stubSupport();
+    server();
+    go(viewUrl('/arch/a.zip', 'pics/x.png'));
+    render(() => <ViewerFrame />);
+    await settle();
+    fireEvent.click(barButton()!);
+    const url = '/__serv/zip/entry?path=/arch/a.zip&entry=pics%2Fx.png';
+    expect(saved()[0].items).toEqual([{ name: 'x.png', url, size: 4, mtime: 0 }]);
+    expect(clickedDownload(() => saved()[0].download())).toEqual([url]);
+  });
+
+  it('is offered in single-file mode', async () => {
+    stubSupport();
+    setSingleForTest(true);
+    const file = { ...photo(), path: '/a.jpg' };
+    stubServer({ info: { ...INFO, rootName: 'a.jpg', file }, lists: {} });
+    go(viewUrl('/a.jpg'));
+    render(() => <ViewerFrame />);
+    await settle();
+    fireEvent.click(barButton()!);
+    expect(saved()[0].items).toEqual([{ name: 'a.jpg', url: '/a.jpg', size: 30, mtime: 1234 }]);
+    expect(narrowRows()).toContain('Save to Photos');
   });
 });
 
