@@ -7,7 +7,7 @@
 use std::fmt::Write as _;
 use std::io::{self, Read};
 use std::num::NonZeroUsize;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -101,10 +101,15 @@ impl Hashes {
     /// The lowercase hex SHA-256 of `file`. Cached digests are returned without reading.
     /// Dropping the returned future stops the read.
     pub async fn sha256(&self, file: &Resolved) -> Result<String, HashError> {
+        let opened = crate::opened::file_async(file.fs_path.clone())
+            .await
+            .map_err(|_| HashError::NotFound)?;
+        // The size and time of the open file, which is the one that gets read.
+        let stamp = Stamp::of(&opened.meta);
         let want = Key {
             path: file.fs_path.clone(),
-            len: file.meta.len(),
-            mtime: file.meta.modified().unwrap_or(UNIX_EPOCH),
+            len: stamp.len,
+            mtime: stamp.mtime,
         };
         if let Some(hit) = lock(&self.cache).get(&want) {
             return Ok(hit.clone());
@@ -119,20 +124,19 @@ impl Hashes {
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let _guard = CancelOnDrop(Arc::clone(&cancel));
-        let path = want.path;
         let done = tokio::task::spawn_blocking(move || {
             // Held until the thread is done reading, so the cap counts real readers.
             let _permit = permit;
-            digest_file(&path, &cancel).map(|d| d.map(|d| (path, d)))
+            digest(opened.file, &cancel)
         })
         .await
         .map_err(|e| io::Error::other(e.to_string()))??;
-        let Some((path, done)) = done else {
+        let Some(done) = done else {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "hash cancelled").into());
         };
         if done.before == done.after {
             let key = Key {
-                path,
+                path: want.path,
                 len: done.before.len,
                 mtime: done.before.mtime,
             };
@@ -150,10 +154,9 @@ struct Digested {
     after: Stamp,
 }
 
-/// Reads `path` in `BUF`-sized chunks. `Ok(None)` means `cancel` was set and the read
+/// Reads `file` in `BUF`-sized chunks. `Ok(None)` means `cancel` was set and the read
 /// stopped early.
-fn digest_file(path: &Path, cancel: &AtomicBool) -> Result<Option<Digested>, HashError> {
-    let mut file = std::fs::File::open(path).map_err(|_| HashError::NotFound)?;
+fn digest(mut file: std::fs::File, cancel: &AtomicBool) -> io::Result<Option<Digested>> {
     let before = Stamp::of(&file.metadata()?);
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; BUF];
@@ -165,7 +168,7 @@ fn digest_file(path: &Path, cancel: &AtomicBool) -> Result<Option<Digested>, Has
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(e),
         };
         hasher.update(&buf[..n]);
     }
@@ -337,7 +340,8 @@ mod tests {
         let f = fixture();
         f.write("a", &noise(BUF + 1));
         let cancel = AtomicBool::new(true);
-        let got = digest_file(&f.dir.path().join("a"), &cancel).unwrap();
+        let file = File::open(f.dir.path().join("a")).unwrap();
+        let got = digest(file, &cancel).unwrap();
         assert!(got.is_none());
     }
 
@@ -371,5 +375,28 @@ mod tests {
         std::fs::remove_file(f.dir.path().join("a")).unwrap();
         let err = Hashes::new().sha256(&resolved).await.unwrap_err();
         assert!(matches!(err, HashError::NotFound), "{err:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn folder_swapped_after_the_check_is_not_found() {
+        let f = fixture();
+        let other = tempfile::tempdir().unwrap();
+        std::fs::create_dir(f.dir.path().join("sub")).unwrap();
+        f.write("sub/a", b"abc");
+        std::fs::write(other.path().join("a"), b"elsewhere").unwrap();
+        let resolved = f.resolve("/sub/a");
+        let folder = resolved.fs_path.parent().unwrap().to_path_buf();
+        let target = other.path().canonicalize().unwrap();
+        crate::opened::hook::before_open(&resolved.fs_path, move || {
+            std::fs::rename(&folder, folder.with_extension("aside")).unwrap();
+            std::os::unix::fs::symlink(target, folder).unwrap();
+        });
+        let hashes = Hashes::new();
+        let err = hashes.sha256(&resolved).await.unwrap_err();
+        assert!(matches!(err, HashError::NotFound), "{err:?}");
+        assert_eq!(lock(&hashes.cache).len(), 0);
+        // The swap did happen: by name, the checked path now leads elsewhere.
+        assert_eq!(std::fs::read(&resolved.fs_path).unwrap(), b"elsewhere");
     }
 }

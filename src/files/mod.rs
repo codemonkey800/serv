@@ -353,9 +353,10 @@ fn redirect_to_slash(prefix: &PathPrefix, rel: &str, query: Option<&str>) -> Res
     }
 }
 
-/// One servable representation: the file itself or a precompressed sibling.
+/// One servable representation, opened: the file itself or a precompressed sibling.
 struct Variant {
-    path: PathBuf,
+    file: std::fs::File,
+    /// Of the open file, so every header describes the bytes that are sent.
     meta: Metadata,
     encoding: Option<&'static str>,
 }
@@ -395,8 +396,12 @@ async fn serve_file(s: &AppState, ctx: &Ctx, file: Resolved) -> Response {
         return hash_response(s, ctx, &file).await;
     }
 
+    // `HEAD` and `304` open it too: their headers describe this file.
+    let Ok(own) = crate::opened::file_async(file.fs_path.clone()).await else {
+        return crate::api::path_error(PathError::NotFound);
+    };
     let is_html = mime::essence(&content_type) == "text/html";
-    let inject = !ctx.raw && s.config.live_reload && is_html && file.meta.len() <= WHOLE_FILE_LIMIT;
+    let inject = !ctx.raw && s.config.live_reload && is_html && own.meta.len() <= WHOLE_FILE_LIMIT;
     let has_range = ctx.headers.contains_key(header::RANGE);
     // `report.pdf.gz` is another file in the folder, so it is never a sibling of the one served.
     let precompress = !ctx.raw && s.roots.file().is_none() && (s.config.brotli || s.config.gzip);
@@ -407,8 +412,8 @@ async fn serve_file(s: &AppState, ctx: &Ctx, file: Resolved) -> Response {
         None
     }
     .unwrap_or(Variant {
-        path: file.fs_path.clone(),
-        meta: file.meta.clone(),
+        file: own.file,
+        meta: own.meta,
         encoding: None,
     });
 
@@ -470,8 +475,9 @@ async fn serve_file(s: &AppState, ctx: &Ctx, file: Resolved) -> Response {
         return respond(StatusCode::NOT_MODIFIED, headers, Body::empty());
     }
 
+    let mut f = tokio::fs::File::from_std(variant.file);
     if inject {
-        match read_whole_file(&file).await {
+        match read_whole(&mut f).await {
             Ok(Some(html)) => return serve_injected(s, ctx, html, headers),
             Ok(None) => {
                 headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
@@ -522,11 +528,8 @@ async fn serve_file(s: &AppState, ctx: &Ctx, file: Resolved) -> Response {
     if ctx.head {
         return respond(status, headers, Body::empty());
     }
-    let mut f = match tokio::fs::File::open(&variant.path).await {
-        Ok(f) => f,
-        Err(_) => return crate::api::path_error(PathError::NotFound),
-    };
-    if start > 0 && f.seek(SeekFrom::Start(start)).await.is_err() {
+    // Even to 0: the injection above may have read from this handle.
+    if f.seek(SeekFrom::Start(start)).await.is_err() {
         return crate::api::path_error(PathError::NotFound);
     }
     let body = Body::from_stream(ReaderStream::with_capacity(f.take(count), CHUNK));
@@ -580,14 +583,18 @@ const WHOLE_FILE_LIMIT: u64 = 4 * 1024 * 1024;
 
 /// Reads a resolved file up to the limit. `None` means the file is oversized.
 pub(crate) async fn read_whole_file(file: &Resolved) -> io::Result<Option<Bytes>> {
-    if file.meta.len() > WHOLE_FILE_LIMIT {
+    let opened = crate::opened::file_async(file.fs_path.clone()).await?;
+    if opened.meta.len() > WHOLE_FILE_LIMIT {
         return Ok(None);
     }
+    read_whole(&mut tokio::fs::File::from_std(opened.file)).await
+}
+
+/// Reads an open file from where it is, up to the limit. `None` means it is oversized.
+async fn read_whole(file: &mut tokio::fs::File) -> io::Result<Option<Bytes>> {
     let mut bytes = Vec::new();
-    // Check the bytes read as well in case the file grew since resolution.
-    tokio::fs::File::open(&file.fs_path)
-        .await?
-        .take(WHOLE_FILE_LIMIT + 1)
+    // Check the bytes read as well in case the file grew since it was opened.
+    file.take(WHOLE_FILE_LIMIT + 1)
         .read_to_end(&mut bytes)
         .await?;
     Ok((bytes.len() as u64 <= WHOLE_FILE_LIMIT).then(|| Bytes::from(bytes)))
@@ -812,10 +819,12 @@ async fn pick_sibling(
     let follow = s.config.follow_external_symlinks;
     tokio::task::spawn_blocking(move || {
         wanted.into_iter().find_map(|(enc, ext)| {
-            let (path, meta) = sibling_file(&roots, &names, &access, &caller, follow, &base, ext)?;
+            let (path, _) = sibling_file(&roots, &names, &access, &caller, follow, &base, ext)?;
+            // One that no longer opens where it was checked counts as not there.
+            let opened = crate::opened::file(&path).ok()?;
             Some(Variant {
-                path,
-                meta,
+                file: opened.file,
+                meta: opened.meta,
                 encoding: Some(enc),
             })
         })
@@ -1050,5 +1059,144 @@ mod tests {
         assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(res.headers()[header::CONTENT_RANGE], "bytes 0-1/5");
         assert_eq!(body(res).await.as_ref(), b"he");
+    }
+
+    /// `file` as a plain `GET` of its own path gets it: live reload and siblings apply.
+    async fn served(s: &AppState, headers: &HeaderMap, file: Resolved) -> Response {
+        let ctx = Ctx {
+            head: false,
+            path: file.rel.clone(),
+            query: None,
+            headers: headers.clone(),
+            flags: Flags::default(),
+            raw: false,
+            caller: Caller::Anonymous,
+        };
+        serve_file(s, &ctx, file).await
+    }
+
+    async fn check(s: &AppState, rel: &str) -> Resolved {
+        authz::resolve_quiet(s, &Caller::Anonymous, rel)
+            .await
+            .unwrap()
+    }
+
+    /// Just before `at` is opened, puts a link to `target` where `path` was.
+    #[cfg(unix)]
+    fn swap_before_open(at: &std::path::Path, path: PathBuf, target: PathBuf) {
+        crate::opened::hook::before_open(at, move || {
+            std::fs::rename(&path, path.with_extension("aside")).unwrap();
+            std::os::unix::fs::symlink(target, path).unwrap();
+        });
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn folder_swapped_after_the_check_is_not_found() {
+        for head in [false, true] {
+            let (root, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let other = tempfile::tempdir().unwrap();
+            std::fs::create_dir(root.path().join("a")).unwrap();
+            std::fs::write(root.path().join("a/f.txt"), b"inside").unwrap();
+            std::fs::write(other.path().join("f.txt"), b"elsewhere").unwrap();
+            let s = state(root.path(), cache.path(), |_| {});
+            let checked = check(&s, "/a/f.txt").await;
+            let path = checked.fs_path.clone();
+            let folder = path.parent().unwrap().to_path_buf();
+            swap_before_open(&path, folder, other.path().canonicalize().unwrap());
+
+            let res = serve_raw(&s, head, &HeaderMap::new(), checked, &Caller::Anonymous).await;
+
+            assert_eq!(res.status(), StatusCode::NOT_FOUND, "head: {head}");
+            let sent = body(res).await;
+            assert!(!String::from_utf8_lossy(&sent).contains("elsewhere"));
+            // The swap did happen: by name, the checked path now leads elsewhere.
+            assert_eq!(std::fs::read(&path).unwrap(), b"elsewhere");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn whole_file_read_does_not_follow_a_swapped_folder() {
+        let (root, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let other = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("a")).unwrap();
+        std::fs::write(root.path().join("a/404.html"), b"inside").unwrap();
+        std::fs::write(other.path().join("404.html"), b"elsewhere").unwrap();
+        let s = state(root.path(), cache.path(), |_| {});
+        let checked = check(&s, "/a/404.html").await;
+        let folder = checked.fs_path.parent().unwrap().to_path_buf();
+        swap_before_open(
+            &checked.fs_path,
+            folder,
+            other.path().canonicalize().unwrap(),
+        );
+        let err = read_whole_file(&checked).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn swapped_sibling_is_skipped() {
+        let (root, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.txt"), b"plain text").unwrap();
+        std::fs::write(root.path().join("a.txt.gz"), b"packed").unwrap();
+        std::fs::write(other.path().join("a.txt.gz"), b"elsewhere").unwrap();
+        let s = state(root.path(), cache.path(), |c| c.gzip = true);
+        let hdrs = h(header::ACCEPT_ENCODING, "gzip");
+        let res = served(&s, &hdrs, check(&s, "/a.txt").await).await;
+        assert_eq!(res.headers()[header::CONTENT_ENCODING], "gzip");
+        assert_eq!(body(res).await.as_ref(), b"packed");
+
+        let checked = check(&s, "/a.txt").await;
+        let sibling = checked.fs_path.with_file_name("a.txt.gz");
+        let target = other.path().canonicalize().unwrap().join("a.txt.gz");
+        swap_before_open(&sibling, sibling.clone(), target);
+        let res = served(&s, &hdrs, checked).await;
+
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(!res.headers().contains_key(header::CONTENT_ENCODING));
+        assert_eq!(body(res).await.as_ref(), b"plain text");
+        assert_eq!(std::fs::read(&sibling).unwrap(), b"elsewhere");
+    }
+
+    #[tokio::test]
+    async fn headers_describe_the_file_that_was_opened() {
+        let (root, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(root.path().join("a.txt"), b"hello").unwrap();
+        let s = state(root.path(), cache.path(), |_| {});
+        let checked = check(&s, "/a.txt").await;
+        std::fs::write(root.path().join("a.txt"), b"hello again").unwrap();
+        let mtime = std::fs::metadata(&checked.fs_path)
+            .unwrap()
+            .modified()
+            .unwrap();
+
+        let res = serve_raw(&s, false, &HeaderMap::new(), checked, &Caller::Anonymous).await;
+
+        assert_eq!(res.headers()[header::CONTENT_LENGTH], "11");
+        assert_eq!(res.headers()[header::ETAG], etag(11, mtime));
+        assert_eq!(
+            res.headers()[header::LAST_MODIFIED],
+            httpdate::fmt_http_date(mtime)
+        );
+        assert_eq!(body(res).await.as_ref(), b"hello again");
+    }
+
+    #[tokio::test]
+    async fn oversized_page_streams_whole_with_live_reload() {
+        let (root, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let html = vec![b'a'; WHOLE_FILE_LIMIT as usize + 1];
+        std::fs::write(root.path().join("a.html"), &html).unwrap();
+        let s = state(root.path(), cache.path(), |c| c.live_reload = true);
+        let res = served(&s, &HeaderMap::new(), check(&s, "/a.html").await).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()[header::ACCEPT_RANGES], "bytes");
+        assert_eq!(
+            res.headers()[header::CONTENT_LENGTH],
+            html.len().to_string()
+        );
+        assert!(body(res).await.as_ref() == html.as_slice());
     }
 }
