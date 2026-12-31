@@ -9,6 +9,7 @@
 //! The write door, name checks, write checks for taking a lock, and lock gate all run before
 //! reading a body. The body is limited to 64 KiB.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -24,7 +25,7 @@ use super::xml::{self, LockInfo, LockScope, LockView, Owner};
 use crate::api::authz::{self, Asker};
 use crate::api::error as json_error;
 use crate::api::fs as api_fs;
-use crate::safe_path::{self, ResolveOpts};
+use crate::safe_path::ResolveOpts;
 use crate::state::AppState;
 use crate::write::{self, OnConflict, Preconditions};
 
@@ -48,6 +49,9 @@ async fn lock(s: &AppState, req: Request) -> Response {
     let rest = door::rest(req.uri().path()).to_owned();
     // A lock on a missing path creates the file, so the creating rule applies (D10).
     if let Err(r) = door::refuse_probe(&rest, true) {
+        return r;
+    }
+    if let Err(r) = door::refuse_top(s, &rest) {
         return r;
     }
     let target = match target_of(&rest) {
@@ -360,7 +364,7 @@ impl Place {
 /// Looks at the path as a write does: the parent folder resolved with the name filter, then the
 /// name by `lstat`. Hidden or unresolvable parents count as not existing.
 async fn look(s: &AppState, rest: &str, target: Option<(String, String)>) -> Place {
-    let root = s.root.clone();
+    let roots = s.roots.clone();
     let names = s.names.clone();
     let rest = rest.to_owned();
     tokio::task::spawn_blocking(move || {
@@ -372,19 +376,21 @@ async fn look(s: &AppState, rest: &str, target: Option<(String, String)>) -> Pla
             Some((p, n)) => (p.as_str(), Some(n.as_str())),
             None => (rest.as_str(), None),
         };
-        let Ok(dir) = safe_path::resolve(&root, parent, &opts) else {
+        let Ok(dir) = roots.resolve(parent, &opts) else {
             return Place::missing();
         };
-        let real_parent = root.rel_of(&dir.fs_path).map(Path::to_path_buf);
+        let real_parent = roots.rel_of(&dir.fs_path).map(Cow::into_owned);
         let exists = match name {
             None => dir.is_dir(),
             Some(n) => {
                 // A hidden name is as good as missing: the create then refuses it.
                 dir.is_dir()
                     && !opts.names.excludes(n)
-                    && safe_path::check_cache_target(&root, &opts.names, &dir.fs_path.join(n))
+                    && roots
+                        .check_cache_target(&opts.names, &dir.fs_path.join(n))
                         .is_ok()
-                    && safe_path::resolve_new(&root, parent, n)
+                    && roots
+                        .resolve_new(parent, n)
                         .is_ok_and(|p| std::fs::symlink_metadata(p).is_ok())
             }
         };
@@ -394,8 +400,8 @@ async fn look(s: &AppState, rest: &str, target: Option<(String, String)>) -> Pla
         } else if name.is_none() {
             (real_parent.clone(), true)
         } else {
-            match safe_path::resolve(&root, &rest, &opts) {
-                Ok(r) => (root.rel_of(&r.fs_path).map(Path::to_path_buf), r.is_dir()),
+            match roots.resolve(&rest, &opts) {
+                Ok(r) => (roots.rel_of(&r.fs_path).map(Cow::into_owned), r.is_dir()),
                 Err(_) => (None, false),
             }
         };
@@ -479,6 +485,9 @@ async fn unlock(s: &AppState, req: Request) -> Response {
     }
     let rest = door::rest(req.uri().path()).to_owned();
     if let Err(r) = door::refuse_probe(&rest, false) {
+        return r;
+    }
+    if let Err(r) = door::refuse_top(s, &rest) {
         return r;
     }
     let key = match door::lock_key(&rest) {

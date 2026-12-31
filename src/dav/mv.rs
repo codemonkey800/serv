@@ -29,12 +29,18 @@ pub async fn handle(s: &AppState, req: Request) -> Response {
     if let Err(res) = door::refuse_probe(&src, false) {
         return res;
     }
+    if let Err(res) = door::refuse_top(s, &src) {
+        return res;
+    }
     let dest = match door::destination(s, req.headers()) {
         Ok(d) => d,
         Err(res) => return res,
     };
     // Nothing named like a macOS probe file or one of serv's own names is ever created.
     if let Err(res) = door::refuse_probe(&dest, true) {
+        return res;
+    }
+    if let Err(res) = door::refuse_top(s, &dest) {
         return res;
     }
     let overwrite = match door::overwrite(req.headers()) {

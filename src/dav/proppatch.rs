@@ -20,7 +20,6 @@ use super::xml::{self, PropName};
 use crate::api::authz::{self, Asker};
 use crate::api::error as json_error;
 use crate::api::fs as api_fs;
-use crate::safe_path;
 use crate::state::AppState;
 
 /// The largest `PROPPATCH` body read. Real ones are a few hundred bytes.
@@ -36,6 +35,9 @@ pub async fn handle(s: &AppState, req: Request) -> Response {
         return res;
     }
     let raw = req.uri().path().to_owned();
+    if let Err(res) = door::refuse_top(s, door::rest(&raw)) {
+        return res;
+    }
     // The read check, and the 404 for a missing, hidden or probe path.
     let resolved = match super::resolve_request(s, &asker, &raw).await {
         Ok(r) => r,
@@ -49,8 +51,14 @@ pub async fn handle(s: &AppState, req: Request) -> Response {
     // A write operation at the path or in the folder holding it, as asked and for real (D29).
     let parent = key.parent().map(Path::to_path_buf).unwrap_or_default();
     let real_parent = real_folder(s, &parent).await;
-    let real = s.root.rel_of(&resolved.fs_path);
-    if !door::may_write_at(s, &asker.caller, &key, real, real_parent.as_deref()) {
+    let real = s.roots.rel_of(&resolved.fs_path);
+    if !door::may_write_at(
+        s,
+        &asker.caller,
+        &key,
+        real.as_deref(),
+        real_parent.as_deref(),
+    ) {
         let shown = format!("/{}", key.display());
         return authz::refuse(
             s,
@@ -104,9 +112,9 @@ fn bad_body(error: xml::BadXml) -> Response {
 
 /// The real, root-relative location of the folder `asked`, `None` when it can't be told.
 async fn real_folder(s: &AppState, asked: &Path) -> Option<PathBuf> {
-    let root = s.root.clone();
-    let target = root.canon.join(asked);
-    tokio::task::spawn_blocking(move || safe_path::real_of_new(&root, &target).ok())
+    let roots = s.roots.clone();
+    let target = roots.fs_path(asked)?;
+    tokio::task::spawn_blocking(move || roots.real_of_new(&target).ok())
         .await
         .ok()
         .flatten()

@@ -7,8 +7,12 @@
 //! One module per write verb, each with `pub async fn handle(&AppState, Request) -> Response`;
 //! [`door`] holds what they share.
 //!
-//! The raw, still percent-encoded URI path goes to [`safe_path::resolve`], never axum's
-//! decoded `Path` extractor, so the rules for dotfiles and symlinks are the file server's.
+//! The raw, still percent-encoded URI path goes to [`Roots::resolve`](crate::roots::Roots::resolve),
+//! never axum's decoded `Path` extractor, so the rules for dotfiles and symlinks are the file
+//! server's.
+//!
+//! With several roots `/dav/` is the virtual top level: a collection holding one collection per
+//! root, read-only for every write verb (see [`door::refuse_top`]).
 
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
@@ -16,7 +20,7 @@ use axum::response::{IntoResponse, Response};
 use percent_encoding::percent_decode_str;
 
 use crate::access::{Caller, Op};
-use crate::api::authz::{self, Asker};
+use crate::api::authz::{self, Asker, Target};
 use crate::prefix::PathPrefix;
 use crate::safe_path;
 use crate::state::AppState;
@@ -75,8 +79,9 @@ pub async fn handle(State(s): State<AppState>, req: Request) -> Response {
         return propfind::handle(&s, req).await;
     }
     let asker = Asker::of(&req);
-    let resolved = match resolve_request(&s, &asker, req.uri().path()).await {
-        Ok(r) => r,
+    let resolved = match resolve_request_target(&s, &asker, req.uri().path()).await {
+        Ok(Target::Path(r)) => r,
+        Ok(Target::Top) => return redirect_to_ui(&s.config.path_prefix, "/"),
         Err(res) => return res,
     };
     if resolved.is_dir() {
@@ -149,6 +154,22 @@ pub(crate) async fn resolve_request(
     }
     let rest = if rest.is_empty() { "/" } else { rest };
     authz::resolve_read(s, asker, rest)
+        .await
+        .map_err(authz::ReadError::into_response)
+}
+
+/// [`resolve_request`], or [`Target::Top`] for `/dav/` with several roots, which needs `read` at
+/// `/`. For the read verbs, the only ones that answer for the top level.
+pub(crate) async fn resolve_request_target(
+    s: &AppState,
+    asker: &Asker,
+    raw: &str,
+) -> Result<Target, Response> {
+    let rest = door::rest(raw);
+    if !s.roots.is_top(rest) {
+        return resolve_request(s, asker, raw).await.map(Target::Path);
+    }
+    authz::resolve_target(s, asker, rest)
         .await
         .map_err(authz::ReadError::into_response)
 }

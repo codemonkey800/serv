@@ -30,7 +30,7 @@ use crate::names::{NameFilter, is_reserved};
 use crate::prefix::Stripped;
 use crate::safe_path::{self, PathError};
 use crate::state::AppState;
-use crate::write::{Current, WriteError};
+use crate::write::{Current, TOP_READ_ONLY, WriteError};
 
 /// What a refused request says when the `Destination` is not ours (a 502, RFC 4918 9.9.4).
 const FOREIGN: &str = "the Destination is not on this server's /dav mount";
@@ -141,6 +141,22 @@ pub fn refuse_probe(rest: &str, creating: bool) -> Result<(), Response> {
     } else {
         path_error(PathError::NotFound)
     })
+}
+
+/// A 403 when `rest` is the virtual top level of several roots or something directly in it, a
+/// root included: the top level only lists the roots, so nothing is made, changed or removed
+/// there. Every write verb calls it on what it would change (the `Destination` of `MOVE` and
+/// `COPY`, and the source of a `MOVE`), after [`guard`], so the answer is the same whatever the
+/// rules grant. A root can still be the source of a `COPY`. Never refuses with one root.
+pub fn refuse_top(s: &AppState, rest: &str) -> Result<(), Response> {
+    if !s.roots.has_top() || lock_key(rest)?.components().nth(1).is_some() {
+        return Ok(());
+    }
+    Err(json_error(
+        StatusCode::FORBIDDEN,
+        "forbidden",
+        TOP_READ_ONLY,
+    ))
 }
 
 /// The `Destination` header of `MOVE` and `COPY`, as a `rest` (percent-encoded, after `/dav`).

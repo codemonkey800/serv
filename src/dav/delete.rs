@@ -26,6 +26,9 @@ pub async fn handle(s: &AppState, req: Request) -> Response {
     if let Err(res) = door::refuse_probe(&rest, false) {
         return res;
     }
+    if let Err(res) = door::refuse_top(s, &rest) {
+        return res;
+    }
     let depth = match door::depth(req.headers()) {
         Ok(d) => d,
         Err(res) => return res,

@@ -88,6 +88,7 @@ async fn run(s: &AppState, req: Request) -> Result<Response, Response> {
     let dest = door::destination(s, headers)?;
     // These come before the lock gate, whose path check would answer a 404 for them.
     door::refuse_probe(&dest, true)?;
+    door::refuse_top(s, &dest)?;
     let (dest_parent, dest_name) = door::split(&dest)?;
     door::refuse_reserved(&dest, &dest_name)?;
     let deep = match door::depth(headers)? {

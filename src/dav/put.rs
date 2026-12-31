@@ -43,6 +43,9 @@ pub async fn handle(s: &AppState, req: Request) -> Response {
     if let Err(r) = door::refuse_probe(&rest, true) {
         return r;
     }
+    if let Err(r) = door::refuse_top(s, &rest) {
+        return r;
+    }
     if req
         .headers()
         .contains_key(axum::http::header::CONTENT_RANGE)
@@ -100,10 +103,11 @@ pub async fn handle(s: &AppState, req: Request) -> Response {
     // A new file changes its folder, so a lock on the folder itself counts too (D25).
     let ctx = api_fs::ctx(s, asker.caller.clone());
     let exists = {
-        let root = s.root.clone();
+        let roots = s.roots.clone();
         let (parent, name) = (parent.clone(), name.clone());
         tokio::task::spawn_blocking(move || {
-            crate::safe_path::resolve_new(&root, &parent, &name)
+            roots
+                .resolve_new(&parent, &name)
                 .is_ok_and(|p| std::fs::symlink_metadata(p).is_ok())
         })
         .await

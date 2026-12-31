@@ -1514,3 +1514,241 @@ async fn a_move_destination_through_a_link_into_another_root_is_refused() {
         assert_eq!(contents(&server.base), before);
     }
 }
+
+/// A WebDAV request for `/dav{path}` as `user`, with a `Destination` under `/dav` when `dest`
+/// isn't empty: the status and the body.
+async fn dav_as(
+    server: &RootsServer,
+    user: &str,
+    verb: &str,
+    path: &str,
+    dest: &str,
+    body: &str,
+) -> (StatusCode, String) {
+    let method = Method::from_bytes(verb.as_bytes()).unwrap();
+    let mut request = server
+        .client
+        .request(method, format!("{}/dav{path}", server.url))
+        .basic_auth(user, Some("pw"))
+        .header("Depth", if verb == "PROPFIND" { "1" } else { "infinity" })
+        .body(body.to_owned());
+    if !dest.is_empty() {
+        request = request.header("Destination", format!("/dav{dest}"));
+    }
+    let response = request.send().await.expect("request");
+    (response.status(), response.text().await.expect("body"))
+}
+
+const LOCKINFO: &str = "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:lockinfo xmlns:D=\"DAV:\">\
+<D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>";
+
+const PROPERTYUPDATE: &str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
+<D:propertyupdate xmlns:D=\"DAV:\" xmlns:Z=\"urn:x\"><D:set><D:prop><Z:a>1</Z:a></D:prop></D:set>\
+</D:propertyupdate>";
+
+#[tokio::test]
+async fn dav_write_verbs_on_the_top_level_are_403() {
+    // With and without a rule at `/` that grants everything there.
+    for rule_at_top in ["all", "read"] {
+        let server = spawn_roots(&["A", "B"], |base, c| {
+            write(base, "A/f.txt", "a");
+            write(base, "B/f.txt", "b");
+            c.webdav = true;
+            rules(
+                c,
+                &[
+                    ("/", &[("alice", rule_at_top)]),
+                    ("A", &[("alice", "all")]),
+                    ("B", &[("alice", "all")]),
+                ],
+            );
+        })
+        .await;
+        server.get("/__serv/api/info").await;
+        let before = contents(&server.base);
+        let refused = |verb: &str, what: String, (status, answer): (StatusCode, String)| {
+            let what = format!("{verb} {what} ({rule_at_top}): {status} {answer}");
+            assert_eq!(status, StatusCode::FORBIDDEN, "{what}");
+            assert!(answer.contains(TOP_READ_ONLY), "{what}");
+        };
+        for (verb, paths, body) in [
+            ("PUT", &["/x", "/A", "/A/", "/", "/%41"][..], "new"),
+            ("MKCOL", &["/", "/new", "/A", "/A/"], ""),
+            ("DELETE", &["/", "/A", "/A/", "/x", "/%41"], ""),
+            ("PROPPATCH", &["/", "/A", "/A/"], PROPERTYUPDATE),
+            ("LOCK", &["/", "/A", "/A/", "/new"], LOCKINFO),
+            ("LOCK", &["/", "/A"], ""),
+            ("UNLOCK", &["/", "/A"], ""),
+        ] {
+            for path in paths {
+                let answer = dav_as(&server, "alice", verb, path, "", body).await;
+                refused(verb, (*path).to_owned(), answer);
+            }
+        }
+        for dest in ["/A/moved", "/B/moved"] {
+            for from in ["/", "/A", "/A/"] {
+                let answer = dav_as(&server, "alice", "MOVE", from, dest, "").await;
+                refused("MOVE", format!("{from} to {dest}"), answer);
+            }
+        }
+        for verb in ["MOVE", "COPY"] {
+            for dest in ["/", "", "/x", "/x/", "/A", "/B/", "/%42"] {
+                // An empty `dest` here is the mount without its slash.
+                let dest = if dest.is_empty() { "?" } else { dest };
+                let answer = dav_as(&server, "alice", verb, "/A/f.txt", dest, "").await;
+                refused(verb, format!("/A/f.txt to {dest}"), answer);
+            }
+        }
+        // Nothing was made, changed, removed or locked.
+        assert_eq!(contents(&server.base), before);
+        let (_, listing) = dav_as(&server, "alice", "PROPFIND", "/", "", "").await;
+        assert!(!listing.contains("<D:activelock>"), "{listing}");
+    }
+}
+
+#[tokio::test]
+async fn propfind_hides_unreadable_roots() {
+    let server = spawn_roots(&["A", "B"], |base, c| {
+        write(base, "B/x", SECRET);
+        c.webdav = true;
+        closed_to_bob(c, "B");
+    })
+    .await;
+    let (status, body) = dav_as(&server, "bob", "PROPFIND", "/", "", "").await;
+    assert_eq!(status, StatusCode::MULTI_STATUS, "{body}");
+    assert!(body.contains("<D:href>/dav/A/</D:href>"), "{body}");
+    assert!(!body.contains("/dav/B"), "{body}");
+    let (_, body) = dav_as(&server, "alice", "PROPFIND", "/", "", "").await;
+    assert!(body.contains("<D:href>/dav/B/</D:href>"), "{body}");
+    for verb in ["PROPFIND", "GET"] {
+        let (status, body) = dav_as(&server, "bob", verb, "/B/", "", "").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{verb}: {body}");
+    }
+
+    // The top level itself needs `read` at `/`, whatever the roots grant.
+    let server = spawn_roots(&["A", "B"], |_, c| {
+        c.webdav = true;
+        rules(c, &[("/", &[("alice", "read")]), ("A", &[("bob", "read")])]);
+    })
+    .await;
+    for verb in ["PROPFIND", "GET"] {
+        let (status, body) = dav_as(&server, "bob", verb, "/", "", "").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{verb}: {body}");
+        assert!(!body.contains("/dav/A"), "{body}");
+    }
+    let (status, _) = dav_as(&server, "bob", "PROPFIND", "/A/", "", "").await;
+    assert_eq!(status, StatusCode::MULTI_STATUS);
+}
+
+/// Roots `A` and `B`: `A/link` is `B/sub`, `A/file` is `B/sub/g.txt` and `A/own.txt` is a file.
+#[cfg(unix)]
+async fn linked_roots(follow: bool, f: impl FnOnce(&mut Config)) -> RootsServer {
+    let server = spawn_roots(&["A", "B"], |base, c| {
+        write(base, "A/own.txt", "a");
+        write(base, "B/sub/g.txt", SECRET);
+        link(base, "B/sub", "A/link");
+        link(base, "B/sub/g.txt", "A/file");
+        c.webdav = true;
+        c.follow_external_symlinks = follow;
+        f(c);
+    })
+    .await;
+    server.get("/__serv/api/info").await;
+    server
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn propfind_skips_a_link_into_another_root_without_follow() {
+    for follow in [false, true] {
+        let server = linked_roots(follow, |c| rules(c, &[("/", &[("alice", "all")])])).await;
+        let (status, body) = dav_as(&server, "alice", "PROPFIND", "/A/", "", "").await;
+        assert_eq!(status, StatusCode::MULTI_STATUS, "{body}");
+        assert!(body.contains("/dav/A/own.txt"), "{body}");
+        for name in ["/dav/A/link", "/dav/A/file"] {
+            assert_eq!(body.contains(name), follow, "{name} ({follow}): {body}");
+        }
+        for path in ["/A/link/", "/A/link/g.txt", "/A/file"] {
+            for verb in ["PROPFIND", "GET"] {
+                let (status, body) = dav_as(&server, "alice", verb, path, "", "").await;
+                if !follow {
+                    assert_eq!(status, StatusCode::FORBIDDEN, "{verb} {path}: {body}");
+                    assert!(!body.contains(SECRET), "{body}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dav_put_through_a_link_into_another_root_is_refused() {
+    for follow in [false, true] {
+        let server = linked_roots(follow, |c| rules(c, &[("/", &[("alice", "all")])])).await;
+        let before = contents(&server.base);
+        for (verb, path, body) in [
+            ("PUT", "/A/link/g.txt", "new"),
+            ("PUT", "/A/link/new.txt", "new"),
+            ("PUT", "/A/file", "new"),
+            ("MKCOL", "/A/link/new", ""),
+            ("DELETE", "/A/link/g.txt", ""),
+            ("LOCK", "/A/link/g.txt", LOCKINFO),
+            ("LOCK", "/A/link/new.txt", LOCKINFO),
+        ] {
+            let (status, answer) = dav_as(&server, "alice", verb, path, "", body).await;
+            let what = format!("{verb} {path} ({follow}): {status} {answer}");
+            assert!(status.is_client_error(), "{what}");
+            assert!(!answer.contains(SECRET), "{what}");
+        }
+        assert_eq!(contents(&server.base), before);
+    }
+}
+
+/// With the flag a link into another root is read, so a property or lock verb through it goes by
+/// the rules where the target really is.
+#[cfg(unix)]
+#[tokio::test]
+async fn with_follow_dav_locks_and_properties_obey_the_other_roots_rules() {
+    let server = linked_roots(true, |c| {
+        rules(
+            c,
+            &[("/", &[("alice", "read")]), ("A", &[("alice", "all")])],
+        );
+    })
+    .await;
+    let before = contents(&server.base);
+    for (verb, body) in [("PROPPATCH", PROPERTYUPDATE), ("LOCK", LOCKINFO)] {
+        let (status, answer) = dav_as(&server, "alice", verb, "/A/link/g.txt", "", body).await;
+        assert!(status.is_client_error(), "{verb}: {status} {answer}");
+        // The same verb on the root's own file is fine.
+        let (status, answer) = dav_as(&server, "alice", verb, "/A/own.txt", "", body).await;
+        assert!(status.is_success(), "{verb}: {status} {answer}");
+    }
+    assert_eq!(contents(&server.base), before);
+}
+
+#[tokio::test]
+async fn a_dav_destination_cannot_use_dot_dot_to_reach_another_root() {
+    let server = spawn_roots(&["A", "B"], |base, c| {
+        write(base, "A/f.txt", "a");
+        write(base, "B/x", SECRET);
+        c.webdav = true;
+        rules(c, &[("/", &[("alice", "all")])]);
+    })
+    .await;
+    server.get("/__serv/api/info").await;
+    let before = contents(&server.base);
+    for verb in ["MOVE", "COPY"] {
+        for dest in [
+            "/A/%2e%2e/B/x",
+            "/A/%2E./B/x",
+            "/A/..%2fB/x",
+            "/A/%2e%2e%2fB%2fx",
+            "/%2e%2e/B/x",
+        ] {
+            let (status, answer) = dav_as(&server, "alice", verb, "/A/f.txt", dest, "").await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{verb} {dest}: {answer}");
+        }
+    }
+    assert_eq!(contents(&server.base), before);
+}

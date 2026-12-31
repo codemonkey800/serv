@@ -28,6 +28,9 @@ pub async fn handle(s: &AppState, req: Request) -> Response {
     if let Err(res) = door::refuse_probe(&rest, true) {
         return res;
     }
+    if let Err(res) = door::refuse_top(s, &rest) {
+        return res;
+    }
     // The mount itself exists, which is a 405 for `MKCOL` rather than a bad name.
     if rest.trim_end_matches('/').is_empty() {
         return super::method_not_allowed_with("the name already exists");
