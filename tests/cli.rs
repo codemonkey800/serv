@@ -1609,6 +1609,54 @@ fn binary_refuses_a_relative_log_file_through_a_link_in_the_served_folder() {
     assert!(!elsewhere.path().join("access.log").exists());
 }
 
+/// Makes the junction `link` to the folder `target`. Unlike a symlink it needs no privilege.
+#[cfg(windows)]
+fn junction(link: &std::path::Path, target: &std::path::Path) {
+    let done = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "{done:?}");
+}
+
+/// Windows reads the bare `C:` that starts an absolute path as the current folder on that drive.
+/// The check must still walk the whole path when that folder is a junction.
+#[cfg(windows)]
+#[test]
+fn binary_refuses_a_log_file_when_the_current_folder_is_a_junction() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("old.log"), "").unwrap();
+    let here = dir.path().join("here");
+    junction(&here, &root);
+    junction(&root.join("logs"), &outside);
+
+    // A file not there yet in the served folder, and one reached through a junction in it.
+    for args in [
+        &["--log-file", "access.log"][..],
+        &["--follow-external-symlinks", "--log-file", r"logs\old.log"],
+    ] {
+        let mut cmd = serv_bin();
+        cmd.current_dir(&here)
+            .args(args)
+            .args(["-a", "127.0.0.1", "-p", "0", "--no-qr", "."]);
+
+        let done = run_with_deadline(cmd, b"");
+        assert!(!done.status.success(), "{args:?}: {}", done.stdout);
+        assert!(
+            done.stderr.contains("inside the served folder"),
+            "{args:?}: {}",
+            done.stderr
+        );
+    }
+    assert!(!root.join("access.log").exists());
+}
+
 #[test]
 fn help_lists_the_log_format_and_log_file_flags() {
     let out = serv_bin().arg("--help").output().unwrap();

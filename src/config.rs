@@ -3,7 +3,7 @@
 
 use std::ffi::OsString;
 use std::net::Ipv4Addr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -1510,18 +1510,24 @@ fn follow_path(file: &Path) -> Option<FollowedPath> {
 /// or `None` when the walk can't finish, as in a loop.
 fn walk_links(file: &Path, links: &mut Vec<PathBuf>) -> Option<PathBuf> {
     const MAX_LINKS: usize = 40;
-    /// Puts the names of `path` on `todo`, a stack with the next name last.
-    fn push_names(todo: &mut Vec<OsString>, path: &Path) {
-        todo.extend(path.components().rev().map(|c| c.as_os_str().to_owned()));
+    /// Puts the names of `path` on `todo`, a stack with the next name last. The flag marks a
+    /// root or a Windows prefix.
+    fn push_names(todo: &mut Vec<(OsString, bool)>, path: &Path) {
+        todo.extend(path.components().rev().map(|c| {
+            let anchor = matches!(c, Component::Prefix(_) | Component::RootDir);
+            (c.as_os_str().to_owned(), anchor)
+        }));
     }
 
     let mut todo = Vec::new();
     push_names(&mut todo, &std::path::absolute(file).ok()?);
     let mut at = PathBuf::new();
-    while let Some(name) = todo.pop() {
+    while let Some((name, anchor)) = todo.pop() {
         // A root or a Windows prefix replaces `at`, so absolute targets need no special case.
         let next = at.join(&name);
-        if !std::fs::symlink_metadata(&next).is_ok_and(|m| m.file_type().is_symlink()) {
+        // Neither is tested for a link: Windows reads a bare `C:` as the current folder on that
+        // drive, which may be a junction or a symlink.
+        if anchor || !std::fs::symlink_metadata(&next).is_ok_and(|m| m.file_type().is_symlink()) {
             at = next;
             continue;
         }
@@ -1529,7 +1535,7 @@ fn walk_links(file: &Path, links: &mut Vec<PathBuf>) -> Option<PathBuf> {
             return None;
         }
         let mut link = at.canonicalize().ok()?.join(&name);
-        link.extend(todo.iter().rev());
+        link.extend(todo.iter().rev().map(|(name, _)| name));
         links.push(link);
         // A relative target starts from `at`, the link's own folder.
         push_names(&mut todo, &std::fs::read_link(&next).ok()?);
