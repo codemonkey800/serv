@@ -82,7 +82,7 @@ pub fn rule_folder(root: &Root, rel: &Path) -> Result<PathBuf, RuleFolderError> 
     let shown = if rel.as_os_str().is_empty() {
         "/".to_string()
     } else {
-        format!("/{}", rel.display())
+        format!("/{}", virtual_path(rel))
     };
     let mut cur = root.canon.clone();
     for part in rel.components() {
