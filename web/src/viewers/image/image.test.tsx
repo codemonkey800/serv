@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Entry } from '../../api/types';
 import { navigate } from '../../app/router';
 import { entry, fakeLayout, press, settle } from '../../browser/testutil';
+import { closeSave, openSave } from '../../save';
 import ImageViewer from '.';
 
 // The stage is 1000 × 800 and the image 4000 × 3000, so fit is 25%.
@@ -361,6 +362,20 @@ describe('image slideshow', () => {
     expect(image()).toHaveAttribute('src', '/d/c.png');
     expect(onEnded).toHaveBeenCalledTimes(2);
     expect(action('slideshow')).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  it('holds still while a save is open, and goes on after it', () => {
+    const { onEnded } = mount();
+    start(3);
+    openSave({ items: [], download: () => {} });
+    flush();
+    vi.advanceTimersByTime(10_000);
+    expect(onEnded).not.toHaveBeenCalled();
+    expect(action('slideshow')).toHaveAttribute('aria-pressed', 'true');
+    closeSave();
+    flush();
+    vi.advanceTimersByTime(3000);
+    expect(onEnded).toHaveBeenCalledTimes(1);
   });
 
   it('pauses and resumes with Space, keeping the time left', () => {

@@ -7,6 +7,7 @@ import { entry as zipEntryParam, navigate, path, viewUrl } from '../../app/route
 import { isAbort } from '../../api/error';
 import { useShortcut } from '../../lib/keys';
 import { toast } from '../../lib/toast';
+import { saving } from '../../save';
 import Fallback from '../fallback';
 import type { ViewerProps } from '../types';
 import { IconFit, IconInfo, IconPause, IconRotate, IconSlides, IconZoomIn, IconZoomOut } from './icons';
@@ -322,6 +323,7 @@ function ZoomImage(props: ViewerProps) {
   let expectNav = false;
   const imageSiblings = () => props.siblings.filter((e) => e.kind === 'image').length;
   const slides = createSlideshow(() => {
+    if (saving()) return;
     const sibs = props.siblings;
     const n = sibs.length;
     const i = sibs.findIndex((e) => e.path === props.entry.path);

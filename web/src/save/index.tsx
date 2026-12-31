@@ -40,6 +40,9 @@ export function closeSave() {
   setRequest(null);
 }
 
+/** True while a save is open. What moves the route on a timer holds still, or the save closes. */
+export const saving = () => request() !== null;
+
 type View =
   | { at: 'loading' }
   | { at: 'ready'; refused: boolean }
