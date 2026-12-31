@@ -640,7 +640,9 @@ async fn video_thumb(
 /// Extracts an audio file's embedded cover art with ffmpeg as a JPEG that fits inside
 /// `size` x `size`: the picture tagged as the front cover, else the first one. `None` when
 /// ffmpeg exits with an error for both, which is what a file without a picture does; its exit
-/// code and message differ by version, so neither is inspected. The two runs share `limit`.
+/// code and message differ by version, so neither is inspected. When that happens to a file
+/// whose format ffmpeg may have taken wrongly ([`hidden_format`]), both are tried once more
+/// with the format named. All the runs share `limit`.
 async fn cover_thumb(
     ffmpeg: &Path,
     input: &ToolInput,
@@ -648,13 +650,12 @@ async fn cover_thumb(
     limit: Duration,
 ) -> Result<Option<Vec<u8>>, ThumbError> {
     let started = Instant::now();
-    let front = cover_command(ffmpeg, input, size, "v:m:comment:Cover (front)");
-    let mut out = run_with_timeout(front, input.stdin()?, limit).await?;
-    if !out.status.success() {
-        // No picture is tagged as the front cover, or that one can't be decoded.
-        let first = cover_command(ffmpeg, input, size, "v:0");
+    let mut out = cover_runs(ffmpeg, input, size, None, limit).await?;
+    if !out.status.success()
+        && let Some(format) = hidden_format(input)
+    {
         let left = limit.saturating_sub(started.elapsed());
-        out = run_with_timeout(first, input.stdin()?, left).await?;
+        out = cover_runs(ffmpeg, input, size, Some(format), left).await?;
     }
     if !out.status.success() {
         tracing::debug!(
@@ -671,21 +672,59 @@ async fn cover_thumb(
     Ok(Some(out.stdout))
 }
 
+/// The front cover run and, when it fails, the first picture run, both within `limit`.
+async fn cover_runs(
+    ffmpeg: &Path,
+    input: &ToolInput,
+    size: u32,
+    format: Option<&str>,
+    limit: Duration,
+) -> Result<std::process::Output, ThumbError> {
+    let started = Instant::now();
+    let front = cover_command(ffmpeg, input, size, "v:m:comment:Cover (front)", format);
+    let out = run_with_timeout(front, input.stdin()?, limit).await?;
+    if out.status.success() {
+        return Ok(out);
+    }
+    // No picture is tagged as the front cover, or that one can't be decoded.
+    let first = cover_command(ffmpeg, input, size, "v:0", format);
+    let left = limit.saturating_sub(started.elapsed());
+    run_with_timeout(first, input.stdin()?, left).await
+}
+
+/// The format to name for `input` when ffmpeg, which can't see the file's extension in
+/// `/dev/stdin`, may have guessed it wrongly: AAC and FLAC behind an ID3 tag too big to look
+/// past are taken for MP3. It is not named up front, because a file under the wrong extension
+/// is read right by its content.
+fn hidden_format(input: &ToolInput) -> Option<&'static str> {
+    let extension = input.path().extension()?.to_str()?;
+    let format = ["aac", "flac"]
+        .into_iter()
+        .find(|format| extension.eq_ignore_ascii_case(format))?;
+    // Elsewhere the tool gets the path, extension and all.
+    (cfg!(unix) && input.starts_with_id3()).then_some(format)
+}
+
 /// The ffmpeg run that scales one picture of an audio file, picked by the stream specifier
-/// `stream`. A filtergraph input takes only the first stream that matches; `-map` would take
-/// every picture with the same tag and fail on the second.
+/// `stream`, reading it as `format` when one is given. A filtergraph input takes only the first
+/// stream that matches; `-map` would take every picture with the same tag and fail on the
+/// second.
 fn cover_command(
     ffmpeg: &Path,
     input: &ToolInput,
     size: u32,
     stream: &str,
+    format: Option<&str>,
 ) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(ffmpeg);
     cmd.args(["-nostdin", "-v", "error"])
         .args(FFMPEG_AUDIO_INPUT_GUARD)
         .arg("-max_pixels")
-        .arg(MAX_PIXELS.to_string())
-        .arg("-i")
+        .arg(MAX_PIXELS.to_string());
+    if let Some(format) = format {
+        cmd.args(["-f", format]);
+    }
+    cmd.arg("-i")
         .arg(input.arg())
         .arg("-filter_complex")
         // Fit inside the square, keeping the aspect ratio and never upscaling.
@@ -1052,6 +1091,37 @@ printf '\377\330\377\331'"#,
             front.replace("[0:v:m:comment:Cover (front)]", "[0:v:0]"),
             first
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_format_is_named_only_after_a_failed_run_that_could_need_it() {
+        // Fails unless it is told the format.
+        let script = r#"echo "$*" >> "$0.args"
+case "$*" in *"-f flac -i"*|*"-f aac -i"*) printf '\377\330\377\331' ;; *) exit 1 ;; esac"#;
+        for (name, bytes, format) in [
+            ("song.flac", &b"ID3 and more"[..], Some("flac")),
+            ("song.AAC", b"ID3 and more", Some("aac")),
+            ("song.flac", b"fLaC and more", None),
+            ("song.mp3", b"ID3 and more", None),
+        ] {
+            let (root, _thumbs, src) = source_file(name, bytes);
+            let ffmpeg = fake_ffmpeg(root.path(), script);
+            let out = cover_thumb(&ffmpeg, &input(&src), 128, Duration::from_secs(20))
+                .await
+                .unwrap();
+            assert_eq!(out.is_some(), format.is_some(), "{name}");
+            let recorded = std::fs::read_to_string(root.path().join("ffmpeg.args")).unwrap();
+            let runs: Vec<&str> = recorded.lines().collect();
+            // Both pictures as they are first, then, only if it can help, the front cover
+            // with the format named.
+            assert_eq!(runs.len(), if format.is_some() { 3 } else { 2 }, "{name}");
+            assert!(!runs[0].contains("-f flac") && !runs[0].contains("-f aac"));
+            if let Some(format) = format {
+                assert!(runs[2].contains(&format!("-f {format} -i /dev/stdin")));
+                assert!(runs[2].contains("-format_whitelist"), "{}", runs[2]);
+            }
+        }
     }
 
     #[cfg(unix)]

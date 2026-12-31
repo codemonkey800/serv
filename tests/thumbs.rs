@@ -439,6 +439,49 @@ async fn audio_cover_thumbnail_from_ffmpeg() {
     assert_eq!(cached(s.cache.path()).len(), 4);
 }
 
+/// An ID3v2.3 tag with `png` as the front cover, padded past the 1 MiB that ffmpeg looks at
+/// to tell a format from the content.
+fn large_id3_tag(png: &[u8]) -> Vec<u8> {
+    // Text encoding, MIME type, picture type 3 (front cover), no description, the picture.
+    let picture = [b"\0image/png\0\x03\0".as_slice(), png].concat();
+    let mut frames = b"APIC".to_vec();
+    frames.extend((picture.len() as u32).to_be_bytes());
+    frames.extend([0, 0]);
+    frames.extend(picture);
+    // Padding, which the format allows after the last frame.
+    frames.resize(frames.len() + 2 * 1024 * 1024, 0);
+    // The size is written 7 bits to a byte.
+    let size = frames.len() as u32;
+    let mut tag = b"ID3\x03\0\0".to_vec();
+    tag.extend([21, 14, 7, 0].map(|shift| (size >> shift & 0x7f) as u8));
+    tag.extend(frames);
+    tag
+}
+
+#[tokio::test]
+async fn audio_cover_behind_a_large_id3_tag_is_found() {
+    if which::which("ffmpeg").is_err() {
+        eprintln!("skipping audio_cover_behind_a_large_id3_tag_is_found: ffmpeg is not on PATH");
+        return;
+    }
+    let s = spawn(|_| {}).await;
+    // An AAC stream has its cover in the tag. FLAC has a picture of its own, which every
+    // ffmpeg version reads.
+    ffmpeg(
+        &["-f", "lavfi", "-t", "1", "-i", "sine=frequency=440"],
+        &s.path("song.aac"),
+    );
+    audio_with_cover(&s.path("song.flac"), 90, 60);
+    let tag = large_id3_tag(&encoded(&rgb(90, 60), ImageFormat::Png));
+    for name in ["song.aac", "song.flac"] {
+        let audio = std::fs::read(s.path(name)).unwrap();
+        s.write(name, &[tag.as_slice(), &audio].concat());
+        let (ctype, t, _) = fetch(&s, &format!("/{name}"), 128).await;
+        assert_eq!(ctype, "image/jpeg", "{name}");
+        assert_eq!((t.width(), t.height()), (90, 60), "{name}");
+    }
+}
+
 #[tokio::test]
 async fn audio_cover_is_not_upscaled() {
     if which::which("ffmpeg").is_err() {

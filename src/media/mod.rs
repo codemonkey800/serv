@@ -104,9 +104,20 @@ impl ToolInput {
         }
     }
 
-    /// The path, for log lines only.
+    /// The canonical path the file was opened at, for log lines and for what its extension
+    /// says. It is not what the tool opens on Unix.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Whether the file starts with an ID3v2 tag. Call it while no tool runs on this input.
+    pub fn starts_with_id3(&self) -> bool {
+        let mut magic = [0; 3];
+        let mut file = &self.file;
+        file.seek(SeekFrom::Start(0))
+            .and_then(|_| file.read_exact(&mut magic))
+            .is_ok()
+            && &magic == b"ID3"
     }
 }
 
