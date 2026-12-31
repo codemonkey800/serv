@@ -515,6 +515,11 @@ fn help_shows_several_paths_and_serv_path() {
     }
     let out = serv_bin().arg("--manpage").output().unwrap();
     assert!(out.status.success());
+    // Neither line may speak of one folder.
+    assert!(!help.contains("Serve the folder"), "{help}");
     let man = String::from_utf8_lossy(&out.stdout);
     assert!(man.contains("NAME=PATH"), "{man}");
+    let synopsis = man.lines().skip_while(|l| *l != ".SH SYNOPSIS").nth(1);
+    let synopsis = synopsis.expect("a synopsis line").trim_end();
+    assert!(synopsis.ends_with(r"[\fIPATH...\fR]"), "{synopsis}");
 }

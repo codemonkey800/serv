@@ -136,7 +136,7 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `--allow-delete[=DIR]`            | Allow deleting files and folders, everywhere or only under `DIR` | `SERV_ALLOW_DELETE` |
 | `--allow-edit[=DIR]`              | Allow editing text files and creating new ones in the browser, everywhere or only under `DIR`. Text only, up to 1 MiB | `SERV_ALLOW_EDIT` |
 | `--anonymous[=DIR]`               | Let visitors who aren't signed in read, everywhere or only under `DIR`. Needs at least one user. See [permissions](auth.md#permissions) | `SERV_ANONYMOUS` |
-| `--webdav`                        | Serve the folder over [WebDAV](webdav.md) at `/dav/`, read-write for users who may write | `SERV_WEBDAV` |
+| `--webdav`                        | Serve over [WebDAV](webdav.md) at `/dav/` too, read-write for users who may write        | `SERV_WEBDAV` |
 | `--path-prefix <PREFIX>`          | Serve everything under this URL prefix, like `/files`. See [reverse proxy](reverse-proxy.md) | `SERV_PATH_PREFIX` |
 | `--random-route`                  | Serve everything under a [random URL path](#random-route) that is new on every start | `SERV_RANDOM_ROUTE` |
 | `--unsafe-open-write`             | Allow `--write` or any `--allow-*` flag on a non-loopback address without auth | `SERV_UNSAFE_OPEN_WRITE` |

@@ -32,7 +32,9 @@ pub fn completions_text(shell: Shell) -> Vec<u8> {
 /// The man page, in roff.
 pub fn manpage_text() -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    clap_mangen::Man::new(command())
+    // clap_mangen's synopsis doesn't mark an argument that repeats, so its name has to.
+    let command = command().mut_arg("path", |arg| arg.value_name("PATH..."));
+    clap_mangen::Man::new(command)
         .render(&mut out)
         .context("cannot render the man page")?;
     Ok(out)
