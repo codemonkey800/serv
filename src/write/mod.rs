@@ -48,7 +48,9 @@ mod remove;
 #[cfg(unix)]
 pub(crate) mod trash;
 
-pub(crate) use folder::{Folder, Stat};
+#[cfg(windows)]
+pub(crate) use folder::final_path;
+pub(crate) use folder::{Folder, PATH_CHANGED, Stat};
 // Unix tests in other modules swap a folder for a link as it is opened.
 #[cfg(all(test, unix))]
 pub(crate) use folder::BEFORE_OPEN;

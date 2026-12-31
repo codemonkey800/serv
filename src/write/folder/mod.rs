@@ -1,4 +1,4 @@
-//! Folder handles for writes.
+//! Folder handles for writes, and the ones behind [`crate::opened`]'s read opens.
 //!
 //! A [`Folder`] is the folder a write acts in. On Unix it is a descriptor reached from `/`
 //! without following any symlink, so work done through it cannot be redirected by a component
@@ -22,6 +22,8 @@ pub(crate) use unix::Folder;
 mod other;
 #[cfg(not(unix))]
 pub(crate) use other::Folder;
+#[cfg(windows)]
+pub(crate) use other::final_path;
 
 #[cfg(test)]
 mod tests;

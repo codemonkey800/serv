@@ -19,6 +19,7 @@ pub mod layers;
 pub mod livereload;
 pub mod media;
 pub mod names;
+pub(crate) mod opened;
 pub mod prefix;
 pub mod roots;
 pub mod safe_path;

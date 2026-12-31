@@ -116,6 +116,18 @@ impl Stat {
     }
 }
 
+/// The walk for a read: a component that is now a link or not a folder is a path that changed
+/// since it was canonicalized, which reads as not found. FreeBSD answers `O_NOFOLLOW` on a link
+/// with `EMLINK`.
+fn changed(error: io::Error) -> io::Error {
+    match error.raw_os_error() {
+        Some(libc::ELOOP | libc::ENOTDIR | libc::EMLINK) => {
+            io::Error::new(io::ErrorKind::NotFound, PATH_CHANGED)
+        }
+        _ => error,
+    }
+}
+
 /// An open folder and the canonical path it was reached by.
 #[derive(Debug)]
 pub(crate) struct Folder {
@@ -191,6 +203,52 @@ impl Folder {
             path: dir.to_path_buf(),
             fd,
         })
+    }
+
+    /// Open `dir`, a canonical absolute path anywhere on the filesystem, for reading: one
+    /// component at a time from `/`, never following a link. A link or non-folder on the way is
+    /// `NotFound`. No root is involved: the caller has already judged the path.
+    pub(crate) fn open_for_read(dir: &Path) -> io::Result<Self> {
+        let invalid = || io::Error::from(io::ErrorKind::InvalidInput);
+        let below = dir.strip_prefix("/").map_err(|_| invalid())?;
+        // SAFETY: The pathname is NUL-terminated and the flags do not require a mode.
+        let mut fd =
+            owned_fd(unsafe { libc::open(c"/".as_ptr(), DIRECTORY_FLAGS | TRANSIT_ACCESS) })?;
+        for part in below.components() {
+            let Component::Normal(part) = part else {
+                return Err(invalid());
+            };
+            fd = openat_folder(fd.as_raw_fd(), &cname(part)?, TRANSIT_ACCESS).map_err(changed)?;
+        }
+        Ok(Self {
+            path: dir.to_path_buf(),
+            fd,
+        })
+    }
+
+    /// The metadata of this folder, by its descriptor.
+    pub(crate) fn metadata(&self) -> io::Result<std::fs::Metadata> {
+        File::from(self.fd.try_clone()?).metadata()
+    }
+
+    /// Open the regular file `name` for reading. A link there is `NotFound`; anything else
+    /// that is not a regular file (a folder, a FIFO, a device) is `InvalidInput`.
+    pub(crate) fn open_regular(&self, name: &OsStr) -> io::Result<File> {
+        let invalid = || io::Error::from(io::ErrorKind::InvalidInput);
+        let before = self.lstat(name)?;
+        if before.is_symlink() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, PATH_CHANGED));
+        }
+        // Looked at first, so a device is not opened at all.
+        if !before.is_file() {
+            return Err(invalid());
+        }
+        let file = self.open_read(name).map_err(changed)?;
+        // It may have been replaced since the look.
+        if !file.metadata()?.is_file() {
+            return Err(invalid());
+        }
+        Ok(file)
     }
 
     /// Open the folder holding `path` and return it with the final name.

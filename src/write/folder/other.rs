@@ -198,6 +198,47 @@ fn rename_no_replace_platform(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+/// The final path of an open handle: every link and junction resolved, in the form
+/// `std::fs::canonicalize` returns (the same call it makes).
+#[cfg(windows)]
+pub(crate) fn final_path(file: &File) -> io::Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFinalPathNameByHandleW(
+            file: *mut std::ffi::c_void,
+            path: *mut u16,
+            len: u32,
+            flags: u32,
+        ) -> u32;
+    }
+
+    let mut buf = vec![0u16; 512];
+    loop {
+        // SAFETY: the handle is open for the call and buf is writable for its length.
+        // Flags 0 are FILE_NAME_NORMALIZED | VOLUME_NAME_DOS, as std uses.
+        let len = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle().cast(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                0,
+            )
+        } as usize;
+        if len == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if len < buf.len() {
+            // On success `len` excludes the terminating NUL.
+            return Ok(PathBuf::from(std::ffi::OsString::from_wide(&buf[..len])));
+        }
+        // Too small: `len` is the size needed, NUL included.
+        buf.resize(len + 1, 0);
+    }
+}
+
 /// Moves `part` to `target` without ever replacing something already there. `Ok(true)` means
 /// it was placed (and `part` is gone); `Ok(false)` means the name is taken and `part` is still
 /// there. A hard link is atomic no-replace; filesystems without them use
