@@ -12,6 +12,9 @@
 //! The watcher queues paths without filesystem I/O. If the queue and its spill buffer fill, or
 //! the backend reports a rescan, the worker reconciles the tree in slices and sends a pathless
 //! reload to subscribers with a readable path in the affected tree.
+//!
+//! With several roots each has its own recursive watch on the one watcher, and every path
+//! starts with the name of its root (`Videos/a.mp4`), as rules see it.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
@@ -26,6 +29,7 @@ use crate::access::ReadFilter;
 use crate::config::Config;
 use crate::names::NameFilter;
 use crate::prefix::PathPrefix;
+use crate::roots::Roots;
 use crate::state::AppState;
 
 /// How long the watcher waits for quiet before publishing a batch.
@@ -66,7 +70,8 @@ pub fn script_tag(prefix: &PathPrefix) -> String {
 pub struct Change {
     /// `"css"` or `"reload"`.
     pub event: &'static str,
-    /// Root-relative path with `/` separators and no leading slash, or empty after a rescan.
+    /// Root-relative path (virtual with a top level) with `/` separators and no leading slash,
+    /// or empty after a rescan.
     pub path: String,
 }
 
@@ -167,8 +172,8 @@ impl Subscribers {
         rx
     }
 
-    fn record_path(&self, root: &Path, path: &Path, relative: &str) {
-        let real = real_rel(path, root);
+    fn record_path<W: Watching + ?Sized>(&self, watching: &W, path: &Path, relative: &str) {
+        let real = real_rel(path, watching);
         self.record(relative, real.as_deref());
     }
 
@@ -233,22 +238,25 @@ impl std::fmt::Debug for Reload {
 }
 
 impl Reload {
-    pub fn new(config: &Config, names: Arc<NameFilter>) -> Reload {
+    pub fn new(config: &Config, roots: &Roots, names: Arc<NameFilter>) -> Reload {
         if !config.live_reload {
             return Reload { inner: None };
         }
         let subscribers = Arc::new(Subscribers::default());
-        let root = std::fs::canonicalize(&config.root).unwrap_or_else(|_| config.root.clone());
+        let watching = Layout::new(config, roots);
+        let shown: Vec<_> = watching
+            .roots()
+            .map(|(_, canon)| canon.display().to_string())
+            .collect();
         let watcher = match start_watcher(
-            &root,
-            &config.root,
+            watching,
             config.follow_external_symlinks,
             names,
             subscribers.clone(),
         ) {
             Ok(w) => Some(w),
             Err(e) => {
-                tracing::warn!("live reload: cannot watch {}: {e}", root.display());
+                tracing::warn!("live reload: cannot watch {}: {e}", shown.join(", "));
                 None
             }
         };
@@ -270,28 +278,140 @@ impl Reload {
     }
 }
 
+/// One watched root.
+#[derive(Debug, Clone)]
+struct Watched {
+    /// Starts every path published for this root: its name with a top level, else empty.
+    name: String,
+    /// The spellings its event paths can have, the canonical one first.
+    spellings: Vec<PathBuf>,
+}
+
+/// Everything watched: one root served at `/`, or those under a top level.
+#[derive(Debug, Clone)]
+struct Layout(Vec<Watched>);
+
+/// The spellings of one root served at `/`.
+impl From<Vec<PathBuf>> for Layout {
+    fn from(spellings: Vec<PathBuf>) -> Layout {
+        Layout(vec![Watched {
+            name: String::new(),
+            spellings,
+        }])
+    }
+}
+
+impl Layout {
+    fn new(config: &Config, roots: &Roots) -> Layout {
+        // In the order of the roots. `AppState::new` has read them already, so this works.
+        let given = config.root_specs().unwrap_or_default();
+        Layout(
+            roots
+                .mounts()
+                .iter()
+                .enumerate()
+                .map(|(i, mount)| {
+                    let canon = &mount.root.canon;
+                    let given = given.get(i).map_or(canon, |spec| &spec.path);
+                    Watched {
+                        name: mount.name.clone(),
+                        spellings: vec![canon.clone(), given.clone()],
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    /// The root served at `/`; `None` with a top level.
+    fn one(&self) -> Option<&Watched> {
+        match self.0.as_slice() {
+            [only] if only.name.is_empty() => Some(only),
+            _ => None,
+        }
+    }
+}
+
+/// How filesystem paths become published ones. A lone path is one root served at `/`.
+trait Watching {
+    /// Each root: what starts its published paths, and its canonical folder.
+    fn roots(&self) -> impl Iterator<Item = (&str, &Path)>;
+
+    /// The path that an event or a scanned entry is published as, or `None` when it is ignored.
+    fn admit(&self, path: &Path, file_root: bool, names: &NameFilter) -> Option<String>;
+}
+
+impl<P: AsRef<Path> + ?Sized> Watching for P {
+    fn roots(&self) -> impl Iterator<Item = (&str, &Path)> {
+        std::iter::once(("", self.as_ref()))
+    }
+
+    fn admit(&self, path: &Path, file_root: bool, names: &NameFilter) -> Option<String> {
+        event_relative(path, &[self], file_root, names)
+    }
+}
+
+impl Watching for Layout {
+    fn roots(&self) -> impl Iterator<Item = (&str, &Path)> {
+        self.0
+            .iter()
+            .map(|w| (w.name.as_str(), w.spellings[0].as_path()))
+    }
+
+    fn admit(&self, path: &Path, file_root: bool, names: &NameFilter) -> Option<String> {
+        if let Some(only) = self.one() {
+            return event_relative(path, &only.spellings, file_root, names);
+        }
+        let inside = |w: &'_ Watched, spellings: usize| {
+            let rel = relative(path, &w.spellings[..spellings], false)?;
+            Some((w.name.clone(), rel))
+        };
+        // Canonical spellings first: the path given for one root can lie inside another.
+        let (name, rel) = (self.0.iter().find_map(|w| inside(w, 1)))
+            .or_else(|| self.0.iter().find_map(|w| inside(w, w.spellings.len())))?;
+        let excluded = rel.split('/').any(|seg| names.excludes(seg));
+        let published = under(&name, rel);
+        // The cache and the trash are reserved per root, so both looks need the root's name.
+        let reserved = names.hides_real(Path::new(&published))
+            || (names.has_hidden_cache()
+                && real_rel(path, self).is_some_and(|real| names.hides_real(Path::new(&real))));
+        (!ignored(&published) && !excluded && !reserved).then_some(published)
+    }
+}
+
+/// `rel`, a path inside the root that publishes its paths under `name`.
+fn under(name: &str, rel: String) -> String {
+    match (name.is_empty(), rel.is_empty()) {
+        (true, _) => rel,
+        (false, true) => name.to_owned(),
+        (false, false) => format!("{name}/{rel}"),
+    }
+}
+
 fn start_watcher(
-    canon: &Path,
-    given: &Path,
+    watching: Layout,
     follow_external_symlinks: bool,
     names: Arc<NameFilter>,
     subscribers: Arc<Subscribers>,
 ) -> notify::Result<RecommendedWatcher> {
-    let roots = vec![canon.to_path_buf(), given.to_path_buf()];
-    let only_file = canon.is_file();
-    let (on_event, queue) = watcher_events(roots, only_file, names.clone());
-    let root = canon.to_path_buf();
+    let only_file = watching.one().is_some_and(|w| w.spellings[0].is_file());
+    let (on_event, queue) = watcher_events(watching.clone(), only_file, names.clone());
     let config = notify::Config::default().with_follow_symlinks(follow_external_symlinks);
     let mut watcher = RecommendedWatcher::new(on_event, config)?;
-    match canon.parent().filter(|_| only_file) {
-        Some(parent) => watcher.watch(parent, RecursiveMode::NonRecursive)?,
-        None => watcher.watch(canon, RecursiveMode::Recursive)?,
+    // A root that can't be watched doesn't stop the others.
+    for (_, canon) in watching.roots() {
+        let watched = match canon.parent().filter(|_| only_file) {
+            Some(parent) => watcher.watch(parent, RecursiveMode::NonRecursive),
+            None => watcher.watch(canon, RecursiveMode::Recursive),
+        };
+        if let Err(e) = watched {
+            tracing::warn!("live reload: cannot watch {}: {e}", canon.display());
+        }
     }
     std::thread::Builder::new()
         .name("serv-livereload".into())
         .spawn(move || {
             queue.run(
-                &root,
+                &watching,
                 &subscribers,
                 &names,
                 only_file,
@@ -313,7 +433,7 @@ enum Pending {
 
 impl Pending {
     /// Returns whether this message should extend the quiet period.
-    fn record(self, root: &Path, subscribers: &Subscribers) -> bool {
+    fn record<W: Watching + ?Sized>(self, watching: &W, subscribers: &Subscribers) -> bool {
         if let Self::Path {
             absolute,
             relative,
@@ -323,7 +443,7 @@ impl Pending {
             if is_folder_touch(&kind, || absolute.is_dir()) {
                 return false;
             }
-            subscribers.record_path(root, &absolute, &relative);
+            subscribers.record_path(watching, &absolute, &relative);
         }
         true
     }
@@ -341,17 +461,18 @@ struct WatchQueue {
 }
 
 impl WatchQueue {
-    fn run(
+    fn run<W: Watching>(
         self,
-        root: &Path,
+        watching: &W,
         subscribers: &Subscribers,
         names: &NameFilter,
         only_file: bool,
         follow_external_symlinks: bool,
     ) {
         let mut scan = 0;
-        let mut walk = None;
-        debounce_loop(self.rx, root, subscribers, || {
+        // The root a rescan is in, by index, and what is left of it.
+        let mut walk: Option<(usize, walkdir::IntoIter)> = None;
+        debounce_loop(self.rx, watching, subscribers, || {
             let (paths, rescan) = {
                 let mut overflow = self.overflow.lock().unwrap();
                 let paths = std::mem::take(&mut overflow.paths);
@@ -360,86 +481,113 @@ impl WatchQueue {
                 (paths, rescan)
             };
             for path in paths {
-                path.record(root, subscribers);
+                path.record(watching, subscribers);
             }
             if rescan {
                 scan += 1;
                 if only_file {
-                    if let Some(name) = root.file_name() {
+                    if let Some(name) = watching.roots().next().and_then(|(_, f)| f.file_name()) {
                         subscribers.reconcile_path(
                             scan,
                             &RecordedPath::new(&name.to_string_lossy(), None),
                         );
                     }
-                } else if !subscribers.reconcile_path(scan, &RecordedPath::new("", None)) {
-                    walk = Some(
-                        walkdir::WalkDir::new(root)
-                            .min_depth(1)
-                            .follow_links(true)
-                            // Keep directories as iterators instead of buffering their remaining entries.
-                            .max_open(usize::MAX)
-                            .into_iter(),
-                    );
+                } else if !watching.roots().any(|(name, _)| {
+                    subscribers.reconcile_path(scan, &RecordedPath::new(name, None))
+                }) {
+                    walk = walk_root(watching, 0);
                 }
             }
-            if let Some(entries) = &mut walk
-                && reconcile_tree(
+            if let Some((index, entries)) = &mut walk {
+                let index = *index;
+                match reconcile_tree(
                     entries,
-                    root,
+                    index,
+                    watching,
                     names,
                     follow_external_symlinks,
                     scan,
                     subscribers,
-                )
-            {
-                walk = None;
+                ) {
+                    Scan::More => {}
+                    Scan::RootDone => walk = walk_root(watching, index + 1),
+                    Scan::AllCovered => walk = None,
+                }
             }
             walk.is_some() || self.overflow.lock().unwrap().rescan
         });
     }
 }
 
+/// A walk of the root at `index`, or `None` past the last one.
+fn walk_root<W: Watching>(watching: &W, index: usize) -> Option<(usize, walkdir::IntoIter)> {
+    let (_, canon) = watching.roots().nth(index)?;
+    let entries = walkdir::WalkDir::new(canon)
+        .min_depth(1)
+        .follow_links(true)
+        // Keep directories as iterators instead of buffering their remaining entries.
+        .max_open(usize::MAX)
+        .into_iter();
+    Some((index, entries))
+}
+
+/// Where a rescan stands after a slice of it.
+enum Scan {
+    More,
+    RootDone,
+    AllCovered,
+}
+
 /// A scan treats each accessible path as potentially changed. A readable directory also
 /// covers a lost deletion in that directory. No discovered names are sent in the reload.
-fn reconcile_tree(
+fn reconcile_tree<W: Watching>(
     entries: &mut walkdir::IntoIter,
-    root: &Path,
+    index: usize,
+    watching: &W,
     names: &NameFilter,
     follow_external_symlinks: bool,
     scan: u64,
     subscribers: &Subscribers,
-) -> bool {
+) -> Scan {
+    let Some((name, _)) = watching.roots().nth(index) else {
+        return Scan::RootDone;
+    };
     for _ in 0..MAX_RESCAN_ENTRIES_PER_BATCH {
         let Some(entry) = entries.next() else {
-            return true;
+            return Scan::RootDone;
         };
         let Ok(entry) = entry else { continue };
         let path = entry.path();
-        let Some(relative) = event_relative(path, &[root], false, names) else {
+        let Some(relative) = watching.admit(path, false, names) else {
             if entry.file_type().is_dir() {
                 entries.skip_current_dir();
             }
             continue;
         };
-        let real = real_rel(path, root);
-        if real.is_none() && !follow_external_symlinks {
+        let real = real_rel(path, watching);
+        // A link out of the root being walked is external, into another root included.
+        let inside = real
+            .as_deref()
+            .is_some_and(|real| Path::new(real).starts_with(name));
+        if !inside && !follow_external_symlinks {
             if entry.file_type().is_dir() {
                 entries.skip_current_dir();
             }
             continue;
         }
         if subscribers.reconcile_path(scan, &RecordedPath::new(&relative, real.as_deref())) {
-            return true;
+            return Scan::AllCovered;
         }
     }
-    false
+    Scan::More
 }
 
 fn watcher_events(
-    roots: Vec<PathBuf>,
+    watching: impl Into<Layout>,
     only_file: bool,
     names: Arc<NameFilter>,
 ) -> (impl notify::EventHandler, WatchQueue) {
+    let watching = watching.into();
     let (raw_tx, rx) = mpsc::sync_channel(MAX_PENDING_PATHS);
     let overflow = Arc::new(Mutex::new(Overflow::default()));
     let producer_overflow = overflow.clone();
@@ -457,10 +605,14 @@ fn watcher_events(
         }
         for absolute in ev.paths {
             // A file root is watched through its parent. Siblings must not restart the timer.
-            if only_file && !is_one_of(&absolute, &roots) {
+            if only_file
+                && !watching
+                    .one()
+                    .is_some_and(|w| is_one_of(&absolute, &w.spellings))
+            {
                 continue;
             }
-            let Some(relative) = event_relative(&absolute, &roots, only_file, &names) else {
+            let Some(relative) = watching.admit(&absolute, only_file, &names) else {
                 continue;
             };
             let pending = Pending::Path {
@@ -502,9 +654,9 @@ fn is_one_of(p: &Path, files: &[PathBuf]) -> bool {
 
 /// Publishes after [`DEBOUNCE`] without eligible paths or after [`MAX_BATCH_WAIT`].
 /// Flushes pending changes when the watcher drops its sender.
-fn debounce_loop(
+fn debounce_loop<W: Watching + ?Sized>(
     rx: mpsc::Receiver<Pending>,
-    root: &Path,
+    watching: &W,
     subscribers: &Subscribers,
     mut recover: impl FnMut() -> bool,
 ) {
@@ -519,7 +671,7 @@ fn debounce_loop(
             let start = Instant::now();
             let deadline = start + MAX_BATCH_WAIT;
             let mut quiet_until = start + DEBOUNCE;
-            first.record(root, subscribers);
+            first.record(watching, subscribers);
             while let Some(wait) = deadline
                 .min(quiet_until)
                 .checked_duration_since(Instant::now())
@@ -527,7 +679,7 @@ fn debounce_loop(
                 let Ok(pending) = rx.recv_timeout(wait) else {
                     break;
                 };
-                if pending.record(root, subscribers) {
+                if pending.record(watching, subscribers) {
                     quiet_until = Instant::now() + DEBOUNCE;
                 }
             }
@@ -539,10 +691,10 @@ fn debounce_loop(
     }
 }
 
-/// The real location of `abs` relative to the canonical root, with `/` separators. `abs` may
-/// be gone, so the deepest existing ancestor is resolved and the missing names are put back.
-/// `None` when it is outside the root, or when nothing on the way resolves.
-fn real_rel(abs: &Path, canon_root: &Path) -> Option<String> {
+/// The real location of `abs` below the root that holds it, as a published path. `abs` may be
+/// gone, so the deepest existing ancestor is resolved and the missing names are put back.
+/// `None` when it is outside every root, or when nothing on the way resolves.
+fn real_rel<W: Watching + ?Sized>(abs: &Path, watching: &W) -> Option<String> {
     let mut missing = Vec::new();
     let mut cur = abs;
     let mut real = loop {
@@ -555,12 +707,18 @@ fn real_rel(abs: &Path, canon_root: &Path) -> Option<String> {
         }
     };
     real.extend(missing.iter().rev());
-    let rel = real.strip_prefix(canon_root).ok()?;
+    watching
+        .roots()
+        .find_map(|(name, canon)| Some(under(name, slashed(real.strip_prefix(canon).ok()?))))
+}
+
+/// `rel` with `/` separators.
+fn slashed(rel: &Path) -> String {
     let parts: Vec<_> = rel
         .components()
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
         .collect();
-    Some(parts.join("/"))
+    parts.join("/")
 }
 
 /// Turns a batch of absolute paths into one change, or `None` when every path is ignored.
@@ -627,15 +785,11 @@ fn relative(p: &Path, roots: &[impl AsRef<Path>], file_root: bool) -> Option<Str
     let (root, rel) = roots
         .iter()
         .find_map(|r| p.strip_prefix(r).ok().map(|rel| (r.as_ref(), rel)))?;
-    let parts: Vec<String> = rel
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect();
-    if parts.is_empty() && file_root {
+    if rel.as_os_str().is_empty() && file_root {
         // The root is the one served file: its path is its name.
         return Some(root.file_name()?.to_string_lossy().into_owned());
     }
-    Some(parts.join("/"))
+    Some(slashed(rel))
 }
 
 /// Upload temp files: a last segment like `.serv-upload-<id>.part`.
@@ -855,6 +1009,75 @@ mod tests {
             denied.try_recv(),
             Err(broadcast::error::TryRecvError::Empty)
         ));
+    }
+
+    /// Roots `A` and `B` under a top level, and the folder holding them.
+    fn two_roots(dir: &Path) -> (PathBuf, Layout) {
+        let base = dir.canonicalize().unwrap();
+        let watched = ["A", "B"].map(|name| {
+            std::fs::create_dir_all(base.join(name).join("pub")).unwrap();
+            Watched {
+                name: name.to_owned(),
+                spellings: vec![base.join(name)],
+            }
+        });
+        (base, Layout(watched.to_vec()))
+    }
+
+    #[test]
+    fn with_a_top_level_a_path_starts_with_its_roots_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, layout) = two_roots(dir.path());
+        let names = NameFilter::default();
+        let published = |path: &str| layout.admit(&base.join(path), false, &names);
+        assert_eq!(published("A/pub/x.css").as_deref(), Some("A/pub/x.css"));
+        assert_eq!(published("B").as_deref(), Some("B"));
+        assert_eq!(published("B/.serv-trash/item/x"), None);
+        // Outside every root.
+        assert_eq!(published("C/x"), None);
+        assert_eq!(
+            real_rel(&base.join("B/pub/new"), &layout).as_deref(),
+            Some("B/pub/new")
+        );
+        assert_eq!(real_rel(&base, &layout), None);
+    }
+
+    #[test]
+    fn a_rescan_reaches_only_callers_who_read_something_in_a_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, layout) = two_roots(dir.path());
+        std::fs::write(base.join("B/pub/site.css"), "body {}").unwrap();
+        let names = Arc::new(NameFilter::default());
+        let subscribers = Arc::new(Subscribers::default());
+        let rules = |rules: &[(&str, Ops)]| subscribers.subscribe(anonymous_filter(rules));
+        // One whole root, a folder deep in the last one, the top alone, and nothing.
+        let mut one = rules(&[("", Ops::NONE), ("B", Ops::READ)]);
+        let mut deep = rules(&[("", Ops::NONE), ("B/pub", Ops::READ)]);
+        let mut top = rules(&[("", Ops::READ), ("A", Ops::NONE), ("B", Ops::NONE)]);
+        let mut none = rules(&[("", Ops::NONE)]);
+        let (mut on_event, pending) = watcher_events(layout.clone(), false, names.clone());
+        notify::EventHandler::handle_event(
+            &mut on_event,
+            Ok(notify::Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan)),
+        );
+        drop(on_event);
+        pending.run(&layout, &subscribers, &names, false, false);
+
+        for readable in [&mut one, &mut deep] {
+            assert_eq!(
+                readable.try_recv().expect("rescan reload"),
+                Change {
+                    event: "reload",
+                    path: String::new(),
+                }
+            );
+        }
+        for unreadable in [&mut top, &mut none] {
+            assert!(matches!(
+                unreadable.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            ));
+        }
     }
 
     #[test]

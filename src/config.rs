@@ -18,7 +18,7 @@ use crate::layers::headers::{self, ResponseHeaders};
 use crate::layers::log::LogFormat;
 use crate::names::{Excluded, NameFilter, Pattern};
 use crate::prefix::PathPrefix;
-use crate::roots::{Reserved, Roots, Spec, read_arg};
+use crate::roots::{Reserved, RootError, Roots, Spec, read_arg};
 use crate::safe_path::RuleFolderError;
 use crate::server::ConnLimits;
 use crate::sort::Sort;
@@ -472,19 +472,7 @@ impl Config {
     ///
     /// One PATH without a name is served at `/`; more, or a name, make a top level.
     pub fn roots(&self) -> Result<Roots> {
-        let paths = std::iter::once(&self.root).chain(&self.more_roots);
-        let specs = match &self.root_names {
-            RootNames::InPath => paths
-                .map(|path| read_arg(path))
-                .collect::<Result<Vec<_>, _>>()?,
-            RootNames::Given(names) => paths
-                .enumerate()
-                .map(|(i, path)| Spec {
-                    name: names.get(i).cloned().flatten(),
-                    path: path.clone(),
-                })
-                .collect(),
-        };
+        let specs = self.root_specs()?;
         // A bad --hide pattern is reported by `validate`, after the PATH itself.
         let names = self.names().unwrap_or_default();
         let reserved = Reserved {
@@ -492,6 +480,21 @@ impl Config {
             robots: self.robots.is_some(),
         };
         Ok(Roots::build(&specs, &names, reserved)?)
+    }
+
+    /// Each PATH with the name given to it, as [`Config::roots`] reads them.
+    pub(crate) fn root_specs(&self) -> Result<Vec<Spec>, RootError> {
+        let paths = std::iter::once(&self.root).chain(&self.more_roots);
+        match &self.root_names {
+            RootNames::InPath => paths.map(|path| read_arg(path)).collect(),
+            RootNames::Given(names) => Ok(paths
+                .enumerate()
+                .map(|(i, path)| Spec {
+                    name: names.get(i).cloned().flatten(),
+                    path: path.clone(),
+                })
+                .collect()),
+        }
     }
 
     /// Refuses `--random-route` with `--silent`: the banner is the only place the route is shown.

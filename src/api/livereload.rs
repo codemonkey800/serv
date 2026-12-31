@@ -44,7 +44,7 @@ fn disabled() -> Response {
 pub async fn events(State(s): State<AppState>, req: Request) -> Response {
     let caller = Caller::of(req.extensions());
     // One file served: there are no folders to scope to.
-    let filter = if s.config.root.is_file() {
+    let filter = if s.roots.file().is_some() {
         ReadFilter::all()
     } else {
         s.access.read_filter(&caller)

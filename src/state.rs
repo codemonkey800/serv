@@ -146,6 +146,7 @@ impl AppState {
             }
         }
         let names = Arc::new(names);
+        let roots = Arc::new(roots);
         let headers = Arc::new(config.headers()?);
         let log = AccessLog::new(&config)?.map(Arc::new);
         Ok(AppState {
@@ -153,7 +154,7 @@ impl AppState {
             auth_header,
             access,
             root: Arc::new(root),
-            roots: Arc::new(roots),
+            roots: roots.clone(),
             names: names.clone(),
             headers,
             log,
@@ -166,7 +167,7 @@ impl AppState {
             zip: Arc::new(ZipCache::new(&config)),
             archive_streams: Arc::new(Semaphore::new(MAX_STREAMS)),
             hashes: Arc::new(Hashes::new()),
-            reload: Arc::new(Reload::new(&config, names.clone())),
+            reload: Arc::new(Reload::new(&config, &roots, names.clone())),
             partials: Arc::new(Partials::new(config.conn_limits.max_partial_slots)),
             target_locks: Arc::default(),
             locks: Arc::new(Locks::new()),
