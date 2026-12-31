@@ -1,12 +1,13 @@
 //! Image, video and audio cover art thumbnails with an on-disk cache.
 //!
 //! Thumbnails live at `<cache_dir>/thumbs/<key>.<jpg|png>`, where the key is the xxh3 of the
-//! source's canonical path, length, mtime and the requested size. Writes go through a temp
+//! source's canonical path, length, mtime and the requested size. The source is opened once, as
+//! a [`ThumbSource`]: the key, the decode and ffmpeg all use that file. Writes go through a temp
 //! file and a rename, concurrent requests for one key share a lock, and decodes and ffmpeg
 //! runs are bounded by semaphores.
 
-use std::fs;
-use std::io::{self, BufReader, Cursor};
+use std::fs::{self, File};
+use std::io::{self, BufReader, Cursor, Seek, SeekFrom};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -22,7 +23,7 @@ use tokio::sync::{Mutex, Semaphore, SemaphorePermit};
 
 use crate::config::Config;
 use crate::kind::{Kind, classify};
-use crate::media::{FFMPEG_AUDIO_INPUT_GUARD, FFMPEG_INPUT_GUARD};
+use crate::media::{FFMPEG_AUDIO_INPUT_GUARD, FFMPEG_INPUT_GUARD, ToolInput};
 use crate::safe_path::Resolved;
 
 /// The thumbnail edge lengths a client may ask for.
@@ -68,6 +69,33 @@ enum Source {
     Image,
     Video,
     Audio,
+}
+
+/// A file a thumbnail is made from: the checked file, opened.
+#[derive(Debug)]
+pub struct ThumbSource {
+    kind: Source,
+    /// The canonical path it was opened at.
+    path: PathBuf,
+    /// The requested path, for log lines.
+    rel: String,
+    file: File,
+    len: u64,
+    mtime_nanos: u128,
+}
+
+impl ThumbSource {
+    /// The cache key at `size`, also the ETag: xxh3 over the canonical path, length, mtime and
+    /// size, as 16 hex digits.
+    pub fn key(&self, size: u32) -> String {
+        let mut buf = Vec::with_capacity(self.path.as_os_str().len() + 32);
+        buf.extend_from_slice(self.path.as_os_str().as_encoded_bytes());
+        buf.push(0);
+        buf.extend_from_slice(&self.len.to_le_bytes());
+        buf.extend_from_slice(&self.mtime_nanos.to_le_bytes());
+        buf.extend_from_slice(&size.to_le_bytes());
+        format!("{:016x}", xxhash_rust::xxh3::xxh3_64(&buf))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,20 +190,41 @@ impl Thumbs {
         self.generated.load(Ordering::Relaxed)
     }
 
-    /// The cache key for `src` at `size`, or `None` when `src` can't have a thumbnail
-    /// (a folder, a kind serv doesn't thumbnail, or video or audio without ffmpeg).
-    pub fn key_for(&self, src: &Resolved, size: u32, ffmpeg: Option<&Path>) -> Option<String> {
-        source_kind(src, ffmpeg.is_some())?;
-        Some(cache_key(src, size))
+    /// Opens `src` for a thumbnail. `None` when it can't have one (a folder, a kind serv
+    /// doesn't thumbnail, video or audio without ffmpeg) or it can't be opened as the file
+    /// that was checked.
+    pub async fn source(&self, src: &Resolved, ffmpeg: Option<&Path>) -> Option<ThumbSource> {
+        let kind = source_kind(src, ffmpeg.is_some())?;
+        let opened = match crate::opened::file_async(src.fs_path.clone()).await {
+            Ok(opened) => opened,
+            Err(e) => {
+                tracing::debug!("no thumbnail for {}: {e}", src.rel);
+                return None;
+            }
+        };
+        let mtime_nanos = opened
+            .meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        Some(ThumbSource {
+            kind,
+            path: src.fs_path.clone(),
+            rel: src.rel.clone(),
+            file: opened.file,
+            len: opened.meta.len(),
+            mtime_nanos,
+        })
     }
 
     /// Returns the cached thumbnail for `src`, generating it first on a miss.
-    /// `None` means there is no thumbnail: unsupported kind, corrupt or oversized input, an
+    /// `None` means there is no thumbnail: unsupported size, corrupt or oversized input, an
     /// audio file without cover art, or a failed ffmpeg run. Failures are logged as warnings;
     /// missing cover art is normal and only logged at debug level.
     pub async fn get(
         &self,
-        src: &Resolved,
+        src: ThumbSource,
         size: u32,
         ffmpeg: Option<&Path>,
         ffprobe: Option<&Path>,
@@ -183,8 +232,7 @@ impl Thumbs {
         if !self.enabled || !SIZES.contains(&size) {
             return None;
         }
-        let source = source_kind(src, ffmpeg.is_some())?;
-        let key = cache_key(src, size);
+        let key = src.key(size);
         if let Some(hit) = self.lookup(&key).await {
             return Some(hit);
         }
@@ -210,9 +258,7 @@ impl Thumbs {
         if self.recently_failed(&key) {
             return None;
         }
-        let result = self
-            .generate(src, size, source, &key, ffmpeg, ffprobe)
-            .await;
+        let result = self.generate(src, size, &key, ffmpeg, ffprobe).await;
         if result.is_none() {
             self.failed.lock().unwrap().put(key.clone(), Instant::now());
         }
@@ -247,23 +293,27 @@ impl Thumbs {
 
     async fn generate(
         &self,
-        src: &Resolved,
+        src: ThumbSource,
         size: u32,
-        source: Source,
         key: &str,
         ffmpeg: Option<&Path>,
         ffprobe: Option<&Path>,
     ) -> Option<Thumb> {
-        let shown = src.rel.clone();
+        let ThumbSource {
+            kind,
+            path,
+            rel: shown,
+            file,
+            len,
+            ..
+        } = src;
         self.generated.fetch_add(1, Ordering::Relaxed);
-        let (bytes, ext) = match source {
+        let (bytes, ext) = match kind {
             Source::Image => {
                 let permit = Arc::clone(&self.decode).acquire_owned().await.ok()?;
-                let path = src.fs_path.clone();
-                let len = src.meta.len();
                 match tokio::task::spawn_blocking(move || {
                     let _permit = permit;
-                    image_thumb(&path, len, size)
+                    image_thumb(file, &path, len, size)
                 })
                 .await
                 {
@@ -281,7 +331,8 @@ impl Thumbs {
             Source::Video => {
                 let ffmpeg = ffmpeg?;
                 let _permit = self.ffmpeg_permit().await?;
-                match video_thumb(ffmpeg, ffprobe, &src.fs_path, size).await {
+                let input = ToolInput::new(file, path);
+                match video_thumb(ffmpeg, ffprobe, &input, size).await {
                     Ok(bytes) => (bytes, Ext::Jpg),
                     Err(e) => {
                         tracing::warn!("no video thumbnail for {shown}: {e}");
@@ -292,7 +343,8 @@ impl Thumbs {
             Source::Audio => {
                 let ffmpeg = ffmpeg?;
                 let _permit = self.ffmpeg_permit().await?;
-                match cover_thumb(ffmpeg, &src.fs_path, size, FFMPEG_TIMEOUT).await {
+                let input = ToolInput::new(file, path);
+                match cover_thumb(ffmpeg, &input, size, FFMPEG_TIMEOUT).await {
                     Ok(Some(bytes)) => (bytes, Ext::Jpg),
                     Ok(None) => return None,
                     Err(e) => {
@@ -453,23 +505,6 @@ fn source_kind(src: &Resolved, have_ffmpeg: bool) -> Option<Source> {
     }
 }
 
-/// xxh3 over the canonical path, length, mtime and size, as 16 hex digits.
-fn cache_key(src: &Resolved, size: u32) -> String {
-    let mtime = src
-        .meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos());
-    let mut buf = Vec::with_capacity(src.fs_path.as_os_str().len() + 32);
-    buf.extend_from_slice(src.fs_path.as_os_str().as_encoded_bytes());
-    buf.push(0);
-    buf.extend_from_slice(&src.meta.len().to_le_bytes());
-    buf.extend_from_slice(&mtime.to_le_bytes());
-    buf.extend_from_slice(&size.to_le_bytes());
-    format!("{:016x}", xxhash_rust::xxh3::xxh3_64(&buf))
-}
-
 #[derive(Debug, thiserror::Error)]
 enum ThumbError {
     #[error("source is {0} bytes, over the 200 MB limit")]
@@ -492,14 +527,14 @@ fn image_limits() -> Limits {
     limits
 }
 
-/// Decodes, orients, shrinks and encodes one image. Blocking.
-fn image_thumb(path: &Path, len: u64, size: u32) -> Result<(Vec<u8>, Ext), ThumbError> {
+/// Decodes, orients, shrinks and encodes one opened image. `name` picks the format, by its
+/// extension. Blocking.
+fn image_thumb(file: File, name: &Path, len: u64, size: u32) -> Result<(Vec<u8>, Ext), ThumbError> {
     if len > MAX_SOURCE_BYTES {
         return Err(ThumbError::TooLarge(len));
     }
-    let file = std::fs::File::open(path)?;
-    let mut reader = ImageReader::new(BufReader::new(file));
-    if let Ok(format) = ImageFormat::from_path(path) {
+    let mut reader = ImageReader::new(BufReader::new(&file));
+    if let Ok(format) = ImageFormat::from_path(name) {
         reader.set_format(format);
     }
     let mut reader = reader.with_guessed_format()?;
@@ -516,7 +551,7 @@ fn image_thumb(path: &Path, len: u64, size: u32) -> Result<(Vec<u8>, Ext), Thumb
     limits.reserve(decoder.total_bytes())?;
     decoder.set_limits(limits)?;
     let mut img = DynamicImage::from_decoder(decoder)?;
-    if let Some(orientation) = exif_orientation(path) {
+    if let Some(orientation) = exif_orientation(&file) {
         img.apply_orientation(orientation);
     }
     if img.width() > size || img.height() > size {
@@ -525,9 +560,10 @@ fn image_thumb(path: &Path, len: u64, size: u32) -> Result<(Vec<u8>, Ext), Thumb
     encode(&img)
 }
 
-/// The EXIF orientation of `path`, read with kamadak-exif. `None` when absent or unreadable.
-fn exif_orientation(path: &Path) -> Option<image::metadata::Orientation> {
-    let file = std::fs::File::open(path).ok()?;
+/// The EXIF orientation of `file`, read from its start with kamadak-exif. `None` when absent
+/// or unreadable.
+fn exif_orientation(mut file: &File) -> Option<image::metadata::Orientation> {
+    file.seek(SeekFrom::Start(0)).ok()?;
     let exif = exif::Reader::new()
         .read_from_container(&mut BufReader::new(file))
         .ok()?;
@@ -569,11 +605,11 @@ fn has_translucency(img: &DynamicImage) -> bool {
 async fn video_thumb(
     ffmpeg: &Path,
     ffprobe: Option<&Path>,
-    path: &Path,
+    input: &ToolInput,
     size: u32,
 ) -> Result<Vec<u8>, ThumbError> {
     let seek = match ffprobe {
-        Some(probe) => probe_duration(probe, path)
+        Some(probe) => probe_duration(probe, input)
             .await
             .map_or(1.0, |secs| secs * 0.1),
         None => 1.0,
@@ -583,11 +619,11 @@ async fn video_thumb(
         .arg(format!("{seek:.3}"))
         .args(FFMPEG_INPUT_GUARD)
         .arg("-i")
-        .arg(path)
+        .arg(input.arg())
         .args(["-frames:v", "1", "-vf"])
         .arg(format!("scale={size}:-2"))
         .args(["-f", "image2", "-c:v", "mjpeg", "pipe:1"]);
-    let out = run_with_timeout(cmd, FFMPEG_TIMEOUT).await?;
+    let out = run_with_timeout(cmd, input.stdin()?, FFMPEG_TIMEOUT).await?;
     if !out.status.success() {
         return Err(ThumbError::Ffmpeg(format!(
             "ffmpeg exited with {}: {}",
@@ -607,21 +643,22 @@ async fn video_thumb(
 /// code and message differ by version, so neither is inspected. The two runs share `limit`.
 async fn cover_thumb(
     ffmpeg: &Path,
-    path: &Path,
+    input: &ToolInput,
     size: u32,
     limit: Duration,
 ) -> Result<Option<Vec<u8>>, ThumbError> {
     let started = Instant::now();
-    let front = cover_command(ffmpeg, path, size, "v:m:comment:Cover (front)");
-    let mut out = run_with_timeout(front, limit).await?;
+    let front = cover_command(ffmpeg, input, size, "v:m:comment:Cover (front)");
+    let mut out = run_with_timeout(front, input.stdin()?, limit).await?;
     if !out.status.success() {
         // No picture is tagged as the front cover, or that one can't be decoded.
-        let first = cover_command(ffmpeg, path, size, "v:0");
-        out = run_with_timeout(first, limit.saturating_sub(started.elapsed())).await?;
+        let first = cover_command(ffmpeg, input, size, "v:0");
+        let left = limit.saturating_sub(started.elapsed());
+        out = run_with_timeout(first, input.stdin()?, left).await?;
     }
     if !out.status.success() {
         tracing::debug!(
-            path = %path.display(),
+            path = %input.path().display(),
             "no cover art: ffmpeg exited with {}: {}",
             out.status,
             stderr_preview(&out.stderr)
@@ -637,14 +674,19 @@ async fn cover_thumb(
 /// The ffmpeg run that scales one picture of an audio file, picked by the stream specifier
 /// `stream`. A filtergraph input takes only the first stream that matches; `-map` would take
 /// every picture with the same tag and fail on the second.
-fn cover_command(ffmpeg: &Path, path: &Path, size: u32, stream: &str) -> tokio::process::Command {
+fn cover_command(
+    ffmpeg: &Path,
+    input: &ToolInput,
+    size: u32,
+    stream: &str,
+) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(ffmpeg);
     cmd.args(["-nostdin", "-v", "error"])
         .args(FFMPEG_AUDIO_INPUT_GUARD)
         .arg("-max_pixels")
         .arg(MAX_PIXELS.to_string())
         .arg("-i")
-        .arg(path)
+        .arg(input.arg())
         .arg("-filter_complex")
         // Fit inside the square, keeping the aspect ratio and never upscaling.
         .arg(format!(
@@ -664,7 +706,7 @@ fn stderr_preview(stderr: &[u8]) -> String {
 }
 
 /// The container duration in seconds, from ffprobe.
-async fn probe_duration(ffprobe: &Path, path: &Path) -> Option<f64> {
+async fn probe_duration(ffprobe: &Path, input: &ToolInput) -> Option<f64> {
     let mut cmd = tokio::process::Command::new(ffprobe);
     cmd.args([
         "-v",
@@ -675,18 +717,21 @@ async fn probe_duration(ffprobe: &Path, path: &Path) -> Option<f64> {
         "default=noprint_wrappers=1:nokey=1",
     ])
     .args(FFMPEG_INPUT_GUARD)
-    .arg(path);
-    let out = run_with_timeout(cmd, FFPROBE_TIMEOUT).await.ok()?;
+    .arg(input.arg());
+    let out = run_with_timeout(cmd, input.stdin().ok()?, FFPROBE_TIMEOUT)
+        .await
+        .ok()?;
     let secs: f64 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
     (out.status.success() && secs.is_finite() && secs > 0.0).then_some(secs)
 }
 
-/// Runs `cmd` with bounded output and kills it on timeout or excess stdout.
+/// Runs `cmd` on `stdin` with bounded output and kills it on timeout or excess stdout.
 async fn run_with_timeout(
     mut cmd: tokio::process::Command,
+    stdin: Stdio,
     limit: Duration,
 ) -> Result<std::process::Output, ThumbError> {
-    cmd.stdin(Stdio::null())
+    cmd.stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -834,6 +879,41 @@ mod tests {
         (root, Thumbs::new(&config), src)
     }
 
+    /// Opens `src` and asks for its thumbnail, as the route does.
+    async fn thumb(
+        thumbs: &Thumbs,
+        src: &Resolved,
+        size: u32,
+        ffmpeg: Option<&Path>,
+    ) -> Option<Thumb> {
+        let source = thumbs.source(src, ffmpeg).await?;
+        thumbs.get(source, size, ffmpeg, None).await
+    }
+
+    fn input(src: &Resolved) -> ToolInput {
+        ToolInput::new(File::open(&src.fs_path).unwrap(), src.fs_path.clone())
+    }
+
+    /// The cache key of `path` with the metadata `meta`, written out apart from the code under
+    /// test: thumbnails cached on disk by earlier versions must stay valid.
+    fn expected_key(path: &Path, meta: &fs::Metadata, size: u32) -> String {
+        let mtime = meta.modified().unwrap().duration_since(UNIX_EPOCH).unwrap();
+        let mut buf = path.as_os_str().as_encoded_bytes().to_vec();
+        buf.push(0);
+        buf.extend_from_slice(&meta.len().to_le_bytes());
+        buf.extend_from_slice(&mtime.as_nanos().to_le_bytes());
+        buf.extend_from_slice(&size.to_le_bytes());
+        format!("{:016x}", xxhash_rust::xxh3::xxh3_64(&buf))
+    }
+
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        image::RgbImage::new(width, height)
+            .write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
     #[tokio::test]
     async fn cancelled_request_removes_key_lock() {
         let (_root, thumbs, src) = corrupt_image();
@@ -843,7 +923,8 @@ mod tests {
             .acquire_many(u32::try_from(permits).unwrap())
             .await
             .unwrap();
-        let mut request = Box::pin(thumbs.get(&src, 128, None, None));
+        let source = thumbs.source(&src, None).await.unwrap();
+        let mut request = Box::pin(thumbs.get(source, 128, None, None));
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 assert!(futures_util::poll!(&mut request).is_pending());
@@ -864,7 +945,7 @@ mod tests {
     async fn failed_thumbnail_key_is_cached() {
         let (_root, thumbs, src) = corrupt_image();
         for _ in 0..2 {
-            assert!(thumbs.get(&src, 128, None, None).await.is_none());
+            assert!(thumb(&thumbs, &src, 128, None).await.is_none());
         }
         assert_eq!(thumbs.generated(), 1);
     }
@@ -874,8 +955,7 @@ mod tests {
         let (_root, thumbs, src) = source_file("song.mp3", b"ID3");
         assert_eq!(source_kind(&src, true), Some(Source::Audio));
         assert_eq!(source_kind(&src, false), None);
-        assert_eq!(thumbs.key_for(&src, 128, None), None);
-        assert!(thumbs.get(&src, 128, None, None).await.is_none());
+        assert!(thumbs.source(&src, None).await.is_none());
         assert_eq!(thumbs.generated(), 0);
     }
 
@@ -902,7 +982,7 @@ mod tests {
         let (root, thumbs, src) = source_file("song.mp3", b"ID3");
         let ffmpeg = fake_ffmpeg(root.path(), "echo run >> \"$0.runs\"\nexit 1");
         for _ in 0..2 {
-            assert!(thumbs.get(&src, 128, Some(&ffmpeg), None).await.is_none());
+            assert!(thumb(&thumbs, &src, 128, Some(&ffmpeg)).await.is_none());
         }
         assert_eq!(thumbs.generated(), 1);
         // The front cover and then the first picture, and neither again.
@@ -919,9 +999,9 @@ mod tests {
             r#"printf '%s\n' "$@" >> "$0.args"
 printf '\377\330\377\331'"#,
         );
-        let first = thumbs.get(&src, 256, Some(&ffmpeg), None).await.unwrap();
+        let first = thumb(&thumbs, &src, 256, Some(&ffmpeg)).await.unwrap();
         assert_eq!(first.mime, "image/jpeg");
-        let second = thumbs.get(&src, 256, Some(&ffmpeg), None).await.unwrap();
+        let second = thumb(&thumbs, &src, 256, Some(&ffmpeg)).await.unwrap();
         assert_eq!(second.key, first.key);
         assert_eq!(second.mime, "image/jpeg");
         assert_eq!(thumbs.generated(), 1);
@@ -935,7 +1015,7 @@ printf '\377\330\377\331'"#,
         };
         let formats = at("-format_whitelist", "mp3,mov,flac,ogg,wav,aac,matroska");
         let pixels = at("-max_pixels", "100000000");
-        let input = at("-i", src.fs_path.to_str().unwrap());
+        let input = at("-i", "/dev/stdin");
         let graph = at(
             "-filter_complex",
             "[0:v:m:comment:Cover (front)]scale=w='min(256,iw)':h='min(256,ih)':force_original_aspect_ratio=decrease[cover]",
@@ -960,7 +1040,7 @@ printf '\377\330\377\331'"#,
 case "$*" in *"Cover (front)"*) exit 1 ;; esac
 printf '\377\330\377\331'"#,
         );
-        assert!(thumbs.get(&src, 128, Some(&ffmpeg), None).await.is_some());
+        assert!(thumb(&thumbs, &src, 128, Some(&ffmpeg)).await.is_some());
         assert_eq!(thumbs.generated(), 1);
 
         let recorded = std::fs::read_to_string(root.path().join("ffmpeg.args")).unwrap();
@@ -976,6 +1056,85 @@ printf '\377\330\377\331'"#,
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn ffmpeg_reads_the_opened_file_from_its_start_on_every_run() {
+        let bytes = b"ID3\x04\0\xff\xfb and the rest of the song";
+        let (root, thumbs, src) = source_file("song.mp3", bytes);
+        // The front cover run reads the whole input, then fails.
+        let ffmpeg = fake_ffmpeg(
+            root.path(),
+            r#"cat >> "$0.stdin"
+case "$*" in *"Cover (front)"*) exit 1 ;; esac
+printf '\377\330\377\331'"#,
+        );
+        assert!(thumb(&thumbs, &src, 128, Some(&ffmpeg)).await.is_some());
+        let read = std::fs::read(root.path().join("ffmpeg.stdin")).unwrap();
+        assert_eq!(read, bytes.repeat(2));
+    }
+
+    #[tokio::test]
+    async fn key_of_an_unchanged_file_keeps_its_formula() {
+        let (_root, thumbs, src) = corrupt_image();
+        let source = thumbs.source(&src, None).await.unwrap();
+        let meta = std::fs::metadata(&src.fs_path).unwrap();
+        for size in SIZES {
+            assert_eq!(source.key(size), expected_key(&src.fs_path, &meta, size));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_replaced_after_the_check_is_cached_under_its_own_key() {
+        let (root, thumbs, src) = source_file("pic.png", &png(300, 200));
+        let replacement = root.path().join("replacement.png");
+        std::fs::write(&replacement, png(40, 30)).unwrap();
+        File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+            .unwrap();
+        std::fs::rename(&replacement, &src.fs_path).unwrap();
+
+        let made = thumb(&thumbs, &src, 128, None).await.unwrap();
+        let now = std::fs::metadata(&src.fs_path).unwrap();
+        assert_eq!(made.key, expected_key(&src.fs_path, &now, 128));
+        assert_ne!(made.key, expected_key(&src.fs_path, &src.meta, 128));
+        assert_eq!(image::image_dimensions(&made.path).unwrap(), (40, 30));
+        assert_eq!(std::fs::read_dir(thumbs.dir()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_folder_swapped_after_the_check_gives_no_thumbnail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        for folder in ["served/a", "outside"] {
+            std::fs::create_dir_all(base.join(folder)).unwrap();
+            std::fs::write(base.join(folder).join("pic.png"), png(8, 8)).unwrap();
+        }
+        let mut config = Config::for_root(base.join("served"));
+        config.cache_dir = base.join("cache");
+        let thumbs = Thumbs::new(&config);
+        let root = Root::new(base.join("served")).unwrap();
+        let src = resolve(&root, "/a/pic.png", &ResolveOpts::default()).unwrap();
+        let (folder, outside) = (base.join("served/a"), base.join("outside"));
+        crate::opened::hook::before_open(&src.fs_path, move || {
+            std::fs::rename(&folder, folder.with_extension("aside")).unwrap();
+            std::os::unix::fs::symlink(outside, &folder).unwrap();
+        });
+
+        assert!(thumbs.source(&src, None).await.is_none());
+        // The swap did happen: by name, the checked path now leads outside.
+        assert!(
+            std::fs::symlink_metadata(base.join("served/a"))
+                .unwrap()
+                .is_symlink()
+        );
+        assert_eq!(thumbs.generated(), 0);
+        assert!(!thumbs.dir().exists(), "nothing was cached on disk");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn audio_cover_runs_share_one_time_limit() {
         let (root, _thumbs, src) = source_file("song.mp3", b"ID3");
         // Each run fits the limit on its own, both together don't.
@@ -986,7 +1145,7 @@ sleep 2
 case "$*" in *"Cover (front)"*) exit 1 ;; esac
 printf '\377\330\377\331'"#,
         );
-        let out = cover_thumb(&ffmpeg, &src.fs_path, 128, Duration::from_secs(3)).await;
+        let out = cover_thumb(&ffmpeg, &input(&src), 128, Duration::from_secs(3)).await;
         assert!(matches!(out, Err(ThumbError::Ffmpeg(_))), "{out:?}");
         assert_eq!(runs(root.path()), 2);
     }
@@ -996,7 +1155,7 @@ printf '\377\330\377\331'"#,
     async fn audio_cover_timeout_does_not_start_the_second_run() {
         let (root, _thumbs, src) = source_file("song.mp3", b"ID3");
         let ffmpeg = fake_ffmpeg(root.path(), "echo run >> \"$0.runs\"\nexec sleep 30");
-        let out = cover_thumb(&ffmpeg, &src.fs_path, 128, Duration::from_secs(2)).await;
+        let out = cover_thumb(&ffmpeg, &input(&src), 128, Duration::from_secs(2)).await;
         assert!(matches!(out, Err(ThumbError::Ffmpeg(_))), "{out:?}");
         assert_eq!(runs(root.path()), 1);
     }
@@ -1024,10 +1183,11 @@ printf '\377\330\377\331'"#,
         ready.await.unwrap();
 
         let available = thumbs.decode.available_permits();
-        let key = cache_key(&src, 128);
+        let source = thumbs.source(&src, None).await.unwrap();
+        let key = source.key(128);
         let remaining = {
             let _entered = runtime.enter();
-            let mut request = Box::pin(thumbs.generate(&src, 128, Source::Image, &key, None, None));
+            let mut request = Box::pin(thumbs.generate(source, 128, &key, None, None));
             assert!(futures_util::poll!(&mut request).is_pending());
             assert_eq!(thumbs.decode.available_permits(), available - 1);
             drop(request);
@@ -1044,7 +1204,8 @@ printf '\377\330\377\331'"#,
     async fn thumbnail_command_rejects_stdout_over_budget() {
         let mut cmd = tokio::process::Command::new("head");
         cmd.args(["-c", "16777217", "/dev/zero"]);
-        assert!(run_with_timeout(cmd, Duration::from_secs(5)).await.is_err());
+        let run = run_with_timeout(cmd, Stdio::null(), Duration::from_secs(5)).await;
+        assert!(run.is_err());
     }
 
     #[cfg(unix)]
@@ -1052,7 +1213,9 @@ printf '\377\330\377\331'"#,
     async fn thumbnail_command_caps_stderr_without_losing_stdout() {
         let mut cmd = tokio::process::Command::new("sh");
         cmd.args(["-c", "head -c 65537 /dev/zero >&2 && printf frame"]);
-        let output = run_with_timeout(cmd, Duration::from_secs(5)).await.unwrap();
+        let output = run_with_timeout(cmd, Stdio::null(), Duration::from_secs(5))
+            .await
+            .unwrap();
         assert!(output.status.success());
         assert_eq!(output.stdout, b"frame");
         assert_eq!(output.stderr.len(), 64 * 1024);

@@ -531,7 +531,8 @@ async fn concurrent_identical_requests_generate_once() {
         let thumbs = thumbs.clone();
         let src = src.clone();
         tasks.push(tokio::spawn(async move {
-            thumbs.get(&src, 256, None, None).await
+            let source = thumbs.source(&src, None).await.expect("source");
+            thumbs.get(source, 256, None, None).await
         }));
     }
     let mut keys = Vec::new();

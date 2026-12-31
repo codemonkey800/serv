@@ -38,15 +38,17 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
     };
 
     let ffmpeg = s.ffmpeg.as_deref();
-    let Some(key) = s.thumbs.key_for(&resolved, size, ffmpeg) else {
+    // The key and the thumbnail both come from the file as opened here.
+    let Some(source) = s.thumbs.source(&resolved, ffmpeg).await else {
         return no_thumb();
     };
+    let key = source.key(size);
     if etag_matches(req.headers(), &key) {
         return not_modified(&key);
     }
     let Some(thumb) = s
         .thumbs
-        .get(&resolved, size, ffmpeg, s.ffprobe.as_deref())
+        .get(source, size, ffmpeg, s.ffprobe.as_deref())
         .await
     else {
         return no_thumb();

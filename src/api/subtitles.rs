@@ -1,6 +1,8 @@
 //! `GET /__serv/api/subtitles` and `GET /__serv/vtt`.
 
 use std::borrow::Cow;
+use std::io::{self, Read};
+use std::path::Path;
 
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -170,11 +172,7 @@ pub async fn vtt(State(s): State<AppState>, req: Request) -> Response {
         );
     }
     if resolved.meta.len() > MAX_SUBTITLE_BYTES {
-        return super::error(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "too_large",
-            "subtitle file is too large",
-        );
+        return too_large();
     }
     let srt_permit = if format == SubFormat::Srt {
         match s.media.srt.clone().acquire_owned().await {
@@ -184,8 +182,14 @@ pub async fn vtt(State(s): State<AppState>, req: Request) -> Response {
     } else {
         None
     };
-    let bytes = match tokio::fs::read(&resolved.fs_path).await {
-        Ok(b) => b,
+    let checked = resolved.fs_path.clone();
+    let read = tokio::task::spawn_blocking(move || read_subtitle(&checked))
+        .await
+        .map_err(io::Error::other)
+        .flatten();
+    let bytes = match read {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return too_large(),
         Err(e) => {
             tracing::warn!("could not read {}: {e}", resolved.fs_path.display());
             return super::path_error(PathError::NotFound);
@@ -219,6 +223,30 @@ pub async fn vtt(State(s): State<AppState>, req: Request) -> Response {
     res
 }
 
+fn too_large() -> Response {
+    super::error(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "too_large",
+        "subtitle file is too large",
+    )
+}
+
+/// The subtitle file's bytes, or `None` when it is over `MAX_SUBTITLE_BYTES`. `path` is the
+/// checked canonical path. Blocking.
+fn read_subtitle(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let opened = crate::opened::file(path)?;
+    if opened.meta.len() > MAX_SUBTITLE_BYTES {
+        return Ok(None);
+    }
+    // Bound the actual read even if the opened file grows after the size check.
+    let mut bytes = Vec::new();
+    opened
+        .file
+        .take(MAX_SUBTITLE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 <= MAX_SUBTITLE_BYTES).then_some(bytes))
+}
+
 /// Resolves the required `path` query param, or returns the error response.
 async fn resolve_param(
     s: &AppState,
@@ -244,4 +272,56 @@ pub(crate) fn raw_param<'a>(query: &'a str, name: &str) -> Option<&'a str> {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
         (k == name).then_some(v)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, File};
+
+    use super::*;
+
+    /// A temp folder and its canonical path, which is what the read takes.
+    fn tree() -> (tempfile::TempDir, std::path::PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        (tmp, base)
+    }
+
+    #[test]
+    fn read_subtitle_stops_at_the_size_limit() {
+        let (_tmp, base) = tree();
+        let path = base.join("a.srt");
+        fs::write(&path, b"hello").unwrap();
+        assert_eq!(
+            read_subtitle(&path).unwrap().as_deref(),
+            Some(&b"hello"[..])
+        );
+
+        let file = File::options().write(true).open(&path).unwrap();
+        file.set_len(MAX_SUBTITLE_BYTES).unwrap();
+        let bytes = read_subtitle(&path).unwrap().unwrap();
+        assert_eq!(bytes.len() as u64, MAX_SUBTITLE_BYTES);
+        file.set_len(MAX_SUBTITLE_BYTES + 1).unwrap();
+        assert_eq!(read_subtitle(&path).unwrap(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_subtitle_refuses_a_folder_swapped_after_the_check() {
+        let (_tmp, base) = tree();
+        for folder in ["a", "outside"] {
+            fs::create_dir(base.join(folder)).unwrap();
+            fs::write(base.join(folder).join("s.srt"), folder).unwrap();
+        }
+        let path = base.join("a/s.srt");
+        let (folder, outside) = (base.join("a"), base.join("outside"));
+        crate::opened::hook::before_open(&path, move || {
+            fs::rename(&folder, folder.with_extension("aside")).unwrap();
+            std::os::unix::fs::symlink(outside, &folder).unwrap();
+        });
+        let error = read_subtitle(&path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        // The swap did happen: by name, the path now leads elsewhere.
+        assert_eq!(fs::read_to_string(&path).unwrap(), "outside");
+    }
 }

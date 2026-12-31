@@ -1,15 +1,21 @@
 //! Media helpers: EXIF and probe metadata, subtitle sidecars, SRT to VTT.
 //!
+//! A served file is read through the handle that was opened for it, never reopened by name:
+//! image metadata takes that handle, and ffmpeg and ffprobe take it as a [`ToolInput`].
+//!
 //! Everything here except [`probe_video`] is synchronous; async callers wrap it in
 //! `spawn_blocking`.
 
-use std::io::{Cursor, Read};
-use std::path::Path;
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
 use exif::{In, Tag, Value};
+use image::{ImageFormat, ImageReader};
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use serde::Serialize;
 use serde_json::{Map, Value as Json};
@@ -60,6 +66,50 @@ pub const FFMPEG_AUDIO_INPUT_GUARD: [&str; 4] = [
     "mp3,mov,flac,ogg,wav,aac,matroska",
 ];
 
+/// A served file handed to ffmpeg or ffprobe: the file that was opened, not its name.
+///
+/// On Unix the tool reads it as its stdin. Elsewhere the tool gets the path, while this value
+/// keeps the checked handle open.
+#[derive(Debug)]
+pub struct ToolInput {
+    file: File,
+    path: PathBuf,
+}
+
+impl ToolInput {
+    /// `file` is the opened file, `path` the canonical path it was opened at.
+    pub fn new(file: File, path: PathBuf) -> ToolInput {
+        ToolInput { file, path }
+    }
+
+    /// The argument that names the input. Unix: `/dev/stdin`. Elsewhere: the path.
+    pub fn arg(&self) -> &OsStr {
+        if cfg!(unix) {
+            OsStr::new("/dev/stdin")
+        } else {
+            self.path.as_os_str()
+        }
+    }
+
+    /// The tool's stdin. Unix: the file, rewound to its start. Elsewhere: nothing.
+    ///
+    /// The tool may share the file's read position, so only one tool at a time may run on a
+    /// `ToolInput`.
+    pub fn stdin(&self) -> io::Result<Stdio> {
+        if cfg!(unix) {
+            (&self.file).seek(SeekFrom::Start(0))?;
+            Ok(Stdio::from(self.file.try_clone()?))
+        } else {
+            Ok(Stdio::null())
+        }
+    }
+
+    /// The path, for log lines only.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
 /// Characters escaped in one path segment of a URL path or a query value.
 const SEGMENT: &AsciiSet = &CONTROLS
     .add(b' ')
@@ -97,24 +147,19 @@ pub fn encode_path(rel: &str) -> String {
 /// Maximum source size for EXIF extraction. Dimensions are still reported when available.
 const MAX_EXIF_BYTES: u64 = 16 * 1024 * 1024;
 
-/// `{width?, height?, exif: {label: value}|null, orientation?}` for an image file.
-pub fn image_meta(path: &Path) -> Map<String, Json> {
+/// `{width?, height?, exif: {label: value}|null, orientation?}` for an opened image file.
+/// `name` only picks the image format, by its extension.
+pub fn image_meta(file: &File, name: &Path) -> Map<String, Json> {
     let mut out = Map::new();
-    if let Ok((w, h)) = image::image_dimensions(path) {
+    let mut reader = ImageReader::new(BufReader::new(file));
+    if let Ok(format) = ImageFormat::from_path(name) {
+        reader.set_format(format);
+    }
+    if let Ok((w, h)) = reader.into_dimensions() {
         out.insert("width".into(), w.into());
         out.insert("height".into(), h.into());
     }
-    let exif = std::fs::File::open(path).ok().and_then(|f| {
-        if f.metadata().ok()?.len() > MAX_EXIF_BYTES {
-            return None;
-        }
-        // Bound the actual read even if the opened file grows after the size check.
-        let mut bytes = Vec::new();
-        Read::take(f, MAX_EXIF_BYTES).read_to_end(&mut bytes).ok()?;
-        exif::Reader::new()
-            .read_from_container(&mut Cursor::new(bytes))
-            .ok()
-    });
+    let exif = read_exif(file);
     match exif {
         Some(exif) => {
             let (fields, orientation) = exif_fields(&exif);
@@ -135,6 +180,23 @@ pub fn image_meta(path: &Path) -> Map<String, Json> {
         }
     }
     out
+}
+
+/// The EXIF block of `file`, read from its start. `None` when absent, unreadable or over the
+/// size limit.
+fn read_exif(mut file: &File) -> Option<exif::Exif> {
+    file.seek(SeekFrom::Start(0)).ok()?;
+    if file.metadata().ok()?.len() > MAX_EXIF_BYTES {
+        return None;
+    }
+    // Bound the actual read even if the opened file grows after the size check.
+    let mut bytes = Vec::new();
+    Read::take(file, MAX_EXIF_BYTES)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    exif::Reader::new()
+        .read_from_container(&mut Cursor::new(bytes))
+        .ok()
 }
 
 /// The display fields and the raw orientation number.
@@ -290,10 +352,10 @@ pub struct VideoMeta {
 /// Maximum stdout size accepted from a metadata probe.
 const MAX_PROBE_BYTES: usize = 1024 * 1024;
 
-/// Runs ffprobe on `path` and returns the first video stream's codec and size, plus the
+/// Runs ffprobe on `input` and returns the first video stream's codec and size, plus the
 /// container duration. `None` when ffprobe fails, times out, exceeds the output limit, or
 /// finds no video stream.
-pub async fn probe_video(ffprobe: &Path, path: &Path) -> Option<VideoMeta> {
+pub async fn probe_video(ffprobe: &Path, input: &ToolInput) -> Option<VideoMeta> {
     let mut cmd = tokio::process::Command::new(ffprobe);
     cmd.args([
         "-v",
@@ -304,8 +366,8 @@ pub async fn probe_video(ffprobe: &Path, path: &Path) -> Option<VideoMeta> {
         "-show_format",
     ])
     .args(FFMPEG_INPUT_GUARD)
-    .arg(path)
-    .stdin(Stdio::null())
+    .arg(input.arg())
+    .stdin(input.stdin().ok()?)
     .stdout(Stdio::piped())
     .stderr(Stdio::null())
     .kill_on_drop(true);
@@ -323,7 +385,7 @@ pub async fn probe_video(ffprobe: &Path, path: &Path) -> Option<VideoMeta> {
     let out = match tokio::time::timeout(FFPROBE_TIMEOUT, work).await {
         Ok(out) => out?,
         Err(_) => {
-            tracing::warn!("ffprobe timed out on {}", path.display());
+            tracing::warn!("ffprobe timed out on {}", input.path().display());
             let _ = child.start_kill();
             return None;
         }
@@ -696,12 +758,36 @@ mod tests {
         let path = dir.path().join("report.json");
         let mut report = br#"{"streams":[{"codec_type":"video","width":64}]}"#.to_vec();
         std::fs::write(&path, &report).unwrap();
-        assert_eq!(probe_video(&probe, &path).await.unwrap().width, Some(64));
+        let open = || ToolInput::new(File::open(&path).unwrap(), path.clone());
+        assert_eq!(probe_video(&probe, &open()).await.unwrap().width, Some(64));
 
         // Trailing JSON whitespace keeps the report valid at either size.
         report.resize(1024 * 1024 + 1, b' ');
         std::fs::write(&path, report).unwrap();
-        assert_eq!(probe_video(&probe, &path).await, None);
+        assert_eq!(probe_video(&probe, &open()).await, None);
+    }
+
+    #[test]
+    fn image_meta_reads_the_opened_file() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/exif.jpg");
+        let meta = image_meta(&File::open(&path).unwrap(), &path);
+        let (width, height) = image::image_dimensions(&path).unwrap();
+        assert_eq!(meta["width"], width);
+        assert_eq!(meta["height"], height);
+        let exif = &meta["exif"];
+        assert_eq!(exif["Camera"], "Canon EOS R5");
+        assert_eq!(exif["Lens"], "EF50mm f/1.8 STM");
+        assert_eq!(exif["Date taken"], "2024-05-06 07:08:09");
+        assert_eq!(exif["GPS"], "37.775000, -122.416667");
+    }
+
+    #[test]
+    fn image_meta_of_a_non_image_has_only_empty_exif() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.png");
+        std::fs::write(&path, b"not an image").unwrap();
+        let meta = image_meta(&File::open(&path).unwrap(), &path);
+        assert_eq!(Json::Object(meta), serde_json::json!({ "exif": null }));
     }
 
     #[test]

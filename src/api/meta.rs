@@ -7,7 +7,8 @@ use serde_json::{Map, Value};
 
 use super::authz::{self, Asker};
 use crate::kind::{Kind, classify};
-use crate::media;
+use crate::media::{self, ToolInput};
+use crate::opened;
 use crate::state::AppState;
 
 pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
@@ -34,7 +35,11 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
             let fs_path = resolved.fs_path.clone();
             match tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                media::image_meta(&fs_path)
+                match opened::file(&fs_path) {
+                    Ok(opened) => media::image_meta(&opened.file, &fs_path),
+                    // What an unreadable image gives.
+                    Err(_) => Map::from_iter([("exif".to_string(), Value::Null)]),
+                }
             })
             .await
             {
@@ -45,7 +50,9 @@ pub async fn handler(State(s): State<AppState>, req: Request) -> Response {
         Kind::Video => {
             if let Some(ffprobe) = s.ffprobe.as_deref()
                 && let Some(_permit) = s.thumbs.ffmpeg_permit().await
-                && let Some(video) = media::probe_video(ffprobe, &resolved.fs_path).await
+                && let Ok(opened) = opened::file_async(resolved.fs_path.clone()).await
+                && let input = ToolInput::new(opened.file, resolved.fs_path.clone())
+                && let Some(video) = media::probe_video(ffprobe, &input).await
                 && let Ok(v) = serde_json::to_value(video)
             {
                 out.insert("video".into(), v);
