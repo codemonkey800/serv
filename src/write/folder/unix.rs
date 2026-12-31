@@ -9,8 +9,9 @@ use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 use std::ptr::NonNull;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::{Kind, PATH_CHANGED, Stat};
+use super::{DirStat, Kind, PATH_CHANGED, Stat};
 use crate::safe_path::PathError;
 use crate::write::{DELETE_TREE_CONFLICT, WriteError, WriteResult};
 
@@ -128,6 +129,35 @@ fn changed(error: io::Error) -> io::Error {
     }
 }
 
+/// `st_mtime` as a time.
+#[allow(clippy::unnecessary_cast)] // The field widths differ between Unix targets.
+fn modified(stat: &libc::stat) -> Option<SystemTime> {
+    let secs = stat.st_mtime as i64;
+    #[cfg(not(target_os = "netbsd"))]
+    let nanos = stat.st_mtime_nsec as u64;
+    #[cfg(target_os = "netbsd")]
+    let nanos = stat.st_mtimensec as u64;
+    let whole = Duration::from_secs(secs.unsigned_abs());
+    let second = if secs < 0 {
+        UNIX_EPOCH.checked_sub(whole)
+    } else {
+        UNIX_EPOCH.checked_add(whole)
+    };
+    second?.checked_add(Duration::from_nanos(nanos))
+}
+
+/// `stat` as a folder's, or `NotFound` when it is a link or anything else by now.
+#[allow(clippy::unnecessary_cast)] // The field widths differ between Unix targets.
+fn dir_stat(stat: &libc::stat) -> io::Result<DirStat> {
+    if stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
+        return Err(io::Error::new(io::ErrorKind::NotFound, PATH_CHANGED));
+    }
+    Ok(DirStat {
+        modified: modified(stat),
+        mode: stat.st_mode as u32,
+    })
+}
+
 /// An open folder and the canonical path it was reached by.
 #[derive(Debug)]
 pub(crate) struct Folder {
@@ -226,9 +256,16 @@ impl Folder {
         })
     }
 
-    /// The metadata of this folder, by its descriptor.
-    pub(crate) fn metadata(&self) -> io::Result<std::fs::Metadata> {
-        File::from(self.fd.try_clone()?).metadata()
+    /// The time and mode of the folder `name` in this one, read without opening it, so no
+    /// permission on that folder is needed. A link or a non-folder there is `NotFound`.
+    pub(crate) fn stat_dir(&self, name: &OsStr) -> io::Result<DirStat> {
+        dir_stat(&self.fstatat(name)?)
+    }
+
+    /// The time and mode of this folder, by its descriptor. For `/`, which has no parent to
+    /// read them from.
+    pub(crate) fn stat_self(&self) -> io::Result<DirStat> {
+        dir_stat(&self.raw_fstat()?)
     }
 
     /// Open the regular file `name` for reading. A link there is `NotFound`; anything else
@@ -276,11 +313,15 @@ impl Folder {
 
     /// What this folder itself is, by its descriptor: it stays true after the folder is renamed.
     pub(crate) fn fstat(&self) -> io::Result<Stat> {
+        Ok(Stat::from_raw(&self.raw_fstat()?))
+    }
+
+    fn raw_fstat(&self) -> io::Result<libc::stat> {
         let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
         // SAFETY: The descriptor is open and stat points to writable storage.
         check(unsafe { libc::fstat(self.fd.as_raw_fd(), stat.as_mut_ptr()) })?;
         // SAFETY: A successful fstat initialized stat.
-        Ok(Stat::from_raw(&unsafe { stat.assume_init() }))
+        Ok(unsafe { stat.assume_init() })
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -291,6 +332,11 @@ impl Folder {
 impl Folder {
     /// What `name` is, without following a link in it.
     pub(crate) fn lstat(&self, name: &OsStr) -> io::Result<Stat> {
+        Ok(Stat::from_raw(&self.fstatat(name)?))
+    }
+
+    /// `fstatat` of `name`, not following a link there.
+    fn fstatat(&self, name: &OsStr) -> io::Result<libc::stat> {
         let name = cname(name)?;
         let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
         // SAFETY: The descriptor is open, the name is NUL-terminated and stat points to
@@ -304,7 +350,7 @@ impl Folder {
             )
         })?;
         // SAFETY: A successful fstatat initialized stat.
-        Ok(Stat::from_raw(&unsafe { stat.assume_init() }))
+        Ok(unsafe { stat.assume_init() })
     }
 
     /// Where the link `name` points.

@@ -4,9 +4,9 @@
 //! formats. The tar writers live in [`super::tarball`]. The walk reads each folder through
 //! [`crate::dir_limit`], so no folder holds more than a bounded number of names in memory.
 //!
-//! Folders are listed by name, but every entry that goes into an archive is opened at its real
-//! location through [`crate::opened`]: folders by the walk, files by the writer. An entry that
-//! is no longer what was judged there is left out.
+//! Folders are listed by name, but every entry that goes into an archive is reached at its real
+//! location through [`crate::opened`]: folders are looked up by the walk and files are opened by
+//! the writer. An entry that is no longer what was judged there is left out.
 //!
 //! For a zip, a blocking walker feeds a bounded channel; an async task writes each file into an
 //! async_zip writer over a duplex pipe, and the pipe's read half is the response body. Every
@@ -36,6 +36,7 @@ use crate::kind::{self, Kind};
 use crate::names::NameFilter;
 use crate::roots::Roots;
 use crate::safe_path::Root;
+use crate::write::DirStat;
 
 const PIPE_BYTES: usize = 64 * 1024;
 const READ_CHUNK: usize = 64 * 1024;
@@ -157,9 +158,30 @@ pub(super) struct Item {
 }
 
 impl Item {
+    /// A folder, with what [`crate::opened::dir`] says about it.
+    fn folder(rel: String, path: PathBuf, stat: DirStat) -> Item {
+        Item {
+            rel,
+            path,
+            is_dir: true,
+            mtime: stat.modified,
+            mode: stat.mode,
+        }
+    }
+
     /// The item with the time and mode of `meta`, that of the file opened for it.
     pub(super) fn stamped(&self, meta: &fs::Metadata) -> Item {
-        item(self.rel.clone(), self.path.clone(), meta)
+        #[cfg(unix)]
+        let mode = std::os::unix::fs::MetadataExt::mode(meta);
+        #[cfg(not(unix))]
+        let mode = 0;
+        Item {
+            rel: self.rel.clone(),
+            path: self.path.clone(),
+            is_dir: self.is_dir,
+            mtime: meta.modified().ok(),
+            mode,
+        }
     }
 
     /// The Unix permission bits to store: the file's `mode & 0o7777` on Unix, and 755 for a
@@ -369,8 +391,8 @@ fn walk_parts(
     for part in parts {
         let prefix = part.name.as_deref().map(sanitize_component);
         if let Some(rel) = &prefix {
-            let meta = crate::opened::dir(&part.dir)?;
-            sink(item(rel.clone(), part.dir.clone(), &meta))?;
+            let stat = crate::opened::dir(&part.dir)?;
+            sink(Item::folder(rel.clone(), part.dir.clone(), stat))?;
         }
         walk_tree(
             &part.dir,
@@ -383,20 +405,6 @@ fn walk_parts(
         )?;
     }
     Ok(())
-}
-
-fn item(rel: String, path: PathBuf, meta: &fs::Metadata) -> Item {
-    #[cfg(unix)]
-    let mode = std::os::unix::fs::MetadataExt::mode(meta);
-    #[cfg(not(unix))]
-    let mode = 0;
-    Item {
-        rel,
-        path,
-        is_dir: meta.is_dir(),
-        mtime: meta.modified().ok(),
-        mode,
-    }
 }
 
 /// One open directory of the depth-first walk.
@@ -601,13 +609,13 @@ fn walk_tree(
             continue;
         }
         let folder = match crate::opened::dir(&real) {
-            Ok(meta) => meta,
+            Ok(stat) => stat,
             Err(e) => {
                 tracing::debug!("skipping {} in a download: {e}", real.display());
                 continue;
             }
         };
-        sink(item(rel, real.clone(), &folder))?;
+        sink(Item::folder(rel, real.clone(), folder))?;
         // A link back to a folder being walked is sent as a folder but not opened.
         if is_symlink && stack.iter().any(|f| f.real == real) {
             continue;

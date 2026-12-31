@@ -10,6 +10,7 @@
 //! same shape on every OS.
 
 use std::fs;
+use std::time::SystemTime;
 
 #[cfg(unix)]
 mod unix;
@@ -38,6 +39,14 @@ pub(crate) enum Kind {
     Dir,
     Symlink,
     Other,
+}
+
+/// The time and mode of a folder, which a folder download stores for it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DirStat {
+    pub(crate) modified: Option<SystemTime>,
+    /// The Unix `st_mode`; 0 elsewhere.
+    pub(crate) mode: u32,
 }
 
 /// What `lstat` says about an entry: the kind, size and identity, without the

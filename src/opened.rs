@@ -22,6 +22,8 @@ use std::fs::{File, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::write::DirStat;
+
 /// A regular file opened at the canonical path that was checked, with the metadata of the
 /// open file (not of the name).
 pub(crate) struct Opened {
@@ -51,19 +53,19 @@ pub(crate) async fn file_async(real: PathBuf) -> io::Result<Opened> {
         .map_err(io::Error::other)?
 }
 
-/// The metadata of the folder at the canonical path `real`, reached the same way. Blocking.
-/// `NotFound` when the path changed or it is not a folder.
-pub(crate) fn dir(real: &Path) -> io::Result<Metadata> {
+/// The time and mode of the folder at the canonical path `real`, reached the same way.
+/// Blocking. `NotFound` when the path changed or it is not a folder.
+///
+/// No permission on the folder itself is needed: one that can't be listed or entered still
+/// has them, and a download includes it empty.
+pub(crate) fn dir(real: &Path) -> io::Result<DirStat> {
     #[cfg(test)]
     hook::run(real);
-    let meta = dir_metadata(real)?;
-    if !meta.is_dir() {
-        return Err(changed());
-    }
-    Ok(meta)
+    dir_stat(real)
 }
 
 /// The path is not what it was when it was checked.
+#[cfg(not(unix))]
 fn changed() -> io::Error {
     io::Error::new(io::ErrorKind::NotFound, crate::write::PATH_CHANGED)
 }
@@ -76,9 +78,15 @@ fn open_file(real: &Path) -> io::Result<File> {
     crate::write::Folder::open_for_read(parent)?.open_regular(name)
 }
 
+/// Read in the parent, by name and without following a link: opening the folder itself would
+/// need search permission on it where there is no `O_PATH` (macOS).
 #[cfg(unix)]
-fn dir_metadata(real: &Path) -> io::Result<Metadata> {
-    crate::write::Folder::open_for_read(real)?.metadata()
+fn dir_stat(real: &Path) -> io::Result<DirStat> {
+    match (real.parent(), real.file_name()) {
+        (Some(parent), Some(name)) => crate::write::Folder::open_for_read(parent)?.stat_dir(name),
+        // `/` has no parent.
+        _ => crate::write::Folder::open_for_read(real)?.stat_self(),
+    }
 }
 
 #[cfg(windows)]
@@ -92,18 +100,20 @@ fn open_file(real: &Path) -> io::Result<File> {
 }
 
 #[cfg(windows)]
-fn dir_metadata(real: &Path) -> io::Result<Metadata> {
+fn dir_stat(real: &Path) -> io::Result<DirStat> {
     use std::os::windows::fs::OpenOptionsExt;
 
     // Without this flag Windows refuses to open a folder.
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    // No access is asked for, as `std::fs::metadata` and `canonicalize` ask for none: a folder
+    // the server may not list still opens, and its metadata and final path can be read.
     let folder = std::fs::OpenOptions::new()
-        .read(true)
+        .access_mode(0)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(real)?;
     let meta = folder.metadata()?;
     check_path(&folder, real)?;
-    Ok(meta)
+    plain_dir_stat(&meta)
 }
 
 /// The open handle must be at `real`, spelled the same.
@@ -125,9 +135,20 @@ fn open_file(real: &Path) -> io::Result<File> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn dir_metadata(real: &Path) -> io::Result<Metadata> {
+fn dir_stat(real: &Path) -> io::Result<DirStat> {
     check_path(real)?;
-    std::fs::metadata(real)
+    plain_dir_stat(&std::fs::metadata(real)?)
+}
+
+#[cfg(not(unix))]
+fn plain_dir_stat(meta: &Metadata) -> io::Result<DirStat> {
+    if !meta.is_dir() {
+        return Err(changed());
+    }
+    Ok(DirStat {
+        modified: meta.modified().ok(),
+        mode: 0,
+    })
 }
 
 /// `real` must still be itself once every link is resolved. This is no stronger than a name:
@@ -245,12 +266,16 @@ mod tests {
     }
 
     #[test]
-    fn dir_returns_folder_metadata_only() {
+    fn dir_answers_for_folders_only() {
         let (_tmp, base) = tree();
         fs::create_dir(base.join("sub")).unwrap();
         fs::write(base.join("f.txt"), "x").unwrap();
-        assert!(dir(&base.join("sub")).unwrap().is_dir());
-        assert!(dir(&base).unwrap().is_dir());
+        let meta = fs::metadata(base.join("sub")).unwrap();
+        assert_eq!(
+            dir(&base.join("sub")).unwrap().modified,
+            Some(meta.modified().unwrap())
+        );
+        dir(&base).unwrap();
         assert_eq!(
             dir(&base.join("f.txt")).unwrap_err().kind(),
             io::ErrorKind::NotFound
@@ -280,7 +305,7 @@ mod tests {
 
     #[cfg(unix)]
     mod unix {
-        use std::os::unix::fs::symlink;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
         use super::*;
         use crate::names::NameFilter;
@@ -330,6 +355,32 @@ mod tests {
                 dir(&base.join("root/a")).unwrap_err().kind(),
                 io::ErrorKind::NotFound
             );
+        }
+
+        #[test]
+        fn dir_needs_no_permission_on_the_folder_itself() {
+            let (_tmp, base) = tree();
+            let locked = base.join("locked");
+            fs::create_dir(&locked).unwrap();
+            fs::write(locked.join("f.txt"), "x").unwrap();
+            let mode =
+                |mode| fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).unwrap();
+            mode(0);
+            // Root reads everything, so there is nothing to see.
+            let as_root = fs::read_dir(&locked).is_ok();
+            let stat = dir(&locked);
+            mode(0o755);
+            if !as_root {
+                let stat = stat.unwrap();
+                assert_eq!(stat.mode & 0o7777, 0);
+                assert!(stat.modified.is_some());
+            }
+        }
+
+        #[test]
+        fn dir_answers_for_the_top_of_the_filesystem() {
+            let top = dir(Path::new("/")).unwrap();
+            assert_eq!(top.mode, fs::metadata("/").unwrap().mode());
         }
 
         #[test]
@@ -404,7 +455,7 @@ mod tests {
             let real = base.join("Folder").join("File.txt");
             let opened = file(&real).unwrap();
             assert_eq!(crate::write::final_path(&opened.file).unwrap(), real);
-            assert!(dir(&base.join("Folder")).unwrap().is_dir());
+            dir(&base.join("Folder")).unwrap();
             assert_eq!(
                 refused(file(&base.join("Folder").join("file.TXT"))),
                 io::ErrorKind::NotFound
