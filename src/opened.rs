@@ -18,9 +18,6 @@
 //! outside every served folder, and with several folders the rules applied are those of the
 //! folder that holds it.
 
-// The read routes don't all call in yet.
-#![allow(dead_code)]
-
 use std::fs::{File, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
