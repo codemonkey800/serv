@@ -87,6 +87,14 @@ export function IconDownload(props: IconProps) {
   );
 }
 
+export function IconSavephoto(props: IconProps) {
+  return (
+    <svg class={'i' + (props.class ? ' ' + props.class : '')} viewBox="0 0 24 24" aria-hidden="true">
+      <g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"><path d="M10.3 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v10l-3.1-3.1a2 2 0 0 0-2.814.014L6 21"/><path d="m14 19 3 3v-5.5"/><path d="m17 22 3-3"/><circle cx="9" cy="9" r="2"/></g>
+    </svg>
+  );
+}
+
 export function IconChd(props: IconProps) {
   return (
     <svg class={'i' + (props.class ? ' ' + props.class : '')} viewBox="0 0 24 24" aria-hidden="true">
@@ -506,6 +514,7 @@ export const icons = {
   sun: IconSun,
   share: IconShare,
   download: IconDownload,
+  savephoto: IconSavephoto,
   chd: IconChd,
   moon: IconMoon,
   play: IconPlay,
