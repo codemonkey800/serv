@@ -6,7 +6,9 @@
 //! [`write::prepare_upload`], a part file the content is copied into (under a [`PartGuard`], so
 //! an error or a vanished client leaves nothing behind) and [`write::finish_upload`]. So
 //! `--upload-mode`, hidden and reserved names, the per-folder rules and atomic placement are
-//! exactly those of an upload.
+//! exactly those of an upload. With several roots the source and the destination may be in two of
+//! them, on different filesystems too: each file is written in its destination folder. Nothing is
+//! copied into the top level.
 //!
 //! The handler refuses before it touches the disk: the guards, the probe and reserved names, the
 //! `Depth` and `Overwrite` headers, a symlink source, `read` on the source (as asked and for
@@ -401,6 +403,7 @@ fn preflight(ctx: &Ctx, op: Op, parent_raw: &str, name: &str) -> WriteResult<Par
         None => {}
     }
     let asked = safe_path::asked(parent_raw, &ctx.names)?;
+    ctx.check_not_top(&asked)?;
     ctx.check_reserved(&asked, name)?;
     if !ctx.access.can(&ctx.caller, &asked, op) {
         return Err(denied(op, &asked));

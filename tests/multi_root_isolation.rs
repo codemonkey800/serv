@@ -1211,3 +1211,306 @@ async fn a_name_reserved_for_serv_cannot_be_created_in_any_root() {
     }
     assert_eq!(contents(&server.base), before);
 }
+
+/// A `POST fs/<route>` as `user`: the status and the body.
+async fn post_as(
+    server: &RootsServer,
+    user: &str,
+    route: &str,
+    body: Value,
+) -> (StatusCode, String) {
+    let response = server
+        .client
+        .post(format!("{}/__serv/api/fs/{route}", server.url))
+        .basic_auth(user, Some("pw"))
+        .header("X-Serv-Write", "1")
+        .json(&body)
+        .send()
+        .await
+        .expect("POST");
+    (response.status(), response.text().await.expect("body"))
+}
+
+/// A WebDAV `MOVE` or `COPY` of `from` to `to`, both paths under `/dav`, as `alice`.
+async fn dav_to(server: &RootsServer, verb: &str, from: &str, to: &str) -> (StatusCode, String) {
+    let method = Method::from_bytes(verb.as_bytes()).unwrap();
+    let response = server
+        .client
+        .request(method, format!("{}/dav{from}", server.url))
+        .basic_auth("alice", Some("pw"))
+        .header("Destination", format!("/dav{to}"))
+        .send()
+        .await
+        .expect("request");
+    (response.status(), response.text().await.expect("body"))
+}
+
+/// `alice`'s grant of each word in the comma-separated `words`.
+fn each(words: &str) -> Vec<(&str, &str)> {
+    words.split(',').map(|word| ("alice", word)).collect()
+}
+
+/// Roots `A` and `B`, each with `f.txt` and `d/g.txt`, where `alice` holds `a` in `A` and `b`
+/// in `B`.
+async fn alice_holds(a: &str, b: &str) -> RootsServer {
+    let server = spawn_roots(&["A", "B"], |base, c| {
+        for root in ["A", "B"] {
+            write(base, &format!("{root}/f.txt"), root);
+            write(base, &format!("{root}/d/g.txt"), root);
+            std::fs::create_dir(base.join(root).join("in")).unwrap();
+        }
+        c.webdav = true;
+        rules(c, &[("A", &each(a)), ("B", &each(b))]);
+    })
+    .await;
+    server.get("/__serv/api/info").await;
+    server
+}
+
+#[tokio::test]
+async fn a_move_between_roots_needs_the_permission_in_both() {
+    // Each row is one permission short of a move from `A` to `B`, of a file or of a folder.
+    for (a, b, path) in [
+        ("read,rename", "read,rename", "/A/f.txt"),
+        ("read,rename", "all", "/A/f.txt"),
+        ("read", "all", "/A/f.txt"),
+        ("delete", "all", "/A/f.txt"),
+        ("read,delete", "read,rename", "/A/f.txt"),
+        ("read,delete", "read,mkdir", "/A/f.txt"),
+        ("read,delete", "read,upload", "/A/d"),
+    ] {
+        let server = alice_holds(a, b).await;
+        let before = contents(&server.base);
+        let body = json!({"path": path, "dest": "/B/in"});
+        let (status, answer) = post_as(&server, "alice", "move", body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{a} {b} {path}: {answer}");
+        let (status, answer) = dav_to(&server, "MOVE", path, "/B/in/moved").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{a} {b} {path}: {answer}");
+        assert_eq!(contents(&server.base), before);
+    }
+    // `read` and `delete` at the source with `upload`, and `mkdir` for a folder, are enough.
+    let server = alice_holds("read,delete", "read,upload,mkdir").await;
+    for path in ["/A/f.txt", "/A/d"] {
+        let body = json!({"path": path, "dest": "/B/in"});
+        let (status, answer) = post_as(&server, "alice", "move", body).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {answer}");
+    }
+    // One rule over both roots asks for `rename` alone.
+    let server = spawn_roots(&["A", "B"], |base, c| {
+        write(base, "A/f.txt", "a");
+        rules(c, &[("/", &each("read,rename"))]);
+    })
+    .await;
+    let body = json!({"path": "/A/f.txt", "dest": "/B"});
+    let (status, answer) = post_as(&server, "alice", "move", body).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+}
+
+#[tokio::test]
+async fn a_move_into_a_closed_root_is_refused_and_nothing_moves() {
+    let server = spawn_roots(&["A", "B"], |base, c| {
+        write(base, "A/f.txt", "a");
+        write(base, "B/in/keep", SECRET);
+        c.webdav = true;
+        rules(c, &[("/", &[("alice", "all")]), ("B", &[("bob", "all")])]);
+    })
+    .await;
+    server.get("/__serv/api/info").await;
+    let before = contents(&server.base);
+    // A folder that is there and one that isn't read the same.
+    for dest in ["/B", "/B/in", "/B/nope", "/B/in/keep"] {
+        for route in ["move", "copy"] {
+            let body = json!({"path": "/A/f.txt", "dest": dest});
+            let (status, answer) = post_as(&server, "alice", route, body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{route} {dest}: {answer}");
+            assert!(!answer.contains(SECRET), "{answer}");
+        }
+    }
+    for verb in ["MOVE", "COPY"] {
+        let (status, answer) = dav_to(&server, verb, "/A/f.txt", "/B/in/f.txt").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{verb}: {answer}");
+    }
+    // Nor does anything come out of it.
+    for route in ["move", "copy"] {
+        let body = json!({"path": "/B/in/keep", "dest": "/A"});
+        let (status, answer) = post_as(&server, "alice", route, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{route}: {answer}");
+    }
+    assert_eq!(contents(&server.base), before);
+}
+
+#[tokio::test]
+async fn a_copy_needs_read_at_the_source_root_and_upload_at_the_destination_root() {
+    for (a, b, path) in [
+        ("upload,mkdir", "all", "/A/f.txt"),
+        ("all", "read", "/A/f.txt"),
+        ("all", "read,mkdir", "/A/f.txt"),
+        ("all", "read,upload", "/A/d"),
+    ] {
+        let server = alice_holds(a, b).await;
+        let before = contents(&server.base);
+        let body = json!({"path": path, "dest": "/B/in"});
+        let (status, answer) = post_as(&server, "alice", "copy", body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{a} {b} {path}: {answer}");
+        let (status, answer) = dav_to(&server, "COPY", path, "/B/in/copied").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{a} {b} {path}: {answer}");
+        assert_eq!(contents(&server.base), before);
+    }
+    // `read` at the source is all a copy takes there.
+    let server = alice_holds("read", "read,upload,mkdir").await;
+    for path in ["/A/f.txt", "/A/d"] {
+        let body = json!({"path": path, "dest": "/B/in"});
+        let (status, answer) = post_as(&server, "alice", "copy", body).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {answer}");
+    }
+}
+
+#[tokio::test]
+async fn nothing_moves_or_copies_into_the_top_level() {
+    // With and without a rule at `/` that grants everything there.
+    for rule_at_top in ["all", "read"] {
+        let server = spawn_roots(&["A", "B"], |base, c| {
+            write(base, "A/f.txt", "a");
+            write(base, "A/d/g.txt", "g");
+            c.webdav = true;
+            rules(
+                c,
+                &[("/", &[("alice", rule_at_top)]), ("A", &[("alice", "all")])],
+            );
+        })
+        .await;
+        server.get("/__serv/api/info").await;
+        let before = contents(&server.base);
+        for path in ["/A/f.txt", "/A/d", "/A"] {
+            for dest in ["/", ""] {
+                let requests = [
+                    ("move", json!({"path": path, "dest": dest})),
+                    ("copy", json!({"path": path, "dest": dest})),
+                    (
+                        "copy",
+                        json!({"path": path, "dest": dest, "newName": "new", "onConflict": "rename"}),
+                    ),
+                ];
+                for (route, body) in requests {
+                    let (status, answer) = post_as(&server, "alice", route, body).await;
+                    let what = format!("{route} {path} to {dest:?} ({rule_at_top}): {answer}");
+                    assert_eq!(status, StatusCode::FORBIDDEN, "{what}");
+                    assert!(answer.contains(TOP_READ_ONLY), "{what}");
+                }
+            }
+        }
+        // A new name, a root's own name and another root's, any of which would be replaced.
+        for path in ["/A/f.txt", "/A/d/", "/A/"] {
+            for dest in ["/new", "/B", "/B/"] {
+                for verb in ["MOVE", "COPY"] {
+                    let (status, answer) = dav_to(&server, verb, path, dest).await;
+                    let what = format!("{verb} {path} to {dest} ({rule_at_top}): {answer}");
+                    assert_eq!(status, StatusCode::FORBIDDEN, "{what}");
+                }
+            }
+        }
+        assert_eq!(contents(&server.base), before);
+    }
+}
+
+#[tokio::test]
+async fn a_root_cannot_be_moved_or_renamed() {
+    let server = spawn_roots(&["A", "B"], |base, c| {
+        write(base, "A/f.txt", "a");
+        std::fs::create_dir(base.join("B/in")).unwrap();
+        c.webdav = true;
+        rules(c, &[("/", &[("alice", "all")])]);
+    })
+    .await;
+    server.get("/__serv/api/info").await;
+    let before = contents(&server.base);
+    for path in ["/A", "/A/", "/", "/%41"] {
+        for (route, body) in [
+            ("move", json!({"path": path, "dest": "/B/in"})),
+            ("rename", json!({"path": path, "newName": "C"})),
+        ] {
+            let (status, answer) = post_as(&server, "alice", route, body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{route} {path}: {answer}");
+            assert!(answer.contains(TOP_READ_ONLY), "{route} {path}: {answer}");
+        }
+    }
+    for (from, to) in [("/A", "/B/in/A"), ("/A/", "/C/"), ("/A", "/B")] {
+        let (status, answer) = dav_to(&server, "MOVE", from, to).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{from} {to}: {answer}");
+    }
+    assert_eq!(contents(&server.base), before);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_relative_link_moved_to_another_root_may_not_point_out_of_it() {
+    let server = spawn_roots(&["A", "B"], |base, c| {
+        write(base, "A/d/f.txt", "a");
+        write(base, "A/beside.txt", "beside");
+        write(base, "B/keep", SECRET);
+        std::fs::create_dir(base.join("B/in")).unwrap();
+        let link = |to: &str, at: &str| std::os::unix::fs::symlink(to, base.join(at)).unwrap();
+        // Inside `A` where they are; from the top of `B` the first climbs out.
+        link("../beside.txt", "A/d/up");
+        link("f.txt", "A/d/near");
+        c.auth = vec!["alice:pw".into()];
+        c.write = true;
+        c.webdav = true;
+    })
+    .await;
+    server.get("/__serv/api/info").await;
+    let before = contents(&server.base);
+    let body = json!({"path": "/A/d/up", "dest": "/B"});
+    let (status, answer) = post_as(&server, "alice", "move", body).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+    let (status, answer) = dav_to(&server, "MOVE", "/A/d/up", "/B/up").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+    assert_eq!(contents(&server.base), before);
+
+    // One folder down the same text stays inside `B`, and a link to a neighbour always does.
+    for (path, dest) in [("/A/d/up", "/B/in"), ("/A/d/near", "/B")] {
+        let body = json!({"path": path, "dest": dest});
+        let (status, answer) = post_as(&server, "alice", "move", body).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {answer}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_move_destination_through_a_link_into_another_root_is_refused() {
+    for follow in [false, true] {
+        let server = spawn_roots(&["A", "B"], |base, c| {
+            write(base, "A/f.txt", "a");
+            write(base, "B/sub/g.txt", "g");
+            link(base, "B/sub", "A/link");
+            link(base, "B", "A/top");
+            c.auth = vec!["alice:pw".into()];
+            c.write = true;
+            c.webdav = true;
+            c.follow_external_symlinks = follow;
+        })
+        .await;
+        server.get("/__serv/api/info").await;
+        let before = contents(&server.base);
+        for dest in ["/A/link", "/A/link/", "/A/top", "/A/top/sub"] {
+            for route in ["move", "copy"] {
+                let body = json!({"path": "/A/f.txt", "dest": dest});
+                let (status, answer) = post_as(&server, "alice", route, body).await;
+                let what = format!("{route} {dest} ({follow}): {answer}");
+                assert_eq!(status, StatusCode::FORBIDDEN, "{what}");
+            }
+        }
+        for verb in ["MOVE", "COPY"] {
+            for dest in ["/A/link/f.txt", "/A/top/f.txt"] {
+                let (status, answer) = dav_to(&server, verb, "/A/f.txt", dest).await;
+                let what = format!("{verb} {dest} ({follow}): {answer}");
+                assert_eq!(status, StatusCode::FORBIDDEN, "{what}");
+            }
+        }
+        // Nor is a file moved out of `B` by way of the link.
+        let body = json!({"path": "/A/link/g.txt", "dest": "/A"});
+        let (status, answer) = post_as(&server, "alice", "move", body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{follow}: {answer}");
+        assert_eq!(contents(&server.base), before);
+    }
+}

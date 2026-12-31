@@ -161,7 +161,10 @@ fn move_source(ctx: &Ctx, path: &str) -> WriteResult<(Existing, SourceId)> {
 
 /// Moves `path` into the folder `dest`. Like [`super::rename`] it treats a taken name as a
 /// conflict. A symlink moves as the link itself. The destination is resolved with the follow
-/// flag off, so it can't lead out of the root.
+/// flag off, so it can't lead out of the root it names.
+///
+/// With several roots `dest` may be in another root than `path`. The move is the same single
+/// rename, so it is refused between filesystems: nothing is ever copied and then deleted.
 pub fn move_entry(ctx: &Ctx, path: &str, dest: &str) -> WriteResult<Entry> {
     move_to(ctx, path, dest, None, false).map(|(entry, _)| entry)
 }
@@ -253,6 +256,7 @@ fn check_move(
     let (src, id) = move_source(ctx, path)?;
     ctx.check_pinned(&src)?;
     let asked_dest = safe_path::asked(dest, &ctx.names)?;
+    ctx.check_not_top(&asked_dest)?;
     let different_rules = |src: &Path, dest: &Path| {
         !std::ptr::eq(ctx.access.rule_for(src), ctx.access.rule_for(dest))
     };
@@ -316,7 +320,8 @@ fn check_move(
         return Err(WriteError::BadRequest(THROUGH_ITSELF));
     }
     // A relative link keeps its text when it moves, so it may now point somewhere else. Refuse a
-    // move that would aim it out of the root. Links inside a moved folder aren't checked.
+    // move that would aim it out of the destination's root. Links inside a moved folder aren't
+    // checked.
     if src.lmeta.is_symlink()
         && let Ok(link) = src.dir.read_link(OsStr::new(&src.name))
         && link.is_relative()
