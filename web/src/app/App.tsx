@@ -5,6 +5,7 @@ import type { Entry } from '../api/types';
 import { Browser } from '../browser';
 import { Icon } from '../lib/icons';
 import { ToastHost } from '../lib/toast';
+import { SaveHost } from '../save';
 import { openSearch, SearchPalette } from '../search';
 import { ShareMenu } from '../share';
 import { ViewerFrame } from '../viewer';
@@ -117,6 +118,8 @@ export function App() {
         <SearchPalette />
         <WriteLayer />
       </Show>
+      {/* After <main>, so its scrim covers the viewer. */}
+      <SaveHost />
       <ToastHost />
     </div>
   );

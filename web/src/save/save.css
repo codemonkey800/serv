@@ -1,0 +1,6 @@
+/* The Save to Photos dialog. Its frame, buttons and bar are the shared ones. */
+/* Under .dlg, or its paragraph colour wins. */
+.dlg .save-line{font:var(--fw-regular) var(--fs-xs) var(--font-mono);color:var(--c-text-3)}
+.dlg .save-err{color:var(--c-danger)}
+/* A file's name may have nowhere to break, which would push the dialog past a phone's edges. */
+.dlg .save-named{overflow-wrap:anywhere}
