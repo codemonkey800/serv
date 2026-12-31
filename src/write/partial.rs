@@ -39,7 +39,7 @@ use crate::safe_path::{self, PathError};
 pub const DONE_TTL: Duration = Duration::from_secs(600);
 /// The most finished uploads remembered at once.
 pub const DONE_CAP: usize = 1024;
-/// The most entries the startup scan looks at.
+/// The most entries the startup scan looks at in each root.
 pub const SCAN_CAP: usize = 1_000_000;
 /// The slot limit shared by partial uploads and displaced folders on Unix,
 /// and applied to each separately where folder cleanup is unavailable.
@@ -236,8 +236,8 @@ pub fn sweep_interval(expiry: Duration) -> Duration {
     (expiry / 4).clamp(Duration::from_millis(250), Duration::from_secs(60))
 }
 
-/// The background task that deletes abandoned partials: one capped scan of every root (blocking,
-/// on the blocking pool), one sweep of what it found, and, with `periodic`, a cheap tick every
+/// The background task that deletes abandoned partials: one scan of every root, each capped
+/// (blocking, on the blocking pool), one sweep of what it found, and, with `periodic`, a cheap tick every
 /// [`sweep_interval`] over the registered paths after that. With no writes allowed, it returns
 /// after the first sweep. Errors, including read-only mounts, are ignored. With `periodic` it
 /// runs until the runtime drops it.
@@ -471,7 +471,8 @@ impl Partials {
         self.scan_folders([root], max_entries)
     }
 
-    /// [`Partials::scan`] of every root, with the one cap for all of them.
+    /// [`Partials::scan`] of every root. Each has its own cap, so a large one can't keep the
+    /// ones after it from being scanned.
     pub fn scan_roots(&self, roots: &Roots, max_entries: usize) -> Scan {
         let folders = roots.mounts().iter().map(|m| m.root.canon.as_path());
         self.scan_folders(folders, max_entries)
@@ -486,9 +487,9 @@ impl Partials {
             registered: 0,
             capped: false,
         };
-        let mut seen = 0usize;
         let _mutation = MOVE_GATE.read().unwrap_or_else(PoisonError::into_inner);
         'folders: for folder in folders {
+            let mut seen = 0usize;
             let mut entries = WalkDir::new(folder)
                 .follow_links(false)
                 .follow_root_links(false)
@@ -499,7 +500,7 @@ impl Partials {
                 seen += 1;
                 if seen > max_entries {
                     scan.capped = true;
-                    break 'folders;
+                    break;
                 }
                 if entry.depth() == 0 {
                     continue;
@@ -1814,24 +1815,28 @@ mod tests {
     }
 
     #[test]
-    fn the_scan_of_several_roots_shares_one_cap() {
+    fn each_root_of_a_scan_has_its_own_cap() {
         let dir = tempdir();
         let base = fs::canonicalize(dir.path()).unwrap();
         let mounts = ["A", "B"].map(|name| {
             fs::create_dir(base.join(name)).unwrap();
-            fs::write(base.join(name).join(".serv-upload-a.part"), b"x").unwrap();
             Mount {
                 name: name.to_string(),
                 root: Root::new(base.join(name)).unwrap(),
             }
         });
+        // `A` holds more than the cap, and `B` one leftover partial.
+        for i in 0..20 {
+            fs::write(base.join(format!("A/{i}.txt")), b"x").unwrap();
+        }
+        let leftover = base.join("B/.serv-upload-a.part");
+        fs::write(&leftover, b"x").unwrap();
         let roots = Roots::with_top(mounts.to_vec());
 
-        let all = partials().scan_roots(&roots, 100);
-        assert_eq!((all.registered, all.capped), (2, false));
-        // Each walk counts its own folder too, so three entries end in the second root.
-        let capped = partials().scan_roots(&roots, 3);
-        assert_eq!((capped.registered, capped.capped), (1, true));
+        let p = partials();
+        let scan = p.scan_roots(&roots, 5);
+        assert_eq!((scan.registered, scan.capped), (1, true));
+        assert!(registered(&p, &leftover));
     }
 
     #[test]

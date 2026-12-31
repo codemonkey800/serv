@@ -266,7 +266,7 @@ With [several folders](configuration.md#serve-several-folders), the write switch
 - **Moves between folders** are the same single rename as a move inside one, and need the same permissions. They work when both folders are on one filesystem and mount. Otherwise serv answers 400 `can't move between filesystems` and changes nothing: it never copies and then deletes. To do that yourself, copy, check the copy, then delete.
 - **Copies between folders** work across filesystems too, and need the same permissions as any [copy](#copy-and-duplicate).
 - **Trash.** Each folder has its own `.serv-trash`, so a deleted file stays in the folder it was in. Restore it from there.
-- **Partial uploads** wait next to their target, so they are in the folder being uploaded to. serv finds and expires them in every folder.
+- **Partial uploads** wait next to their target, so they are in the folder being uploaded to. serv finds and expires them in every folder: at startup it looks at up to 1,000,000 entries in each, so a large folder doesn't keep the others from being cleaned up.
 - **Confinement.** A write never leaves the folder its URL names, not even through a link into another served folder, with or without `--follow-external-symlinks`.
 
 ## Safety checks
