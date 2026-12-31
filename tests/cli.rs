@@ -1454,6 +1454,161 @@ fn validate_log_file_outside_the_folder_is_accepted_and_not_created() {
     c.validate().unwrap();
 }
 
+/// A link in the served folder serves the log once links are followed, so a log file path that
+/// goes through one is refused, wherever it ends up. The error names the path a visitor would
+/// fetch.
+#[cfg(unix)]
+#[test]
+fn validate_log_file_through_a_link_in_the_served_folder_is_refused() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let served = root.path().canonicalize().unwrap();
+    let outside = elsewhere.path().canonicalize().unwrap();
+    std::fs::write(outside.join("old.log"), "").unwrap();
+    std::fs::create_dir(outside.join("logs")).unwrap();
+    std::fs::write(outside.join("logs/old.log"), "").unwrap();
+
+    symlink(outside.join("old.log"), served.join("final.log")).unwrap();
+    symlink(outside.join("missing.log"), served.join("dangling.log")).unwrap();
+    let up = relative_from(&served, &outside.join("old.log"));
+    symlink(up, served.join("relative.log")).unwrap();
+    // A link outside, to the link in the root, to a file outside.
+    symlink(served.join("final.log"), outside.join("chain.log")).unwrap();
+    symlink(outside.join("logs"), served.join("logs")).unwrap();
+
+    // The path given to the flag, and the name it is served under.
+    for (file, name) in [
+        (served.join("final.log"), "final.log"),
+        (served.join("dangling.log"), "dangling.log"),
+        (served.join("relative.log"), "relative.log"),
+        (outside.join("chain.log"), "final.log"),
+        (served.join("logs/old.log"), "logs/old.log"),
+        (served.join("logs/new.log"), "logs/new.log"),
+    ] {
+        let mut c = valid(&root);
+        c.log_file = Some(file.clone());
+        c.validate().unwrap();
+
+        c.follow_external_symlinks = true;
+        let e = err_of(&c);
+        let found = format!(
+            "is {}, inside the served folder",
+            served.join(name).display()
+        );
+        assert!(
+            e.contains("--log-file") && e.contains(&found),
+            "{file:?}: {e}"
+        );
+    }
+    assert!(!outside.join("missing.log").exists());
+    assert!(!outside.join("logs/new.log").exists());
+}
+
+/// Following links changes nothing for a path that goes through no link in the served folder.
+#[cfg(unix)]
+#[test]
+fn validate_log_file_through_links_outside_the_served_folder_is_accepted() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let outside = elsewhere.path();
+    std::fs::write(outside.join("old.log"), "").unwrap();
+    symlink(outside.join("old.log"), outside.join("link.log")).unwrap();
+    symlink(outside.join("missing.log"), outside.join("dangling.log")).unwrap();
+    std::fs::create_dir(outside.join("logs")).unwrap();
+    symlink(outside.join("logs"), outside.join("folder")).unwrap();
+    symlink(root.path(), outside.join("root")).unwrap();
+    // Leaves the served folder with `..`. The two temp folders are siblings.
+    let dotdot = root
+        .path()
+        .join("..")
+        .join(outside.file_name().unwrap())
+        .join("a.log");
+
+    for file in [
+        outside.join("old.log"),
+        outside.join("link.log"),
+        outside.join("dangling.log"),
+        outside.join("folder/a.log"),
+        dotdot,
+    ] {
+        let mut c = valid(&root);
+        c.follow_external_symlinks = true;
+        c.log_file = Some(file.clone());
+        c.validate().unwrap_or_else(|e| panic!("{file:?}: {e}"));
+    }
+
+    // The served folder itself given through a link to it.
+    let mut c = Config::for_root(outside.join("root"));
+    c.follow_external_symlinks = true;
+    c.log_file = Some(outside.join("old.log"));
+    c.validate().unwrap();
+}
+
+/// `off` never opens the file, so a link to it doesn't matter.
+#[cfg(unix)]
+#[test]
+fn validate_log_file_link_is_ignored_when_logging_is_off() {
+    let root = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let link = root.path().join("access.log");
+    std::os::unix::fs::symlink(elsewhere.path().join("access.log"), &link).unwrap();
+    let mut c = valid(&root);
+    c.follow_external_symlinks = true;
+    c.log_file = Some(link);
+    c.log_format = Some("off".into());
+    c.validate().unwrap();
+}
+
+/// A single served file holds nothing but itself, so a link beside it isn't served.
+#[cfg(unix)]
+#[test]
+fn validate_log_file_link_beside_a_single_served_file_is_accepted() {
+    let dir = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let served = dir.path().join("report.pdf");
+    std::fs::write(&served, "x").unwrap();
+    let link = dir.path().join("access.log");
+    std::os::unix::fs::symlink(elsewhere.path().join("access.log"), &link).unwrap();
+    let mut c = Config::for_root(&served);
+    c.follow_external_symlinks = true;
+    c.log_file = Some(link);
+    c.validate().unwrap();
+
+    c.log_file = Some(served);
+    let e = err_of(&c);
+    assert!(e.contains("inside the served folder"), "{e}");
+}
+
+/// A relative path is walked from where serv starts, so a folder link on the way is found.
+#[cfg(unix)]
+#[test]
+fn binary_refuses_a_relative_log_file_through_a_link_in_the_served_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), root.path().join("logs")).unwrap();
+    let mut cmd = serv_bin();
+    cmd.current_dir(root.path())
+        .args([
+            "--follow-external-symlinks",
+            "--log-file",
+            "logs/access.log",
+        ])
+        .args(["-a", "127.0.0.1", "-p", "0", "--no-qr", "."]);
+
+    let done = run_with_deadline(cmd, b"");
+    assert!(!done.status.success(), "{}", done.stdout);
+    assert!(
+        done.stderr.contains("inside the served folder"),
+        "{}",
+        done.stderr
+    );
+    assert!(!elsewhere.path().join("access.log").exists());
+}
+
 #[test]
 fn help_lists_the_log_format_and_log_file_flags() {
     let out = serv_bin().arg("--help").output().unwrap();

@@ -217,6 +217,30 @@ fn a_link_in_one_root_to_the_auth_file_is_refused() {
     config.validate().unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn a_link_in_one_root_to_the_log_file_is_refused() {
+    let (_tmp, base, mut config) = two();
+    let real = base.join("outside").join("access.log");
+    fs::write(&real, "").unwrap();
+    let link = base.join("B").join("access.log");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    config.log_file = Some(link);
+    // Not followed, so not served.
+    config.validate().unwrap();
+
+    config.follow_external_symlinks = true;
+    assert_inside(&refusal(&config), &base.join("B"));
+    config.log_file = Some(real);
+    config.validate().unwrap();
+
+    // A folder link in the other root, on the way to the file.
+    let folder = base.join("A").join("logs");
+    std::os::unix::fs::symlink(base.join("outside"), &folder).unwrap();
+    config.log_file = Some(folder.join("access.log"));
+    assert_inside(&refusal(&config), &base.join("A"));
+}
+
 #[test]
 fn single_root_messages_are_unchanged() {
     let (_tmp, base) = tree(&["A"]);
