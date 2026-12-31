@@ -30,8 +30,12 @@ export function saveType(name: string): string | null {
 }
 
 /**
- * True on a phone or tablet whose browser can share files, which needs a secure context. On a
+ * True on an iPhone or iPad whose browser can share files, which needs a secure context. On a
  * desktop the share sheet leads to no gallery.
+ *
+ * Chromium, the only engine with `userAgentData`, is left out: its `share()` refuses more than 10
+ * files, more than 50 MB, and `.mov`, `.heic` and `.heif`, none of which `canShare()` checks, so a
+ * save would load everything and then fail. Android's share sheet has no gallery row either.
  */
 export function saveSupported(): boolean {
   try {
@@ -39,6 +43,7 @@ export function saveSupported(): boolean {
       globalThis.isSecureContext === true &&
       typeof navigator.share === 'function' &&
       typeof navigator.canShare === 'function' &&
+      !('userAgentData' in navigator) &&
       isTouch()
     );
   } catch {

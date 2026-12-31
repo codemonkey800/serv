@@ -97,7 +97,7 @@ A big upload carries on from where it stopped after a dropped connection, and af
 
 ### Upload from your phone
 
-Scan the QR code in the banner, then upload files or take a photo straight into the folder. [Phone uploads](docs/phone-uploads.md). Over HTTPS, [Save to Photos](docs/file-browser.md#save-to-photos) goes the other way, handing photos and videos to your phone's share sheet.
+Scan the QR code in the banner, then upload files or take a photo straight into the folder. [Phone uploads](docs/phone-uploads.md). Over HTTPS, [Save to Photos](docs/file-browser.md#save-to-photos) goes the other way, handing photos and videos to the share sheet of an iPhone or iPad.
 
 ```sh
 serv --write --auth you:pw ~/Pictures

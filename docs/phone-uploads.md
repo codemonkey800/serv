@@ -13,7 +13,7 @@ Then scan the QR code that serv prints, sign in and tap **Upload**.
   <img src="images/phone.jpg" alt="Demo: serv --write --auth you:pw ~/Pictures prints a URL and QR code, then a phone opens the folder as a grid, taps Upload and Take photo, the upload queue fills, and image.jpg appears first in the grid">
 </picture>
 
-To go the other way, and save a photo or video from serv into your phone's photo gallery, use [Save to Photos](file-browser.md#save-to-photos). It needs HTTPS.
+To go the other way, and save a photo or video from serv into the photo gallery of an iPhone or iPad, use [Save to Photos](file-browser.md#save-to-photos). It needs HTTPS.
 
 ## Open the folder on your phone
 

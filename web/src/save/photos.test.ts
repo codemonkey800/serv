@@ -39,8 +39,12 @@ beforeEach(() => {
 afterEach(() => {
   Reflect.deleteProperty(navigator, 'share');
   Reflect.deleteProperty(navigator, 'canShare');
+  Reflect.deleteProperty(navigator, 'userAgentData');
   vi.unstubAllGlobals();
 });
+
+/** What only Chromium has. */
+const stubChromium = () => Object.defineProperty(navigator, 'userAgentData', { configurable: true, value: {} });
 
 const entry = (name: string, over: Partial<Entry> = {}): Entry => ({
   name,
@@ -103,6 +107,12 @@ describe('saveSupported', () => {
     expect(saveSupported()).toBe(false);
   });
 
+  it('is false on Chromium, whose share() refuses what canShare() accepts', () => {
+    stubSupport();
+    stubChromium();
+    expect(saveSupported()).toBe(false);
+  });
+
   it('is false when asking throws', () => {
     stubSupport();
     vi.stubGlobal('matchMedia', () => {
@@ -120,6 +130,13 @@ describe('canSave', () => {
   it('is false for a type that cannot be saved, without asking', () => {
     stubSupport();
     expect(canSave('a.mkv')).toBe(false);
+    expect(canShare).not.toHaveBeenCalled();
+  });
+
+  it('is false on Chromium, without asking', () => {
+    stubSupport();
+    stubChromium();
+    expect(canSave('a.jpg')).toBe(false);
     expect(canShare).not.toHaveBeenCalled();
   });
 

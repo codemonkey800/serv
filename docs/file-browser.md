@@ -39,7 +39,7 @@ With two or more entries selected, a bar takes the place of the kind filter. It 
 The size adds up the files and asks serv for each folder's size. A `≥` in front means the total is at least that: a folder's size is still loading, couldn't be read or was cut short. With more than 50 folders selected, none is measured, and the `≥` total counts the files only.
 
 - **Download** gets the selection as one zip, tar or gzipped tar. The archive has the folder's name and layout, and holds the selected entries only. It leaves out what a [folder download](api.md#notes-per-route) would.
-- **Save to Photos**, on a phone or tablet, hands the selected photos and videos to the share sheet. See [Save to Photos](#save-to-photos).
+- **Save to Photos**, on an iPhone or iPad, hands the selected photos and videos to the share sheet. See [Save to Photos](#save-to-photos).
 - **Copy command** copies a `curl` or `wget` command for the selection.
 - **Move to…** and **Delete** are [write mode](write-mode.md#several-at-once)'s.
 
@@ -86,7 +86,7 @@ These actions need only permission to read:
 | **Open in new tab** | Files and folders | The same, in a new tab |
 | **Open raw file** | Files | Opens the file's own URL in a new tab |
 | **Download** | Files | Saves the file |
-| **Save to Photos** | Photos and videos, on a phone or tablet | Hands the file to the share sheet. See [Save to Photos](#save-to-photos) |
+| **Save to Photos** | Photos and videos, on an iPhone or iPad | Hands the file to the share sheet. See [Save to Photos](#save-to-photos) |
 | **Download as…** | Folders | Downloads the folder as a zip, a tar or a gzipped tar |
 | **Copy download command** | Files and folders | Copies a command. For a file it is one `curl` line that saves the file under its name. For a folder you pick a [`curl` or `wget` command](#the-wget-command). With logins on, it has a `USER` placeholder |
 | **Copy link** | Files and folders | Copies the full URL: the viewer's page for a file, the listing for a folder |
@@ -107,7 +107,7 @@ On an iPhone, **Download** puts a photo or video in Files, not in the photo gall
 
 It's in the menu of a file or search result, in the [selection bar](#the-selection-bar), and in a [viewer](viewers.md)'s header (on a phone, in its `⋯` menu). It shows only when all of these are true:
 
-- The device is a phone or tablet: its main pointer is a finger. A desktop browser doesn't show it.
+- The device is an iPhone or iPad. Desktop browsers don't show it, and neither does Chrome on Android, which can turn a share down only after every file has loaded.
 - The page is secure, which in practice means HTTPS: `--tls`, or a [reverse proxy](reverse-proxy.md) that serves HTTPS. Over plain HTTP from another device there is no such action.
 - The browser can share files, and says it can share this type.
 - The file is a `.jpg`, `.jpeg`, `.png`, `.gif`, `.webp`, `.heic`, `.heif`, `.mp4` or `.mov`.
@@ -118,7 +118,7 @@ One save takes up to 50 files and 500 MB in all, because every file is held in m
 
 A selection can hold folders and other kinds of file. **Save to Photos** shows when at least one selected entry qualifies, and leaves the rest out. The dialog says how many while the files load, so a quick save goes to the share sheet without saying. **Download instead** gets the whole selection, as the bar's **Download** does.
 
-serv doesn't transcode, so your phone may refuse a video whose codec it can't play, even in an `.mp4` or `.mov`.
+serv doesn't transcode, so your iPhone or iPad may refuse a video whose codec it can't play, even in an `.mp4` or `.mov`.
 
 ### The folder menu
 
