@@ -1060,6 +1060,45 @@ fn a_symlinked_config_file_is_refused_when_symlinks_are_followed() {
     c.validate().unwrap();
 }
 
+/// A link in the served folder serves what it leads to once links are followed, even when the
+/// path given to `--config` only goes through it.
+#[cfg(unix)]
+#[test]
+fn a_config_file_reached_through_a_link_in_the_served_folder_is_refused() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let (outside, real) = config(ALICE);
+    // A link outside, to a link in the root, to the file.
+    let middle = root.path().join("serv.toml");
+    symlink(&real, &middle).unwrap();
+    let chain = outside.path().join("chain.toml");
+    symlink(&middle, &chain).unwrap();
+    // A folder link in the root, on the way to the file.
+    let folder = root.path().join("conf");
+    symlink(outside.path(), &folder).unwrap();
+
+    let validate = |file: &Path, extra: &[&str]| {
+        let mut args = vec!["--config", s(file)];
+        args.extend_from_slice(extra);
+        args.push(s(root.path()));
+        try_parse_env(&args, &[]).unwrap().validate()
+    };
+
+    for file in [chain, folder.join("serv.toml")] {
+        validate(&file, &[]).unwrap();
+
+        let msg = validate(&file, &["--follow-external-symlinks"])
+            .expect_err("the link would be served")
+            .to_string();
+        assert!(msg.contains("inside the served folder"), "{file:?}: {msg}");
+        assert!(!msg.contains("a-pw"), "{msg}");
+    }
+
+    // The real file outside the folder is still fine.
+    validate(&real, &["--follow-external-symlinks"]).unwrap();
+}
+
 #[test]
 fn a_file_user_error_names_the_key_and_the_file() {
     let (_d, res) = with_config("auth = [\"nocolon\"]\n", &[], &[]);

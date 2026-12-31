@@ -508,6 +508,38 @@ fn a_symlinked_auth_file_is_refused_when_symlinks_are_followed() {
     validate_in(root.path(), &real, &["--follow-external-symlinks"]).unwrap();
 }
 
+/// A link in the served folder serves what it leads to once links are followed, even when the
+/// path given to `--auth-file` only goes through it.
+#[cfg(unix)]
+#[test]
+fn an_auth_file_reached_through_a_link_in_the_served_folder_is_refused() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let (outside, real) = users_file("alice:a-pw\n");
+    // A link outside, to a link in the root, to the file.
+    let middle = root.path().join("users.txt");
+    symlink(&real, &middle).unwrap();
+    let chain = outside.path().join("chain.txt");
+    symlink(&middle, &chain).unwrap();
+    // A folder link in the root, on the way to the file.
+    let folder = root.path().join("conf");
+    symlink(outside.path(), &folder).unwrap();
+
+    for file in [chain, folder.join("users.txt")] {
+        validate_in(root.path(), &file, &[]).unwrap();
+
+        let msg = validate_in(root.path(), &file, &["--follow-external-symlinks"])
+            .expect_err("the link would be served")
+            .to_string();
+        assert!(msg.contains("inside the served folder"), "{file:?}: {msg}");
+        assert!(!msg.contains("a-pw"), "{msg}");
+    }
+
+    // The real file outside the folder is still fine.
+    validate_in(root.path(), &real, &["--follow-external-symlinks"]).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn loose_permissions_warn_and_do_not_refuse() {

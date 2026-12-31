@@ -215,6 +215,14 @@ fn a_link_in_one_root_to_the_auth_file_is_refused() {
     assert_inside(&refusal(&config), &base.join("B"));
     config.auth_file = Some(AuthFile::parse(&real, "alice:a-pw\n"));
     config.validate().unwrap();
+
+    // A folder link in the other root, on the way to the file.
+    let folder = base.join("A").join("conf");
+    std::os::unix::fs::symlink(base.join("outside"), &folder).unwrap();
+    config.auth_file = Some(AuthFile::parse(&folder.join("users.txt"), "alice:a-pw\n"));
+    assert_inside(&refusal(&config), &base.join("A"));
+    config.follow_external_symlinks = false;
+    config.validate().unwrap();
 }
 
 #[cfg(unix)]

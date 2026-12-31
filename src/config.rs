@@ -927,24 +927,18 @@ impl Config {
 
     /// Where `file` would be served: the canonical root that holds it and the canonical path of
     /// the file, or `None` when it is outside every root. Paths are compared canonical, so
-    /// symlinks and `..` can't hide the file.
+    /// symlinks and `..` can't hide the file. The file need not exist yet.
     ///
-    /// With `--follow-external-symlinks` a symlink inside the folder that points at the file is
-    /// served too, so the file's own name is checked as well: only its folder is resolved, since
-    /// resolving the file itself would follow the link out of the folder.
+    /// With `--follow-external-symlinks` a symlink inside a served folder is served too, wherever
+    /// it leads. So every link the path goes through is checked as well, by where the link itself
+    /// is, and the path returned is then the one a visitor would fetch.
     fn served_path<'a>(&self, roots: &'a Roots, file: &Path) -> Option<(&'a Path, PathBuf)> {
-        let real = file.canonicalize().ok();
-        let link = self
-            .follow_external_symlinks
-            .then(|| {
-                let dir = file.parent().filter(|d| !d.as_os_str().is_empty());
-                let dir = dir.unwrap_or(Path::new(".")).canonicalize().ok()?;
-                Some(dir.join(file.file_name()?))
-            })
-            .flatten();
-        [real, link]
-            .into_iter()
-            .flatten()
+        let FollowedPath { real, mut links } = follow_path(file)?;
+        if !self.follow_external_symlinks {
+            links.clear();
+        }
+        std::iter::once(real)
+            .chain(links)
             .find_map(|path| Some((roots.base_of(&path)?, path)))
     }
 
@@ -1381,10 +1375,9 @@ impl Config {
 
     /// Refuses a log file inside the served folder: any visitor could download it and read every
     /// client's address and username, and with `--live-reload` each line would trigger a reload
-    /// that writes another line. Paths are compared canonical. With `--follow-external-symlinks`
-    /// a symlink in a served folder is served too, so a path that goes through one is refused,
-    /// wherever it ends up. Nothing is created, so this is safe to run twice. A log format of
-    /// `off` never opens the file, so it is not checked.
+    /// that writes another line. See `served_path` for how the path is compared. Nothing is
+    /// created, so this is safe to run twice. A log format of `off` never opens the file, so it
+    /// is not checked.
     fn check_log_file(&self, roots: &Roots) -> Result<()> {
         let Some(file) = self.log_file.as_deref() else {
             return Ok(());
@@ -1392,16 +1385,7 @@ impl Config {
         if matches!(self.log_format()?, LogFormat::Off) {
             return Ok(());
         }
-        let Some(FollowedPath { real, mut links }) = follow_path(file) else {
-            return Ok(());
-        };
-        if !self.follow_external_symlinks {
-            links.clear();
-        }
-        let served = std::iter::once(real)
-            .chain(links)
-            .find_map(|path| Some((roots.base_of(&path)?, path)));
-        let Some((root_abs, real)) = served else {
+        let Some((root_abs, real)) = self.served_path(roots, file) else {
             return Ok(());
         };
         // The single served file holds nothing but itself.

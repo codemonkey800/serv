@@ -2135,6 +2135,49 @@ fn validate_tls_refuses_a_symlink_to_a_key_inside_the_served_folder() {
     );
 }
 
+/// A link in the served folder serves the key once links are followed, whether `--key` names the
+/// link or only goes through it.
+#[cfg(unix)]
+#[test]
+fn validate_tls_refuses_a_key_reached_through_a_link_in_the_served_folder() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let real = outside.path().join("key.pem");
+    let cert = outside.path().join("cert.pem");
+    std::fs::write(&real, "test key").unwrap();
+    std::fs::write(&cert, "test certificate").unwrap();
+    // A link in the root to the key, and a link outside to that link.
+    let link = root.path().join("key.pem");
+    symlink(&real, &link).unwrap();
+    let chain = outside.path().join("chain.pem");
+    symlink(&link, &chain).unwrap();
+    // A folder link in the root, on the way to the key.
+    let folder = root.path().join("conf");
+    symlink(outside.path(), &folder).unwrap();
+
+    let mut c = valid(&root);
+    c.tls = true;
+    c.cert = cert;
+    for key in [link, chain, folder.join("key.pem")] {
+        c.key = key.clone();
+        c.follow_external_symlinks = false;
+        c.validate().unwrap();
+
+        c.follow_external_symlinks = true;
+        let e = err_of(&c);
+        assert!(
+            e.contains("--key") && e.contains("inside the served folder"),
+            "{key:?}: {e}"
+        );
+    }
+
+    // The real key outside the folder is still fine.
+    c.key = real;
+    c.validate().unwrap();
+}
+
 #[tokio::test]
 async fn tls_starts_with_a_key_outside_the_served_folder() {
     let outside = tempfile::tempdir().unwrap();
