@@ -2442,6 +2442,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_new_target_must_really_be_in_the_root_its_path_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let mounts = ["A", "B"].map(|name| {
+            fs::create_dir(base.join(name)).unwrap();
+            crate::roots::Mount {
+                name: name.to_string(),
+                root: Root::new(base.join(name)).unwrap(),
+            }
+        });
+        let mut ctx = upload_ctx(&base);
+        ctx.roots = Arc::new(Roots::with_top(mounts.to_vec()));
+
+        let own = ctx.real_of_new(Path::new("A"), &base.join("A/new.txt"));
+        assert_eq!(own.unwrap(), Path::new("A/new.txt"));
+        // As when the folder asked for in `A` became a link into `B` after it was resolved.
+        let other = ctx.real_of_new(Path::new("A"), &base.join("B/new.txt"));
+        assert!(
+            matches!(other, Err(WriteError::Path(PathError::Forbidden))),
+            "{other:?}"
+        );
+    }
+
     /// Runs `finish_upload` for a file called `name` in `dir`, with `body` as the new bytes.
     fn finish(ctx: &Ctx, dir: &Path, name: &str, body: &str, on_conflict: OnConflict) -> Placed {
         let part_path = part(dir, body);
