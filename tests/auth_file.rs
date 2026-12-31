@@ -540,6 +540,23 @@ fn an_auth_file_reached_through_a_link_in_the_served_folder_is_refused() {
     validate_in(root.path(), &real, &["--follow-external-symlinks"]).unwrap();
 }
 
+/// `--auth-file <(...)` names a pipe: it is there, but no path leads to it, so no served folder
+/// holds it, not even `/`. Linux only, where `/dev/fd/N` is a link to a name that doesn't exist.
+/// macOS resolves `/dev/fd/N` to itself, a path inside `/`.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_auth_file_from_a_pipe_is_accepted_when_everything_is_served() {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    writer.write_all(b"alice:a-pw\n").unwrap();
+    drop(writer);
+    let file = PathBuf::from(format!("/dev/fd/{}", reader.as_raw_fd()));
+
+    validate_in(Path::new("/"), &file, &[]).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn loose_permissions_warn_and_do_not_refuse() {

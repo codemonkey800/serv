@@ -1099,6 +1099,29 @@ fn a_config_file_reached_through_a_link_in_the_served_folder_is_refused() {
     validate(&real, &["--follow-external-symlinks"]).unwrap();
 }
 
+/// `--config <(...)` names a pipe: it is there, but no path leads to it, so no served folder
+/// holds it, not even `/`. Linux only, where `/dev/fd/N` is a link to a name that doesn't exist.
+/// macOS resolves `/dev/fd/N` to itself, a path inside `/`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_config_file_from_a_pipe_is_accepted_when_everything_is_served() {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    writer.write_all(ALICE.as_bytes()).unwrap();
+    drop(writer);
+    let file = format!("/dev/fd/{}", reader.as_raw_fd());
+
+    let mut c = try_parse_env(&["--config", &file, "/"], &[]).unwrap();
+    c.validate().unwrap();
+
+    // `/dev/fd` is itself a link in the served folder, so following links still refuses it.
+    c.follow_external_symlinks = true;
+    let msg = c.validate().expect_err("a served link").to_string();
+    assert!(msg.contains("inside the served folder"), "{msg}");
+}
+
 #[test]
 fn a_file_user_error_names_the_key_and_the_file() {
     let (_d, res) = with_config("auth = [\"nocolon\"]\n", &[], &[]);

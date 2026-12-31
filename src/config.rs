@@ -937,7 +937,7 @@ impl Config {
         if !self.follow_external_symlinks {
             links.clear();
         }
-        std::iter::once(real)
+        real.into_iter()
             .chain(links)
             .find_map(|path| Some((roots.base_of(&path)?, path)))
     }
@@ -1482,10 +1482,12 @@ fn same_file_identity(a: &Path, b: &Path) -> std::io::Result<bool> {
 /// Where a path leads, and the symlinks it goes through on the way.
 struct FollowedPath {
     /// The canonical location of the file: the file itself when it exists, else its canonical
-    /// parent plus the file name.
-    real: PathBuf,
+    /// parent plus the file name. `None` for a file that is there but that no path names, such as
+    /// the pipe behind `<(...)`.
+    real: Option<PathBuf>,
     /// One per symlink met, in order: where the link itself is (its canonical folder plus its
-    /// name), then the names of the path still to come.
+    /// name), then the names of the path still to come. Those may hold a `..` that leaves the
+    /// link again.
     links: Vec<PathBuf>,
 }
 
@@ -1496,10 +1498,13 @@ fn follow_path(file: &Path) -> Option<FollowedPath> {
     let mut links = Vec::new();
     let end = walk_links(file, &mut links);
     let real = match file.canonicalize() {
-        Ok(real) => real,
+        Ok(real) => Some(real),
         Err(_) => {
             let end = end?;
-            end.parent()?.canonicalize().ok()?.join(end.file_name()?)
+            let built = end.parent()?.canonicalize().ok()?.join(end.file_name()?);
+            // A file that is there while the built path isn't has no path to compare. Linux
+            // links `/dev/fd/N` to names like `pipe:[1234]` that don't exist.
+            (file.metadata().is_err() || built.symlink_metadata().is_ok()).then_some(built)
         }
     };
     Some(FollowedPath { real, links })
