@@ -610,6 +610,37 @@ fn rule_folder_outcomes() {
     ));
 }
 
+/// The folder is named like a URL path, with `/` on every platform. The path that was looked up
+/// is a real one and keeps the platform's separators.
+#[test]
+fn rule_folder_names_a_nested_folder_with_slashes() {
+    use serv::access::parse_dir;
+    let dir = TempDir::new().unwrap();
+    fs::create_dir_all(dir.path().join("a")).unwrap();
+    fs::write(dir.path().join("a").join("f.txt"), "x").unwrap();
+    let root = Root::new(dir.path()).unwrap();
+
+    // `parse_dir` pushes one segment at a time, as startup does, so on Windows the path holds
+    // `a\nope`. `Path::new("a/nope")` would keep its `/` there and hide the difference.
+    let missing = rule_folder(&root, &parse_dir("a/nope").unwrap()).unwrap_err();
+    let looked = root.canon.join("a").join("nope");
+    assert_eq!(
+        missing.to_string(),
+        format!(
+            "the folder /a/nope does not exist: a folder is relative to the served folder, so \
+             {} was looked up",
+            looked.display()
+        )
+    );
+    let file = rule_folder(&root, &parse_dir("a/f.txt").unwrap()).unwrap_err();
+    assert_eq!(file.to_string(), "/a/f.txt is not a folder");
+
+    // The served root itself is `/`.
+    let (_d, one_file) = file_root("name");
+    let top = rule_folder(&one_file, &parse_dir("/").unwrap()).unwrap_err();
+    assert_eq!(top.to_string(), "/ is not a folder");
+}
+
 #[cfg(unix)]
 #[test]
 fn rule_folder_refuses_symlinks_but_allows_a_root_behind_one() {

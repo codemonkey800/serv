@@ -302,6 +302,24 @@ async fn a_caller_with_no_write_op_in_that_folder_is_403() {
     refused(patch(&srv, "/dav/a.txt", WIN32).await).await;
 }
 
+/// The refusal names the path like a URL, with `/` on every platform.
+#[tokio::test]
+async fn a_refusal_names_a_nested_path_with_slashes() {
+    let srv = with_rules().await;
+    srv.write("a/b/c.txt", b"x");
+    // Bob uploads into /drop only.
+    for (url, shown) in [("/dav/a/b/c.txt", "/a/b/c.txt"), ("/dav/", "/")] {
+        let res = send(&srv, "bob", "PROPPATCH", url, WIN32, &[]).await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{url}");
+        let body: serde_json::Value = res.json().await.expect("a JSON error");
+        assert_eq!(
+            body["message"],
+            format!("changing properties is not allowed at {shown}"),
+            "{url}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_caller_without_write_is_refused_before_parsing_properties() {
     let srv = with_rules().await;
