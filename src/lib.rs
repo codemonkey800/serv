@@ -181,10 +181,10 @@ async fn serve_with_shutdown<L: Into<Listener>>(
     }
     // Leftovers of an earlier run go whatever the rules say. Writes can leave partial uploads
     // or displaced folders, so a writable tree also needs periodic sweeps.
-    let sweeper = state.root.file.is_none().then(|| {
+    let sweeper = state.roots.file().is_none().then(|| {
         tokio::spawn(write::partial::run_sweeper(
             state.partials.clone(),
-            state.root.canon.clone(),
+            state.roots.clone(),
             state.config.upload_expiry(),
             state.access.any_write(),
         ))
@@ -195,8 +195,8 @@ async fn serve_with_shutdown<L: Into<Listener>>(
     let purger = state
         .config
         .trash()
-        .filter(|_| state.root.file.is_none())
-        .map(|expiry| tokio::spawn(write::trash::run_purger(state.root.canon.clone(), expiry)));
+        .filter(|_| state.roots.file().is_none())
+        .map(|expiry| tokio::spawn(write::trash::run_purger(state.roots.clone(), expiry)));
     let app = app(state);
     // One signal future, cloned per listener, so the grace timer below starts on the same signal.
     let signal = shutdown.wait().shared();

@@ -294,7 +294,7 @@ fn check_move(
         check_permissions(crosses_as_asked || crosses_for_real, Some(real_dest))
     };
     let trimmed_dest = dest.trim_end_matches('/');
-    let dir = match safe_path::resolve(&ctx.root, trimmed_dest, &ctx.opts()) {
+    let dir = match ctx.roots.resolve(trimmed_dest, &ctx.opts()) {
         Ok(d) => d,
         Err(e) => {
             if e == PathError::NotFound
@@ -320,7 +320,7 @@ fn check_move(
     if src.lmeta.is_symlink()
         && let Ok(link) = src.dir.read_link(OsStr::new(&src.name))
         && link.is_relative()
-        && escapes_root(&ctx.root.canon, &dir.fs_path, &link)
+        && escapes_root(ctx.base(&dir.fs_path)?, &dir.fs_path, &link)
     {
         return Err(WriteError::Path(PathError::Forbidden));
     }
@@ -338,9 +338,9 @@ fn check_move(
         return Err(WriteError::Conflict("already in that folder"));
     }
     let target = dir.fs_path.join(name);
-    safe_path::check_cache_target(&ctx.root, &ctx.names, &target)?;
+    ctx.roots.check_cache_target(&ctx.names, &target)?;
     // Act in the destination folder as it is now, reached without following a link.
-    let dest_dir = Folder::open(&ctx.root.canon, &dir.fs_path)?;
+    let dest_dir = Folder::open(ctx.base(&dir.fs_path)?, &dir.fs_path)?;
     let (replaced, case_only) = match dest_dir.lstat(OsStr::new(name)) {
         // A case-only rename on a case-insensitive filesystem sees the source itself.
         Ok(m) if same_folder && is_the_source(&src, name, &m) => (None, true),
@@ -477,7 +477,7 @@ fn verify_path(ctx: &Ctx, seen: &Seen) -> WriteResult<()> {
     #[cfg(unix)]
     let (kind, now_id) = {
         let (dir, name) =
-            Folder::open_parent(&ctx.root.canon, &seen.source).map_err(|e| match e {
+            Folder::open_parent(ctx.base(&seen.source)?, &seen.source).map_err(|e| match e {
                 WriteError::Path(PathError::NotFound) => WriteError::Conflict(SOURCE_CHANGED),
                 e => e,
             })?;
@@ -600,7 +600,9 @@ impl Displaced {
             // and upload placement proceed.
             let _mutation = MOVE_GATE.read().unwrap_or_else(PoisonError::into_inner);
             if ctx.partials.is_registered(&self.path, slot)
-                && remove_folder(&ctx.root.canon, &self.path).is_ok()
+                && ctx
+                    .base(&self.path)
+                    .is_ok_and(|root| remove_folder(root, &self.path).is_ok())
             {
                 ctx.partials.forget(&self.path, slot);
             }
@@ -618,6 +620,7 @@ mod tests {
     use super::*;
     use crate::access::{Access, Caller, Ops};
     use crate::names::NameFilter;
+    use crate::roots::Roots;
     use crate::safe_path::{PathError, Root};
 
     type CleanupHook = Box<dyn FnOnce(&Path)>;
@@ -629,7 +632,7 @@ mod tests {
 
     fn ctx_for(dir: &Path, dotfiles: bool, follow_external: bool) -> Ctx {
         Ctx {
-            root: Arc::new(Root::new(dir).unwrap()),
+            roots: Arc::new(Roots::single(Root::new(dir).unwrap())),
             target_locks: Arc::default(),
             partials: Arc::default(),
             body_idle_timeout: crate::server::BODY_IDLE_TIMEOUT,
@@ -900,7 +903,7 @@ mod tests {
         let expiry = Duration::from_secs(60);
         assert_eq!(
             ctx.partials
-                .sweep(&ctx.root.canon, SystemTime::now() + 2 * expiry, expiry),
+                .sweep(ctx.canon(), SystemTime::now() + 2 * expiry, expiry),
             usize::from(cfg!(unix))
         );
         assert_eq!(
@@ -1527,7 +1530,7 @@ mod tests {
     fn a_destination_swapped_for_a_link_is_refused() {
         let (tmp, ctx) = setup();
         let outside = tempfile::tempdir().unwrap();
-        let root = ctx.root.canon.clone();
+        let root = ctx.canon().to_path_buf();
         mkdir(&root, "d");
         write(&root, "a.txt", "hello");
         // The first open is the source's folder, the second the destination.
@@ -1543,7 +1546,7 @@ mod tests {
     fn a_source_folder_swapped_for_a_link_is_refused() {
         let (_tmp, ctx) = setup();
         let outside = tempfile::tempdir().unwrap();
-        let root = ctx.root.canon.clone();
+        let root = ctx.canon().to_path_buf();
         mkdir(&root, "sub");
         mkdir(&root, "d");
         write(outside.path(), "a.txt", "outside");
@@ -1559,7 +1562,7 @@ mod tests {
     #[test]
     fn a_source_folder_replaced_by_a_new_one_moves_nothing() {
         let (_tmp, ctx) = setup();
-        let root = ctx.root.canon.clone();
+        let root = ctx.canon().to_path_buf();
         mkdir(&root, "sub");
         mkdir(&root, "d");
         write(&root, "sub/a.txt", "inside");
@@ -1586,7 +1589,7 @@ mod tests {
         mkdir(tmp.path(), "d");
         write(tmp.path(), "a.txt", "hello");
         let prepared = prepare_move(&ctx, "/a.txt", "/d", Some("b.txt"), false).unwrap();
-        swap_for_link(&ctx.root.canon, "d", outside.path())();
+        swap_for_link(ctx.canon(), "d", outside.path())();
 
         // The name-based policy pass may refuse first; either way nothing leaves the root.
         assert!(prepared.execute(&ctx).is_err());
@@ -1599,7 +1602,7 @@ mod tests {
     fn replacing_a_folder_in_a_destination_swapped_for_a_link_changes_nothing() {
         let (_tmp, ctx) = setup();
         let outside = tempfile::tempdir().unwrap();
-        let root = ctx.root.canon.clone();
+        let root = ctx.canon().to_path_buf();
         mkdir(&root, "d/a");
         mkdir(&root, "a");
         write(&root, "a/f.txt", "source");

@@ -8,8 +8,8 @@ use std::path::Path;
 use multi_root_common::{RootsServer, spawn_roots, unpack};
 use reqwest::header::CONTENT_SECURITY_POLICY;
 use reqwest::{Method, StatusCode};
-use serde_json::Value;
-use serv::access::FileRule;
+use serde_json::{Value, json};
+use serv::access::{FileRule, Op};
 use serv::config::Config;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -821,4 +821,393 @@ async fn subtitles_beside_a_video_are_found_only_in_its_own_root() {
     };
     assert_eq!(tracks("A").await, ["/A/movie.fr.srt"]);
     assert_eq!(tracks("B").await, ["/B/movie.en.srt"]);
+}
+
+const TOP_READ_ONLY: &str =
+    "the top level only lists the served folders, so nothing can be changed there";
+
+/// Every file and folder under `dir` with its bytes, and every link with its target: equal
+/// before and after means that nothing was created, changed or removed.
+fn contents(dir: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut paths = vec![dir.to_path_buf()];
+    while let Some(path) = paths.pop() {
+        let meta = std::fs::symlink_metadata(&path).expect("stat");
+        let what = if meta.is_dir() {
+            let entries = std::fs::read_dir(&path).expect("read folder");
+            paths.extend(entries.map(|e| e.expect("entry").path()));
+            b"folder".to_vec()
+        } else if meta.is_symlink() {
+            let target = std::fs::read_link(&path).expect("read link");
+            format!("link to {}", target.display()).into_bytes()
+        } else {
+            std::fs::read(&path).expect("read file")
+        };
+        out.insert(path, what);
+    }
+    out
+}
+
+/// A write as `alice`: the status and the body.
+async fn send(
+    server: &RootsServer,
+    method: Method,
+    target: &str,
+    body: Option<Value>,
+) -> (StatusCode, String) {
+    let mut request = server
+        .client
+        .request(method, format!("{}{target}", server.url))
+        .basic_auth("alice", Some("pw"))
+        .header("X-Serv-Write", "1")
+        .header("Upload-Offset", "0")
+        .header("Upload-Length", "3");
+    request = match body {
+        Some(body) => request.json(&body),
+        None => request.body("new"),
+    };
+    let response = request.send().await.expect("request");
+    (response.status(), response.text().await.expect("body"))
+}
+
+/// The API writes of one new or changed thing in the folder `dir`, the last naming `dir/f.txt`.
+fn api_writes(dir: &str) -> Vec<(Method, String, Option<Value>)> {
+    let file = format!("{dir}/f.txt");
+    let upload = format!("/__serv/api/fs/upload?path={dir}&name=new.txt");
+    let edit = format!("/__serv/api/fs/edit?path={dir}&name=f.txt&onConflict=overwrite");
+    let post = |route: &str, body: Value| {
+        let target = format!("/__serv/api/fs/{route}");
+        (Method::POST, target, Some(body))
+    };
+    vec![
+        (Method::PUT, upload.clone(), None),
+        (Method::PATCH, upload, None),
+        (Method::PUT, edit, None),
+        post("mkdir", json!({"path": dir, "name": "new"})),
+        post("rename", json!({"path": file, "newName": "g.txt"})),
+        post("delete", json!({"path": file, "recursive": true})),
+    ]
+}
+
+/// Every door refuses a write to the top level with its own message.
+#[tokio::test]
+async fn the_top_level_refuses_every_write() {
+    // With and without a rule at `/` that grants the operation.
+    for rule_at_top in [true, false] {
+        let server = spawn_roots(&["A", "B"], |base, c| {
+            write(base, "A/f.txt", "a");
+            write(base, "B/f.txt", "b");
+            c.webdav = true;
+            let top = if rule_at_top { "all" } else { "read" };
+            rules(c, &[("/", &[("alice", top)]), ("A", &[("alice", "all")])]);
+        })
+        .await;
+        server.get("/__serv/api/info").await;
+        let before = contents(&server.base);
+
+        let mut requests = Vec::new();
+        // Uploads and edits of a new name at the top, and of a name that starts with no root.
+        for name in ["new.txt", "nope/new.txt", "C/new.txt"] {
+            let upload = format!("/__serv/api/fs/upload?path=/&name={name}");
+            requests.push((Method::PUT, upload.clone(), None));
+            requests.push((Method::PATCH, upload.clone(), None));
+            requests.push((Method::DELETE, upload, None));
+        }
+        let post = |route: &str, body: Value| {
+            let target = format!("/__serv/api/fs/{route}");
+            (Method::POST, target, Some(body))
+        };
+        requests.extend([
+            // A root's own name is no upload into it.
+            (
+                Method::PUT,
+                "/__serv/api/fs/upload?path=/&name=A".into(),
+                None,
+            ),
+            (
+                Method::PUT,
+                "/__serv/api/fs/edit?path=/&name=new.txt".into(),
+                None,
+            ),
+            post("mkdir", json!({"path": "/", "name": "new"})),
+            post("mkdir", json!({"path": "/", "name": "A"})),
+            // The raw doors.
+            (Method::PUT, "/new.txt".into(), None),
+            (Method::PUT, "/A".into(), None),
+            (Method::PUT, "/nope/new.txt".into(), None),
+            (Method::PATCH, "/new.txt".into(), None),
+            (
+                Method::DELETE,
+                "/__serv/api/fs/upload?path=/&name=A".into(),
+                None,
+            ),
+            // The roots themselves.
+            post("rename", json!({"path": "/A", "newName": "C"})),
+            post("rename", json!({"path": "/A/", "newName": "C"})),
+            post("delete", json!({"path": "/A", "recursive": true})),
+            post("delete", json!({"path": "/", "recursive": true})),
+            post("move", json!({"path": "/A", "dest": "/B"})),
+        ]);
+        for (method, target, body) in requests {
+            let (status, answer) = send(&server, method.clone(), &target, body).await;
+            let what = format!("{method} {target} ({rule_at_top}): {answer}");
+            assert_eq!(status, StatusCode::FORBIDDEN, "{what}");
+            assert!(answer.contains(TOP_READ_ONLY), "{what}");
+        }
+        // WebDAV checks the rules itself first, in words of its own.
+        for (method, target) in [(Method::PUT, "/dav/new.txt"), (Method::DELETE, "/dav/A")] {
+            let (status, answer) = send(&server, method, target, None).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{target}: {answer}");
+        }
+        // `HEAD` has no body to say why.
+        let head = "/__serv/api/fs/upload?path=/&name=new.txt";
+        let (status, _) = send(&server, Method::HEAD, head, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(contents(&server.base), before);
+    }
+}
+
+/// No write reaches `B` through the link `A/link`, or `A/alias.txt`, with or without the flag
+/// that lets reads follow them.
+#[cfg(unix)]
+#[tokio::test]
+async fn writes_never_follow_a_link_into_another_root() {
+    for follow in [false, true] {
+        let server = spawn_roots(&["A", "B"], |base, c| {
+            write(base, "B/sub/f.txt", "b");
+            link(base, "B/sub", "A/link");
+            link(base, "B/sub/f.txt", "A/alias.txt");
+            c.auth = vec!["alice:pw".into()];
+            c.write = true;
+            c.follow_external_symlinks = follow;
+        })
+        .await;
+        server.get("/__serv/api/info").await;
+        let before = contents(&server.base);
+
+        let mut requests = api_writes("/A/link");
+        for (path, name) in [("/A", "link/new.txt"), ("/", "A/link/new.txt")] {
+            let upload = format!("/__serv/api/fs/upload?path={path}&name={name}");
+            requests.push((Method::PUT, upload.clone(), None));
+            requests.push((Method::PATCH, upload, None));
+        }
+        requests.extend([
+            (Method::PUT, "/A/link/new.txt".into(), None),
+            (Method::PATCH, "/A/link/new.txt".into(), None),
+            (Method::PUT, "/A/link/deep/new.txt".into(), None),
+            // The link to a file is no way to that file either.
+            (
+                Method::PUT,
+                "/__serv/api/fs/upload?path=/A&name=alias.txt&onConflict=overwrite".into(),
+                None,
+            ),
+            (
+                Method::PUT,
+                "/__serv/api/fs/edit?path=/A&name=alias.txt&onConflict=overwrite".into(),
+                None,
+            ),
+            (Method::PUT, "/A/alias.txt".into(), None),
+        ]);
+        for (method, target, body) in requests {
+            let (status, answer) = send(&server, method.clone(), &target, body).await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "{method} {target} ({follow}): {answer}"
+            );
+        }
+        assert_eq!(contents(&server.base), before);
+
+        // Deleting the link removes the link alone.
+        let delete = json!({"path": "/A/link", "recursive": true});
+        let (status, answer) =
+            send(&server, Method::POST, "/__serv/api/fs/delete", Some(delete)).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert!(std::fs::symlink_metadata(server.path("A/link")).is_err());
+        assert_eq!(
+            std::fs::read_to_string(server.path("B/sub/f.txt")).unwrap(),
+            "b"
+        );
+    }
+}
+
+#[tokio::test]
+async fn allow_upload_dir_is_scoped_to_its_root() {
+    let server = spawn_roots(&["A", "B"], |base, c| {
+        std::fs::create_dir_all(base.join("A/inbox")).unwrap();
+        std::fs::create_dir_all(base.join("B/inbox")).unwrap();
+        c.auth = vec!["alice:pw".into()];
+        c.allow_dirs = vec![(Op::Upload, "A/inbox".into())];
+    })
+    .await;
+    let upload = |path: &str| format!("/__serv/api/fs/upload?path={path}&name=new.txt");
+    let (status, answer) = send(&server, Method::PUT, &upload("/A/inbox"), None).await;
+    assert!(status.is_success(), "{status}: {answer}");
+    for path in ["/B/inbox", "/B", "/A"] {
+        let (status, _) = send(&server, Method::PUT, &upload(path), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+    }
+    let from_top = "/__serv/api/fs/upload?path=/&name=B/inbox/new.txt";
+    let (status, _) = send(&server, Method::PUT, from_top, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        std::fs::read_dir(server.path("B/inbox")).unwrap().count(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn a_write_rule_in_one_root_grants_nothing_in_another() {
+    let server = spawn_roots(&["A", "B"], |base, c| {
+        write(base, "A/d/f.txt", "a");
+        write(base, "B/d/f.txt", "b");
+        rules(
+            c,
+            &[("/", &[("alice", "read")]), ("A", &[("alice", "all")])],
+        );
+    })
+    .await;
+    server.get("/__serv/api/info").await;
+    let before = contents(&server.path("B"));
+    for (method, target, body) in api_writes("/B/d") {
+        let (status, answer) = send(&server, method.clone(), &target, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {target}: {answer}");
+    }
+    for target in [
+        "/B/d/new.txt",
+        "/__serv/api/fs/upload?path=/&name=B/new.txt",
+    ] {
+        let (status, _) = send(&server, Method::PUT, target, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{target}");
+    }
+    assert_eq!(contents(&server.path("B")), before);
+    // The same writes go through where the rule is.
+    let upload = "/__serv/api/fs/upload?path=/A/d&name=new.txt";
+    let (status, answer) = send(&server, Method::PUT, upload, None).await;
+    assert!(status.is_success(), "{status}: {answer}");
+}
+
+#[tokio::test]
+async fn a_folder_with_a_rule_in_its_root_is_still_pinned() {
+    let server = spawn_roots(&["A", "B"], |base, c| {
+        std::fs::create_dir_all(base.join("A/keep/inner")).unwrap();
+        std::fs::create_dir_all(base.join("B/keep/inner")).unwrap();
+        rules(
+            c,
+            &[
+                ("/", &[("alice", "all")]),
+                ("A/keep/inner", &[("alice", "all")]),
+            ],
+        );
+    })
+    .await;
+    for folder in ["/A/keep", "/A/keep/inner"] {
+        for (route, body) in [
+            ("delete", json!({"path": folder, "recursive": true})),
+            ("rename", json!({"path": folder, "newName": "moved"})),
+        ] {
+            let target = format!("/__serv/api/fs/{route}");
+            let (status, answer) = send(&server, Method::POST, &target, Some(body)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{route} {folder}: {answer}");
+            assert!(answer.contains("access rule"), "{answer}");
+        }
+    }
+    assert!(server.path("A/keep/inner").is_dir());
+    // The same path in the other root has no rule.
+    let delete = json!({"path": "/B/keep", "recursive": false});
+    let (status, _) = send(&server, Method::POST, "/__serv/api/fs/delete", Some(delete)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "not empty, but not pinned");
+    let rename = json!({"path": "/B/keep", "newName": "moved"});
+    let (status, answer) = send(&server, Method::POST, "/__serv/api/fs/rename", Some(rename)).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn trash_and_part_files_are_hidden_in_every_root() {
+    const PART: &str = ".serv-upload-0123456789abcdef0123456789abcdef.part";
+    let server = spawn_roots(&["A", "B"], |base, c| {
+        for root in ["A", "B"] {
+            write(base, &format!("{root}/f.txt"), "f");
+            write(base, &format!("{root}/{PART}"), SECRET);
+        }
+        c.auth = vec!["alice:pw".into()];
+        c.write = true;
+        c.trash = true;
+    })
+    .await;
+    for root in ["A", "B"] {
+        let delete = json!({"path": format!("/{root}/f.txt")});
+        let (status, answer) =
+            send(&server, Method::POST, "/__serv/api/fs/delete", Some(delete)).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert!(server.path(root).join(".serv-trash").is_dir());
+        assert!(
+            names(&server, "alice", &format!("/{root}/"))
+                .await
+                .is_empty()
+        );
+        for hidden in [".serv-trash/", PART] {
+            let path = format!("/{root}/{hidden}");
+            assert_eq!(
+                status_of_get(&server, &path).await,
+                StatusCode::NOT_FOUND,
+                "{path}"
+            );
+        }
+        let into = format!("/__serv/api/fs/upload?path=/{root}/.serv-trash&name=new.txt");
+        let (status, _) = send(&server, Method::PUT, &into, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{into}");
+    }
+}
+
+/// The status of a `GET` as `alice`, whose body holds nothing secret.
+#[cfg(unix)]
+async fn status_of_get(server: &RootsServer, path: &str) -> StatusCode {
+    status(server, "alice", path).await
+}
+
+#[tokio::test]
+async fn a_name_reserved_for_serv_cannot_be_created_in_any_root() {
+    let server = spawn_roots(&["A", "B"], |base, c| {
+        write(base, "A/f.txt", "a");
+        write(base, "B/f.txt", "b");
+        c.auth = vec!["alice:pw".into()];
+        c.write = true;
+    })
+    .await;
+    server.get("/__serv/api/info").await;
+    let before = contents(&server.base);
+    for root in ["A", "B"] {
+        for name in [".serv-trash", ".serv-upload-x.part"] {
+            let mut requests = vec![
+                (
+                    Method::PUT,
+                    format!("/__serv/api/fs/upload?path=/{root}&name={name}"),
+                    None,
+                ),
+                (
+                    Method::PUT,
+                    format!("/__serv/api/fs/upload?path=/&name={root}/{name}/x"),
+                    None,
+                ),
+            ];
+            requests.push((
+                Method::POST,
+                "/__serv/api/fs/mkdir".into(),
+                Some(json!({"path": format!("/{root}"), "name": name})),
+            ));
+            requests.push((
+                Method::POST,
+                "/__serv/api/fs/rename".into(),
+                Some(json!({"path": format!("/{root}/f.txt"), "newName": name})),
+            ));
+            for (method, target, body) in requests {
+                let (status, answer) = send(&server, method, &target, body).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{target}: {answer}");
+                assert!(answer.contains("reserved"), "{answer}");
+            }
+        }
+    }
+    assert_eq!(contents(&server.base), before);
 }

@@ -34,14 +34,9 @@ pub struct RootsServer {
     _tmp: tempfile::TempDir,
 }
 
-/// Makes the folders `roots` in a temp folder outside the repo and serves them on 127.0.0.1:0.
-/// `f` gets that folder to add files to, and the config to change, before startup.
-pub async fn spawn_roots(roots: &[&str], f: impl FnOnce(&Path, &mut Config)) -> RootsServer {
-    let (tmp, base) = tree(roots);
-    let cache = tempfile::tempdir().expect("temp cache");
-    let mut config = config(&base, roots);
-    config.cache_dir = cache.path().to_path_buf();
-    f(&base, &mut config);
+/// Serves `config` on 127.0.0.1:0 and returns the base URL. Called again with the same folders,
+/// it stands for a restart.
+pub async fn serve(config: Config) -> String {
     config.validate().expect("test config must validate");
     let scheme = config.scheme();
     let listeners = serv::server::bind(&config).await.expect("bind 127.0.0.1:0");
@@ -51,12 +46,24 @@ pub async fn spawn_roots(roots: &[&str], f: impl FnOnce(&Path, &mut Config)) -> 
             eprintln!("test server exited: {e:#}");
         }
     });
+    format!("{scheme}://{addr}")
+}
+
+/// Makes the folders `roots` in a temp folder outside the repo and serves them on 127.0.0.1:0.
+/// `f` gets that folder to add files to, and the config to change, before startup.
+pub async fn spawn_roots(roots: &[&str], f: impl FnOnce(&Path, &mut Config)) -> RootsServer {
+    let (tmp, base) = tree(roots);
+    let cache = tempfile::tempdir().expect("temp cache");
+    let mut config = config(&base, roots);
+    config.cache_dir = cache.path().to_path_buf();
+    f(&base, &mut config);
+    let url = serve(config).await;
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("reqwest client");
     RootsServer {
-        url: format!("{scheme}://{addr}"),
+        url,
         base,
         cache,
         client,

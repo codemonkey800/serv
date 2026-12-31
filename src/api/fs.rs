@@ -246,7 +246,7 @@ pub fn raw_put_on(s: &AppState) -> bool {
     s.users.has_passwords()
         && s.access.any_upload()
         && s.config.proxy.is_none()
-        && s.root.file.is_none()
+        && s.roots.file().is_none()
 }
 
 /// `PUT <path>`: saves the body as the file the URL names, like `PUT /__serv/api/fs/upload`
@@ -544,7 +544,7 @@ pub async fn delete(State(s): State<AppState>, req: Request) -> Response {
 
 pub(crate) fn ctx(s: &AppState, caller: Caller) -> Ctx {
     Ctx {
-        root: s.root.clone(),
+        roots: s.roots.clone(),
         target_locks: s.target_locks.clone(),
         partials: s.partials.clone(),
         body_idle_timeout: s.config.conn_limits.body_idle_timeout,

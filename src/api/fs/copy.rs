@@ -3,6 +3,7 @@
 //! `COPY` ([`crate::dav::copy`]), in its two modes that remove nothing. This route resolves the
 //! source, builds the job and turns the outcome into JSON.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -87,7 +88,7 @@ async fn run(s: &AppState, req: Request, limits: Limits) -> Result<Response, Res
     if resolved.is_symlink {
         return Err(forbidden("symlinks can't be copied"));
     }
-    let Some(real) = s.root.rel_of(&resolved.fs_path).map(ToOwned::to_owned) else {
+    let Some(real) = s.roots.rel_of(&resolved.fs_path).map(Cow::into_owned) else {
         return Err(crate::api::path_error(PathError::Forbidden));
     };
 

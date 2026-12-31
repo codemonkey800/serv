@@ -6,6 +6,9 @@
 //! the rule of its real location, and a rename or delete of a folder that has its own rule, or
 //! holds one, is refused. An upload may need `mkdir` and `delete` too.
 //!
+//! With several roots a write stays in the root its path names, and the virtual top level takes
+//! none (see [`TOP_READ_ONLY`]).
+//!
 //! The filesystem side of the `/__serv/api/fs/*` routes. Everything here is blocking; the
 //! handlers in [`crate::api::fs`] call it from `spawn_blocking`. Every path is resolved with
 //! the follow flag off, so writes never leave the root through a symlink.
@@ -17,6 +20,7 @@
 //! [`Folder`] is a canonical path and the callers' rechecks apply. What is left name-based on
 //! purpose (response building, preconditions, advisory pre-passes) reads but does not mutate.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs;
@@ -32,7 +36,7 @@ use crate::api::list::{Entry, link_target};
 use crate::files::mime;
 use crate::names::{Excluded, NameFilter};
 use crate::roots::Roots;
-use crate::safe_path::{self, PathError, ResolveOpts, Resolved, Root};
+use crate::safe_path::{self, PathError, ResolveOpts, Resolved};
 
 mod folder;
 mod mode;
@@ -152,7 +156,7 @@ impl Drop for TargetLockCleanup<'_> {
 /// What every write op needs from the app state.
 #[derive(Debug, Clone)]
 pub struct Ctx {
-    pub root: Arc<Root>,
+    pub roots: Arc<Roots>,
     pub target_locks: Arc<TargetLocks>,
     pub partials: Arc<Partials>,
     pub body_idle_timeout: std::time::Duration,
@@ -179,9 +183,52 @@ pub struct Ctx {
 }
 
 impl Ctx {
-    /// `root` as the read helpers take it.
-    pub(crate) fn roots(&self) -> Roots {
-        Roots::single(Root::clone(&self.root))
+    /// The canonical folder of the root holding `path`, to open folders from.
+    pub(crate) fn base(&self, path: &Path) -> WriteResult<&Path> {
+        self.roots
+            .base_of(path)
+            .ok_or(WriteError::Path(PathError::Forbidden))
+    }
+
+    /// The filesystem path of the root-relative `rel` (virtual with a top level).
+    pub(crate) fn fs_path(&self, rel: &Path) -> WriteResult<PathBuf> {
+        self.roots
+            .fs_path(rel)
+            .ok_or(WriteError::Path(PathError::Forbidden))
+    }
+
+    /// Refuses a change in the virtual top level: `asked`, the folder that would change, is `/`.
+    pub(crate) fn check_not_top(&self, asked: &Path) -> WriteResult<()> {
+        if self.roots.has_top() && asked.as_os_str().is_empty() {
+            return Err(WriteError::Forbidden(TOP_READ_ONLY));
+        }
+        Ok(())
+    }
+
+    /// [`Roots::rebase_new`]: an upload into `/` whose name starts with a root goes into that
+    /// root, and any other into `/` is refused.
+    fn rebase<'a>(&self, path: &'a str, rel_name: &'a str) -> WriteResult<(Cow<'a, str>, &'a str)> {
+        self.roots.rebase_new(path, rel_name).map_err(|e| match e {
+            PathError::Forbidden => WriteError::Forbidden(TOP_READ_ONLY),
+            e => e.into(),
+        })
+    }
+
+    /// The real location of `target`, which may not exist yet, for a write asked for at `asked`.
+    /// It has to be in the root `asked` names, so a folder swapped for a link into another root
+    /// since it was resolved takes nothing there.
+    fn real_of_new(&self, asked: &Path, target: &Path) -> WriteResult<PathBuf> {
+        let real = self.roots.real_of_new(target)?;
+        if self.roots.has_top() && real.components().next() != asked.components().next() {
+            return Err(PathError::Forbidden.into());
+        }
+        Ok(real)
+    }
+
+    /// The served folder, in the tests of a single root.
+    #[cfg(test)]
+    pub(crate) fn canon(&self) -> &Path {
+        &self.roots.mounts()[0].root.canon
     }
 
     /// What is at `target` now, as `GET` would describe it, with the tags of the precompressed
@@ -189,7 +236,7 @@ impl Ctx {
     fn current(&self, target: &Path) -> Option<Current> {
         let mut cur = Current::at(target)?;
         cur.alt_etags = crate::files::sibling_etags(
-            &self.roots(),
+            &self.roots,
             &self.names,
             &self.access,
             &self.caller,
@@ -248,9 +295,9 @@ impl Ctx {
 
     /// The root-relative real location of a resolved (canonical) path.
     fn real_of(&self, resolved: &Resolved) -> WriteResult<PathBuf> {
-        self.root
+        self.roots
             .rel_of(&resolved.fs_path)
-            .map(Path::to_path_buf)
+            .map(Cow::into_owned)
             .ok_or(WriteError::Path(PathError::Forbidden))
     }
 
@@ -264,7 +311,9 @@ impl Ctx {
         let real = src.real_parent.join(&src.name);
         if self.names.has_hidden_cache()
             && (self.names.contains_cache(&real)
-                || safe_path::real_of_new(&self.root, &src.path)
+                || self
+                    .roots
+                    .real_of_new(&src.path)
                     .is_ok_and(|real| self.names.contains_cache(&real)))
         {
             return Err(WriteError::Forbidden(
@@ -273,7 +322,7 @@ impl Ctx {
         }
         if self.access.has_rule_within(&asked)
             || self.access.has_rule_within(&real)
-            || is_rule_folder_or_ancestor(&self.root, &self.access, &src.path, &src.lmeta)
+            || is_rule_folder_or_ancestor(&self.roots, &self.access, &src.path, &src.lmeta)
         {
             return Err(WriteError::Forbidden(PINNED));
         }
@@ -282,15 +331,15 @@ impl Ctx {
 
     /// As for reads, a missing path can still have a real rule through an existing ancestor.
     fn real_when_missing(&self, asked: &Path) -> Option<PathBuf> {
-        if self.access.rule_count() < 2 || self.root.file.is_some() {
+        if self.access.rule_count() < 2 || self.roots.file().is_some() {
             return None;
         }
-        safe_path::real_of_new(&self.root, &self.root.canon.join(asked)).ok()
+        self.roots.real_of_new(&self.roots.fs_path(asked)?).ok()
     }
 
     /// The caller has already checked the operation at its requested location.
     fn resolve(&self, path: &str, op: Op, asked: &Path) -> WriteResult<Resolved> {
-        match safe_path::resolve(&self.root, path, &self.opts()) {
+        match self.roots.resolve(path, &self.opts()) {
             Ok(resolved) => Ok(resolved),
             Err(e) => {
                 if e == PathError::NotFound
@@ -362,10 +411,19 @@ impl Ctx {
         } else {
             None
         };
+        // A target outside every root has no folder rule.
+        let readable = |c: &Path| {
+            self.roots
+                .rel_of(c)
+                .is_none_or(|real| self.access.can(&self.caller, &real, Op::Read))
+        };
         let meta = match &canon {
+            // A target in another root is as external as one outside every root, and its rules
+            // hold.
             Some(c)
-                if !self.names.hides_path(&self.root.canon, c)
-                    && (self.follow_external || c.starts_with(&self.root.canon)) =>
+                if !self.roots.hides(&self.names, c)
+                    && (self.roots.stays_in_root(path, c)
+                        || (self.follow_external && readable(c))) =>
             {
                 fs::metadata(path).unwrap_or(lmeta)
             }
@@ -374,13 +432,8 @@ impl Ctx {
         // A broken link, or one that can't be shown, gets no target.
         let target = canon
             .filter(|_| self.show_dir)
-            .filter(|c| {
-                // A target outside the root has no folder rule.
-                self.root
-                    .rel_of(c)
-                    .is_none_or(|real| self.access.can(&self.caller, real, Op::Read))
-            })
-            .and_then(|c| link_target(&self.roots(), &c, meta.is_dir(), &self.names));
+            .filter(|c| readable(c))
+            .and_then(|c| link_target(&self.roots, &c, meta.is_dir(), &self.names));
         let overrides = self.mimetypes.as_deref().map(mime::load_overrides);
         Ok(Entry::new(
             dir_rel,
@@ -392,6 +445,10 @@ impl Ctx {
         ))
     }
 }
+
+/// Why nothing can be changed in the virtual top level of several roots.
+pub(crate) const TOP_READ_ONLY: &str =
+    "the top level only lists the served folders, so nothing can be changed there";
 
 /// A `mkdir` whose name is taken.
 pub(crate) const NAME_EXISTS: &str = "the name already exists";
@@ -417,7 +474,8 @@ struct Existing {
 }
 
 /// Locates an existing entry from a percent-encoded request path, after checking that the
-/// caller may do `op` in the folder holding it, as asked and for real. The root gives 400.
+/// caller may do `op` in the folder holding it, as asked and for real. The root gives 400. With
+/// a top level, it and the roots in it are a 403.
 fn locate(ctx: &Ctx, op: Op, url_path: &str) -> WriteResult<Existing> {
     let trimmed = url_path.trim_end_matches('/');
     let (parent_raw, last_raw) = trimmed.rsplit_once('/').unwrap_or(("", trimmed));
@@ -426,6 +484,7 @@ fn locate(ctx: &Ctx, op: Op, url_path: &str) -> WriteResult<Existing> {
         .map_err(|_| WriteError::Path(PathError::BadRequest))?
         .into_owned();
     if name.is_empty() {
+        ctx.check_not_top(Path::new(""))?;
         return Err(WriteError::BadRequest("the root can't be changed"));
     }
     safe_path::validate_name(&name)?;
@@ -438,6 +497,8 @@ fn locate(ctx: &Ctx, op: Op, url_path: &str) -> WriteResult<Existing> {
         parent_raw
     };
     let asked_parent = safe_path::asked(parent_raw, &ctx.names)?;
+    // A root can't be renamed, moved or deleted.
+    ctx.check_not_top(&asked_parent)?;
     ctx.check_asked(op, &asked_parent)?;
     let parent = ctx.resolve(parent_raw, op, &asked_parent)?;
     let real_parent = ctx.real_of(&parent)?;
@@ -446,8 +507,8 @@ fn locate(ctx: &Ctx, op: Op, url_path: &str) -> WriteResult<Existing> {
         return Err(WriteError::Path(PathError::NotFound));
     }
     let path = parent.fs_path.join(&name);
-    safe_path::check_cache_target(&ctx.root, &ctx.names, &path)?;
-    let dir = Folder::open(&ctx.root.canon, &parent.fs_path)?;
+    ctx.roots.check_cache_target(&ctx.names, &path)?;
+    let dir = Folder::open(ctx.base(&parent.fs_path)?, &parent.fs_path)?;
     let lmeta = dir.lstat(OsStr::new(&name))?;
     Ok(Existing {
         parent,
@@ -466,6 +527,7 @@ pub fn mkdir(ctx: &Ctx, path: &str, name: &str) -> WriteResult<Entry> {
     ctx.check_new_name(name)?;
     let _mutation = MOVE_GATE.read().unwrap_or_else(PoisonError::into_inner);
     let asked = safe_path::asked(path, &ctx.names)?;
+    ctx.check_not_top(&asked)?;
     ctx.check_reserved(&asked, name)?;
     ctx.check_asked(Op::Mkdir, &asked)?;
     let dir = ctx.folder(path, Op::Mkdir, &asked)?;
@@ -476,20 +538,20 @@ pub fn mkdir(ctx: &Ctx, path: &str, name: &str) -> WriteResult<Entry> {
     }
     let target = dir.fs_path.join(name);
     // Act in the folder as it is now, reached without following a link.
-    let holder = Folder::open(&ctx.root.canon, &dir.fs_path)?;
+    let holder = Folder::open(ctx.base(&dir.fs_path)?, &dir.fs_path)?;
     let name_os = OsStr::new(name);
     // Keep the existing refusal for a dangling or out-of-root link at the new name.
     match holder.lstat(name_os) {
         Ok(meta) if meta.is_symlink() => {
             let dest = fs::canonicalize(&target).map_err(|_| PathError::Forbidden)?;
-            if ctx.root.rel_of(&dest).is_none() {
+            if !ctx.roots.stays_in_root(&target, &dest) {
                 return Err(PathError::Forbidden.into());
             }
         }
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(PathError::Forbidden.into()),
         _ => {}
     }
-    safe_path::check_cache_target(&ctx.root, &ctx.names, &target)?;
+    ctx.roots.check_cache_target(&ctx.names, &target)?;
     holder.mkdir(name_os).map_err(|e| match e.kind() {
         io::ErrorKind::AlreadyExists => WriteError::Conflict(NAME_EXISTS),
         _ => e.into(),
@@ -506,7 +568,7 @@ pub fn rename(ctx: &Ctx, path: &str, new_name: &str) -> WriteResult<Entry> {
     ctx.check_reserved(&src.asked_parent, new_name)?;
     ctx.check_pinned(&src)?;
     let dst = src.parent.fs_path.join(new_name);
-    safe_path::check_cache_target(&ctx.root, &ctx.names, &dst)?;
+    ctx.roots.check_cache_target(&ctx.names, &dst)?;
     let (from, to) = (OsStr::new(&src.name), OsStr::new(new_name));
     match src.dir.lstat(to) {
         // A case-only rename on a case-insensitive filesystem sees the source itself.
@@ -682,7 +744,7 @@ fn remove_for_good(ctx: &Ctx, src: &Existing, recursive: bool) -> WriteResult<()
 /// Each rule folder, and each of its ancestors below the root, is compared by file identity
 /// (device and inode on Unix, canonical path elsewhere). `folder` is the entry at `path`, as read
 /// without following a link.
-fn is_rule_folder_or_ancestor(root: &Root, access: &Access, path: &Path, folder: &Stat) -> bool {
+fn is_rule_folder_or_ancestor(roots: &Roots, access: &Access, path: &Path, folder: &Stat) -> bool {
     let canon = if cfg!(unix) {
         None
     } else {
@@ -697,7 +759,9 @@ fn is_rule_folder_or_ancestor(root: &Root, access: &Access, path: &Path, folder:
                 continue;
             }
             seen.push(cur.clone());
-            let full = root.canon.join(&cur);
+            let Some(full) = roots.fs_path(&cur) else {
+                continue;
+            };
             let same = match &canon {
                 Some(c) => fs::canonicalize(&full).is_ok_and(|f| &f == c),
                 None => fs::metadata(&full).is_ok_and(|m| folder.same_entry(&Stat::from(&m))),
@@ -1020,6 +1084,8 @@ fn prepare(
     // The names are checked first, so a `..` never reaches the rule lookup.
     safe_path::validate_rel_name(rel_name)?;
     ctx.check_new_name(rel_name)?;
+    let (path, rel_name) = ctx.rebase(path, rel_name)?;
+    let path = path.as_ref();
     let (subdirs, file_name) = rel_name.rsplit_once('/').unwrap_or(("", rel_name));
     let subdirs: Vec<&str> = subdirs.split('/').filter(|n| !n.is_empty()).collect();
 
@@ -1032,12 +1098,12 @@ fn prepare(
     // Upload preparation can itself create missing ancestor folders.
     let _mutation = MOVE_GATE.read().unwrap_or_else(PoisonError::into_inner);
     let dir = ctx.folder(path, op, &asked_dir)?;
-    let target = safe_path::resolve_new(&ctx.root, path, rel_name)?;
-    safe_path::check_cache_target(&ctx.root, &ctx.names, &target)?;
+    let target = ctx.roots.resolve_new(path, rel_name)?;
+    ctx.roots.check_cache_target(&ctx.names, &target)?;
     let Some(target_dir) = target.parent() else {
         return Err(WriteError::BadRequest("invalid name"));
     };
-    let real_dir = safe_path::real_of_new(&ctx.root, target_dir)?;
+    let real_dir = ctx.real_of_new(&asked_dir, target_dir)?;
     ctx.check_real(op, &asked_dir, &real_dir)?;
 
     // Every folder the upload has to create needs `mkdir` in its parent. `missing` counts the
@@ -1053,7 +1119,7 @@ fn prepare(
             missing = subdirs.len() - index;
         }
         if missing > 0 {
-            let cur_real = safe_path::real_of_new(&ctx.root, &cur_fs)?;
+            let cur_real = ctx.real_of_new(&asked_dir, &cur_fs)?;
             if !ctx.holds(Op::Mkdir, &cur_asked, &cur_real) {
                 return Err(mkdir_refused(ctx, &cur_asked));
             }
@@ -1065,9 +1131,9 @@ fn prepare(
     // The folder the file goes in, as it really is, opened without following a link on the way.
     // The target is looked at through this handle, so it is the entry in the folder that was
     // checked above. A folder still to be made has no target yet.
-    let target_dir = ctx.root.canon.join(&real_dir);
+    let target_dir = ctx.fs_path(&real_dir)?;
     let held = if missing == 0 {
-        Some(Folder::open(&ctx.root.canon, &target_dir)?)
+        Some(Folder::open(ctx.base(&target_dir)?, &target_dir)?)
     } else {
         None
     };
@@ -1146,7 +1212,7 @@ fn prepare(
         // The missing folders are made inside the folder that was checked, one `mkdirat` at a
         // time, and the walk refuses a link anywhere on the way: a folder swapped for a link
         // since the check is a conflict, and nothing is made outside.
-        Folder::open_creating(&ctx.root.canon, &target_dir, missing)?;
+        Folder::open_creating(ctx.base(&target_dir)?, &target_dir, missing)?;
     }
     let mut dir_rel = dir.rel;
     if !subdirs.is_empty() {
@@ -1401,7 +1467,7 @@ fn finish_upload_locked(
 }
 
 fn place_upload(ctx: &Ctx, up: &UploadTarget) -> WriteResult<Placed> {
-    safe_path::check_cache_target(&ctx.root, &ctx.names, &up.target)?;
+    ctx.roots.check_cache_target(&ctx.names, &up.target)?;
     let current = if up.edit_target.is_some() || !up.preconditions.is_empty() {
         ctx.current(&up.target)
     } else {
@@ -1413,7 +1479,7 @@ fn place_upload(ctx: &Ctx, up: &UploadTarget) -> WriteResult<Placed> {
     // The folder is opened once, without following a link, and everything below acts in it: a
     // folder swapped or renamed since the check can't redirect the placement. The part file
     // lives in the same folder, so one that was moved away takes the part with it (404).
-    let (dir, file_name) = Folder::open_parent(&ctx.root.canon, &up.target)?;
+    let (dir, file_name) = Folder::open_parent(ctx.base(&up.target)?, &up.target)?;
     let part_name = up
         .part
         .file_name()
@@ -1467,7 +1533,7 @@ fn place_upload(ctx: &Ctx, up: &UploadTarget) -> WriteResult<Placed> {
                     part_name,
                     &up.file_name,
                     MAX_COPIES,
-                    |target| safe_path::check_cache_target(&ctx.root, &ctx.names, target).is_err(),
+                    |target| ctx.roots.check_cache_target(&ctx.names, target).is_err(),
                 )?;
                 target = dir.path().join(&name);
             }
@@ -1491,7 +1557,7 @@ fn place_upload(ctx: &Ctx, up: &UploadTarget) -> WriteResult<Placed> {
 /// [`finish_upload`] sets the final mode. Off Unix there are no file modes, so `private` does
 /// nothing.
 pub fn open_part(ctx: &Ctx, up: &UploadTarget, private: bool) -> WriteResult<fs::File> {
-    let (dir, name) = Folder::open_parent(&ctx.root.canon, &up.part)?;
+    let (dir, name) = Folder::open_parent(ctx.base(&up.part)?, &up.part)?;
     Ok(dir.create_new(name, private)?)
 }
 
@@ -1502,14 +1568,15 @@ pub fn open_part(ctx: &Ctx, up: &UploadTarget, private: bool) -> WriteResult<fs:
 /// moved or was swapped) the part is left, hidden, for the next startup scan: it is never
 /// removed through a path that changed.
 pub struct PartGuard {
-    root: PathBuf,
+    /// The canonical folder of the root the part is in.
+    root: Option<PathBuf>,
     part: PathBuf,
 }
 
 impl PartGuard {
     pub fn new(ctx: &Ctx, up: &UploadTarget) -> Self {
         Self {
-            root: ctx.root.canon.clone(),
+            root: ctx.roots.base_of(&up.part).map(Path::to_path_buf),
             part: up.part.clone(),
         }
     }
@@ -1517,7 +1584,9 @@ impl PartGuard {
 
 impl Drop for PartGuard {
     fn drop(&mut self) {
-        if let Ok((dir, name)) = Folder::open_parent(&self.root, &self.part) {
+        if let Some(root) = &self.root
+            && let Ok((dir, name)) = Folder::open_parent(root, &self.part)
+        {
             let _ = dir.unlink(name);
         }
     }
@@ -1526,6 +1595,7 @@ impl Drop for PartGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::safe_path::Root;
 
     #[cfg(not(unix))]
     #[test]
@@ -1650,7 +1720,7 @@ mod tests {
     fn race_ctx(dir: &Path) -> Ctx {
         use crate::access::Ops;
         Ctx {
-            root: Arc::new(Root::new(dir).unwrap()),
+            roots: Arc::new(Roots::single(Root::new(dir).unwrap())),
             target_locks: Arc::default(),
             partials: Arc::default(),
             body_idle_timeout: crate::server::BODY_IDLE_TIMEOUT,
@@ -1699,7 +1769,7 @@ mod tests {
     fn mkdir_refuses_a_parent_swapped_for_a_link() {
         let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let ctx = race_ctx(dir.path());
-        let root = ctx.root.canon.clone();
+        let root = ctx.canon().to_path_buf();
         fs::create_dir(root.join("sub")).unwrap();
         before_open(swap_for_link(&root, outside.path()));
 
@@ -1717,7 +1787,7 @@ mod tests {
     fn mkdir_acts_in_the_folder_now_at_the_path() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = race_ctx(dir.path());
-        let root = ctx.root.canon.clone();
+        let root = ctx.canon().to_path_buf();
         fs::create_dir(root.join("sub")).unwrap();
         fs::write(root.join("sub/kept.txt"), "kept").unwrap();
         before_open(swap_for_new_folder(&root));
@@ -1748,7 +1818,7 @@ mod tests {
     fn upload_refuses_a_folder_swapped_for_a_link_before_it_is_opened() {
         let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let ctx = race_ctx(dir.path());
-        let root = ctx.root.canon.clone();
+        let root = ctx.canon().to_path_buf();
         fs::create_dir(root.join("sub")).unwrap();
         before_open(swap_for_link(&root, outside.path()));
 
@@ -1768,7 +1838,7 @@ mod tests {
     fn upload_creates_no_folder_through_a_link_swapped_in_after_the_check() {
         let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let ctx = race_ctx(dir.path());
-        let root = ctx.root.canon.clone();
+        let root = ctx.canon().to_path_buf();
         fs::create_dir(root.join("sub")).unwrap();
         before_open(swap_for_link(&root, outside.path()));
 
@@ -1788,7 +1858,7 @@ mod tests {
     fn edit_refuses_a_folder_swapped_for_a_link_to_a_same_named_file() {
         let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let ctx = race_ctx(dir.path());
-        let root = ctx.root.canon.clone();
+        let root = ctx.canon().to_path_buf();
         fs::create_dir(root.join("sub")).unwrap();
         fs::write(root.join("sub/file.txt"), "inside").unwrap();
         // Swapped for a folder that has the file too, so only the link check can refuse.
@@ -1824,7 +1894,7 @@ mod tests {
     ) -> (UploadTarget, fs::File) {
         use std::io::Write;
 
-        let root = ctx.root.canon.clone();
+        let root = ctx.canon().to_path_buf();
         fs::create_dir(root.join("sub")).unwrap();
         fs::write(outside.join("file.txt"), "outside").unwrap();
         let up = if edit {
@@ -1868,7 +1938,7 @@ mod tests {
     fn open_part_refuses_a_folder_swapped_for_a_link() {
         let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let ctx = race_ctx(dir.path());
-        let root = ctx.root.canon.clone();
+        let root = ctx.canon().to_path_buf();
         fs::create_dir(root.join("sub")).unwrap();
         let up = prepare_upload(
             &ctx,
@@ -1925,7 +1995,7 @@ mod tests {
         ] {
             let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
             let ctx = race_ctx(dir.path());
-            let root = ctx.root.canon.clone();
+            let root = ctx.canon().to_path_buf();
             let (up, part) = upload_with_swapped_folder(&ctx, outside.path(), on_conflict, edit);
 
             let result = finish_upload(&ctx, &up, part);
@@ -1950,7 +2020,7 @@ mod tests {
         // placement sees a link where the folder was.
         let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let ctx = race_ctx(dir.path());
-        let root = ctx.root.canon.clone();
+        let root = ctx.canon().to_path_buf();
         fs::create_dir(root.join("sub")).unwrap();
         fs::write(outside.path().join("file.txt"), "outside").unwrap();
         let up = prepare_upload(
@@ -1985,7 +2055,7 @@ mod tests {
     fn dropping_a_part_guard_after_a_swap_removes_nothing_outside() {
         let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let ctx = race_ctx(dir.path());
-        let root = ctx.root.canon.clone();
+        let root = ctx.canon().to_path_buf();
         let (up, part) = upload_with_swapped_folder(&ctx, outside.path(), OnConflict::Fail, false);
         // A file of the part's name outside, which a path-based removal would hit.
         let same_name = outside.path().join(up.part.file_name().unwrap());
@@ -2028,7 +2098,7 @@ mod tests {
     fn upload_accepts_a_folder_another_upload_made_first() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = race_ctx(dir.path());
-        let root = ctx.root.canon.clone();
+        let root = ctx.canon().to_path_buf();
         let made = root.join("a/b");
         folder::BEFORE_OPEN.set(Some(Box::new(move |_| fs::create_dir_all(made).unwrap())));
 
@@ -2051,7 +2121,7 @@ mod tests {
     fn upload_fails_closed_when_a_folder_it_expected_vanished() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = race_ctx(dir.path());
-        let root = ctx.root.canon.clone();
+        let root = ctx.canon().to_path_buf();
         fs::create_dir(root.join("sub")).unwrap();
         let sub = root.join("sub");
         folder::BEFORE_OPEN.set(Some(Box::new(move |_| fs::remove_dir(sub).unwrap())));
@@ -2073,7 +2143,7 @@ mod tests {
     fn upload_into_an_existing_folder_looks_at_the_target_through_the_handle() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = race_ctx(dir.path());
-        let root = ctx.root.canon.clone();
+        let root = ctx.canon().to_path_buf();
         fs::create_dir(root.join("sub")).unwrap();
         fs::write(root.join("sub/file.txt"), "kept").unwrap();
 
@@ -2096,7 +2166,7 @@ mod tests {
     fn rename_refuses_a_parent_swapped_for_a_link() {
         let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let ctx = race_ctx(dir.path());
-        let root = ctx.root.canon.clone();
+        let root = ctx.canon().to_path_buf();
         fs::create_dir(root.join("sub")).unwrap();
         fs::write(root.join("sub/file"), "inside").unwrap();
         fs::write(outside.path().join("file"), "outside").unwrap();
@@ -2120,7 +2190,7 @@ mod tests {
     fn delete_refuses_a_parent_swapped_for_a_link() {
         let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let ctx = race_ctx(dir.path());
-        let root = ctx.root.canon.clone();
+        let root = ctx.canon().to_path_buf();
         fs::create_dir(root.join("sub")).unwrap();
         fs::write(root.join("sub/file"), "inside").unwrap();
         fs::write(outside.path().join("file"), "outside").unwrap();
@@ -2143,7 +2213,7 @@ mod tests {
     fn delete_removes_from_the_folder_now_at_the_path_only() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = race_ctx(dir.path());
-        let root = ctx.root.canon.clone();
+        let root = ctx.canon().to_path_buf();
         fs::create_dir_all(root.join("sub/tree")).unwrap();
         fs::write(root.join("sub/tree/file"), "old").unwrap();
         before_open(swap_for_new_folder(&root));
@@ -2166,7 +2236,7 @@ mod tests {
     fn rename_reports_not_found_when_the_folder_was_replaced() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = race_ctx(dir.path());
-        let root = ctx.root.canon.clone();
+        let root = ctx.canon().to_path_buf();
         fs::create_dir(root.join("sub")).unwrap();
         fs::write(root.join("sub/file"), "inside").unwrap();
         before_open(swap_for_new_folder(&root));
@@ -2212,10 +2282,11 @@ mod tests {
             &[(PathBuf::from("a/b"), Ops::of(Op::Upload))],
             false,
         );
+        let roots = Roots::single(root.clone());
         let pinned = |p: &str| {
             let path = root.canon.join(p);
             fs::metadata(&path)
-                .is_ok_and(|m| is_rule_folder_or_ancestor(&root, &access, &path, &Stat::from(&m)))
+                .is_ok_and(|m| is_rule_folder_or_ancestor(&roots, &access, &path, &Stat::from(&m)))
         };
         assert!(pinned("a/b"));
         assert!(pinned("a"));
@@ -2354,7 +2425,7 @@ mod tests {
 
     fn upload_ctx(root: &Path) -> Ctx {
         Ctx {
-            root: Arc::new(Root::new(root).unwrap()),
+            roots: Arc::new(Roots::single(Root::new(root).unwrap())),
             target_locks: Arc::default(),
             partials: Arc::default(),
             body_idle_timeout: crate::server::BODY_IDLE_TIMEOUT,
@@ -2620,7 +2691,7 @@ mod tests {
     fn placed_overwrite_on_a_free_name_is_not_a_replacement() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = upload_ctx(dir.path());
-        let placed = finish(&ctx, &ctx.root.canon, "f.txt", "new", OnConflict::Overwrite);
+        let placed = finish(&ctx, ctx.canon(), "f.txt", "new", OnConflict::Overwrite);
         assert!(!placed.replaced);
         assert_eq!(placed.entry.name, "f.txt");
         assert_eq!(fs::read_to_string(dir.path().join("f.txt")).unwrap(), "new");
@@ -2631,13 +2702,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = upload_ctx(dir.path());
         fs::write(dir.path().join("f.txt"), "old").unwrap();
-        let placed = finish(
-            &ctx,
-            &ctx.root.canon,
-            "f.txt",
-            "newer",
-            OnConflict::Overwrite,
-        );
+        let placed = finish(&ctx, ctx.canon(), "f.txt", "newer", OnConflict::Overwrite);
         assert!(placed.replaced);
         assert_eq!(
             fs::read_to_string(dir.path().join("f.txt")).unwrap(),
@@ -2649,10 +2714,10 @@ mod tests {
     fn placed_fail_and_rename_never_report_a_replacement() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = upload_ctx(dir.path());
-        let fail = finish(&ctx, &ctx.root.canon, "f.txt", "one", OnConflict::Fail);
+        let fail = finish(&ctx, ctx.canon(), "f.txt", "one", OnConflict::Fail);
         assert!(!fail.replaced);
         // The name is taken now, so `Rename` numbers the copy and leaves `f.txt` alone.
-        let renamed = finish(&ctx, &ctx.root.canon, "f.txt", "two", OnConflict::Rename);
+        let renamed = finish(&ctx, ctx.canon(), "f.txt", "two", OnConflict::Rename);
         assert!(!renamed.replaced);
         assert_eq!(renamed.entry.name, "f (1).txt");
         assert_eq!(fs::read_to_string(dir.path().join("f.txt")).unwrap(), "one");
@@ -2664,7 +2729,7 @@ mod tests {
         let ctx = upload_ctx(dir.path());
         for on_conflict in [OnConflict::Overwrite, OnConflict::Fail, OnConflict::Rename] {
             let name = format!("{on_conflict:?}.txt");
-            let placed = finish(&ctx, &ctx.root.canon, &name, "etag body", on_conflict);
+            let placed = finish(&ctx, ctx.canon(), &name, "etag body", on_conflict);
             let meta = fs::metadata(dir.path().join(&placed.entry.name)).unwrap();
             assert_eq!(
                 placed.etag,
@@ -2681,7 +2746,7 @@ mod tests {
         on_conflict: OnConflict,
         preconditions: Preconditions,
     ) -> WriteResult<Placed> {
-        let dir = &ctx.root.canon;
+        let dir = ctx.canon();
         let part_path = part(dir, "new");
         let up = UploadTarget {
             dir_rel: "/".into(),

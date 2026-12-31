@@ -235,8 +235,9 @@ async fn run<T: Send + 'static>(
 }
 
 /// [`partial::Partials::recall_placed`], off the async runtime: it looks at the disk.
-async fn recall_placed(s: &AppState, root: &Path, part: &Path) -> Option<Done> {
-    let (partials, root, part) = (s.partials.clone(), root.to_path_buf(), part.to_path_buf());
+async fn recall_placed(s: &AppState, part: &Path) -> Option<Done> {
+    let root = s.roots.base_of(part)?.to_path_buf();
+    let (partials, part) = (s.partials.clone(), part.to_path_buf());
     tokio::task::spawn_blocking(move || partials.recall_placed(&root, &part))
         .await
         .ok()
@@ -291,7 +292,6 @@ pub(super) async fn patch_with(
         return bad_request("the body is longer than Upload-Length allows");
     }
     let ctx = ctx(s, asker.caller.clone());
-    let root = ctx.root.clone();
 
     // Before anything is created: where the partial would be. A folder that isn't there has no
     // partial, so any offset but 0 is out of step, and nothing gets made for it. A finished
@@ -303,7 +303,7 @@ pub(super) async fn patch_with(
         match blocking(move || partial::locate(&c, &p, &n, t.as_deref())).await {
             Ok(Some(part)) => {
                 if replayable
-                    && let Some(done) = recall_placed(s, &root.canon, &part).await
+                    && let Some(done) = recall_placed(s, &part).await
                     && done.total == length
                 {
                     return finished(s, door, &done.placed, length);
@@ -322,7 +322,7 @@ pub(super) async fn patch_with(
             let (partials, part) = (s.partials.clone(), part.clone());
             let waited = part.clone();
             let _ = tokio::task::spawn_blocking(move || partials.settle(&waited)).await;
-            if let Some(done) = recall_placed(s, &root.canon, &part).await
+            if let Some(done) = recall_placed(s, &part).await
                 && done.total == length
             {
                 return finished(s, door, &done.placed, length);
@@ -340,14 +340,14 @@ pub(super) async fn patch_with(
         }
     };
     up.part = partial::part_path(&ctx, &up, token.as_deref());
-    let writer =
-        match s
-            .partials
-            .writer(&ctx.root.canon, up.part.clone(), ctx.upload_mode.is_some())
-        {
-            Ok(writer) => writer,
-            Err(e) => return write_error(s, asker, e),
-        };
+    let writer = ctx.base(&up.part).and_then(|root| {
+        s.partials
+            .writer(root, up.part.clone(), ctx.upload_mode.is_some())
+    });
+    let writer = match writer {
+        Ok(writer) => writer,
+        Err(e) => return write_error(s, asker, e),
+    };
     // Whatever way this request ends, the handle it opened is let go.
     let _release = Release(writer.clone());
     let check = writer.clone();
@@ -423,7 +423,7 @@ pub(super) async fn head_with(
         let Some(part) = partial::locate(&ctx, &path, &name, token.as_deref())? else {
             return Ok(0);
         };
-        match partials.recall_placed(&ctx.root.canon, &part) {
+        match partials.recall_placed(ctx.base(&part)?, &part) {
             Some(done) => Ok(done.total),
             None => partial::held(&part),
         }
@@ -452,7 +452,7 @@ pub(super) async fn delete_with(
     let partials = s.partials.clone();
     let done = blocking(move || -> WriteResult<()> {
         match partial::locate(&ctx, &path, &name, token.as_deref())? {
-            Some(part) => partials.discard(&ctx.root.canon, &part),
+            Some(part) => partials.discard(ctx.base(&part)?, &part),
             None => Ok(()),
         }
     })

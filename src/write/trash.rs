@@ -1,7 +1,9 @@
-//! `--trash`: a delete moves the entry into `<root>/.serv-trash/` instead of removing it.
+//! `--trash`: a delete moves the entry into `<root>/.serv-trash/` instead of removing it, where
+//! `<root>` is the served folder holding it: each of several roots has its own trash, as the move
+//! is one rename.
 //!
 //! Each delete gets its own item folder, named after the time of the delete and 64 random bits
-//! ([`item_name`]). Inside it the entry sits at its real root-relative path, so restoring it is
+//! ([`item_name`]). Inside it the entry sits at its real path inside its root, so restoring it is
 //! a copy back into the root. Every step acts through [`Folder`] handles, and the move is one
 //! rename that never replaces anything. It never falls back to a copy or a permanent delete.
 //! A folder that is or holds a folder on another device, such as a mount, is not moved.
@@ -13,8 +15,8 @@
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::io;
-use std::path::{Path, PathBuf};
-use std::sync::PoisonError;
+use std::path::Path;
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use time::macros::format_description;
@@ -28,6 +30,7 @@ use super::{
     check_delete_tree, remove,
 };
 use crate::names::TRASH_DIR;
+use crate::roots::Roots;
 use crate::safe_path::PathError;
 
 /// The most levels below the root the folder of a deleted entry may be. The item recreates
@@ -136,18 +139,24 @@ pub(crate) fn ensure(root: &Path) -> io::Result<()> {
 /// The delete of `src` with `--trash`: the same checks as a permanent delete, then a move into
 /// a new item folder. The caller holds `MOVE_GATE` and has run `check_pinned`.
 pub(super) fn discard(ctx: &Ctx, src: &Existing, recursive: bool) -> WriteResult<()> {
-    if src.real_parent.components().count() > MAX_TRASH_PARENT_DEPTH {
+    let root = ctx.base(&src.path)?;
+    // The item recreates the folders above the entry as they are inside its root.
+    let parent = src
+        .parent
+        .fs_path
+        .strip_prefix(root)
+        .map_err(|_| PathError::Forbidden)?;
+    if parent.components().count() > MAX_TRASH_PARENT_DEPTH {
         return Err(WriteError::Conflict(TRASH_TOO_DEEP));
     }
-    let root = &ctx.root.canon;
     let trash = open(root, true)?;
     if src.lmeta.is_dir() {
         check_folder(ctx, src, recursive, trash.fstat()?.dev())?;
     }
     let item = new_item(&trash)?;
-    let moved = move_into(root, &trash, &item, src);
+    let moved = move_into(root, &trash, &item, parent, src);
     if moved.is_err() {
-        remove_empty_item(root, &trash, &Path::new(&item).join(&src.real_parent));
+        remove_empty_item(root, &trash, &Path::new(&item).join(parent));
     }
     moved
 }
@@ -191,12 +200,19 @@ fn new_item(trash: &Folder) -> WriteResult<String> {
     Err(WriteError::Io(io::ErrorKind::AlreadyExists.into()))
 }
 
-/// Recreates the folders above `src` inside `item`, then renames `src` into the last one.
-fn move_into(root: &Path, trash: &Folder, item: &str, src: &Existing) -> WriteResult<()> {
+/// Recreates `parent`, the folders above `src`, inside `item`, then renames `src` into the last
+/// one.
+fn move_into(
+    root: &Path,
+    trash: &Folder,
+    item: &str,
+    parent: &Path,
+    src: &Existing,
+) -> WriteResult<()> {
     let dest = Folder::open_creating(
         root,
-        &trash.path().join(item).join(&src.real_parent),
-        src.real_parent.components().count(),
+        &trash.path().join(item).join(parent),
+        parent.components().count(),
     )?;
     let name = OsStr::new(&src.name);
     let now = src.dir.lstat(name)?;
@@ -331,22 +347,26 @@ fn list(root: &Path, wanted: impl Fn(&str) -> bool) -> WriteResult<(Directory, V
     Ok((trash, names))
 }
 
-/// Purges the trash of `root` at once, then every [`sweep_interval`] of `expiry`.
-pub(crate) async fn run_purger(root: PathBuf, expiry: Duration) {
+/// Purges the trash of every root at once, then every [`sweep_interval`] of `expiry`.
+pub(crate) async fn run_purger(roots: Arc<Roots>, expiry: Duration) {
     let mut tick = tokio::time::interval(sweep_interval(expiry));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut stuck = HashSet::new();
+    // One set for each trash: a purge forgets the names its own trash no longer lists.
+    let none_stuck = vec![HashSet::new(); roots.mounts().len()];
+    let mut stuck = none_stuck.clone();
     loop {
         // The first tick is immediate.
         tick.tick().await;
-        let root = root.clone();
+        let roots = roots.clone();
         let purged = tokio::task::spawn_blocking(move || {
-            purge(&root, SystemTime::now(), expiry, &mut stuck);
+            for (mount, stuck) in roots.mounts().iter().zip(&mut stuck) {
+                purge(&mount.root.canon, SystemTime::now(), expiry, stuck);
+            }
             stuck
         });
         stuck = purged.await.unwrap_or_else(|e| {
             debug!("trash purge failed: {e}");
-            HashSet::new()
+            none_stuck.clone()
         });
     }
 }
@@ -356,6 +376,7 @@ mod tests {
     use std::cell::Cell;
     use std::fs;
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    use std::path::PathBuf;
     use std::rc::Rc;
     use std::sync::{Arc, Mutex, mpsc};
     use std::thread;
@@ -369,7 +390,7 @@ mod tests {
 
     fn ctx_for(root: &Path) -> Ctx {
         Ctx {
-            root: Arc::new(Root::new(root).unwrap()),
+            roots: Arc::new(Roots::single(Root::new(root).unwrap())),
             target_locks: Arc::default(),
             partials: Arc::default(),
             body_idle_timeout: crate::server::BODY_IDLE_TIMEOUT,
