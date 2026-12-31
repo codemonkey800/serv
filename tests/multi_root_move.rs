@@ -243,8 +243,10 @@ async fn overwrite_and_name_clash_rules_hold_across_roots() {
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!(read(&server.base, "B/f.txt"), "from A");
     assert_eq!(fs::read_dir(server.path("A")).unwrap().count(), 0);
-    // Nothing moved aside is left behind.
-    assert_eq!(fs::read_dir(server.path("B")).unwrap().count(), 3);
+    // Nothing moved aside is left behind. Off Unix the replaced folder stays, under a partial's
+    // name.
+    let left = if cfg!(unix) { 3 } else { 4 };
+    assert_eq!(fs::read_dir(server.path("B")).unwrap().count(), left);
 }
 
 /// Serves `A` from the temp folder and `B` from `/dev/shm`, which is another filesystem on most

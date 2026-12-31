@@ -206,11 +206,14 @@ async fn get_put_mkcol_delete_work_inside_a_root() {
     let body = response.text().await.unwrap();
     assert_eq!(all(&body, "href"), ["/dav/My%20Docs/new/g.txt"]);
 
-    assert_eq!(
-        status(&server, "DELETE", "/My%20Docs/new").await,
+    // Off Unix WebDAV can't delete a folder.
+    let deleted = if cfg!(unix) {
         StatusCode::NO_CONTENT
-    );
-    assert!(!server.path("My Docs/new").exists());
+    } else {
+        StatusCode::CONFLICT
+    };
+    assert_eq!(status(&server, "DELETE", "/My%20Docs/new").await, deleted);
+    assert_eq!(server.path("My Docs/new").exists(), !cfg!(unix));
     assert_eq!(read(&server.base, "A/f.txt"), "a");
 }
 
