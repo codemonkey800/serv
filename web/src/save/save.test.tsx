@@ -398,17 +398,17 @@ describe('too large', () => {
     [
       'one file',
       [item('a.mov', 1.2 * 1024 * MB)],
-      '“a.mov” is 1.2 GB. Save to Photos loads the whole file into memory first, so it stops at 500 MB.',
+      '“a.mov” is 1.2 GB. Save to Photos loads the whole file into memory first, so it stops at 200 MB.',
     ],
     [
       'several',
       [item('a.mov', 700 * MB), item('b.mov', 700 * MB)],
-      'These 2 items are 1.4 GB. Save to Photos takes up to 50 items and 500 MB at a time. Select fewer, or download them instead.',
+      'These 2 items are 1.4 GB. Save to Photos takes up to 50 items and 200 MB at a time. Select fewer, or download them instead.',
     ],
     [
       'too many',
       Array.from({ length: 51 }, (_, i) => item(`${i}.jpg`, MB)),
-      'These 51 items are 51 MB. Save to Photos takes up to 50 items and 500 MB at a time. Select fewer, or download them instead.',
+      'These 51 items are 51 MB. Save to Photos takes up to 50 items and 200 MB at a time. Select fewer, or download them instead.',
     ],
   ])('is known up front for %s, and loads nothing', async (_, items, text) => {
     await open(items);
@@ -423,7 +423,7 @@ describe('too large', () => {
 
   it.each([
     [[item('a.mov', 0)], '“a.mov” is too big. Save to Photos loads'],
-    [[item('a.mov', 0), item('b.mov', 0)], 'These 2 items are over 500 MB.'],
+    [[item('a.mov', 0), item('b.mov', 0)], 'These 2 items are over 200 MB.'],
   ])('can be found out while loading', async (items, text) => {
     await open(items);
     await failed(new SaveError('too-large', 200));

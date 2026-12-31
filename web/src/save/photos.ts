@@ -6,8 +6,12 @@ import type { Entry } from '../api/types';
 import { isTouch } from '../lib/touch';
 import { extOf } from '../viewer/kind';
 
-/** The most bytes one save holds in memory, whether it is one file or many. */
-export const MAX_SAVE_BYTES = 500 * 1024 * 1024;
+/**
+ * The most bytes one save holds in memory, whether it is one file or many. It is conservative:
+ * WebKit copies the shared files again after the tap, so a save can take about three times this
+ * much at its peak, and the limit hasn't been tried on an iPhone.
+ */
+export const MAX_SAVE_BYTES = 200 * 1024 * 1024;
 export const MAX_SAVE_FILES = 50;
 
 // By extension, not by the server's MIME type: --mimetypes can override that, and the share

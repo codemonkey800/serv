@@ -114,7 +114,7 @@ It's in the menu of a file or search result, in the [selection bar](#the-selecti
 
 The file is loaded into the browser before it is shared. When that takes more than a moment, a dialog shows the progress, with a **Cancel** button. If loading took too long for your first tap to still count, the dialog then says **Ready to save**: tap **Save to Photos** once more to open the share sheet. Closing the share sheet without picking anything also leaves you at **Ready to save**, so you can open it again. If a file doesn't load, you can try again or download it instead. Saving from a viewer pauses a playing video.
 
-One save takes up to 50 files and 500 MB in all, because every file is held in memory at once. Above that, the dialog offers **Download instead**, the normal download.
+One save takes up to 50 files and 200 MB in all, because every file is held in memory at once. Above that, the dialog offers **Download instead**, the normal download.
 
 A selection can hold folders and other kinds of file. **Save to Photos** shows when at least one selected entry qualifies, and leaves the rest out. The dialog says how many while the files load, so a quick save goes to the share sheet without saying. **Download instead** gets the whole selection, as the bar's **Download** does.
 
