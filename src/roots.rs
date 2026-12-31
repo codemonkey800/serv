@@ -678,7 +678,7 @@ impl Roots {
         let Some(first) = parts.next() else {
             return Ok(PathBuf::new());
         };
-        let shown = format!("/{}", vrel.display());
+        let shown = safe_path::virtual_path(vrel);
         let mount = match first {
             Component::Normal(name) => name.to_str().and_then(|name| self.mount(name)),
             _ => None,

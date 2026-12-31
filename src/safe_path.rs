@@ -39,6 +39,19 @@ impl Root {
     }
 }
 
+/// A root-relative path as a message shows it: `/` or `/a/b`, with `/` on every platform.
+pub(crate) fn virtual_path(rel: &Path) -> String {
+    let mut out = String::new();
+    for part in rel.components() {
+        out.push('/');
+        out.push_str(&part.as_os_str().to_string_lossy());
+    }
+    if out.is_empty() {
+        out.push('/');
+    }
+    out
+}
+
 /// Why a folder named by `--allow-*=DIR` can't hold a rule.
 #[derive(Debug, thiserror::Error)]
 pub enum RuleFolderError {

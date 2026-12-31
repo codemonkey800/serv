@@ -108,19 +108,6 @@ enum Blocked {
     Path(PathError),
 }
 
-/// The path as asked, as shown in a refusal: `/` or `/a/b`.
-fn shown(asked: &Path) -> String {
-    let mut out = String::new();
-    for part in asked.components() {
-        out.push('/');
-        out.push_str(&part.as_os_str().to_string_lossy());
-    }
-    if out.is_empty() {
-        out.push('/');
-    }
-    out
-}
-
 /// The disk half of the read check, as a closure for a blocking thread: resolves `url_path`
 /// and checks the real location (`asked` is the path as asked, already checked).
 fn check(
@@ -194,10 +181,10 @@ pub async fn resolve_read(
 ) -> Result<Resolved, ReadError> {
     let asked = safe_path::asked(url_path, &s.names).map_err(ReadError::Path)?;
     if !s.access.can(&asker.caller, &asked, Op::Read) {
-        let message = format!("read is not allowed at {}", shown(&asked));
+        let message = format!("read is not allowed at {}", safe_path::virtual_path(&asked));
         return Err(ReadError::Denied(refuse(s, asker, message)));
     }
-    let message = format!("read is not allowed at {}", shown(&asked));
+    let message = format!("read is not allowed at {}", safe_path::virtual_path(&asked));
     let work = check(s, &asker.caller, url_path, asked);
     match tokio::task::spawn_blocking(work).await {
         Ok(Ok(resolved)) => Ok(resolved),
