@@ -43,7 +43,9 @@ trap 'rm -rf -- "$scratch"' EXIT
     printf '%s\n' "$record" | shasum -a 256 --check -
   fi
   case "$archive" in
-    *.zip) unzip -q "$archive" "$member" ;;
+    # Git Bash has no unzip on GitHub's Windows runners, and its tar can't read zip files.
+    # The tar.exe that ships with Windows can.
+    *.zip) "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$archive" "$member" ;;
     *) tar -xJf "$archive" "$member" ;;
   esac
 )

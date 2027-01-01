@@ -37,6 +37,7 @@ jobs:
       site: ${{ steps.plan.outputs.site }}
       crate: ${{ steps.plan.outputs.crate }}
       docker: ${{ steps.plan.outputs.docker }}
+      dist: ${{ steps.plan.outputs.dist }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event_name != 'schedule'
@@ -90,6 +91,11 @@ jobs:
               - 'site/pnpm-lock.yaml'
             crate:
               - 'packaging/crate.sh'
+            dist:
+              - '.github/workflows/release.yml'
+              - 'dist-workspace.toml'
+              - 'scripts/install-dist.sh'
+              - 'scripts/dist-*.sha256'
             # The image is built from the musl binary, so a change to the Rust code alone does
             # not run the docker job; the publish workflow still smoke tests every release.
             docker:
@@ -111,6 +117,7 @@ jobs:
           WORKFLOWS: ${{ steps.filter.outputs.workflows }}
           CRATE: ${{ steps.filter.outputs.crate }}
           DOCKER: ${{ steps.filter.outputs.docker }}
+          DIST: ${{ steps.filter.outputs.dist }}
         run: |
           set -euo pipefail
           any() { for v in "$@"; do [[ "$v" == true ]] && return 0; done; return 1; }
@@ -141,6 +148,7 @@ jobs:
           flag site "$CI_CHANGED" "$SITE"
           flag crate "$CI_CHANGED" "$RUST" "$WEB" "$CRATE"
           flag docker "$CI_CHANGED" "$DOCKER"
+          flag dist "$CI_CHANGED" "$DIST"
           cat "$GITHUB_OUTPUT"
 
   test:
@@ -334,10 +342,38 @@ jobs:
           version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)"
           packaging/docker/smoke.sh serv:smoke linux/amd64 "$version"
 
+  # Pull requests only plan a release, on Linux, so this runs the installer on every runner
+  # that a release builds on. Keep the list in step with `dist plan`.
+  dist:
+    name: dist (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.dist == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-22.04
+          - ubuntu-22.04-arm
+          - macos-15
+          - macos-15-intel
+          - windows-2022
+          - windows-11-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install verified dist
+        shell: bash
+        run: bash scripts/install-dist.sh "$RUNNER_TEMP/verified-dist"
+      - name: Run the installed dist
+        shell: bash
+        run: dist --version
+
   # One check that is green when every job passed or was skipped by the path filters. Make this
   # the required check if main gets branch protection; a skipped job never reports on its own.
   ci-ok:
-    needs: [changes, test, lint, deny, audit, web, site, crate, docker]
+    needs: [changes, test, lint, deny, audit, web, site, crate, docker, dist]
     if: always()
     runs-on: ubuntu-latest
     steps:
