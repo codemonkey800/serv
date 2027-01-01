@@ -5,11 +5,11 @@ edition = "2024"
 description = "Self-hosted file server with a web file browser, uploads and WebDAV"
 license = "MIT"
 homepage = "https://codemonkey800.github.io/serv/"
-documentation = "https://github.com/codemonkey800/serv/tree/main/docs"
+documentation = "https://codemonkey800.github.io/serv/docs/"
 repository = "https://github.com/codemonkey800/serv"
 readme = "README.md"
 authors = ["Jeremy Asuncion <2176050+codemonkey800@users.noreply.github.com>"]
-keywords = ["http", "server", "static", "file-server", "cli"]
+keywords = ["file-server", "file-browser", "webdav", "self-hosted", "file-sharing"]
 categories = ["command-line-utilities", "web-programming::http-server"]
 include = ["/src/**", "/build.rs", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE", "/web/dist/**"]
 

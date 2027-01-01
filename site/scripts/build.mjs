@@ -291,14 +291,17 @@ async function prepareOutDir(outDir, inputs) {
   await fs.writeFile(path.join(outDir, '.nojekyll'), '');
 }
 
-/** Builds the site. The docs pages and sitemap.xml are built only when `docsDir` is given. */
-export async function build({ srcDir, imagesDir, outDir, docsDir, manifest }) {
+/**
+ * Builds the site. The docs pages, sitemap.xml and llms.txt are built only when `docsDir` is
+ * given. `dateOf` is renderDocs's, and without it no page has a date.
+ */
+export async function build({ srcDir, imagesDir, outDir, docsDir, manifest, dateOf }) {
   const { sources } = await readSite(srcDir);
   // Whatever can fail comes before the output is emptied, so a failed build writes nothing.
   let docs = { pages: [], media: [] };
   if (docsDir) {
     const { renderDocs } = await import('./docs-pages.mjs');
-    docs = await renderDocs({ docsDir, imagesDir, srcDir, manifest });
+    docs = await renderDocs({ docsDir, imagesDir, srcDir, manifest, dateOf });
   }
   const media = [...new Set([...referencedMedia(sources), ...docs.media])].sort();
   const missing = [];
@@ -331,6 +334,7 @@ export async function build({ srcDir, imagesDir, outDir, docsDir, manifest }) {
     await fs.writeFile(target, page.html);
   }
   if (docs.sitemap) await fs.writeFile(path.join(outDir, 'sitemap.xml'), docs.sitemap);
+  if (docs.llms) await fs.writeFile(path.join(outDir, 'llms.txt'), docs.llms);
 
   const files = [];
   for (const file of await listFiles(outDir)) {
@@ -347,12 +351,14 @@ async function main() {
   const kilobytes = (bytes) => `${(bytes / 1000).toFixed(1).padStart(9)} kB`;
   try {
     const { default: manifest } = await import('../docs-manifest.mjs');
+    const { gitDates } = await import('./git-dates.mjs');
     const { files } = await build({
       srcDir: path.join(site, 'src'),
       imagesDir: path.join(site, '..', 'docs', 'images'),
       outDir: path.join(site, 'dist'),
       docsDir: path.join(site, '..', 'docs'),
       manifest,
+      dateOf: gitDates(path.dirname(site)),
     });
     for (const file of files) console.log(`${kilobytes(file.bytes)}  ${file.path}`);
     const total = files.reduce((sum, file) => sum + file.bytes, 0);

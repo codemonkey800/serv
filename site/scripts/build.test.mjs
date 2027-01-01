@@ -197,6 +197,7 @@ test('the CLI builds from any directory', async (t) => {
     'site/src/index.html': `<script>try {} catch {}</script>${symbols}
       <svg class="logo"></svg><img src="media/a.png"><footer></footer>`,
     'site/docs-manifest.mjs': `export default {
+      summary: 'A file server.',
       home: { title: 'Docs', description: 'Guides.' },
       groups: [{ title: 'Use', guides: [{ file: 'a.md', title: 'A', description: 'A.' }] }],
       excluded: [],
@@ -207,7 +208,13 @@ test('the CLI builds from any directory', async (t) => {
   });
   const scripts = path.join(root, 'site/scripts');
   await fs.mkdir(scripts, { recursive: true });
-  for (const name of ['build.mjs', 'docs-pages.mjs', 'docs-markdown.mjs', 'geist-font-table.json']) {
+  for (const name of [
+    'build.mjs',
+    'docs-pages.mjs',
+    'docs-markdown.mjs',
+    'geist-font-table.json',
+    'git-dates.mjs',
+  ]) {
     await fs.copyFile(path.join(import.meta.dirname, name), path.join(scripts, name));
   }
   const modules = path.join(import.meta.dirname, '../node_modules');
@@ -217,7 +224,7 @@ test('the CLI builds from any directory', async (t) => {
   const output = execFileSync(process.execPath, [script], { cwd: os.tmpdir(), encoding: 'utf8' });
   assert.match(output, /kB {2}media\/a\.png/);
   assert.match(output, /kB {2}docs\/a\/index\.html/);
-  assert.match(output, /total \(7 files\)/);
+  assert.match(output, /total \(8 files\)/);
   assert.equal(await read(root, 'site/dist/media/a.png'), 'png');
 
   await fs.rm(path.join(root, 'docs/images/a.png'));

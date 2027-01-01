@@ -90,11 +90,11 @@ LicenseUrl: $repo/blob/main/LICENSE
 ShortDescription: $description
 Moniker: serv-cli
 Tags:
-- cli
+- file-browser
 - file-server
-- http
-- server
-- static
+- file-sharing
+- self-hosted
+- webdav
 ReleaseNotesUrl: $repo/releases/tag/v$version
 ManifestType: defaultLocale
 ManifestVersion: $schema

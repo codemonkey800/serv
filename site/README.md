@@ -47,13 +47,26 @@ The build turns `docs/*.md` into these pages, so there is no second copy of a gu
 | The docs home, which lists the guides by group | `/serv/docs/` |
 | One guide, `docs/<name>.md` | `/serv/docs/<name>/` |
 
-The build also writes `sitemap.xml`. **These addresses are permanent.** Renaming or removing a
+The build also writes:
+
+- `sitemap.xml`, where a page's `<lastmod>` is the day of the last commit that touched its source:
+  the guide, `src/index.html`, or the manifest and all the guides for the docs home. A page whose
+  date git doesn't know, such as an uncommitted guide or any page in a shallow clone, gets none.
+- `llms.txt`, the guides by group with their descriptions, for
+  [language models](https://llmstxt.org). Its introduction is `summary` in the manifest.
+
+**These addresses are permanent.** Renaming or removing a
 guide breaks links that people have saved and that search engines hold.
 
 The icons, the logo, the footer and the theme script of a docs page are read from
 `src/index.html`. Removing or renaming one of them there fails the build, which names it.
 `src/styles.css` styles both kinds of page, and `src/docs.css` adds to it. `src/docs.js` has its
 own copy of the theme code in `src/main.js`, and a test keeps the two in step.
+
+Each page also has [JSON-LD](https://json-ld.org) for search engines. The landing page's is written
+by hand in `src/index.html`. The build writes a guide's from the manifest, its heading and its date.
+The social image's size and description are in both `src/index.html` and `scripts/docs-pages.mjs`,
+and a test keeps them in step with each other and the size with the image.
 
 ### Adding a guide
 
@@ -152,7 +165,8 @@ ffmpeg -y -i docs/images/search.png -vf scale=1280:-2:flags=lanczos \
 - `404.html` is the exception: GitHub Pages serves it at any depth, so its local URLs start with
   `/serv/`.
 - Nothing loads from another origin, and scripts make no network requests.
-- Only `<a href>` (`https:`), the canonical link and `og:` or `twitter:` meta may be absolute.
+- Only `<a href>` (`https:`), the canonical link, `og:` or `twitter:` meta and JSON-LD may be
+  absolute.
 
 ## Checks
 
@@ -162,9 +176,12 @@ ffmpeg -y -i docs/images/search.png -vf scale=1280:-2:flags=lanczos \
 - a link to a file in this repository on GitHub names no file
 - a page lacks a title, a single `<h1>`, a viewport or a description, or an image lacks `alt`,
   `width` or `height`
-- a page other than `404.html` has no canonical link or `og:` tags of its own, or shares its title
-  or description with another
-- `sitemap.xml` doesn't list exactly the pages
+- a page other than `404.html` has no canonical link or share tags (`og:` and `twitter:image:alt`)
+  of its own, or shares its title or description with another
+- a page other than `404.html` has no JSON-LD, or has some that doesn't parse, gives another page's
+  address or names an image the build doesn't have
+- `sitemap.xml` doesn't list exactly the pages, or holds a `<lastmod>` that is not a date
+- `llms.txt` doesn't list exactly the guides
 - a file in `docs/*.md` is neither a guide nor excluded in the manifest, or a guide has no page
 - the value of a `data-copy` attribute doesn't appear word for word in the root `README.md`, so an
   install command can't drift from it

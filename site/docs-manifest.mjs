@@ -5,8 +5,12 @@
 // and its line on the docs home (110 to 160 characters, not counting backticks, which mark code
 // there). The sidebar label is the guide's own `#` heading. A file in docs/ is either a guide
 // here or listed in `excluded`.
+//
+// `summary` introduces serv in llms.txt, above the list of guides.
 
 export default {
+  summary:
+    'serv is a self-hosted file server in one binary, with a web file browser, uploads and WebDAV. It is free and runs on macOS, Linux and Windows.',
   home: {
     title: 'serv documentation: guides and reference',
     description:

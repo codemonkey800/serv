@@ -13,14 +13,22 @@ const url = (file) => SITE + file.replace(/index\.html$/, '');
 const canonical = (href) => `<link rel="canonical" href="${href}">`;
 const ogUrl = (href) => `<meta property="og:url" content="${href}">`;
 const share = `<meta property="og:title" content="serv">
-  <meta property="og:description" content="A file server you can look at.">`;
+  <meta property="og:description" content="A file server you can look at.">
+  <meta property="og:site_name" content="serv">
+  <meta property="og:image:width" content="2">
+  <meta property="og:image:height" content="1">
+  <meta property="og:image:alt" content="A folder">
+  <meta name="twitter:image:alt" content="A folder">`;
+const jsonLd = (data) => `<script type="application/ld+json">${JSON.stringify(data)}</script>`;
+const described = (address) =>
+  jsonLd({ '@context': 'https://schema.org', '@type': 'WebPage', url: address });
 
-// A page with everything rules 1 and 13 ask of the one at `file`. `address` is its canonical
-// link and og:url, for the tests that bring their own.
+// A page with everything rules 1, 13 and 16 ask of the one at `file`. `address` is its canonical
+// link and og:url, and `data` its JSON-LD, for the tests that bring their own.
 const page = (
   body = '',
   head = '',
-  { file = 'index.html', address = canonical(url(file)) + ogUrl(url(file)) } = {},
+  { file = 'index.html', address = canonical(url(file)) + ogUrl(url(file)), data = described(url(file)) } = {},
 ) => `<!doctype html>
 <html lang="en">
 <head>
@@ -30,6 +38,7 @@ const page = (
   <title>serv: ${file}</title>
   ${share}
   ${address}
+  ${data}
   ${head}
 </head>
 <body><h1>serv</h1>${body}</body>
@@ -54,6 +63,11 @@ const nested = (bodies) => ({
   ),
   'sitemap.xml': sitemap('index.html', ...Object.keys(bodies).filter((f) => f !== 'index.html')),
 });
+
+const llms = (...names) =>
+  `# serv\n\n> A file server.\n\n## Guides\n\n${names
+    .map((name) => `- [Guide ${name}](${url(`docs/${name}/index.html`)}): About ${name}.\n`)
+    .join('')}`;
 
 const image = (src, extra = '') => `<img src="${src}" alt="" width="1" height="1" ${extra}>`;
 
@@ -100,7 +114,7 @@ function reports(problems, ...patterns) {
 }
 
 test('rule 1 fails on missing document basics', async (t) => {
-  const head = `${canonical(SITE)}${ogUrl(SITE)}${share}<meta name="description" content="">`;
+  const head = `${canonical(SITE)}${ogUrl(SITE)}${share}${described(SITE)}<meta name="description" content="">`;
   const html = `<html><head>${head}</head><body><svg><title>icon`;
   reports(
     await run(t, { 'index.html': `${html}</title></svg><h1>a</h1><h1>b</h1></body></html>` }),
@@ -115,7 +129,7 @@ test('rule 1 fails on missing document basics', async (t) => {
 test('rule 1 checks every page, and asks no description of 404.html', async (t) => {
   const svgTitle = '<svg><title>Diagram</title></svg>';
   const bare = `<html><head>${canonical(url('docs/a/index.html'))}${ogUrl(url('docs/a/index.html'))}
-    ${share}</head><body>${svgTitle}</body></html>`;
+    ${share}${described(url('docs/a/index.html'))}</head><body>${svgTitle}</body></html>`;
   reports(
     await run(t, {
       'docs/a/index.html': bare,
@@ -537,6 +551,11 @@ test('rule 13 fails on a page with no canonical link or share metadata', async (
     /^index\.html: no og:url$/,
     /^index\.html: no og:title$/,
     /^index\.html: no og:description$/,
+    /^index\.html: no og:site_name$/,
+    /^index\.html: no og:image:width$/,
+    /^index\.html: no og:image:height$/,
+    /^index\.html: no og:image:alt$/,
+    /^index\.html: no twitter:image:alt$/,
   );
 });
 
@@ -555,12 +574,12 @@ test('rule 13 fails on the address of another page', async (t) => {
 
 test('rule 13 fails on a title or a description two pages share', async (t) => {
   const pages = nested({ 'docs/a/index.html': '', 'docs/b/index.html': '' });
-  const described = pages['docs/b/index.html'].replace(
+  const sameDescription = pages['docs/b/index.html'].replace(
     'What docs/b/index.html is about.',
     'What index.html is about.',
   );
   reports(
-    await run(t, { ...pages, 'docs/b/index.html': described }),
+    await run(t, { ...pages, 'docs/b/index.html': sameDescription }),
     /^index\.html: same meta description as docs\/b\/index\.html$/,
   );
   const titled = pages['docs/b/index.html'].replace(
@@ -616,11 +635,28 @@ test('rule 14 checks a sitemap even without docs pages, and ignores its comments
   reports(await run(t, { 'sitemap.xml': sitemap() }), /^sitemap\.xml: ".*\/serv\/" is missing$/);
 });
 
+test('rule 14 fails on a lastmod that is not a day', async (t) => {
+  const dated = (date) =>
+    sitemap('index.html').replace('</loc>', `</loc><lastmod>${date}</lastmod>`);
+  reports(await run(t, { 'sitemap.xml': dated('2026-02-28') }));
+  for (const date of ['yesterday', '2026-02-30', '2026-13-01', '2026-02-28T10:00', '']) {
+    reports(
+      await run(t, { 'sitemap.xml': dated(date) }),
+      /^sitemap\.xml: ".*" is not a YYYY-MM-DD date$/,
+    );
+  }
+});
+
 test('rule 15 fails on guides the manifest and docs/ disagree on', async (t) => {
   const repo = { 'docs/a.md': '', 'docs/b.md': '', 'docs/new.md': '' };
   const file = 'docs/a/index.html';
   reports(
-    await run(t, nested({ [file]: '' }), repo, manifest(['a.md', 'b.md'], ['a.md', 'gone.md'])),
+    await run(
+      t,
+      { ...nested({ [file]: '' }), 'llms.txt': llms('a', 'b') },
+      repo,
+      manifest(['a.md', 'b.md'], ['a.md', 'gone.md']),
+    ),
     /^docs\/new\.md: not in site\/docs-manifest\.mjs; add it to a group or to "excluded"$/,
     /^docs\/a\.md: both a guide and excluded/,
     /^docs\/gone\.md: named by site\/docs-manifest\.mjs but missing$/,
@@ -631,7 +667,56 @@ test('rule 15 fails on guides the manifest and docs/ disagree on', async (t) => 
 test('rule 15 passes when every file in docs/ is a guide with a page, or excluded', async (t) => {
   const repo = { 'docs/a.md': '', 'docs/releasing.md': '', 'docs/design/plan.md': '' };
   const guides = manifest(['a.md'], ['releasing.md']);
-  reports(await run(t, nested({ 'docs/a/index.html': '' }), repo, guides));
+  const dist = { ...nested({ 'docs/a/index.html': '' }), 'llms.txt': llms('a') };
+  reports(await run(t, dist, repo, guides));
+});
+
+test('rule 16 fails on JSON-LD that is missing, broken or about another page', async (t) => {
+  const context = { '@context': 'https://schema.org' };
+  const graph = (...nodes) => jsonLd({ ...context, '@graph': nodes });
+  const trail = (...items) => ({
+    '@type': 'BreadcrumbList',
+    itemListElement: items.map((item) => ({ '@type': 'ListItem', item })),
+  });
+  const article = { '@type': 'TechArticle', url: SITE };
+  for (const [data, ...patterns] of [
+    ['', /^index\.html: JSON-LD is missing$/],
+    ['<script type="application/ld+json">{</script>', /^index\.html: JSON-LD does not parse: /],
+    [jsonLd(article), /JSON-LD has no "@context"/],
+    [jsonLd({ ...context, url: SITE }), /JSON-LD has an item with no "@type"$/],
+    [described(`${SITE}docs/`), /JSON-LD WebPage url ".*\/docs\/" must be ".*\/serv\/"$/],
+    [graph({ '@type': 'TechArticle' }), /JSON-LD TechArticle url undefined must be/],
+    [graph(trail(SITE, `${SITE}docs/`)), /JSON-LD breadcrumbs must end at ".*\/serv\/"$/],
+    [graph(trail(`${SITE}gone/`, SITE)), /JSON-LD breadcrumb ".*gone\/" is not a page$/],
+    [graph({ ...article, image: `${SITE}media/gone.png` }), /JSON-LD image .* has no file/],
+  ]) {
+    reports(await run(t, { 'index.html': page('', '', { data }) }), ...patterns);
+  }
+  const good = graph(trail(SITE), { ...article, image: `${SITE}a.png` });
+  reports(await run(t, { 'index.html': page('', '', { data: good }), 'a.png': '' }));
+});
+
+test('rule 4 reads JSON-LD as text, not as a script', async (t) => {
+  const data = described(SITE).replace('"WebPage"', '"WebPage","name":"Proxy a WebSocket"');
+  reports(await run(t, { 'index.html': page('', '', { data }) }));
+});
+
+test('rule 17 fails on an llms.txt that is missing or lists the wrong guides', async (t) => {
+  const repo = { 'docs/a.md': '', 'docs/b.md': '' };
+  const dist = nested({ 'docs/a/index.html': '', 'docs/b/index.html': '' });
+  const guides = manifest(['a.md', 'b.md']);
+  reports(await run(t, dist, repo, guides), /^llms\.txt: missing$/);
+  reports(
+    await run(t, { ...dist, 'llms.txt': llms('a', 'a', 'c') }, repo, guides),
+    /^llms\.txt: ".*\/docs\/a\/" is listed twice$/,
+    /^llms\.txt: ".*\/docs\/c\/" is not the address of a guide$/,
+    /^llms\.txt: ".*\/docs\/b\/" is missing$/,
+  );
+  reports(
+    await run(t, { ...dist, 'llms.txt': llms('a', 'b').replace('> ', '') }, repo, guides),
+    /^llms\.txt: must start with a "# " heading and a "> " summary$/,
+  );
+  reports(await run(t, { ...dist, 'llms.txt': llms('a', 'b') }, repo, guides));
 });
 
 test('the CLI checks site/dist from any directory', async (t) => {

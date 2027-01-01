@@ -26,6 +26,7 @@ const guides = {
 };
 
 const fixtureManifest = () => ({
+  summary: 'A file server.',
   home: { title: 'Docs home', description: 'Every guide.' },
   groups: [
     {
@@ -64,8 +65,8 @@ async function fixture(t, { docs = guides, landing = LANDING } = {}) {
   };
 }
 
-async function pages(t) {
-  const rendered = await renderDocs(await fixture(t));
+async function pages(t, options = {}) {
+  const rendered = await renderDocs({ ...(await fixture(t)), ...options });
   const byPath = Object.fromEntries(rendered.pages.map((page) => [page.path, page.html]));
   return {
     ...rendered,
@@ -74,6 +75,12 @@ async function pages(t) {
     two: byPath['docs/two/index.html'],
   };
 }
+
+const graphOf = (html) => {
+  const blocks = [...html.matchAll(/<script type="application\/ld\+json">(.*?)<\/script>/gs)];
+  assert.equal(blocks.length, 1);
+  return JSON.parse(blocks[0][1]);
+};
 
 const count = (html, text) => html.split(text).length - 1;
 
@@ -174,6 +181,55 @@ test('gives each page its own metadata', async (t) => {
   assert.ok(one.includes('<meta name="twitter:card" content="summary_large_image">'));
   assert.ok(home.includes(`<link rel="canonical" href="${SITE}docs/">`));
   assert.ok(home.includes('<meta property="og:type" content="website">'));
+  assert.ok(one.includes('<meta property="og:site_name" content="serv">'));
+});
+
+test('describes the social image as it is, the same on the landing page and the docs', async (t) => {
+  const { one } = await pages(t);
+  const root = path.join(import.meta.dirname, '../..');
+  const landing = await fs.readFile(path.join(root, 'site/src/index.html'), 'utf8');
+  const png = await fs.readFile(path.join(root, 'docs/images/social-preview.png'));
+  const tags = (html) => html.match(/<meta [^>]*"(?:og|twitter):image(?::\w+)?"[^>]*>/g);
+  assert.equal(tags(one).length, 6);
+  assert.deepEqual(tags(one), tags(landing));
+  const size = [png.readUInt32BE(16), png.readUInt32BE(20)];
+  assert.ok(one.includes(`<meta property="og:image:width" content="${size[0]}">`));
+  assert.ok(one.includes(`<meta property="og:image:height" content="${size[1]}">`));
+});
+
+test('describes a guide and the way to it in JSON-LD', async (t) => {
+  const { home, one, two } = await pages(t, {
+    dateOf: async ([file]) => (file === 'docs/one.md' ? '2026-01-02' : null),
+  });
+  const crumb = (position, name, item) => ({ '@type': 'ListItem', position, name, item });
+  const way = [crumb(1, 'serv', SITE), crumb(2, 'Documentation', `${SITE}docs/`)];
+  assert.deepEqual(graphOf(one), {
+    '@context': 'https://schema.org',
+    '@graph': [
+      {
+        '@type': 'BreadcrumbList',
+        itemListElement: [...way, crumb(3, 'One thing', `${SITE}docs/one/`)],
+      },
+      {
+        '@type': 'TechArticle',
+        headline: 'The "first" guide',
+        description: 'Pass --one.',
+        url: `${SITE}docs/one/`,
+        image: `${SITE}media/social-preview.png`,
+        dateModified: '2026-01-02',
+      },
+    ],
+  });
+  assert.ok(!('dateModified' in graphOf(two)['@graph'][1]));
+  assert.deepEqual(graphOf(home)['@graph'], [{ '@type': 'BreadcrumbList', itemListElement: way }]);
+});
+
+test('keeps text in JSON-LD from ending its script', async (t) => {
+  const manifest = fixtureManifest();
+  manifest.groups[0].guides[0].title = 'A </script><!-- title';
+  const { one } = await pages(t, { manifest });
+  assert.equal(graphOf(one)['@graph'][1].headline, 'A </script><!-- title');
+  assert.ok(!one.includes('A </script>'));
 });
 
 test('lists the landing page, the docs home and every guide in the sitemap', async (t) => {
@@ -181,6 +237,50 @@ test('lists the landing page, the docs home and every guide in the sitemap', asy
   assert.deepEqual(
     Array.from(sitemap.matchAll(/<loc>(.*)<\/loc>/g), (match) => match[1]),
     [SITE, `${SITE}docs/`, `${SITE}docs/one/`, `${SITE}docs/two/`],
+  );
+});
+
+test('dates a sitemap entry by its sources, and leaves out a date it does not know', async (t) => {
+  const asked = [];
+  const { sitemap } = await pages(t, {
+    dateOf: async (files) => {
+      asked.push(files);
+      if (files.includes('docs/two.md') && files.length === 1) return null;
+      return `2026-01-0${files.length}`;
+    },
+  });
+  assert.deepEqual(asked, [
+    ['docs/one.md'],
+    ['docs/two.md'],
+    ['site/docs-manifest.mjs', 'docs/one.md', 'docs/two.md'],
+    ['site/src/index.html'],
+  ]);
+  assert.deepEqual(sitemap.match(/<url>.*<\/url>/g), [
+    `<url><loc>${SITE}</loc><lastmod>2026-01-01</lastmod></url>`,
+    `<url><loc>${SITE}docs/</loc><lastmod>2026-01-03</lastmod></url>`,
+    `<url><loc>${SITE}docs/one/</loc><lastmod>2026-01-01</lastmod></url>`,
+    `<url><loc>${SITE}docs/two/</loc></url>`,
+  ]);
+});
+
+test('lists the guides by group in llms.txt', async (t) => {
+  const manifest = fixtureManifest();
+  manifest.groups[1].guides[0].title = 'Second [draft]';
+  const { llms } = await pages(t, { manifest });
+  assert.equal(
+    llms,
+    `# serv
+
+> A file server.
+
+## Use it
+
+- [The "first" guide](${SITE}docs/one/): Pass \`--one\`.
+
+## Run it
+
+- [Second \\[draft\\]](${SITE}docs/two/): Two.
+`,
   );
 });
 
@@ -224,7 +324,7 @@ test('wants every guide listed once or excluded', async (t) => {
   ]);
 });
 
-test('build writes the pages, the sitemap and the media the guides use', async (t) => {
+test('build writes the pages, the sitemap, llms.txt and the media the guides use', async (t) => {
   const docs = { ...guides, 'two.md': '# Two\n\n![A](images/a.png)\n' };
   const dirs = await fixture(t, { docs });
   const png = Buffer.alloc(24);
@@ -239,6 +339,7 @@ test('build writes the pages, the sitemap and the media the guides use', async (
       'docs/one/index.html',
       'docs/two/index.html',
       'index.html',
+      'llms.txt',
       'media/a.png',
       'media/social-preview.png',
       'sitemap.xml',

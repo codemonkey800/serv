@@ -40,6 +40,15 @@ const FILE_ATTRS = new Set([
   'css',
 ]);
 const SITE_IMAGES = new Set(['og:image', 'twitter:image']);
+const SHARE_METADATA = [
+  ['property', 'og:title'],
+  ['property', 'og:description'],
+  ['property', 'og:site_name'],
+  ['property', 'og:image:width'],
+  ['property', 'og:image:height'],
+  ['property', 'og:image:alt'],
+  ['name', 'twitter:image:alt'],
+];
 const NETWORK_APIS = ['fetch(', 'XMLHttpRequest', 'sendBeacon', 'WebSocket', 'EventSource'];
 // GitHub Pages' error page: not listed anywhere, so it needs no metadata of its own.
 const NOT_FOUND = '404.html';
@@ -54,6 +63,11 @@ const htmlPages = ({ sources }) => sources.filter((source) => /\.html?$/i.test(s
 const opening = (page, name) => page.tags.filter((tag) => !tag.closing && tag.name === name);
 const listedPages = (site) => htmlPages(site).filter((page) => page.path !== NOT_FOUND);
 const pageUrl = (file) => SITE_URL + file.replace(/(?<=^|\/)index\.html$/, '');
+const isDay = (text) => {
+  const time = /^\d{4}-\d\d-\d\d$/.test(text) ? Date.parse(text) : NaN;
+  // Date.parse may roll 30 February over into March.
+  return !Number.isNaN(time) && new Date(time).toISOString().startsWith(text);
+};
 const isLink = (ref) => isHref(ref) && (ref.tag.name === 'a' || ref.tag.name === 'area');
 // A link that spells out this site's address, as a URL to resolve from the site's root, or null.
 const ownAddress = (ref) =>
@@ -72,6 +86,10 @@ const idsOf = (page) =>
       .filter((tag) => !tag.closing && tag.attrs.has('id'))
       .map((tag) => tag.attrs.get('id')),
   );
+
+// JSON-LD is data in a <script>, which the browser never runs.
+const isJsonLd = (tag) =>
+  tag.name === 'script' && tag.attrs.get('type')?.trim().toLowerCase() === 'application/ld+json';
 
 /** The page's own <title>. An <svg> can hold one too, which is not the page's. */
 function pageTitle(page) {
@@ -178,8 +196,10 @@ function thirdParty({ sources }) {
       }
     }
     if (source.type === 'data') continue;
+    const data = new Set(source.tags.filter(isJsonLd).map((tag) => tag.text));
+    const scripts = source.scripts.filter((code) => !data.has(code));
     for (const api of NETWORK_APIS) {
-      if (source.scripts.some((code) => code.includes(api))) {
+      if (scripts.some((code) => code.includes(api))) {
         problems.push(`${source.path}: script uses ${api}`);
       }
     }
@@ -390,8 +410,8 @@ function pageAnchors(site) {
 }
 
 // Rule 13: every page but 404.html has a canonical link and og:url that are its own address,
-// og:title, og:description, and a title and description no other page has. An address outside
-// the site is rule 5's.
+// the other share metadata, and a title and description no other page has. An address outside the
+// site is rule 5's.
 function pageMetadata(site) {
   const problems = [];
   const titles = new Map();
@@ -413,8 +433,8 @@ function pageMetadata(site) {
         }
       }
     }
-    for (const name of ['og:title', 'og:description']) {
-      if (metaValues(page, 'property', name).length === 0) report(`no ${name}`);
+    for (const [attribute, name] of SHARE_METADATA) {
+      if (metaValues(page, attribute, name).length === 0) report(`no ${name}`);
     }
     for (const [name, value, seen] of [
       ['<title>', pageTitle(page), titles],
@@ -429,14 +449,15 @@ function pageMetadata(site) {
 }
 
 // Rule 14: sitemap.xml lists the address of every page but 404.html, once, and nothing else.
-// A build with pages under docs/ must have one.
+// A build with pages under docs/ must have one. A <lastmod> is a real day, as YYYY-MM-DD.
 async function sitemap(site) {
   const pages = listedPages(site);
   if (!site.files.has('sitemap.xml')) {
     return pages.some((page) => page.path.startsWith('docs/')) ? ['sitemap.xml: missing'] : [];
   }
   const xml = await fs.readFile(path.join(site.distDir, 'sitemap.xml'), 'utf8');
-  const locations = xml.replace(/<!--[\s\S]*?-->/g, '').matchAll(/<loc>\s*([^<]*?)\s*<\/loc>/g);
+  const entries = xml.replace(/<!--[\s\S]*?-->/g, '');
+  const locations = entries.matchAll(/<loc>\s*([^<]*?)\s*<\/loc>/g);
   const expected = new Set(pages.map((page) => pageUrl(page.path)));
   const listed = new Set();
   const problems = [];
@@ -447,6 +468,9 @@ async function sitemap(site) {
     listed.add(url);
   }
   for (const url of expected) if (!listed.has(url)) report(url, 'is missing');
+  for (const [, date] of entries.matchAll(/<lastmod>\s*([^<]*?)\s*<\/lastmod>/g)) {
+    if (!isDay(date)) report(date, 'is not a YYYY-MM-DD date');
+  }
   return problems;
 }
 
@@ -458,6 +482,77 @@ async function guidesManifest({ files, repoRoot, manifest }) {
     const page = `docs/${file.replace(/\.md$/, '')}/index.html`;
     if (!files.has(page)) problems.push(`docs/${file}: the build has no ${page}`);
   }
+  return problems;
+}
+
+// Rule 16: every page but 404.html has JSON-LD that parses and describes that page: a `url` is
+// the page's address, a breadcrumb trail leads to it through pages of the site, and an `image` is
+// in the build.
+function structuredData(site) {
+  const problems = [];
+  const addresses = new Set(listedPages(site).map((page) => pageUrl(page.path)));
+  for (const page of htmlPages(site)) {
+    const report = (problem) => problems.push(`${page.path}: JSON-LD ${problem}`);
+    const blocks = page.tags.filter((tag) => !tag.closing && isJsonLd(tag));
+    if (blocks.length === 0 && page.path !== NOT_FOUND) report('is missing');
+    const url = pageUrl(page.path);
+    for (const { text } of blocks) {
+      let data;
+      try {
+        data = JSON.parse(text);
+      } catch (error) {
+        report(`does not parse: ${error.message}`);
+        continue;
+      }
+      if (data?.['@context'] !== 'https://schema.org') {
+        report('has no "@context" of "https://schema.org"');
+        continue;
+      }
+      for (const node of data['@graph'] ?? [data]) {
+        const type = node['@type'];
+        if (!type) report('has an item with no "@type"');
+        if (type === 'BreadcrumbList') {
+          const trail = (node.itemListElement ?? []).map((entry) => entry.item);
+          if (trail.at(-1) !== url) report(`breadcrumbs must end at ${quote(url)}`);
+          for (const item of trail.slice(0, -1)) {
+            if (!addresses.has(item)) report(`breadcrumb ${quote(item)} is not a page`);
+          }
+        } else if (node.url !== url) {
+          report(`${type} url ${quote(node.url)} must be ${quote(url)}`);
+        }
+        if (node.image === undefined) continue;
+        const image = String(node.image);
+        if (!image.startsWith(SITE_URL) || !site.files.has(image.slice(SITE_URL.length))) {
+          report(`image ${quote(image)} has no file in the build`);
+        }
+      }
+    }
+  }
+  return problems;
+}
+
+// Rule 17: a build with guides has an llms.txt that starts with a name and a summary and lists
+// every guide once, and nothing else.
+async function llmsTxt({ files, distDir, manifest }) {
+  const expected = new Set(
+    manifest.groups
+      .flatMap((group) => group.guides)
+      .map(({ file }) => pageUrl(`docs/${file.replace(/\.md$/, '')}/index.html`)),
+  );
+  if (!files.has('llms.txt')) return expected.size > 0 ? ['llms.txt: missing'] : [];
+  const text = await fs.readFile(path.join(distDir, 'llms.txt'), 'utf8');
+  const problems = [];
+  if (!/^# \S.*\n\n> \S/.test(text)) {
+    problems.push('llms.txt: must start with a "# " heading and a "> " summary');
+  }
+  const listed = new Set();
+  const report = (url, problem) => problems.push(`llms.txt: ${quote(url)} ${problem}`);
+  for (const [, url] of text.matchAll(/^- \[.+?\]\(([^)]*)\): \S/gm)) {
+    if (listed.has(url)) report(url, 'is listed twice');
+    else if (!expected.has(url)) report(url, 'is not the address of a guide');
+    listed.add(url);
+  }
+  for (const url of expected) if (!listed.has(url)) report(url, 'is missing');
   return problems;
 }
 
@@ -477,6 +572,8 @@ const RULES = [
   pageMetadata,
   sitemap,
   guidesManifest,
+  structuredData,
+  llmsTxt,
 ];
 
 export async function check({ distDir, repoRoot, manifest = siteManifest }) {

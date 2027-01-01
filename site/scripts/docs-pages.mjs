@@ -1,5 +1,6 @@
-// The docs pages: one for each guide in docs/, the docs home that lists them, and sitemap.xml.
-// check.mjs imports this file too, so it imports no npm package until it converts a guide.
+// The docs pages: one for each guide in docs/, the docs home that lists them, sitemap.xml and
+// llms.txt. check.mjs imports this file too, so it imports no npm package until it converts a
+// guide.
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { SITE_URL } from './build.mjs';
@@ -8,6 +9,9 @@ const REPO_URL = 'https://github.com/codemonkey800/serv';
 const MANIFEST = 'site/docs-manifest.mjs';
 // The landing page's social image, so that a link to a guide has a preview too.
 const SOCIAL_IMAGE = 'social-preview.png';
+const SOCIAL_SIZE = { width: 1280, height: 640 };
+const SOCIAL_ALT =
+  'The serv logo and the words “A static file server with a file browser and viewers built in”, beside a folder of photos open in serv.';
 const SYMBOLS = ['i-copy', 'i-check', 'i-chd', 'i-monitor', 'i-sun', 'i-moon'];
 const HOME_INTRO = 'Guides to using serv, setting it up and running it as a service.';
 
@@ -29,6 +33,22 @@ const withCode = (description) =>
       return `<code${part.length <= 24 ? ' class="nb"' : ''}>${escape(part)}</code>`;
     })
     .join('');
+
+const pageUrl = (file) => SITE_URL + file.replace(/index\.html$/, '');
+
+/** A JSON-LD block. With `<` escaped, no text in it can end the <script>. */
+const jsonLd = (graph) => {
+  const json = JSON.stringify({ '@context': 'https://schema.org', '@graph': graph });
+  return `<script type="application/ld+json">${json.replaceAll('<', '\\u003c')}</script>`;
+};
+
+/** The way down to a page, from [name, path] pairs that end with the page itself. */
+const breadcrumbs = (...trail) => ({
+  '@type': 'BreadcrumbList',
+  itemListElement: [['serv', 'index.html'], ['Documentation', 'docs/index.html'], ...trail].map(
+    ([name, file], i) => ({ '@type': 'ListItem', position: i + 1, name, item: pageUrl(file) }),
+  ),
+});
 
 const icon = (id, classes = 'ic') =>
   `<svg class="${classes}" aria-hidden="true"><use href="#${id}"/></svg>`;
@@ -154,8 +174,8 @@ function headers({ parts, root, home, contents, guides }) {
 }
 
 // A whole page. `root` leads from it to the site's root, so every URL stays relative.
-function shell({ parts, root, path: file, type, title, description, header, body }) {
-  const url = SITE_URL + file.replace(/index\.html$/, '');
+function shell({ parts, root, path: file, type, title, description, header, body, data }) {
+  const url = pageUrl(file);
   const image = `${SITE_URL}media/${SOCIAL_IMAGE}`;
   const heading = escape(title);
   const summary = escape(description);
@@ -177,17 +197,23 @@ function shell({ parts, root, path: file, type, title, description, header, body
   <meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff">
   <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0a0d14">
   <link rel="canonical" href="${url}">
+  <meta property="og:site_name" content="serv">
   <meta property="og:type" content="${type}">
   <meta property="og:title" content="${heading}">
   <meta property="og:description" content="${summary}">
   <meta property="og:url" content="${url}">
   <meta property="og:image" content="${image}">
+  <meta property="og:image:width" content="${SOCIAL_SIZE.width}">
+  <meta property="og:image:height" content="${SOCIAL_SIZE.height}">
+  <meta property="og:image:alt" content="${escape(SOCIAL_ALT)}">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="${heading}">
   <meta name="twitter:description" content="${summary}">
   <meta name="twitter:image" content="${image}">
+  <meta name="twitter:image:alt" content="${escape(SOCIAL_ALT)}">
   <link rel="icon" href="${root}favicon.svg" type="image/svg+xml">
   ${parts.themeScript}
+  ${jsonLd(data)}
   ${fonts}
   <link rel="stylesheet" href="${root}styles.css">
   <link rel="stylesheet" href="${root}docs.css">
@@ -208,7 +234,7 @@ ${parts.footer}
 }
 
 function guidePage(guide, { parts, groups }) {
-  const { name, title, description, html, toc } = guide;
+  const { name, label, title, description, html, toc, modified } = guide;
   const root = '../../';
   const guides = guideNav(groups, name, (other) => `../${other}/`);
   // A list of one section, or none, is no help in finding one's way.
@@ -228,8 +254,17 @@ function guidePage(guide, { parts, groups }) {
     '</div>',
   ].join('\n');
   const path = `docs/${name}/index.html`;
+  const article = {
+    '@type': 'TechArticle',
+    headline: title,
+    description: plainText(description),
+    url: pageUrl(path),
+    image: `${SITE_URL}media/${SOCIAL_IMAGE}`,
+    ...(modified ? { dateModified: modified } : {}),
+  };
   return {
     path,
+    modified,
     html: shell({
       parts,
       root,
@@ -239,11 +274,12 @@ function guidePage(guide, { parts, groups }) {
       description: plainText(description),
       header: headers({ parts, root, home: false, contents, guides }),
       body,
+      data: [breadcrumbs([label, path]), article],
     }),
   };
 }
 
-function homePage(manifest, { parts, groups }) {
+function homePage(manifest, { parts, groups, modified }) {
   const root = '../';
   const sections = groups.map(({ title, guides }) => {
     const items = guides.map(
@@ -270,6 +306,7 @@ function homePage(manifest, { parts, groups }) {
   const guides = guideNav(groups, null, (name) => `${name}/`);
   return {
     path,
+    modified,
     html: shell({
       parts,
       root,
@@ -279,13 +316,17 @@ function homePage(manifest, { parts, groups }) {
       description: plainText(manifest.home.description),
       header: headers({ parts, root, home: true, contents: '', guides }),
       body,
+      data: [breadcrumbs()],
     }),
   };
 }
 
+// A page with no known date gets no <lastmod>: search engines stop trusting wrong ones.
 function sitemapXml(pages) {
-  const urls = ['', ...pages.map((page) => page.path.replace(/index\.html$/, ''))];
-  const entries = urls.map((url) => `  <url><loc>${SITE_URL}${url}</loc></url>`);
+  const entries = pages.map(({ path: file, modified }) => {
+    const lastmod = modified ? `<lastmod>${modified}</lastmod>` : '';
+    return `  <url><loc>${pageUrl(file)}</loc>${lastmod}</url>`;
+  });
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
@@ -295,12 +336,32 @@ function sitemapXml(pages) {
   ].join('\n');
 }
 
+// The guides as a list for language models, in the format of https://llmstxt.org.
+function llmsTxt(manifest) {
+  const sections = manifest.groups.map(({ title, guides }) => {
+    const items = guides.map(({ file, title, description }) => {
+      const label = title.replace(/[\\[\]]/g, '\\$&');
+      return `- [${label}](${pageUrl(`docs/${nameOf(file)}/index.html`)}): ${description}`;
+    });
+    return `## ${title}\n\n${items.join('\n')}\n`;
+  });
+  return [`# serv\n`, `> ${manifest.summary}\n`, ...sections].join('\n');
+}
+
 /**
  * Renders every page of the docs: `pages` as `{ path, html }`, the docs home first, the `media`
- * names they use from docs/images, and the text of sitemap.xml. Throws an Error that lists
- * everything wrong, in `errors` and one line each in its message.
+ * names they use from docs/images, and the text of sitemap.xml and llms.txt. `dateOf` gives the
+ * day (YYYY-MM-DD) that any of a list of files, relative to the repository, last changed, or null
+ * when that isn't known. Throws an Error that lists everything wrong, in `errors` and one line
+ * each in its message.
  */
-export async function renderDocs({ docsDir, imagesDir, srcDir, manifest }) {
+export async function renderDocs({
+  docsDir,
+  imagesDir,
+  srcDir,
+  manifest,
+  dateOf = async () => null,
+}) {
   const { DocsError, renderGuide } = await import('./docs-markdown.mjs');
   const errors = await manifestProblems({ docsDir, manifest });
   const parts = await landingParts(srcDir, errors);
@@ -323,7 +384,15 @@ export async function renderDocs({ docsDir, imagesDir, srcDir, manifest }) {
       try {
         const page = await renderGuide({ name, source, guides: names, imagesDir });
         for (const file of page.media) media.add(file);
-        guides.push({ ...guide, name, label: page.h1, html: page.html, toc: page.toc });
+        const modified = await dateOf([`docs/${guide.file}`]);
+        guides.push({
+          ...guide,
+          name,
+          label: page.h1,
+          html: page.html,
+          toc: page.toc,
+          modified,
+        });
       } catch (error) {
         if (!(error instanceof DocsError)) throw error;
         errors.push(...error.errors);
@@ -335,10 +404,19 @@ export async function renderDocs({ docsDir, imagesDir, srcDir, manifest }) {
     throw Object.assign(new Error(errors.join('\n')), { errors });
   }
 
-  const context = { parts, groups };
+  // The docs home shows the titles and descriptions in the manifest and the guides' headings.
+  const guideFiles = guidesOf(manifest).map((guide) => `docs/${guide.file}`);
+  const modified = await dateOf([MANIFEST, ...guideFiles]);
+  const landing = { path: 'index.html', modified: await dateOf(['site/src/index.html']) };
+  const context = { parts, groups, modified };
   const pages = [
     homePage(manifest, context),
     ...groups.flatMap((group) => group.guides.map((guide) => guidePage(guide, context))),
   ];
-  return { pages, media: [...media].sort(), sitemap: sitemapXml(pages) };
+  return {
+    pages,
+    media: [...media].sort(),
+    sitemap: sitemapXml([landing, ...pages]),
+    llms: llmsTxt(manifest),
+  };
 }
