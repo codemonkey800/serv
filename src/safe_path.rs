@@ -79,11 +79,7 @@ pub enum RuleFolderError {
 /// `symlink_metadata`: it must exist, must not be a symlink, and the last one must be a folder.
 /// Only the components below the root are checked, not the root's own path.
 pub fn rule_folder(root: &Root, rel: &Path) -> Result<PathBuf, RuleFolderError> {
-    let shown = if rel.as_os_str().is_empty() {
-        "/".to_string()
-    } else {
-        format!("/{}", virtual_path(rel))
-    };
+    let shown = virtual_path(rel);
     let mut cur = root.canon.clone();
     for part in rel.components() {
         cur.push(part);
