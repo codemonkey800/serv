@@ -469,7 +469,12 @@ fn every_dist_job_installs_the_reviewed_version_for_its_runner() {
         .find("sha256sum --check")
         .expect("digest verification");
     assert!(verification < install.find("tar -xJf").expect("archive extraction"));
-    assert!(verification < install.find("unzip -q").expect("Windows ZIP extraction"));
+    assert!(
+        verification
+            < install
+                .find("tar.exe\" -xf")
+                .expect("Windows ZIP extraction")
+    );
     let workflow = read(".github/workflows/release.yml");
     let (top, jobs) = workflow.split_once("\njobs:\n").unwrap();
     assert_eq!(

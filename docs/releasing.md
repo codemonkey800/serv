@@ -290,7 +290,8 @@ test fails if one is missing, because `dist generate` would then write a floatin
 
 `pr-run-mode = "plan"` means pull requests only run `dist plan` in the release workflow: it
 checks that the dist config parses and lists the assets, but builds nothing. `CI` tests every
-PR on three operating systems.
+PR on three operating systems, and runs `scripts/install-dist.sh` on every release runner when
+the script, its checksums, `dist-workspace.toml` or `release.yml` changes.
 
 If your branch changes `dist-workspace.toml`, `.github/build-setup.yml` or a custom job, set
 `pr-run-mode = "upload"` on that branch so the PR builds every target before you merge. Set it
