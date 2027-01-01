@@ -70,6 +70,10 @@ pub struct Cli {
     #[arg(short = 'i', value_name = "BOOL", env = "SERV_INDEX", default_value_t = true, action = ArgAction::Set, value_parser = BoolishValueParser::new())]
     pub index: bool,
 
+    /// Allow scripts in raw pages on a writable share with trusted publishers.
+    #[arg(long, env = "SERV_TRUSTED_STATIC_SITE")]
+    pub trusted_static_site: bool,
+
     /// Serve a precompressed .gz sibling when the client accepts gzip.
     #[arg(short = 'g', long, env = "SERV_GZIP")]
     pub gzip: bool,

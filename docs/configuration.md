@@ -15,6 +15,7 @@ Every setting is a flag, an environment variable and a config file key. This pag
 - [Serve one file](#serve-one-file)
 - [Random route](#random-route)
 - [Live reload](#live-reload)
+- [Trusted static sites](#trusted-static-sites)
 - [Allowed hosts](#allowed-hosts)
 - [Custom headers](#custom-headers)
 - [Health check](#health-check)
@@ -128,6 +129,7 @@ A flag with an optional value takes it only after `=`, as in `--spa=app.html`. T
 | `--no-dotfiles`                   | Hide and refuse dotfiles | `SERV_NO_DOTFILES` |
 | `--hide <GLOBS>`                  | [Hide and refuse names](file-browser.md#hiding-names) matching these patterns, like `*.log,node_modules`. Repeat it, or separate patterns with commas | `SERV_HIDE` |
 | `--mimetypes <FILE>`              | Extra MIME mappings in Apache `.types` format | `SERV_MIMETYPES` |
+| `--trusted-static-site`           | [Allow raw pages to run script](#trusted-static-sites) on a writable share with trusted publishers | `SERV_TRUSTED_STATIC_SITE` |
 | `--live-reload`                   | [Reload open pages](#live-reload) when files change | `SERV_LIVE_RELOAD` |
 | `--write`                         | [Write mode](write-mode.md): all of upload, new folder, rename, move, delete, edit | `SERV_WRITE` |
 | `--allow-upload[=DIR]`            | Allow uploading new files, everywhere or only under `DIR`. Replacing one also needs `--allow-delete` | `SERV_ALLOW_UPLOAD` |
@@ -413,6 +415,28 @@ The banner URLs, the QR code and `-o` carry the route. Every other path is a 404
 - **CSS in place.** When only `.css` files change, stylesheets reload in place. Any other change reloads the page.
 - **Batched.** Changes are batched for 100 ms, so a build that writes many files causes one reload.
 - **Hidden names.** Changes to names hidden by `--hide`, or to dotfiles with `--no-dotfiles`, cause no reload.
+
+## Trusted static sites
+
+Read-only sites serve HTML and SVG with their usual script behavior. On a writable share,
+serv sends potentially active raw pages with `Content-Security-Policy: sandbox`. That blocks
+scripts, including live reload, and keeps the raw page away from the file browser's saved
+upload state. This applies when all writers have the same permissions, including anonymous
+uploads. The file browser, upload resume and inline media still work.
+
+For a site whose files can be changed only by trusted publishers, use
+`--trusted-static-site` (`SERV_TRUSTED_STATIC_SITE=1` or `trusted-static-site = true` in TOML).
+For example, a loopback development site with an editor and live reload can use:
+
+```sh
+serv -a 127.0.0.1 --write --max-upload 500M --trusted-static-site --live-reload ./site
+```
+
+Only enable this when you trust every writer to run script on the site's origin, including any
+application served at another path on that origin. Opening a raw page gives its script access to
+the signed-in browser session and to upload resume state on that origin. The HTML viewer still
+uses its sandboxed frame. Folders where [limited writers can plant pages](auth.md#limits-of-the-rules)
+keep the stricter sandbox even with this flag.
 
 ## Allowed hosts
 

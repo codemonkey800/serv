@@ -1,6 +1,9 @@
 name: Publish AUR
 on:
   workflow_call:
+    secrets:
+      AUR_SSH_PRIVATE_KEY:
+        required: false
     inputs:
       plan:
         required: true
@@ -12,8 +15,8 @@ on:
         required: true
         type: string
 
-# No repository permissions are needed: the repo is public and the AUR push uses an SSH key.
-permissions: {}
+permissions:
+  contents: read
 
 env:
   TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || fromJson(inputs.plan).announcement_tag }}
@@ -21,11 +24,11 @@ env:
 jobs:
   publish:
     runs-on: ubuntu-latest
-    env:
-      AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
     steps:
       - name: Check for the AUR key
         id: key
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
         run: |
           if [ -z "$AUR_SSH_PRIVATE_KEY" ]; then
             echo "::notice::AUR_SSH_PRIVATE_KEY is not set; skipping the AUR bump."
@@ -58,6 +61,8 @@ jobs:
 
       - name: Push to the AUR
         if: steps.key.outputs.present == 'true'
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/aur"

@@ -261,25 +261,32 @@ test fails if one is missing, because `dist generate` would then write a floatin
 
 ## Update dist
 
-1. Edit `dist-workspace.toml`. Change `cargo-dist-version` to move to a newer dist.
-2. Copy the current SHAs from `release.yml` into `[dist.github-action-commits]` and
-   `.github/build-setup.yml`, because Dependabot only updates the workflow files.
-3. Comment out `allow-dirty = ["ci"]`, regenerate the workflow, then restore the line:
+1. Set `cargo-dist-version` in `dist-workspace.toml`. Review the upstream release's
+   `sha256.sum` and compare the selected archive hashes with the release asset digests.
+   Commit the reviewed lines to `scripts/dist-VERSION.sha256`. The
+   [v0.34.0 release](https://github.com/axodotdev/cargo-dist/releases/tag/v0.34.0) provides
+   both sources for the current pin. Check the macOS and Linux archives for both CPU
+   architectures and the x86-64 Windows ZIP used on both Windows runners. Verify any new
+   archive layout in `scripts/install-dist.sh`.
+2. Install the verified tool with `bash scripts/install-dist.sh /path/to/dist-bin` and put that
+   directory on `PATH`. Update the action SHAs and version comments in
+   `[dist.github-action-commits]` and `.github/build-setup.yml` from the current workflow.
+3. Comment out `allow-dirty = ["ci"]`, run `dist generate` from the repo root, then restore
+   that line. With it set, `dist generate --check` skips the CI workflow.
+4. Restore the local patches using the prior committed workflow and the generated diff:
+   - Fix `uses: $/.github/workflows/...` to use `./.github/workflows/...`, and restore the
+     version comments on pinned actions.
+   - Install dist exclusively through `scripts/install-dist.sh` in every job that runs dist.
+     Keep the pinned archives verified before extraction. Keep planning read-only. For GitHub
+     hosting, dist produces the release metadata locally and the host job creates the release.
+   - Keep workflow-level permissions at `contents: read`, with release writes at the host
+     job and the existing attestation and publishing permissions on their own jobs.
+     Pass only the named optional secret to each publisher that needs one, and expose it only
+     to the steps that check or use it. Preserve each called workflow's declared permissions.
+5. Run `cargo test --locked --test release_workflow`, `actionlint`, and
+   `dist plan --output-format=json` to check the workflow and the target matrix. Keep the
+   generated workflow, checksum file, and version pin in the same change.
 
-   ```sh
-   dist generate
-   ```
-
-   While `allow-dirty` is set, dist leaves `release.yml` untouched and `dist generate --check`
-   passes without comparing it.
-4. Re-apply the two hand patches, using `git diff .github/workflows/release.yml` as the guide:
-   `uses: $/.github/workflows/...` back to `uses: ./.github/workflows/...`, and the
-   `# vX.Y.Z` comments on the pinned actions.
-5. Run `cargo test --test release_workflow`. It fails on a `$/` path, an unpinned action, a
-   missing comment or an action with no dist entry.
-6. Commit `dist-workspace.toml` and `.github/workflows/release.yml` together. Custom steps
-   belong in `.github/build-setup.yml` and the `.github/workflows/publish-*.yml` and
-   `linux-packages.yml` files. Apart from the two patches above, don't edit `release.yml` by hand.
 
 `pr-run-mode = "plan"` means pull requests only run `dist plan` in the release workflow: it
 checks that the dist config parses and lists the assets, but builds nothing. `CI` tests every

@@ -524,12 +524,12 @@ impl Access {
         kinds
     }
 
-    /// Whether raw files at `path` (root-relative) are sent with `Content-Security-Policy:
-    /// sandbox`: a page planted there would run with the credentials of whoever opens it. It
+    /// Whether the access rules require a sandbox for active files at `path` even on a
+    /// trusted static site. A page planted there would run with the viewer's credentials. It
     /// is true when some caller who can upload at `path` holds fewer than all six operations
     /// there, or holds fewer, in some rule, than a caller who can read at `path` and so could
     /// open the page (holding everything here gains nothing when the viewer holds more
-    /// elsewhere). With uniform rights nobody could gain by planting a page, so it is false.
+    /// elsewhere). Uniform rights carry no additional restrictions for a trusted site.
     pub fn sandboxed(&self, path: &Path) -> bool {
         if self.uniform_rights() {
             return false;

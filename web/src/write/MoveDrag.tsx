@@ -45,15 +45,40 @@ export function MoveDrag(props: {
     /** The entries being dragged, empty when nothing of ours is. */
     let dragged: Entry[] = [];
     let image: HTMLElement | undefined;
-    const requests = new Map<string, Promise<Listing | undefined>>();
+    let disposed = false;
+    let unwatchTarget: (() => void) | undefined;
+    const requests = new Map<string, ReturnType<typeof loadDestination>>();
 
-    const destination = (path: string) => {
-      const pending = requests.get(path);
-      if (pending) return pending;
+    const showTarget = (path: string | null) => {
+      if (target() === path) return;
+      unwatchTarget?.();
+      unwatchTarget = path ? listings.onInvalidate(path, () => showTarget(null)) : undefined;
+      setTarget(path);
+    };
+
+    function loadDestination(path: string, hidden: boolean, key: string) {
+      const controller = new AbortController();
+      const unwatch = listings.onInvalidate(path, () => {
+        controller.abort();
+        if (requests.get(key)?.controller === controller) requests.delete(key);
+      });
       // A destination can allow writes even if we can't read its listing. In that case
       // let the move request get the server's decision.
-      const request = list(path, { hidden: showHidden() }).catch(() => undefined);
-      requests.set(path, request);
+      const result = list(path, { hidden }, controller.signal)
+        .catch(() => undefined)
+        .finally(() => {
+          unwatch();
+          if (requests.get(key)?.controller === controller) requests.delete(key);
+        });
+      return { result, controller };
+    }
+
+    const destination = (path: string, hidden: boolean) => {
+      const key = JSON.stringify([path, hidden]);
+      const pending = requests.get(key);
+      if (pending) return pending;
+      const request = loadDestination(path, hidden, key);
+      requests.set(key, request);
       return request;
     };
 
@@ -70,12 +95,15 @@ export function MoveDrag(props: {
     // folder that takes at least one of them.
     const takes = (entries: Entry[], listing: Listing) =>
       entries.length > 1 ? movableInto(entries, listing).length > 0 : canMoveInto(entries[0], listing);
-    const reset = () => {
+    const reset = (keep?: ReturnType<typeof loadDestination>) => {
       dragged = [];
       image?.remove();
       image = undefined;
+      for (const request of requests.values()) {
+        if (request !== keep) request.controller.abort();
+      }
       requests.clear();
-      setTarget(null);
+      showTarget(null);
     };
 
     const start = (e: DragEvent) => {
@@ -110,23 +138,27 @@ export function MoveDrag(props: {
       if (!ours(e)) return;
       const t = folderAt(e);
       if (!t || !props.enabled()) {
-        setTarget(null);
+        showTarget(null);
         return;
       }
-      const listing = listings.get(t.path, showHidden());
+      const hidden = showHidden();
+      const listing = listings.get(t.path, hidden);
       if (listing && !takes(entries, listing)) {
-        setTarget(null);
+        showTarget(null);
         return;
       }
       e.preventDefault();
       if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
       if (target() === t.path) return;
-      setTarget(t.path);
+      showTarget(t.path);
       if (!listing) {
-        const request = destination(t.path);
-        void request.then((loaded) => {
-          if (requests.get(t.path) === request && target() === t.path && loaded && !takes(entries, loaded)) {
-            setTarget(null);
+        const request = destination(t.path, hidden);
+        void request.result.then((loaded) => {
+          if (
+            !request.controller.signal.aborted && dragged === entries && target() === t.path &&
+            showHidden() === hidden && loaded && listings.get(t.path, hidden) === loaded && !takes(entries, loaded)
+          ) {
+            showTarget(null);
           }
         });
       }
@@ -135,21 +167,29 @@ export function MoveDrag(props: {
       if (!ours(e) || target() === null) return;
       const row = (e.target as Element | null)?.closest?.('[data-path]');
       const into = e.relatedTarget as Node | null;
-      if (row?.getAttribute('data-path') === target() && !(into && row.contains(into))) setTarget(null);
+      if (row?.getAttribute('data-path') === target() && !(into && row.contains(into))) showTarget(null);
     };
     const drop = async (e: DragEvent) => {
       if (!ours(e)) return;
       const entries = dragged;
       const t = folderAt(e);
-      const listing = t && listings.get(t.path, showHidden());
+      const hidden = showHidden();
+      const listing = t && listings.get(t.path, hidden);
       const allowed = t && props.enabled() && (!listing || takes(entries, listing));
-      const pending = allowed && !listing ? destination(t.path) : undefined;
-      reset();
+      const pending = allowed && !listing ? destination(t.path, hidden) : undefined;
+      reset(pending);
       if (!t || !allowed) return;
       e.preventDefault();
       if (pending) {
-        const loaded = await pending;
-        if (loaded && !takes(entries, loaded)) return;
+        const unwatch = listings.onInvalidate(t.path, () => pending.controller.abort());
+        let loaded: Listing | undefined;
+        try {
+          loaded = await pending.result;
+        } finally {
+          unwatch();
+        }
+        if (disposed || pending.controller.signal.aborted || showHidden() !== hidden || !props.enabled()) return;
+        if (loaded && !takes(entries, listings.get(t.path, hidden) ?? loaded)) return;
       }
       if (entries.length > 1) return props.onMoveMany(entries, t.path);
       const [entry] = entries;
@@ -164,14 +204,16 @@ export function MoveDrag(props: {
     root.addEventListener('dragover', over);
     root.addEventListener('dragleave', leave);
     root.addEventListener('drop', drop);
-    root.addEventListener('dragend', reset);
+    const end = () => reset();
+    root.addEventListener('dragend', end);
     return () => {
       root.removeEventListener('dragstart', start);
       root.removeEventListener('dragenter', over);
       root.removeEventListener('dragover', over);
       root.removeEventListener('dragleave', leave);
       root.removeEventListener('drop', drop);
-      root.removeEventListener('dragend', reset);
+      root.removeEventListener('dragend', end);
+      disposed = true;
       reset();
     };
   });

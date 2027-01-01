@@ -690,6 +690,62 @@ describe('drag a row or tile onto a folder', () => {
     expect(writes[0].body).toEqual({ path: '/d/one/', dest: '/d/two/' });
   });
 
+  it.each([false, true])('discards a pending drop after invalidation (multiple: %s)', async (multiple) => {
+    const { container, fn, writes } = await mount();
+    const path = '/d/sub/';
+    const stale = listing(path, [], ALL);
+    let answer!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => (answer = resolve));
+    const normalFetch = fn.getMockImplementation()!;
+    fn.mockImplementation((input, init) =>
+      String(input).startsWith('/__serv/api/list') && new URL(String(input), 'http://x').searchParams.get('path') === path
+        ? pending
+        : normalFetch(input, init),
+    );
+    if (multiple) {
+      setPicked(['/d/a.txt', '/d/b.txt']);
+      flush();
+    }
+    start(container, '/d/a.txt');
+    hover(container, path);
+    const drop = hover(container, path, 'drop');
+    expect(drop.defaultPrevented).toBe(true);
+    listings.clear();
+    answer(new Response(JSON.stringify(stale)));
+    await settle();
+    expect(writes).toHaveLength(0);
+    expect(listings.get(path)).toBeUndefined();
+  });
+
+  it.each([false, true])('refreshes a settled hover before dropping (multiple: %s)', async (multiple) => {
+    const { container, fn, writes, state } = await mount();
+    const path = '/d/sub/';
+    if (multiple) {
+      setPicked(['/d/a.txt', '/d/b.txt']);
+      flush();
+    }
+    start(container, '/d/a.txt');
+    hover(container, path);
+    await settle();
+    expect(listings.get(path)?.can).toEqual(ALL);
+    expect(container.querySelector('.drop-to')).not.toBeNull();
+    listings.invalidate(path);
+    flush();
+    expect(container.querySelector('.drop-to')).toBeNull();
+    const normalFetch = fn.getMockImplementation()!;
+    fn.mockImplementation((input, init) => {
+      if (String(input).startsWith('/__serv/api/list') && new URL(String(input), 'http://x').searchParams.get('path') === path) {
+        state.listed[path]++;
+        return Promise.resolve(new Response(JSON.stringify(listing(path, [], ['read']))));
+      }
+      return normalFetch(input, init);
+    });
+    hover(container, path, 'drop');
+    await settle();
+    expect(state.listed[path]).toBe(2);
+    expect(writes).toHaveLength(0);
+  });
+
   it("doesn't move on a drop over a file or the entry itself", async () => {
     const { container, writes } = await mount();
     start(container, '/d/a.txt');

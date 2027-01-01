@@ -359,6 +359,7 @@ struct Variant {
     /// Of the open file, so every header describes the bytes that are sent.
     meta: Metadata,
     encoding: Option<&'static str>,
+    sibling: Option<PathBuf>,
 }
 
 /// Local files may be read as scripts but may not be installed as service workers.
@@ -415,6 +416,7 @@ async fn serve_file(s: &AppState, ctx: &Ctx, file: Resolved) -> Response {
         file: own.file,
         meta: own.meta,
         encoding: None,
+        sibling: None,
     });
 
     let mtime = variant.meta.modified().unwrap_or(UNIX_EPOCH);
@@ -436,8 +438,13 @@ async fn serve_file(s: &AppState, ctx: &Ctx, file: Resolved) -> Response {
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    // Where a limited caller can upload, a planted page must not run script on this origin.
-    if authz::sandbox_file(s, &file, &content_type) {
+    if authz::sandbox_file(s, &file, &content_type)
+        || variant
+            .sibling
+            .as_deref()
+            .and_then(|path| s.roots.rel_of(path))
+            .is_some_and(|real| authz::sandbox_for(s, &real, None, &content_type))
+    {
         authz::add_sandbox(&mut headers);
     }
     headers.insert(
@@ -826,6 +833,7 @@ async fn pick_sibling(
                 file: opened.file,
                 meta: opened.meta,
                 encoding: Some(enc),
+                sibling: Some(path),
             })
         })
     })

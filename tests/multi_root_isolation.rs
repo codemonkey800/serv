@@ -469,6 +469,7 @@ async fn a_missing_path_under_a_closed_root_is_refused_not_404() {
 async fn the_sandbox_header_follows_the_rule_of_the_files_own_root() {
     let server = spawn_roots(&["A", "B"], |base, c| {
         c.follow_external_symlinks = true;
+        c.trusted_static_site = true;
         write(base, "A/page.html", "<p>a</p>");
         write(base, "B/page.html", "<p>b</p>");
         #[cfg(unix)]

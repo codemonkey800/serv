@@ -177,6 +177,35 @@ async fn anonymous_resumable_uploads_require_a_strong_token() {
 }
 
 #[tokio::test]
+async fn an_anonymous_upload_resumes_and_is_sandboxed_when_rendered() {
+    let t = spawn(|c| c.write = true).await;
+    let query = "path=/&name=page.html";
+    let token = "test-browser-token-for-one-file";
+    let page = b"<p>hello</p>";
+    let request = |offset, bytes: &[u8]| {
+        patch(&t, query, offset, page.len(), bytes.to_vec()).header("Upload-Token", token)
+    };
+    let first = request(0, &page[..3]).send().await.unwrap();
+    assert_eq!(first.status(), StatusCode::NO_CONTENT);
+    // A later request can resume the anonymous upload with the saved token.
+    let saved = req(&t, Method::HEAD, query)
+        .header("Upload-Token", token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(offset_of(&saved), 3);
+    let completed = request(offset_of(&saved) as usize, &page[3..])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(completed.status(), StatusCode::OK);
+    let render = t.get("/page.html?raw").await;
+    assert_eq!(render.status(), StatusCode::OK);
+    assert_eq!(render.headers()["content-security-policy"], "sandbox");
+    assert_eq!(render.bytes().await.unwrap().as_ref(), page);
+}
+
+#[tokio::test]
 async fn one_patch_of_the_whole_file_creates_it() {
     let t = writable().await;
     let body = data(5000);

@@ -146,6 +146,7 @@ fn every_key_works_under_its_kebab_case_name() {
         ("address", "\"127.0.0.1\""),
         ("show_dir", "false"),
         ("index", "false"),
+        ("trusted_static_site", "true"),
         ("gzip", "true"),
         ("brotli", "true"),
         ("no_compress", "true"),

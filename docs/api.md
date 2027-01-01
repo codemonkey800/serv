@@ -43,6 +43,9 @@ field is listed here. All internal routes live under `/__serv/`; every other pat
     request goes further, so it never reaches a `-P` upstream.
   - **Invalid credentials**, including a header that isn't basic auth: 401 `unauthorized` with
     `WWW-Authenticate: Basic realm="serv"`, on every route. A typo never falls back to anonymous.
+  - **Locked-out peers** get 429 `too_many_attempts` with `Retry-After` in whole seconds.
+    If verification is at capacity for other peers, a peer that isn't locked out and would need
+    a new verification slot gets 503 `sign_in_busy`. See [Failed sign-in limits](auth.md#failed-sign-in-limits).
   - **No `Authorization`**, and no name from the proxy's header: 401 when no access rule grants `anyone` anything, as with
     `--username` alone. When some rule does (`--anonymous`, or an `[[access]]` rule for
     `anyone`), the request passes as anonymous and each route checks its own path, as in the
@@ -353,8 +356,10 @@ method returns 405 with code `bad_request`.
   415 `unsupported` when an archive declares more than 200,000 entries, an entry name exceeds
   4 KiB or 64 nonempty path segments, or the archive exceeds the 64 MiB index budget.
 - **zip/entry**: `entry` is required. A successful response sends `Content-Length`,
-  `Accept-Ranges: none`, and `X-Content-Type-Options: nosniff`. The ZIP file's folder rule
-  determines whether an entry's content type gets `Content-Security-Policy: sandbox`.
+  `Accept-Ranges: none`, and `X-Content-Type-Options: nosniff`. The [raw-file sandbox
+  policy](#raw-files) applies to the entry's content type and uses the ZIP file's requested
+  and real locations for the access rule checks. Potentially active entries on a writable
+  share are sandboxed by default, including with uniform rights.
   Both `zip/entry` and `vtt` send `Cache-Control: no-cache` by default, `no-store` with
   a negative `-c` value, and `max-age=N` with `-c N` for `N >= 0`. With access
   rules or authentication configured, they send `private, max-age=N` for `N >= 0`.
@@ -467,10 +472,21 @@ method returns 405 with code `bad_request`.
 - A file serv can't read gets 404 on `GET`, and also on `HEAD` and on a request that would be a 304.
 - **Permissions on raw files.** The **Permissions** convention above applies to the file, to a folder page and to `?raw` and `?simple`. A signed-in caller sees what its rules allow, so two callers can get different answers at one URL.
   - **`Cache-Control: private`.** With `-c N` (a non-negative number), a response to a signed-in request, by password or by the proxy header, is `private, max-age=N`, and an anonymous one is `max-age=N`, so a shared cache can't hand one caller's file to another. `no-cache` and `no-store` are unchanged.
-  - **`Content-Security-Policy: sandbox`.** A raw file under a folder where some caller holds `upload` or `edit` and either holds fewer than every operation there or holds fewer, in some rule, than a caller who can read there is sent with `Content-Security-Policy: sandbox`, so a page planted by a caller who can only upload or edit can't run script on serv's origin. It is judged at the path as asked and at the real location. It covers every status that carries the file's headers (200, 206, 304, `HEAD`), `index.html` served for a folder, the `-e` file, `.br` and `.gz` siblings, `?download`, WebDAV `GET`, the `--spa` file and `404.html` (at the root, so the root rule decides) and `zip/entry` (the rule of the zip file decides). It is not on `?hash` or on the UI shell. Two limits:
-    - **Uniform rights.** No header when every caller holds the same operations in every rule, such as `serv --allow-upload` with no users, because then an uploader gains nothing. Anonymous and signed-in callers who differ in any rule are not the same.
-    - **Inert types.** No header on content that can't run script as a page: `image/*` except `image/svg+xml`, `audio/*`, `video/*`, `font/*` and `application/pdf` (Chrome won't show a PDF sent with `sandbox`).
-    - What it turns off in such a folder: script in served pages, and with them live reload.
+  - **`Content-Security-Policy: sandbox`.** Writable shares sandbox potentially active raw
+    pages by default, including when all callers have uniform rights, such as anonymous
+    `--allow-upload`. The sandbox blocks scripts and live reload and isolates the page from
+    the file browser's saved upload state.
+    - **Trusted sites.** Read-only shares permit scripts as usual. A writable share that
+      explicitly sets [`--trusted-static-site`](configuration.md#trusted-static-sites) also
+      permits them when rights are uniform. With nonuniform rights, trusted mode keeps the
+      sandbox where someone can upload, edit or rename with fewer than all operations at the
+      file, or fewer rights in any rule than someone who can open it. serv checks both the
+      requested path and the real location.
+    - **Responses.** The policy applies to file headers on 200, 206, 304 and `HEAD`, including
+      index pages, default extensions, precompressed siblings, downloads, WebDAV reads, SPA and
+      custom 404 pages, and ZIP entries. The UI shell and `?hash` have their own headers.
+    - **Inert types.** Regular images other than SVG, audio, video, fonts and PDFs keep their
+      usual rendering.
   - **Files opened in place of the one asked for** (`index.html` for a folder, the `-e` file, a `-g` or `-b` sibling, the `--spa` file, `404.html`) are checked at their own real location. One the caller can't read counts as missing, so the next step of the fallback chain runs. A `.br` or `.gz` sibling that is a link into a closed folder is not used, and the plain file is sent.
 - **Single file.** The root file is the response at `/` and at `/<name>`, with the same bytes, `ETag` and `Content-Type`. At `/` the URL carries no name, so the response adds `Content-Disposition: inline; filename="<name>"` (`attachment` with `?download`), which makes `curl -OJ` and Save As use the right name. `/<name>` has none. `?view` with an `Accept` that includes `text/html` returns the UI viewer at `/<name>` only. At `/` it is a 302 to `{prefix}/<name>?view`, with the query kept. The `-g` and `-b` siblings, `404.html` and every other file in the folder are never opened, even with `--follow-external-symlinks`. A path that isn't the file takes the fallback chain, so `-P` still proxies, but `--spa` can't be on.
 - `?hash` on a file returns its SHA-256 instead of its bytes.

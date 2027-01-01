@@ -33,7 +33,7 @@ location /files/ {
     proxy_http_version 1.1;
     proxy_buffering off;                # live reload and streamed zip downloads
     proxy_request_buffering off;        # uploads stream through
-    client_max_body_size 0;             # or match --max-upload
+    client_max_body_size 500m;          # matches --max-upload 500M for one-shot clients
 }
 ```
 
@@ -54,7 +54,7 @@ Check the proxy's limits on how long a request may take and how big its body may
 
 - **Browser uploads go in 8 MiB requests.** Files you drag in or pick are sent in pieces, one request each, so a time limit on a request has to fit one piece, not the file. Traefik's entrypoint option `transport.respondingTimeouts.readTimeout` covers the whole request, body included, and is 60 seconds by default. Sending 8 MiB in that time takes about 1.1 Mbit/s of upload speed. The browser sends up to three files at once over the same link, so three large files take about 3.4 Mbit/s.
 - **A slower link still finishes.** A piece that is cut off resumes from the bytes that arrived, with a short **Resuming…** each time. That only works when the proxy streams request bodies. Traefik and Caddy do by default. nginx needs `proxy_request_buffering off`, as in the example above. A proxy that buffers the body throws a cut-off piece away.
-- **A body size limit below 8 MiB breaks browser uploads of files over that limit.** nginx's default `client_max_body_size` is `1m`. Set it to `0`, as in the example above, or match `--max-upload`.
+- **Give the proxy a finite request limit.** For a browser-only share, allow at least 8 MiB per request. For whole-file clients, match the file limit, for example `client_max_body_size 500m` with `--max-upload 500M`. Put writable data on a [quota-controlled or fixed-size volume](write-mode.md#storage-limits) to cap the total.
 - **Everything else still sends the whole file in one request:** `curl -T`, a one-shot `PUT`, a WebDAV `PUT`, and a script's single `PATCH`. The pieces don't help them, so raise the proxy's time and size limits for them, or have the script send the file in several `PATCH`es ([Resumable uploads](api.md#resumable-uploads)).
 
 ## What changes under a prefix
@@ -74,7 +74,7 @@ A proxy that already signs people in can tell serv who each one is, in a request
 
 ```sh
 serv -a 127.0.0.1 --auth-header X-Forwarded-User --trusted-proxy 127.0.0.1 \
-  --allowed-hosts files.example.com --config ~/.config/serv/serv.toml ~/share
+  --allowed-hosts files.example.com --max-upload 500M --config ~/.config/serv/serv.toml ~/share
 ```
 
 ```toml
@@ -122,7 +122,7 @@ location / {
     proxy_http_version 1.1;
     proxy_buffering off;
     proxy_request_buffering off;
-    client_max_body_size 0;
+    client_max_body_size 500m;          # matches --max-upload 500M
 }
 ```
 
@@ -162,7 +162,7 @@ Set `--auth-header` to the header your proxy sends, and list the hostname people
 If your proxy does the authentication, serv needs no logins of its own. To give each person their own permissions, [let the proxy sign people in](#let-the-proxy-sign-people-in). If everyone may do the same, list the public domain, and uploads from the browser work there:
 
 ```sh
-serv -a 127.0.0.1 --allow-upload --allowed-hosts files.example.com ~/share
+serv -a 127.0.0.1 --allow-upload --max-upload 500M --allowed-hosts files.example.com /srv/serv-data
 ```
 
 On loopback or a Unix socket that is enough. On a non-loopback address serv also needs `--unsafe-open-write` to start.
@@ -171,7 +171,7 @@ On loopback or a Unix socket that is enough. On a non-loopback address serv also
 - **Everyone the proxy lets through can write.** serv doesn't check who is asking, so the proxy's authentication is the only login. Anyone who reaches serv some other way can use the write operations open to `anyone` too, so keep serv reachable only through the proxy.
 - **A wildcard trusts every subdomain.** `*.example.com` lets these writes through on any subdomain of `example.com`. List exact names unless you control every subdomain and its DNS.
 - **`curl -T` and WebDAV writes still need a serv login.**
-- **Uploaded HTML and SVG pages run script on that hostname.** serv [sandboxes uploaded pages](auth.md#limits-of-the-rules) only when callers have different rights, and without logins they don't. If the people the proxy lets in aren't equally trusted, give serv its own hostname, not a subpath next to other apps.
+- **Uploaded HTML and SVG pages are sandboxed, including on shares where everyone has the same rights.** Give writable shares their own hostname. Enable [trusted static sites](configuration.md#trusted-static-sites) only when every writer can be trusted to run scripts on that hostname.
 
 ## Over a Unix socket
 

@@ -21,16 +21,13 @@ use crate::livereload::Reload;
 use crate::media::Media;
 use crate::names::{self, NameFilter};
 use crate::roots::{Mount, Roots};
-use crate::safe_path::{self, ResolveOpts};
+use crate::safe_path::ResolveOpts;
 use crate::search::Search;
-use crate::thumbs::Thumbs;
+use crate::thumbs::{Thumbs, cache_location};
 use crate::write::{Partials, TargetLocks};
 
 /// Maximum simultaneous ZIP entry and folder download streams per server.
 const MAX_STREAMS: usize = 16;
-
-/// Maximum dangling symlink hops followed while locating a configured cache directory.
-const MAX_CACHE_SYMLINKS: usize = 40;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -78,40 +75,30 @@ impl AppState {
         let access = Arc::new(config.access()?);
         let auth_header = config.auth_header()?.map(Arc::new);
         let mut names = config.names()?;
-        if roots.file().is_none() {
-            match cache_location(&config.cache_dir) {
-                Ok(cache) => {
-                    for mount in roots.mounts() {
-                        let canon = &mount.root.canon;
-                        if let Some(real) = mount.root.rel_of(&cache) {
-                            let case_modes = cache_case_modes(canon, real);
-                            let name = name_of(mount);
-                            names.hide_cache(
-                                real.to_path_buf(),
-                                name.as_deref(),
-                                canon,
-                                case_modes,
-                            );
-                        }
+        let cache = cache_location(&config.cache_dir);
+        if let Ok(cache) = &cache {
+            if roots.file().is_none() {
+                for mount in roots.mounts() {
+                    let canon = &mount.root.canon;
+                    if let Some(real) = cache_relative_to(canon, cache) {
+                        let case_modes = cache_case_modes(canon, &real);
+                        let name = name_of(mount);
+                        names.hide_cache(real, name.as_deref(), canon, case_modes);
                     }
-                    // Keep using the resolved location if the configured link changes later.
-                    config.cache_dir = cache;
                 }
-                Err(error) if config.thumbs => {
-                    tracing::warn!(path = %config.cache_dir.display(), %error, "cannot locate thumbnail cache, disabling thumbnails");
-                    config.thumbs = false;
-                }
-                Err(_) => {}
             }
+            // Use the same location for reservations and cache I/O.
+            config.cache_dir.clone_from(cache);
         }
-        let thumbs = Arc::new(Thumbs::new(&config));
+        let thumbs = Arc::new(Thumbs::with_cache_base(&config, cache));
+        config.thumbs = thumbs.enabled();
         // The thumbnail subdirectory can itself be a symlink into the served tree.
         if roots.file().is_none()
-            && let Ok(cache) = std::path::absolute(thumbs.dir())
+            && let Ok(cache) = cache_location(thumbs.dir())
         {
             for mount in roots.mounts() {
                 let canon = &mount.root.canon;
-                if let Ok(real) = safe_path::real_of_new(&mount.root, &cache)
+                if let Some(real) = cache_relative_to(canon, &cache)
                     && !names.hides_path(canon, &canon.join(&real))
                 {
                     let case_modes = cache_case_modes(canon, &real);
@@ -186,45 +173,41 @@ impl AppState {
     }
 }
 
-/// Resolves a configured cache path without creating its missing directories. An existing
-/// symlink with a missing target still supplies a destination that can be reserved at startup.
-fn cache_location(path: &Path) -> io::Result<PathBuf> {
-    let mut path = std::path::absolute(path)?;
-    let mut missing = Vec::new();
-    let mut links = 0;
-    loop {
-        match fs::canonicalize(&path) {
-            Ok(mut real) => {
-                real.extend(missing.into_iter().rev());
-                return Ok(real);
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                // A trailing separator makes symlink_metadata follow the final symlink.
-                #[cfg(unix)]
-                if let Some(name) = path.file_name() {
-                    path = path.with_file_name(name);
-                }
-                match fs::symlink_metadata(&path) {
-                    Ok(_) => {
-                        if links == MAX_CACHE_SYMLINKS {
-                            return Err(io::Error::other("too many symlinks in cache path"));
-                        }
-                        let target = fs::read_link(&path)?;
-                        path.pop();
-                        path.push(target);
-                        links += 1;
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                        let name = path.file_name().ok_or(error)?;
-                        missing.push(name.to_os_string());
-                        path.pop();
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            Err(error) => return Err(error),
-        }
+/// Canonicalization can retain different spellings for the same directory. Check the
+/// existing ancestors by identity when the spelling differs, including for a future cache.
+fn cache_relative_to(root: &Path, cache: &Path) -> Option<PathBuf> {
+    if let Ok(rel) = cache.strip_prefix(root) {
+        return Some(rel.to_path_buf());
     }
+    let same_dir = directory_identity(root).ok()?;
+    let ancestor = cache
+        .ancestors()
+        .find(|path| directory_identity(path).is_ok_and(|id| id == same_dir))?;
+    cache.strip_prefix(ancestor).ok().map(Path::to_path_buf)
+}
+
+#[cfg(unix)]
+fn directory_identity(path: &Path) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+
+    let meta = fs::metadata(path)?;
+    if !meta.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    Ok((meta.dev(), meta.ino()))
+}
+
+#[cfg(windows)]
+fn directory_identity(path: &Path) -> io::Result<same_file::Handle> {
+    if !fs::metadata(path)?.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    same_file::Handle::from_path(path)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn directory_identity(_: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// Record the lookup mode of each enclosing directory. Missing directories inherit the
@@ -317,5 +300,36 @@ fn alternate_case_resolves(path: &Path) -> Option<bool> {
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Some(false),
         Err(_) => None,
+    }
+}
+
+#[cfg(all(test, unix))]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn an_equivalent_existing_ancestor_supplies_the_missing_cache_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("Share");
+        let alias = tmp.path().join("alternate");
+        fs::create_dir(&root).unwrap();
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        // Exercise the identity fallback even where canonicalize removes every alias.
+        let cache = alias.join("missing/thumbs");
+        assert_eq!(
+            cache_relative_to(&root, &cache),
+            Some("missing/thumbs".into())
+        );
+        fs::create_dir_all(&cache).unwrap();
+        assert_eq!(
+            cache_relative_to(&root, &cache),
+            Some("missing/thumbs".into())
+        );
+        let other = tmp.path().join("share2");
+        fs::create_dir(&other).unwrap();
+        assert_eq!(
+            cache_relative_to(&root, &other.join("missing/thumbs")),
+            None
+        );
     }
 }

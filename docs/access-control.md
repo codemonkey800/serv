@@ -371,21 +371,27 @@ Rules decide who may do what through serv. They don't make a file safe to open.
 | A folder is swapped for a link while a read is in flight | Yes | Reads open the checked real location without following a link (Unix), or verify the open handle (Windows). |
 | Hard links | No | See [Paths and symlinks](#paths-and-symlinks). |
 | Files outside the root with `--follow-external-symlinks` | No | Only the link's path is checked. |
-| Uploaded active content | Yes, where a limited caller can upload | `Content-Security-Policy: sandbox` on raw files there. See below. |
+| Uploaded active content | Yes, by default on writable shares | `Content-Security-Policy: sandbox` on potentially active raw documents. See below. |
 | Password guessing | No | See [open question 10](#open-questions). |
 | Credentials on the wire | No | Basic auth sends the password with every request. Beyond the local network, put serv behind a reverse proxy with TLS. |
 
 ### Uploaded active content
 
-- **Raw files share the UI's origin.** A page uploaded by someone who only holds `upload`, such as a drop box visitor, or created with `edit` (a New file named `index.html`), could run with the sign-in of whoever opens it, whether cached basic credentials or the proxy's. Its API calls are same-origin, so they pass write guards 2 and 3, and guard 4 doesn't stop them: a password sign-in skips it, and a header identity passes it on an IP address or a listed hostname.
-- **A folder page can serve a page on its own.** A full page load of `/dir/` serves an uploaded `index.html`.
-- **So raw file responses get `Content-Security-Policy: sandbox`** under a folder where some caller holds `upload` or `edit` and either holds fewer than all six operations there, or holds fewer, in some rule, than a caller who can read there and so could open the page. That puts the page on an opaque origin with no scripts, like the viewer's iframe ([open question 12](#open-questions)).
-- **Two limits keep this from breaking working setups:**
-  - **No header when every caller has the same rights in every rule.** No rule names a user, and either every rule's `anyone` is empty or no rule's `users` adds to its `anyone`. Then an attacker gains nothing, and `serv --allow-upload` would otherwise stop scripts on every page it serves. A table where anonymous and signed-in callers differ in any rule (`/` = `users = all` next to `/drop` = `anyone = [read, upload]`) is not uniform.
-  - **Holding every operation here is not enough.** A page planted in `/inbox` (`anyone = all`) is still sandboxed when `/` gives `users = all` and `anyone = read`: a signed-in user who opens it holds more at `/` than the anonymous uploader does.
-  - **No header on types that can't run script as a page:** `image/*` except `image/svg+xml`, `audio/*`, `video/*`, `font/*` and `application/pdf` (Chrome won't show a PDF sent with `sandbox`).
-- **Where it is sent:** every answer that carries a file's headers (200, 206, 304, `HEAD`), which covers `index.html` for a folder, the `-e` file, `.br` and `.gz` siblings, `?download` and WebDAV `GET`. Also the `--spa` file, `404.html` and `zip/entry`. Not `?hash` and not the UI shell. The rule at the path as asked or at the real location decides, so a link into a drop box doesn't get around it.
-- **What it turns off:** scripts in those pages, so a site served from such a folder loses its JavaScript, and live reload there.
+- Raw files share the UI's origin. Scripts running there could act with the visitor's login
+  or access the browser's saved upload state, including anonymous resume tokens. Even a
+  full page load of `/dir/` can serve an uploaded `index.html`.
+- Writable shares send potentially active raw documents with `Content-Security-Policy:
+  sandbox`. That gives them an opaque origin and blocks script execution, including live
+  reload. Regular images other than SVG, audio, video, fonts and PDFs keep their usual rendering.
+- Read-only sites serve pages normally. Writable sites with uniform rights do the same
+  only after opting into [trusted static-site mode](configuration.md#trusted-static-sites).
+  With nonuniform rights, the sandbox still applies in trusted mode where someone can
+  upload, edit or rename but holds fewer than all six operations there, or holds fewer rights
+  in any rule than someone who can open the page. serv checks the URL path and real location.
+- The policy covers raw file headers including `HEAD`, ranges and conditional requests. It
+  also covers index pages, default extensions, precompressed responses, downloads, WebDAV
+  reads, SPA and custom 404 pages, and ZIP entry responses. The file browser and HTML viewer
+  keep their own policies.
 
 ## Flags
 
@@ -652,7 +658,7 @@ Each has a recommendation, and every one is now decided. The design above follow
 | 9 | Should `--write` take a folder too? | Not now. | The `--allow-*` switches cover it, and it is easy to add later. |
 | 10 | Lockout or delay after wrong passwords? | Out of scope here. | It is about guessing, not about who may do what. Worth its own issue once hashed passwords land. |
 | 11 | Should folders without `read` get a browser upload page? | Yes, as its own later issue. | A drop box works only through the API today, because the folder page and `list` need `read`. A page that only uploads needs its own route and UI. |
-| 12 | How is an uploaded page kept from running as the person who opens it? | Decided, and built in #16. `Content-Security-Policy: sandbox` on raw file responses under any folder where `upload` is granted to someone who doesn't hold `all`, or who holds less in some rule than a caller who can read there, with two limits: none when every caller has the same rights in every rule, and none on `image/*` (except SVG), `audio/*`, `video/*`, `font/*` and `application/pdf`. | It puts the page on an opaque origin with no scripts, like the viewer's iframe, so it can't act with the viewer's credentials. Folders where only full-rights users upload still serve working sites, and `serv --allow-upload` keeps running scripts. Chrome won't show a PDF sent with `sandbox`. See [uploaded active content](#uploaded-active-content). |
+| 12 | How is an uploaded page kept from running as the person who opens it? | Writable shares sandbox potentially active raw pages, including where permissions are uniform. | It gives the page an opaque origin and blocks its scripts. See [uploaded active content](#uploaded-active-content) for read-only and trusted-site behavior. |
 | 13 | Should background requests from the UI get a 401 without `WWW-Authenticate`? | Decided, and built in #16. A 401 has no challenge when the request carries `X-Serv-UI: 1` (every request the UI makes) or a `Sec-Fetch-Mode` other than `navigate` (images, video, `EventSource`, which can't carry a custom header). curl, rclone and WebDAV clients send neither, so they still get it. Tested with question 3: in Chromium and Firefox a `fetch` and an `<img>` that got a 401 without a challenge showed no login dialog, and a navigation still prompted. Not tested: `EventSource`, `<video>`, an iframe navigation, and Safari. | A challenge on any same-origin request makes the browser show its login dialog. The listing and search filters remove the known cases, but a stale tab or a changed rule can still hit one. Both browsers send `Sec-Fetch-Mode` on every request (`navigate`, `cors`, `no-cors`), so the second signal also covers a stale tab's images. |
 | 14 | How do WebDAV clients sign in when anyone may read? | Decided, and built in #16. With `--webdav` and at least one user, an anonymous request under `/dav` always gets 401 with the challenge, even when `anyone` can read. It is one condition in the gate. Read-write WebDAV ([#103](https://github.com/codemonkey800/serv/issues/103)) kept it: the write verbs need a signed-in caller anyway, so no write is anonymous. #134 narrowed it to servers where some user has a password, and to requests with no `Authorization`, header or not. | Most clients send credentials only after a challenge, and the listing filter hides private folders from them. The cost is that anonymous WebDAV stops once a user exists. |
 | 15 | Can the proxy name someone serv doesn't know? | Decided, and built in #134. No. Every name is declared, with or without a password (a bare `USER` in `--auth`, or a `[[user]]` with no `password`). | A typo in a rule would no longer stop serv, and an identity provider's whole directory would become serv users. A bare `USER` was an error before, so giving it a meaning breaks nothing. |

@@ -101,19 +101,35 @@ fn open_file(real: &Path) -> io::Result<File> {
 
 #[cfg(windows)]
 fn dir_stat(real: &Path) -> io::Result<DirStat> {
+    plain_dir_stat(&windows_dir(real, true)?.metadata()?)
+}
+
+/// Hold the checked directory in place for callers that enumerate its entries by name.
+#[cfg(windows)]
+pub(crate) fn pinned_dir(real: &Path) -> io::Result<File> {
+    windows_dir(real, false)
+}
+
+#[cfg(windows)]
+fn windows_dir(real: &Path, share_delete: bool) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
 
-    // Without this flag Windows refuses to open a folder.
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    // No access is asked for, as `std::fs::metadata` and `canonicalize` ask for none: a folder
-    // the server may not list still opens, and its metadata and final path can be read.
+    const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const SHARE_READ_WRITE: u32 = 0x0000_0003;
+    const SHARE_DELETE: u32 = 0x0000_0004;
+    const LIST_DIRECTORY: u32 = 0x0000_0001;
+    // A stat only needs metadata. A pinned handle asks for list access so Windows
+    // enforces its sharing mode for the lifetime of the scan.
     let folder = std::fs::OpenOptions::new()
-        .access_mode(0)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .access_mode(if share_delete { 0 } else { LIST_DIRECTORY })
+        .share_mode(SHARE_READ_WRITE | if share_delete { SHARE_DELETE } else { 0 })
+        .custom_flags(BACKUP_SEMANTICS)
         .open(real)?;
-    let meta = folder.metadata()?;
+    if !folder.metadata()?.is_dir() {
+        return Err(changed());
+    }
     check_path(&folder, real)?;
-    plain_dir_stat(&meta)
+    Ok(folder)
 }
 
 /// The open handle must be at `real`, spelled the same.

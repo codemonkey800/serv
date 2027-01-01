@@ -1,6 +1,9 @@
 name: Publish Homebrew
 on:
   workflow_call:
+    secrets:
+      HOMEBREW_TAP_TOKEN:
+        required: false
     inputs:
       plan:
         required: true
@@ -11,8 +14,8 @@ on:
         description: "Release tag, e.g. v0.1.0"
         required: true
         type: string
-# No repository permissions are needed: the repo is public and the tap push uses HOMEBREW_TAP_TOKEN.
-permissions: {}
+permissions:
+  contents: read
 jobs:
   publish:
     runs-on: ubuntu-latest
@@ -42,7 +45,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: codemonkey800/homebrew-tap
-          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          persist-credentials: false
           path: tap-repo
 
       # dist builds serv-cli.rb and attaches it to the release, but it has no setting for the
@@ -114,6 +117,8 @@ jobs:
           ruby -c tap-repo/Formula/serv-cli.rb
 
       - name: Commit and push
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         if: steps.gate.outputs.enabled == 'true'
         working-directory: tap-repo
         run: |
@@ -125,4 +130,4 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -m "serv-cli $VERSION"
-          git push
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push

@@ -2719,6 +2719,7 @@ dependencies = [
  "rpassword",
  "rust-embed",
  "rustls",
+ "same-file",
  "serde",
  "serde_json",
  "sha2",

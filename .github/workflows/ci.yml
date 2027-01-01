@@ -4,6 +4,8 @@ on:
   pull_request:
   push:
     branches: [main]
+  schedule:
+    - cron: "23 7 * * 2"
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -30,16 +32,19 @@ jobs:
       test-os: ${{ steps.plan.outputs.test-os }}
       lint: ${{ steps.plan.outputs.lint }}
       deny: ${{ steps.plan.outputs.deny }}
+      audit: ${{ steps.plan.outputs.audit }}
       web: ${{ steps.plan.outputs.web }}
       site: ${{ steps.plan.outputs.site }}
       crate: ${{ steps.plan.outputs.crate }}
       docker: ${{ steps.plan.outputs.docker }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name != 'schedule'
         with:
           persist-credentials: false
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
+        if: github.event_name != 'schedule'
         with:
           filters: |
             # A change to this file runs everything.
@@ -67,7 +72,7 @@ jobs:
               - 'packaging/systemd/serv@.service'
               - 'LICENSE'
             # tests/release_workflow.rs reads the workflows, build-setup.yml, dependabot.yml
-            # and dist-workspace.toml;
+            # dist-workspace.toml, the dist installer and its reviewed checksums;
             # tests/homebrew_formula.rs runs packaging/homebrew/add-completions.sh;
             # tests/docker_tags.rs runs packaging/docker/tags.sh.
             workflows:
@@ -75,8 +80,14 @@ jobs:
               - '.github/build-setup.yml'
               - '.github/dependabot.yml'
               - 'dist-workspace.toml'
+              - 'scripts/install-dist.sh'
+              - 'scripts/dist-*.sha256'
               - 'packaging/homebrew/**'
               - 'packaging/docker/**'
+            web-lock:
+              - 'web/pnpm-lock.yaml'
+            site-lock:
+              - 'site/pnpm-lock.yaml'
             crate:
               - 'packaging/crate.sh'
             # The image is built from the musl binary, so a change to the Rust code alone does
@@ -89,6 +100,9 @@ jobs:
         id: plan
         shell: bash
         env:
+          EVENT: ${{ github.event_name }}
+          WEB_LOCK: ${{ steps.filter.outputs.web-lock }}
+          SITE_LOCK: ${{ steps.filter.outputs.site-lock }}
           CI_CHANGED: ${{ steps.filter.outputs.ci }}
           RUST: ${{ steps.filter.outputs.rust }}
           DENY: ${{ steps.filter.outputs.deny }}
@@ -102,6 +116,14 @@ jobs:
           any() { for v in "$@"; do [[ "$v" == true ]] && return 0; done; return 1; }
           flag() { if any "${@:2}"; then echo "$1=true"; else echo "$1=false"; fi >> "$GITHUB_OUTPUT"; }
 
+          # Scheduled runs check all three lockfiles without running the build and test jobs.
+          scheduled=false
+          if [[ "$EVENT" == schedule ]]; then scheduled=true; fi
+          projects=()
+          if any "$scheduled" "$CI_CHANGED" "$WEB_LOCK"; then projects+=('"web"'); fi
+          if any "$scheduled" "$CI_CHANGED" "$SITE_LOCK"; then projects+=('"site"'); fi
+          (IFS=,; echo "audit=[${projects[*]}]") >> "$GITHUB_OUTPUT"
+
           # Rust changes are tested on every OS. The web UI bundle and the workflow files are
           # the same on every OS, so a change to only those is tested on Linux.
           if any "$CI_CHANGED" "$RUST"; then
@@ -114,7 +136,7 @@ jobs:
           echo "test-os=$os" >> "$GITHUB_OUTPUT"
 
           flag lint "$CI_CHANGED" "$RUST"
-          flag deny "$CI_CHANGED" "$DENY"
+          flag deny "$scheduled" "$CI_CHANGED" "$DENY"
           flag web "$CI_CHANGED" "$WEB"
           flag site "$CI_CHANGED" "$SITE"
           flag crate "$CI_CHANGED" "$RUST" "$WEB" "$CRATE"
@@ -191,6 +213,29 @@ jobs:
         with:
           arguments: --locked --all-features
           rust-version: stable
+
+  audit:
+    name: audit (${{ matrix.project }})
+    needs: changes
+    if: needs.changes.outputs.audit != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        project: ${{ fromJSON(needs.changes.outputs.audit) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 12
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+      # pnpm reads the lockfile directly. Advisories and registry errors fail the check.
+      - run: pnpm audit
+        working-directory: ${{ matrix.project }}
 
   web:
     needs: changes
@@ -292,7 +337,7 @@ jobs:
   # One check that is green when every job passed or was skipped by the path filters. Make this
   # the required check if main gets branch protection; a skipped job never reports on its own.
   ci-ok:
-    needs: [changes, test, lint, deny, web, site, crate, docker]
+    needs: [changes, test, lint, deny, audit, web, site, crate, docker]
     if: always()
     runs-on: ubuntu-latest
     steps:

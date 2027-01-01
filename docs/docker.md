@@ -81,7 +81,7 @@ Don't take the last hint (`-a 127.0.0.1`) in a container: it binds the container
   printf 'SERV_USERNAME=me\nSERV_PASSWORD=change-me\n' > serv.env
   chmod 600 serv.env
   docker run --rm -p 8080:8080 -v "$PWD/files:/data" --env-file serv.env \
-    ghcr.io/codemonkey800/serv --write
+    ghcr.io/codemonkey800/serv --write --max-upload 500M
   ```
 
   The password can be a hash: run `docker run --rm -it ghcr.io/codemonkey800/serv --hash-password` and paste the Argon2id string it prints, unquoted, after `SERV_PASSWORD=`. `docker run --env-file` takes every character literally, so quotes would become part of the password. Compose is different; see [Compose](#compose). More in [Hashed passwords](auth.md#hashed-passwords).
@@ -98,7 +98,7 @@ Match the container to the folder's owner instead of changing the folder:
 
 ```sh
 docker run --rm -p 8080:8080 --user "$(id -u):$(id -g)" -v "$PWD/files:/data" \
-  --env-file serv.env ghcr.io/codemonkey800/serv --write --upload-mode 644
+  --env-file serv.env ghcr.io/codemonkey800/serv --write --max-upload 500M --upload-mode 644
 ```
 
 - **`--user "$(id -u):$(id -g)"`** makes new files belong to you. The cache folder is `1777`, so thumbnails keep working for any user, and the user needs no entry in `/etc/passwd`.
@@ -171,11 +171,12 @@ services:
     ports:
       - "127.0.0.1:8080:8080"
     volumes:
-      - ./files:/data
+      - /srv/serv-data:/data   # dedicated 20 GiB filesystem
     env_file:
       - serv.env               # SERV_USERNAME and SERV_PASSWORD
     environment:
       SERV_WRITE: "true"
+      SERV_MAX_UPLOAD: "500M"
       SERV_UPLOAD_MODE: "644"
     read_only: true
     tmpfs:
@@ -187,6 +188,11 @@ Compose expands `$` in `env_file` values, which breaks an Argon2id hash. Single-
 ```sh
 SERV_PASSWORD='$argon2id$v=19$m=19456,t=2,p=1$<salt>$<hash>'
 ```
+
+The example uses a dedicated 20 GiB filesystem mounted at `/srv/serv-data` on the host.
+A filesystem quota can also bound this mount. A plain Docker local volume or bind mount
+inherits the host filesystem's capacity. Include hidden upload parts and trash in
+that budget. See [Storage limits](write-mode.md#storage-limits) for retention and proxy sizing.
 
 ## Behind a reverse proxy
 
@@ -476,7 +482,7 @@ spec:
 - **Don't name the Service `serv`.** Kubernetes injects `SERV_PORT=tcp://10.0.0.1:80` into pods for a Service named `serv`. That replaces the image's `SERV_PORT=8080`, and serv stops because `tcp://…` isn't a port. Name the Service something else (`serv-files` above), or set `enableServiceLinks: false` on the pod, as above. See [Environment variables](configuration.md#environment-variables).
 - **`runAsNonRoot`** works because the image's user is the number `1000`. `fsGroup: 1000` makes a writable volume writable for serv.
 - **`readOnlyRootFilesystem`** needs the `emptyDir` at `/var/cache/serv`. Without it, serv still starts but every thumbnail is a 404.
-- **Write mode** needs a writable volume, and a login (a `Secret` exposed as `SERV_USERNAME` and `SERV_PASSWORD`, or `SERV_AUTH_FILE` pointing at a mounted secret). If something in front of serv does the authentication instead, it needs `--unsafe-open-write` (`SERV_UNSAFE_OPEN_WRITE`), and at a domain name also the domain in `--allowed-hosts` (`SERV_ALLOWED_HOSTS`). See [Write mode](#write-mode) and [Writes without a serv login](reverse-proxy.md#writes-without-a-serv-login).
+- **Write mode** needs a writable volume, a finite limit such as `SERV_MAX_UPLOAD=500M`, and a login (a `Secret` exposed as `SERV_USERNAME` and `SERV_PASSWORD`, or `SERV_AUTH_FILE` pointing at a mounted secret). If something in front of serv does the authentication instead, it needs `--unsafe-open-write` (`SERV_UNSAFE_OPEN_WRITE`), and at a domain name also the domain in `--allowed-hosts` (`SERV_ALLOWED_HOSTS`). Use a storage class that enforces the requested volume capacity. See [Write mode](#write-mode) and [Writes without a serv login](reverse-proxy.md#writes-without-a-serv-login).
 - **Shutdown** is a normal SIGTERM and takes at most 5 seconds. See [Stopping](#stopping).
 
 ## TLS

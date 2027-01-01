@@ -1,6 +1,9 @@
 name: Publish Scoop
 on:
   workflow_call:
+    secrets:
+      SCOOP_BUCKET_TOKEN:
+        required: false
     inputs:
       plan:
         required: true
@@ -11,17 +14,18 @@ on:
         description: "Release tag, e.g. v0.1.0"
         required: true
         type: string
-# No repository permissions are needed: the repo is public and the bucket push uses SCOOP_BUCKET_TOKEN.
-permissions: {}
+permissions:
+  contents: read
 jobs:
   publish:
     runs-on: ubuntu-latest
     env:
-      SCOOP_BUCKET_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
       TAG: ${{ inputs.tag || fromJson(inputs.plan).announcement_tag }}
     steps:
       - name: Check for bucket token
         id: gate
+        env:
+          SCOOP_BUCKET_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
         run: |
           if [ -z "$SCOOP_BUCKET_TOKEN" ]; then
             echo "::notice::SCOOP_BUCKET_TOKEN is not set; skipping the Scoop bucket update."
@@ -41,7 +45,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: codemonkey800/scoop-bucket
-          token: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+          persist-credentials: false
           path: bucket-repo
 
       - name: Render manifest
@@ -58,6 +62,8 @@ jobs:
           echo "VERSION=$version" >> "$GITHUB_ENV"
 
       - name: Commit and push
+        env:
+          GH_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
         if: steps.gate.outputs.enabled == 'true'
         working-directory: bucket-repo
         run: |
@@ -69,4 +75,4 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -m "serv-cli: update to $VERSION"
-          git push
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push

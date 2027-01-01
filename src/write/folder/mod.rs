@@ -15,7 +15,7 @@ use std::time::SystemTime;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
-pub(super) use unix::Directory;
+pub(crate) use unix::Directory;
 #[cfg(unix)]
 pub(crate) use unix::Folder;
 

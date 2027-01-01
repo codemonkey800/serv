@@ -52,6 +52,9 @@ By default every user can do what any other can, and a write switch limited to a
 
 The first ten failed sign-ins from a client address return 401. The tenth starts a one-second lockout. Each further failed sign-in after a lockout doubles the delay, up to five minutes. During a lockout, requests carrying an `Authorization` header get a JSON 429 with error code `too_many_attempts` and a `Retry-After` header in whole seconds. serv skips credential verification for those requests, and they leave the deadline unchanged. A successful sign-in clears the failure history, which also expires 15 minutes after the last failure. Requests without credentials can still use the routes open to anonymous callers.
 
+When verification slots are full, a peer that needs a new slot gets JSON 503
+`sign_in_busy` and can retry shortly. Locked-out peers still get 429 with their remaining delay.
+
 A name from a [proxy's header](#sign-in-through-a-reverse-proxy) isn't a sign-in attempt, because there is no password to guess. It isn't counted and neither is a refused header, it doesn't clear the failure history, and it keeps working during a lockout.
 
 serv uses the connection's IPv4 address or IPv6 /64 prefix and ignores `X-Forwarded-For` for this limit. Behind a reverse proxy, clients connecting through the same proxy address share a limit. A Unix socket has a single shared limit for all clients. Configure per-client rate limiting at the proxy.
@@ -303,7 +306,8 @@ A name that is taken answers 409, so a visitor can learn that a name exists. Wit
 
 ## Limits of the rules
 
-- **Uploaded pages are sandboxed where a limited caller can upload or edit.** In a folder where some caller holds `upload` or `edit` without holding everything (or while someone who can open the page holds more somewhere else), raw files that can run script as a page (HTML, SVG and the like) are sent with `Content-Security-Policy: sandbox`. Scripts in those pages don't run, which includes the live-reload script. Images, audio, video, fonts and PDF are left alone, and so is a setup where every caller has the same rights, such as `--allow-upload` with no users. This keeps a planted page from acting with a signed-in visitor's login.
+- **Writable shares sandbox raw pages by default.** HTML, SVG and other potentially active raw documents receive `Content-Security-Policy: sandbox`. That blocks their scripts and gives the documents an isolated origin, protecting the file browser's saved upload state even for anonymous uploads. Inline images other than SVG, media, fonts and PDFs keep their regular rendering.
+- **Trusted static sites.** Read-only shares serve pages normally. On writable shares with uniform rights, serving active pages requires explicit [`--trusted-static-site`](configuration.md#trusted-static-sites). With nonuniform rights, trusted mode still sandboxes a page where someone can upload, edit or rename with limited rights, including when someone who can open it holds more rights elsewhere. serv checks the URL path and its real location.
 - **Rules cover serv, not the disk.** Rules decide who may do what through serv. Hard links, and the targets of symlinks that `--follow-external-symlinks` lets out of every served folder, aren't checked.
 
 ## Keeping passwords safe

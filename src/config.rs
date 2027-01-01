@@ -82,6 +82,8 @@ pub struct Config {
     pub show_dir: bool,
     /// `-i`: serve index.html for folders.
     pub index: bool,
+    /// Allow raw active pages on a writable share with trusted publishers.
+    pub trusted_static_site: bool,
     /// `-g`: serve precompressed `.gz` siblings.
     pub gzip: bool,
     /// `-b`: serve precompressed `.br` siblings.
@@ -318,6 +320,7 @@ impl Config {
             conn_limits: ConnLimits::default(),
             show_dir: cli.show_dir,
             index: cli.index,
+            trusted_static_site: cli.trusted_static_site,
             gzip: cli.gzip,
             brotli: cli.brotli,
             compress: !cli.no_compress,
@@ -397,6 +400,7 @@ impl Config {
             conn_limits: ConnLimits::default(),
             show_dir: true,
             index: true,
+            trusted_static_site: false,
             gzip: false,
             brotli: false,
             compress: true,

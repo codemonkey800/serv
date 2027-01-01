@@ -105,6 +105,7 @@ keys! {
     address: Addresses,
     show_dir: bool,
     index: bool,
+    trusted_static_site: bool,
     gzip: bool,
     brotli: bool,
     no_compress: bool,

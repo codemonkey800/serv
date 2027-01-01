@@ -3,7 +3,7 @@
 `--write` turns the browser into a simple file manager. You can drag and drop files or pick them to upload, create folders, rename, move, copy, and delete. **Rename**, **Move to…**, **Copy to…**, **Duplicate** and **Delete** are in each entry's [menu](file-browser.md#the-menu), on right-click and on its `⋯` button. To move something, you can also drag a row onto a folder. **Upload here…** in a folder's menu picks files and uploads them into that folder without opening it. You can also delete or move [several at once](#several-at-once). Uploads show live progress, speed and time left, and you can cancel them.
 
 ```sh
-serv -a 127.0.0.1 --write ~/inbox
+serv -a 127.0.0.1 --write --max-upload 500M ~/inbox
 ```
 
 ![Write mode with New folder, New file, New paste and Upload in the header, and an upload queue with one file done and three in progress](images/write-upload.png)
@@ -28,6 +28,7 @@ On Windows and other non-Unix platforms, serv can't hold the folders open for sa
 - [Editing in the browser](#editing-in-the-browser)
 - [Upload from a script](#upload-from-a-script)
 - [Resumable uploads](#resumable-uploads)
+- [Storage limits](#storage-limits)
 - [Trash](#trash)
 - [Several folders](#several-folders)
 - [Safety checks](#safety-checks)
@@ -165,7 +166,7 @@ An upload also survives a reload, a closed tab or a browser restart. The browser
 
 - **The same file** has the same name, size and last-modified time, goes into the same folder and comes from the same signed-in user (or an anonymous visitor again). In a dropped folder, the name includes the path inside it. The contents aren't compared: a file whose size or last-modified time changed is a new upload, but one that was changed without either is treated as the same file, so only the bytes serv doesn't have yet are sent.
 - **What the browser keeps.** One small `localStorage` entry for each unfinished upload that has started, with its token and its file's details, never the contents. It is removed when the upload finishes, or when you cancel or skip it. Closing the upload panel over a failed upload removes it too. An expired entry is removed at your first upload after the page loads. The browser allows up to a minute past `--upload-expiry` (a quarter of it, when that is shorter), because its note of the last bytes can lag behind serv's.
-- **Uploaded pages.** With `--allow-upload` and no users, an uploaded HTML page isn't sandboxed. A page that someone planted can then read these entries in the browser of a visitor who opens it, and delete or add to that visitor's upload while it is unfinished. Requiring a login to upload (`--auth`) avoids this: there are no anonymous uploads then, and only people with a login can add a page.
+- **Uploaded pages.** Writable shares sandbox raw HTML and SVG by default to keep those pages away from the file browser's saved upload entries. This covers anonymous resume tokens. [Trusted static-site mode](configuration.md#trusted-static-sites) is for origins where every writer is trusted to run scripts.
 - **Failed uploads.** While the row is there, use **Retry**. After a reload, upload the file again. Picking the file again while the failed row is still listed continues it in a new row, and **Retry** on the old row then starts a separate upload from the beginning.
 - **Name conflicts.** Overwrite or Keep both isn't remembered across a reload, so the browser asks again if the name is taken.
 - **Stopped by the browser.** If the browser itself ends the request, and not your Cancel, the row shows **Canceled**. The upload is not forgotten: uploading the file again continues it. While that new upload is unfinished, **Retry** on the old row starts a separate one.
@@ -194,6 +195,28 @@ Run the same two commands again after an interruption and it continues where it 
 - **Request log.** Each piece is a request, so a large browser upload writes one log line per 8 MiB.
 
 The wire format and the answer for every case are in the [resumable uploads section of the API reference](api.md#resumable-uploads).
+
+## Storage limits
+
+For a writable deployment, set a finite per-file limit such as `--max-upload 500M`
+(`SERV_MAX_UPLOAD=500M` or `max-upload = "500M"` in TOML). Bound total usage with a
+filesystem quota or a dedicated volume of fixed capacity. For example, mount a 20 GiB
+filesystem at `/srv/serv-data` and give the serv account write access there:
+
+```sh
+serv -a 127.0.0.1 --write --max-upload 500M --upload-expiry 12h /srv/serv-data
+```
+
+The filesystem limit must cover current files, uploads in progress, unfinished hidden
+`.serv-upload-*.part` files, and [.serv-trash](#trash) when enabled. Leave space for several
+simultaneous uploads and for replacements, which hold an old file and a new temporary file
+at the same time. The per-file limit and expiry periods place no bound on the total bytes
+written. Monitor available space and account for retained upload parts and trash when
+responding to a full volume. Put thumbnails and proxy buffers on separately bounded storage
+if they share a host with writable data.
+
+If you use a proxy, stream uploads and set a finite request limit that fits the [8 MiB
+browser chunks and any one-shot clients](reverse-proxy.md#uploads-through-a-proxy).
 
 ## Trash
 
@@ -272,7 +295,7 @@ With [several folders](configuration.md#serve-several-folders), the write switch
 ## Safety checks
 
 - **Root only.** Every write path is checked, so nothing lands outside the served folder. Writes never follow symlinks. On Unix, serv then opens the checked folder from the root without following a link and changes entries only through that open folder. If the folder is swapped for a symlink, or replaced by something that isn't a folder, between the check and the write, the request gets `409 Conflict` (`the folder changed during the request`) and nothing lands anywhere else. A folder that was moved away before the write reached it gives `404`. On Unix targets with neither `O_PATH` nor `O_SEARCH` (OpenBSD, DragonFly), the folders are opened for reading, so a write also needs read permission on every folder above the served root; serv has no path-based fallback for them. On Windows and other non-Unix platforms the checks are by name. Reads also open only what was checked; see [paths and symlinks](access-control.md#paths-and-symlinks).
-- **Copies.** A copy through the API goes through the same header, `Origin`, host and sign-in checks as other API writes, and never follows a symlink in the folder it copies.
+- **Copies.** A copy through the API goes through the same header, `Origin`, host and sign-in checks as other API writes, and never follows a symlink in the folder it copies. API and WebDAV copies open each file at its checked location. On Unix they also compare the open file with the identity recorded when it was checked.
 - **Atomic uploads.** Uploads stream to a temp file and move into place only when complete. A resumable upload's temp file is hidden and kept until it is finished or expires.
 - **Cross-site protection.** Write requests to the API need an `X-Serv-Write: 1` header, which a form or link on another site can't send. A `PUT` on a file's own path needs a password instead, never serves a visitor who isn't signed in (even with `--anonymous`) or a name from a [proxy's header](auth.md#sign-in-through-a-reverse-proxy), which the proxy adds unasked as a browser does a cookie, and is refused with 403 when the browser's `Origin` or `Sec-Fetch-Site` says it came from another site. serv never approves a CORS preflight for it, even with `--cors`. When the browser sends `Origin`, it must match the host, on both. The `PUT` is off without a login that has a password, and with `-P`.
 - **DNS rebinding protection.** For a request that isn't signed in with a password, which includes one named by `--auth-header`, writes only work through an IP address, `localhost` or `*.localhost`. With [`--allowed-hosts`](configuration.md#allowed-hosts), the listed hostnames work too, because serv then refuses every other host name first. A wildcard entry such as `*.example.com` trusts every subdomain of `example.com` for these writes, so list exact names unless you control every subdomain and its DNS. A name from a proxy's header is held to this on [every request](auth.md#the-hostname), reads included.

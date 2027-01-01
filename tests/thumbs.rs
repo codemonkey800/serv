@@ -893,3 +893,82 @@ async fn in_root_cache_is_hidden_when_only_the_thumbnail_dir_resolves_inside() {
     let res = s.get(&format!("/private-cache/{name}")).await;
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
 }
+
+/// The alternate spelling is on the root itself, before the cache's own components.
+#[tokio::test]
+async fn equivalent_root_spellings_reserve_existing_and_future_caches() {
+    use serv::config::Config;
+
+    for (multi, existed) in [(false, false), (false, true), (true, false), (true, true)] {
+        let s = spawn(|c| {
+            let root = c.root.join("Share");
+            std::fs::create_dir(&root).unwrap();
+            let other = c.root.join("Other");
+            std::fs::create_dir(&other).unwrap();
+            // On case-insensitive filesystems use another case. Else exercise a portable
+            // equivalent spelling. Where supported, also test a directory alias below.
+            let alternate = c.root.join("share");
+            let alternate = if alternate.is_dir() {
+                alternate
+            } else {
+                #[cfg(unix)]
+                {
+                    let link = c.root.join("LinkedShare");
+                    std::os::unix::fs::symlink(&root, &link).unwrap();
+                    link
+                }
+                #[cfg(not(unix))]
+                root.join(".")
+            };
+            let cache = alternate.join("cache");
+            if existed {
+                std::fs::create_dir(&cache).unwrap();
+                std::fs::write(cache.join("thumbnail.txt"), "internal").unwrap();
+            }
+            std::fs::create_dir(other.join("cache")).unwrap();
+            std::fs::write(other.join("cache/thumbnail.txt"), "ordinary share data").unwrap();
+            if multi {
+                *c = Config::for_roots(&[(Some("share"), &root), (Some("other"), &other)]);
+            } else {
+                c.root = root;
+            }
+            c.cache_dir = cache;
+            c.write = true;
+        })
+        .await;
+
+        let prefix = if multi { "/share" } else { "" };
+        assert_eq!(s.get(&format!("{prefix}/")).await.status(), StatusCode::OK);
+        if !existed {
+            assert!(!s.path("Share/cache").exists());
+            s.write("Share/cache/thumbnail.txt", b"internal");
+        }
+        let listing = s.get(&format!("/__serv/api/list?path={prefix}/")).await;
+        assert_eq!(listing.status(), StatusCode::OK);
+        let listing: serde_json::Value = listing.json().await.unwrap();
+        assert!(
+            listing["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|entry| entry["name"] != "cache")
+        );
+        let path = format!("{prefix}/cache/thumbnail.txt");
+        assert_eq!(s.get(&path).await.status(), StatusCode::NOT_FOUND);
+        let blocked = s
+            .client
+            .post(s.at("/__serv/api/fs/mkdir"))
+            .header("X-Serv-Write", "1")
+            .json(&serde_json::json!({"path": format!("{prefix}/cache/"), "name": "new"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blocked.status(), StatusCode::NOT_FOUND);
+        assert!(!s.path("Share/cache/new").exists());
+        if multi {
+            let ordinary = s.get("/other/cache/thumbnail.txt").await;
+            assert_eq!(ordinary.status(), StatusCode::OK);
+            assert_eq!(ordinary.text().await.unwrap(), "ordinary share data");
+        }
+    }
+}

@@ -151,7 +151,11 @@ async fn run(s: &AppState, req: Request) -> Result<Response, Response> {
         cancel,
     };
     let locks = s.locks.clone();
-    match api_fs::blocking(move || copy_with(&job, || locks.forget_tree(&dest_key))).await {
+    match api_fs::blocking(move || {
+        copy_with(&job, Some(&resolved.meta), || locks.forget_tree(&dest_key))
+    })
+    .await
+    {
         Ok(out) => Ok(respond(s, out)),
         Err(e @ WriteError::Conflict(COPY_BYTES_EXCEEDED)) => Err(json_error(
             status_of(&e),
@@ -218,6 +222,18 @@ impl Default for Limits {
 }
 
 /// The entry being copied, found without following its last component.
+///
+/// ```
+/// use serv::dav::copy::Source;
+///
+/// let source = Source {
+///     fs: std::env::current_dir().unwrap().canonicalize().unwrap().join("notes.txt"),
+///     real: "notes.txt".into(),
+///     asked: "notes.txt".into(),
+///     is_dir: false,
+/// };
+/// assert_eq!(source.fs.file_name().unwrap(), "notes.txt");
+/// ```
 #[derive(Debug, Clone)]
 pub struct Source {
     /// Where it really is on disk.
@@ -334,6 +350,8 @@ struct Child {
     name: String,
     kind: Kind,
     file_bytes: u64,
+    #[cfg(unix)]
+    stat: write::Stat,
 }
 
 /// `/a/b` for the root-relative `p`.
@@ -437,10 +455,19 @@ fn preflight(ctx: &Ctx, op: Op, parent_raw: &str, name: &str) -> WriteResult<Par
 /// Copies `job.src` to its destination. Errors are those of the top entry; what fails below it
 /// is in [`Outcome::failures`].
 pub fn copy(job: &Job) -> WriteResult<Outcome> {
-    copy_with(job, || {})
+    copy_with(job, None, || {})
 }
 
-fn copy_with(job: &Job, on_remove: impl FnOnce()) -> WriteResult<Outcome> {
+/// Use the metadata captured during source resolution for the HTTP API.
+pub(crate) fn copy_checked(job: &Job, source_meta: &fs::Metadata) -> WriteResult<Outcome> {
+    copy_with(job, Some(source_meta), || {})
+}
+
+fn copy_with(
+    job: &Job,
+    source_meta: Option<&fs::Metadata>,
+    on_remove: impl FnOnce(),
+) -> WriteResult<Outcome> {
     let ctx = &job.ctx;
     let src = &job.src;
     let create = if src.is_dir { Op::Mkdir } else { Op::Upload };
@@ -526,18 +553,21 @@ fn copy_with(job: &Job, on_remove: impl FnOnce()) -> WriteResult<Outcome> {
     // cancel, or a copy that fails partway, leaves the folder there.
     let staged = if !src.is_dir && existing.as_ref().is_some_and(|m| m.is_dir()) {
         let up = write::prepare_over_folder(ctx, &job.dest_parent, &job.dest_name)?;
-        let open = || open_source(ctx, src);
+        let open = || open_source(ctx, src, source_meta);
         Some(stage_file(job, up, open, &job.cancel, None)?)
     } else {
         None
     };
+    let mut checked = None;
     if replaced && !file_over_file {
         // Nothing is removed for a copy that can't happen, or that nobody is waiting for.
         if job.cancel.load(Ordering::Relaxed) {
             return Err(WriteError::Conflict(CANCELLED));
         }
         if !src.is_dir && staged.is_none() {
-            check_source_file(ctx, src, job.max_upload)?;
+            let file = open_source(ctx, src, source_meta)?;
+            check_size(file.metadata()?.len(), job.max_upload)?;
+            checked = Some(file);
         }
         write::delete_replaced(ctx, &job.dest_rest)?;
         // The old locks are gone even if recreating the destination fails.
@@ -572,7 +602,7 @@ fn copy_with(job: &Job, on_remove: impl FnOnce()) -> WriteResult<Outcome> {
             };
             copy_file(
                 job,
-                || open_source(ctx, src),
+                || checked.map_or_else(|| open_source(ctx, src, source_meta), Ok),
                 &job.dest_parent,
                 &job.dest_name,
                 on_conflict,
@@ -714,6 +744,8 @@ fn children(ctx: &Ctx, dir: &Dir, skip_probes: bool) -> io::Result<Vec<Child>> {
             name,
             kind,
             file_bytes,
+            #[cfg(unix)]
+            stat: (&meta).into(),
         });
     }
     Ok(out)
@@ -745,6 +777,9 @@ fn count_tree(
     while let Some(dir) = stack.pop() {
         if cancel.load(Ordering::Relaxed) {
             return Counted::Cancelled;
+        }
+        if !is_at_real(ctx, &dir) {
+            continue;
         }
         let Ok(kids) = children(ctx, &dir, skip_probes) else {
             continue;
@@ -928,7 +963,7 @@ fn walk(job: &Job, top: Dir, tally: &mut Tally) -> bool {
                     {
                         let result = copy_file(
                             job,
-                            || open_walked_source(&held, &dir, &kid.name),
+                            || open_walked_source(&held, &dir, &kid),
                             &dir.dest_raw,
                             &kid.name,
                             OnConflict::Fail,
@@ -1083,16 +1118,12 @@ fn check_size(len: u64, max: Option<u64>) -> WriteResult<()> {
     Ok(())
 }
 
-/// What the copy of a file will need of its source, looked at before anything at the destination
-/// is removed: it opens, and it is within `max`.
-fn check_source_file(ctx: &Ctx, src: &Source, max: Option<u64>) -> WriteResult<()> {
-    check_size(open_source(ctx, src)?.metadata()?.len(), max)
-}
-
 /// The folder a walked source folder's files are opened in.
 #[cfg(unix)]
 type Held = Folder;
-#[cfg(not(unix))]
+#[cfg(windows)]
+type Held = fs::File;
+#[cfg(not(any(unix, windows)))]
 type Held = ();
 
 /// Opens `dir` at its real place under the root without following a link on the way: a link or
@@ -1103,8 +1134,12 @@ fn hold(ctx: &Ctx, dir: &Dir) -> WriteResult<Held> {
     Folder::open(ctx.base(&real)?, &real)
 }
 
-/// Off Unix the walk's `is_at_real` checks are what keeps the folder where it was listed.
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn hold(_: &Ctx, dir: &Dir) -> WriteResult<Held> {
+    Ok(crate::opened::pinned_dir(&dir.fs)?)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn hold(_: &Ctx, _: &Dir) -> WriteResult<Held> {
     Ok(())
 }
@@ -1112,23 +1147,40 @@ fn hold(_: &Ctx, _: &Dir) -> WriteResult<Held> {
 /// Opens the regular file the copy was asked for, which is not a link: its folder is opened
 /// without following a link and the file is opened in it.
 #[cfg(unix)]
-fn open_source(ctx: &Ctx, src: &Source) -> WriteResult<fs::File> {
+fn open_source(
+    ctx: &Ctx,
+    src: &Source,
+    source_meta: Option<&fs::Metadata>,
+) -> WriteResult<fs::File> {
     let path = ctx.fs_path(&src.real)?;
     let (folder, name) = Folder::open_parent(ctx.base(&path)?, &path)?;
-    open_in(&folder, name, false)
+    let expected = source_meta.map(write::Stat::from);
+    open_in(&folder, name, &path, expected.as_ref(), false)
 }
 
 /// Opens a file the walk listed as a regular file, in the folder it was listed in. A link or a
 /// missing entry means it changed.
 #[cfg(unix)]
-fn open_walked_source(held: &Held, _: &Dir, name: &str) -> WriteResult<fs::File> {
-    open_in(held, OsStr::new(name), true)
+fn open_walked_source(held: &Held, dir: &Dir, child: &Child) -> WriteResult<fs::File> {
+    open_in(
+        held,
+        OsStr::new(&child.name),
+        &dir.fs.join(&child.name),
+        Some(&child.stat),
+        true,
+    )
 }
 
 /// Opens `name` in `folder` as a regular file that is not a link, and is still the entry that
 /// was looked at.
 #[cfg(unix)]
-fn open_in(folder: &Folder, name: &std::ffi::OsStr, walked: bool) -> WriteResult<fs::File> {
+fn open_in(
+    folder: &Folder,
+    name: &OsStr,
+    path: &Path,
+    expected: Option<&write::Stat>,
+    walked: bool,
+) -> WriteResult<fs::File> {
     let changed = || WriteError::Conflict(CHANGED);
     let before = match folder.lstat(name) {
         Err(e) if walked && e.kind() == io::ErrorKind::NotFound => return Err(changed()),
@@ -1141,70 +1193,46 @@ fn open_in(folder: &Folder, name: &std::ffi::OsStr, walked: bool) -> WriteResult
             WriteError::Forbidden("COPY never follows symlinks")
         });
     }
-    if !before.is_file() {
+    if !before.is_file() || expected.is_some_and(|stat| !before.same_entry(stat)) {
         return Err(changed());
     }
-    let file = match folder.open_read(name) {
-        Ok(file) => file,
-        // A link or a folder put there since it was looked at.
-        Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
-            return Err(changed());
-        }
+    // Check the location on the read open itself. The held folder supplies the expected
+    // entry, but it can have been renamed since it was opened.
+    let opened = match crate::opened::file(path) {
+        Ok(opened) => opened,
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => return Err(changed()),
         Err(e) if walked && e.kind() == io::ErrorKind::NotFound => return Err(changed()),
         Err(e) => return Err(e.into()),
     };
-    let now = write::Stat::from(&file.metadata()?);
-    if !now.is_file() || !now.same_entry(&before) {
+    if !write::Stat::from(&opened.meta).same_entry(&before) {
         return Err(changed());
     }
-    Ok(file)
+    Ok(opened.file)
 }
 
-/// Opens a regular file that is not a link, and is still the one that was looked at.
+/// Open the checked canonical location using the same handle validation as raw reads.
 #[cfg(not(unix))]
-fn open_source(_: &Ctx, src: &Source) -> WriteResult<fs::File> {
-    open_path(&src.fs)
-}
-
-#[cfg(not(unix))]
-fn open_path(path: &Path) -> WriteResult<fs::File> {
-    let before = fs::symlink_metadata(path)?;
-    if before.file_type().is_symlink() {
-        return Err(WriteError::Forbidden("COPY never follows symlinks"));
-    }
-    if !before.is_file() {
-        return Err(WriteError::Conflict(CHANGED));
-    }
-    Ok(fs::File::open(path)?)
+fn open_source(_: &Ctx, src: &Source, _: Option<&fs::Metadata>) -> WriteResult<fs::File> {
+    open_path(&src.fs, false)
 }
 
 #[cfg(not(unix))]
-fn open_walked_source(_: &Held, dir: &Dir, name: &str) -> WriteResult<fs::File> {
-    let path = dir.fs.join(name);
-    let file = match open_path(&path) {
-        // The walk listed a regular file. A link or missing entry means it changed.
-        Err(WriteError::Forbidden(_)) => return Err(WriteError::Conflict(CHANGED)),
-        Err(WriteError::Path(safe_path::PathError::NotFound)) => {
-            return Err(WriteError::Conflict(CHANGED));
+fn open_walked_source(_: &Held, dir: &Dir, child: &Child) -> WriteResult<fs::File> {
+    open_path(&dir.fs.join(&child.name), true)
+}
+
+#[cfg(not(unix))]
+fn open_path(path: &Path, walked: bool) -> WriteResult<fs::File> {
+    match crate::opened::file(path) {
+        Ok(opened) => Ok(opened.file),
+        Err(e)
+            if e.kind() == io::ErrorKind::InvalidInput
+                || (walked && e.kind() == io::ErrorKind::NotFound) =>
+        {
+            Err(WriteError::Conflict(CHANGED))
         }
-        result => result?,
-    };
-    recheck_source(&file, &path, &dir.fs)?;
-    Ok(file)
-}
-
-/// Verifies the opened file is still the regular file named inside the checked folder.
-#[cfg(not(unix))]
-fn recheck_source(file: &fs::File, path: &Path, folder: &Path) -> WriteResult<()> {
-    let current = fs::symlink_metadata(path).map_err(|_| WriteError::Conflict(CHANGED))?;
-    let resolved = fs::canonicalize(path).map_err(|_| WriteError::Conflict(CHANGED))?;
-    if !current.is_file() || resolved != path || resolved.parent() != Some(folder) {
-        return Err(WriteError::Conflict(CHANGED));
+        Err(e) => Err(e.into()),
     }
-    if !file.metadata()?.is_file() {
-        return Err(WriteError::Conflict(CHANGED));
-    }
-    Ok(())
 }
 
 /// [`OnTaken::Conflict`]'s refusal.
@@ -1482,6 +1510,146 @@ mod tests {
         (hold(ctx, &dir).unwrap(), dir)
     }
 
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn both_copy_routes_refuse_a_file_that_left_its_checked_location() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use base64::Engine;
+        use tower::ServiceExt;
+
+        for (dav, recursive) in [(false, false), (false, true), (true, false), (true, true)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            put(&root, "src/nested/a.txt", "a");
+            put(&root, "src/b.txt", "b");
+            fs::create_dir(root.join("out")).unwrap();
+            let mut config = crate::config::Config::for_root(&root);
+            config.cache_dir = root.join("cache");
+            config.write = true;
+            config.webdav = true;
+            config.auth = vec!["alice:pw".into()];
+            let app = crate::app(AppState::new(config, None).unwrap());
+
+            let file = root.join("src/nested/a.txt");
+            let moved = root.join("moved.txt");
+            let from = file.clone();
+            let to = moved.clone();
+            crate::opened::hook::before_open(&file, move || fs::rename(from, to).unwrap());
+            let path = if recursive {
+                "/src/"
+            } else {
+                "/src/nested/a.txt"
+            };
+            let (request, body) = if dav {
+                (
+                    Request::builder()
+                        .method("COPY")
+                        .uri(format!("/dav{path}"))
+                        .header("Destination", "/dav/out/copied"),
+                    Body::empty(),
+                )
+            } else {
+                (
+                    Request::post("/__serv/api/fs/copy")
+                        .header("X-Serv-Write", "1")
+                        .header("content-type", "application/json"),
+                    Body::from(
+                        serde_json::json!({
+                            "path": path, "dest": "/out/", "newName": "copied"
+                        })
+                        .to_string(),
+                    ),
+                )
+            };
+            let credentials = base64::engine::general_purpose::STANDARD.encode("alice:pw");
+            let response = app
+                .oneshot(
+                    request
+                        .header("Host", "localhost")
+                        .header("Authorization", format!("Basic {credentials}"))
+                        .body(body)
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            if recursive {
+                assert_eq!(response.status(), StatusCode::MULTI_STATUS);
+                assert_eq!(read(&root, "out/copied/b.txt"), "b");
+                assert!(!root.join("out/copied/nested/a.txt").exists());
+            } else {
+                let expected = if dav {
+                    StatusCode::CONFLICT
+                } else {
+                    StatusCode::NOT_FOUND
+                };
+                assert_eq!(response.status(), expected);
+                assert!(!root.join("out/copied").exists());
+            }
+            assert_eq!(fs::read_to_string(moved).unwrap(), "a");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn copy_validates_the_exact_location_of_its_open_handle() {
+        let tmp = tempfile::tempdir().unwrap();
+        put(tmp.path(), "src/Readme.txt", "checked");
+        let context = ctx_for(tmp.path());
+        let real = context.canon().join("src/Readme.txt");
+        assert!(open_path(&real, false).is_ok());
+        let alternative = real.with_file_name("README.TXT");
+        assert_eq!(fs::read_to_string(&alternative).unwrap(), "checked");
+        assert!(matches!(
+            open_path(&alternative, false),
+            Err(WriteError::Path(safe_path::PathError::NotFound))
+        ));
+        assert!(matches!(
+            open_path(&alternative, true),
+            Err(WriteError::Conflict(CHANGED))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_checks_the_resolved_file_identity_before_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        put(tmp.path(), "src/a.txt", "checked");
+        fs::create_dir(tmp.path().join("dst")).unwrap();
+        let job = job_of(
+            ctx_for(tmp.path()),
+            "src/a.txt",
+            "dst",
+            "copy.txt",
+            OnTaken::Conflict,
+        );
+        let meta = fs::metadata(&job.src.fs).unwrap();
+        fs::rename(&job.src.fs, tmp.path().join("moved.txt")).unwrap();
+        put(tmp.path(), "src/a.txt", "replacement");
+
+        assert!(matches!(
+            copy_checked(&job, &meta),
+            Err(WriteError::Conflict(CHANGED))
+        ));
+        assert!(!tmp.path().join("dst/copy.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_checks_the_listed_file_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        put(tmp.path(), "src/a.txt", "checked");
+        let ctx = ctx_for(tmp.path());
+        let (held, dir) = held_dir(&ctx, "src");
+        let kids = children(&ctx, &dir, false).unwrap();
+        fs::rename(dir.fs.join("a.txt"), tmp.path().join("moved.txt")).unwrap();
+        put(tmp.path(), "src/a.txt", "replacement");
+        assert!(matches!(
+            open_walked_source(&held, &dir, &kids[0]),
+            Err(WriteError::Conflict(CHANGED))
+        ));
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_source_path_replaced_with_a_symlink_fails_recheck() {
@@ -1490,12 +1658,13 @@ mod tests {
         put(tmp.path(), "src/a", "abc");
         let ctx = ctx_for(tmp.path());
         let (held, dir) = held_dir(&ctx, "src");
-        assert!(open_walked_source(&held, &dir, "a").is_ok());
+        let kids = children(&ctx, &dir, true).unwrap();
+        assert!(open_walked_source(&held, &dir, &kids[0]).is_ok());
         let path = dir.fs.join("a");
         fs::rename(&path, dir.fs.join("b")).unwrap();
         symlink("b", &path).unwrap();
         assert!(matches!(
-            open_walked_source(&held, &dir, "a"),
+            open_walked_source(&held, &dir, &kids[0]),
             Err(WriteError::Conflict(CHANGED))
         ));
     }
@@ -1515,7 +1684,7 @@ mod tests {
         fs::remove_file(&path).unwrap();
         symlink("../outside/secret", &path).unwrap();
         assert!(matches!(
-            open_walked_source(&held, &dir, "a"),
+            open_walked_source(&held, &dir, &kids[0]),
             Err(WriteError::Conflict(CHANGED))
         ));
         // The same swap for the one file a copy was asked for is refused, not followed.
@@ -1526,7 +1695,7 @@ mod tests {
             is_dir: false,
         };
         assert!(matches!(
-            open_source(&ctx, &src),
+            open_source(&ctx, &src, None),
             Err(WriteError::Forbidden(_))
         ));
         assert_eq!(read(tmp.path(), "outside/secret"), "secret");
@@ -1686,7 +1855,7 @@ mod tests {
         let mut j = job(ctx_for(tmp.path()), Limits::default());
         j.src.is_dir = false;
         // The client goes away just as the folder has been removed.
-        let out = copy_with(&j, || j.cancel.store(true, Ordering::Relaxed)).unwrap();
+        let out = copy_with(&j, None, || j.cancel.store(true, Ordering::Relaxed)).unwrap();
         assert!(out.replaced);
         assert_eq!(read(tmp.path(), "dst"), "new");
         assert_eq!(root_names(tmp.path()), ["dst", "src"]);
@@ -1701,7 +1870,7 @@ mod tests {
         std::os::unix::fs::symlink("linked", tmp.path().join("dst")).unwrap();
         let mut j = job(ctx_for(tmp.path()), Limits::default());
         j.src.is_dir = false;
-        copy_with(&j, || j.cancel.store(true, Ordering::Relaxed)).unwrap();
+        copy_with(&j, None, || j.cancel.store(true, Ordering::Relaxed)).unwrap();
         assert!(
             fs::symlink_metadata(tmp.path().join("dst"))
                 .unwrap()

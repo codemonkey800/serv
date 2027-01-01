@@ -1148,38 +1148,73 @@ fn sandboxed_looks_at_the_closest_rule() {
     assert!(!a.sandboxed(Path::new("dropbox")));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn failed_sign_ins_throttle_credentials_at_an_open_gate() {
-    use reqwest::{StatusCode, header};
+    use axum::body::{Body, to_bytes};
+    use axum::extract::ConnectInfo;
+    use axum::http::{Request, StatusCode, header};
+    use base64::Engine;
+    use std::net::SocketAddr;
+    use std::time::Duration;
+    use tower::ServiceExt;
 
-    let srv = common::spawn(|c| {
-        c.auth = vec!["alice:pw1".into()];
-        c.anonymous = true;
-    })
-    .await;
-    srv.write("a.txt", b"a");
-
-    let request = |password| {
-        srv.client
-            .get(srv.at("/a.txt"))
-            .basic_auth("alice", Some(password))
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), b"a").unwrap();
+    let mut config = serv::config::Config::for_root(dir.path());
+    config.cache_dir = dir.path().join("cache");
+    config.auth = vec!["alice:pw1".into()];
+    config.anonymous = true;
+    let app = serv::app(serv::state::AppState::new(config, None).unwrap());
+    let request = |password: Option<&str>, peer: &str, forwarded: &str| {
+        let mut request = Request::get("/a.txt")
+            .extension(ConnectInfo(peer.parse::<SocketAddr>().unwrap()))
+            .header("X-Forwarded-For", forwarded);
+        if let Some(password) = password {
+            let credentials =
+                base64::engine::general_purpose::STANDARD.encode(format!("alice:{password}"));
+            request = request.header(header::AUTHORIZATION, format!("Basic {credentials}"));
+        }
+        app.clone().oneshot(request.body(Body::empty()).unwrap())
     };
+    let proxy = "127.0.0.1:8081";
     for attempt in 1..=10 {
-        let res = request("wrong").send().await.unwrap();
+        let res = request(Some("wrong"), proxy, "192.0.2.1").await.unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "attempt {attempt}");
     }
     for password in ["wrong", "pw1"] {
-        let res = request(password).send().await.unwrap();
+        // Several users behind the same transport peer share its limit.
+        let res = request(Some(password), "127.0.0.1:8082", "192.0.2.2")
+            .await
+            .unwrap();
         assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(res.headers()[header::RETRY_AFTER], "1");
-        let body: serde_json::Value = res.json().await.unwrap();
+        let body = to_bytes(res.into_body(), 4096).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["error"], "too_many_attempts");
-        assert!(body["message"].is_string());
     }
+    let other = request(Some("pw1"), "127.0.0.2:8081", "192.0.2.2")
+        .await
+        .unwrap();
+    assert_eq!(other.status(), StatusCode::OK);
+    let anonymous = request(None, proxy, "192.0.2.1").await.unwrap();
+    assert_eq!(anonymous.status(), StatusCode::OK);
 
-    let res = srv.get("/a.txt").await;
-    assert_eq!(res.status(), StatusCode::OK);
-    assert_eq!(res.text().await.unwrap(), "a");
+    tokio::time::advance(Duration::from_millis(999)).await;
+    let almost = request(Some("pw1"), proxy, "192.0.2.1").await.unwrap();
+    assert_eq!(almost.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(almost.headers()[header::RETRY_AFTER], "1");
+    tokio::time::advance(Duration::from_millis(1)).await;
+    let accepted = request(Some("pw1"), proxy, "192.0.2.1").await.unwrap();
+    assert_eq!(accepted.status(), StatusCode::OK);
+    for _ in 0..10 {
+        assert_eq!(
+            request(Some("wrong"), proxy, "192.0.2.1")
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
 }
 
 #[tokio::test]

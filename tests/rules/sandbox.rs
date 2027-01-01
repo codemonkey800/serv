@@ -1,6 +1,6 @@
 //! `Content-Security-Policy: sandbox` on raw files where a limited caller can upload: a page
-//! planted in a drop box must not run script on this origin. Uniform rights, and types that
-//! can't run script as a page, get no header.
+//! planted in a drop box must not run script on this origin. The same default applies to
+//! writable shares with uniform rights, where browser upload state also needs isolation.
 
 use std::io::{Cursor, Write};
 
@@ -28,7 +28,7 @@ fn zip_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
 
 /// The standard tree plus one file of each kind in `/drop/` and `/pub/`.
 async fn tree() -> common::TestServer {
-    let srv = standard(|_| {}).await;
+    let srv = standard(|c| c.trusted_static_site = true).await;
     for dir in ["drop", "pub"] {
         srv.write(&format!("{dir}/x.html"), b"<script>1</script>");
         srv.write(&format!("{dir}/x.png"), b"png");
@@ -59,7 +59,7 @@ async fn a_drop_box_page_is_sandboxed_for_every_caller() {
 
 #[tokio::test]
 async fn vtt_uses_the_subtitle_folders_sandbox_rule() {
-    let srv = standard(|_| {}).await;
+    let srv = standard(|c| c.trusted_static_site = true).await;
     for (dir, expected) in [("drop", Some("sandbox")), ("pub", None)] {
         let path = format!("{dir}/clip.srt");
         srv.write(&path, b"1\n00:00:01,000 --> 00:00:02,000\nhello\n");
@@ -249,7 +249,11 @@ async fn the_spa_file_and_404_html_follow_the_root_rule() {
 
 #[tokio::test]
 async fn the_spa_file_is_not_sandboxed_when_nobody_is_limited() {
-    let srv = standard(|c| c.spa = Some("app.html".into())).await;
+    let srv = standard(|c| {
+        c.spa = Some("app.html".into());
+        c.trusted_static_site = true;
+    })
+    .await;
     srv.write("app.html", b"<script>1</script>");
     let r = srv
         .client
@@ -263,13 +267,31 @@ async fn the_spa_file_is_not_sandboxed_when_nobody_is_limited() {
 }
 
 #[tokio::test]
-async fn uniform_rights_send_no_header() {
+async fn anonymous_writable_shares_sandbox_raw_pages_with_uniform_rights() {
     // `serv --allow-upload`, no users: every caller holds the same rights everywhere.
-    let srv = common::spawn(|c| c.allow_upload = true).await;
-    srv.write("x.html", b"<script>1</script>");
-    let r = srv.get("/x.html").await;
-    assert_eq!(r.status(), 200);
-    assert_eq!(sandbox(&r), None);
+    let srv = common::spawn(|c| {
+        c.allow_upload = true;
+        c.webdav = true;
+    })
+    .await;
+    srv.write("x.html", b"<p>hello</p>");
+    srv.write("image.svg", b"<svg xmlns='http://www.w3.org/2000/svg'/>");
+    for path in ["/x.html", "/x.html?raw", "/dav/x.html", "/image.svg"] {
+        let r = srv.get(path).await;
+        assert_eq!(r.status(), 200, "{path}");
+        assert_eq!(sandbox(&r), Some("sandbox"), "{path}");
+    }
+    let viewer = srv
+        .client
+        .get(srv.at("/x.html?view"))
+        .header("accept", "text/html")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(viewer.status(), 200);
+    assert!(sandbox(&viewer).unwrap().contains("script-src"));
+    assert_ne!(sandbox(&viewer), Some("sandbox"));
+    assert!(viewer.text().await.unwrap().contains("__serv"));
 }
 
 #[tokio::test]
@@ -289,13 +311,21 @@ async fn anonymous_read_with_signed_in_upload_is_sandboxed() {
 }
 
 #[tokio::test]
-async fn write_with_users_sends_no_header() {
-    // `--auth a:pw --write`: users hold everything, anyone holds nothing.
-    let srv = spawn_with(&[], vec![], |c| c.write = true).await;
-    srv.write("x.html", b"<script>1</script>");
-    let r = get_as(&srv, "/x.html", Some(ALICE)).await;
-    assert_eq!(r.status(), 200);
-    assert_eq!(sandbox(&r), None);
+async fn signed_in_writers_need_explicit_trust_for_static_pages() {
+    for (trusted, expected) in [(false, Some("sandbox")), (true, None)] {
+        let srv = spawn_with(&[], vec![], |c| {
+            c.write = true;
+            c.trusted_static_site = trusted;
+        })
+        .await;
+        srv.write("index.html", b"<p>site</p>");
+        for path in ["/", "/index.html"] {
+            let r = get_as(&srv, path, Some(ALICE)).await;
+            assert_eq!(r.status(), 200);
+            assert_eq!(sandbox(&r), expected);
+            assert_eq!(r.text().await.unwrap(), "<p>site</p>");
+        }
+    }
 }
 
 /// The drop-box config: `/` is for signed-in users only and `/drop` lets anyone read and upload.
@@ -306,7 +336,7 @@ async fn drop_box_config() -> common::TestServer {
             rule("/", &[("users", "all")]),
             rule("/drop", &[("anyone", "read"), ("anyone", "upload")]),
         ],
-        |_| {},
+        |c| c.trusted_static_site = true,
     )
     .await;
     srv.write("drop/x.html", b"<script>1</script>");
@@ -340,7 +370,7 @@ async fn a_folder_where_a_limited_caller_holds_only_edit_is_sandboxed() {
             rule("/", &[("anyone", "read")]),
             rule("/notes", &[("anyone", "read"), ("users", "edit")]),
         ],
-        |_| {},
+        |c| c.trusted_static_site = true,
     )
     .await;
     srv.write("notes/x.html", b"<script>1</script>");
@@ -361,10 +391,14 @@ async fn a_folder_where_a_limited_caller_holds_rename_is_sandboxed() {
             rule("/", &[("alice", "read")]),
             rule("/inbox", &[("alice", "read"), ("bob", "rename")]),
         ],
-        |_| {},
+        |c| c.trusted_static_site = true,
     )
     .await;
     srv.write("inbox/x.html", b"<p>hi</p>");
+    srv.write("x.html", b"<p>trusted page</p>");
+    let trusted = get_as(&srv, "/x.html", Some(ALICE)).await;
+    assert_eq!(trusted.status(), 200);
+    assert_eq!(sandbox(&trusted), None);
     let r = get_as(&srv, "/inbox/x.html", Some(ALICE)).await;
     assert_eq!(r.status(), 200);
     assert_eq!(sandbox(&r), Some("sandbox"));
@@ -378,7 +412,7 @@ async fn a_folder_where_anyone_holds_everything_is_sandboxed_when_others_hold_mo
             rule("/", &[("anyone", "read"), ("users", "all")]),
             rule("/inbox", &[("anyone", "all")]),
         ],
-        |_| {},
+        |c| c.trusted_static_site = true,
     )
     .await;
     srv.write("inbox/evil.html", b"<script>1</script>");
@@ -391,4 +425,47 @@ async fn a_folder_where_anyone_holds_everything_is_sandboxed_when_others_hold_mo
     // The root: only signed-in users upload there, and they hold everything.
     let r = get_as(&srv, "/pub.html", Some(ALICE)).await;
     assert_eq!(sandbox(&r), None);
+}
+
+#[tokio::test]
+async fn read_only_index_and_fallback_can_host_a_static_site() {
+    let srv = common::spawn(|c| c.spa = Some("index.html".into())).await;
+    let page = "<p>static page</p>";
+    srv.write("index.html", page.as_bytes());
+    for path in ["/", "/client-route"] {
+        let response = srv
+            .client
+            .get(srv.at(path))
+            .header("accept", "text/html")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(sandbox(&response), None);
+        assert_eq!(response.text().await.unwrap(), page);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_precompressed_page_keeps_the_rule_of_the_representation() {
+    use flate2::{Compression, write::GzEncoder};
+
+    let srv = standard(|c| {
+        c.gzip = true;
+        c.trusted_static_site = true;
+    })
+    .await;
+    srv.write("pub/page.html", b"<p>ordinary</p>");
+    let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+    gzip.write_all(b"<p>compressed</p>").unwrap();
+    srv.write("drop/page.gz", &gzip.finish().unwrap());
+    std::os::unix::fs::symlink(srv.path("drop/page.gz"), srv.path("pub/page.html.gz")).unwrap();
+    let compressed = request_as(&srv, Method::GET, "/pub/page.html", Some(ALICE))
+        .header("accept-encoding", "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(compressed.status(), 200);
+    assert_eq!(sandbox(&compressed), Some("sandbox"));
 }

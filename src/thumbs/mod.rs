@@ -28,6 +28,9 @@ use crate::media::{FFMPEG_AUDIO_INPUT_GUARD, FFMPEG_INPUT_GUARD, ToolInput};
 use crate::opened::Opened;
 use crate::safe_path::Resolved;
 
+mod cache;
+pub(crate) use cache::location as cache_location;
+
 /// The thumbnail edge lengths a client may ask for.
 pub const SIZES: [u32; 3] = [128, 256, 512];
 
@@ -171,10 +174,24 @@ impl Drop for KeyLockCleanup<'_> {
 
 impl Thumbs {
     pub fn new(config: &Config) -> Thumbs {
+        Self::with_cache_base(config, cache_location(&config.cache_dir))
+    }
+
+    pub(crate) fn with_cache_base(config: &Config, base: io::Result<PathBuf>) -> Thumbs {
+        let (enabled, base) = match base {
+            Ok(base) => (config.thumbs, base),
+            Err(error) => {
+                if config.thumbs {
+                    tracing::warn!(path = %config.cache_dir.display(), %error, "cannot locate thumbnail cache, disabling thumbnails");
+                }
+                (false, config.cache_dir.clone())
+            }
+        };
         let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
         Thumbs {
-            enabled: config.thumbs,
-            dir: config.cache_dir.join("thumbs"),
+            enabled,
+            // Resolve the configured base only. Eviction refuses a symlink at `thumbs`.
+            dir: base.join("thumbs"),
             max_cache_bytes: MAX_CACHE_BYTES,
             cache_usage: Arc::default(),
             locks: DashMap::new(),
@@ -449,7 +466,7 @@ impl Thumbs {
                 let usage = Arc::clone(&usage);
                 tokio::task::spawn_blocking(move || {
                     let mut state = usage.lock().unwrap();
-                    state.bytes = match prune_cache(&dir, cap) {
+                    state.bytes = match cache::prune(&dir, cap) {
                         Ok(total) => Some(total),
                         Err(err) => {
                             tracing::warn!(path = %dir.display(), "could not scan thumbnail cache: {err}");
@@ -463,71 +480,6 @@ impl Thumbs {
         })
         .await?
     }
-}
-
-/// Measures the cache and, above the cap, evicts the oldest entries down to 80%.
-fn prune_cache(dir: &Path, cap: u64) -> io::Result<u64> {
-    match fs::symlink_metadata(dir) {
-        Ok(metadata) if metadata.is_dir() => {}
-        Ok(_) => return Ok(0),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(err) => return Err(err),
-    }
-    let mut entries = Vec::new();
-    let mut total = 0_u64;
-    for entry in fs::read_dir(dir)? {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err),
-        };
-        if !entry.file_name().to_str().is_some_and(is_cache_filename) {
-            continue;
-        }
-        // DirEntry::metadata does not follow symlinks.
-        let metadata = match entry.metadata() {
-            Ok(metadata) if metadata.is_file() => metadata,
-            Ok(_) => continue,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err),
-        };
-        total = total.saturating_add(metadata.len());
-        entries.push((
-            metadata.modified().unwrap_or(UNIX_EPOCH),
-            entry.path(),
-            metadata.len(),
-        ));
-    }
-    if total > cap {
-        let target = cap - cap.div_ceil(5);
-        entries.sort_unstable();
-        for (_, path, len) in entries {
-            if total <= target {
-                break;
-            }
-            let removed = match fs::symlink_metadata(&path) {
-                Ok(metadata) if metadata.is_file() => fs::remove_file(&path),
-                Ok(_) => Ok(()),
-                Err(err) => Err(err),
-            };
-            match removed {
-                Err(err) if err.kind() != io::ErrorKind::NotFound => {
-                    tracing::warn!(path = %path.display(), "could not evict thumbnail: {err}");
-                }
-                _ => total = total.saturating_sub(len),
-            }
-        }
-    }
-    Ok(total)
-}
-
-fn is_cache_filename(name: &str) -> bool {
-    let Some((key, ext)) = name.split_once('.') else {
-        return false;
-    };
-    matches!(ext, "jpg" | "png")
-        && key.len() == 16
-        && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// `src` with the stamp of the file as just opened again, and that file. `None` when it can no
@@ -888,10 +840,14 @@ mod tests {
     async fn cache_prunes_oldest_thumbnails_after_first_write() {
         let root = tempfile::tempdir().unwrap();
         let mut config = Config::for_root(root.path());
-        config.cache_dir = root.path().join("cache");
+        std::fs::create_dir(root.path().join("anchor")).unwrap();
+        config.cache_dir = root.path().join("anchor").join("..").join("cache");
         let mut thumbs = Thumbs::new(&config);
         thumbs.max_cache_bytes = 100;
         let dir = thumbs.dir();
+        let cache = root.path().canonicalize().unwrap().join("cache");
+        assert_eq!(dir.as_os_str(), cache.join("thumbs").as_os_str());
+        assert!(!cache.exists());
         std::fs::create_dir_all(dir).unwrap();
 
         let oldest = dir.join("0000000000000003.jpg");
@@ -952,6 +908,45 @@ mod tests {
         assert_eq!(std::fs::read(&nested_file).unwrap(), b"keep");
         #[cfg(unix)]
         assert_eq!(std::fs::read_link(link).unwrap(), foreign);
+    }
+
+    #[tokio::test]
+    async fn a_single_file_share_normalizes_its_cache_before_eviction() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("photo.png");
+        std::fs::write(&file, b"fixture").unwrap();
+        let mut config = Config::for_root(&file);
+        let unnormalized = root.path().join("cache");
+        #[cfg(unix)]
+        {
+            // Express the temp path relative to the current directory without changing it
+            // for other tests.
+            let cwd = std::env::current_dir().unwrap();
+            let to_root: PathBuf = cwd.components().skip(1).map(|_| "..").collect();
+            config.cache_dir = to_root.join(unnormalized.strip_prefix("/").unwrap());
+            assert!(config.cache_dir.is_relative());
+        }
+        #[cfg(not(unix))]
+        {
+            config.cache_dir = unnormalized;
+        }
+        let mut state = crate::state::AppState::new(config, None).unwrap();
+        assert!(state.roots.file().is_some());
+        let expected = root.path().canonicalize().unwrap().join("cache");
+        assert_eq!(state.config.cache_dir.as_os_str(), expected.as_os_str());
+        let thumbs = Arc::get_mut(&mut state.thumbs).unwrap();
+        thumbs.max_cache_bytes = 0;
+        let path = thumbs
+            .store("0000000000000000", Ext::Png, vec![1])
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while path.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("single-file cache evicts the thumbnail");
     }
 
     fn corrupt_image() -> (tempfile::TempDir, Thumbs, Resolved) {

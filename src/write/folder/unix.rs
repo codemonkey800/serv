@@ -364,6 +364,12 @@ impl Folder {
         Ok(Stat::from_raw(&self.fstatat(name)?))
     }
 
+    /// The entry identity and modification time from one descriptor-relative lookup.
+    pub(crate) fn stat_modified(&self, name: &OsStr) -> io::Result<(Stat, Option<SystemTime>)> {
+        let raw = self.fstatat(name)?;
+        Ok((Stat::from_raw(&raw), modified(&raw)))
+    }
+
     /// `fstatat` of `name`, not following a link there.
     fn fstatat(&self, name: &OsStr) -> io::Result<libc::stat> {
         let name = cname(name)?;
@@ -684,13 +690,23 @@ pub(super) fn reserve_then_rename(
 /// The entries of a readable folder. The stream owns the folder's one descriptor, and the
 /// folder's `*at` operations run through that same descriptor, so a level of a deep walk costs
 /// one descriptor.
-pub(in crate::write) struct Directory {
+pub(crate) struct Directory {
     stream: NonNull<libc::DIR>,
     /// A view of the stream's descriptor. Never dropped: `closedir` closes it.
     folder: ManuallyDrop<Folder>,
 }
 
 impl Directory {
+    /// Open a canonical folder for listing, retaining the descriptor for entry operations.
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
+        let folder = Folder::open_for_read(path)?;
+        let fd = openat_folder(folder.fd.as_raw_fd(), c".", libc::O_RDONLY)?;
+        Self::new(Folder {
+            path: folder.path,
+            fd,
+        })
+    }
+
     /// Read the entries of `folder`, which must have been opened readable (`open_listing`).
     pub(in crate::write) fn new(folder: Folder) -> io::Result<Self> {
         let Folder { path, fd } = folder;
@@ -713,12 +729,12 @@ impl Directory {
     }
 
     /// The folder being read, for acting on its entries.
-    pub(in crate::write) fn folder(&self) -> &Folder {
+    pub(crate) fn folder(&self) -> &Folder {
         &self.folder
     }
 
     /// The next entry name, `.` and `..` included, or `None` at the end.
-    pub(in crate::write) fn next_name(&mut self) -> io::Result<Option<&OsStr>> {
+    pub(crate) fn next_name(&mut self) -> io::Result<Option<&OsStr>> {
         // SAFETY: errno is thread-local and the stream is open and exclusively
         // borrowed. readdir supplies a NUL-terminated name valid until the next
         // read on this stream or until it is closed.

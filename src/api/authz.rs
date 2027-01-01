@@ -293,13 +293,14 @@ fn inert(content_type: &str) -> bool {
             .any(|p| essence.starts_with(p))
 }
 
-/// Whether a raw file response carries `Content-Security-Policy: sandbox`: the file sits where
-/// some caller holds `upload` without holding everything (the rules decide, see
-/// [`Access::sandboxed`]), at the path as asked or at its real location, and its type can run
-/// script as a page.
+/// A writable share can serve active content from the same origin as saved upload state.
+/// Sandbox raw pages there unless the operator trusts the publishers. The access rules still
+/// require the stricter sandbox for limited writers at either the asked or the real location.
 pub fn sandbox_for(s: &AppState, asked: &Path, real: Option<&Path>, content_type: &str) -> bool {
-    (s.access.sandboxed(asked) || real.is_some_and(|r| s.access.sandboxed(r)))
-        && !inert(content_type)
+    !inert(content_type)
+        && ((!s.config.trusted_static_site && s.access.any_write())
+            || s.access.sandboxed(asked)
+            || real.is_some_and(|r| s.access.sandboxed(r)))
 }
 
 /// [`sandbox_for`] for a resolved file: its asked path is `file.rel`, its real location the
@@ -804,7 +805,8 @@ mod tests {
     #[test]
     fn sandbox_follows_the_rule_at_the_asked_path_or_the_real_location() {
         let tmp = tree();
-        let s = with_drop(&tmp);
+        let mut s = with_drop(&tmp);
+        std::sync::Arc::make_mut(&mut s.config).trusted_static_site = true;
         assert!(sandbox_for(&s, Path::new("drop/x.html"), None, "text/html"));
         assert!(!sandbox_for(&s, Path::new("pub/x.html"), None, "text/html"));
         // A file in a readable folder that is a link into the drop box.
@@ -846,11 +848,13 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_is_off_with_uniform_rights() {
+    fn uniform_rights_need_explicit_trust_to_serve_active_pages() {
         let tmp = tree();
         let mut s = state(&tmp);
         s.access =
             Access::from_rules(vec![rule("", Grants::anyone(Ops::READ.with(Op::Upload)))]).into();
+        assert!(sandbox_for(&s, Path::new("x.html"), None, "text/html"));
+        std::sync::Arc::make_mut(&mut s.config).trusted_static_site = true;
         assert!(!sandbox_for(&s, Path::new("x.html"), None, "text/html"));
     }
 }

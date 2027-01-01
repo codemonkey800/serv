@@ -62,7 +62,7 @@ pub use log::{format_local, format_utc, log_line};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use tokio::time::Instant;
 
 use axum::Router;
 use axum::extract::Request;
@@ -510,6 +510,7 @@ impl Gate {
     /// | No user defined | Anonymous. `Authorization` is ignored. |
     /// | Header present (any value), peer not trusted | 403 `auth_header_refused`, whatever `Authorization` says. Not counted by the throttle. |
     /// | `Authorization` present and client locked out | 429 with `Retry-After`. |
+    /// | `Authorization` present and verification capacity is full for a new peer | 503 `sign_in_busy`. |
     /// | `Authorization` valid | That user, signed in by password. A header from a trusted peer is not read. |
     /// | `Authorization` present and not valid | 401 with the challenge. Never anonymous, never the header's name. Counted. |
     /// | No `Authorization`, trusted peer, header with any value, `--allowed-hosts` off and a host that is neither an IP address nor `localhost` | 403 `host_not_allowed`. |
@@ -531,7 +532,9 @@ impl Gate {
         let named = self.named(req)?;
         if let Some(authorization) = req.headers().get(header::AUTHORIZATION) {
             let key = Throttle::key_of(req);
-            let attempt = self.throttle.lock_client(&key).await;
+            let attempt = self.throttle.lock_client(key).await;
+            // Recheck under the peer's lock if admitted. A full verification table
+            // still gives a locked-out peer its remaining delay.
             if let Err(remaining) = self.throttle.check(&key, Instant::now()) {
                 let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
                 let mut res = crate::api::error(
@@ -543,6 +546,13 @@ impl Gate {
                     .insert(header::RETRY_AFTER, header::HeaderValue::from(seconds));
                 return Err(res);
             }
+            let Some(attempt) = attempt else {
+                return Err(crate::api::error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "sign_in_busy",
+                    "Too many sign-ins are in progress. Try again shortly.",
+                ));
+            };
 
             let caller = if self.users.has_argon2() {
                 // Finish accounting for the attempt even if the client disconnects during
@@ -793,6 +803,41 @@ mod tests {
         for _ in 0..n {
             gate.throttle.failed(&key, Instant::now());
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn locked_out_peer_keeps_retry_after_when_verification_is_full() {
+        let gate = gate(false);
+        let peer = From::Ip("192.0.2.1:1234");
+        fail(&gate, peer, 10);
+        let auth = basic("alice", "pw");
+        let mut held = Vec::new();
+        for n in 0..throttle::MAX_ACTIVE as u32 {
+            let ip = std::net::Ipv4Addr::from_bits(0x0a00_0000 + n);
+            held.push(
+                gate.throttle
+                    .lock_client(throttle::ClientKey::Ip(ip.into()))
+                    .await
+                    .unwrap(),
+            );
+        }
+
+        let mut req = request(peer, &[], Some(&auth));
+        let res = gate.pass(&mut req).await.unwrap_err();
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(res.headers()[header::RETRY_AFTER], "1");
+        assert_eq!(body(res).await["error"], "too_many_attempts");
+
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        assert_eq!(
+            pass(&gate, request(peer, &[], Some(&auth))).await,
+            refusal(StatusCode::SERVICE_UNAVAILABLE, "sign_in_busy")
+        );
+        held.pop();
+        assert_eq!(
+            pass(&gate, request(peer, &[], Some(&auth))).await,
+            passed_as_alice()
+        );
     }
 
     /// The states of the header in the table.

@@ -99,6 +99,9 @@ node site/scripts/check.mjs
 ```
 
 Install cargo-deny with `cargo install cargo-deny --locked`. The CI `deny` job checks Rust dependency advisories, licenses, duplicate versions, and sources when `Cargo.toml`, `Cargo.lock`, `deny.toml`, or the CI workflow changes.
+The CI `audit` job runs `pnpm audit` for each JavaScript lockfile that changes. The weekly
+CI run checks Rust, web and site dependencies. Each graph runs independently, and the
+`ci-ok` check fails if an advisory check fails, including on registry errors.
 
 CI also builds the crates.io package with `packaging/crate.sh check`. [`docs/releasing.md`](docs/releasing.md) covers releases. Workflow files pin every action by commit SHA, and a test enforces it: see [Pinned actions](docs/releasing.md#pinned-actions).
 

@@ -1,12 +1,12 @@
 //! Failed sign-in limits keyed by the transport peer.
 
 use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+use tokio::time::Instant;
 
 use axum::extract::{ConnectInfo, Request};
 
@@ -20,8 +20,8 @@ const MAX_DELAY: Duration = Duration::from_secs(5 * 60);
 const ENTRY_TTL: Duration = Duration::from_secs(15 * 60);
 /// Maximum number of client keys retained per gate.
 const MAX_KEYS: usize = 16_384;
-/// Number of locks across which sign-in attempts are distributed.
-const VERIFICATION_LOCKS: usize = 64;
+/// Maximum number of distinct clients verifying or waiting to verify.
+pub(super) const MAX_ACTIVE: usize = 1024;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ClientKey {
@@ -49,17 +49,39 @@ impl Entry {
     }
 }
 
+#[derive(Default)]
+struct Active {
+    lock: Arc<AsyncMutex<()>>,
+    users: usize,
+}
+
+pub(super) struct Attempt {
+    throttle: Arc<Throttle>,
+    key: ClientKey,
+    _guard: Option<OwnedMutexGuard<()>>,
+}
+
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        let mut active = self.throttle.active.lock().unwrap();
+        drop(self._guard.take());
+        let entry = active.get_mut(&self.key).expect("registered attempt");
+        entry.users -= 1;
+        if entry.users == 0 {
+            active.remove(&self.key);
+        }
+    }
+}
+
+#[derive(Default)]
 pub struct Throttle {
     entries: Mutex<HashMap<ClientKey, Entry>>,
-    verification: [Arc<AsyncMutex<()>>; VERIFICATION_LOCKS],
+    active: Mutex<HashMap<ClientKey, Active>>,
 }
 
 impl Throttle {
     pub fn new() -> Self {
-        Self {
-            entries: Mutex::new(HashMap::new()),
-            verification: std::array::from_fn(|_| Arc::new(AsyncMutex::new(()))),
-        }
+        Self::default()
     }
 
     pub fn key_of(req: &Request) -> ClientKey {
@@ -75,13 +97,25 @@ impl Throttle {
         }
     }
 
-    /// Keeps the check, verification and outcome ordered for a key while leaving the table
-    /// unlocked during verification.
-    pub(super) async fn lock_client(&self, key: &ClientKey) -> OwnedMutexGuard<()> {
-        let mut hasher = DefaultHasher::new();
-        key.hash(&mut hasher);
-        let index = (hasher.finish() % VERIFICATION_LOCKS as u64) as usize;
-        self.verification[index].clone().lock_owned().await
+    /// Keeps check, verification and accounting ordered for each peer. The reservation also
+    /// keeps the entry alive while a waiter is queued, including when another waiter is cancelled.
+    pub(super) async fn lock_client(self: &Arc<Self>, key: ClientKey) -> Option<Attempt> {
+        let lock = {
+            let mut active = self.active.lock().unwrap();
+            if active.len() == MAX_ACTIVE && !active.contains_key(&key) {
+                return None;
+            }
+            let entry = active.entry(key).or_default();
+            entry.users += 1;
+            entry.lock.clone()
+        };
+        let mut attempt = Attempt {
+            throttle: self.clone(),
+            key,
+            _guard: None,
+        };
+        attempt._guard = Some(lock.lock_owned().await);
+        Some(attempt)
     }
 
     /// Returns the remaining lockout without recording another failure.
@@ -102,13 +136,16 @@ impl Throttle {
         let mut entries = self.entries.lock().unwrap();
         if entries.len() == MAX_KEYS && !entries.contains_key(key) {
             entries.retain(|_, entry| !entry.expired(now));
-            if entries.len() == MAX_KEYS
-                && let Some(oldest) = entries
+            if entries.len() == MAX_KEYS {
+                let active = self.active.lock().unwrap();
+                if let Some(oldest) = entries
                     .iter()
+                    .filter(|(key, _)| !active.contains_key(key))
                     .min_by_key(|(_, entry)| entry.last_failure)
                     .map(|(key, _)| *key)
-            {
-                entries.remove(&oldest);
+                {
+                    entries.remove(&oldest);
+                }
             }
         }
 
@@ -137,6 +174,40 @@ impl Throttle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn client_attempts_serialize_without_lock_sharing_and_release_capacity() {
+        let throttle = Arc::new(Throttle::new());
+        let held = throttle.lock_client(ClientKey::Local).await.unwrap();
+        let mut waiting = Box::pin(throttle.lock_client(ClientKey::Local));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        let mut cancelled = Box::pin(throttle.lock_client(ClientKey::Local));
+        assert!(futures_util::poll!(&mut cancelled).is_pending());
+        drop(cancelled);
+
+        let key = |n| ClientKey::Ip(std::net::Ipv4Addr::from_bits(n).into());
+        let mut independent = Vec::new();
+        for n in 0..(MAX_ACTIVE - 1) as u32 {
+            let mut attempt = Box::pin(tokio::task::unconstrained(throttle.lock_client(key(n))));
+            let std::task::Poll::Ready(Some(attempt)) = futures_util::poll!(&mut attempt) else {
+                panic!("unrelated client {n} waited for a verification lock");
+            };
+            independent.push(attempt);
+        }
+        assert!(throttle.lock_client(key(MAX_ACTIVE as u32)).await.is_none());
+
+        let now = Instant::now();
+        for _ in 0..LOCKOUT_THRESHOLD {
+            throttle.failed(&ClientKey::Local, now);
+        }
+        drop(held);
+        let next = waiting.await.unwrap();
+        assert_eq!(throttle.check(&ClientKey::Local, now), Err(FIRST_DELAY));
+        drop(next);
+        assert!(throttle.lock_client(key(MAX_ACTIVE as u32)).await.is_some());
+        drop(independent);
+        assert!(throttle.active.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn ten_attempts_then_exponential_lockout() {

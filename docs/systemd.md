@@ -208,13 +208,15 @@ Write mode, or any `SERV_ALLOW_*` switch, on a non-loopback address won't start 
 ```ini
 [Service]
 Environment=SERV_WRITE=1
+Environment=SERV_MAX_UPLOAD=500M
+Environment=SERV_UPLOAD_EXPIRY=12h
 ReadWritePaths=%f
 DynamicUser=no
 User=alice
 EnvironmentFile=/etc/serv-files.env
 ```
 
-For an upload-only drop box, use `Environment=SERV_ALLOW_UPLOAD=1` in place of `SERV_WRITE=1`.
+For an upload-only drop box, use `Environment=SERV_ALLOW_UPLOAD=1` in place of `SERV_WRITE=1`. Mount the writable folder on a fixed-size filesystem or apply a filesystem quota to it. [Storage limits](write-mode.md#storage-limits) covers space for trash, simultaneous uploads and unfinished parts.
 
 Deleting is permanent, with no undo, unless you also set `Environment=SERV_TRASH=1`, which moves deleted files to a [trash folder](write-mode.md#trash) in the served folder. It needs the same `ReadWritePaths=%f`.
 

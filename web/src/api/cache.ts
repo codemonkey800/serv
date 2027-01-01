@@ -6,6 +6,7 @@ const norm = (dir: string) => (dir.endsWith('/') ? dir : dir + '/');
 /** LRU of folder listings, keyed by folder and the `hidden` flag. */
 export class ListingCache {
   private map = new Map<string, Listing>();
+  private invalidated = new Set<(dir?: string) => void>();
   constructor(readonly capacity = 20) {}
 
   private key(dir: string, hidden: boolean) {
@@ -38,15 +39,27 @@ export class ListingCache {
     }
   }
 
+  /** Watches a folder and also hears when the whole cache is cleared. */
+  onInvalidate(dir: string, callback: () => void) {
+    const folder = norm(dir);
+    const listener = (changed?: string) => {
+      if (changed === undefined || changed === folder) callback();
+    };
+    this.invalidated.add(listener);
+    return () => this.invalidated.delete(listener);
+  }
+
   /** Drops a folder's listings (both hidden variants). */
   invalidate(dir: string) {
     const d = norm(dir);
     this.map.delete(`${d}|0`);
     this.map.delete(`${d}|1`);
+    for (const listener of this.invalidated) listener(d);
   }
 
   clear() {
     this.map.clear();
+    for (const listener of this.invalidated) listener();
   }
 }
 
@@ -64,7 +77,13 @@ export async function list(
   const hidden = !!opts.hidden;
   const hit = cache.get(dir, hidden);
   if (hit) return hit;
-  const fresh = await fetchList(dir, { hidden }, signal);
-  cache.set(dir, hidden, fresh);
-  return fresh;
+  let valid = true;
+  const unwatch = cache.onInvalidate(dir, () => (valid = false));
+  try {
+    const fresh = await fetchList(dir, { hidden }, signal);
+    if (valid && !signal?.aborted) cache.set(dir, hidden, fresh);
+    return fresh;
+  } finally {
+    unwatch();
+  }
 }

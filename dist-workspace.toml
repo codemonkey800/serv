@@ -35,11 +35,9 @@ install-path = ["$XDG_BIN_HOME/", "$XDG_DATA_HOME/../bin", "~/.local/bin"]
 install-updater = false
 # Whether to enable GitHub Attestations
 github-attestations = true
-# release.yml is patched by hand after `dist generate`, so tell dist not to treat that as
-# drift. Two patches: dist 0.34.0 emits `uses: $/.github/workflows/...` for custom jobs,
-# which GitHub rejects (startup_failure), so it becomes `./.github/...`; and dist does not
-# write the `# vX.Y.Z` comments on pinned actions, so they are re-added. While this line is
-# set, `dist generate` skips release.yml entirely: comment it out for a regeneration run.
+# release.yml is patched after generation for local workflow paths, pinned action comments,
+# verified dist installation and least-privilege publishing. See docs/releasing.md.
+# While this setting is present, dist generate skips release.yml entirely.
 allow-dirty = ["ci"]
 
 [dist.github-custom-runners]

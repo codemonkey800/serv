@@ -48,6 +48,8 @@ mod remove;
 #[cfg(unix)]
 pub(crate) mod trash;
 
+#[cfg(unix)]
+pub(crate) use folder::Directory;
 #[cfg(not(unix))]
 pub(crate) use folder::PATH_CHANGED;
 #[cfg(windows)]

@@ -196,7 +196,46 @@ fn dependency_checks_gate_ci() {
             .split(',')
             .any(|job| job.trim() == "deny")
     );
+    assert!(
+        needs
+            .trim_end_matches(']')
+            .split(',')
+            .any(|job| job.trim() == "audit")
+    );
+    let (_, audit) = ci.split_once("\n  audit:\n").expect("audit job in CI");
+    let (audit, _) = audit.split_once("\n  web:\n").expect("web job in CI");
+    assert!(audit.contains("fail-fast: false"));
+    assert!(audit.contains("run: pnpm audit"));
+    assert!(!audit.contains("ignore-registry-errors"));
+    assert!(!audit.contains("continue-on-error"));
+    assert!(ci.contains("\n  schedule:\n"));
+    assert!(ci.contains("flag deny \"$scheduled\""));
+    for (project, flag) in [("web", "WEB_LOCK"), ("site", "SITE_LOCK")] {
+        assert!(ci.contains(&format!("'{project}/pnpm-lock.yaml'")));
+        assert!(ci.contains(&format!("any \"$scheduled\" \"$CI_CHANGED\" \"${flag}\"")));
+    }
     assert!(std::path::Path::new(&format!("{root}/deny.toml")).is_file());
+}
+
+#[test]
+fn dist_verification_changes_select_workflow_tests() {
+    let ci = include_str!("../.github/workflows/ci.yml").replace("\r\n", "\n");
+    let (_, filters) = ci
+        .split_once("\n            workflows:\n")
+        .expect("workflows filter");
+    let paths: Vec<_> = filters
+        .lines()
+        .map_while(|line| line.strip_prefix("              - "))
+        .collect();
+    for path in ["'scripts/install-dist.sh'", "'scripts/dist-*.sha256'"] {
+        assert!(
+            paths.contains(&path),
+            "{path} must trigger the workflow tests"
+        );
+    }
+    assert!(ci.contains("WORKFLOWS: ${{ steps.filter.outputs.workflows }}"));
+    assert!(ci.contains("elif any \"$WEB\" \"$WORKFLOWS\"; then"));
+    assert!(ci.contains("if: needs.changes.outputs.test-os != '[]'"));
 }
 
 #[test]
@@ -391,4 +430,78 @@ fn dist_config_pins_every_action_in_release_workflow() {
         checked += 1;
     }
     assert!(checked > 0, "no actions found in release.yml");
+}
+
+#[test]
+fn every_dist_job_installs_the_reviewed_version_for_its_runner() {
+    let root = env!("CARGO_MANIFEST_DIR");
+    let read = |name: &str| {
+        std::fs::read_to_string(format!("{root}/{name}"))
+            .unwrap_or_else(|e| panic!("read {name}: {e}"))
+            .replace("\r\n", "\n")
+    };
+    let config = read("dist-workspace.toml");
+    let version = config
+        .lines()
+        .find_map(|l| l.strip_prefix("cargo-dist-version = "))
+        .expect("pinned dist version")
+        .trim_matches('"');
+    let checksums = read(&format!("scripts/dist-{version}.sha256"));
+    for asset in [
+        "aarch64-apple-darwin.tar.xz",
+        "aarch64-unknown-linux-musl.tar.xz",
+        "x86_64-apple-darwin.tar.xz",
+        "x86_64-pc-windows-msvc.zip",
+        "x86_64-unknown-linux-musl.tar.xz",
+    ] {
+        let name = format!("*cargo-dist-{asset}");
+        let matching: Vec<_> = checksums
+            .lines()
+            .filter_map(|l| l.strip_suffix(&name))
+            .collect();
+        assert_eq!(matching.len(), 1, "one reviewed digest for {asset}");
+        let digest = matching[0].trim();
+        assert_eq!(digest.len(), 64);
+        assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+    let install = read("scripts/install-dist.sh");
+    let verification = install
+        .find("sha256sum --check")
+        .expect("digest verification");
+    assert!(verification < install.find("tar -xJf").expect("archive extraction"));
+    assert!(verification < install.find("unzip -q").expect("Windows ZIP extraction"));
+    let workflow = read(".github/workflows/release.yml");
+    let (top, jobs) = workflow.split_once("\njobs:\n").unwrap();
+    assert_eq!(
+        requested_permissions(top),
+        [("contents".into(), "read".into())]
+    );
+    assert!(!jobs.contains("secrets: inherit"));
+    assert!(!jobs.contains("matrix.install_dist"));
+    assert!(!jobs.contains("cargo-dist-cache"));
+    for name in [
+        "plan",
+        "build-local-artifacts",
+        "build-global-artifacts",
+        "host",
+    ] {
+        let marker = format!("\n  {name}:\n");
+        let body = jobs.split_once(&marker).expect("dist job").1;
+        let end = body
+            .match_indices("\n  ")
+            .find(|(i, marker)| !body[i + marker.len()..].starts_with(' '))
+            .map(|(i, _)| i);
+        let body = &body[..end.unwrap_or(body.len())];
+        assert!(body.contains("bash scripts/install-dist.sh"), "{name}");
+        if name == "host" {
+            assert_eq!(
+                requested_permissions(body),
+                [("contents".into(), "write".into())]
+            );
+            assert_eq!(body.matches("GH_TOKEN:").count(), 1);
+        } else {
+            assert!(!body.contains("GH_TOKEN:"), "{name}");
+            assert!(!requested_permissions(body).contains(&("contents".into(), "write".into())));
+        }
+    }
 }
