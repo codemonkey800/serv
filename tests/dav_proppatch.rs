@@ -303,6 +303,25 @@ async fn a_caller_with_no_write_op_in_that_folder_is_403() {
 }
 
 #[tokio::test]
+async fn refusal_for_a_nested_path_uses_url_separators() {
+    let srv = spawn(|c| {
+        c.webdav = true;
+        c.auth = vec!["alice:pw-alice".into()];
+        c.file_access = vec![FileRule::new("/", &[("alice", "read")])];
+    })
+    .await;
+    srv.write("nested/folder/file.txt", b"x");
+
+    let response = patch(&srv, "/dav/nested/folder/file.txt", WIN32).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = response.text().await.unwrap();
+    assert!(
+        body.contains("changing properties is not allowed at /nested/folder/file.txt"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
 async fn a_caller_without_write_is_refused_before_parsing_properties() {
     let srv = with_rules().await;
     srv.write("a.txt", b"x");

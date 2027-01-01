@@ -59,7 +59,7 @@ pub async fn handle(s: &AppState, req: Request) -> Response {
         real.as_deref(),
         real_parent.as_deref(),
     ) {
-        let shown = format!("/{}", key.display());
+        let shown = crate::safe_path::virtual_path(&key);
         return authz::refuse(
             s,
             &asker,

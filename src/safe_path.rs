@@ -79,11 +79,7 @@ pub enum RuleFolderError {
 /// `symlink_metadata`: it must exist, must not be a symlink, and the last one must be a folder.
 /// Only the components below the root are checked, not the root's own path.
 pub fn rule_folder(root: &Root, rel: &Path) -> Result<PathBuf, RuleFolderError> {
-    let shown = if rel.as_os_str().is_empty() {
-        "/".to_string()
-    } else {
-        format!("/{}", rel.display())
-    };
+    let shown = virtual_path(rel);
     let mut cur = root.canon.clone();
     for part in rel.components() {
         cur.push(part);
@@ -475,4 +471,34 @@ pub(crate) fn join_new(
         }
     }
     Ok(cur)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{rule_folder, virtual_path, Root};
+    use std::path::Path;
+
+    #[test]
+    fn virtual_path_uses_url_separators_for_nested_paths() {
+        assert_eq!(
+            virtual_path(Path::new("nested/folder/file.txt")),
+            "/nested/folder/file.txt"
+        );
+    }
+
+    #[test]
+    fn nested_rule_folder_error_uses_url_separators() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("nested")).unwrap();
+        let root = Root::new(dir.path()).unwrap();
+
+        let error = rule_folder(&root, Path::new("nested/missing"))
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            error.contains("the folder /nested/missing does not exist"),
+            "{error}"
+        );
+    }
 }
