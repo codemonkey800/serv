@@ -468,6 +468,6 @@ async fn refused_proppatch_error_uses_forward_slashes() {
     srv.write("a/b/c.txt", b"x");
     let res = send(&srv, "bob", "PROPPATCH", "/dav/a/b/c.txt", WIN32, &[]).await;
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
-    let body = String::from_utf8_lossy(&res.bytes().await);
-    assert!(body.trim_end().ends_with("/a/b/c.txt"), "{body}");
+    let body = res.text().await.unwrap();
+    assert!(body.contains("is not allowed at /a/b/c.txt\""), "{body}");
 }
