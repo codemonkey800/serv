@@ -666,3 +666,12 @@ fn asked_file_joins_the_decoded_segments() {
         assert_eq!(asked_file(url), Err(PathError::BadRequest), "{url}");
     }
 }
+
+#[test]
+fn rule_folder_error_uses_forward_slashes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = serv::safe_path::Root::new(tmp.path()).unwrap();
+    let rel = serv::access::parse_dir("a/nope").unwrap();
+    let err = serv::safe_path::rule_folder(&root, &rel).unwrap_err();
+    assert!(err.to_string().contains("/a/nope"), "{err}");
+}

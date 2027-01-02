@@ -459,3 +459,15 @@ async fn a_lock_on_a_folder_covers_a_file_below_it() {
     let res = patch(&srv, "/dav/d/a.txt", WIN32).await;
     assert_eq!(res.status(), StatusCode::LOCKED);
 }
+
+#[tokio::test]
+async fn refused_proppatch_error_uses_forward_slashes() {
+    let srv = with_rules().await;
+    srv.mkdir("a");
+    srv.mkdir("a/b");
+    srv.write("a/b/c.txt", b"x");
+    let res = send(&srv, "bob", "PROPPATCH", "/dav/a/b/c.txt", WIN32, &[]).await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    let body = res.text().await.unwrap();
+    assert!(body.contains("is not allowed at /a/b/c.txt\""), "{body}");
+}
